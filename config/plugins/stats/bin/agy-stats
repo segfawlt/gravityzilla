@@ -199,8 +199,11 @@ def get_pool_burst_to_wk_pct(pool_key="gemini"):
 
 MODEL_QUOTA_WEIGHTS = {
     # (input_per_1M, output_per_1M, cache_read_per_1M)
-    # Orchestrator / Carbon / Hydrogen tiers are initial estimates pending
+    # Orchestrator / Neon / Carbon / Hydrogen tiers are initial estimates pending
     # /usage delta calibration; pool-level pacing stays server-anchored.
+    "neon_high":          (0.65,  5.20, 0.065),
+    "neon_med":           (0.55,  4.40, 0.055),
+    "orch_neon":          (0.55,  4.40, 0.055),
     "carbon_high":        (0.52,  4.20, 0.052),
     "carbon_med":         (0.45,  3.60, 0.045),
     "orch_argon":         (0.38,  3.04, 0.038),
@@ -244,7 +247,14 @@ except Exception:
 def compute_quota_units(model_name, inp, out, cache):
     ml = (model_name or "").lower()
     if "orchestrator" in ml:
-        w = MODEL_QUOTA_WEIGHTS["orch_carbon"] if "carbon" in ml else MODEL_QUOTA_WEIGHTS["orch_argon"]
+        if "neon" in ml:
+            w = MODEL_QUOTA_WEIGHTS["orch_neon"]
+        elif "carbon" in ml:
+            w = MODEL_QUOTA_WEIGHTS["orch_carbon"]
+        else:
+            w = MODEL_QUOTA_WEIGHTS["orch_argon"]
+    elif "neon" in ml:
+        w = MODEL_QUOTA_WEIGHTS["neon_med"] if ("medium" in ml or "med" in ml) else MODEL_QUOTA_WEIGHTS["neon_high"]
     elif "carbon" in ml:
         w = MODEL_QUOTA_WEIGHTS["carbon_high"] if "high" in ml else MODEL_QUOTA_WEIGHTS["carbon_med"]
     elif "hydrogen" in ml:
@@ -286,6 +296,14 @@ def units_to_pct_week(u, digits=2):
     return round((u / QUOTA_BUDGET_WEEK) * 100.0, digits)
 
 CACHE_FILE = os.path.expanduser("~/.gemini/antigravity-cli/cache/quota_cache.json")
+try:
+    with open(CACHE_FILE, "r", encoding="utf-8") as _qcf:
+        _qc_data = json.load(_qcf)
+    for _pk, _rv in ((_qc_data.get("calibration") or {}).get("ratios") or {}).items():
+        if _pk in ("gemini", "3p") and isinstance(_rv, (int, float)) and 5.0 <= float(_rv) <= 100.0:
+            _CALIBRATED_BURST_TO_WK_PCT[_pk] = float(_rv)
+except Exception:
+    pass
 if sys.platform == "win32" and not os.environ.get("XDG_CONFIG_HOME"):
     CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "agy-stats")
 else:
@@ -739,42 +757,44 @@ def _update_weight_calibration(all_requests, quota_pools, now):
     burn, measured ratio clamped to [0.25, 15], one update per 10 minutes.
     Dedicated Orchestrator (Carbon/Argon) sessions therefore self-calibrate."""
     if not all_requests or not quota_pools:
-        return
+        return False
     gem5 = next((q for q in quota_pools if q.get("id") == "gemini-5h"), None)
     if not gem5 or gem5.get("disabled"):
-        return
-    rem = gem5.get("remaining_fraction")
+        return False
+    rem = gem5.get("remainingFraction")
+    if rem is None:
+        rem = gem5.get("remaining_fraction")
     reset_raw = gem5.get("resetTime")
     if not isinstance(rem, (int, float)) or not reset_raw:
-        return
+        return False
     now_ms = int(now * 1000)
     period_5h_ms = 5 * 3600 * 1000
     fh_reset_ms = _project_reset_ms(parse_iso_ms(reset_raw), period_5h_ms, now_ms)
     if not fh_reset_ms:
-        return
+        return False
     cycle_start = fh_reset_ms - period_5h_ms
     elapsed_min = (now_ms - cycle_start) / 60000.0
     if elapsed_min < 30.0:
-        return
+        return False
     server_used = 1.0 - float(rem)
     if server_used < 0.08:
-        return
+        return False
     setup_units = 0.0
     for r in all_requests:
         if r["ts"] < cycle_start or _is_3p_model(r["model"]):
             continue
         setup_units += r["units"]
     if setup_units <= 0:
-        return
+        return False
     with _WEIGHT_SCALE_LOCK:
         if now - float(_WEIGHT_SCALE_STATE.get("last_update_ts", 0.0) or 0.0) < 600.0:
-            return
+            return False
         setup_pct = units_to_pct_5h(setup_units, 4)
         if setup_pct <= 0.001:
-            return
+            return False
         measured = (server_used * 100.0) / setup_pct
         if not (0.25 <= measured <= 15.0):
-            return
+            return False
         old = float(_WEIGHT_SCALES.get("gemini", 1.0))
         proposed = max(0.25, min(15.0, old * measured))
         new = round(max(0.25, min(15.0, old * 0.5 + proposed * 0.5)), 4)
@@ -792,6 +812,7 @@ def _update_weight_calibration(all_requests, quota_pools, now):
         })
         _WEIGHT_SCALE_STATE["history"] = hist[-20:]
         _atomic_write_json(WEIGHT_SCALES_FILE, {"scales": _WEIGHT_SCALES, "state": _WEIGHT_SCALE_STATE})
+        return new != old
 
 _LAST_QUOTA_REFRESH_ATTEMPT = 0.0
 _RECENT_SERVER_RATES = {}
@@ -864,7 +885,7 @@ def _update_quota_calibration(flat_pools, cal_state, now):
 
         anc = anchors.get(pk)
         if not isinstance(anc, dict) or anc.get("fh_reset") != fh_rt or anc.get("wk_reset") != wk_rt:
-            if fh_used_f <= 0.05:
+            if fh_used_f <= 0.50:
                 anchors[pk] = {
                     "fh_rem": fh_rem_f,
                     "wk_rem": wk_rem_f,
@@ -877,11 +898,11 @@ def _update_quota_calibration(flat_pools, cal_state, now):
             d_fh = float(anc.get("fh_rem", fh_rem_f)) - fh_rem_f
             d_wk = float(anc.get("wk_rem", wk_rem_f)) - wk_rem_f
             elapsed_s = now - float(anc.get("ts", now))
-            if d_fh >= 0.30 and elapsed_s >= 1800 and d_wk > 0.01:
+            if d_fh >= 0.05 and elapsed_s >= 1800 and d_wk >= 0.015:
                 obs = (d_wk / d_fh) * 100.0
                 if 8.0 <= obs <= 100.0:
                     snapped = round(obs, 1)
-                    for clean in (12.5, 20.0, 25.0, 33.3, 50.0, 100.0):
+                    for clean in (12.5, 20.0, 25.0, 33.3, 50.0, 66.7, 100.0):
                         if abs(obs - clean) <= 0.9:
                             snapped = clean
                             break
@@ -901,16 +922,18 @@ def fetch_live_quota(force_refresh=False):
     now_ms = int(now * 1000)
     raw_groups = None
     cal_state = {}
+    cached_ts = now
     if os.path.exists(CACHE_FILE):
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 cached = json.load(f)
+                cached_ts = cached.get("timestamp", now)
                 cal_state = cached.get("calibration") or {}
                 for pk, rv in (cal_state.get("ratios") or {}).items():
                     if pk in ("gemini", "3p") and isinstance(rv, (int, float)) and 5.0 <= float(rv) <= 100.0:
                         _CALIBRATED_BURST_TO_WK_PCT[pk] = float(rv)
                 if not force_refresh:
-                    age = now - cached.get("timestamp", 0)
+                    age = now - cached_ts
                     cand_groups = cached.get("groups", [])
                     cand_flat = flatten_quota_pools(cand_groups or [])
                     expired = _has_expired_pool(cand_flat, now_ms)
@@ -924,7 +947,7 @@ def fetch_live_quota(force_refresh=False):
         agy_bin = _find_agy_binary()
         if agy_bin:
             try:
-                res = subprocess.run([agy_bin, "--print", "/usage", "--output-format", "json"], capture_output=True, text=True, timeout=6, env={**os.environ, "WSL_INTEROP": "1"})
+                res = subprocess.run([agy_bin, "--print", "/usage", "--output-format", "json"], capture_output=True, text=True, timeout=10)
                 if res.returncode == 0 and res.stdout.strip():
                     d = json.loads(res.stdout)
                     raw_groups = d.get("command", {}).get("data", {}).get("groups", [])
@@ -938,11 +961,18 @@ def fetch_live_quota(force_refresh=False):
     if raw_groups is None and os.path.exists(CACHE_FILE):
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                raw_groups = json.load(f).get("groups", [])
+                cached = json.load(f)
+                cached_ts = cached.get("timestamp", now)
+                raw_groups = cached.get("groups", [])
         except Exception:
             raw_groups = []
     flat_res = flatten_quota_pools(raw_groups or [])
-    _update_quota_calibration(flat_res, cal_state, now)
+    cal_state, cal_changed = _update_quota_calibration(flat_res, cal_state, now)
+    if cal_changed and raw_groups and os.path.exists(CACHE_FILE):
+        try:
+            _atomic_write_json(CACHE_FILE, {"timestamp": cached_ts, "groups": raw_groups, "calibration": cal_state})
+        except Exception:
+            pass
     return flat_res
 
 # In-memory raw telemetry cache for instant range recalculation
@@ -965,8 +995,12 @@ INTERNAL_SUBAGENTS_PATH = os.path.expanduser("~/.agents/internal_subagents.json"
 # is the Carbon tier; "-argon" is the Argon tier.
 _MODEL_DISPLAY_EXACT = {
     "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+    "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
     "gemini-pro-orchestrator-carbon": "Orchestrator (Carbon)",
     "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+    "gemini-4-neon-high": "Gemini 4 Neon (High)",
+    "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+    "gemini-4-neon": "Gemini 4 Neon (High)",
     "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
     "gemini-4-carbon-medium": "Gemini 4 Carbon (Medium)",
     "gemini-4-carbon": "Gemini 4 Carbon (Medium)",
@@ -992,7 +1026,11 @@ def normalize_model_display(mod):
     if hit:
         return hit
     if "orchestrator" in ml:
+        if "neon" in ml:
+            return "Orchestrator (Neon)"
         return "Orchestrator (Carbon)" if "carbon" in ml else "Orchestrator (Argon)"
+    if "neon" in ml:
+        return "Gemini 4 Neon (Medium)" if ("medium" in ml or "med" in ml) else "Gemini 4 Neon (High)"
     if "carbon" in ml:
         return "Gemini 4 Carbon (High)" if "high" in ml else "Gemini 4 Carbon (Medium)"
     if "hydrogen" in ml:
@@ -1370,6 +1408,8 @@ def _load_conv_db_tokens(force=False):
     dbs_parsed = 0
     dbs_skipped = 0
     total_events = 0
+    cross_db_dups = 0
+    parsed_dbs = []
     for root in _discover_agy_roots():
         for dbp in glob.glob(os.path.join(root, "conversations", "*.db")):
             cid = os.path.splitext(os.path.basename(dbp))[0]
@@ -1423,35 +1463,53 @@ def _load_conv_db_tokens(force=False):
                     deduped = _dedup_db_events(events)
                     if not deduped:
                         continue
-                    agg = by_cid.setdefault(cid, {"in": 0, "out": 0, "cache": 0, "total": 0, "events": 0})
-                    day_map = by_cid_day.setdefault(cid, {})
-                    for ev in deduped:
-                        agg["in"] += ev["in"]
-                        agg["out"] += ev["out"]
-                        agg["cache"] += ev["cache"]
-                        agg["total"] += ev["total"]
-                        agg["events"] += 1
-                        try:
-                            ev_day = datetime.fromtimestamp(ev["ts"] / 1000).astimezone().strftime("%Y-%m-%d") if ev.get("ts") else ""
-                        except (OSError, OverflowError, ValueError):
-                            ev_day = ""
-                        if ev_day:
-                            dv = day_map.setdefault(ev_day, {"in": 0, "out": 0, "cache": 0, "total": 0, "units": 0.0})
-                            dv["in"] += ev["in"]
-                            dv["out"] += ev["out"]
-                            dv["cache"] += ev["cache"]
-                            dv["total"] += ev["total"]
-                            dv["units"] += compute_quota_units(ev["model"], ev["in"], ev["out"], ev["cache"])
-                    total_events += len(deduped)
-                    dbs_parsed += 1
+                    owner_ts = traj_ts or (min((e["ts"] for e in deduped if e.get("ts")), default=0) or mtime_ms)
+                    parsed_dbs.append((owner_ts, cid, deduped))
                 finally:
                     conn.close()
             except Exception:
                 dbs_skipped += 1
+
+    # Pass 2: Assign shared response/provider/message IDs to the earliest-created
+    # conversation first so forked sessions never double-count parent history.
+    parsed_dbs.sort(key=lambda item: (item[0], item[1]))
+    global_seen_ids = set()
+    for _owner_ts, cid, deduped in parsed_dbs:
+        owned = []
+        for ev in deduped:
+            real_ids = [k for k in ev["identities"] if not k.startswith("syn:")]
+            if real_ids and any(k in global_seen_ids for k in real_ids):
+                cross_db_dups += 1
+                continue
+            global_seen_ids.update(real_ids)
+            owned.append(ev)
+        if not owned:
+            continue
+        agg = by_cid.setdefault(cid, {"in": 0, "out": 0, "cache": 0, "total": 0, "events": 0})
+        day_map = by_cid_day.setdefault(cid, {})
+        for ev in owned:
+            agg["in"] += ev["in"]
+            agg["out"] += ev["out"]
+            agg["cache"] += ev["cache"]
+            agg["total"] += ev["total"]
+            agg["events"] += 1
+            try:
+                ev_day = datetime.fromtimestamp(ev["ts"] / 1000).astimezone().strftime("%Y-%m-%d") if ev.get("ts") else ""
+            except (OSError, OverflowError, ValueError):
+                ev_day = ""
+            if ev_day:
+                dv = day_map.setdefault(ev_day, {"in": 0, "out": 0, "cache": 0, "total": 0, "units": 0.0})
+                dv["in"] += ev["in"]
+                dv["out"] += ev["out"]
+                dv["cache"] += ev["cache"]
+                dv["total"] += ev["total"]
+                dv["units"] += compute_quota_units(ev["model"], ev["in"], ev["out"], ev["cache"])
+        total_events += len(owned)
+        dbs_parsed += 1
     _CONV_DB_CACHE["ts"] = now
     _CONV_DB_CACHE["by_cid"] = by_cid
     _CONV_DB_CACHE["by_cid_day"] = by_cid_day
-    _CONV_DB_CACHE["meta"] = {"dbs_parsed": dbs_parsed, "dbs_skipped": dbs_skipped, "db_events": total_events}
+    _CONV_DB_CACHE["meta"] = {"dbs_parsed": dbs_parsed, "dbs_skipped": dbs_skipped, "db_events": total_events, "cross_db_dups": cross_db_dups}
     return by_cid, by_cid_day, _CONV_DB_CACHE["meta"]
 
 def _scale_request_bucket(reqs, key, tr_val, db_val):
@@ -2166,6 +2224,7 @@ def load_raw_telemetry(force=False):
             "dbs_parsed": db_meta.get("dbs_parsed", 0),
             "dbs_skipped": db_meta.get("dbs_skipped", 0),
             "db_events": db_meta.get("db_events", 0),
+            "cross_db_dups": db_meta.get("cross_db_dups", 0),
             "cids_corrected": corrected_cids,
             "transcript_total_before": before_total,
             "transcript_total_after": after_total,
@@ -2174,6 +2233,29 @@ def load_raw_telemetry(force=False):
             "by_day": by_day
         }
 
+    prev_ratio = get_pool_burst_to_wk_pct("gemini")
+    prev_scale = float(_WEIGHT_SCALES.get("gemini", 1.0))
+    quota_pools = fetch_live_quota()
+    scale_changed = False
+    try:
+        scale_changed = bool(_update_weight_calibration(all_requests, quota_pools, now))
+    except Exception:
+        pass
+    if get_pool_burst_to_wk_pct("gemini") != prev_ratio or scale_changed or float(_WEIGHT_SCALES.get("gemini", 1.0)) != prev_scale:
+        for r in all_requests:
+            r["units"] = compute_quota_units(r["model"], r["in"], r["out"], r["cache"])
+            r["pct_5h"] = units_to_pct_5h(r["units"], 3, is_3p=_is_3p_model(r["model"]))
+            r["pct_week"] = units_to_pct_week(r["units"], 3)
+        daily = _rebuild_daily_from_requests(all_requests, errors)
+        if db_tokens:
+            for day, resid in db_only_daily.items():
+                dv = daily.setdefault(day, {"in": 0, "out": 0, "cache": 0, "total": 0, "units": 0.0, "steps": 0, "errors": 0, "tools": 0})
+                dv["in"] += resid["in"]
+                dv["out"] += resid["out"]
+                dv["cache"] += resid["cache"]
+                dv["total"] += resid["total"]
+                dv["units"] += resid["units"]
+
     daily_out = {}
     for dt_k, dv in sorted(daily.items()):
         daily_out[dt_k] = {
@@ -2181,12 +2263,6 @@ def load_raw_telemetry(force=False):
             "pct_5h": units_to_pct_5h(dv["units"], 2),
             "pct_week": units_to_pct_week(dv["units"], 2)
         }
-
-    quota_pools = fetch_live_quota()
-    try:
-        _update_weight_calibration(all_requests, quota_pools, now)
-    except Exception:
-        pass
     elapsed_ms = int((time.time() - t0) * 1000)
 
     _TELEMETRY_CACHE = {
