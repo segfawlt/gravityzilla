@@ -58,11 +58,11 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 DEFAULT_REPO = "segfawlt/agy-stats"
 DEFAULT_UPDATE_URL = f"https://github.com/{DEFAULT_REPO}/releases/latest/download/agy-stats"
-RELEASE_PUBKEY_HEX = "9999368b9db7a7abe0f48b5099c221d23726b8f7703c9f985262fda0d5596dca"
+RELEASE_PUBKEY_HEX = "45fdf468d952accdcac5b6e3624f550cb065d463c82585bd889408816c686ec1"
 
 # Pure-Python RFC 8032 Ed25519 Signature Verification (zero external dependencies)
 _ED_P = (1 << 255) - 19
@@ -8198,7 +8198,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="row" style="justify-content:space-between; align-items:center; gap:8px;">
           <div class="form-section-title" style="margin-bottom:0;">Updates &amp; Maintenance</div>
           <div class="row" style="gap:6px;">
-            <span class="micro mono dim" id="settingVersionBadge">v1.6.0</span>
+            <span class="micro mono dim" id="settingVersionBadge">v1.6.1</span>
             <button type="button" class="btn" data-size="sm" data-variant="outline" id="checkUpdateWebBtn" onclick="triggerWebUpdate(true)">Check Now</button>
             <button type="button" class="btn" data-size="sm" data-variant="ghost" id="applyUpdateWebBtn" onclick="triggerWebUpdate(false)" style="display:none;">Update Now</button>
           </div>
