@@ -1,14 +1,6 @@
 ---
 name: ship
-description: >-
-  Audit, sync, merge, verify, prune, and push parallel Git worktrees into main.
-  Use when the user invokes /ship or asks to wrap up, merge all finished
-  worktrees into main, reconcile parallel agent branches, clean up worktrees,
-  or ship to the remote repository. Detects uncommitted work, stuck Git states,
-  detached HEADs, squash-equivalents, cross-worktree semantic overlaps ("ghost
-  conflicts"), lockfile conflicts, and cascade conflicts via git wt-sync; pushes
-  to remote by default unless the user asks for local-only / no-push sync or no
-  remote exists.
+description: Audit, sync, merge, verify, prune, and push parallel Git worktrees into main via git wt-sync. Trigger on /ship, merging worktrees, or cleaning up finished branches.
 ---
 
 # Ship: End-to-End Worktree Reconciliation, Verification & Push (`/ship`)
@@ -137,12 +129,13 @@ Re-run `~/.agents/skills/ship/scripts/git-wt-sync` for a fresh merge plan, then 
    - Typecheck & lint (`pnpm typecheck && pnpm lint`, `cargo check`, `ruff check` / `mypy`).
    - Test & build (`pnpm test`, `npm test`, `cargo test`, `pytest`, `go test ./...`).
    - If integration regressions surface, fix and commit cleanly on `main` and re-verify until green. Stop and ask if product intent is ambiguous.
-2. **Review orphan local branches**: if `git wt-sync` reported `📌 Unmerged local branches (no active worktree)` not belonging to the finished cohort, confirm with the user before merging or deleting them.
-3. **Prune merged secondary worktrees & local branches**:
+2. **Whole-Branch Auto-Review Gate (Pre-Push):** If the integrated diff since `origin/main` (or the pre-ship `main` SHA) touches **3+ code files** or any **high-risk surface** (auth, concurrency, schemas/migrations, shared contracts) and that exact diff has not already been reviewed, run the `review` skill before pruning or pushing (two-pass Flash bug hunt + parallel Flash spec check with coordinator re-grade; direct `pro` reviewer for high-risk diffs). Fix verified `Critical`/`Important` findings on `main` and re-run verification before Step 6. Skip for 1–2 file or docs/config-only changes.
+3. **Review orphan local branches**: if `git wt-sync` reported `📌 Unmerged local branches (no active worktree)` not belonging to the finished cohort, confirm with the user before merging or deleting them.
+4. **Prune merged secondary worktrees & local branches**:
    ```bash
    ~/.agents/skills/ship/scripts/git-wt-sync --prune-merged
    ```
-4. **Sanity check `main`**: run `git status --short` and `git diff --check` to confirm `main` is clean and conflict-marker-free.
+5. **Sanity check `main`**: run `git status --short` and `git diff --check` to confirm `main` is clean and conflict-marker-free.
 
 ---
 

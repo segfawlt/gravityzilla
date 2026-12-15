@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -45,13 +46,18 @@ AGY_HISTORY_PATH = HOME / ".gemini" / "antigravity-cli" / "history.jsonl"
 CLI_LOG_PATH = HOME / ".gemini" / "antigravity-cli" / "cli.log"
 AGY_SKILLS_JSON = HOME / ".gemini" / "config" / "skills.json"
 PI_SESSIONS_DIR = HOME / ".pi" / "agent" / "sessions"
-COMPOUND_BIN = Path(shutil.which("agy-compound") or (HOME / ".local" / "bin" / "agy-compound"))
 
 INTERNAL_MARKER = "[AGY_INTERNAL_WORKER]"
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-DEFAULT_MODEL = "gemini-3.8-flash-low"
+DEFAULT_MODEL = "gemini-4-hydrogen-low"
 SYNC_COOLDOWN_SEC = 1200  # 20 minutes between automatic background checks
 MIN_IDLE_SEC = 1800       # Only distill transcripts idle >= 30 minutes (unless --force)
+MAX_MEMORY_MD_BYTES = 8192
+MAX_RAW_MEMORIES_BYTES = 65536
+
+
+class LLMAuthQuotaError(RuntimeError):
+    """Raised when LLM CLI calls fail due to auth, OAuth, or quota errors."""
 
 SECRET_PATTERNS = [
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-[REDACTED]"),
@@ -89,8 +95,12 @@ STAGE2_SCHEMA = {
                 "required": ["name", "description", "content"],
             },
         },
+        "retire_skills": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
     },
-    "required": ["memory_summary", "memory_md", "skills"],
+    "required": ["memory_summary", "memory_md", "skills", "retire_skills"],
 }
 
 
@@ -137,13 +147,45 @@ def save_state(state: dict[str, Any]) -> None:
     tmp.replace(STATE_PATH)
 
 
+_DELETED_DOT_WT_RE = re.compile(r"^(.*?)/\.worktrees/[^/]+(?:/.*)?$")
+_DELETED_AGY_WT_RE = re.compile(r"^(.*?)/\.gemini/antigravity(?:-cli)?/worktrees/[^/]+(?:/([^/]+))?(?:/.*)?$")
+
+
+def _normalize_deleted_worktree_path(p: Path) -> Path:
+    s = str(p).replace("\\", "/")
+    m_dot = _DELETED_DOT_WT_RE.match(s)
+    if m_dot:
+        return Path(m_dot.group(1) or "/")
+    m_agy = _DELETED_AGY_WT_RE.match(s)
+    if m_agy:
+        prefix = Path(m_agy.group(1) or "/")
+        if (prefix / ".git").exists():
+            return prefix
+        sub_name = (m_agy.group(2) or "").strip()
+        if sub_name:
+            for base in (HOME / "Projects", HOME / "Projects" / "SideProject", prefix):
+                cand = base / sub_name
+                if (cand / ".git").exists():
+                    return cand
+        if prefix.name == ".gemini":
+            return prefix.parent
+        return prefix
+    return p
+
+
 def resolve_workspace_root(raw_path: str | Path) -> Path:
     p = Path(raw_path).expanduser()
     try:
         p = p.resolve()
     except Exception:
         p = Path(os.path.abspath(str(p)))
+    if not p.exists():
+        p = _normalize_deleted_worktree_path(p)
     check_dir = p if p.is_dir() else p.parent
+    if not check_dir.exists():
+        norm_chk = _normalize_deleted_worktree_path(check_dir)
+        if norm_chk != check_dir:
+            check_dir = norm_chk
     if check_dir.exists():
         try:
             proc = subprocess.run(
@@ -167,11 +209,25 @@ def cwd_to_slug(cwd: str | Path) -> str:
     return f"--{cleaned}--" if cleaned else "--root--"
 
 
-def save_workspace_meta(ws_dir: Path, repo_dir: Path) -> None:
+def load_workspace_meta(ws_dir: Path) -> dict[str, Any]:
+    meta_path = ws_dir / "workspace.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_workspace_meta(ws_dir: Path, repo_dir: Path, extra: dict[str, Any] | None = None) -> None:
     try:
         ws_dir.mkdir(parents=True, exist_ok=True)
         meta_path = ws_dir / "workspace.json"
-        payload = {"workspace_path": str(repo_dir)}
+        payload = load_workspace_meta(ws_dir)
+        payload["workspace_path"] = str(repo_dir)
+        if extra:
+            payload.update(extra)
         tmp = meta_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(meta_path)
@@ -228,13 +284,10 @@ def resolve_repo_for_slug(slug: str, conn: sqlite3.Connection | None = None) -> 
 
 def should_auto_track_workspace(cwd: str | Path) -> bool:
     root = resolve_workspace_root(cwd)
-    slug = cwd_to_slug(root)
-    if (MEM_ROOT / slug).is_dir():
-        return True
     s = str(root)
-    if s in ("/", "/tmp", "/var/tmp", str(HOME)):
-        return False
     if s.startswith("/tmp/") or s.startswith("/var/tmp/"):
+        return False
+    if root in (Path("/"), Path("/tmp"), Path("/var/tmp"), HOME, HOME / "Projects", HOME / ".gemini", HOME / ".agents") and not (root / ".git").exists():
         return False
     return True
 
@@ -500,22 +553,118 @@ def _discover_new_worker_cids(
     return found
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
+    val = 0
+    shift = 0
+    n = len(buf)
+    for _ in range(10):
+        if pos >= n:
+            return None
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return None
+
+
+def _prune_proto_summary_map(pb_path: Path, target_cids: set[str]) -> int:
+    """Losslessly drop map entries keyed by UUID in target_cids from a summaries protobuf file."""
+    if not target_cids or not pb_path.is_file():
+        return 0
+    try:
+        st = pb_path.stat()
+        data = pb_path.read_bytes()
+    except OSError:
+        return 0
+    if not data:
+        return 0
+
+    target_bytes = {c.encode("ascii") for c in target_cids if UUID_RE.match(c)}
+    if not target_bytes:
+        return 0
+
+    kept: list[bytes] = []
+    removed = 0
+    pos = 0
+    n = len(data)
+    while pos < n:
+        tag_res = _read_varint(data, pos)
+        if tag_res is None:
+            return 0
+        tag, next_pos = tag_res
+        wire_type = tag & 0x7
+        if wire_type == 0:
+            val_res = _read_varint(data, next_pos)
+            if val_res is None:
+                return 0
+            _, end_pos = val_res
+        elif wire_type == 1:
+            end_pos = next_pos + 8
+        elif wire_type == 5:
+            end_pos = next_pos + 4
+        elif wire_type == 2:
+            len_res = _read_varint(data, next_pos)
+            if len_res is None:
+                return 0
+            length, val_start = len_res
+            end_pos = val_start + length
+        else:
+            return 0
+
+        if end_pos > n:
+            return 0
+
+        drop = False
+        if wire_type == 2 and tag == 0x0A:
+            body = data[val_start:end_pos]
+            if len(body) >= 38 and body[:2] == b"\x0a\x24" and bytes(body[2:38]) in target_bytes:
+                drop = True
+
+        if drop:
+            removed += 1
+        else:
+            kept.append(data[pos:end_pos])
+        pos = end_pos
+
+    if pos != n or removed == 0:
+        return 0
+
+    tmp = pb_path.with_suffix(pb_path.suffix + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_bytes(b"".join(kept))
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, st.st_mode & 0o777)
+        tmp.replace(pb_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return 0
+    return removed
+
+
 def purge_ephemeral_conversations(
     cids: set[str],
     gemini_root: Path = HOME / ".gemini",
     products: tuple[str, ...] = AGY_PRODUCTS,
 ) -> int:
-    """Remove all brain, conversation SQLite/protobuf, presence, and summary index rows for given UUIDs."""
+    """Remove all brain, conversation SQLite/protobuf, annotation, presence, and summary index rows for given UUIDs."""
     valid = sorted(str(c) for c in cids if UUID_RE.match(str(c)))
     if not valid:
         return 0
+    valid_set = set(valid)
     for prod in products:
         pdir = gemini_root / prod
+        for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
+            _prune_proto_summary_map(pdir / pb_name, valid_set)
         for ccid in valid:
             shutil.rmtree(pdir / "brain" / ccid, ignore_errors=True)
             for ext in (".pb", ".db", ".db-wal", ".db-shm"):
                 with contextlib.suppress(OSError):
                     (pdir / "conversations" / f"{ccid}{ext}").unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                (pdir / "annotations" / f"{ccid}.pbtxt").unlink(missing_ok=True)
             with contextlib.suppress(OSError):
                 (pdir / "presence" / f"{ccid}.lock").unlink(missing_ok=True)
         sum_db = pdir / "conversation_summaries.db"
@@ -539,6 +688,84 @@ def purge_ephemeral_conversations(
                         )
                     sconn.commit()
     return len(valid)
+
+
+_AUTH_QUOTA_ERR_RE = re.compile(
+    r"(?i)(?:\b(?:401|403|429)\b|unauthenticated|unauthorized|invalid_grant|oauth|token\s+expired|quota|rate\s*limit|resource_exhausted|login\s+required|invalid\s+credentials)"
+)
+
+
+def compact_memory_md_text(text: str, max_bytes: int = MAX_MEMORY_MD_BYTES) -> str:
+    """Compact MEMORY.md cleanly to <= max_bytes on line/section boundaries."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    out = raw + "\n"
+    if len(out.encode("utf-8")) <= max_bytes:
+        return out
+
+    note = "\n<!-- compacted to <= 8 KB -->\n"
+    budget = max_bytes - len(note.encode("utf-8"))
+    if budget <= 128:
+        encoded = out.encode("utf-8")[:max_bytes]
+        return encoded.decode("utf-8", errors="ignore").rstrip() + "\n"
+
+    kept: list[str] = []
+    used = 0
+    for line in raw.splitlines():
+        line_b = (line + "\n").encode("utf-8")
+        if used + len(line_b) > budget:
+            break
+        kept.append(line)
+        used += len(line_b)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    while kept and kept[-1].lstrip().startswith("#"):
+        kept.pop()
+    res = "\n".join(kept).rstrip() + note
+    while len(res.encode("utf-8")) > max_bytes and kept:
+        kept.pop()
+        res = "\n".join(kept).rstrip() + note
+    return res
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def cap_raw_memories(raw_path: Path, max_bytes: int = MAX_RAW_MEMORIES_BYTES) -> None:
+    """Keep the newest <= max_bytes tail of raw_memories.md, preferring clean section boundaries."""
+    if not raw_path.is_file():
+        return
+    try:
+        size = raw_path.stat().st_size
+    except OSError:
+        return
+    if size <= max_bytes:
+        return
+    try:
+        data = raw_path.read_bytes()
+    except OSError:
+        return
+    if len(data) <= max_bytes:
+        return
+    tail_text = data[-max_bytes:].decode("utf-8", errors="ignore")
+    sec_pos = tail_text.find("\n## ")
+    if sec_pos >= 0:
+        trimmed = tail_text[sec_pos + 1 :]
+    else:
+        nl_pos = tail_text.find("\n")
+        trimmed = tail_text[nl_pos + 1 :] if nl_pos >= 0 else tail_text
+    cleaned = trimmed.lstrip("\n")
+    _atomic_write_text(raw_path, (cleaned.rstrip() + "\n") if cleaned.strip() else "")
 
 
 def call_llm_json(prompt_text: str, schema: dict[str, Any], model: str, timeout: int = 90) -> dict[str, Any] | None:
@@ -580,11 +807,17 @@ def call_llm_json(prompt_text: str, schema: dict[str, Any], model: str, timeout:
             timeout=timeout,
         )
         if proc.returncode != 0:
-            log_event(f"[LLM-ERR] model={model} rc={proc.returncode} stderr={(proc.stderr or '').strip()[:200]}")
+            err_msg = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()
+            log_event(f"[LLM-ERR] model={model} rc={proc.returncode} stderr={err_msg[:200]}")
+            if _AUTH_QUOTA_ERR_RE.search(err_msg):
+                raise LLMAuthQuotaError(err_msg[:200] or f"rc={proc.returncode}")
             return None
         out = proc.stdout.strip()
         if not out:
+            err_msg = (proc.stderr or "").strip()
             log_event(f"[LLM-ERR] model={model} empty stdout")
+            if err_msg and _AUTH_QUOTA_ERR_RE.search(err_msg):
+                raise LLMAuthQuotaError(err_msg[:200])
             return None
         envelope = json.loads(out)
         ephemeral_cid = str(envelope.get("conversation_id") or envelope.get("session_id") or "")
@@ -594,6 +827,8 @@ def call_llm_json(prompt_text: str, schema: dict[str, Any], model: str, timeout:
         if resp_text:
             return json.loads(resp_text)
         return None
+    except LLMAuthQuotaError:
+        raise
     except Exception as exc:
         log_event(f"[LLM-ERR] model={model} err={exc!r}")
         return None
@@ -605,30 +840,76 @@ def call_llm_json(prompt_text: str, schema: dict[str, Any], model: str, timeout:
             purge_ephemeral_conversations(cleaned)
 
 
-def load_history_workspace_map(conn: sqlite3.Connection) -> dict[str, str]:
+def _parse_workspace_uris(raw_val: str) -> list[str]:
+    raw = (raw_val or "").strip()
+    if not raw:
+        return []
+    candidates: list[str] = []
+    if raw.startswith("["):
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                candidates = [str(x).strip() for x in loaded if x]
+        except Exception:
+            candidates = []
+    else:
+        candidates = [raw]
+    paths: list[str] = []
+    for item in candidates:
+        if item.startswith("file://"):
+            parsed = urllib.parse.urlparse(item)
+            decoded = urllib.parse.unquote(parsed.path or "")
+            if decoded:
+                paths.append(decoded)
+        elif item:
+            paths.append(item)
+    return paths
+
+
+def load_history_workspace_map(
+    conn: sqlite3.Connection,
+    gemini_root: Path | None = None,
+    products: tuple[str, ...] = AGY_PRODUCTS,
+) -> dict[str, str]:
+    g_root = gemini_root or (HOME / ".gemini")
     mapping: dict[str, str] = {}
     for cid, wpath in conn.execute("SELECT conversation_id, workspace_path FROM session_workspaces"):
         mapping[cid] = wpath
-    for prod in AGY_PRODUCTS:
-        hpath = HOME / ".gemini" / prod / "history.jsonl"
-        if not hpath.is_file():
-            continue
-        try:
-            with hpath.open("r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                        cid = obj.get("conversationId")
-                        ws = obj.get("workspace")
-                        if cid and ws and cid not in mapping:
-                            mapping[cid] = ws
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+    for prod in products:
+        hpath = g_root / prod / "history.jsonl"
+        if hpath.is_file():
+            try:
+                with hpath.open("r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            cid = obj.get("conversationId")
+                            ws = obj.get("workspace")
+                            if cid and ws and cid not in mapping:
+                                mapping[cid] = ws
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+        sum_db = g_root / prod / "conversation_summaries.db"
+        if sum_db.is_file():
+            with contextlib.suppress(Exception):
+                with contextlib.closing(sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)) as sconn:
+                    for cid_val, raw_uris in sconn.execute(
+                        "SELECT conversation_id, workspace_uris FROM conversation_summaries WHERE workspace_uris != ''"
+                    ):
+                        cstr = str(cid_val or "").strip()
+                        if not cstr or cstr in mapping:
+                            continue
+                        paths = _parse_workspace_uris(str(raw_uris or ""))
+                        if not paths:
+                            continue
+                        primary = pick_primary_workspace(paths)
+                        if primary is not None and should_auto_track_workspace(primary):
+                            mapping[cstr] = str(primary)
     return mapping
 
 
@@ -725,6 +1006,168 @@ def extract_pi_transcript_digest(spath: Path, max_chars: int = 28000) -> tuple[s
     return cwd, joined
 
 
+MUTATING_FILE_TOOLS = frozenset({
+    "edit_file",
+    "write_file",
+    "Edit",
+    "Write",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+})
+DELEGATION_TOOLS = frozenset({"invoke_subagent", "swarm", "run_workflow"})
+SHIP_OR_DELEG_CMD_RE = re.compile(
+    r"\b(?:git\s+(?:commit|push|merge|rebase|cherry-pick|apply)\b|wt-sync\b|gh\s+pr\b|claude\s+-p\b|opencode\s+run\b)"
+)
+MEMORY_INTENT_RE = re.compile(r"(?:/memory\b|\bremember\b|\bagent-memory\s+remember\b)", re.IGNORECASE)
+INTERNAL_CONTINUATION_PREFIXES = (
+    "<watchdog>",
+    "<compound-check>",
+    "<verify-before-completion>",
+    "[plan review due]",
+    "Continue working.",
+)
+
+
+def _strip_metadata_for_intent(content: str) -> str:
+    m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, flags=re.S)
+    if m:
+        return m.group(1)
+    return re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", content, flags=re.S)
+
+
+def _load_full_agy_steps(tpath: Path) -> dict[int, dict[str, Any]]:
+    full_path = tpath.with_name("transcript_full.jsonl")
+    if not full_path.is_file() or tpath.name == "transcript_full.jsonl":
+        return {}
+    mapping: dict[int, dict[str, Any]] = {}
+    with contextlib.suppress(Exception):
+        for raw in full_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            with contextlib.suppress(Exception):
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
+                    mapping[obj["step_index"]] = obj
+    return mapping
+
+
+def classify_agy_transcript_activity(tpath: Path) -> dict[str, Any]:
+    """Classify edit, delegation/ship, memory-intent, and user-turn count for an agy transcript."""
+    info: dict[str, Any] = {
+        "user_turns": 0,
+        "has_edits": False,
+        "has_delegation_or_ship": False,
+        "has_memory_intent": False,
+    }
+    try:
+        lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return info
+
+    entries: list[dict[str, Any]] = []
+    has_truncated_calls = False
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        with contextlib.suppress(Exception):
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                if "tool_calls" in (obj.get("truncated_fields") or []):
+                    has_truncated_calls = True
+                entries.append(obj)
+
+    full_lookup = _load_full_agy_steps(tpath) if has_truncated_calls else {}
+    for entry in entries:
+        if "tool_calls" in (entry.get("truncated_fields") or []) and isinstance(entry.get("step_index"), int):
+            entry = full_lookup.get(entry["step_index"], entry)
+        etype = entry.get("type")
+        if etype == "USER_INPUT":
+            content = str(entry.get("content") or "")
+            if content.strip() and not any(p in content[:240] for p in INTERNAL_CONTINUATION_PREFIXES):
+                info["user_turns"] += 1
+                if MEMORY_INTENT_RE.search(_strip_metadata_for_intent(content)):
+                    info["has_memory_intent"] = True
+        for tc in entry.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "")
+            if tname in MUTATING_FILE_TOOLS:
+                info["has_edits"] = True
+            elif tname in DELEGATION_TOOLS:
+                info["has_delegation_or_ship"] = True
+            elif tname == "run_command":
+                args_str = str(tc.get("args") or tc.get("arguments") or "")
+                if SHIP_OR_DELEG_CMD_RE.search(args_str):
+                    info["has_delegation_or_ship"] = True
+                if "agent-memory remember" in args_str:
+                    info["has_memory_intent"] = True
+    return info
+
+
+def classify_pi_transcript_activity(spath: Path) -> dict[str, Any]:
+    """Classify edit, delegation/ship, memory-intent, and user-turn count for a Pi session."""
+    info: dict[str, Any] = {
+        "user_turns": 0,
+        "has_edits": False,
+        "has_delegation_or_ship": False,
+        "has_memory_intent": False,
+    }
+    try:
+        lines = spath.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return info
+
+    pi_edit_tools = MUTATING_FILE_TOOLS | {"edit", "write"}
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        with contextlib.suppress(Exception):
+            obj = json.loads(raw)
+            if not isinstance(obj, dict) or obj.get("type") != "message":
+                continue
+            msg = obj.get("message") or {}
+            role = msg.get("role")
+            content = msg.get("content")
+            if role == "user":
+                text = content if isinstance(content, str) else " ".join(
+                    str(p.get("text", "")) for p in (content or []) if isinstance(p, dict) and p.get("type") == "text"
+                )
+                if text.strip():
+                    info["user_turns"] += 1
+                    if MEMORY_INTENT_RE.search(text):
+                        info["has_memory_intent"] = True
+            elif role == "assistant" and isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "toolCall":
+                        continue
+                    tname = str(part.get("name") or "")
+                    if tname in pi_edit_tools:
+                        info["has_edits"] = True
+                    elif tname in DELEGATION_TOOLS:
+                        info["has_delegation_or_ship"] = True
+                    elif tname in ("bash", "run_command"):
+                        args_str = str(part.get("arguments") or "")
+                        if SHIP_OR_DELEG_CMD_RE.search(args_str):
+                            info["has_delegation_or_ship"] = True
+                        if "agent-memory remember" in args_str:
+                            info["has_memory_intent"] = True
+    return info
+
+
+def should_skip_trivial_qa(activity: dict[str, Any]) -> bool:
+    """Return True for single-turn pure read-only Q&A with no edits, delegation/ship, or memory intent."""
+    return (
+        not activity.get("has_edits")
+        and not activity.get("has_delegation_or_ship")
+        and not activity.get("has_memory_intent")
+        and int(activity.get("user_turns") or 0) <= 1
+    )
+
+
 def run_stage1(
     thread_id: str,
     digest: str,
@@ -747,13 +1190,81 @@ Return strict JSON matching the schema.
 Distill ONLY reusable, durable engineering knowledge from this completed session:
 - Concrete architecture facts, invariants, resolved bug root-causes, durable pitfalls, verified commands, or user workflow decisions.{sha_rule}{layer_rule}
 - NEVER include transient chatter, greetings, or speculative guesses that were disproved.
-- If the session contains NO durable reusable repository signal (e.g. trivial Q&A or aborted chat), return empty strings for rollout_summary and raw_memory and null for rollout_slug.
+- Return empty strings for rollout_summary and raw_memory (and null for rollout_slug) if the session contains NO net-new durable signal — including when it ONLY (a) explained existing code/docs already readable in repository files, (b) brainstormed unchosen hypothetical features/ports, or (c) ran routine status/log checks without establishing a new architecture decision, external credential/env setup, verified workaround, or user workflow preference.
 
 Session ID: {thread_id}
 Transcript digest:
 {digest}
 """
     return call_llm_json(prompt, STAGE1_SCHEMA, model=model, timeout=90)
+
+
+_SENSITIVE_DIFF_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".git-credentials", "downloads"})
+_SENSITIVE_DIFF_EXTS = (".pem", ".key", ".p12", ".jks")
+
+
+def _is_safe_diff_path(rel_path: str) -> bool:
+    norm = (rel_path or "").replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return False
+    lower = norm.lower()
+    if ".config/gcloud" in lower:
+        return False
+    parts = [p for p in lower.split("/") if p]
+    if any(p in _SENSITIVE_DIFF_SEGMENTS for p in parts):
+        return False
+    base = parts[-1] if parts else ""
+    if base.startswith(".env") or "credentials" in base or base.endswith(_SENSITIVE_DIFF_EXTS):
+        return False
+    return True
+
+
+def _build_drift_context(ws_dir: Path, repo_dir: Path, head_sha: str) -> tuple[str, int]:
+    drift_items = check_memory_drift(ws_dir, repo_dir)
+    actionable = [d for d in drift_items if d.get("status") in ("drifted", "missing_sha", "stale")]
+    if not actionable:
+        return "", 0
+
+    sections: list[str] = []
+    total_chars = 0
+    total_budget = 6000
+    for item in actionable:
+        status = str(item.get("status") or "").upper()
+        v_sha = str(item.get("sha") or "").strip()
+        line = str(item.get("line") or "").strip()
+        msg = str(item.get("msg") or "").strip()
+        block_lines = [f"- [{status}] {msg}", f"  Note: {line}"]
+        if item.get("status") == "drifted" and item.get("files"):
+            for rel in list(item["files"])[:4]:
+                exists_tag = "[EXISTS]" if (repo_dir / rel).exists() else "[DELETED]"
+                block_lines.append(f"  File `{rel}` {exists_tag}")
+                if _is_safe_diff_path(rel) and v_sha and total_chars < total_budget:
+                    try:
+                        proc = subprocess.run(
+                            ["git", "-C", str(repo_dir), "diff", "--unified=2", f"{v_sha}..HEAD", "--", rel],
+                            capture_output=True,
+                            text=True,
+                            timeout=1.5,
+                            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                        )
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            excerpt = redact_secrets(proc.stdout.strip())[:1200]
+                            remaining = total_budget - total_chars
+                            if remaining > 120:
+                                excerpt = excerpt[:remaining]
+                                total_chars += len(excerpt)
+                                block_lines.append(f"  Diff excerpt ({v_sha}..{head_sha}):\n```diff\n{excerpt}\n```")
+                    except Exception:
+                        pass
+        else:
+            cleaned_line = URL_STRIP_RE.sub("", line)
+            for g1, g2 in FILE_PATH_RE.findall(cleaned_line):
+                cand = (g1 or g2 or "").strip().strip("./")
+                if cand and not cand.startswith("-") and ".." not in cand:
+                    tag = "[EXISTS]" if (repo_dir / cand).exists() else "[MISSING]"
+                    block_lines.append(f"  Path `{cand}` {tag}")
+        sections.append("\n".join(block_lines))
+    return "\n\n".join(sections), len(actionable)
 
 
 def run_stage2(ws_dir: Path, model: str, repo_dir: Path | None = None) -> bool:
@@ -783,13 +1294,27 @@ def run_stage2(ws_dir: Path, model: str, repo_dir: Path | None = None) -> bool:
     head_sha = get_git_head_sha(resolved_repo) if resolved_repo else None
     has_learnings_dir = bool(resolved_repo and (resolved_repo / "docs" / "learnings" / "README.md").is_file())
     sha_instruction = (
-        f"Whenever recording or newly re-verifying a technical fact about code structure, files, or invariants, cite the repo-relative file path in backticks and stamp `(verified: {head_sha})` (preserve an older `(verified: <sha>)` from PRIOR MEMORY.md if that claim was not re-verified in recent rollouts)."
+        f"Whenever recording or newly re-verifying a technical fact about code structure, files, or invariants, cite the repo-relative file path in backticks and stamp `(verified: {head_sha})` (preserve an older `(verified: <sha>)` from PRIOR MEMORY.md if that claim was not re-verified in recent rollouts and is NOT in the DRIFT & STALENESS REPORT)."
         if head_sha
         else "Preserve any existing `(verified: <sha>)` stamps on prior claims."
     )
     learnings_dedup = (
-        " Keep `MEMORY.md` concise (target <= 120 lines) as an architectural and operational handbook (topology, module contracts, credentials/env, verification/deploy commands, and user workflow rules). Because this repository maintains `docs/learnings/README.md`, prune narrow single-bug postmortems that are already covered by `docs/learnings/`."
+        " Keep `MEMORY.md` concise (<= 8 KB, target <= 120 lines) as an architectural and operational handbook (topology, module contracts, credentials/env, verification/deploy commands, and user workflow rules). Because this repository maintains `docs/learnings/README.md`, prune narrow single-bug postmortems that are already covered by `docs/learnings/`."
         if has_learnings_dir
+        else ""
+    )
+
+    drift_context = ""
+    drift_rule = ""
+    if resolved_repo and head_sha:
+        drift_context, drift_count = _build_drift_context(ws_dir, resolved_repo, head_sha)
+        if drift_count > 0:
+            drift_rule = (
+                f"\n4. Drift resolution: Every item in DRIFT & STALENESS REPORT MUST either be updated to match the current diff/file state and re-stamped `(verified: {head_sha})`, or removed from both `memory_md` and `memory_summary` if the referenced file/behavior was deleted or invalidated. Do NOT carry forward an outdated `(verified: <old_sha>)` stamp listed in DRIFT & STALENESS REPORT."
+            )
+    drift_section = (
+        f"\n=== DRIFT & STALENESS REPORT (MUST RESOLVE) ===\n{drift_context}\n"
+        if drift_context
         else ""
     )
 
@@ -798,7 +1323,7 @@ Consolidate the prior MEMORY.md with new Stage-1 raw memories and rollout summar
 Rules:
 1. `memory_summary`: A single dense paragraph (180-320 words max) summarizing canonical repo architecture, operating rules, shipped capabilities, and top active pitfalls. Injected at SessionStart.
 2. `memory_md`: Clean, deduplicated, well-structured Markdown handbook (`MEMORY.md`). Preserve high-value prior sections (architecture, user operating rules, durable implementation pitfalls, workflow hygiene). Prune outdated/superseded claims when newer rollouts resolved them. Treat current repo state as authoritative. {sha_instruction}{learnings_dedup}
-3. `skills`: Preserve valuable existing domain `SKILL.md` playbooks (with valid YAML frontmatter `name` and `description`) and add a new skill ONLY when a distinct, multi-step domain workflow is clearly established.
+3. `skills` & `retire_skills`: Preserve valuable existing domain `SKILL.md` playbooks (with valid YAML frontmatter `name` and `description`) and add a new skill ONLY when a distinct, multi-step domain workflow is clearly established. Populate `retire_skills` with directory names of any existing skills whose workflow or referenced files were removed or superseded (`[]` when none should be retired).{drift_rule}
 
 === PRIOR MEMORY.md ===
 {prior_memory[:28000]}
@@ -811,7 +1336,7 @@ Rules:
 
 === RECENT RAW MEMORIES ===
 {recent_raw}
-"""
+{drift_section}"""
     res = call_llm_json(prompt, STAGE2_SCHEMA, model=model, timeout=150)
     if not res:
         return False
@@ -821,9 +1346,11 @@ Rules:
         return False
 
     ws_dir.mkdir(parents=True, exist_ok=True)
-    mem_md_path.write_text(mem_md + "\n", encoding="utf-8")
-    sum_md_path.write_text(mem_sum + "\n", encoding="utf-8")
+    _atomic_write_text(mem_md_path, compact_memory_md_text(mem_md))
+    _atomic_write_text(sum_md_path, mem_sum + "\n")
+    cap_raw_memories(raw_path)
 
+    written_skills: set[str] = set()
     skills = res.get("skills")
     if isinstance(skills, list) and skills:
         sdir.mkdir(parents=True, exist_ok=True)
@@ -841,7 +1368,60 @@ Rules:
                 target = sdir / safe_name
                 target.mkdir(parents=True, exist_ok=True)
                 (target / "SKILL.md").write_text(content + "\n", encoding="utf-8")
+                written_skills.add(safe_name)
+
+    retire_skills = res.get("retire_skills")
+    if isinstance(retire_skills, list) and sdir.is_dir():
+        for item in retire_skills:
+            safe_retire = re.sub(r"[^a-z0-9-]+", "-", str(item).strip().lower()).strip("-")
+            if safe_retire and safe_retire not in written_skills:
+                target = sdir / safe_retire
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                    log_event(f"[SKILL-RETIRE] slug={ws_dir.name} skill={safe_retire}")
+
+    if resolved_repo and head_sha:
+        save_workspace_meta(ws_dir, resolved_repo, {"last_drift_sync_sha": head_sha})
     return True
+
+
+def _remove_prior_thread_artifacts(ws_dir: Path, tid: str, prev_rollout_file: str | None = None) -> int:
+    """Remove previous rollout summary and raw_memories block when a resumed thread is re-distilled."""
+    removed = 0
+    rdir = ws_dir / "rollout_summaries"
+    if prev_rollout_file:
+        prev_path = Path(prev_rollout_file)
+        with contextlib.suppress(Exception):
+            if prev_path.is_file() and prev_path.resolve().is_relative_to(ws_dir.resolve()):
+                prev_path.unlink(missing_ok=True)
+                removed += 1
+
+    short_id = tid.split(":", 1)[-1][:8]
+    if rdir.is_dir():
+        for rf in list(rdir.glob("*.md")):
+            matched = len(short_id) == 8 and f"_{short_id}_" in rf.name
+            if not matched:
+                with contextlib.suppress(OSError):
+                    first_line = rf.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                    matched = f"({tid})" in first_line
+            if matched:
+                with contextlib.suppress(OSError):
+                    rf.unlink(missing_ok=True)
+                    removed += 1
+
+    raw_path = ws_dir / "raw_memories.md"
+    if raw_path.is_file():
+        with contextlib.suppress(OSError):
+            raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
+            pattern = re.compile(
+                rf"\n*## [^\n]*\({re.escape(tid)}(?:\s|—|\)).*?(?=\n## |\Z)",
+                re.DOTALL,
+            )
+            updated, n_subs = pattern.subn("", raw_text)
+            if n_subs > 0:
+                cleaned = updated.lstrip("\n")
+                raw_path.write_text((cleaned.rstrip() + "\n") if cleaned.strip() else "", encoding="utf-8")
+    return removed
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -858,23 +1438,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
             print("Another agent-memory sync is already running.")
         return 0
 
+    conn: sqlite3.Connection | None = None
     try:
         conn = open_db()
-        with contextlib.suppress(Exception):
-            reapable_stubs, _ = _find_reapable_zero_step_stubs(min_age_sec=600.0)
-            if reapable_stubs:
-                purged_stubs = purge_ephemeral_conversations(reapable_stubs)
-                if purged_stubs:
-                    log_event(f"[REAP-STUBS] purged={purged_stubs}")
         now = dt.datetime.now(dt.timezone.utc).timestamp()
         min_idle = 0 if args.force else MIN_IDLE_SEC
         target_slug = cwd_to_slug(args.cwd) if args.cwd else None
         ws_map = load_history_workspace_map(conn)
 
-        candidates: list[tuple[str, str, str, float, Path]] = []
+        candidates: list[tuple[str, str, str, float, Path, str | None]] = []
 
         # 1. Scan Antigravity transcripts across CLI, Desktop, and IDE
-        seen_agy_cids: dict[str, tuple[str, str, str, float, Path]] = {}
+        seen_agy_cids: dict[str, tuple[str, str, str, float, Path, str | None]] = {}
         for brain_dir in _iter_agy_brain_dirs():
             for tfile in glob.glob(str(brain_dir / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
                 tp = Path(tfile)
@@ -882,25 +1457,34 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 mtime = tp.stat().st_mtime
                 if now - mtime < min_idle:
                     continue
+                tid = f"agy:{cid}"
+                row = conn.execute(
+                    "SELECT mtime, rollout_file FROM processed_threads WHERE thread_id = ?",
+                    (tid,),
+                ).fetchone()
+                if row and mtime - float(row[0]) < 60:
+                    continue
                 ws_path = ws_map.get(cid)
                 if not ws_path or not should_auto_track_workspace(ws_path):
+                    if not target_slug:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO processed_threads VALUES (?, 'agy', '', ?, 'untracked', 1, NULL, ?)",
+                            (tid, mtime, dt.datetime.now(dt.timezone.utc).isoformat()),
+                        )
                     continue
                 slug = cwd_to_slug(ws_path)
                 if target_slug and slug != target_slug:
                     continue
-                row = conn.execute("SELECT mtime FROM processed_threads WHERE thread_id = ?", (f"agy:{cid}",)).fetchone()
                 # Skip historical threads older than 3 days on initial bootstrap unless --force
                 if row is None and not args.force and (now - mtime > 3 * 86400):
                     conn.execute(
                         "INSERT OR REPLACE INTO processed_threads VALUES (?, 'agy', ?, ?, 'skipped_old', 1, NULL, ?)",
-                        (f"agy:{cid}", slug, mtime, dt.datetime.now(dt.timezone.utc).isoformat()),
+                        (tid, slug, mtime, dt.datetime.now(dt.timezone.utc).isoformat()),
                     )
-                    continue
-                if row and mtime - float(row[0]) < 60:
                     continue
                 prev = seen_agy_cids.get(cid)
                 if prev is None or mtime > prev[3]:
-                    seen_agy_cids[cid] = (f"agy:{cid}", "agy", slug, mtime, tp)
+                    seen_agy_cids[cid] = (tid, "agy", slug, mtime, tp, str(row[1]) if row and row[1] else None)
         candidates.extend(seen_agy_cids.values())
 
         # 2. Scan Pi transcripts (~/.pi/agent/sessions/**/*.jsonl)
@@ -910,30 +1494,58 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 if now - mtime < min_idle:
                     continue
                 tid = f"pi:{sfile.stem}"
-                row = conn.execute("SELECT mtime FROM processed_threads WHERE thread_id = ?", (tid,)).fetchone()
+                row = conn.execute(
+                    "SELECT mtime, rollout_file FROM processed_threads WHERE thread_id = ?",
+                    (tid,),
+                ).fetchone()
                 if row and mtime - float(row[0]) < 60:
                     continue
                 cwd, _ = extract_pi_transcript_digest(sfile, max_chars=2000)
                 if not cwd or not should_auto_track_workspace(cwd):
+                    if not target_slug:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO processed_threads VALUES (?, 'pi', '', ?, 'untracked', 1, NULL, ?)",
+                            (tid, mtime, dt.datetime.now(dt.timezone.utc).isoformat()),
+                        )
                     continue
                 slug = cwd_to_slug(cwd)
                 if target_slug and slug != target_slug:
                     continue
-                candidates.append((tid, "pi", slug, mtime, sfile))
+                candidates.append((tid, "pi", slug, mtime, sfile, str(row[1]) if row and row[1] else None))
 
         conn.commit()
-        candidates.sort(key=lambda x: x[3], reverse=True)
+        candidates.sort(key=lambda x: x[3])
         candidates = candidates[: args.max_sessions]
 
         dirty_slugs: set[str] = set()
         model = state.get("model") or DEFAULT_MODEL
         processed = 0
+        auth_err_streak = 0
+        batch_aborted = False
 
         if candidates:
             log_event(f"[SYNC-START] candidates={len(candidates)} model={model}")
 
-        for tid, harness, slug, mtime, path in candidates:
+        for tid, harness, slug, mtime, path, prev_rollout_file in candidates:
             repo_for_slug = resolve_repo_for_slug(slug, conn)
+            iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
+            if not args.force:
+                activity = (
+                    classify_agy_transcript_activity(path)
+                    if harness == "agy"
+                    else classify_pi_transcript_activity(path)
+                )
+                if should_skip_trivial_qa(activity):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO processed_threads VALUES (?, ?, ?, ?, 'skipped_trivial_qa', 1, NULL, ?)",
+                        (tid, harness, slug, mtime, iso_now),
+                    )
+                    conn.commit()
+                    log_event(
+                        f"[STAGE1-SKIP-QA] tid={tid} slug={slug} turns={activity.get('user_turns', 0)}"
+                    )
+                    continue
+
             if harness == "agy":
                 digest = extract_agy_transcript_digest(path)
             else:
@@ -941,7 +1553,6 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 if pi_cwd and not repo_for_slug:
                     repo_for_slug = resolve_workspace_root(pi_cwd)
 
-            iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
             if not digest:
                 conn.execute(
                     "INSERT OR REPLACE INTO processed_threads VALUES (?, ?, ?, ?, 'empty', 1, NULL, ?)",
@@ -953,10 +1564,20 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
             stage1_sha = get_git_head_sha(repo_for_slug) if repo_for_slug else None
             has_learnings_dir = bool(repo_for_slug and (repo_for_slug / "docs" / "learnings" / "README.md").is_file())
-            res = run_stage1(tid, digest, model=model, head_sha=stage1_sha, has_learnings_dir=has_learnings_dir)
+            try:
+                res = run_stage1(tid, digest, model=model, head_sha=stage1_sha, has_learnings_dir=has_learnings_dir)
+            except LLMAuthQuotaError as exc:
+                auth_err_streak += 1
+                log_event(f"[STAGE1-AUTH-ERR] tid={tid} streak={auth_err_streak} err={exc}")
+                if auth_err_streak >= 2:
+                    batch_aborted = True
+                    log_event(f"[LLM-CIRCUIT-BREAKER] aborted Stage-1 batch after {auth_err_streak} consecutive auth/quota errors")
+                    break
+                continue
             if res is None:
                 log_event(f"[STAGE1-ERR] tid={tid} slug={slug} model={model}")
                 continue
+            auth_err_streak = 0
             processed += 1
             summary = redact_secrets(str(res.get("rollout_summary", "")).strip())
             raw_mem = redact_secrets(str(res.get("raw_memory", "")).strip())
@@ -974,14 +1595,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
             ws_dir = MEM_ROOT / slug
             rdir = ws_dir / "rollout_summaries"
             rdir.mkdir(parents=True, exist_ok=True)
+            _remove_prior_thread_artifacts(ws_dir, tid, prev_rollout_file)
             date_prefix = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
             short_id = tid.split(":", 1)[-1][:8]
             rfile = rdir / f"{date_prefix}_{short_id}_{rslug}.md"
             rfile.write_text(f"# {rslug} ({tid})\n\n{summary}\n", encoding="utf-8")
 
             if raw_mem:
-                with (ws_dir / "raw_memories.md").open("a", encoding="utf-8") as rf:
+                raw_p = ws_dir / "raw_memories.md"
+                with raw_p.open("a", encoding="utf-8") as rf:
                     rf.write(f"\n\n## {date_prefix} ({tid} — {rslug})\n\n{raw_mem}\n")
+                cap_raw_memories(raw_p)
 
             conn.execute(
                 "INSERT OR REPLACE INTO processed_threads VALUES (?, ?, ?, ?, 'extracted', 0, ?, ?)",
@@ -997,23 +1621,65 @@ def cmd_sync(args: argparse.Namespace) -> int:
             if not target_slug or s == target_slug:
                 dirty_slugs.add(s)
 
+        # Queue workspaces with drifted/stale SHA-verified claims (at most once per HEAD SHA unless --force)
+        if MEM_ROOT.is_dir():
+            for ws_cand in sorted(MEM_ROOT.iterdir()):
+                if not ws_cand.is_dir() or not ws_cand.name.startswith("--"):
+                    continue
+                if target_slug and ws_cand.name != target_slug:
+                    continue
+                if not (ws_cand / "MEMORY.md").is_file() or ws_cand.name in dirty_slugs:
+                    continue
+                repo_cand = resolve_repo_for_slug(ws_cand.name, conn)
+                if not repo_cand:
+                    continue
+                head_sha = get_git_head_sha(repo_cand)
+                if not head_sha:
+                    continue
+                meta = load_workspace_meta(ws_cand)
+                if not args.force and meta.get("last_drift_sync_sha") == head_sha:
+                    continue
+                drift_items = check_memory_drift(ws_cand, repo_cand)
+                if any(d.get("status") in ("drifted", "missing_sha", "stale") for d in drift_items):
+                    dirty_slugs.add(ws_cand.name)
+                    log_event(f"[DRIFT-DIRTY] slug={ws_cand.name} head={head_sha}")
+
         consolidated_count = 0
-        for slug in sorted(dirty_slugs):
-            ws_dir = MEM_ROOT / slug
-            repo_for_slug = resolve_repo_for_slug(slug, conn)
-            if repo_for_slug:
-                save_workspace_meta(ws_dir, repo_for_slug)
-            if run_stage2(ws_dir, model=model, repo_dir=repo_for_slug):
-                conn.execute("UPDATE processed_threads SET consolidated = 1 WHERE workspace_slug = ?", (slug,))
-                conn.commit()
-                reindex_fts(conn, slug)
-                consolidated_count += 1
-                log_event(f"[STAGE2-OK] slug={slug} model={model}")
-            else:
-                log_event(f"[STAGE2-ERR] slug={slug} model={model}")
+        if not batch_aborted:
+            for slug in sorted(dirty_slugs):
+                ws_dir = MEM_ROOT / slug
+                repo_for_slug = resolve_repo_for_slug(slug, conn)
+                if repo_for_slug:
+                    save_workspace_meta(ws_dir, repo_for_slug)
+                try:
+                    s2_ok = run_stage2(ws_dir, model=model, repo_dir=repo_for_slug)
+                except LLMAuthQuotaError as exc:
+                    auth_err_streak += 1
+                    log_event(f"[STAGE2-AUTH-ERR] slug={slug} streak={auth_err_streak} err={exc}")
+                    if auth_err_streak >= 2:
+                        batch_aborted = True
+                        log_event(f"[LLM-CIRCUIT-BREAKER] aborted Stage-2 batch after {auth_err_streak} consecutive auth/quota errors")
+                        break
+                    continue
+                if s2_ok:
+                    auth_err_streak = 0
+                    conn.execute("UPDATE processed_threads SET consolidated = 1 WHERE workspace_slug = ?", (slug,))
+                    conn.commit()
+                    reindex_fts(conn, slug)
+                    consolidated_count += 1
+                    log_event(f"[STAGE2-OK] slug={slug} model={model}")
+                else:
+                    log_event(f"[STAGE2-ERR] slug={slug} model={model}")
 
         if candidates or dirty_slugs:
             log_event(f"[SYNC-DONE] stage1={processed} consolidated={consolidated_count}")
+
+        with contextlib.suppress(Exception):
+            reapable_stubs, _ = _find_reapable_zero_step_stubs(min_age_sec=600.0)
+            if reapable_stubs:
+                purged_stubs = purge_ephemeral_conversations(reapable_stubs)
+                if purged_stubs:
+                    log_event(f"[REAP-STUBS] purged={purged_stubs}")
 
         sync_skills_json()
         state["last_auto_sync"] = now
@@ -1023,6 +1689,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
             print(f"Memory sync complete (model={model}): stage1={processed}, consolidated_workspaces={consolidated_count}")
         return 0
     finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
 
@@ -1138,16 +1807,106 @@ def build_session_start_payload(repo_root: Path, ws_dir: Path, guidance: str) ->
 
 BRAIN_ROOTS = tuple(HOME / ".gemini" / prod / "brain" for prod in AGY_PRODUCTS)
 SUBAGENT_ACTIVE_WINDOW_S = 30
+_SPAWN_TOOL_NAMES = frozenset({"invoke_subagent", "swarm", "run_workflow"})
 
 
-def looks_like_subagent_session(conn: sqlite3.Connection | None, cid: str, repo_root: Path) -> bool:
-    """Heuristic: SessionStart payload has no subagent flag and the transcript does not exist yet.
+def _sibling_is_actively_spawning(log_dir: Path, cid: str, now: float) -> bool:
+    """Return True only when a sibling transcript is actively mid-spawn for a subagent/swarm."""
+    chosen: Path | None = None
+    for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+        cand = log_dir / fname
+        try:
+            st = cand.stat()
+            if now - st.st_mtime <= SUBAGENT_ACTIVE_WINDOW_S:
+                chosen = cand
+                break
+        except OSError:
+            continue
+    if chosen is None:
+        return False
 
-    A sibling conversation in the same workspace that wrote its transcript within the last
-    SUBAGENT_ACTIVE_WINDOW_S seconds is, in practice, the parent that just spawned this child.
-    Injecting a SYSTEM_MESSAGE at step 0 of a subagent displaces the harness's
-    `[antigravity-subagent-route:...]` prompt and the backend rejects the launch with HTTP 409.
-    """
+    try:
+        size = chosen.stat().st_size
+        with chosen.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+            tail_bytes = f.read()
+        raw_lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+
+    steps: list[dict[str, Any]] = []
+    for rl in raw_lines[-60:]:
+        if cid and cid in rl and ("Created the following subagent:" in rl or "subagent_id" in rl):
+            return True
+        if not rl.strip():
+            continue
+        try:
+            obj = json.loads(rl)
+            if isinstance(obj, dict):
+                steps.append(obj)
+        except Exception:
+            continue
+
+    last_planner_idx = -1
+    for i, st in enumerate(steps):
+        if st.get("type") == "PLANNER_RESPONSE":
+            last_planner_idx = i
+    if last_planner_idx < 0:
+        return False
+
+    tcalls = steps[last_planner_idx].get("tool_calls") or []
+    spawn_calls = [tc for tc in tcalls if isinstance(tc, dict) and tc.get("name") in _SPAWN_TOOL_NAMES]
+    if not spawn_calls:
+        return False
+
+    if all(tc.get("name") == "invoke_subagent" for tc in spawn_calls):
+        resolved_count = 0
+        for st in steps[last_planner_idx + 1 :]:
+            content = str(st.get("content") or "")
+            if "Created the following subagent:" in content:
+                resolved_count += 1
+        if resolved_count >= len(spawn_calls):
+            return False
+    return True
+
+
+def looks_like_subagent_session(
+    conn: sqlite3.Connection | None,
+    cid: str,
+    repo_root: Path,
+    payload: dict[str, Any] | None = None,
+    gemini_root: Path | None = None,
+) -> bool:
+    """Detect whether SessionStart belongs to a child subagent/swarm worker."""
+    if payload and (payload.get("parentConversationId") or payload.get("isSubagent")):
+        return True
+
+    brain_roots = (
+        tuple(gemini_root / prod / "brain" for prod in AGY_PRODUCTS)
+        if gemini_root is not None
+        else BRAIN_ROOTS
+    )
+    g_root = gemini_root or (HOME / ".gemini")
+
+    if cid:
+        for broot in brain_roots:
+            if broot.is_dir():
+                with contextlib.suppress(OSError):
+                    if any(broot.glob(f"*/.system_generated/subagents/{cid}.json")):
+                        return True
+        for prod in AGY_PRODUCTS:
+            sum_db = g_root / prod / "conversation_summaries.db"
+            if sum_db.is_file():
+                with contextlib.suppress(Exception):
+                    with contextlib.closing(sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=0.5)) as sconn:
+                        row = sconn.execute(
+                            "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+                            (cid,),
+                        ).fetchone()
+                    if row and str(row[0] or "").strip():
+                        return True
+
     if conn is None:
         return False
     try:
@@ -1158,17 +1917,63 @@ def looks_like_subagent_session(conn: sqlite3.Connection | None, cid: str, repo_
         ).fetchall()
     except Exception:
         return False
+
     for (other,) in rows:
         if not other or other == cid:
             continue
-        for broot in BRAIN_ROOTS:
-            t = broot / other / ".system_generated" / "logs" / "transcript_full.jsonl"
-            try:
-                if now - t.stat().st_mtime <= SUBAGENT_ACTIVE_WINDOW_S:
-                    return True
-            except OSError:
-                continue
+        for broot in brain_roots:
+            log_dir = broot / other / ".system_generated" / "logs"
+            if _sibling_is_actively_spawning(log_dir, cid, now):
+                return True
     return False
+
+
+def _infer_repo_from_transcript_file(tpath: Path) -> Path | None:
+    if not tpath.is_file():
+        return None
+    full_lookup = _load_full_agy_steps(tpath)
+    with contextlib.suppress(Exception):
+        for raw in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            with contextlib.suppress(Exception):
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    continue
+                if "tool_calls" in (obj.get("truncated_fields") or []) and isinstance(obj.get("step_index"), int):
+                    obj = full_lookup.get(obj["step_index"], obj)
+                for tc in obj.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
+                    if isinstance(args, str):
+                        with contextlib.suppress(Exception):
+                            args = json.loads(args)
+                    if not isinstance(args, dict):
+                        continue
+                    for key in ("Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "path", "file_path", "target_file"):
+                        val = str(args.get(key) or "").strip().strip('"').strip("'")
+                        if not val or not val.startswith("/") or "/.gemini/" in val or "/.agents/" in val:
+                            continue
+                        cand = resolve_workspace_root(val)
+                        if cand != HOME and should_auto_track_workspace(cand) and (cand / ".git").exists():
+                            return cand
+    return None
+
+
+def resolve_hook_workspace(payload: dict[str, Any], cid: str) -> Path | None:
+    wpaths = payload.get("workspacePaths") or []
+    repo_root = pick_primary_workspace(wpaths, payload.get("cwd"))
+    if repo_root is not None and repo_root != HOME and should_auto_track_workspace(repo_root):
+        return repo_root
+    tpath_raw = str(payload.get("transcriptPath") or "").strip().strip('"')
+    tpath = Path(tpath_raw).expanduser() if tpath_raw else (_find_transcript_path(cid) if cid else None)
+    if tpath is not None:
+        inferred = _infer_repo_from_transcript_file(tpath)
+        if inferred is not None:
+            return inferred
+    return None
 
 
 def cmd_session_start_hook(_args: argparse.Namespace) -> int:
@@ -1185,9 +1990,8 @@ def cmd_session_start_hook(_args: argparse.Namespace) -> int:
         print("{}")
         return 0
 
-    wpaths = payload.get("workspacePaths") or []
     cid = str(payload.get("conversationId") or "")
-    repo_root = pick_primary_workspace(wpaths, payload.get("cwd"))
+    repo_root = resolve_hook_workspace(payload, cid)
     if repo_root is None:
         print("{}")
         return 0
@@ -1197,7 +2001,7 @@ def cmd_session_start_hook(_args: argparse.Namespace) -> int:
     conn: sqlite3.Connection | None = None
     try:
         conn = open_db()
-        is_child = looks_like_subagent_session(conn, cid, repo_root)
+        is_child = looks_like_subagent_session(conn, cid, repo_root, payload=payload)
         if cid:
             conn.execute(
                 "INSERT OR REPLACE INTO session_workspaces VALUES (?, ?, ?, ?)",
@@ -1270,9 +2074,8 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
 
     state = load_state()
     if state.get("enabled", True):
-        wpaths = payload.get("workspacePaths") or []
         cid = str(payload.get("conversationId") or "")
-        repo_root = pick_primary_workspace(wpaths, payload.get("cwd"))
+        repo_root = resolve_hook_workspace(payload, cid)
         if repo_root is not None and cid:
             try:
                 conn = open_db()
@@ -1287,24 +2090,6 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
             except Exception:
                 pass
         spawn_detached_sync()
-
-    # Relay to agy-compound stop-hook so already-running sessions enforce compound checks immediately.
-    if COMPOUND_BIN.is_file() and os.access(COMPOUND_BIN, os.X_OK):
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(COMPOUND_BIN), "stop-hook"],
-                input=raw_stdin,
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                resp = json.loads(proc.stdout.strip())
-                if isinstance(resp, dict) and resp.get("decision") == "continue":
-                    print(json.dumps(resp))
-                    return 0
-        except Exception:
-            pass
 
     print("{}")
     return 0
@@ -1420,82 +2205,115 @@ def check_memory_drift(ws_dir: Path, repo_dir: Path) -> list[dict[str, Any]]:
     lines = mem_path.read_text(encoding="utf-8", errors="replace").splitlines()
     for line in lines:
         stripped = line.strip()
-        m_sha = VERIFIED_SHA_RE.search(stripped)
-        if not m_sha:
-            continue
-        v_sha = m_sha.group(1)
-        proc_v = subprocess.run(
-            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "-q", f"{v_sha}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            timeout=1.0,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-        )
-        if proc_v.returncode != 0:
-            results.append({
-                "status": "missing_sha",
-                "sha": v_sha,
-                "line": stripped,
-                "msg": f"Commit '{v_sha}' no longer in git history (rebased or pruned).",
-            })
+        sha_matches = list(VERIFIED_SHA_RE.finditer(stripped))
+        if not sha_matches:
             continue
 
-        cleaned = URL_STRIP_RE.sub("", stripped)
-        existing_files = _extract_repo_paths(cleaned, repo_dir, v_sha)
-
-        if existing_files:
-            diff_proc = subprocess.run(
-                ["git", "-C", str(repo_dir), "diff", "--name-only", f"{v_sha}..HEAD", "--", *existing_files],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-            )
-            modified = [l.strip() for l in diff_proc.stdout.splitlines() if l.strip()]
-            if modified:
-                results.append({
-                    "status": "drifted",
-                    "sha": v_sha,
-                    "line": stripped,
-                    "files": modified,
-                    "msg": f"File(s) modified since verified: {', '.join(modified)}",
-                })
-            else:
-                results.append({
-                    "status": "verified",
-                    "sha": v_sha,
-                    "line": stripped,
-                    "files": existing_files,
-                    "msg": "Verified (referenced file(s) unchanged).",
-                })
+        segments: list[tuple[str, str]] = []
+        if len(sha_matches) == 1:
+            segments.append((stripped, sha_matches[0].group(1)))
         else:
-            cnt_proc = subprocess.run(
-                ["git", "-C", str(repo_dir), "rev-list", "--count", f"{v_sha}..HEAD"],
+            prev_end = 0
+            for idx, m_sha in enumerate(sha_matches):
+                end_idx = len(stripped) if idx == len(sha_matches) - 1 else m_sha.start()
+                segments.append((stripped[prev_end:end_idx], m_sha.group(1)))
+                prev_end = m_sha.end()
+
+        line_drifted_files: list[str] = []
+        line_drifted_sha: str | None = None
+        line_verified_files: list[str] = []
+        line_missing_sha: str | None = None
+        line_stale: tuple[str, int] | None = None
+        best_sha = sha_matches[-1].group(1)
+        min_commits_behind = 0
+
+        for seg_text, v_sha in segments:
+            proc_v = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--verify", "-q", f"{v_sha}^{{commit}}"],
                 capture_output=True,
                 text=True,
                 timeout=1.0,
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
             )
-            cnt = (
-                int(cnt_proc.stdout.strip())
-                if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit()
-                else 0
-            )
-            if cnt > 30:
-                results.append({
-                    "status": "stale",
-                    "sha": v_sha,
-                    "line": stripped,
-                    "commits_behind": cnt,
-                    "msg": f"Stale verification ({cnt} commits behind HEAD without file anchors).",
-                })
+            if proc_v.returncode != 0:
+                if line_missing_sha is None:
+                    line_missing_sha = v_sha
+                continue
+
+            cleaned = URL_STRIP_RE.sub("", seg_text)
+            seg_files = _extract_repo_paths(cleaned, repo_dir, v_sha)
+            if seg_files:
+                diff_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "diff", "--name-only", f"{v_sha}..HEAD", "--", *seg_files],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                )
+                modified = [l.strip() for l in diff_proc.stdout.splitlines() if l.strip()]
+                for f in modified:
+                    if f not in line_drifted_files:
+                        line_drifted_files.append(f)
+                if modified and line_drifted_sha is None:
+                    line_drifted_sha = v_sha
+                for f in seg_files:
+                    if f not in modified and f not in line_verified_files:
+                        line_verified_files.append(f)
             else:
-                results.append({
-                    "status": "verified",
-                    "sha": v_sha,
-                    "line": stripped,
-                    "commits_behind": cnt,
-                    "msg": f"Verified ({cnt} commits behind HEAD).",
-                })
+                cnt_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "rev-list", "--count", f"{v_sha}..HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                cnt = (
+                    int(cnt_proc.stdout.strip())
+                    if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit()
+                    else 0
+                )
+                min_commits_behind = cnt
+                if cnt > 30 and line_stale is None:
+                    line_stale = (v_sha, cnt)
+
+        if line_missing_sha is not None:
+            results.append({
+                "status": "missing_sha",
+                "sha": line_missing_sha,
+                "line": stripped,
+                "msg": f"Commit '{line_missing_sha}' no longer in git history (rebased or pruned).",
+            })
+        elif line_drifted_files:
+            results.append({
+                "status": "drifted",
+                "sha": line_drifted_sha or sha_matches[0].group(1),
+                "line": stripped,
+                "files": line_drifted_files,
+                "msg": f"File(s) modified since verified: {', '.join(line_drifted_files)}",
+            })
+        elif line_stale is not None and not line_verified_files:
+            results.append({
+                "status": "stale",
+                "sha": line_stale[0],
+                "line": stripped,
+                "commits_behind": line_stale[1],
+                "msg": f"Stale verification ({line_stale[1]} commits behind HEAD without file anchors).",
+            })
+        elif line_verified_files:
+            results.append({
+                "status": "verified",
+                "sha": best_sha,
+                "line": stripped,
+                "files": line_verified_files,
+                "msg": "Verified (referenced file(s) unchanged).",
+            })
+        else:
+            results.append({
+                "status": "verified",
+                "sha": best_sha,
+                "line": stripped,
+                "commits_behind": min_commits_behind,
+                "msg": f"Verified ({min_commits_behind} commits behind HEAD).",
+            })
 
     return results
 
@@ -1564,8 +2382,10 @@ def cmd_remember(args: argparse.Namespace) -> int:
     sha = get_git_head_sha(repo_dir)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     sha_tag = f", verified: {sha}" if sha else ""
-    with (ws_dir / "raw_memories.md").open("a", encoding="utf-8") as rf:
+    raw_p = ws_dir / "raw_memories.md"
+    with raw_p.open("a", encoding="utf-8") as rf:
         rf.write(f"\n\n## {stamp} (explicit note{sha_tag})\n\n- {note}\n")
+    cap_raw_memories(raw_p)
 
     mem_path = ws_dir / "MEMORY.md"
     existing = mem_path.read_text(encoding="utf-8", errors="replace") if mem_path.is_file() else f"# {slug} Memory\n"
@@ -1574,7 +2394,7 @@ def cmd_remember(args: argparse.Namespace) -> int:
         existing = existing.rstrip() + f"\n{bullet}"
     else:
         existing = existing.rstrip() + f"\n\n## Explicit Notes\n\n{bullet}"
-    mem_path.write_text(existing, encoding="utf-8")
+    _atomic_write_text(mem_path, compact_memory_md_text(existing))
 
     conn = open_db()
     reindex_fts(conn, slug)
@@ -1953,20 +2773,50 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_legacy_merge_target(src_name: str, conn: sqlite3.Connection) -> Path | None:
+    repo_path = resolve_repo_for_slug(src_name, conn)
+    if repo_path is not None and repo_path.is_dir():
+        canonical_slug = cwd_to_slug(repo_path)
+        if canonical_slug != src_name:
+            return MEM_ROOT / canonical_slug
+
+    stripped = src_name.strip("-")
+    if not stripped.startswith("Projects-"):
+        return None
+    suffix = stripped[len("Projects-") :]
+    if not suffix:
+        return None
+
+    cand_raw = str((HOME / "Projects" / suffix)).strip("/").replace("/", "-")
+    cand_direct = MEM_ROOT / f"--{cand_raw}--"
+    container_slug = cwd_to_slug(HOME / "Projects") if (HOME / "Projects").is_dir() else ""
+    if cand_direct.is_dir() and cand_direct.name != src_name and cand_direct.name != container_slug:
+        return cand_direct
+
+    nested_matches: list[Path] = []
+    for d in sorted(MEM_ROOT.iterdir()):
+        if not d.is_dir() or d.name == src_name or d.name.startswith("--Projects-"):
+            continue
+        if "-Projects-" in d.name and d.name.endswith(f"-{suffix}--"):
+            meta_repo = resolve_repo_for_slug(d.name, conn)
+            if meta_repo is not None and meta_repo.is_dir():
+                nested_matches.append(d)
+    if len(nested_matches) == 1:
+        return nested_matches[0]
+    return None
+
+
 def _merge_legacy_memory_dirs(conn: sqlite3.Connection, fix: bool) -> tuple[list[str], int]:
-    """Detect or merge duplicate `--Projects-<name>--` directories into `--home-<user>-Projects-<name>--`."""
+    """Detect or merge duplicate `--Projects-<name>--` directories into canonical `--home-...--` directories."""
     if not MEM_ROOT.is_dir():
         return [], 0
     legacy_dirs: list[tuple[Path, Path]] = []
     for d in sorted(MEM_ROOT.iterdir()):
         if not d.is_dir() or not d.name.startswith("--Projects-"):
             continue
-        repo_path = resolve_repo_for_slug(d.name, conn)
-        if repo_path is None or not repo_path.is_dir():
-            continue
-        canonical_slug = cwd_to_slug(repo_path)
-        if canonical_slug != d.name:
-            legacy_dirs.append((d, MEM_ROOT / canonical_slug))
+        dst = _resolve_legacy_merge_target(d.name, conn)
+        if dst is not None and dst != d:
+            legacy_dirs.append((d, dst))
 
     if not fix:
         return [f"{src.name} -> {dst.name}" for src, dst in legacy_dirs], 0
@@ -2004,6 +2854,76 @@ def _merge_legacy_memory_dirs(conn: sqlite3.Connection, fix: bool) -> tuple[list
     if merged_count > 0:
         reindex_fts(conn)
     return [f"{src.name} -> {dst.name}" for src, dst in legacy_dirs], merged_count
+
+
+def _dedupe_workspace_rollouts(ws_dir: Path, conn: sqlite3.Connection, fix: bool) -> tuple[int, int]:
+    """Find or clean duplicate per-thread rollout summaries and raw_memories sections in ws_dir."""
+    rdir = ws_dir / "rollout_summaries"
+    by_sid: dict[str, list[Path]] = {}
+    if rdir.is_dir():
+        for rf in sorted(rdir.glob("*.md")):
+            parts = rf.name.split("_")
+            if len(parts) >= 3 and len(parts[1]) == 8 and re.fullmatch(r"[0-9a-fA-F]{8}", parts[1]):
+                by_sid.setdefault(parts[1].lower(), []).append(rf)
+
+    dup_files = sum(len(v) - 1 for v in by_sid.values() if len(v) > 1)
+
+    raw_path = ws_dir / "raw_memories.md"
+    raw_dups = 0
+    if raw_path.is_file():
+        raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
+        sec_re = re.compile(r"(?m)^## [^\n]*\(((?:agy|pi):[^\s\)]+)")
+        seen_tids = [m.group(1) for m in sec_re.finditer(raw_text)]
+        raw_dups = max(0, len(seen_tids) - len(set(seen_tids)))
+
+    if not fix or (dup_files == 0 and raw_dups == 0):
+        return dup_files, raw_dups
+
+    removed_files = 0
+    for _sid, paths in by_sid.items():
+        if len(paths) <= 1:
+            continue
+        paths_sorted = sorted(paths, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        keeper = paths_sorted[0]
+        tid_match = None
+        with contextlib.suppress(OSError):
+            first = keeper.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            m_tid = re.search(r"\(((?:agy|pi):[^)]+)\)", first)
+            if m_tid:
+                tid_match = m_tid.group(1)
+        if tid_match:
+            conn.execute(
+                "UPDATE processed_threads SET rollout_file = ? WHERE thread_id = ? AND workspace_slug = ?",
+                (str(keeper), tid_match, ws_dir.name),
+            )
+        for stale in paths_sorted[1:]:
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
+                removed_files += 1
+
+    removed_raw = 0
+    if raw_dups > 0 and raw_path.is_file():
+        raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
+        blocks = re.split(r"(?m)(?=^## )", raw_text)
+        kept_rev: list[str] = []
+        seen_raw_tids: set[str] = set()
+        for blk in reversed(blocks):
+            m_tid = re.match(r"^## [^\n]*\(((?:agy|pi):[^\s\)]+)", blk)
+            if m_tid:
+                tid_val = m_tid.group(1)
+                if tid_val in seen_raw_tids:
+                    removed_raw += 1
+                    continue
+                seen_raw_tids.add(tid_val)
+            kept_rev.append(blk)
+        new_raw = "".join(reversed(kept_rev)).lstrip("\n")
+        raw_path.write_text((new_raw.rstrip() + "\n") if new_raw.strip() else "", encoding="utf-8")
+
+    conn.commit()
+    if removed_files > 0 or removed_raw > 0:
+        reindex_fts(conn, ws_dir.name)
+        log_event(f"[DOCTOR-DEDUPE] slug={ws_dir.name} rollouts={removed_files} raw={removed_raw}")
+    return removed_files, removed_raw
 
 
 def _scan_leaked_worker_conversations(
@@ -2232,7 +3152,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print("  [PASS] 0 SessionStart panics in cli.log")
 
-    # 3. Legacy duplicate directories check
+    # 3. Legacy duplicate & container directories check
     dup_list, merged = _merge_legacy_memory_dirs(conn, fix=bool(args.fix))
     if args.fix and merged:
         print(f"  [FIXED] Merged & removed {merged} legacy duplicate folder(s): {', '.join(dup_list)}")
@@ -2240,6 +3160,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  [WARN] {len(dup_list)} legacy duplicate folder(s) found ({', '.join(dup_list)}) — run with --fix to clean up")
     else:
         print("  [PASS] No duplicate legacy memory folders")
+
+    projects_parent = HOME / "Projects"
+    if projects_parent.is_dir() and not (projects_parent / ".git").exists():
+        container_slug = cwd_to_slug(projects_parent)
+        container_dir = MEM_ROOT / container_slug
+        if container_dir.is_dir():
+            if args.fix:
+                shutil.rmtree(container_dir, ignore_errors=True)
+                conn.execute("DELETE FROM documents_fts WHERE workspace_slug = ?", (container_slug,))
+                conn.commit()
+                log_event(f"[DOCTOR-PRUNE-CONTAINER] slug={container_slug}")
+                print(f"  [FIXED] Removed non-repo container memory folder {container_slug}")
+            else:
+                print(f"  [WARN] Non-repo container memory folder {container_slug} present — run with --fix to remove")
+
+    # 3b. Duplicate rollout summaries & raw_memories sections check
+    if ws_dir.is_dir():
+        dup_r, dup_raw = _dedupe_workspace_rollouts(ws_dir, conn, fix=bool(args.fix))
+        if args.fix and (dup_r or dup_raw):
+            print(f"  [FIXED] Deduplicated {dup_r} duplicate rollout file(s) and {dup_raw} raw section(s)")
+        elif dup_r or dup_raw:
+            print(f"  [WARN] {dup_r} duplicate rollout file(s) and {dup_raw} duplicate raw section(s) — run with --fix to clean up")
+        else:
+            print("  [PASS] 0 duplicate rollout summaries")
 
     # 4. Drift check
     if ws_dir.is_dir():
@@ -2385,9 +3329,15 @@ def main() -> int:
 
     psync = sub.add_parser("sync")
     psync.add_argument("--cwd", default=None)
-    psync.add_argument("--max-sessions", type=int, default=4)
+    psync.add_argument("--max-sessions", type=int, default=6)
     psync.add_argument("--force", action="store_true")
     psync.add_argument("--quiet", action="store_true")
+
+    pdream = sub.add_parser("dream")
+    pdream.add_argument("--cwd", default=None)
+    pdream.add_argument("--global", dest="global_scope", action="store_true")
+    pdream.add_argument("--max-sessions", type=int, default=6)
+    pdream.add_argument("--quiet", action="store_true")
 
     sub.add_parser("session-start-hook")
     sub.add_parser("stop-hook")
@@ -2438,6 +3388,11 @@ def main() -> int:
         return cmd_remember(args)
     if cmd == "sync":
         if not hasattr(args, "cwd"):
+            args.cwd = None
+        return cmd_sync(args)
+    if cmd == "dream":
+        args.force = True
+        if getattr(args, "global_scope", False):
             args.cwd = None
         return cmd_sync(args)
     if cmd == "session-start-hook":

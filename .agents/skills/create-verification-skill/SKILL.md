@@ -1,11 +1,6 @@
 ---
 name: create-verification-skill
-description: >-
-  Generate a project-local `verify-<app>` skill that drives the real app the way
-  a user does (launch, health check, drive, capture evidence, clean up) for any
-  language, framework, or surface. Use for /create-verification-skill, "make a
-  verification skill for this repo", or when a project has no scripted way to
-  prove UI, CLI, or service behavior.
+description: "Create a project-local verify-<app> skill that launches, drives, and verifies the real app end-to-end. Use for /create-verification-skill or \"make a verification skill\"."
 ---
 
 # Create a Verification Skill

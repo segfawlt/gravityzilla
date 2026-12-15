@@ -76,12 +76,13 @@ WS_RE = re.compile(r"\s+")
 MD_LINK_RE = re.compile(r"\[(?:[^\[\]]|\[[^\]]*\])+\]\(([^)#]+\.md)(?:#[^)]+)?\)")
 REF_HEADING_RE = re.compile(r"(?m)^##\s+References\s*\n+(\d+)\s*$")
 RTK_PREFIX_RE = re.compile(r"^\s*rtk\s+(?:bypass\s+)?")
+PROMOTE_MIN_REFS = 2
 
 DEFAULT_STATE: dict[str, Any] = {
     "enabled": True,
     "mode": "gate",
     "verify_gate": True,
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "bounces": 0,
     "captures": 0,
     "skips": 0,
@@ -100,7 +101,7 @@ MUTATING_FILE_TOOLS = {
 SHELL_VERB_MUTATION_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:rm|mv|cp|chmod|chown|mkdir|touch|ln|install|sed\s+(?:-\w+\s+)*(?:-[A-Za-z]*i\b|--in-place)|perl\s+(?:-\w+\s+)*-[A-Za-z]*i\b|tee\s+(?:-\w+\s+)*(?!/dev/|/tmp/)[^\s;&|]+|git\s+(?:apply|checkout|restore|reset|merge|rebase|cherry-pick))\b"
 )
-SHELL_REDIRECT_TARGET_RE = re.compile(r"(?<![-=<&\d])[12]?>>?\s*(?!/dev/|/tmp/)([^\s&>;|)]+)")
+SHELL_REDIRECT_TARGET_RE = re.compile(r"(?<![-=<&\d])[12]?>>?(?!=)\s*(?!/dev/|/tmp/)([^\s&>;|)]+)")
 SHELL_MUTATION_RE = re.compile(
     rf"{SHELL_VERB_MUTATION_RE.pattern}|{SHELL_REDIRECT_TARGET_RE.pattern}"
 )
@@ -295,25 +296,97 @@ def _rel_to_repo(p: Path, repo_root: Path | None) -> str | None:
     return None
 
 
+SHELL_VAR_ASSIGN_TOKEN_RE = re.compile(
+    r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:\"([^\"]*)\"|'([^']*)'|(\$\([^)]*\))|([^\s;&|]+))$"
+)
+SHELL_ENV_REF_RE = re.compile(r"'[^']*'|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)\b")
+SHELL_QUOTED_REDIR_RE = re.compile(
+    r"((?<![-=<&\d])[12]?>>?(?!=)\s*)(?:\"([^\"]*)\"|'([^']*)')"
+)
+SHELL_NON_REDIR_QUOTE_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"])*\"")
+
+
 def _split_shell_segments(cmd: str) -> list[str]:
     stripped = RTK_PREFIX_RE.sub("", (cmd or "").strip())
     if not stripped:
         return []
-    cleaned = re.sub(r"<<[-~]?\s*['\"]?(\w+)['\"]?.*?(?:\n\1\b|$)", " HEREDOC ", stripped, flags=re.S)
-    cleaned = re.sub(r"\s-(?:c|e)\s+(?:'[^']*'|\"(?:\\.|[^\"])*\")", " -c INLINE_CODE", cleaned, flags=re.S)
+    # Strip inline -c/-e script bodies before heredocs so bitshifts (<<) inside scripts don't mimic heredocs.
+    cleaned = re.sub(r"(?<=\s)-(?:c|e)\s+(?:'[^']*'|\"(?:\\.|[^\"])*\")", "-c INLINE_CODE", stripped, flags=re.S)
+    cleaned = re.sub(
+        r"((?:^|[\s;|&])<<[-~]?\s*['\"]?([A-Za-z_]\w*)['\"]?[^\n]*)\n.*?(?:\n\2(?=\s|$)|$)",
+        r"\1 HEREDOC ",
+        cleaned,
+        flags=re.S,
+    )
     return [raw_seg.strip() for raw_seg in re.split(r"(?:&&|\|\||;|\n)", cleaned) if raw_seg.strip()]
 
 
+def _expand_shell_vars(text: str, env_vars: dict[str, str]) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2)
+        if not name:
+            return m.group(0)
+        return env_vars.get(name, m.group(0))
+
+    return SHELL_ENV_REF_RE.sub(_repl, text)
+
+
+def _try_consume_var_assignments(seg: str, env_vars: dict[str, str]) -> bool:
+    s = seg.strip()
+    if s.startswith("export "):
+        s = s[len("export "):].strip()
+    parts = re.findall(r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\$\([^)]*\)|[^\s;&|]+)|\S+", s)
+    if not parts or not all(SHELL_VAR_ASSIGN_TOKEN_RE.match(p) for p in parts):
+        return False
+    for p in parts:
+        m = SHELL_VAR_ASSIGN_TOKEN_RE.match(p)
+        if not m:
+            continue
+        name = m.group(1)
+        if m.group(2) is not None:
+            val = _expand_shell_vars(m.group(2), env_vars)
+        elif m.group(3) is not None:
+            val = m.group(3)
+        elif m.group(4) is not None:
+            sub = m.group(4)
+            if re.match(r"^\$\(\s*mktemp\b", sub) and "-p" not in sub:
+                val = "/tmp/_mktemp_target"
+            else:
+                val = _expand_shell_vars(sub, env_vars)
+        else:
+            val = _expand_shell_vars(m.group(5) or "", env_vars)
+        if val.startswith("~/"):
+            val = str(HOME) + val[1:]
+        env_vars[name] = val
+    return True
+
+
 def is_mutating_command(cmd: str, repo_root: Path | None = None) -> bool:
+    env_vars: dict[str, str] = {"HOME": str(HOME)}
     for seg in _split_shell_segments(cmd):
         lower = seg.lower()
         if "agy-compound" in lower or "agent-memory" in lower:
             continue
-        seg_unquoted = re.sub(r"'[^']*'|\"(?:\\.|[^\"])*\"", " QUOTED ", seg)
+        if _try_consume_var_assignments(seg, env_vars):
+            continue
+        seg_exp = _expand_shell_vars(seg, env_vars)
         # Strip harmless /dev/(null|stdout|stderr) redirections before testing file redirects.
-        seg_no_null = re.sub(r"(?:[12]|&)?>>?\s*/dev/(?:null|stdout|stderr)\b", " ", seg_unquoted)
-        verb_hit = bool(SHELL_VERB_MUTATION_RE.search(seg_no_null))
-        redir_targets = SHELL_REDIRECT_TARGET_RE.findall(seg_no_null)
+        seg_no_null = re.sub(r"(?:[12]|&)?>>?\s*/dev/(?:null|stdout|stderr)\b", " ", seg_exp)
+        # Preserve redirect target paths even when quoted (e.g. > "$LOG"), while masking other quoted strings.
+        redir_targets: list[str] = []
+
+        def _capture_quoted_redir(m: re.Match[str]) -> str:
+            target = (m.group(2) if m.group(2) is not None else m.group(3)) or ""
+            if target and not target.startswith(("/dev/", "/tmp/")):
+                redir_targets.append(target)
+            return f"{m.group(1)}QUOTED_REDIR"
+
+        seg_redir_extracted = SHELL_QUOTED_REDIR_RE.sub(_capture_quoted_redir, seg_no_null)
+        seg_unquoted = SHELL_NON_REDIR_QUOTE_RE.sub(" QUOTED ", seg_redir_extracted)
+        verb_hit = bool(SHELL_VERB_MUTATION_RE.search(seg_unquoted))
+        for t in SHELL_REDIRECT_TARGET_RE.findall(seg_unquoted):
+            if t != "QUOTED_REDIR":
+                redir_targets.append(t)
         if not verb_hit and not redir_targets:
             continue
         if repo_root is not None:
@@ -325,8 +398,15 @@ def is_mutating_command(cmd: str, repo_root: Path | None = None) -> bool:
                 ):
                     continue
             else:
-                abs_paths = re.findall(r"(?:(?<=^)|(?<=[\s=]))(?:/[^\s\"';&|)]+|~/[^\s\"';&|)]+)", seg_unquoted)
-                if abs_paths and all(
+                abs_paths = re.findall(r"(?:(?<=^)|(?<=[\s=\"']))(?:/[^\s\"';&|)]+|~/[^\s\"';&|)]+)", seg_exp)
+                # Guard against commands like `cp /tmp/a repo_file.txt` where last arg is repo-relative.
+                tokens = [t.strip("\"'") for t in seg_unquoted.split() if t.strip("\"'")]
+                non_flag_tail = [t for t in tokens[1:] if not t.startswith("-") and t not in ("QUOTED", "QUOTED_REDIR", "HEREDOC", "INLINE_CODE")]
+                has_rel_target = any(
+                    not t.startswith(("/", "~/", "$")) and ("/" in t or "." in t) and not t.isdigit()
+                    for t in non_flag_tail[-1:]
+                )
+                if abs_paths and not has_rel_target and all(
                     (rp is None or _rel_to_repo(rp, repo_root) is None)
                     for rp in (_resolve_candidate_path(p, str(repo_root)) for p in abs_paths)
                 ):
@@ -466,7 +546,9 @@ def _unwrap_arg_str(val: Any) -> str:
             dec = json.loads(s)
             if isinstance(dec, str):
                 return dec.strip()
-    return s.strip('"').strip("'")
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'" and "'" not in s[1:-1]:
+        return s[1:-1].strip()
+    return s
 
 
 def _is_worker_session(cid: str, payload: dict[str, Any] | None, first_prompt: str, first_system: str = "") -> bool:
@@ -678,9 +760,7 @@ def analyze_transcript_turns(
 
     is_worker = _is_worker_session(cid, payload, first_user_prompt, first_system_msg)
     for t in turns:
-        t["substantive"] = (
-            bool(t["repo_code_edits"]) or bool(t["mutating_cmds"])
-        ) and not is_worker
+        t["substantive"] = bool(t["repo_code_edits"]) and not is_worker
     return {"cid": cid, "is_worker": is_worker, "turns": turns}
 
 
@@ -734,7 +814,7 @@ def inspect_learnings_tree(repo_root: Path | None) -> dict[str, Any]:
             promoted_count += 1
         if refs < 0:
             missing_refs.append(rel_from_ldir)
-        elif refs >= 3 and not is_promoted:
+        elif refs >= PROMOTE_MIN_REFS and not is_promoted:
             promote_candidates.append((rel_from_repo, refs, title))
 
         if readme_text and rel_from_ldir not in linked_rels and rel_from_repo not in readme_text:
@@ -818,21 +898,34 @@ def _read_hook_payload() -> dict[str, Any]:
 
 
 def _infer_repo_from_transcript(tpath: Path) -> str:
-    """Best-effort workspace path inference when scanning historical transcripts."""
+    """Best-effort workspace path inference from transcript tool call paths."""
+    full_lookup: dict[int, dict[str, Any]] | None = None
     with contextlib.suppress(Exception):
-        for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines()[:40]:
-            obj = json.loads(line)
-            for tc in obj.get("tool_calls") or []:
-                args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
-                if isinstance(args, str):
-                    with contextlib.suppress(Exception):
-                        args = json.loads(args)
-                if isinstance(args, dict):
-                    for p in _extract_tool_target_paths(str(tc.get("name") or ""), args):
-                        if p.startswith("/") and "/.gemini/" not in p and "/.agents/" not in p:
-                            rr = resolve_repo_root(str(Path(p).parent))
-                            if rr:
-                                return str(rr)
+        for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            with contextlib.suppress(Exception):
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    continue
+                if "tool_calls" in (obj.get("truncated_fields") or []) and isinstance(obj.get("step_index"), int):
+                    if full_lookup is None:
+                        full_lookup = _load_full_step_lookup(tpath)
+                    obj = full_lookup.get(obj["step_index"], obj)
+                for tc in obj.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
+                    if isinstance(args, str):
+                        with contextlib.suppress(Exception):
+                            args = json.loads(args)
+                    if isinstance(args, dict):
+                        for p in _extract_tool_target_paths(str(tc.get("name") or ""), args):
+                            if p.startswith("/") and "/.gemini/" not in p and "/.agents/" not in p:
+                                rr = resolve_repo_root(str(Path(p).parent))
+                                if rr:
+                                    return str(rr)
     return ""
 
 
@@ -907,9 +1000,14 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
             print(stop_json)
             return 0
 
+        tpath = resolve_transcript_path(cid, payload)
+        if tpath is None:
+            print(stop_json)
+            return 0
+
         wpaths = [str(p) for p in (payload.get("workspacePaths") or []) if p]
-        raw_cwd = str(payload.get("cwd") or payload.get("workspacePath") or (wpaths[0] if wpaths else os.getcwd()))
-        repo_root = resolve_repo_root(raw_cwd)
+        raw_cwd = str(payload.get("cwd") or payload.get("workspacePath") or (wpaths[0] if wpaths else "")).strip()
+        repo_root = resolve_repo_root(raw_cwd) if raw_cwd else None
         cwd = raw_cwd
         if repo_root is None and wpaths:
             for wp in wpaths:
@@ -918,8 +1016,13 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
                     repo_root = cand_root
                     cwd = wp
                     break
-        tpath = resolve_transcript_path(cid, payload)
-        if tpath is None:
+        if repo_root is None:
+            inferred_repo = _infer_repo_from_transcript(tpath)
+            if inferred_repo:
+                repo_root = resolve_repo_root(inferred_repo)
+                if repo_root is not None:
+                    cwd = str(repo_root)
+        if repo_root is None:
             print(stop_json)
             return 0
 
@@ -1248,7 +1351,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         promoted_bit = f" ({tree['promoted_count']} promoted)" if tree.get("promoted_count") else ""
         print(f"repo learnings ({tree['repo_root']}): {tree['total_docs']} docs{promoted_bit} | index={health}")
         if tree["promote_candidates"]:
-            print("promote candidates (References >= 3):")
+            print(f"promote candidates (References >= {PROMOTE_MIN_REFS}):")
             for rel, refs, title in tree["promote_candidates"]:
                 print(f"  - [{refs} refs] {rel} — {title}")
             print("  tip: run /correct to enforce repeated pitfalls in types/lint/tests before adding prose rules")
@@ -1424,22 +1527,118 @@ def _discover_new_worker_cids(
     return found
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
+    val = 0
+    shift = 0
+    n = len(buf)
+    for _ in range(10):
+        if pos >= n:
+            return None
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return None
+
+
+def _prune_proto_summary_map(pb_path: Path, target_cids: set[str]) -> int:
+    """Losslessly drop map entries keyed by UUID in target_cids from a summaries protobuf file."""
+    if not target_cids or not pb_path.is_file():
+        return 0
+    try:
+        st = pb_path.stat()
+        data = pb_path.read_bytes()
+    except OSError:
+        return 0
+    if not data:
+        return 0
+
+    target_bytes = {c.encode("ascii") for c in target_cids if UUID_RE.match(c)}
+    if not target_bytes:
+        return 0
+
+    kept: list[bytes] = []
+    removed = 0
+    pos = 0
+    n = len(data)
+    while pos < n:
+        tag_res = _read_varint(data, pos)
+        if tag_res is None:
+            return 0
+        tag, next_pos = tag_res
+        wire_type = tag & 0x7
+        if wire_type == 0:
+            val_res = _read_varint(data, next_pos)
+            if val_res is None:
+                return 0
+            _, end_pos = val_res
+        elif wire_type == 1:
+            end_pos = next_pos + 8
+        elif wire_type == 5:
+            end_pos = next_pos + 4
+        elif wire_type == 2:
+            len_res = _read_varint(data, next_pos)
+            if len_res is None:
+                return 0
+            length, val_start = len_res
+            end_pos = val_start + length
+        else:
+            return 0
+
+        if end_pos > n:
+            return 0
+
+        drop = False
+        if wire_type == 2 and tag == 0x0A:
+            body = data[val_start:end_pos]
+            if len(body) >= 38 and body[:2] == b"\x0a\x24" and bytes(body[2:38]) in target_bytes:
+                drop = True
+
+        if drop:
+            removed += 1
+        else:
+            kept.append(data[pos:end_pos])
+        pos = end_pos
+
+    if pos != n or removed == 0:
+        return 0
+
+    tmp = pb_path.with_suffix(pb_path.suffix + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_bytes(b"".join(kept))
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, st.st_mode & 0o777)
+        tmp.replace(pb_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return 0
+    return removed
+
+
 def purge_ephemeral_conversations(
     cids: set[str],
     gemini_root: Path = HOME / ".gemini",
     products: tuple[str, ...] = AGY_PRODUCTS,
 ) -> int:
-    """Remove all brain, conversation SQLite/protobuf, presence, and summary index rows for given UUIDs."""
+    """Remove all brain, conversation SQLite/protobuf, annotation, presence, and summary index rows for given UUIDs."""
     valid = sorted(str(c) for c in cids if UUID_RE.match(str(c)))
     if not valid:
         return 0
+    valid_set = set(valid)
     for prod in products:
         pdir = gemini_root / prod
+        for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
+            _prune_proto_summary_map(pdir / pb_name, valid_set)
         for ccid in valid:
             shutil.rmtree(pdir / "brain" / ccid, ignore_errors=True)
             for ext in (".pb", ".db", ".db-wal", ".db-shm"):
                 with contextlib.suppress(OSError):
                     (pdir / "conversations" / f"{ccid}{ext}").unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                (pdir / "annotations" / f"{ccid}.pbtxt").unlink(missing_ok=True)
             with contextlib.suppress(OSError):
                 (pdir / "presence" / f"{ccid}.lock").unlink(missing_ok=True)
         sum_db = pdir / "conversation_summaries.db"
@@ -1493,6 +1692,144 @@ def _find_agy_binary() -> str:
     return ""
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _sanitize_learning_token(raw: str, fallback: str = "") -> str:
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", str(raw or "").strip().lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    return cleaned or fallback
+
+
+def _persist_extracted_lessons(repo_root: Path, lessons: list[dict[str, Any]]) -> list[str]:
+    """Atomically write qualifying lessons to docs/learnings/<cat>/<slug>.md and update README.md without duplicating slugs."""
+    ldir = repo_root / "docs" / "learnings"
+    ldir.mkdir(parents=True, exist_ok=True)
+    ldir_resolved = ldir.resolve()
+
+    existing_slugs: set[str] = {
+        p.stem for p in ldir.rglob("*.md") if p.name != "README.md"
+    }
+    readme_path = ldir / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8", errors="replace") if readme_path.is_file() else "# Learnings Index\n"
+    linked_stems = {Path(m).stem for m in MD_LINK_RE.findall(readme_text)}
+    today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+    written_rels: list[str] = []
+    readme_lines = readme_text.splitlines()
+
+    for lesson in lessons:
+        if not isinstance(lesson, dict) or not lesson.get("qualifies"):
+            continue
+        category = _sanitize_learning_token(str(lesson.get("category") or ""), "logic-errors")
+        slug = _sanitize_learning_token(str(lesson.get("slug") or ""), "")
+        if not slug:
+            continue
+        if slug in existing_slugs or slug in linked_stems:
+            continue
+
+        target = ldir / category / f"{slug}.md"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            resolved_target = target.resolve()
+            resolved_target.relative_to(ldir_resolved)
+        except Exception:
+            continue
+
+        title = WS_RE.sub(" ", str(lesson.get("title") or slug)).strip()
+        tags_raw = [
+            _sanitize_learning_token(str(t).lstrip("#"), "")
+            for t in (lesson.get("tags") or [])
+        ]
+        tags = [t for t in tags_raw if t]
+        summary = str(lesson.get("summary") or "").strip() or title
+
+        tag_yaml = ", ".join(tags)
+        doc_content = "\n".join([
+            "---",
+            f"title: {json.dumps(title)}",
+            f"category: {category}",
+            f"tags: [{tag_yaml}]",
+            f"date: {today_str}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+            "## Summary",
+            "",
+            summary,
+            "",
+            "## References",
+            "0",
+            "",
+        ])
+        _atomic_write_text(target, doc_content)
+
+        rel_repo = f"docs/learnings/{category}/{slug}.md"
+        written_rels.append(rel_repo)
+        existing_slugs.add(slug)
+        linked_stems.add(slug)
+
+        one_line_sum = WS_RE.sub(" ", summary).strip()[:180]
+        tag_str = " ".join(f"`#{t}`" for t in tags[:6])
+        entry_line = f"- [{title}](./{category}/{slug}.md) — {one_line_sum}" + (f" {tag_str}" if tag_str else "")
+        heading = f"## {category}/"
+        inserted = False
+        for idx, ln in enumerate(readme_lines):
+            if ln.strip() == heading:
+                insert_at = idx + 1
+                while insert_at < len(readme_lines) and (
+                    not readme_lines[insert_at].strip() or readme_lines[insert_at].startswith("- ")
+                ):
+                    insert_at += 1
+                readme_lines.insert(insert_at, entry_line)
+                inserted = True
+                break
+        if not inserted:
+            if readme_lines and readme_lines[-1].strip():
+                readme_lines.append("")
+            readme_lines.append(heading)
+            readme_lines.append("")
+            readme_lines.append(entry_line)
+
+    if written_rels:
+        _atomic_write_text(readme_path, "\n".join(readme_lines).rstrip() + "\n")
+    return written_rels
+
+
+def _extract_lessons_payload(raw: str) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
+    ephemeral_cid = ""
+    structured: dict[str, Any] | None = None
+    lessons: list[dict[str, Any]] = []
+    if not raw:
+        return ephemeral_cid, structured, lessons
+    with contextlib.suppress(Exception):
+        envelope = json.loads(raw)
+        if isinstance(envelope, dict):
+            ephemeral_cid = str(envelope.get("conversation_id") or envelope.get("session_id") or "")
+            if isinstance(envelope.get("structured_output"), dict):
+                structured = envelope["structured_output"]
+            elif isinstance(envelope.get("lessons"), list):
+                structured = envelope
+            elif isinstance(envelope.get("response"), str):
+                with contextlib.suppress(Exception):
+                    inner = json.loads(envelope["response"])
+                    if isinstance(inner, dict):
+                        structured = inner
+            if isinstance(structured, dict) and isinstance(structured.get("lessons"), list):
+                lessons = [x for x in structured["lessons"] if isinstance(x, dict)]
+    return ephemeral_cid, structured, lessons
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     cwd = str(Path(args.cwd or os.getcwd()).resolve())
     repo_root = resolve_repo_root(cwd)
@@ -1521,7 +1858,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         return 1
 
     st = load_state()
-    model = str(st.get("model") or "gemini-3.8-flash-low")
+    model = str(st.get("model") or "gemini-4-hydrogen-low")
     prompt = _build_extract_prompt(repo_root, substantive_turns[-2:])
     existing_brains, existing_convs = _snapshot_agy_state()
     ephemeral_cid = ""
@@ -1554,18 +1891,33 @@ def cmd_extract(args: argparse.Namespace) -> int:
         )
         raw = (proc.stdout or "").strip()
         display_out = raw
-        if raw:
+        ephemeral_cid, structured, lessons = _extract_lessons_payload(raw)
+        if structured is not None:
+            display_out = json.dumps(structured, indent=2)
+        elif raw:
             with contextlib.suppress(Exception):
-                envelope = json.loads(raw)
-                if isinstance(envelope, dict):
-                    ephemeral_cid = str(envelope.get("conversation_id") or envelope.get("session_id") or "")
-                    if isinstance(envelope.get("structured_output"), dict):
-                        display_out = json.dumps(envelope["structured_output"], indent=2)
-                    elif envelope.get("response"):
-                        display_out = str(envelope["response"])
+                env_obj = json.loads(raw)
+                if isinstance(env_obj, dict) and env_obj.get("response"):
+                    display_out = str(env_obj["response"])
+        written: list[str] = []
+        if proc.returncode == 0 and not args.dry_run and lessons:
+            written = _persist_extracted_lessons(repo_root, lessons)
+            if written and substantive_turns:
+                last_t = substantive_turns[-1]
+                _record_turn_outcome(
+                    cid,
+                    str(repo_root),
+                    "CAPTURED",
+                    files=written,
+                    summary=f"Auto-extracted {len(written)} learning(s)",
+                    code_edits=last_t.get("repo_code_edits"),
+                    error_steps=int(last_t.get("error_steps") or 0),
+                    turn_key=str(last_t.get("turn_key") or ""),
+                )
+                _mark_active_turn_recorded(cid, str(last_t.get("turn_key") or ""), "CAPTURED")
         if args.dry_run or not args.quiet:
             print(display_out[:4000] if display_out else "(empty extractor response)")
-        log_event(f"[EXTRACT] cid={cid[:8]} rc={proc.returncode} dry_run={bool(args.dry_run)}")
+        log_event(f"[EXTRACT] cid={cid[:8]} rc={proc.returncode} dry_run={bool(args.dry_run)} written={len(written)}")
         return 0 if proc.returncode == 0 else 1
     except Exception as exc:
         log_event(f"[ERROR] extract failed cid={cid[:8]}: {exc}")

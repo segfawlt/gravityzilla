@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -51,6 +52,40 @@ WATCHDOG_HOME = Path(
 CLI_DATA_DIR = Path(
     os.environ.get("AGY_CLI_DATA_DIR") or (Path.home() / ".gemini" / "antigravity-cli")
 ).expanduser()
+
+
+def _desktop_data_dir() -> Path:
+    override = os.environ.get("AGY_DESKTOP_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    if os.environ.get("AGY_CLI_DATA_DIR"):
+        return CLI_DATA_DIR.parent / "antigravity"
+    return Path.home() / ".gemini" / "antigravity"
+
+
+def _data_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for cand in (CLI_DATA_DIR, _desktop_data_dir()):
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(cand)
+    return dirs
+
+
+_BOOT_ID_CACHE: str | None = None
+
+
+def _get_boot_id() -> str:
+    global _BOOT_ID_CACHE
+    if _BOOT_ID_CACHE is not None:
+        return _BOOT_ID_CACHE
+    try:
+        _BOOT_ID_CACHE = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except Exception:
+        _BOOT_ID_CACHE = ""
+    return _BOOT_ID_CACHE
 
 STATE_FILE = WATCHDOG_HOME / "state.json"
 STATE_LOCK = WATCHDOG_HOME / ".state.lock"
@@ -172,6 +207,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "bg_hang_s": 90,
     "loops_blocked": 0,
     "git_guards_blocked": 0,
+    "secret_guards_blocked": 0,
+    "search_guards_blocked": 0,
+    "search_guards_warned": 0,
     "thrash_pivots": 0,
     "hangs_bounced": 0,
     "late_hangs_killed": 0,
@@ -183,8 +221,9 @@ def utc_iso_now() -> str:
 
 
 def ensure_dirs() -> None:
-    WATCHDOG_HOME.mkdir(parents=True, exist_ok=True)
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        WATCHDOG_HOME.mkdir(parents=True, exist_ok=True)
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def sanitize_cid(cid: str) -> str:
@@ -194,22 +233,42 @@ def sanitize_cid(cid: str) -> str:
     return ""
 
 
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def atomic_write_json(path: Path, data: dict[str, Any]) -> bool:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return False
 
 
 @contextlib.contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
+    fh = None
+    locked = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        locked = True
+    except OSError:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            if locked:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
 
 
 def load_state() -> dict[str, Any]:
@@ -257,6 +316,7 @@ def default_session(cid: str) -> dict[str, Any]:
         "model": "",
         "parent_cid": "",
         "role": "",
+        "is_subagent": False,
         "phase": "idle",
         "last_user_input": "",
         "model_started_mono_ns": 0,
@@ -265,13 +325,18 @@ def default_session(cid: str) -> dict[str, Any]:
         "turn_step_count": 0,
         "total_steps": 0,
         "turn_tool_count": 0,
+        "turn_broad_searches": 0,
+        "turn_scout_ran": False,
+        "search_guard_warned": False,
         "warned_step_45": False,
         "margin_step2_nudged": False,
         "mutation_seq": 0,
         "recent_calls": [],
         "file_hashes": {},
         "err_cursor_step_idx": -1,
+        "err_last_batch_id": None,
         "consecutive_same_err": {"sig": "", "count": 0, "sample": "", "warned_at": 0},
+        "consecutive_any_err": {"count": 0, "warned_at": 0, "last_sample": ""},
         "inflight_tools": {},
         "last_step": None,
         "pending_guidance": [],
@@ -344,7 +409,10 @@ def append_event(
     project: str = "",
     target: str = "",
 ) -> None:
-    ensure_dirs()
+    try:
+        ensure_dirs()
+    except OSError:
+        return
     record: dict[str, Any] = {
         "ts": utc_iso_now(),
         "mono_ns": time.monotonic_ns(),
@@ -378,7 +446,10 @@ def append_event(
 
 
 def log_line(msg: str) -> None:
-    ensure_dirs()
+    try:
+        ensure_dirs()
+    except OSError:
+        return
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{stamp}] {msg}\n"
     try:
@@ -644,8 +715,12 @@ def is_readonly_command(cmd: str) -> bool:
     return not is_mutating_shell_command(cmd)
 
 
-ENV_SECRET_FILE_RE = re.compile(r"^\.env(?:\..+)?$")
+ENV_SECRET_FILE_RE = re.compile(r"^\.env(?:[*?\[{].*|\..+)?$")
 ENV_TEMPLATE_FILE_RE = re.compile(r"^\.env\.(?:example|sample|template)$")
+ENV_WILDCARD_SECRET_RE = re.compile(
+    r"^[*?\[{].*\.env(?:[*?\[{].*|\.(?:local|dev|prod|production|staging|test|env|[*?\[{].*))?$"
+)
+ENV_WILDCARD_TEMPLATE_RE = re.compile(r"^[*?\[{].*\.env\.(?:example|sample|template)$")
 SHORT_FORCE_FLAG_RE = re.compile(r"^-[a-zA-Z]*f[a-zA-Z]*$")
 SHORT_ALL_FLAG_RE = re.compile(r"^-[a-zA-Z]*a[a-zA-Z]*$")
 
@@ -707,6 +782,196 @@ def _tokenize_segment(raw_seg: str, masked_seg: str) -> tuple[list[str], set[str
             continue
         break
     return tokens[idx:], env_assigns
+
+
+_RG_VALUE_FLAGS = {
+    "-e", "--regexp", "-f", "--file", "-g", "--glob", "--iglob", "-t", "--type",
+    "-T", "--type-not", "-m", "--max-count", "-A", "--before-context", "-B",
+    "--after-context", "-C", "--context", "-d", "--max-depth", "-j", "--threads",
+    "--color", "--colors", "--sort", "--sortr", "--encoding", "--replace", "-r",
+    "--pre", "--pre-glob", "--engine",
+}
+_GREP_VALUE_FLAGS = {
+    "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "--before-context",
+    "-B", "--after-context", "-C", "--context", "--include", "--exclude",
+    "--exclude-dir", "--color", "--label", "-G",
+}
+_GIT_GREP_VALUE_FLAGS = {"-e", "-f", "-A", "-B", "-C", "--max-depth", "-O", "--threads"}
+_SEARCH_REDIRECT_RE = re.compile(r"(?:^|\s)(?:[12]|&)?>>?\s*(?:\"[^\"]*\"|'[^']*'|&\d+|\S+)")
+
+
+def _split_command_segments_with_sep(cmd: str) -> list[tuple[str, str, str]]:
+    """Return [(raw_seg, masked_seg, prev_sep)] after stripping -c/-e bodies then heredocs."""
+    cleaned = re.sub(r"\s-(?:c|e)\s+(?:'[^']*'|\"(?:\\.|[^\"])*\")", " -c __INLINE__ ", cmd, flags=re.S)
+    cleaned = re.sub(r"<<[-~]?\s*['\"]?([A-Za-z_]\w*)['\"]?.*?(?:\n\1\b|$)", " <<HEREDOC ", cleaned, flags=re.S)
+    masked = QUOTED_STR_RE.sub(
+        lambda m: (m.group(0)[0] + (" " * (len(m.group(0)) - 2)) + m.group(0)[-1]) if len(m.group(0)) >= 2 else m.group(0),
+        cleaned,
+    )
+    segs: list[tuple[str, str, str]] = []
+    start = 0
+    prev_sep = ""
+    for m in re.finditer(r"&&|\|\||[;\n|]", masked):
+        raw_part = cleaned[start : m.start()].strip()
+        masked_part = masked[start : m.start()].strip()
+        if raw_part:
+            segs.append((raw_part, masked_part, prev_sep))
+        prev_sep = m.group(0)
+        start = m.end()
+    raw_tail = cleaned[start:].strip()
+    masked_tail = masked[start:].strip()
+    if raw_tail:
+        segs.append((raw_tail, masked_tail, prev_sep))
+    return segs
+
+
+def _strip_unquoted_redirects(raw_seg: str, masked_seg: str) -> tuple[str, str]:
+    raw_chars = list(raw_seg)
+    masked_chars = list(masked_seg)
+    for m in _SEARCH_REDIRECT_RE.finditer(masked_seg):
+        for i in range(m.start(), m.end()):
+            raw_chars[i] = " "
+            masked_chars[i] = " "
+    return "".join(raw_chars), "".join(masked_chars)
+
+
+def _is_single_file_target(arg: str, cwd: str) -> bool:
+    s = (arg or "").strip()
+    if not s or s in {".", ".."} or s.endswith("/"):
+        return False
+    if any(ch in s for ch in "*?[]{}"):
+        return False
+    cand = Path(s).expanduser()
+    if not cand.is_absolute() and cwd:
+        cand = Path(cwd) / cand
+    if cand.is_dir():
+        return False
+    if cand.is_file():
+        return True
+    return bool(cand.suffix)
+
+
+def _consume_flag_args(tokens: list[str], value_flags: set[str], stop_at_dash_dash: bool = True) -> tuple[list[str], bool]:
+    pos: list[str] = []
+    saw_explicit_pattern_flag = False
+    has_recursive = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if stop_at_dash_dash and tok == "--":
+            pos.extend(tokens[i + 1 :])
+            break
+        if tok in {"-e", "--regexp", "-f", "--file"}:
+            saw_explicit_pattern_flag = True
+        if tok in {"-r", "-R", "--recursive"} or (tok.startswith("-") and not tok.startswith("--") and ("r" in tok[1:] or "R" in tok[1:])):
+            has_recursive = True
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            if tok.startswith(("--regexp=", "--file=")):
+                saw_explicit_pattern_flag = True
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+    return pos, (saw_explicit_pattern_flag or has_recursive)
+
+
+def is_broad_repo_search(cmd: str, cwd: str = "") -> bool:
+    """Return True when `cmd` runs an unrestricted multi-file search (`rg`/`grep`/`find`/`fd`) across dirs."""
+    if not (cmd or "").strip():
+        return False
+    cur_dir = cwd or os.getcwd()
+    for raw_seg, masked_seg, prev_sep in _split_command_segments_with_sep(cmd):
+        if prev_sep == "|":
+            continue
+        raw_clean, masked_clean = _strip_unquoted_redirects(raw_seg, masked_seg)
+        tokens, _ = _tokenize_segment(raw_clean, masked_clean)
+        if not tokens:
+            continue
+        verb = Path(tokens[0]).name.lower()
+        rest = tokens[1:]
+        if verb == "cd" and rest and not rest[0].startswith("-"):
+            cand = Path(rest[0]).expanduser()
+            cur_dir = str(cand if cand.is_absolute() else (Path(cur_dir) / cand))
+            continue
+
+        if verb in {"rg", "ripgrep", "ag", "ack"}:
+            pos, has_flag = _consume_flag_args(rest, _RG_VALUE_FLAGS)
+            # If -e/-f provided, all positional args are paths; otherwise first positional is pattern.
+            saw_pat_flag = any(
+                t in {"-e", "--regexp", "-f", "--file"} or t.startswith(("--regexp=", "--file="))
+                for t in rest
+            )
+            paths = pos if saw_pat_flag else pos[1:]
+            if not paths:
+                return True
+            if not all(_is_single_file_target(p, cur_dir) for p in paths):
+                return True
+            continue
+
+        if verb in {"grep", "egrep", "fgrep"}:
+            pos, has_flag = _consume_flag_args(rest, _GREP_VALUE_FLAGS)
+            saw_pat_flag = any(
+                t in {"-e", "--regexp", "-f", "--file"} or t.startswith(("--regexp=", "--file="))
+                for t in rest
+            )
+            paths = pos if saw_pat_flag else pos[1:]
+            if not paths:
+                return True
+            if not all(_is_single_file_target(p, cur_dir) for p in paths):
+                return True
+            continue
+
+        if verb == "git":
+            git_dir = cur_dir
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "-C" and i + 1 < len(rest):
+                    cand = Path(rest[i + 1]).expanduser()
+                    git_dir = str(cand if cand.is_absolute() else (Path(git_dir) / cand))
+                    i += 2
+                    continue
+                if tok in {"-c", "--git-dir", "--work-tree"}:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if i < len(rest) and rest[i] == "grep":
+                g_rest = rest[i + 1 :]
+                if "--" in g_rest:
+                    dd = g_rest.index("--")
+                    paths = g_rest[dd + 1 :]
+                else:
+                    pos, _ = _consume_flag_args(g_rest, _GIT_GREP_VALUE_FLAGS, stop_at_dash_dash=False)
+                    saw_pat_flag = any(t in {"-e", "-f"} or t.startswith(("-e", "-f")) for t in g_rest)
+                    paths = pos if saw_pat_flag else pos[1:]
+                if not paths or not all(_is_single_file_target(p, git_dir) for p in paths):
+                    return True
+            continue
+
+        if verb == "find":
+            paths: list[str] = []
+            for tok in rest:
+                if tok.startswith("-") or tok in {"(", ")", "!", "-o", "-a"}:
+                    break
+                paths.append(tok)
+            if not paths or not all(_is_single_file_target(p, cur_dir) for p in paths):
+                return True
+            continue
+
+        if verb in {"fd", "fdfind"}:
+            fd_val_flags = {"-t", "--type", "-e", "--extension", "-E", "--exclude", "-d", "--max-depth", "-c", "--color", "-S", "--size", "-j", "--threads", "--search-path"}
+            pos, _ = _consume_flag_args(rest, fd_val_flags)
+            paths = pos[1:]
+            if not paths or not all(_is_single_file_target(p, cur_dir) for p in paths):
+                return True
+            continue
+    return False
 
 
 def _run_git_readonly(git_dir: str, *args: str) -> tuple[bool, str]:
@@ -860,8 +1125,13 @@ def resolve_edited_file_path(targs: dict[str, Any], cwd: str) -> Path | None:
 
 def read_db_active_indices(cid: str) -> tuple[bool, set[int], set[int], set[int]]:
     """Return (db_ok, running_idxs, generating_idxs, waiting_idxs) using idx_steps_status."""
-    db_path = CLI_DATA_DIR / "conversations" / f"{cid}.db"
-    if not db_path.is_file():
+    db_path: Path | None = None
+    for ddir in _data_dirs():
+        cand = ddir / "conversations" / f"{cid}.db"
+        if cand.is_file():
+            db_path = cand
+            break
+    if db_path is None:
         return False, set(), set(), set()
     running: set[int] = set()
     generating: set[int] = set()
@@ -887,8 +1157,13 @@ def read_db_active_indices(cid: str) -> tuple[bool, set[int], set[int], set[int]
 
 def is_step_running_in_db(cid: str, step_idx: int) -> bool | None:
     """Return True if status==2 (RUNNING), False if finished/other, None if DB/row absent."""
-    db_path = CLI_DATA_DIR / "conversations" / f"{cid}.db"
-    if not db_path.is_file():
+    db_path: Path | None = None
+    for ddir in _data_dirs():
+        cand = ddir / "conversations" / f"{cid}.db"
+        if cand.is_file():
+            db_path = cand
+            break
+    if db_path is None:
         return None
     try:
         with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.4)) as conn:
@@ -906,8 +1181,13 @@ def find_running_bg_tasks(cid: str) -> list[dict[str, Any]]:
     backgrounded run_command steps, excluding Timer: schedules, IsDaemon=true tasks,
     and tasks already finished in conversations/<cid>.db.
     """
-    tpath = CLI_DATA_DIR / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
-    if not tpath.is_file():
+    tpath: Path | None = None
+    bdir = _resolve_brain_dir(cid)
+    if bdir is not None:
+        cand = bdir / ".system_generated" / "logs" / "transcript_full.jsonl"
+        if cand.is_file():
+            tpath = cand
+    if tpath is None:
         return []
     try:
         size = tpath.stat().st_size
@@ -980,8 +1260,9 @@ def find_running_bg_tasks(cid: str) -> list[dict[str, Any]]:
 
 
 def read_task_log_tail(cid: str, step_idx: int, max_bytes: int = 512) -> tuple[int, str]:
-    log_path = CLI_DATA_DIR / "brain" / cid / ".system_generated" / "tasks" / f"task-{step_idx}.log"
-    if not log_path.is_file():
+    bdir = _resolve_brain_dir(cid)
+    log_path = (bdir / ".system_generated" / "tasks" / f"task-{step_idx}.log") if bdir else None
+    if log_path is None or not log_path.is_file():
         return 0, ""
     try:
         size = log_path.stat().st_size
@@ -1001,11 +1282,12 @@ def resolve_transcript_path(cid: str, payload: dict[str, Any] | None = None) -> 
             p = Path(raw_tp).expanduser()
             if p.is_file():
                 return p
-    logs_dir = CLI_DATA_DIR / "brain" / cid / ".system_generated" / "logs"
-    for fname in ("transcript.jsonl", "transcript_full.jsonl"):
-        cand = logs_dir / fname
-        if cand.is_file():
-            return cand
+    for ddir in _data_dirs():
+        logs_dir = ddir / "brain" / cid / ".system_generated" / "logs"
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = logs_dir / fname
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -1183,6 +1465,8 @@ def _extract_spawned_subagent_cid(cid: str, payload: dict[str, Any] | None, step
 
 def _reset_error_hits(sess: dict[str, Any]) -> None:
     sess["consecutive_same_err"] = {"sig": "", "count": 0, "sample": "", "warned_at": 0}
+    sess["consecutive_any_err"] = {"count": 0, "warned_at": 0, "last_sample": ""}
+    sess["err_last_batch_id"] = None
 
 
 def _record_error_hit(sess: dict[str, Any], sample_raw: str) -> None:
@@ -1203,6 +1487,11 @@ def _record_error_hit(sess: dict[str, Any], sample_raw: str) -> None:
             "warned_at": 0,
         }
     sess["consecutive_same_err"] = err_state
+
+    any_err = sess.get("consecutive_any_err") or {"count": 0, "warned_at": 0, "last_sample": ""}
+    any_err["count"] = int(any_err.get("count") or 0) + 1
+    any_err["last_sample"] = txt.splitlines()[0][:180]
+    sess["consecutive_any_err"] = any_err
 
 
 def _extract_meaningful_error_line(raw_err: str, content: str, exit_rc: int) -> str:
@@ -1227,6 +1516,18 @@ def _extract_meaningful_error_line(raw_err: str, content: str, exit_rc: int) -> 
     return f"Command exited with code {exit_rc}"
 
 
+_HOOK_DENIAL_MARKERS = (
+    "[Watchdog] Blocked",
+    "[Watchdog Git Guard]",
+    "[Watchdog Secret Guard]",
+    "tool call denied by pre-tool hook",
+)
+
+
+def _is_hook_denial_step(raw_err: str, content: str) -> bool:
+    return any(m in raw_err or m in content for m in _HOOK_DENIAL_MARKERS)
+
+
 def sync_transcript_errors(
     sess: dict[str, Any],
     cid: str,
@@ -1236,6 +1537,7 @@ def sync_transcript_errors(
     """
     Sync consecutive error streaks from `transcript.jsonl` (`GENERIC` steps), catching
     non-zero `run_command` exits where `agy` delivers `error=""` to `PostToolUse`.
+    Ignores hook denials and coalesces multiple failures from the same parallel batch.
     """
     tpath = resolve_transcript_path(cid, payload)
     if not tpath or not tpath.is_file():
@@ -1275,22 +1577,42 @@ def sync_transcript_errors(
         return
 
     cursor = int(sess.get("err_cursor_step_idx") or -1)
+    current_batch_id: int | None = None
     for d in parsed:
         s_idx = int(d["step_index"])
+        etype = str(d.get("type") or "")
+        if etype == "USER_INPUT":
+            current_batch_id = None
+        elif etype == "PLANNER_RESPONSE":
+            current_batch_id = s_idx
+
         if s_idx <= cursor:
             continue
-        if d.get("type") != "GENERIC":
+        if etype != "GENERIC":
             cursor = s_idx
             continue
+
         status = str(d.get("status") or "")
         content = str(d.get("content") or "")
         raw_err = str(d.get("error") or "").strip()
+        if _is_hook_denial_step(raw_err, content):
+            cursor = s_idx
+            continue
+
         m_rc = CMD_EXIT_CODE_RE.search(content)
         exit_rc = int(m_rc.group(1)) if m_rc else 0
         if status == "ERROR" or exit_rc != 0:
+            if current_batch_id is not None and sess.get("err_last_batch_id") == current_batch_id:
+                cursor = s_idx
+                continue
             sample = _extract_meaningful_error_line(raw_err, content, exit_rc)
             _record_error_hit(sess, sample)
+            if current_batch_id is not None:
+                sess["err_last_batch_id"] = current_batch_id
         else:
+            if current_batch_id is not None and sess.get("err_last_batch_id") == current_batch_id:
+                cursor = s_idx
+                continue
             _reset_error_hits(sess)
             if (sess.get("last_alert") or {}).get("kind") == "loop":
                 sess["last_alert"] = None
@@ -1378,19 +1700,49 @@ def _read_hook_payload() -> dict[str, Any]:
 
 
 def _is_subagent_turn(cid: str, sess: dict[str, Any], payload: dict[str, Any], user_in: str) -> bool:
-    """Return True when the hook fired inside a subagent or internal worker session."""
+    """Return True when the hook fired inside a CLI or Desktop subagent / internal worker session."""
+    if sess.get("is_subagent") is True:
+        return True
+    detected = False
     if sess.get("parent_cid") or sess.get("role"):
-        return True
-    if payload.get("parentConversationId") or payload.get("isSubagent"):
-        return True
-    if user_in.lstrip().startswith("[AGY_INTERNAL_WORKER]"):
-        return True
-    brain_root = CLI_DATA_DIR / "brain"
-    if brain_root.is_dir():
-        with contextlib.suppress(OSError):
-            if any(brain_root.glob(f"*/.system_generated/subagents/{cid}.json")):
-                return True
-    return False
+        detected = True
+    elif payload.get("parentConversationId") or payload.get("isSubagent"):
+        detected = True
+    elif user_in.lstrip().startswith("[AGY_INTERNAL_WORKER]"):
+        detected = True
+
+    if not detected:
+        for ddir in _data_dirs():
+            brain_root = ddir / "brain"
+            if brain_root.is_dir():
+                with contextlib.suppress(OSError):
+                    if any(brain_root.glob(f"*/.system_generated/subagents/{cid}.json")):
+                        detected = True
+                        break
+
+    if not detected:
+        for ddir in _data_dirs():
+            sum_db = ddir / "conversation_summaries.db"
+            if not sum_db.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                with contextlib.closing(sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=0.4)) as conn:
+                    row = conn.execute(
+                        "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?",
+                        (cid,),
+                    ).fetchone()
+                if row:
+                    p_cid = str(row[0] or "").strip()
+                    depth = int(row[1] or 0)
+                    if depth > 0 or bool(p_cid):
+                        if p_cid and not sess.get("parent_cid"):
+                            sess["parent_cid"] = p_cid
+                        detected = True
+                        break
+
+    if detected:
+        sess["is_subagent"] = True
+    return detected
 
 
 def _is_margin_enabled() -> bool:
@@ -1414,19 +1766,19 @@ def _is_margin_enabled() -> bool:
 
 
 def _resolve_brain_dir(cid: str, payload: dict[str, Any] | None = None) -> Path | None:
-    """Resolve `<brain>` directory for `cid` across transcript path, CLI_DATA_DIR, and home products."""
+    """Resolve `<brain>` directory for `cid` across transcript path, CLI_DATA_DIR, Desktop, and IDE."""
     tp = resolve_transcript_path(cid, payload)
     if tp and tp.parent.name == "logs" and tp.parent.parent.name == ".system_generated":
         return tp.parent.parent.parent
-    cli_brain = CLI_DATA_DIR / "brain" / cid
-    if cli_brain.is_dir():
-        return cli_brain
-    gemini_dir = Path.home() / ".gemini"
-    for prod in ("antigravity-cli", "antigravity", "antigravity-ide"):
-        cand = gemini_dir / prod / "brain" / cid
+    for ddir in _data_dirs():
+        cand = ddir / "brain" / cid
         if cand.is_dir():
             return cand
-    return cli_brain if cid else None
+    if not os.environ.get("AGY_CLI_DATA_DIR"):
+        ide_brain = Path.home() / ".gemini" / "antigravity-ide" / "brain" / cid
+        if ide_brain.is_dir():
+            return ide_brain
+    return (CLI_DATA_DIR / "brain" / cid) if cid else None
 
 
 def _margin_topics_worker_path() -> Path | None:
@@ -1578,13 +1930,97 @@ def _intent_has_fresh_take(brain: Path | None, user_step: int | None, since_epoc
     return False
 
 
+def _is_margin_intent_call(tc: dict[str, Any]) -> bool:
+    name = str(tc.get("name") or "")
+    if name == "margin_intent" or name.startswith("margin"):
+        return True
+    if name == "call_mcp_tool":
+        args = tc.get("args") if tc.get("args") is not None else tc.get("arguments")
+        if isinstance(args, str):
+            with contextlib.suppress(Exception):
+                args = json.loads(args)
+        if isinstance(args, dict):
+            srv = str(args.get("ServerName") or "").strip('"')
+            tl = str(args.get("ToolName") or "").strip('"')
+            if srv.startswith("margin") or tl == "margin_intent" or tl.startswith("margin_"):
+                return True
+    return False
+
+
+def _prev_turn_used_work_tools(
+    brain: Path | None,
+    prev_user_step: int | None,
+    cur_user_step: int | None,
+    cid: str = "",
+    payload: dict[str, Any] | None = None,
+) -> bool | None:
+    """Return True if the turn starting at `prev_user_step` invoked any non-Margin tool, False if tool-free, else None."""
+    if prev_user_step is None:
+        return None
+    tpath: Path | None = None
+    if brain:
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = brain / ".system_generated" / "logs" / fname
+            if cand.is_file():
+                tpath = cand
+                break
+    if tpath is None and cid:
+        tpath = resolve_transcript_path(cid, payload)
+    if tpath is None or not tpath.is_file():
+        return None
+
+    in_prev_turn = False
+    saw_planner = False
+    used_work_tool = False
+    with contextlib.suppress(Exception):
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                etype = entry.get("type")
+                step_idx = entry.get("step_index")
+                if etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+                    if step_idx == prev_user_step:
+                        in_prev_turn = True
+                        saw_planner = False
+                        used_work_tool = False
+                        continue
+                    if in_prev_turn or (
+                        cur_user_step is not None and isinstance(step_idx, int) and step_idx >= cur_user_step
+                    ):
+                        break
+                if not in_prev_turn:
+                    continue
+                if etype == "PLANNER_RESPONSE":
+                    saw_planner = True
+                    for tc in entry.get("tool_calls") or []:
+                        if isinstance(tc, dict) and not _is_margin_intent_call(tc):
+                            used_work_tool = True
+                            break
+                if used_work_tool:
+                    break
+    if not saw_planner:
+        return None
+    return used_work_tool
+
+
 def _prev_turn_missed_margin(
     brain: Path | None,
     prev_user_step: int | None,
     prev_turn_started: float,
     prev_had_user_in: bool,
+    prev_used_work_tools: bool | None = None,
 ) -> bool:
-    """Detect whether an immediately preceding turn never reported a valid `take` to `margin_intent`."""
+    """Detect whether an immediately preceding work turn never reported a valid `take` to `margin_intent`."""
+    if prev_used_work_tools is False:
+        return False
     if prev_user_step is not None:
         data, _ = _read_margin_intent(brain)
         if not data or not _has_valid_take(data):
@@ -1650,6 +2086,10 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                 if cur_user_step is not None:
                     sess["last_user_step"] = cur_user_step
                 sess["turn_tool_count"] = 0
+                sess["turn_broad_searches"] = 0
+                sess["turn_scout_ran"] = False
+                sess["search_guard_warned"] = False
+                sess["consecutive_any_err"] = {"count": 0, "warned_at": 0, "last_sample": ""}
                 sess["turn_step_count"] = max(1, t_turn_steps + 1)
                 sess["total_steps"] = max(int(sess.get("total_steps") or 0) + 1, t_total_steps + 1)
                 sess["turn_started_epoch"] = now
@@ -1678,13 +2118,18 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                     )
                     if not already_fresh:
                         eff_prev_step = prev_tx_user_step if prev_tx_user_step is not None else prev_recorded_step
-                        if _prev_turn_missed_margin(margin_brain, eff_prev_step, prev_turn_started, prev_had_user_in):
+                        prev_used_tools = _prev_turn_used_work_tools(
+                            margin_brain, eff_prev_step, cur_user_step, cid, payload
+                        )
+                        if _prev_turn_missed_margin(
+                            margin_brain, eff_prev_step, prev_turn_started, prev_had_user_in, prev_used_tools
+                        ):
                             inject_msgs.append(
-                                f"Margin missed last turn: call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) FIRST (including Plan Mode)."
+                                f"Margin missed last turn: call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) in the same parallel batch as your first tool call — never solo; skip if answering with zero tools (Plan Mode ok)."
                             )
                         else:
                             inject_msgs.append(
-                                f"Margin Overview (Step 1): call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) FIRST before other tools (Plan Mode ok; schema in rules)."
+                                f"Margin Overview (Step 1): if using tools, call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) in the same parallel batch as your first tool call — never solo; skip on tool-free replies (Plan Mode ok; schema in rules)."
                             )
                 elif (
                     not _intent_has_fresh_take(
@@ -1722,6 +2167,23 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                 sess["last_alert"] = {"kind": "loop", "detail": f"err×{err_cnt}", "ts": now}
                 thrash_triggered = True
 
+            any_err = sess.get("consecutive_any_err") or {}
+            any_cnt = int(any_err.get("count") or 0)
+            any_warned = int(any_err.get("warned_at") or 0)
+            if thrash_triggered:
+                if any_cnt > any_warned:
+                    any_err["warned_at"] = any_cnt
+                    sess["consecutive_any_err"] = any_err
+            elif any_cnt >= 3 and any_warned < any_cnt:
+                any_err["warned_at"] = any_cnt
+                sess["consecutive_any_err"] = any_err
+                any_sample = str(any_err.get("last_sample") or "failed command")
+                inject_msgs.append(
+                    f"Verify-Escalation Check ({any_cnt} consecutive failed tool/command runs; latest: `{any_sample}`). "
+                    "Stop iterating blindly: tighten the plan/brief first, or escalate one model/effort tier if hidden invariants remain."
+                )
+                sess["last_alert"] = {"kind": "loop", "detail": f"fail×{any_cnt}", "ts": now}
+
             turn_steps = int(sess.get("turn_step_count") or 0)
             turn_tools = int(sess.get("turn_tool_count") or 0)
             if (turn_steps >= 25 or turn_tools >= 45) and not sess.get("warned_step_45"):
@@ -1757,6 +2219,545 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
         return 0
 
 
+
+SECRET_GUARD_FILE_TOOLS = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "edit_file",
+        "write_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "create_file",
+        "delete_file",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+        "view_file_outline",
+        "view_code_item",
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "LS",
+    }
+)
+SECRET_PATH_ARG_KEYS = (
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+    "path",
+    "file_path",
+    "target_file",
+    "dir",
+)
+SECRET_EXTS = frozenset({".pem", ".key", ".p12", ".jks"})
+PROTECTED_GLOB_SEGMENTS = frozenset(
+    {
+        "Downloads",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        "gcloud",
+        ".git-credentials",
+    }
+)
+SIMPLE_ENV_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+SECRET_CREDENTIAL_NAME_RE = re.compile(
+    r"^(?:\.credentials.*|credentials|.*credentials.*\.(?:json|yaml|yml|toml|env|pem|key|txt|ini|conf|xml))$"
+)
+PROC_ENVIRON_RE = re.compile(r"/proc/[^/\s'\";|&]+/environ\b")
+SECRET_REDIRECT_PREFIX_RE = re.compile(r"^(?:[12]|&)?(?:>>?|<<?|<)")
+
+
+def _protected_home_paths() -> tuple[Path, ...]:
+    home = Path.home()
+    return (
+        home / "Downloads",
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / ".azure",
+        home / ".kube",
+        home / ".docker",
+        home / ".config" / "gcloud",
+        home / ".git-credentials",
+    )
+
+
+def _expand_secret_path_target(raw_path: str) -> Path:
+    s = (raw_path or "").strip().strip('"').strip("'")
+    home = Path.home()
+    if s in {"~", "$HOME", "${HOME}"}:
+        return home
+    if s.startswith("~/"):
+        return home / s[2:]
+    if s.startswith("$HOME/"):
+        return home / s[6:]
+    if s.startswith("${HOME}/"):
+        return home / s[8:]
+    return Path(os.path.expanduser(s))
+
+
+def _expand_simple_env_vars(text: str, env_vars: dict[str, str]) -> str:
+    if not env_vars or "$" not in text:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2)
+        if name == "HOME" or name not in env_vars:
+            return m.group(0)
+        return env_vars[name]
+
+    return SIMPLE_ENV_VAR_REF_RE.sub(_repl, text)
+
+
+def _expand_simple_brace_glob(pattern: str) -> list[str]:
+    m = re.search(r"\{([^{}]+)\}", pattern)
+    if not m or "," not in m.group(1):
+        return [pattern]
+    prefix, suffix = pattern[: m.start()], pattern[m.end() :]
+    return [f"{prefix}{alt.strip()}{suffix}" for alt in m.group(1).split(",") if alt.strip()]
+
+
+def _is_env_secret_basename(bname: str) -> bool:
+    if ENV_SECRET_FILE_RE.match(bname) and not ENV_TEMPLATE_FILE_RE.match(bname):
+        return True
+    low = bname.lower()
+    if ENV_WILDCARD_SECRET_RE.match(low) and not ENV_WILDCARD_TEMPLATE_RE.match(low):
+        return True
+    return False
+
+
+def _is_protected_secret_path(raw_path: str, cwd: str = "") -> str:
+    """Return a short matched rule label if `raw_path` targets a protected/secret path, else empty string."""
+    s = (raw_path or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    if PROC_ENVIRON_RE.search(s):
+        return "/proc/*/environ"
+
+    home = Path.home()
+    expanded = _expand_secret_path_target(s)
+    if not expanded.is_absolute() and cwd:
+        expanded = Path(cwd) / expanded
+
+    norm_candidates = [Path(os.path.normpath(str(expanded)))]
+    with contextlib.suppress(OSError):
+        norm_candidates.append(expanded.resolve())
+
+    protected_roots = _protected_home_paths()
+    for cand in norm_candidates:
+        for root in protected_roots:
+            root_norm = Path(os.path.normpath(str(root)))
+            if cand == root_norm or root_norm in cand.parents:
+                return f"~/{root.relative_to(home)}"
+            with contextlib.suppress(OSError):
+                root_res = root.resolve()
+                if cand == root_res or root_res in cand.parents:
+                    return f"~/{root.relative_to(home)}"
+
+    bname = norm_candidates[0].name
+    low_name = bname.lower()
+    if _is_env_secret_basename(bname):
+        return bname
+    if norm_candidates[0].suffix.lower() in SECRET_EXTS:
+        return f"*{norm_candidates[0].suffix.lower()}"
+    if SECRET_CREDENTIAL_NAME_RE.match(low_name):
+        return bname
+    return ""
+
+
+def _split_raw_shell_segments_preserving_inline(cmd: str) -> list[tuple[str, str]]:
+    """Split on unquoted shell separators without stripping `-c`/`-e` inline code."""
+    masked = QUOTED_STR_RE.sub(
+        lambda m: (m.group(0)[0] + (" " * (len(m.group(0)) - 2)) + m.group(0)[-1]) if len(m.group(0)) >= 2 else m.group(0),
+        cmd,
+    )
+    segs: list[tuple[str, str]] = []
+    start = 0
+    for m in re.finditer(r"&&|\|\||[;\n|]", masked):
+        raw_part = cmd[start : m.start()].strip()
+        masked_part = masked[start : m.start()].strip()
+        if raw_part:
+            segs.append((raw_part, masked_part))
+        start = m.end()
+    raw_tail = cmd[start:].strip()
+    masked_tail = masked[start:].strip()
+    if raw_tail:
+        segs.append((raw_tail, masked_tail))
+    return segs
+
+
+_INLINE_SCRIPT_SECRET_LIT_RE = re.compile(
+    r"""(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n]+)`)"""
+)
+
+
+def _check_inline_code_secret_refs(script: str, cwd: str) -> str:
+    if not script:
+        return ""
+    if PROC_ENVIRON_RE.search(script):
+        return "[Watchdog Secret Guard] Blocked reading `/proc/*/environ`."
+    home = Path.home()
+    for root in _protected_home_paths():
+        rel = root.relative_to(home)
+        for prefix in (str(home), "~", "$HOME", "${HOME}"):
+            needle = f"{prefix}/{rel}"
+            if needle in script:
+                return f"[Watchdog Secret Guard] Blocked inline script referencing protected path (`~/{rel}`)."
+    for m in _INLINE_SCRIPT_SECRET_LIT_RE.finditer(script):
+        lit = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not lit or any(ch in lit for ch in ("\n", " ")):
+            continue
+        cands = [lit]
+        if lit.startswith(("<", ">", "+<", "+>")) and not lit.endswith(">"):
+            stripped_lit = lit.lstrip("<>+")
+            if stripped_lit:
+                cands.append(stripped_lit)
+        for cand_lit in cands:
+            hit = _is_protected_secret_path(cand_lit, cwd)
+            if hit:
+                return f"[Watchdog Secret Guard] Blocked inline script referencing secret path (`{hit}`)."
+    return ""
+
+
+def _check_shell_secret_guard(
+    cmd: str,
+    cwd: str,
+    _depth: int = 0,
+    _env_vars: dict[str, str] | None = None,
+) -> str:
+    if not (cmd or "").strip() or _depth > 3:
+        return ""
+    if PROC_ENVIRON_RE.search(cmd):
+        return "[Watchdog Secret Guard] Blocked reading `/proc/*/environ`."
+
+    cur_dir = cwd or ""
+    env_vars: dict[str, str] = dict(_env_vars) if _env_vars else {}
+    for raw_seg, masked_seg in _split_raw_shell_segments_preserving_inline(cmd):
+        while raw_seg and masked_seg:
+            if masked_seg.startswith("("):
+                raw_seg = raw_seg[1:].lstrip()
+                masked_seg = masked_seg[1:].lstrip()
+                continue
+            if masked_seg.startswith("{") and len(masked_seg) > 1 and masked_seg[1].isspace():
+                raw_seg = raw_seg[1:].lstrip()
+                masked_seg = masked_seg[1:].lstrip()
+                continue
+            break
+        while raw_seg and masked_seg:
+            if masked_seg.endswith(")") and masked_seg.count("(") < masked_seg.count(")"):
+                raw_seg = raw_seg[:-1].rstrip()
+                masked_seg = masked_seg[:-1].rstrip()
+                continue
+            if (
+                masked_seg.endswith("}")
+                and len(masked_seg) > 1
+                and masked_seg[-2].isspace()
+                and masked_seg.count("{") < masked_seg.count("}")
+            ):
+                raw_seg = raw_seg[:-1].rstrip()
+                masked_seg = masked_seg[:-1].rstrip()
+                continue
+            break
+        if not raw_seg:
+            continue
+        try:
+            raw_tokens = shlex.split(raw_seg)
+        except ValueError:
+            raw_tokens = masked_seg.split()
+        if not raw_tokens:
+            continue
+
+        # Peel inline assignments and generic non-`env` wrappers so `env VAR=1 pytest` vs bare `env` is exact.
+        idx = 0
+        while idx < len(raw_tokens):
+            tok = raw_tokens[idx]
+            if "=" in tok and not tok.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                k, v = tok.split("=", 1)
+                v_exp = _expand_simple_env_vars(v, env_vars)
+                hit = _is_protected_secret_path(v_exp, cur_dir)
+                if hit:
+                    return f"[Watchdog Secret Guard] Blocked assignment referencing protected/secret path (`{hit}`)."
+                if k != "HOME":
+                    env_vars[k] = v_exp
+                idx += 1
+                continue
+            base = Path(tok).name
+            if base == "rtk":
+                idx += 1
+                if idx < len(raw_tokens) and raw_tokens[idx] == "bypass":
+                    idx += 1
+                continue
+            if base in {"sudo", "nohup", "time", "nice", "command", "stdbuf", "setsid"}:
+                idx += 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    idx += 1
+                continue
+            if base == "timeout":
+                idx += 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    idx += 1
+                if idx < len(raw_tokens) and re.match(r"^\d+[smhd]?$", raw_tokens[idx]):
+                    idx += 1
+                continue
+            break
+
+        cmd_tokens = raw_tokens[idx:]
+        if not cmd_tokens:
+            continue
+        verb = Path(cmd_tokens[0]).name
+        rest = cmd_tokens[1:]
+
+        if verb == "cd":
+            if not rest:
+                cur_dir = str(Path.home())
+                continue
+            if rest == ["-"]:
+                continue
+            ci = 0
+            while ci < len(rest):
+                if rest[ci] == "--":
+                    ci += 1
+                    break
+                if rest[ci] != "-" and rest[ci].startswith("-"):
+                    ci += 1
+                    continue
+                break
+            cd_arg = rest[ci] if ci < len(rest) else ""
+            if not cd_arg:
+                cur_dir = str(Path.home())
+                continue
+            target_dir = _expand_simple_env_vars(cd_arg, env_vars)
+            hit = _is_protected_secret_path(target_dir, cur_dir)
+            if hit:
+                return f"[Watchdog Secret Guard] Blocked `cd` into protected/secret path (`{hit}`)."
+            cand = _expand_secret_path_target(target_dir)
+            cur_dir = str(os.path.normpath(str(cand if cand.is_absolute() else (Path(cur_dir or ".") / cand))))
+            continue
+
+        if verb == "env":
+            sub_idx = 0
+            while sub_idx < len(rest):
+                rtok = rest[sub_idx]
+                if rtok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}:
+                    sub_idx += 2
+                    continue
+                if rtok.startswith("-"):
+                    sub_idx += 1
+                    continue
+                if "=" in rtok and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rtok):
+                    k, v = rtok.split("=", 1)
+                    v_exp = _expand_simple_env_vars(v, env_vars)
+                    hit = _is_protected_secret_path(v_exp, cur_dir)
+                    if hit:
+                        return f"[Watchdog Secret Guard] Blocked `env` assignment referencing protected/secret path (`{hit}`)."
+                    if k != "HOME":
+                        env_vars[k] = v_exp
+                    sub_idx += 1
+                    continue
+                break
+            if sub_idx >= len(rest):
+                return "[Watchdog Secret Guard] Blocked standalone `env` dump."
+            cmd_tokens = rest[sub_idx:]
+            verb = Path(cmd_tokens[0]).name
+            rest = cmd_tokens[1:]
+
+        if verb == "printenv":
+            return "[Watchdog Secret Guard] Blocked `printenv` environment dump."
+        if verb == "set" and not rest:
+            return "[Watchdog Secret Guard] Blocked bare `set` environment dump."
+        if verb == "export" and (
+            not rest or any(t == "-p" or (t.startswith("-") and not t.startswith("--") and "p" in t[1:]) for t in rest)
+        ):
+            return "[Watchdog Secret Guard] Blocked `export -p` environment dump."
+        if verb == "declare":
+            has_x = any(t.startswith("-") and not t.startswith("--") and "x" in t[1:] for t in rest)
+            has_assign = any("=" in t and not t.startswith("-") for t in rest)
+            if has_x and not has_assign:
+                return "[Watchdog Secret Guard] Blocked `declare -x` environment dump."
+
+        # Allow `git restore --staged .env` / `git rm --cached .env` remediation suggested by Git Guard.
+        if verb == "git":
+            sub = ""
+            git_rest: list[str] = []
+            skip_next = False
+            for gi, gt in enumerate(rest):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if gt in {"-C", "-c", "--git-dir", "--work-tree"}:
+                    skip_next = True
+                    continue
+                if gt.startswith("-"):
+                    continue
+                sub = gt
+                git_rest = rest[gi + 1 :]
+                break
+            if (sub == "restore" and "--staged" in git_rest) or (sub == "rm" and "--cached" in git_rest):
+                continue
+            if sub in {"status", "commit", "add", "check-ignore"}:
+                # `git commit` `.env` staging is handled by `check_git_safety_guard`; skip `-m` message text.
+                filtered: list[str] = []
+                skip_m = False
+                for gt in rest:
+                    if skip_m:
+                        skip_m = False
+                        continue
+                    if gt in {"-m", "--message", "-F", "--file"}:
+                        skip_m = True
+                        continue
+                    if gt.startswith(("--message=", "--file=")):
+                        continue
+                    filtered.append(gt)
+                rest_to_scan = filtered
+            else:
+                rest_to_scan = rest
+        else:
+            rest_to_scan = rest
+
+        if verb in {"bash", "sh", "zsh", "dash", "fish"}:
+            for si, st in enumerate(rest):
+                if st == "-c" or (st.startswith("-") and not st.startswith("--") and "c" in st[1:]):
+                    if si + 1 < len(rest):
+                        sub_hit = _check_shell_secret_guard(rest[si + 1], cur_dir, _depth=_depth + 1, _env_vars=env_vars)
+                        if sub_hit:
+                            return sub_hit
+        elif verb.startswith(("python", "node", "perl", "ruby")):
+            for si, st in enumerate(rest):
+                inline_code = ""
+                if verb.startswith("node") and st in {"--eval", "--print"} and si + 1 < len(rest):
+                    inline_code = rest[si + 1]
+                elif verb.startswith("node") and st.startswith(("--eval=", "--print=")):
+                    inline_code = st.split("=", 1)[1]
+                elif st in {"-c", "-e", "-E", "-p", "-pe", "-ne"} and si + 1 < len(rest):
+                    inline_code = rest[si + 1]
+                elif st.startswith(("-pe", "-ne")) and len(st) > 3:
+                    inline_code = st[3:]
+                elif st.startswith(("-c", "-e", "-E", "-p")) and len(st) > 2 and not st.startswith("--"):
+                    inline_code = st[2:]
+                elif st.startswith("-") and not st.startswith("--"):
+                    flags = st[1:]
+                    if verb.startswith("python") and "c" in flags:
+                        c_pos = flags.index("c")
+                        if c_pos + 1 < len(flags):
+                            inline_code = flags[c_pos + 1 :]
+                        elif si + 1 < len(rest):
+                            inline_code = rest[si + 1]
+                    elif verb.startswith(("perl", "ruby")) and flags.endswith(("e", "E")) and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                if inline_code:
+                    inline_hit = _check_inline_code_secret_refs(_expand_simple_env_vars(inline_code, env_vars), cur_dir)
+                    if inline_hit:
+                        return inline_hit
+
+        tokens_to_scan = ([cmd_tokens[0]] if (cmd_tokens and ("<" in cmd_tokens[0] or ">" in cmd_tokens[0])) else []) + list(rest_to_scan)
+        for tok in tokens_to_scan:
+            for part in re.split(r"(?:[12]|&)?(?:>>?|<<?|<)", tok):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if cleaned.startswith("-"):
+                    if "=" not in cleaned:
+                        continue
+                    cleaned = _expand_simple_env_vars(cleaned.split("=", 1)[1], env_vars)
+                elif "=" in cleaned and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cleaned):
+                    k, v = cleaned.split("=", 1)
+                    v_exp = _expand_simple_env_vars(v, env_vars)
+                    if k != "HOME":
+                        env_vars[k] = v_exp
+                    cleaned = v_exp
+                else:
+                    cleaned = _expand_simple_env_vars(cleaned, env_vars)
+                cands = [cleaned]
+                if cleaned.endswith(")") and "(" not in cleaned:
+                    cands.append(cleaned.rstrip(")"))
+                for cand_tok in cands:
+                    hit = _is_protected_secret_path(cand_tok, cur_dir)
+                    if hit:
+                        return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{hit}`)."
+    return ""
+
+
+def check_secret_access_guard(tname: str, targs: dict[str, Any], cwd: str) -> str:
+    """Block protected secret paths and environment-dumping commands across Desktop & CLI."""
+    if not isinstance(targs, dict):
+        return ""
+    if tname == "run_command":
+        return _check_shell_secret_guard(str(targs.get("CommandLine") or ""), cwd)
+    if tname in SECRET_GUARD_FILE_TOOLS:
+        for key in SECRET_PATH_ARG_KEYS:
+            val = str(targs.get(key) or "").strip()
+            if val:
+                hit = _is_protected_secret_path(val, cwd)
+                if hit:
+                    return f"[Watchdog Secret Guard] Blocked `{tname}` on protected/secret path (`{hit}`)."
+        base_dirs = [
+            str(targs.get(k) or "").strip()
+            for k in ("SearchPath", "SearchDirectory", "DirectoryPath", "path", "dir")
+            if str(targs.get(k) or "").strip()
+        ]
+        if not base_dirs and cwd:
+            base_dirs = [cwd]
+        glob_keys = ("Includes", "Pattern", "glob") if tname == "Grep" else ("Includes", "Pattern", "pattern", "glob")
+        for key in glob_keys:
+            raw_val = targs.get(key)
+            vals = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val else [])
+            for item in vals:
+                raw_pat = str(item or "").strip()
+                if not raw_pat:
+                    continue
+                for val in _expand_simple_brace_glob(raw_pat):
+                    if not val:
+                        continue
+                    if not val.startswith(("/", "~", "$HOME", "${HOME}")):
+                        for bdir in base_dirs:
+                            joined = f"{bdir}{val}" if bdir == "/" else f"{bdir.rstrip('/')}/{val}"
+                            hit = _is_protected_secret_path(joined, cwd)
+                            if hit:
+                                return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret path (`{hit}`)."
+                    if not any(ch in val for ch in ("*", "?", "{", "[")):
+                        hit = _is_protected_secret_path(val, cwd)
+                        if hit:
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` pattern targeting secret file (`{hit}`)."
+                    stripped_glob = val.lstrip("*/")
+                    for cand_str in (val, stripped_glob):
+                        if not cand_str:
+                            continue
+                        segs = [s for s in cand_str.replace("\\", "/").split("/") if s and s not in {".", "..", "*", "**"}]
+                        for seg in segs:
+                            if seg in PROTECTED_GLOB_SEGMENTS:
+                                return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting protected segment (`{seg}`)."
+                        bname = Path(cand_str.rstrip("/")).name
+                        if not bname:
+                            continue
+                        low_bname = bname.lower()
+                        if _is_env_secret_basename(bname):
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret file (`{bname}`)."
+                        if low_bname.endswith(".env") and "*" in low_bname:
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret file (`{bname}`)."
+                        if low_bname in SECRET_EXTS or Path(low_bname).suffix in SECRET_EXTS:
+                            ext = low_bname if low_bname in SECRET_EXTS else Path(low_bname).suffix
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret file (`*{ext}`)."
+                        if re.search(
+                            r"\.(?:pem|key|p12|jks)(?:$|[},*?\]])|\.\{[^}]*\b(?:pem|key|p12|jks)\b[^}]*\}",
+                            low_bname,
+                        ):
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret file (`{bname}`)."
+                        if SECRET_CREDENTIAL_NAME_RE.match(low_bname):
+                            return f"[Watchdog Secret Guard] Blocked `{tname}` glob targeting secret file (`{bname}`)."
+    return ""
+
+
 def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
     if os.environ.get("AGY_HOOK_INTERNAL") == "1":
         print(json.dumps({"decision": "allow"}))
@@ -1784,8 +2785,32 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
         agy_pid = find_ancestor_agy_pid()
         exempt, args_hash = canonicalize_tool_call(tname, targs)
 
+        guard_cwd = cwd
+        if not guard_cwd:
+            with contextlib.suppress(Exception):
+                guard_cwd = str(load_session(cid).get("cwd") or "")
+
+        secret_block = check_secret_access_guard(tname, targs, guard_cwd)
+        if secret_block:
+            proj_s = Path(guard_cwd).name if guard_cwd else ""
+            target_s = summarize_tool_target(tname, targs, guard_cwd)
+            update_state_field(lambda st: st.__setitem__("secret_guards_blocked", int(st.get("secret_guards_blocked") or 0) + 1))
+            append_event(
+                cid=cid,
+                event="secret_guard_blocked",
+                step_idx=step_idx,
+                tool_id=tool_id,
+                tool=tname,
+                status="denied",
+                detail=secret_block[:120],
+                project=proj_s,
+                target=target_s,
+            )
+            log_line(f"[SECRET-GUARD] cid={cid[:8]} tool={tname} step={step_idx} reason={secret_block[:120]}")
+            print(json.dumps({"decision": "deny", "reason": secret_block}))
+            return 0
+
         if tname == "run_command":
-            guard_cwd = cwd or str(load_session(cid).get("cwd") or "")
             git_block = check_git_safety_guard(str(targs.get("CommandLine") or ""), guard_cwd, state)
             if git_block:
                 proj_g = Path(guard_cwd).name if guard_cwd else ""
@@ -1808,6 +2833,7 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
 
         model_dur_ms: int | None = None
         blocked_reason = ""
+        search_warned_this_call = False
         proj = ""
         target = ""
 
@@ -1818,6 +2844,11 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
             cwd = _sync_session_meta(sess, payload)
             proj = str(sess.get("project") or "")
             target = summarize_tool_target(tname, targs, cwd)
+            is_sub = _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or ""))
+            if tname == "invoke_subagent" and str(targs.get("TypeName") or "").strip().lower() == "research":
+                sess["turn_scout_ran"] = True
+            elif tname == "swarm":
+                sess["turn_scout_ran"] = True
 
             if sess.get("phase") == "model" and int(sess.get("model_started_mono_ns") or 0) > 0:
                 model_dur_ms = max(0, (mono_ns - int(sess["model_started_mono_ns"])) // 1_000_000)
@@ -1844,12 +2875,35 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
                     recent.append({"tool": tname, "args_hash": args_hash, "ws_sig": ws_sig})
                     sess["recent_calls"] = recent[-20:]
 
+            if (
+                not blocked_reason
+                and not is_sub
+                and not sess.get("turn_scout_ran")
+                and tname == "run_command"
+                and os.environ.get("AGY_WATCHDOG_NO_SEARCH_GUARD") != "1"
+            ):
+                cmd_str = str(targs.get("CommandLine") or "")
+                if is_broad_repo_search(cmd_str, cwd):
+                    search_cnt = int(sess.get("turn_broad_searches") or 0)
+                    sess["turn_broad_searches"] = search_cnt + 1
+                    if search_cnt >= 2 and not sess.get("search_guard_warned"):
+                        sess["search_guard_warned"] = True
+                        pending = list(sess.get("pending_guidance") or [])
+                        pending.append(
+                            "[Watchdog SEARCH-GUARD] 3+ broad repo searches (`rg`/`grep`/`find`/`fd`) in this turn without a scout. "
+                            "Prefer delegating multi-file discovery to a Flash `research` subagent (`invoke_subagent` with `TypeName: \"research\"`, `Model: \"flash\"`), "
+                            "or narrow to a single known file (`read_file` / single-file `rg`)."
+                        )
+                        sess["pending_guidance"] = pending
+                        search_warned_this_call = True
+
             if not blocked_reason:
                 sess["phase"] = "tool"
                 inflight = sess.get("inflight_tools") or {}
                 inflight[tool_id] = {
                     "started_mono_ns": mono_ns,
                     "started_epoch": now,
+                    "boot_id": _get_boot_id(),
                     "step_idx": step_idx,
                     "name": tname,
                     "target": target,
@@ -1878,6 +2932,21 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
             log_line(f"[LOOP-BLOCK] cid={cid[:8]} tool={tname} step={step_idx}")
             print(json.dumps({"decision": "deny", "reason": blocked_reason}))
             return 0
+
+        if search_warned_this_call:
+            update_state_field(lambda st: st.__setitem__("search_guards_warned", int(st.get("search_guards_warned") or 0) + 1))
+            append_event(
+                cid=cid,
+                event="search_guard_warned",
+                step_idx=step_idx,
+                tool_id=tool_id,
+                tool=tname,
+                status="warn",
+                detail="3rd broad repo search in turn without scout (allow + guidance)",
+                project=proj,
+                target=target,
+            )
+            log_line(f"[SEARCH-GUARD] cid={cid[:8]} tool={tname} step={step_idx} warn=1")
 
         append_event(cid=cid, event="tool_start", step_idx=step_idx, tool_id=tool_id, tool=tname, project=proj, target=target)
         ensure_watcher_running()
@@ -1952,7 +3021,8 @@ def cmd_post_tool_hook(_args: argparse.Namespace) -> int:
                 sess["last_alert"] = None
 
             if err:
-                _record_error_hit(sess, err)
+                if not _is_hook_denial_step(err, ""):
+                    _record_error_hit(sess, err)
                 if step_idx is not None:
                     sess["err_cursor_step_idx"] = max(int(sess.get("err_cursor_step_idx") or -1), step_idx)
             else:
@@ -2081,6 +3151,7 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
         if fully_idle is not False:
             if not _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or "")) and _is_margin_enabled():
                 _spawn_margin_outcome(_resolve_brain_dir(cid, payload))
+            prune_stale_sessions()
             print(json.dumps({"decision": "stop"}))
             return 0
 
@@ -2165,6 +3236,56 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def prune_stale_sessions(max_age_sec: float = 7 * 86400) -> int:
+    """Prune stale >7d .json/.lock files in SESSIONS_DIR that are not actively locked."""
+    if not SESSIONS_DIR.is_dir():
+        return 0
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    try:
+        entries = list(SESSIONS_DIR.iterdir())
+    except OSError:
+        return 0
+
+    for entry in entries:
+        if not entry.is_file() or entry.suffix not in {".json", ".lock"}:
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if st.st_mtime >= cutoff:
+            continue
+        if entry.suffix == ".lock":
+            json_p = SESSIONS_DIR / f"{entry.stem}.json"
+            try:
+                jst = json_p.stat()
+            except FileNotFoundError:
+                jst = None
+            except OSError:
+                continue
+            if jst is not None and jst.st_mtime >= cutoff:
+                continue
+        cid = sanitize_cid(entry.stem)
+        if cid and is_presence_locked(cid):
+            continue
+        lock_p = entry if entry.suffix == ".lock" else (SESSIONS_DIR / f"{entry.stem}.lock")
+        if lock_p.is_file():
+            try:
+                with lock_p.open("r+", encoding="utf-8") as fh:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                continue
+        with contextlib.suppress(OSError):
+            entry.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
 def cmd_daemon_loop(_args: argparse.Namespace) -> int:
     ensure_dirs()
     try:
@@ -2178,10 +3299,11 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
         return 0
 
     try:
-        lock_fh.seek(0)
-        lock_fh.truncate()
-        lock_fh.write(f"{os.getpid()}\n")
-        lock_fh.flush()
+        with contextlib.suppress(OSError):
+            lock_fh.seek(0)
+            lock_fh.truncate()
+            lock_fh.write(f"{os.getpid()}\n")
+            lock_fh.flush()
 
         poll_s = float(os.environ.get("AGY_WATCHDOG_POLL_S") or 3.0)
         idle_limit = int(os.environ.get("AGY_WATCHDOG_IDLE_TICKS") or 5)
@@ -2198,6 +3320,8 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
 
             any_active = False
             now = time.time()
+            mono_now = time.monotonic_ns()
+            cur_boot = _get_boot_id()
 
             for sfile in sorted(SESSIONS_DIR.glob("*.json")):
                 cid = sanitize_cid(sfile.stem)
@@ -2213,6 +3337,7 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
                             save_session(cid, sess)
                             append_event(cid=cid, event="session_closed", status="unlocked")
                             log_line(f"[SESSION-CLOSED] cid={cid[:8]} presence lock released")
+                            prune_stale_sessions()
                     continue
 
                 presence_exists = (CLI_DATA_DIR / "presence" / f"{cid}.lock").is_file()
@@ -2255,6 +3380,7 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
 
                 # 1. Sync tool / MCP stall check (prune completed, backgrounded, or permission-rejected steps)
                 stale_ids: list[str] = []
+                bdir_for_cid = _resolve_brain_dir(cid)
                 for tool_id, tinfo in inflight.items():
                     if not isinstance(tinfo, dict):
                         stale_ids.append(tool_id)
@@ -2262,20 +3388,37 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
                     s_idx = tinfo.get("step_idx")
                     has_task_log = False
                     if isinstance(s_idx, int):
-                        tlog = CLI_DATA_DIR / "brain" / cid / ".system_generated" / "tasks" / f"task-{s_idx}.log"
-                        has_task_log = tlog.is_file()
+                        for ddir in _data_dirs():
+                            if (ddir / "brain" / cid / ".system_generated" / "tasks" / f"task-{s_idx}.log").is_file():
+                                has_task_log = True
+                                break
+                        if not has_task_log and bdir_for_cid is not None:
+                            has_task_log = (bdir_for_cid / ".system_generated" / "tasks" / f"task-{s_idx}.log").is_file()
+                    wall_elapsed = max(0.0, now - float(tinfo.get("started_epoch") or now))
+                    st_mono = int(tinfo.get("started_mono_ns") or 0)
+                    t_boot = str(tinfo.get("boot_id") or "")
+                    if t_boot and t_boot == cur_boot and st_mono > 0 and mono_now >= st_mono:
+                        elapsed = (mono_now - st_mono) / 1_000_000_000.0
+                    elif st_mono > 0 and mono_now >= st_mono and not t_boot:
+                        mono_elapsed = (mono_now - st_mono) / 1_000_000_000.0
+                        elapsed = mono_elapsed if mono_elapsed <= wall_elapsed + 5.0 else wall_elapsed
+                    else:
+                        elapsed = wall_elapsed
+
                     if has_task_log or (
                         _db_ok
                         and isinstance(s_idx, int)
                         and s_idx not in running_idxs
-                        and (now - float(tinfo.get("started_epoch") or now)) >= 3.0
+                        and elapsed >= 3.0
                     ):
                         stale_ids.append(tool_id)
                         continue
                     if (has_running_db or phase == "tool") and not has_task_log:
-                        elapsed = now - float(tinfo.get("started_epoch") or now)
-                        if elapsed >= float(state.get("tool_warn_s", 60)):
-                            tname = str(tinfo.get("name") or "tool")
+                        tname = str(tinfo.get("name") or "tool")
+                        tool_warn_s = float(state.get("tool_warn_s", 60))
+                        if tname == "call_mcp_tool":
+                            tool_warn_s = max(tool_warn_s, 360.0)
+                        if elapsed >= tool_warn_s:
                             with file_lock(session_lock_path(cid)):
                                 sess = load_session(cid)
                                 sess["last_alert"] = {
@@ -2428,6 +3571,7 @@ def cmd_daemon_loop(_args: argparse.Namespace) -> int:
             else:
                 idle_ticks += 1
                 if idle_ticks >= idle_limit:
+                    prune_stale_sessions()
                     break
 
             time.sleep(poll_s)
@@ -3080,8 +4224,9 @@ def _scan_bg_task_logs(
             task_id = str(bt.get("task_id") or "")
             key = (scid, s_idx)
             active_keys.add(key)
-            log_path = CLI_DATA_DIR / "brain" / scid / ".system_generated" / "tasks" / f"task-{s_idx}.log"
-            if not log_path.is_file():
+            bdir = _resolve_brain_dir(scid)
+            log_path = (bdir / ".system_generated" / "tasks" / f"task-{s_idx}.log") if bdir else None
+            if log_path is None or not log_path.is_file():
                 task_offsets.setdefault(key, 0)
                 continue
             with contextlib.suppress(Exception):

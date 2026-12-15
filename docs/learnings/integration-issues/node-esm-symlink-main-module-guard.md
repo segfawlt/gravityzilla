@@ -67,3 +67,6 @@ if (isMain()) {
 ## Why This Works
 
 `realpathSync(process.argv[1])` dereferences directory and file symlinks to the canonical filesystem path, ensuring identity parity with Node's canonicalized `import.meta.url` regardless of how the host spawns the executable.
+
+## References
+0

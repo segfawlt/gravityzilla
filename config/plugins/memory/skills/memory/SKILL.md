@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Manage, search, sync, or toggle the shared repository memory store (~/.agents/memories/) used across Antigravity and Pi. Triggered by /memory or when the user asks to remember a durable repo pitfall, search past session rollouts, check memory status, or force memory consolidation.
+description: Manage, search, sync, or toggle the shared repository memory store (~/.agents/memories/). Trigger on /memory, remembering durable pitfalls, searching rollouts, or memory status/drift.
 ---
 
 # Shared Repository Memory (`/memory`)
@@ -39,7 +39,7 @@ Run the matching command via `run_command` based on the user's request (`$ARGUME
   ```
 - **Change consolidation model** (`/memory model <model-id>`):
   ```bash
-  ~/.local/bin/agent-memory model gemini-3.8-flash-low
+  ~/.local/bin/agent-memory model gemini-4-hydrogen-low
   ```
 - **Inspect live memory usage & recalled items** (`/memory usage`):
   ```bash

@@ -36,3 +36,6 @@ Strip all MCP App UI metadata and resource endpoints from data-only MCP servers 
 Never keep `_meta.ui.resourceUri` on a bookkeeping or data-only MCP tool as a "harmless" fallback when a plugin uses a UI Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Only declare `_meta.ui` when you explicitly want every tool call to render an interactive widget inside chat.
 
 Related: [Antigravity Desktop right-sidebar tabs require UI Sidecars when enable-mcp-apps is off](./antigravity-aux-pane-sidecar-vs-mcp-apps.md).
+
+## References
+0

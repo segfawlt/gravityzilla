@@ -1,6 +1,6 @@
 ---
 name: hallmark
-description: "Explicit-only design skill (/hallmark) for websites and new pages with dealt themes, Together AI comps, and sloplint gates. Trigger ONLY when the user explicitly invokes /hallmark or names Hallmark (e.g., `/hallmark <prompt>`, `/hallmark redesign <path>`, `/hallmark audit <path>`, or A/B design bake-offs). For default page and app-screen design use taste-skill; for auditing or surgically de-slopping existing UI use avoid-ai-design."
+description: Explicit-only /hallmark design skill for websites and new pages with dealt themes and sloplint gates. Trigger ONLY on /hallmark (<prompt>, redesign, audit, or bake-off).
 argument-hint: "<prompt> | redesign <path> | audit <path>"
 version: 2.0.0
 metadata:

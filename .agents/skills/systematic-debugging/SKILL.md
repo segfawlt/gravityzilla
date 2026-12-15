@@ -1,9 +1,6 @@
 ---
 name: systematic-debugging
-description: >-
-  Root-cause debugging workflow for bugs, test failures, flaky tests,
-  regressions, and multi-layer failures. Load automatically before proposing
-  fixes whenever unexpected behavior or failing tests occur.
+description: Root-cause debugging workflow for bugs, test failures, flaky tests, regressions, and multi-layer failures. Load before proposing fixes on unexpected behavior or failing tests.
 ---
 
 # Systematic Root-Cause Debugging

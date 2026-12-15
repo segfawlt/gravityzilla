@@ -1,6 +1,6 @@
 ---
 name: compound-refresh
-description: Audit and maintain the current repository's versioned docs/learnings/ tree and path-scoped .agents/rules/ for stale guidance, broken references, duplicates, obsolete lessons, index drift, and promotion candidates. Use when the user asks to audit, refresh, or clean up project learnings, or after a major relevant refactor.
+description: Audit and refresh docs/learnings/ and .agents/rules/ for stale guidance, broken links, duplicates, index drift, and promotion candidates after refactors or cleanup asks.
 ---
 
 # Compound Refresh
@@ -99,14 +99,21 @@ If any check fails, prefer Update, Replace, or Consolidate.
 Inspect `## Pending Terms` in the index. At five terms, recommend bootstrapping `docs/CONCEPTS.md`;
 create it only with explicit user approval.
 
-Verify every `## Promote Candidates` entry against its learning's reference count. Three or more
-references makes a candidate, not an automatic project rule. Promotion always requires an explicit
-user decision. When approved, prefer a path-scoped guardrail over growing `AGENTS.md`:
+Verify every `## Promote Candidates` entry against its learning's reference count. Two or more
+references (or a Day-1 fast-track flag for security, data-loss, build-trap, or user-corrected
+invariants) makes a candidate, not an automatic project rule.
+
+Promotion approvals — and destructive Replace, Delete, or Consolidate actions — always require an
+explicit user decision. Present them as a reviewable proposal artifact (`learning_proposal.md` with
+`RequestFeedback: true`, or an inline diff block in CLI) stating classification, scope, trigger or
+target, rationale, and exact diff before editing.
+
+When approved, prefer scoped rules or skills over growing `AGENTS.md`:
 
 ```markdown
 ---
 trigger: glob
-globs: apps/server/src/hono/**/*.ts, apps/server/src/bot/**/*.ts
+globs: "*.ts, apps/server/src/hono/**/*.ts, apps/server/src/bot/**/*.ts"
 description: One-line summary of the guardrail
 ---
 
@@ -114,19 +121,43 @@ description: One-line summary of the guardrail
 - DO NOT ...
 ```
 
-Save it as `.agents/rules/<topic>.md`. Keep each rule file to roughly 5–20 lines of imperative
-DO / DO NOT bullets that link back to the full learning. The shared memory hook injects a rule once
-per session the first time the agent reads or edits a file matching `globs` (comma-separated or a
-YAML list, relative to the repository root; `**` matches across directories). Mark the source
-learning's title with `[PROMOTED]`.
+For cross-cutting domain guardrails without clean file globs, use `trigger: model_decision`:
 
-### 7. Validate path-scoped rules
+```markdown
+---
+trigger: model_decision
+description: Apply when writing or reviewing <domain> changes.
+---
 
-For every `.agents/rules/*.md` file with `trigger: glob`:
+- DO ... (link: docs/learnings/<category>/<slug>.md)
+- DO NOT ...
+```
 
-- Confirm `globs` still match at least one existing file (`rg --files -g '<glob>'`).
+For reusable multi-step procedures or recovery runbooks, promote to `.agents/skills/<name>/SKILL.md`
+instead of a rule.
+
+Save rule promotions as flat `.agents/rules/<topic>.md` files (5–20 lines of imperative DO / DO NOT
+bullets linking back to the full learning) and mark the source learning's `title` with `[PROMOTED]`.
+Antigravity natively discovers flat `.agents/rules/*.md` files (nested subdirectories require
+`.agents/rules.json`), silently discards files with missing frontmatter or invalid `trigger`
+(`always_on`, `model_decision`, `glob`, `manual`), requires `globs` as a comma-separated string
+(not a YAML list; quote patterns starting with `*` so YAML does not treat `*` as an alias anchor),
+and enforces a 24 KB (`24,000` bytes) per-file cap plus a 20,000-token aggregate `always_on`/global
+rules budget.
+
+### 7. Validate workspace rules
+
+For every `.agents/rules/*.md` file (and nested rules):
+
+- Confirm valid YAML frontmatter with `trigger` in `{always_on, model_decision, glob, manual}`; warn
+  on missing or invalid triggers because Antigravity silently discards those files.
+- For `trigger: glob`: verify `globs` (or `glob`) is a comma-separated string (not a YAML list),
+  leading `*` patterns are quoted, and at least one existing file matches (`rg --files -g '<glob>'`).
+- For `trigger: model_decision`: confirm a non-empty `description` is present.
+- Flag nested `.agents/rules/**/*.md` files not registered in `.agents/rules.json`.
 - Confirm linked learnings still exist and the guardrail still matches current code.
-- Flag rules longer than ~25 lines; move detail back into the linked learning.
+- Flag rules longer than ~25 lines (move detail back into the linked learning) and hard-flag files
+  approaching or exceeding 24,000 bytes.
 
 ### 8. Check discoverability integration
 

@@ -40,3 +40,6 @@ Add a UI sidecar (`sidecars/margin/sidecar.json` + `main.mjs`) alongside `mcp/se
 - `lsrpc GetSidecars '{}'` confirms `margin/margin` reaches `SIDECAR_STATUS_RUNNING` with `entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"` and serves live `/api/overview` JSON and `/preload.js` (HTTP 200) through the sidecar gateway.
 
 Related: [Antigravity Desktop Side Panel Pin Tab Skips Auto-Open and Default Active Tab Selection](./antigravity-desktop-aux-pane-pin-vs-auto-open.md).
+
+## References
+0

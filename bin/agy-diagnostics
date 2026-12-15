@@ -37,7 +37,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-DIAG_HOME = Path.home() / ".agents" / "diagnostics"
+DIAG_HOME = Path(
+    os.environ.get("AGY_DIAGNOSTICS_HOME") or (Path.home() / ".agents" / "diagnostics")
+).expanduser()
 STATE_FILE = DIAG_HOME / "state.json"
 PENDING_DIR = DIAG_HOME / "pending"
 LOG_FILE = DIAG_HOME / "diagnostics.log"
@@ -340,6 +342,36 @@ def check_python(path: Path, raw_bytes: bytes) -> dict[str, str] | None:
     return None
 
 
+MERGE_CONFLICT_RE = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
+QML_PRAGMA_IMPORT_RE = re.compile(r"^\s*\.(?:pragma|import)\b")
+
+
+def check_merge_conflict_markers(text: str) -> dict[str, str] | None:
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if MERGE_CONFLICT_RE.match(line):
+            summary = f"line {idx}: merge conflict marker"
+            detail = f"{summary}\n  {idx} | {line.rstrip()[:200]}"
+            return {"checker": "merge-conflict", "summary": summary, "detail": detail}
+    return None
+
+
+def is_qml_like_file(path: Path, text: str) -> bool:
+    if path.suffix.lower() == ".qml":
+        return True
+    if (path.parent / "qmldir").is_file():
+        return True
+    non_blank = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if QML_PRAGMA_IMPORT_RE.match(line):
+            return True
+        non_blank += 1
+        if non_blank >= 15:
+            break
+    return False
+
+
 def check_ts_js(path: Path, loader: str) -> dict[str, str] | None:
     bun_bin = shutil.which("bun")
     if not bun_bin:
@@ -608,6 +640,9 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
         if kind == "fish" and "fish" not in disabled:
             return True, check_fish(path)
         if kind == "js" and "ts-js" not in disabled:
+            if is_qml_like_file(path, text):
+                conflict = check_merge_conflict_markers(text)
+                return (True, conflict) if conflict else (False, None)
             return True, check_ts_js(path, "js")
 
     if suffix in (".py", ".pyi"):
@@ -615,9 +650,18 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
             return False, None
         return True, check_python(path, raw_bytes)
 
+    if suffix == ".qml":
+        if "ts-js" in disabled:
+            return False, None
+        conflict = check_merge_conflict_markers(text)
+        return (True, conflict) if conflict else (False, None)
+
     if suffix in TS_JS_LOADERS:
         if "ts-js" in disabled:
             return False, None
+        if is_qml_like_file(path, text):
+            conflict = check_merge_conflict_markers(text)
+            return (True, conflict) if conflict else (False, None)
         return True, check_ts_js(path, TS_JS_LOADERS[suffix])
 
     if suffix in (".json", ".jsonc"):
@@ -666,6 +710,9 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
         if kind == "fish" and "fish" not in disabled:
             return True, check_fish(path)
         if kind == "js" and "ts-js" not in disabled:
+            if is_qml_like_file(path, text):
+                conflict = check_merge_conflict_markers(text)
+                return (True, conflict) if conflict else (False, None)
             return True, check_ts_js(path, "js")
 
     return False, None
@@ -817,9 +864,13 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
 
     pend = load_pending(cid)
     user_in = str(payload.get("lastUserInput") or "").strip()
-    if user_in and user_in != pend.get("last_user_input"):
+    prev_user_in = str(pend.get("last_user_input") or "").strip()
+    if user_in and user_in != prev_user_in:
         pend["last_user_input"] = user_in
         pend["stop_continuations"] = 0
+        if prev_user_in:
+            pend["active_unfixed"] = {}
+            pend["pending_inject"] = {}
 
     to_inject = pend.get("pending_inject") or {}
     if not to_inject:
@@ -885,9 +936,13 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
 
     pend = load_pending(cid)
     user_in = str(payload.get("lastUserInput") or "").strip()
-    if user_in and user_in != pend.get("last_user_input"):
+    prev_user_in = str(pend.get("last_user_input") or "").strip()
+    if user_in and user_in != prev_user_in:
         pend["last_user_input"] = user_in
         pend["stop_continuations"] = 0
+        if prev_user_in:
+            pend["active_unfixed"] = {}
+            pend["pending_inject"] = {}
 
     active = pend.get("active_unfixed") or {}
     if not active:

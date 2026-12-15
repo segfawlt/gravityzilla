@@ -1,12 +1,6 @@
 ---
 name: correct
-description: >-
-  Find the mistakes agents keep repeating in this repo and make each one
-  impossible instead of adding more prose: architecture first, then types, then
-  a lint or CI check whose error names the fix, then a test, docs last. Proves
-  each check fails on a real past mistake and keeps a rule→enforcement table.
-  Use for /correct, "stop agents doing X", or when the user corrects the same
-  class of mistake a second time.
+description: "Stop agents repeating mistakes via architecture, types, lint, and tests (not prose), proving each check fails on a past bug. Use for /correct or \"stop agents doing X\"."
 ---
 
 # Correct
@@ -22,7 +16,7 @@ Relationship to `compound`: `compound` records one verified lesson as prose in `
 Gather evidence, then group mistakes into classes. A class counts once it has happened twice.
 
 - `git log` for reverts, `fix:` commits that undo agent work, and recurring review-comment themes.
-- `docs/learnings/README.md` — especially `## Promote Candidates` (3+ references).
+- `docs/learnings/README.md` — especially `## Promote Candidates` (2+ references, or Day-1 fast-track).
 - `AGENTS.md`, `.agents/rules/*.md`, and code comments that explain workarounds — a rule written down that still gets violated is a class.
 - The current conversation's corrections. Read other conversation transcripts only when the user points to them; do not sweep transcripts from unrelated projects.
 

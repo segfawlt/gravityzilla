@@ -1,13 +1,6 @@
 ---
 name: blast-radius
-description: >-
-  Find what a change could break outside its own diff — both during planning
-  before modifying shared contracts, schemas, wire/DB/cache formats, auth
-  boundaries, or core primitives, and before shipping an existing diff — and
-  prove the one fact that makes it safe by running real code instead of writing
-  it up. Use for pre-change impact checks on breaking/cross-cutting edits,
-  "blast radius of X", "what could this break", "is this safe to merge", or
-  reviewing a diff you don't trust yet.
+description: Check what a breaking or cross-cutting change could break outside its diff and verify the safety invariant by running real code. Use for blast radius or merge-safety checks.
 ---
 
 # Blast Radius

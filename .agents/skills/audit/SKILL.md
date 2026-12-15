@@ -1,10 +1,6 @@
 ---
 name: audit
-description: >-
-  Audit a repository, subsystem, or existing findings list for correctness bugs,
-  broken flows, unsafe cross-layer assumptions, and production risk — fixing
-  unambiguous local bugs immediately and escalating contract/architecture
-  decisions. Triggered by /audit, code-audit requests, or audit triage.
+description: Correctness-first audit of a repo, subsystem, or findings list — fixing local bugs immediately and escalating contract decisions. Triggered by /audit.
 ---
 
 # Codebase Audit & Autonomous Triage (`/audit`)
@@ -46,6 +42,7 @@ Treat pattern searches as candidate generation only — confirm a reachable fail
 - Label evidence **`Observed`** when exercised at runtime, or **`Inferred`** when established from code inspection only. Never present unexecuted behavior as observed.
 - Reproduce Critical/High issues when a safe local/runtime path exists (state the exact constraint if not).
 - Deduplicate by root cause (group repeated callsites sharing one fix and impact).
+- **Self-Contradicting Spec/Plan Rule:** Contradictory lines inside a spec, plan, or prompt are a **Critical** finding citing both conflicting lines — never silently pick a side.
 
 ---
 

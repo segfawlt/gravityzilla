@@ -39,3 +39,6 @@ In Antigravity Desktop auxiliary pane webviews and MCP Apps:
 - Verified `fc-list : family | grep -i inter` returned `Inter`.
 - All 16 unit tests passed (`node --test config/plugins/margin/tests/`).
 - `avoid-ai-design` linter: 0 findings.
+
+## References
+0

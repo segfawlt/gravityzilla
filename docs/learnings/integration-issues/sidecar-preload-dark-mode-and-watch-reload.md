@@ -34,3 +34,6 @@ Related: [Host theme-change inline :root CSS variables override sidecar --muted 
 ## Verification
 
 - Verified `sidecars/margin/sidecar.json` restart on live Language Server (`lsrpc GetSidecars` -> `SIDECAR_STATUS_RUNNING` with `["--watch", "main.mjs"]`), confirmed live `/api/overview` returned updated backend fields (`stepProgress`, `context`, `watchdog`, `usedDetails`), and verified light/dark headless Chromium screenshots against the live sidecar URL.
+
+## References
+0

@@ -40,3 +40,6 @@ In `bin/agy-statusline` and `config/plugins/margin/lib/transcript.mjs`:
 
 - `python3 -m unittest discover -v -s config/plugins/watchdog/tests -p 'test_*.py'`: 18/18 passed.
 - Benchmarked across 18 real CLI and Desktop sessions: exact match with forward ground-truth token counts in ~20–23ms subprocess wall time (`<25ms` budget).
+
+## References
+0

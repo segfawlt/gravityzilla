@@ -1,10 +1,6 @@
 ---
 name: ui-demo-prototype
-description: >-
-  Build and iterate on live interactive UI draft prototypes on a dedicated
-  scratch port before touching production code. Use when the user asks for a
-  draft/demo design on a port, wants to compare UI/UX layouts interactively, or
-  requests a non-trivial page redesign.
+description: Build and iterate interactive UI draft prototypes on a scratch port before editing production code. Trigger on UI draft/demo requests or non-trivial page redesigns.
 ---
 
 # Interactive UI Demo Prototyping (`ui-demo-prototype`)

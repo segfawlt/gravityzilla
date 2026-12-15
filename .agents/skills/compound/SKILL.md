@@ -1,6 +1,6 @@
 ---
 name: compound
-description: Capture a verified, non-trivial, durable bug fix, workaround, pattern, or design decision in the current repository's versioned docs/learnings/ tree. Trigger after phrases such as "that worked", "it's fixed", "working now", or "problem solved", or after resolving a non-obvious bug.
+description: "Capture a verified, durable bug fix, workaround, or decision in docs/learnings/. Trigger after \"that worked\", \"it's fixed\", \"working now\", or solving non-obvious bugs."
 ---
 
 # Compound Learning
@@ -13,8 +13,11 @@ Layer boundaries (do not duplicate a lesson across them):
 | Layer | Holds |
 | --- | --- |
 | `AGENTS.md` | Static project contract: map, stack, commands, invariants |
-| `.agents/rules/*.md` | Short path-scoped DO / DO NOT guardrails (promoted learnings) |
-| `docs/learnings/` (this skill) | Full technical postmortems, root causes, patterns |
+| `.agents/rules/*.md` | Short scoped DO / DO NOT guardrails (`trigger: glob` or `model_decision`; promoted learnings or `/learn`) |
+| `.agents/skills/<name>/SKILL.md` | Reusable multi-step procedures and runbooks (on-demand or `/<skill-name>`, via promotion or `/learn`) |
+| `docs/learnings/` (this skill) | Full technical postmortems, root causes, dead ends, patterns |
+| `/learn` (built-in) | Immediate workspace or global rule/skill creation or update after an explicit correction or tricky setup (mandatory proposal artifact) |
+| `/correct` | Structural enforcement (architecture, types, lint, tests) for repeated mistake classes |
 | Auto memory (`~/.agents/memories/`) | Non-code only: user, feedback, project status, references |
 
 Never write a technical lesson into auto memory, and never write personal preferences here.
@@ -81,7 +84,7 @@ tags before non-trivial work.
 
 ## Promote Candidates
 
-Lessons referenced 3+ times. Promotion is a user decision.
+Lessons referenced 2+ times (or flagged Day-1 fast-track). Promotion is a user decision.
 ```
 
 ## Document Tracks
@@ -183,10 +186,12 @@ Before writing:
 
 - List the files in the target `docs/learnings/<category>/` directory.
 - Search (`rg`) category titles, tags, modules, and `docs/learnings/README.md`.
+- Check active rules and skills (`AGENTS.md`, `.agents/rules/*.md`, `.agents/skills/*/SKILL.md`) for overlapping guidance.
 - Read the closest matches.
 
 Classify overlap:
 
+- **Existing rule or skill failed/drifted:** An active rule or skill already covers this area, but was outdated, incomplete, or missed an edge case. Flag it for immediate update via a reviewable proposal (or escalate to `/correct` if a prose rule was violated again) rather than burying the fix only in a new learning doc.
 - **High:** same problem, root cause, and fix. Update the existing document and add
   `last_updated: <today>`.
 - **Moderate:** same area, different lesson. Create a new document and add standard relative
@@ -239,17 +244,29 @@ explicitly asks.
 When an existing learning materially guides current work, increment its `## References` integer by
 one. Reading for inventory, audit, or overlap detection does not count.
 
-At three references, add or update its `## Promote Candidates` bullet in
-`docs/learnings/README.md`. Promotion is still a user decision. Promotion targets:
+At two references (`References >= 2`, meaning the third total occurrence after creation at `0`),
+add or update its `## Promote Candidates` bullet in `docs/learnings/README.md`.
 
-- Structural enforcement via `/correct` (architecture, stronger types, lint/CI check whose error
-  names the fix, or regression test) when the repeated pitfall can be made impossible in code.
-- A short path-scoped guardrail in `.agents/rules/<topic>.md` when the lesson applies to specific
-  files (preferred — it loads only when matching files are touched; see the frontmatter format in
-  `compound-refresh`).
-- A one-line rule in `AGENTS.md` only when it applies project-wide.
+**Day-1 fast-track (`0` refs):** Immediately flag security or data-loss footguns, broken-build
+traps, or explicit user corrections under `## Promote Candidates` rather than waiting for two
+consultations.
 
-Never promote automatically.
+Promotion is always a user decision. Targets in priority order:
+
+1. Structural enforcement via `/correct` (architecture, stronger types, lint/CI check whose error
+   names the fix, or regression test) when the repeated pitfall can be made impossible in code.
+2. A file-scoped guardrail in `.agents/rules/<topic>.md` (`trigger: glob`, with `globs` as a
+   comma-separated string and leading `*` patterns quoted) when tied to specific file patterns.
+3. A domain-scoped guardrail in `.agents/rules/<topic>.md` (`trigger: model_decision` with a
+   required `description`) when cross-cutting and not cleanly expressed by file globs.
+4. A project skill in `.agents/skills/<name>/SKILL.md` when the lesson is a reusable multi-step
+   procedure or recovery runbook.
+5. A one-line rule in `AGENTS.md` only when it applies project-wide on every turn (conserving the
+   20,000-token always-on rules budget).
+
+Never promote automatically. Present every promotion as a reviewable proposal artifact
+(`learning_proposal.md` with `RequestFeedback: true`, or an inline diff block in CLI) stating
+classification, scope, trigger or target, rationale, and exact diff before writing.
 
 ## Completion Output
 
