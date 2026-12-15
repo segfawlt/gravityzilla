@@ -6,12 +6,6 @@
       "command(ls)"
     ]
   },
-  "statusLine": {
-    "type": "command",
-    "command": "{{HOME}}/.local/bin/agy-statusline",
-    "enabled": true,
-    "stack_with_default": true
-  },
   "trustedWorkspaces": [],
   "verbosity": "high"
 }

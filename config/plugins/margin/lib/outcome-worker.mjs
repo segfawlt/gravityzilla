@@ -15,7 +15,19 @@ import {
   writeOutcomeState,
 } from './outcome.mjs';
 import { intentPath, outcomePath, transcriptPath } from './paths.mjs';
-import { readRows, resolveTurnSteps, summarize } from './transcript.mjs';
+import { isMarginToolCall, readRows, resolveTurnSteps, summarize, toolCalls } from './transcript.mjs';
+
+/** Return true when `turnRows` invoked at least one non-Margin work tool. */
+export function turnHasWorkTools(turnRows) {
+  if (!Array.isArray(turnRows)) return false;
+  for (const r of turnRows) {
+    if (r?.type !== 'PLANNER_RESPONSE') continue;
+    for (const c of toolCalls(r)) {
+      if (!isMarginToolCall(c?.name, c?.args)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Spawn a detached worker to refine `outcome.json` for a completed turn.
@@ -31,6 +43,7 @@ export function spawnOutcomeWorker(brain, now = Date.now()) {
 
   const exec = extractTurnExecution(facts.turnRows, { brain });
   if (exec.finalStep < 0 || !exec.finalReply.trim()) return false;
+  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) return false;
 
   const oFile = outcomePath(brain);
   const prev = readOutcomeState(oFile);
@@ -104,6 +117,7 @@ export function runOutcomeWorker(brain, { preMarked = false } = {}) {
 
   const exec = extractTurnExecution(facts.turnRows, { brain });
   if (exec.finalStep < 0 || !exec.finalReply.trim()) return { ok: false, skipped: true };
+  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) return { ok: true, skipped: true };
 
   const prev = readOutcomeState(oFile);
   if (prev && prev.userStep === facts.userStep && prev.finalStep === exec.finalStep && !isOutcomeRunning(prev, now)) {

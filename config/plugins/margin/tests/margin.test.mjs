@@ -1,19 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { applyNow, enrichTake, merge, readTake, TAKE_MARKS } from '../lib/intent.mjs';
-import {
-  collectSessionSavedMemories,
-  isAllowedMemoryPath,
-  parseMemoryShellCommand,
-  readMarkdownExcerpt,
-  readMemoryDocument,
-  renderMemoryViewHtml,
-} from '../lib/memory.mjs';
-import { buildOverview, computeStepProgress, hang, resolveOverview } from '../lib/overview.mjs';
+import { applyNow, enrichTake, merge, readIntent, readTake, TAKE_MARKS } from '../lib/intent.mjs';
 import {
   buildHeuristicOutcome,
   buildOutcomePrompt,
@@ -21,14 +11,17 @@ import {
   isOutcomeRunning,
   mergeOutcome,
   parseOutcomeReply,
-  writeOutcomeState,
 } from '../lib/outcome.mjs';
-import { brainDirOf, intentPath, outcomePath, topicsPath, transcriptFullPath } from '../lib/paths.mjs';
+import { runOutcomeWorker, spawnOutcomeWorker, turnHasWorkTools } from '../lib/outcome-worker.mjs';
+import { brainDirOf, intentPath, newestConversation, outcomePath, topicsPath, transcriptFullPath } from '../lib/paths.mjs';
 import {
   applyTopicsReply,
   buildTopicsPrompt,
+  clearSkillDescriptionCache,
+  dedupeAdjacentTopics,
   extractUserPrompts,
   extractUserPromptsWithSteps,
+  formatTopicPrompt,
   isTopicsRunning,
   keptTopics,
   MERGE_TO,
@@ -36,10 +29,11 @@ import {
   parseAsk,
   parseSummary,
   parseTopics,
+  TOPIC_RULE,
   writeTopicsState,
 } from '../lib/topics.mjs';
 import { bashPaths, computeContext, extractNativeSteps, resolveTurnSteps, stripUserText, summarize } from '../lib/transcript.mjs';
-import { appHtml, handleCall, newestConversation } from '../mcp/server.mjs';
+import { handleCall } from '../mcp/server.mjs';
 import { checkpoint, CONV, generic, makeBrain, planner, user } from './fixtures.mjs';
 
 process.env.AGY_MARGIN_NO_TOPICS_WORKER = '1';
@@ -151,30 +145,6 @@ test('merge & TAKE marks: strict readTake, optional why, 1-based now, prevAnswer
   assert.equal(merge(null, { wants: longWants }, 11).wants, longWants);
 });
 
-test('stepProgress tracks "2 done · on 3 of 5", "0/5 steps", and "5/5 steps"', () => {
-  const none = computeStepProgress(['s1', 's2', 's3', 's4', 's5'].map((t) => ({ text: t, status: 'pending' })));
-  assert.deepEqual(none, { done: 0, active: null, activeText: '', total: 5, label: '0/5 steps' });
-
-  const mid = computeStepProgress([
-    { text: 'one', status: 'completed' },
-    { text: 'two', status: 'completed' },
-    { text: 'three', status: 'in_progress' },
-    { text: 'four', status: 'pending' },
-    { text: 'five', status: 'pending' },
-  ]);
-  assert.deepEqual(mid, {
-    done: 2,
-    active: 3,
-    activeText: 'three',
-    total: 5,
-    label: '2 done · on 3 of 5',
-  });
-
-  const allDone = computeStepProgress(['a', 'b', 'c', 'd', 'e'].map((t) => ({ text: t, status: 'completed' })));
-  assert.deepEqual(allDone, { done: 5, active: null, activeText: '', total: 5, label: '5/5 steps' });
-  assert.deepEqual(computeStepProgress([]), { done: 0, active: null, activeText: '', total: 0, label: '' });
-});
-
 test('brainDirOf rejects path-traversal ids', () => {
   const home = mkdtempSync(join(tmpdir(), 'margin-'));
   const { dirs } = makeBrain(home, [user(0, 'x', T0)]);
@@ -183,9 +153,8 @@ test('brainDirOf rejects path-traversal ids', () => {
   assert.ok(brainDirOf(CONV, dirs));
 });
 
-test('MCP call writes intent, auto-completes on clean done, preserves incomplete on stopped, and exposes previous during planning', () => {
+test('MCP call writes intent.json cleanly and resets across user turns', () => {
   const home = mkdtempSync(join(tmpdir(), 'margin-'));
-  // Working turn: step 1 in_progress (0 done · on 1 of 2)
   const { brain, dirs } = makeBrain(home, [
     user(0, 'first', T0),
     planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
@@ -200,37 +169,12 @@ test('MCP call writes intent, auto-completes on clean done, preserves incomplete
   }, dirs);
   assert.equal(r.ok, true);
 
-  const workingOv = buildOverview(brain, at(T0) + 1000);
-  assert.equal(workingOv.status, 'working');
-  assert.equal(workingOv.wants, 'first thing');
-  assert.equal(workingOv.take.mark, '✓');
-  assert.equal(workingOv.verdict, undefined);
-  assert.equal(workingOv.done, 0);
-  assert.equal(workingOv.stepProgress.label, '0 done · on 1 of 2');
-  assert.equal(workingOv.reported, true);
-  assert.equal(workingOv.previous, null);
+  const saved = readIntent(intentPath(brain));
+  assert.equal(saved.wants, 'first thing');
+  assert.equal(saved.take.mark, '✓');
+  assert.equal(saved.userStep, 0);
+  assert.deepEqual(saved.steps.map((s) => s.status), ['in_progress', 'pending']);
 
-  // Stopped turn (>5m idle): keeps incomplete step 1 in_progress so user sees where it stopped
-  const stoppedOv = buildOverview(brain, at(T0) + 6 * 60_000);
-  assert.equal(stoppedOv.status, 'stopped');
-  assert.equal(stoppedOv.done, 0);
-  assert.equal(stoppedOv.steps[0].status, 'in_progress');
-  assert.equal(stoppedOv.steps[1].status, 'pending');
-
-  // Clean completion (`done`): auto-completes remaining steps (`isAnswered` rule)
-  makeBrain(home, [
-    user(0, 'first', T0),
-    planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ]);
-  const doneOv = buildOverview(brain, at(T0) + 2000);
-  assert.equal(doneOv.status, 'done');
-  assert.equal(doneOv.done, 2);
-  assert.equal(doneOv.stepProgress.label, '2/2 steps');
-  assert.ok(doneOv.steps.every((s) => s.status === 'completed'));
-
-  // New user turn arrives (`planning`, not yet reported): `steps` is [], `previous` holds Turn 1's report
   makeBrain(home, [
     user(0, 'first', T0),
     planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
@@ -238,124 +182,13 @@ test('MCP call writes intent, auto-completes on clean done, preserves incomplete
     planner(3, [], T0),
     user(4, 'second', T1),
   ]);
-  const planningOv = buildOverview(brain, at(T1) + 1000);
-  assert.equal(planningOv.status, 'planning');
-  assert.equal(planningOv.reported, false);
-  assert.equal(planningOv.ask, 'second');
-  assert.deepEqual(planningOv.steps, []);
-  assert.ok(planningOv.previous);
-  assert.equal(planningOv.previous.wants, 'first thing');
-  assert.equal(planningOv.previous.take.mark, '✓');
-  assert.deepEqual(planningOv.previous.steps.map((s) => s.status), ['completed', 'completed']);
-});
-
-test('hang() nests planned, invoke_subagent, and swarm workers under matching or active in_progress steps', () => {
-  // Direct unit check on hang()
-  const direct = hang(
-    [
-      { text: 'Design', status: 'completed', agents: ['arch-scout'] },
-      { text: 'Implement', status: 'in_progress', agents: ['backend', 'future-verifier: Check edge cases'] },
-    ],
-    [
-      { id: '11111111-1111-1111-1111-111111111111', name: 'arch-scout', description: 'Check layout', status: 'completed', type: 'research', model: 'flash' },
-      { id: '22222222-2222-2222-2222-222222222222', name: 'backend', description: 'Build overview', status: 'running', type: 'swarm', model: 'gemini-4-carbon-high' },
-      { id: '33333333-3333-3333-3333-333333333333', name: 'ui', description: 'Polish sidebar', status: 'waiting', type: 'swarm', model: 'gemini-3.8-flash-high' },
-    ],
-  );
-  assert.equal(direct[0].index, 1);
-  assert.equal(direct[0].agents.length, 1);
-  assert.equal(direct[0].agents[0].status, 'completed');
-  assert.equal(direct[1].index, 2);
-  assert.deepEqual(direct[1].agents.map((a) => [a.name, a.status]), [
-    ['backend', 'running'],
-    ['future-verifier', 'planned'],
-    ['ui', 'waiting'],
-  ]);
-
-  // End-to-end buildOverview check with invoke_subagent + swarm members.json
-  const home = mkdtempSync(join(tmpdir(), 'margin-agents-'));
-  const subConv = 'aaaa1111-2222-4333-8444-555555555555';
-  const swarmWorkConv = 'bbbb1111-2222-4333-8444-555555555555';
-  const swarmWaitConv = 'cccc1111-2222-4333-8444-555555555555';
-  const swarmKilledConv = 'dddd1111-2222-4333-8444-555555555555';
-
-  // Subagent finished cleanly (`completed`) and read a file
-  makeBrain(home, [
-    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: T0, content: 'brief' },
-    planner(1, [['read_file', { Path: '"/repo/sub.ts"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ], subConv);
-
-  // Active swarm worker (`running`) reading a skill
-  makeBrain(home, [
-    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: T0, content: 'brief' },
-    planner(1, [['read_file', { Path: '"/home/u/.gemini/config/skills/audit/SKILL.md"' }]], T0),
-    generic(2, T0),
-  ], swarmWorkConv);
-
-  // Waiting swarm worker (`waiting`)
-  makeBrain(home, [
-    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: T0, content: 'brief' },
-  ], swarmWaitConv);
-
-  // Main coordinator transcript: launched subagent + swarm, then paused waiting for workers (`planner(4, [], T0)`)
-  const { brain, dirs } = makeBrain(home, [
-    user(0, 'run swarm', T0),
-    planner(1, [
-      ['invoke_subagent', { Role: '"Code Scout"', TypeName: '"research"', Prompt: '"Inspect sub.ts"' }],
-      ['swarm', { action: '"add"', name: '"worker-a"', brief: '"Goal: Build backend API"' }],
-    ], T0),
-    generic(2, T0, 'DONE', `Created the following subagent:\n{\n  "conversationId": "${subConv}"\n}`),
-    generic(3, T0, 'DONE', 'spawned worker-a'),
-    planner(4, [], T0),
-  ]);
-
-  const swarmDir = join(brain, '.system_generated', 'swarm');
-  mkdirSync(swarmDir, { recursive: true });
-  writeFileSync(join(swarmDir, 'members.json'), JSON.stringify({
-    title: 'Test Swarm',
-    members: {
-      coordinator: { conversation_id: CONV, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false, applied_model: 'gemini-flash-worker-agy' },
-      'worker-a': { conversation_id: swarmWorkConv, role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false, applied_model: 'gemini-4-carbon-high' },
-      verifier: { conversation_id: swarmWaitConv, role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false, applied_model: 'gemini-4-carbon-high' },
-      oldworker: { conversation_id: swarmKilledConv, role: 'worker', phase: 'KILLED', wake_mode: 'working', killed: true, applied_model: 'gemini-3.8-flash-high' },
-      monitor: { conversation_id: 'eeee1111-2222-4333-8444-555555555555', role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false, applied_model: 'gemini-flash-worker-agy' },
-    },
-  }));
-
-  handleCall({
-    conversation_id: CONV,
-    wants: 'Coordinate swarm upgrade',
-    take: { stance: 'fine', label: 'clear', why: 'parallel slices' },
-    steps: [
-      { text: 'Scout codebase', status: 'completed', agents: ['Code Scout'] },
-      { text: 'Execute parallel workers', status: 'in_progress' },
-      { text: 'Verify & ship', status: 'pending' },
-    ],
-  }, dirs);
-
-  const ov = buildOverview(brain, at(T0) + 5000);
-  // Coordinator ended message while worker-a (running) + verifier (waiting) are active -> waiting_agents (2, excluding idle monitor)
-  assert.equal(ov.status, 'waiting_agents');
-  assert.equal(ov.waitingAgents, 2);
-  // Steps NOT prematurely auto-completed while waiting_agents!
-  assert.equal(ov.stepProgress.label, '1 done · on 2 of 3');
-  assert.equal(ov.steps[0].agents[0].name, 'Code Scout');
-  assert.equal(ov.steps[0].agents[0].status, 'completed');
-  const step2Statuses = Object.fromEntries(ov.steps[1].agents.map((a) => [a.name, a.status]));
-  assert.deepEqual(step2Statuses, {
-    'worker-a': 'running',
-    verifier: 'waiting',
-    oldworker: 'killed',
-    monitor: 'waiting',
-  });
-  assert.equal(ov.steps[1].agents.find((a) => a.name === 'worker-a').description, 'Build backend API');
-  // Subagent attribution in usedDetails (+1 file from Code Scout, +1 skill from worker-a)
-  assert.equal(ov.usedDetails.files.agents, 1);
-  assert.equal(ov.usedDetails.skills.agents, 1);
-  assert.equal(ov.usedDetails.skills.items[0].short, 'audit');
-  assert.equal(ov.usedDetails.skills.items[0].reader, 'worker-a');
+  const r2 = handleCall({ conversation_id: CONV, wants: 'second thing', take: { stance: 'concern', label: 'check first' } }, dirs);
+  assert.equal(r2.ok, true);
+  const saved2 = readIntent(intentPath(brain));
+  assert.equal(saved2.wants, 'second thing');
+  assert.equal(saved2.take.mark, '!');
+  assert.equal(saved2.userStep, 4);
+  assert.deepEqual(saved2.steps, []);
 });
 
 test('context window: reported tokens, >32KB trailing tool output, CHECKPOINT compaction reset, and char/4 fallback', () => {
@@ -412,113 +245,11 @@ test('context window: reported tokens, >32KB trailing tool output, CHECKPOINT co
   assert.ok(noTokens.tokens > 150);
 });
 
-test('watchdog: transcript fallback in Desktop sessions and ~/.agents/watchdog session alerts + state.json off', () => {
-  const home = mkdtempSync(join(tmpdir(), 'margin-wd-'));
-  const { brain } = makeBrain(home, [
-    user(0, 'build feature', T0),
-    planner(1, [['read_file', { Path: '"/a.js"' }], ['edit_file', { Path: '"/a.js"' }]], T0),
-    generic(2, T1),
-  ]);
-
-  // 1. No watchdog session file -> live transcript fallback (1 step, 2 tools, live elapsedMs)
-  const fallbackOv = buildOverview(brain, at(T0) + 45_000);
-  assert.equal(fallbackOv.watchdog.enabled, true);
-  assert.equal(fallbackOv.watchdog.status, 'ok');
-  assert.equal(fallbackOv.watchdog.turnSteps, 1);
-  assert.equal(fallbackOv.watchdog.turnTools, 2);
-  assert.equal(fallbackOv.watchdog.elapsedMs, 45_000);
-  assert.equal(fallbackOv.watchdog.alert, null);
-
-  // 2. Fresh watchdog session file with active stall alert
-  const wdDir = join(home, '.agents', 'watchdog');
-  mkdirSync(join(wdDir, 'sessions'), { recursive: true });
-  writeFileSync(join(wdDir, 'state.json'), JSON.stringify({ enabled: true }));
-  writeFileSync(join(wdDir, 'sessions', `${CONV}.json`), JSON.stringify({
-    cid: CONV,
-    model: 'claude-opus-5-5-high',
-    turn_started_epoch: at(T0) / 1000,
-    turn_step_count: 6,
-    turn_tool_count: 8,
-    last_step: { ts: at(T1) / 1000 },
-    last_alert: { kind: 'stall', detail: 'run_command hung >60s', ts: (at(T0) + 40_000) / 1000 },
-  }));
-
-  const alertOv = buildOverview(brain, at(T0) + 50_000);
-  assert.equal(alertOv.watchdog.status, 'stall');
-  assert.equal(alertOv.watchdog.turnSteps, 6);
-  assert.equal(alertOv.watchdog.turnTools, 8);
-  assert.equal(alertOv.watchdog.alert.kind, 'stall');
-  assert.equal(alertOv.watchdog.alert.ageMs, 10_000);
-  assert.equal(alertOv.context.model, 'claude-opus-5-5-high');
-  assert.equal(alertOv.context.maxTokens, 200_000);
-
-  // 3. Watchdog disabled via state.json -> status: 'off', no alert
-  writeFileSync(join(wdDir, 'state.json'), JSON.stringify({ enabled: false }));
-  const offOv = buildOverview(brain, at(T0) + 50_000);
-  assert.equal(offOv.watchdog.enabled, false);
-  assert.equal(offOv.watchdog.status, 'off');
-  assert.equal(offOv.watchdog.alert, null);
-
-  // 4. Stale session file from an earlier turn is ignored on a new turn
-  writeFileSync(join(wdDir, 'state.json'), JSON.stringify({ enabled: true }));
-  makeBrain(home, [
-    user(0, 'build feature', T0),
-    planner(1, [], T1),
-    user(2, 'brand new turn', T2),
-    planner(3, [['search_web', { query: '"mdn"' }]], T2),
-    generic(4, T2),
-  ]);
-  const newTurnOv = buildOverview(brain, at(T2) + 5_000);
-  assert.equal(newTurnOv.watchdog.status, 'ok');
-  assert.equal(newTurnOv.watchdog.turnSteps, 1);
-  assert.equal(newTurnOv.watchdog.turnTools, 1);
-  assert.equal(newTurnOv.watchdog.alert, null);
-});
-
-test('used & usedDetails classify files, skills, memory, read-only bash paths, and web hosts/searches', () => {
+test('bashPaths parses read-only shell paths with relative cwd and ~/ expansion', () => {
   assert.deepEqual(
     bashPaths('cd /repo && cat src/index.ts && head -n 20 ~/docs/learnings/gotcha.md && rg -n "TODO" lib/util.js > /dev/null', '/home/u'),
     ['/repo/src/index.ts', '/home/u/docs/learnings/gotcha.md', '/repo/lib/util.js'],
   );
-
-  const home = mkdtempSync(join(tmpdir(), 'margin-used-'));
-  const { brain } = makeBrain(home, [
-    user(0, 'audit repo', T0),
-    planner(1, [
-      ['read_file', { Path: '"/repo/src/app.mjs"' }],
-      ['edit_file', { Path: '"/repo/src/app.mjs"' }],
-      ['read_file', { Path: '"/home/u/.gemini/config/skills/taste-skill/SKILL.md"' }],
-      ['read_file', { Path: '"/home/u/.agents/memories/architecture.md"' }],
-      ['run_command', { CommandLine: '"cat /repo/docs/learnings/auth-flow.md && head -n 10 /repo/README.md"', toolSummary: '"Read docs"' }],
-      ['search_web', { query: '"google material 3 tokens"' }],
-      ['read_url_content', { Url: '"https://m3.material.io/styles/color/overview"' }],
-    ], T0),
-    generic(2, T0),
-  ]);
-
-  const ov = buildOverview(brain, at(T0) + 2000);
-  assert.equal(ov.used.files, 3); // app.mjs x2 + README.md via bash
-  assert.equal(ov.used.skills, 1);
-  assert.equal(ov.used.memory, 1); // architecture.md only
-  assert.equal(ov.used.learnings, 1); // docs/learnings/auth-flow.md via bash
-  assert.equal(ov.used.shell, 1);
-  assert.equal(ov.used.web, 2);
-
-  const appItem = ov.usedDetails.files.items.find((i) => i.name === '/repo/src/app.mjs');
-  assert.equal(appItem.count, 2);
-  assert.equal(appItem.short, 'app.mjs');
-  assert.equal(appItem.reader, 'main');
-
-  const bashFile = ov.usedDetails.files.items.find((i) => i.name === '/repo/README.md');
-  assert.equal(bashFile.source, 'bash');
-
-  assert.equal(ov.usedDetails.skills.items[0].short, 'taste-skill');
-  assert.deepEqual(ov.usedDetails.memory.items.map((i) => i.short), ['architecture']);
-  assert.deepEqual(ov.usedDetails.learnings.items.map((i) => i.short), ['auth-flow']);
-  assert.equal(ov.usedDetails.learnings.items[0].group, 'read');
-  assert.equal(ov.usedDetails.learnings.items[0].action, 'read');
-  assert.equal(ov.usedDetails.web.items.find((i) => i.source === 'search').name, 'google material 3 tokens');
-  assert.equal(ov.usedDetails.web.items.find((i) => i.source === 'read_url_content').short, 'm3.material.io');
 });
 
 test('MCP call with a bad id falls back to the newest conversation, and a missing one records nothing', () => {
@@ -574,66 +305,9 @@ test('stdio protocol: initialize, data-only margin_intent tool (no inline MCP Ap
   assert.match(intent.inputSchema.properties.take.properties.why.description, /40ch/);
   assert.match(intent.inputSchema.properties.steps.items.properties.text.description, /40ch/);
   assert.ok(by[3].error && by[4].error && by[5].error);
-  const html = appHtml();
-  assert.ok(!html.includes('/*APP_JS*/') && !html.includes('/*APP_CSS*/'));
-  assert.equal(html.includes('sec-verdict'), false);
-  assert.ok(html.includes('sec-session') && html.includes('sec-topic'));
 });
 
-test('resolveOverview supports ETag caching and conversation fallback, and appHtml injects preload.js for sidecars', () => {
-  const home = mkdtempSync(join(tmpdir(), 'margin-'));
-  const { dirs } = makeBrain(home, [user(0, 'first ask', T0), planner(1, [], T0)]);
-  const first = resolveOverview({ conversationId: 'invalid-id' }, dirs);
-  assert.equal(first.conversationId, CONV);
-  assert.equal(first.overview.ask, 'first ask');
-  assert.match(first.etag, /^[0-9a-f]{16}$/);
-
-  const cached = resolveOverview({ conversationId: CONV, etag: first.etag }, dirs);
-  assert.equal(cached.unchanged, true);
-  assert.equal(cached.overview, undefined);
-
-  makeBrain(home, [user(0, 'first ask', T0), planner(1, [], T0), user(2, 'second ask', T1)]);
-  const updated = resolveOverview({ conversationId: CONV, etag: first.etag }, dirs);
-  assert.equal(updated.unchanged, undefined);
-  assert.equal(updated.overview.ask, 'second ask');
-
-  const mcpDoc = appHtml();
-  const sidecarDoc = appHtml({ sidecar: true });
-  assert.equal(mcpDoc.includes('/preload.js'), false);
-  assert.equal(mcpDoc.includes('fonts.googleapis.com'), false);
-  assert.equal(sidecarDoc.includes('<script src="/preload.js"></script>'), true);
-  assert.equal(sidecarDoc.includes('fonts.googleapis.com'), true);
-
-  // Embedded Google Sans Flex & Google Sans Code slices keep unicode-range descriptors and unified HUD footer
-  assert.ok(mcpDoc.includes("font-family: 'Google Sans Flex'") && mcpDoc.includes("font-family: 'Google Sans Code'"));
-  assert.ok(mcpDoc.includes('unicode-range:') && mcpDoc.includes('class="hud-footer"'));
-  assert.equal(mcpDoc.includes('id="status-bar"'), false);
-
-  // Ask renders always-expanded wants only (no clamp, toggle, or raw-prompt fallback)
-  assert.ok(mcpDoc.includes('id="ask" class="ask-text"'));
-  assert.equal(mcpDoc.includes('ask-toggle-btn'), false);
-  assert.equal(mcpDoc.includes('Show more'), false);
-  assert.equal(mcpDoc.includes('ask-text clamp'), false);
-  assert.equal(mcpDoc.includes('askExpanded'), false);
-  assert.equal(mcpDoc.includes('target.wants || target.ask'), false);
-});
-
-test('app.css isolates muted/faint text tokens from host shadcn --muted inline overrides', () => {
-  const sidecarDoc = appHtml({ sidecar: true });
-  const css = readFileSync(new URL('../app/app.css', import.meta.url), 'utf8');
-
-  // Theme blocks must scope onto body so inline host tokens on :root cannot clobber Margin tokens.
-  assert.match(sidecarDoc, /:root,\s*body,\s*:root\[data-theme="light"\],\s*:root\[data-theme="light"\]\s*body\s*\{[^}]*--fg-muted:/s);
-  assert.match(sidecarDoc, /:root\[data-theme="dark"\],\s*:root\[data-theme="dark"\]\s*body\s*\{[^}]*--fg-muted:/s);
-  assert.match(sidecarDoc, /--fg-faint:/);
-
-  // Never consume shadcn/host --muted or --faint variables directly in app.css.
-  assert.equal(/var\(--muted\)/.test(css), false);
-  assert.equal(/var\(--faint\)/.test(css), false);
-  assert.equal(/color:\s*var\(--muted\)/.test(css), false);
-});
-
-test('topics: prompt-only SESSION & TOPIC lifecycle, merge cap, and ov.about stale running', () => {
+test('topics: prompt-only SESSION & TOPIC lifecycle, merge cap, and stale running expiry', () => {
   const rows = [
     user(0, 'Fix expiry boundary in isValid', T0),
     planner(1, [['read_file', { Path: '"/a.js"' }]], T0),
@@ -682,25 +356,8 @@ test('topics: prompt-only SESSION & TOPIC lifecycle, merge cap, and ov.about sta
   assert.equal(keptTopics(manyTopics, [...manyTopics.slice(0, 10), 'Topic 27', 'Topic 28', 'Topic 29', 'Updated 30']), true);
   assert.equal(keptTopics(manyTopics, ['Missing recent ones']), false);
 
-  // buildOverview exposes ov.about and expires stale running state
-  const home = mkdtempSync(join(tmpdir(), 'margin-topics-'));
-  const { brain } = makeBrain(home, [user(0, 'check topics', T0)]);
-  writeTopicsState(topicsPath(brain), {
-    at: 1,
-    summary: 'Updating validation logic.',
-    topics: ['Topic one', 'Topic two'],
-    running: true,
-    failed: false,
-    startedAtMs: at(T0) + 1000,
-    updatedAt: T0,
-  });
-  const activeOv = buildOverview(brain, at(T0) + 5000);
-  assert.equal(activeOv.about.summary, 'Updating validation logic.');
-  assert.deepEqual(activeOv.about.topics, ['Topic one', 'Topic two']);
-  assert.equal(activeOv.about.running, true);
+  assert.equal(isTopicsRunning({ running: true, startedAtMs: at(T0) + 1000 }, at(T0) + 10_000), true);
   assert.equal(isTopicsRunning({ running: true, startedAtMs: at(T0) + 1000 }, at(T0) + 120_000), false);
-  const staleOv = buildOverview(brain, at(T0) + 120_000);
-  assert.equal(staleOv.about.running, false);
 });
 
 test('outcome: extractTurnExecution + buildHeuristicOutcome classify clear, unverified, failed, needs_input, caveats, and truncated full replies', () => {
@@ -889,328 +546,7 @@ test('outcome: parseOutcomeReply, mergeOutcome guardrails, prompt builder, and s
   assert.ok(prompt.includes('Head summary') && prompt.includes('say "go" to deploy') && prompt.includes('[...]'));
 });
 
-test('outcome: buildOverview prevents false-green Plan auto-complete, preserves previous.outcome, updates ETag, and renders Result in HTML', () => {
-  const home = mkdtempSync(join(tmpdir(), 'margin-ov-out-'));
-  const { brain, dirs } = makeBrain(home, [
-    user(0, 'refactor auth', T0),
-    planner(1, [['read_file', { Path: '"/repo/auth.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0, 'DONE', { content: '### Decision — Token lifetime\n\n**Next:** Pick A or B.' }),
-  ]);
-  handleCall({
-    conversation_id: CONV,
-    wants: 'Refactor auth checks',
-    take: { stance: 'fine', label: 'clear' },
-    steps: ['Inspect auth', 'Apply change', 'Run tests'],
-    now: 2,
-  }, dirs);
-
-  // needs_input does NOT auto-complete remaining pending/in_progress Plan steps!
-  const askOv = buildOverview(brain, at(T0) + 1000);
-  assert.equal(askOv.status, 'done');
-  assert.equal(askOv.outcome.kind, 'needs_input');
-  assert.deepEqual(askOv.steps.map((s) => s.status), ['completed', 'in_progress', 'pending']);
-
-  const r1 = resolveOverview({ conversationId: CONV }, dirs);
-  assert.match(r1.etag, /^[0-9a-f]{16}$/);
-
-  // Writing outcome.json for this turn updates ETag and merges worker result
-  writeOutcomeState(outcomePath(brain), {
-    userStep: 0,
-    finalStep: 3,
-    kind: 'needs_input',
-    label: 'choose option',
-    summary: 'Waiting on your choice between A and B.',
-    items: ['Pick A or B before step 2 runs'],
-    running: false,
-    failed: false,
-    targetUserStep: 0,
-    targetFinalStep: 3,
-    startedAtMs: 0,
-    updatedAt: T0,
-  });
-  const r2 = resolveOverview({ conversationId: CONV, etag: r1.etag }, dirs);
-  assert.equal(r2.unchanged, undefined);
-  assert.equal(r2.overview.outcome.source, 'worker');
-  assert.equal(r2.overview.outcome.label, 'choose option');
-
-  // New user turn starts planning: previous.outcome is preserved and previous.steps stay incomplete for needs_input
-  makeBrain(home, [
-    user(0, 'refactor auth', T0),
-    planner(1, [['read_file', { Path: '"/repo/auth.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0, 'DONE', { content: '### Decision — Token lifetime\n\n**Next:** Pick A or B.' }),
-    user(4, 'go with A', T1),
-  ]);
-  const planOv = buildOverview(brain, at(T1) + 1000);
-  assert.equal(planOv.status, 'planning');
-  assert.equal(planOv.outcome, null);
-  assert.ok(planOv.previous?.outcome);
-  assert.equal(planOv.previous.outcome.kind, 'needs_input');
-  assert.deepEqual(planOv.previous.steps.map((s) => s.status), ['completed', 'in_progress', 'pending']);
-
-  // UI bundle includes Result (#sec-outcome) and keeps sec-verdict absent
-  const doc = appHtml();
-  assert.ok(doc.includes('id="sec-outcome"') && doc.includes('>Result<'));
-  assert.equal(doc.includes('sec-verdict'), false);
-});
-
-test('memory & learnings: hermetic isolation, compound captures, agent-memory extraction, CLI commands, and deduplication', () => {
-  // 1. Bare hermetic brain never leaks real ~/.agents/memories or ~/.agents/compound
-  const emptyHome = mkdtempSync(join(tmpdir(), 'margin-mem-empty-'));
-  const { brain: emptyBrain } = makeBrain(emptyHome, [user(0, 'hello', T0), planner(1, [], T0)]);
-  const emptyOv = buildOverview(emptyBrain, at(T0) + 1000);
-  assert.equal(emptyOv.used.memory, 0);
-  assert.deepEqual(emptyOv.usedDetails.memory.items, []);
-  assert.equal(emptyOv.used.learnings, 0);
-  assert.deepEqual(emptyOv.usedDetails.learnings.items, []);
-
-  // 2. Populated hermetic repo + memoriesDir + compoundDir
-  const home = mkdtempSync(join(tmpdir(), 'margin-mem-'));
-  const repo = join(home, 'Projects', 'demo');
-  const learningDir = join(repo, 'docs', 'learnings', 'logic-errors');
-  mkdirSync(learningDir, { recursive: true });
-  const cacheDoc = join(learningDir, 'cache-race.md');
-  const readmeDoc = join(repo, 'docs', 'learnings', 'README.md');
-  writeFileSync(cacheDoc, [
-    '---',
-    'title: "WAL reader cache race"',
-    'category: logic-errors',
-    '---',
-    '# WAL Reader Cache Race',
-    '',
-    'Cache key must include WAL mtime so sidecar polling sees fresh rows immediately.',
-  ].join('\n'));
-  writeFileSync(readmeDoc, '# Learnings Index\n');
-
-  const slug = '--' + repo.replace(/^\/+/, '').replace(/\//g, '-') + '--';
-  const memRoot = join(home, '.agents', 'memories');
-  const wsMemDir = join(memRoot, slug);
-  const rolloutDir = join(wsMemDir, 'rollout_summaries');
-  mkdirSync(rolloutDir, { recursive: true });
-  const memMdPath = join(wsMemDir, 'MEMORY.md');
-  writeFileSync(memMdPath, '# Demo Memory\n\n- Always verify WAL mtime in cache key.\n');
-
-  const cidShort = CONV.slice(0, 8);
-  const rolloutMain = join(rolloutDir, `2026-01-01_${cidShort}_wal-cache-architecture.md`);
-  const rolloutSib = join(rolloutDir, `2026-01-01_${cidShort}_sidecar-polling.md`);
-  writeFileSync(rolloutMain, `# wal-cache-architecture (agy:${CONV})\n\nUse read-only SQLite with WAL mtime cache key.\n`);
-  writeFileSync(rolloutSib, `# sidecar-polling (agy:${CONV})\n\nSidecar caches overview by 16-char ETag.\n`);
-
-  const db = new DatabaseSync(join(memRoot, 'memory.db'));
-  db.exec(`
-    CREATE TABLE processed_threads (thread_id TEXT PRIMARY KEY, harness TEXT, workspace_slug TEXT, mtime REAL, stage1_status TEXT, consolidated INTEGER, rollout_file TEXT, updated_at TEXT);
-    CREATE TABLE session_workspaces (conversation_id TEXT PRIMARY KEY, workspace_path TEXT, workspace_slug TEXT, updated_at REAL);
-    CREATE TABLE memory_injections (cid TEXT PRIMARY KEY, workspace_slug TEXT, cwd TEXT, injected_at INTEGER, payload_chars INTEGER, mem_lines INTEGER, rollout_count INTEGER, skills_list TEXT);
-  `);
-  db.prepare('INSERT INTO processed_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-    `agy:${CONV}`, 'agy', slug, 1000, 'extracted', 1, rolloutMain, T1,
-  );
-  db.prepare('INSERT INTO session_workspaces VALUES (?, ?, ?, ?)').run(CONV, repo, slug, 1000);
-  db.close();
-
-  const compDir = join(home, '.agents', 'compound');
-  mkdirSync(compDir, { recursive: true });
-  writeFileSync(join(compDir, 'audit.jsonl'), [
-    JSON.stringify({
-      ts: T0,
-      cid: CONV,
-      cwd: repo,
-      turn_key: '0:abc',
-      outcome: 'CAPTURED',
-      files: ['docs/learnings/logic-errors/cache-race.md', 'docs/learnings/README.md'],
-      summary: 'Fallback summary',
-    }),
-  ].join('\n') + '\n');
-
-  // Turn 0 captured cache-race.md; Turn 2 (current) writes cache-race.md again + remembers a note + searches memory
-  const { brain } = makeBrain(home, [
-    user(0, 'fix cache race', T0),
-    planner(1, [['write_file', { Path: JSON.stringify(cacheDoc) }], ['write_file', { Path: JSON.stringify(readmeDoc) }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-    user(4, 'verify and remember', T1),
-    planner(5, [
-      ['edit_file', { Path: JSON.stringify(cacheDoc) }],
-      ['run_command', { CommandLine: JSON.stringify(`cd ${repo} && ~/.local/bin/agy-compound record --files docs/learnings/logic-errors/cache-race.md --summary "Dedup cd + relative"`) }],
-      ['run_command', { CommandLine: JSON.stringify(`~/.local/bin/agent-memory remember --cwd ${repo} "Check WAL mtime before cache hit"`) }],
-      ['run_command', { CommandLine: JSON.stringify('agent-memory search "wal cache" && agent-memory drift') }],
-    ], T1),
-    generic(6, T1),
-  ]);
-
-  const ov = buildOverview(brain, at(T1) + 2000);
-  const memItems = ov.usedDetails.memory.items;
-  const memSaved = memItems.filter((it) => it.group === 'saved');
-  const memReads = memItems.filter((it) => it.group !== 'saved');
-
-  // Memory contains ONLY rollouts, remember note, and memory reads — never docs/learnings/*
-  assert.equal(memItems.some((it) => it.filePath === cacheDoc || it.filePath === readmeDoc), false);
-  assert.equal(memSaved.filter((it) => it.action === 'consolidated').length, 2);
-  const walRollout = memSaved.find((it) => it.filePath === rolloutMain);
-  assert.equal(walRollout.short, 'wal-cache-architecture');
-  assert.match(walRollout.summary, /read-only SQLite/i);
-
-  const remItem = memSaved.find((it) => it.action === 'remembered');
-  assert.ok(remItem);
-  assert.equal(remItem.filePath, memMdPath);
-  assert.equal(remItem.summary, 'Check WAL mtime before cache hit');
-
-  assert.deepEqual(memReads.map((it) => it.action), ['drift', 'search']);
-  assert.equal(ov.usedDetails.memory.savedCount, 3);
-  assert.equal(ov.usedDetails.memory.readCount, 2);
-  assert.equal(ov.used.memory, 5);
-
-  // Learnings contains cache-race.md deduplicated to 1 entry, excludes README.md, rollouts, and remember note
-  const learnItems = ov.usedDetails.learnings.items;
-  const learnSaved = learnItems.filter((it) => it.group === 'saved');
-  assert.equal(learnSaved.filter((it) => it.filePath === cacheDoc).length, 1);
-  assert.equal(learnItems.some((it) => it.filePath === readmeDoc), false);
-  assert.equal(learnItems.some((it) => it.filePath === rolloutMain || it.action === 'remembered'), false);
-  assert.equal(learnSaved.find((it) => it.filePath === cacheDoc).earlier, false); // touched in current turn
-  assert.match(learnSaved.find((it) => it.filePath === cacheDoc).summary, /WAL reader cache race/);
-  assert.equal(ov.usedDetails.learnings.savedCount, 1);
-  assert.equal(ov.usedDetails.learnings.readCount, 0);
-  assert.equal(ov.used.learnings, 1);
-
-  // Earlier-turn capture gets earlier=true on a clean follow-up turn under learnings (and absent from memory)
-  makeBrain(home, [
-    user(0, 'fix cache race', T0),
-    planner(1, [['write_file', { Path: JSON.stringify(cacheDoc) }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-    user(4, 'just ask a question', T1),
-    planner(5, [], T1),
-  ]);
-  const followOv = buildOverview(brain, at(T1) + 1000);
-  const earlierCache = followOv.usedDetails.learnings.items.find((it) => it.filePath === cacheDoc);
-  assert.equal(earlierCache.earlier, true);
-  assert.equal(followOv.usedDetails.memory.items.some((it) => it.filePath === cacheDoc), false);
-
-  // 3. Edge cases: standalone README.md, direct memory write, and subagent learning read
-  const edgeHome = mkdtempSync(join(tmpdir(), 'margin-mem-edge-'));
-  const edgeRepo = join(edgeHome, 'repo');
-  const edgeLearnDir = join(edgeRepo, 'docs', 'learnings');
-  const edgeMemDir = join(edgeHome, '.agents', 'memories', '--edge--');
-  mkdirSync(edgeLearnDir, { recursive: true });
-  mkdirSync(edgeMemDir, { recursive: true });
-  const edgeReadme = join(edgeLearnDir, 'README.md');
-  const edgeSubLearn = join(edgeLearnDir, 'sub-gotcha.md');
-  const edgeMemMd = join(edgeMemDir, 'MEMORY.md');
-  writeFileSync(edgeReadme, '# Index\n');
-  writeFileSync(edgeSubLearn, '# Subagent Gotcha\n');
-  writeFileSync(edgeMemMd, '# Edge Memory\n');
-
-  const subConv = 'ffff1111-2222-4333-8444-555555555555';
-  makeBrain(edgeHome, [
-    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: T0, content: 'brief' },
-    planner(1, [['read_file', { Path: JSON.stringify(edgeSubLearn) }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ], subConv);
-
-  const { brain: edgeBrain } = makeBrain(edgeHome, [
-    user(0, 'edge checks', T0),
-    planner(1, [
-      ['write_file', { Path: JSON.stringify(edgeReadme) }],
-      ['write_file', { Path: JSON.stringify(edgeMemMd) }],
-      ['invoke_subagent', { Role: '"Learnings Scout"', TypeName: '"research"', Prompt: '"Read learning"' }],
-    ], T0),
-    generic(2, T0, 'DONE', `Created the following subagent:\n{\n  "conversationId": "${subConv}"\n}`),
-  ]);
-  const edgeOv = buildOverview(edgeBrain, at(T0) + 2000);
-  assert.equal(edgeOv.used.memory, 1);
-  assert.equal(edgeOv.usedDetails.memory.savedCount, 1);
-  assert.equal(edgeOv.usedDetails.memory.agents, 0);
-  assert.equal(edgeOv.usedDetails.memory.items[0].filePath, edgeMemMd);
-  assert.equal(edgeOv.used.learnings, 2); // main write_file README.md + subagent read_file sub-gotcha.md
-  assert.equal(edgeOv.usedDetails.learnings.savedCount, 1);
-  assert.equal(edgeOv.usedDetails.learnings.agents, 1);
-  assert.equal(edgeOv.usedDetails.learnings.items.some((it) => it.filePath === edgeReadme && it.reader === 'main'), true);
-  assert.equal(edgeOv.usedDetails.learnings.items.some((it) => it.name === edgeSubLearn && it.reader === 'Learnings Scout'), true);
-});
-
-test('memory viewer: allowlist blocks traversal, symlinks outside allowlist, blocked dirs/files, and escapes HTML', () => {
-  const home = mkdtempSync(join(tmpdir(), 'margin-view-'));
-  const memDir = join(home, '.agents', 'memories', '--demo--');
-  const learningDir = join(home, 'repo', 'docs', 'learnings', 'bugs');
-  const outsideDir = join(home, 'private');
-  const sshDir = join(home, '.ssh');
-  mkdirSync(memDir, { recursive: true });
-  mkdirSync(learningDir, { recursive: true });
-  mkdirSync(outsideDir, { recursive: true });
-  mkdirSync(sshDir, { recursive: true });
-
-  const allowedMem = join(memDir, 'MEMORY.md');
-  const allowedLearning = join(learningDir, 'xss-guard.md');
-  const envFile = join(memDir, '.env.local');
-  const keyFile = join(memDir, 'secret.key');
-  const sshMd = join(sshDir, 'notes.md');
-  const outsideMd = join(outsideDir, 'secret.md');
-  const symEscape = join(memDir, 'escape-link.md');
-  const bigFile = join(memDir, 'huge.md');
-
-  writeFileSync(allowedMem, '# Memory\n\n- Safe note with `code`.\n');
-  writeFileSync(allowedLearning, '# XSS Check\n\n<script>alert(1)</script>\n');
-  writeFileSync(envFile, 'SECRET=1\n');
-  writeFileSync(keyFile, 'KEY\n');
-  writeFileSync(sshMd, 'ssh secret\n');
-  writeFileSync(outsideMd, 'outside secret\n');
-  symlinkSync(outsideMd, symEscape);
-  writeFileSync(bigFile, 'x'.repeat(270 * 1024));
-
-  const opts = { home, memoriesDir: join(home, '.agents', 'memories') };
-  assert.ok(isAllowedMemoryPath(allowedMem, opts));
-  assert.ok(isAllowedMemoryPath(allowedLearning, opts));
-  assert.equal(isAllowedMemoryPath('/etc/passwd', opts), null);
-  assert.equal(isAllowedMemoryPath(join(memDir, '..', '..', 'private', 'secret.md'), opts), null);
-  assert.equal(isAllowedMemoryPath(envFile, opts), null);
-  assert.equal(isAllowedMemoryPath(keyFile, opts), null);
-  assert.equal(isAllowedMemoryPath(sshMd, opts), null);
-  assert.equal(isAllowedMemoryPath(outsideMd, opts), null);
-  assert.equal(isAllowedMemoryPath(symEscape, opts), null);
-  assert.equal(isAllowedMemoryPath(bigFile, opts), null);
-
-  const docRes = readMemoryDocument(allowedLearning, opts);
-  assert.equal(docRes.ok, true);
-  assert.match(docRes.content, /XSS Check/);
-
-  const htmlRes = renderMemoryViewHtml(allowedLearning, opts);
-  assert.equal(htmlRes.status, 200);
-  assert.equal(htmlRes.body.includes('<script>alert(1)</script>'), false);
-  assert.ok(htmlRes.body.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
-  assert.ok(htmlRes.body.includes('— Learning</title>'));
-
-  const memHtmlRes = renderMemoryViewHtml(allowedMem, opts);
-  assert.equal(memHtmlRes.status, 200);
-  assert.ok(memHtmlRes.body.includes('— Memory</title>'));
-
-  const blockedRes = renderMemoryViewHtml(symEscape, opts);
-  assert.equal(blockedRes.status, 403);
-});
-
-test('UI bundle includes tight copy and memory viewer hooks', () => {
-  const doc = appHtml({ sidecar: true });
-  for (const token of [
-    'memory-doc',
-    'Captured & extracted',
-    'learnings',
-    'Learnings',
-    'Captured',
-    'data-status="failed"',
-    'data-status="skipped"',
-    'toggleAuxPane',
-    '/api/memory-view',
-    '/api/memory-doc',
-    'Planning…',
-    'Nothing yet',
-  ]) {
-    assert.ok(doc.includes(token), `expected UI bundle to include ${token}`);
-  }
-});
-
-test('native update_steps: extraction, override/fallback, failed/skipped preservation, subagent hanging, previous turn, and bookkeeping exclusion', () => {
-  // 1. Direct extraction picks latest non-empty update_steps, maps done -> completed, preserves failed/skipped, ignores malformed
+test('native update_steps: extraction and intent override/fallback', () => {
   const extracted = extractNativeSteps([
     planner(1, [
       ['update_steps', { steps: JSON.stringify([{ title: 'First draft', status: 'in_progress' }]) }],
@@ -1234,124 +570,12 @@ test('native update_steps: extraction, override/fallback, failed/skipped preserv
     ['Step five', 'pending'],
   ]);
 
-  // 2. Fallback to intent steps when update_steps is absent, override when present
   const fallbackSteps = [{ text: 'Intent step', status: 'in_progress', agents: [] }];
   assert.deepEqual(resolveTurnSteps([user(0, 'go', T0), planner(1, [['read_file', { Path: '"/a.js"' }]], T0)], { steps: fallbackSteps }), fallbackSteps);
   assert.equal(resolveTurnSteps([planner(1, [['update_steps', { steps: JSON.stringify([{ title: 'Native step', status: 'in_progress' }]) }]], T0)], { steps: fallbackSteps })[0].text, 'Native step');
-
-  // 3. buildOverview: native steps without intent.json -> reported=true; update_steps/update_focus excluded from used.other and turnTools; subagent hangs under active native step
-  const home = mkdtempSync(join(tmpdir(), 'margin-native-steps-'));
-  const subConv = 'abab1111-2222-4333-8444-555555555555';
-  makeBrain(home, [
-    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: T0, content: 'brief' },
-    planner(1, [['read_file', { Path: '"/repo/check.ts"' }]], T0),
-  ], subConv);
-
-  const { brain, dirs } = makeBrain(home, [
-    user(0, 'fix bug', T0),
-    planner(1, [
-      ['update_focus', { focus: '"Inspecting bug"' }],
-      ['update_steps', {
-        steps: JSON.stringify([
-          { title: 'Inspect codebase', status: 'done' },
-          { title: 'Run scout', status: 'in_progress' },
-          { title: 'Optional check', status: 'skipped' },
-        ]),
-      }],
-      ['invoke_subagent', { Role: '"Bug Scout"', TypeName: '"research"', Prompt: '"Check check.ts"' }],
-    ], T0),
-    generic(2, T0, 'DONE', `Created the following subagent:\n{\n  "conversationId": "${subConv}"\n}`),
-  ]);
-
-  const noIntentOv = buildOverview(brain, at(T0) + 2000);
-  assert.equal(noIntentOv.reported, true);
-  assert.deepEqual(noIntentOv.steps.map((s) => [s.text, s.status]), [
-    ['Inspect codebase', 'completed'],
-    ['Run scout', 'in_progress'],
-    ['Optional check', 'skipped'],
-  ]);
-  assert.equal(noIntentOv.steps[1].agents.length, 1);
-  assert.equal(noIntentOv.steps[1].agents[0].name, 'Bug Scout');
-  assert.equal(noIntentOv.used.other, 0);
-  assert.equal(noIntentOv.watchdog.turnTools, 1); // only invoke_subagent; update_steps & update_focus excluded
-
-  // 4. Clean done preserves explicit failed & skipped while auto-completing pending/in_progress; overrides stale intent.json steps
-  handleCall({
-    conversation_id: CONV,
-    wants: 'fix bug',
-    take: { stance: 'fine', label: 'clear' },
-    steps: [{ text: 'Stale intent step', status: 'pending' }],
-    now: 1,
-  }, dirs);
-  makeBrain(home, [
-    user(0, 'fix bug', T0),
-    planner(1, [
-      ['update_steps', {
-        steps: JSON.stringify([
-          { title: 'Inspect codebase', status: 'done' },
-          { title: 'Skipped step', status: 'skipped' },
-          { title: 'Failed step', status: 'failed' },
-          { title: 'Final step', status: 'in_progress' },
-        ]),
-      }],
-    ], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ]);
-  const doneOv = buildOverview(brain, at(T0) + 3000);
-  assert.equal(doneOv.status, 'done');
-  assert.deepEqual(doneOv.steps.map((s) => [s.text, s.status]), [
-    ['Inspect codebase', 'completed'],
-    ['Skipped step', 'skipped'],
-    ['Failed step', 'failed'],
-    ['Final step', 'completed'],
-  ]);
-
-  // 5. Next turn in planning pulls previous turn's native steps even if intent.json had no steps
-  const homePrev = mkdtempSync(join(tmpdir(), 'margin-native-prev-'));
-  const { brain: prevBrain, dirs: prevDirs } = makeBrain(homePrev, [
-    user(0, 'first native turn', T0),
-    planner(1, [
-      ['update_steps', {
-        steps: JSON.stringify([
-          { title: 'One', status: 'in_progress' },
-          { title: 'Two', status: 'skipped' },
-        ]),
-      }],
-    ], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ]);
-  handleCall({
-    conversation_id: CONV,
-    wants: 'first native turn',
-    take: { stance: 'fine', label: 'clear' },
-  }, prevDirs);
-  makeBrain(homePrev, [
-    user(0, 'first native turn', T0),
-    planner(1, [
-      ['update_steps', {
-        steps: JSON.stringify([
-          { title: 'One', status: 'in_progress' },
-          { title: 'Two', status: 'skipped' },
-        ]),
-      }],
-    ], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-    user(4, 'next turn', T1),
-  ]);
-  const prevOv = buildOverview(prevBrain, at(T1) + 1000);
-  assert.equal(prevOv.status, 'planning');
-  assert.ok(prevOv.previous);
-  assert.equal(prevOv.previous.wants, 'first native turn');
-  assert.deepEqual(prevOv.previous.steps.map((s) => [s.text, s.status]), [
-    ['One', 'completed'],
-    ['Two', 'skipped'],
-  ]);
 });
 
-test('workerAsk: parseAsk, extractUserPromptsWithSteps, missing = tolerance, precedence, working-state previous, and rule wording', () => {
+test('workerAsk: parseAsk, extractUserPromptsWithSteps, missing = tolerance, and rule wording', () => {
   const rows = [
     user(0, 'Audit repo for hardcoded paths', T0),
     planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
@@ -1365,131 +589,226 @@ test('workerAsk: parseAsk, extractUserPromptsWithSteps, missing = tolerance, pre
   const built = buildTopicsPrompt(prompts, { at: 1, summary: 'Audit repo portability.', topics: ['Audit hardcoded paths'] });
   assert.ok(built.prompt.includes('"= "'));
 
-  // parseAsk handles leading "= " and ignores mid-line "="
   assert.equal(parseAsk('foo = bar\n> Session line\n= "Scout margin timing"\n- Update margin timing'), 'Scout margin timing');
   assert.equal(parseAsk('foo = bar\n> Session line\n- Update margin timing'), '');
 
-  // Missing "= " still returns ok: true and advances askUserStep so 1000ms polling does not loop
   const noAskReply = applyTopicsReply(null, '> Audit repo portability.\n- Update margin timing', 2, built.mode, T1, 4);
   assert.equal(noAskReply.ok, true);
   assert.equal(noAskReply.state.ask, '');
   assert.equal(noAskReply.state.askUserStep, 4);
 
-  // Full workerAsk -> working-state previous -> agent take override lifecycle
-  const home = mkdtempSync(join(tmpdir(), 'margin-worker-ask-'));
-  const { brain, dirs } = makeBrain(home, [
-    user(0, 'First prompt', T0),
-    planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-  ]);
-  handleCall({
-    conversation_id: CONV,
-    wants: 'First goal',
-    take: { stance: 'fine', label: 'clear' },
-    steps: ['Check file', 'Finish'],
-    now: 2,
-  }, dirs);
-
-  // Turn 2 starts in planning before topics.json updates
-  makeBrain(home, [
-    user(0, 'First prompt', T0),
-    planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-    user(4, 'Second prompt', T1),
-  ]);
-  const rBefore = resolveOverview({ conversationId: CONV }, dirs);
-  assert.equal(rBefore.overview.wants, '');
-  assert.equal(rBefore.overview.wantsSource, '');
-  assert.equal(rBefore.overview.previous.wants, 'First goal');
-  assert.equal(rBefore.overview.previous.take.label, 'clear');
-
-  // Stale worker ask from Turn 1 (askUserStep: 0) does NOT leak into Turn 2 (userStep: 4)
-  writeTopicsState(topicsPath(brain), {
-    at: 2,
-    summary: 'Two quick tasks.',
-    topics: ['First goal', 'Second goal'],
-    ask: 'Old turn ask',
-    askUserStep: 0,
-    running: false,
-    failed: false,
-    updatedAt: T1,
-  });
-  const staleWorkerOv = buildOverview(brain, at(T1) + 500);
-  assert.equal(staleWorkerOv.wants, '');
-  assert.equal(staleWorkerOv.wantsSource, '');
-
-  // Fresh worker ask for userStep: 4 updates ETag, shows wants, preserves previous.take, keeps reported: false
-  writeTopicsState(topicsPath(brain), {
-    at: 2,
-    summary: 'Two quick tasks.',
-    topics: ['First goal', 'Second goal'],
-    ask: 'Scout repo layout',
-    askUserStep: 4,
-    running: false,
-    failed: false,
-    updatedAt: T1,
-  });
-  const rWorker = resolveOverview({ conversationId: CONV, etag: rBefore.etag }, dirs);
-  assert.equal(rWorker.unchanged, undefined);
-  assert.equal(rWorker.overview.wants, 'Scout repo layout');
-  assert.equal(rWorker.overview.wantsSource, 'worker');
-  assert.equal(rWorker.overview.take, null);
-  assert.equal(rWorker.overview.reported, false);
-  assert.equal(rWorker.overview.previous.take.label, 'clear');
-
-  // Transition to working (agent ran read_file + update_steps before margin_intent): previous.take MUST remain available
-  makeBrain(home, [
-    user(0, 'First prompt', T0),
-    planner(1, [['read_file', { Path: '"/repo/a.js"' }]], T0),
-    generic(2, T0),
-    planner(3, [], T0),
-    user(4, 'Second prompt', T1),
-    planner(5, [
-      ['update_steps', { steps: JSON.stringify([{ title: 'Scout layout', status: 'in_progress' }]) }],
-      ['read_file', { Path: '"/repo/b.js"' }],
-    ], T1),
-    generic(6, T1),
-  ]);
-  const workingOv = buildOverview(brain, at(T1) + 1000);
-  assert.equal(workingOv.status, 'working');
-  assert.equal(workingOv.wants, 'Scout repo layout');
-  assert.equal(workingOv.wantsSource, 'worker');
-  assert.equal(workingOv.take, null);
-  assert.equal(workingOv.previous.take.label, 'clear');
-  assert.equal(workingOv.steps[0].text, 'Scout layout');
-  assert.equal(workingOv.used.files, 1);
-
-  // Main agent calls margin_intent with take only -> preserves workerAsk while clearing previous
-  handleCall({
-    conversation_id: CONV,
-    take: { stance: 'concern', label: 'check paths', why: 'two edge cases' },
-  }, dirs);
-  const takeOnlyOv = buildOverview(brain, at(T1) + 1500);
-  assert.equal(takeOnlyOv.wants, 'Scout repo layout');
-  assert.equal(takeOnlyOv.wantsSource, 'worker');
-  assert.equal(takeOnlyOv.take.label, 'check paths');
-  assert.equal(takeOnlyOv.previous, null);
-
-  // Main agent overrides wants -> agent wants wins
-  handleCall({
-    conversation_id: CONV,
-    wants: 'Refined ask',
-    take: { stance: 'concern', label: 'check paths', why: 'two edge cases' },
-  }, dirs);
-  const agentOv = buildOverview(brain, at(T1) + 2000);
-  assert.equal(agentOv.wants, 'Refined ask');
-  assert.equal(agentOv.wantsSource, 'agent');
-  assert.equal(agentOv.take.label, 'check paths');
-  assert.equal(agentOv.previous, null);
-
-  // UI + rules checks
-  const doc = appHtml({ sidecar: true });
-  assert.ok(doc.includes('is-stale-field'));
-  assert.equal(doc.includes('target.wants || target.ask'), false);
   const agentsMd = readFileSync(new URL('../rules/AGENTS.md', import.meta.url), 'utf8');
   const serverJs = readFileSync(new URL('../mcp/server.mjs', import.meta.url), 'utf8');
   assert.equal(agentsMd.includes('Only re-call margin_intent if wants or take changes'), false);
   assert.equal(serverJs.includes('Only re-call if wants or take changes'), false);
+});
+
+test('topics context enrichment: skill frontmatter, reference Text Block, Link, delegation rules, and adjacent dedupe', () => {
+  clearSkillDescriptionCache();
+  const root = mkdtempSync(join(tmpdir(), 'margin-topic-ctx-'));
+  const shipDir = join(root, 'skills', 'ship');
+  const helperDir = join(root, 'skills', 'claude-headless');
+  mkdirSync(shipDir, { recursive: true });
+  mkdirSync(helperDir, { recursive: true });
+
+  const shipSkill = join(shipDir, 'SKILL.md');
+  writeFileSync(
+    shipSkill,
+    [
+      '---',
+      'name: ship',
+      'description: >-',
+      '  Audit, sync, merge, verify, prune, and push parallel Git worktrees into main.',
+      '  Use when the user invokes /ship.',
+      '---',
+      '# Ship',
+    ].join('\n'),
+  );
+
+  const helperSkill = join(helperDir, 'SKILL.md');
+  writeFileSync(
+    helperSkill,
+    [
+      '---',
+      'name: claude-headless',
+      'description: (Preview only) Delegate tasks or slash commands (/ship, /audit, /pr) to headless Claude Code CLI.',
+      '---',
+    ].join('\n'),
+  );
+
+  const badFile = join(root, 'notes.txt');
+  writeFileSync(badFile, 'description: should never be read');
+  const blockedSkill = join(root, 'Downloads', 'ship', 'SKILL.md');
+  mkdirSync(join(root, 'Downloads', 'ship'), { recursive: true });
+  writeFileSync(blockedSkill, '---\ndescription: Blocked path secret.\n---\n');
+
+  // 1. Slash command skill enriches prompt while keeping summarize().ask raw via stripUserText
+  const shipRow = {
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    created_at: T0,
+    content: [
+      '<USER_REQUEST>',
+      '/ship',
+      'delegate boring task to opencodeheadless',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      '/ship is a [Slash Command]:',
+      `<SKILL>The user requested you read and use the "ship" skill. The path to the skill file is:\n${shipSkill}</SKILL>`,
+      '',
+      '/claude-headless is a [Slash Command]:',
+      `<SKILL>The user requested you read and use the "claude-headless" skill. The path to the skill file is:\n${helperSkill}</SKILL>`,
+      '',
+      '/missing is a [Slash Command]:',
+      `<SKILL>The user requested you read and use the "missing" skill. The path to the skill file is:\n${join(root, 'missing', 'SKILL.md')}</SKILL>`,
+      '',
+      '/bad is a [Slash Command]:',
+      `<SKILL>The user requested you read and use the "bad" skill. The path to the skill file is:\n${badFile}</SKILL>`,
+      '',
+      '/blocked is a [Slash Command]:',
+      `<SKILL>The user requested you read and use the "blocked" skill. The path to the skill file is:\n${blockedSkill}</SKILL>`,
+      '</ADDITIONAL_METADATA>',
+    ].join('\n'),
+  };
+
+  const extracted = extractUserPromptsWithSteps([shipRow]);
+  assert.equal(extracted.lastUserStep, 0);
+  assert.equal(extracted.prompts.length, 1);
+  assert.ok(
+    extracted.prompts[0].includes('/ship = Audit, sync, merge, verify, prune, and push parallel Git worktrees into main.'),
+  );
+  assert.ok(extracted.prompts[0].includes('/claude-headless = Delegate tasks or slash commands to headless Claude Code CLI.'));
+  assert.equal(extracted.prompts[0].includes('(/ship, /audit, /pr)'), false);
+  assert.equal(extracted.prompts[0].includes('Blocked path secret'), false);
+  assert.equal(extracted.prompts[0].includes('should never be read'), false);
+  assert.equal(summarize([shipRow]).ask, '/ship\ndelegate boring task to opencodeheadless');
+
+  // 2. Side question Text Block skips tool traces/truncation markers, strips UUIDs, and Link adds missing titles
+  const refRow = {
+    step_index: 2,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    created_at: T1,
+    content: [
+      '<USER_REQUEST>',
+      '@[Side question (conversation cfab1d7d-4336-4e28-b1c4-e7fd68418bd2): Evaluating Chat Session Topic]',
+      'you see what is best to fix this, then do it.',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      '@[Side question (conversation cfab1d7d-4336-4e28-b1c4-e7fd68418bd2): Evaluating Chat Session Topic] is a [Text Block]:',
+      'Used MCP tool: margin_margin/margin_intent',
+      'Ran inspect margin plugin files',
+      'Analyzed topics.mjs:L1-260',
+      '<truncated 500 bytes>',
+      '**TL;DR** — Topic picked the execution constraint instead of the shipping workstream.',
+      '',
+      '@[issue#42] is a [Link]:',
+      'URL: https://example.com/issue/42',
+      'Title: Fix margin session topic drift',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n'),
+  };
+  const formattedRef = formatTopicPrompt(refRow.content);
+  assert.ok(formattedRef.startsWith('Side question "Evaluating Chat Session Topic":'));
+  assert.equal(formattedRef.includes('cfab1d7d'), false);
+  assert.ok(formattedRef.includes('ref: Topic picked the execution constraint instead of the shipping workstream.'));
+  assert.ok(formattedRef.includes('link: Fix margin session topic drift'));
+  assert.equal(formattedRef.includes('Used MCP tool'), false);
+
+  // 3. Whitespace-only USER_REQUEST with metadata still yields empty prompt
+  const emptyPrompt = formatTopicPrompt('<USER_REQUEST>\n   \n</USER_REQUEST>\n<ADDITIONAL_METADATA>/ship is a [Slash Command]:\n<SKILL>x</SKILL></ADDITIONAL_METADATA>');
+  assert.equal(emptyPrompt, '');
+  assert.deepEqual(
+    extractUserPromptsWithSteps([
+      { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: T0, content: '<USER_REQUEST>  </USER_REQUEST>' },
+    ]),
+    { prompts: [], lastUserStep: 5 },
+  );
+
+  // 4. buildTopicsPrompt enforces workstream vs delegation rule in initial, incremental, and merge modes
+  const initBuilt = buildTopicsPrompt([formattedRef], null);
+  assert.ok(initBuilt.prompt.includes(TOPIC_RULE));
+  assert.ok(initBuilt.prompt.includes('fix this'));
+  const incBuilt = buildTopicsPrompt([formattedRef, 'delegate boring parts to opencode'], {
+    at: 1,
+    summary: 'Fix margin session topic.',
+    topics: ['Fix margin session topic'],
+  });
+  assert.ok(incBuilt.prompt.includes(TOPIC_RULE));
+  assert.ok(incBuilt.prompt.includes('instructions on how to run or delegate it'));
+  const mergeBuilt = buildTopicsPrompt(
+    [formattedRef, 'next'],
+    { at: 1, summary: 'Many topics.', topics: Array.from({ length: OVERVIEW_CAP }, (_, i) => `Topic ${i + 1}`) },
+  );
+  assert.ok(mergeBuilt.prompt.includes(TOPIC_RULE));
+
+  // 5. applyTopicsReply collapses adjacent duplicate topics while preserving non-adjacent revisits
+  assert.deepEqual(dedupeAdjacentTopics(['Topic A', 'topic a', 'Topic B', 'Topic A']), ['Topic A', 'Topic B', 'Topic A']);
+  const echoDup = applyTopicsReply(
+    { at: 2, summary: 'Import profile.', topics: ['Test browser workflow', 'Import chromium profile data'] },
+    '> Import profile.\n- Import chromium profile data\n- import chromium profile data',
+    3,
+    { incremental: true, merge: false },
+    T2,
+    6,
+  );
+  assert.deepEqual(echoDup.state.topics, ['Test browser workflow', 'Import chromium profile data']);
+
+  const revisit = applyTopicsReply(
+    { at: 2, summary: 'Session.', topics: ['Ship work', 'Fix auth'] },
+    '> Session.\n- Fix auth\n- Ship work',
+    3,
+    { incremental: true, merge: false },
+    T2,
+    6,
+  );
+  assert.deepEqual(revisit.state.topics, ['Ship work', 'Fix auth', 'Ship work']);
+});
+
+test('outcome-worker skips detached Flash pass on tool-free turns while keeping work-tool turns eligible', () => {
+  const root = mkdtempSync(join(tmpdir(), 'margin-outcome-skip-'));
+  const brain = join(root, 'brain', 'cccccccc-dddd-eeee-ffff-111111111111');
+  const logsDir = join(brain, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const tp = join(logsDir, 'transcript.jsonl');
+
+  const toolFreeRows = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-04T00:00:00Z', content: 'what is x?' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-04T00:00:01Z',
+      tool_calls: [{ name: 'margin_intent', args: { wants: 'explain x', take: { stance: 'fine', label: 'clear' } } }],
+    },
+    { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T00:00:02Z', content: 'x is a constant.' },
+  ];
+  assert.equal(turnHasWorkTools(toolFreeRows), false);
+  writeFileSync(tp, toolFreeRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  const prevNoWorker = process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  delete process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  try {
+    assert.equal(spawnOutcomeWorker(brain, Date.now()), false);
+    assert.deepEqual(runOutcomeWorker(brain), { ok: true, skipped: true });
+    assert.equal(existsSync(outcomePath(brain)), false);
+  } finally {
+    if (prevNoWorker !== undefined) process.env.AGY_MARGIN_NO_OUTCOME_WORKER = prevNoWorker;
+  }
+
+  const workRows = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-04T00:00:00Z', content: 'check file' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-04T00:00:01Z',
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }],
+    },
+    { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T00:00:02Z', content: 'Checked.' },
+  ];
+  assert.equal(turnHasWorkTools(workRows), true);
 });

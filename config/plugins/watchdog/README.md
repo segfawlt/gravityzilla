@@ -8,7 +8,7 @@ Deterministic step timestamping, retry/error loop circuit-breaking, and silent `
 - **`PreToolUse` (`<5ms`):** Closes `model_done`, blocks `>=3` identical `(tool, canonical_args, ws_sig)` calls within a 6-tool window when workspace state hasn't changed (`{"decision": "deny"}`), and starts monotonic `tool_start` timing.
 - **`PostToolUse` (`<5ms`):** Computes exact `duration_ms` matched by `toolCall.id`, tracks normalized error streaks, detects `ABAB_HASH_FLIP` edit oscillation, and updates workspace `mutation_seq`.
 - **`Stop` (`<=20s` only on `fullyIdle: false`):** Polls active backgrounded `run_command` task logs + `/proc/<pid>/stat` CPU ticks (`4s` on interactive `stdin` prompt match, `12s` on 0-CPU/0-output) and bounces control back (`{"decision": "continue"}`) so the agent inspects `manage_task` automatically. Fast-exits immediately for active builds, `Timer:` schedules, and `IsDaemon` commands.
-- **`daemon-loop`:** Singleton self-exiting watcher (stops after 15s of full idle) monitoring `presence/<cid>.lock`, SQLite `CORTEX_STEP_STATUS_WAITING` (`9`), sync tool/model stalls (`notify-send` + `agy-statusline` badge), and surgical child-shell `SIGTERM` recovery on unambiguous late hangs.
+- **`daemon-loop`:** Singleton self-exiting watcher (stops after 15s of full idle) monitoring `presence/<cid>.lock`, SQLite `CORTEX_STEP_STATUS_WAITING` (`9`), sync tool/model stalls (`notify-send` + `sessions/<cid>.json` `last_alert`), and surgical child-shell `SIGTERM` recovery on unambiguous late hangs.
 
 ## CLI Usage (`~/.local/bin/agy-watch`)
 

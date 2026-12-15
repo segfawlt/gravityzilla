@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Integration & unit test suite for `agy-watch` and `agy-statusline` watchdog segment.
+Integration & unit test suite for `agy-watch`.
 
-Drives the real `~/.local/bin/agy-watch` and `~/.local/bin/agy-statusline`
-executables inside isolated `AGY_WATCHDOG_HOME` and `AGY_CLI_DATA_DIR` temp
-directories without mutating live `~/.agents/` or `~/.gemini/` state.
+Drives the real `~/.local/bin/agy-watch` executable inside isolated
+`AGY_WATCHDOG_HOME` and `AGY_CLI_DATA_DIR` temp directories without mutating
+live `~/.agents/` or `~/.gemini/` state.
 """
 
 from __future__ import annotations
@@ -24,10 +24,10 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 WATCH_BIN = Path(os.environ.get("AGY_WATCH_BIN") or (REPO_ROOT / "bin" / "agy-watch"))
-STATUSLINE_BIN = Path(os.environ.get("AGY_STATUSLINE_BIN") or (REPO_ROOT / "bin" / "agy-statusline"))
 
 
 class WatchdogTestCase(unittest.TestCase):
@@ -600,43 +600,6 @@ class WatchdogTestCase(unittest.TestCase):
         ]
         self.assertTrue(any(e["cid"] == cid_orphan and e["event"] == "session_closed" for e in events))
 
-    def test_6_statusline_renders_healthy_and_stall_fast(self) -> None:
-        cid = "cid-hud-0006"
-        (self.wd_home / "state.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
-
-        # Healthy state
-        t0 = time.monotonic()
-        p_ok = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        dt_ms = (time.monotonic() - t0) * 1000
-        self.assertEqual(p_ok.returncode, 0)
-        self.assertIn("watch: ✓", p_ok.stdout)
-        self.assertLess(dt_ms, 200)
-
-        # Stall alert state
-        sess_dir = self.wd_home / "sessions"
-        sess_dir.mkdir(parents=True, exist_ok=True)
-        (sess_dir / f"{cid}.json").write_text(
-            json.dumps({"cid": cid, "last_alert": {"kind": "stall", "detail": "task-10 65s", "ts": time.time()}}),
-            encoding="utf-8",
-        )
-        p_stall = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_stall.returncode, 0)
-        self.assertIn("watch: ⚠ task-10 65s", p_stall.stdout)
-
     def test_7_proc_stat_child_detection_and_surgical_kill(self) -> None:
         loader = importlib.machinery.SourceFileLoader("agy_watch_mod", str(WATCH_BIN))
         spec = importlib.util.spec_from_loader("agy_watch_mod", loader)
@@ -986,26 +949,6 @@ class WatchdogTestCase(unittest.TestCase):
         self.assertEqual(sess["turn_tool_count"], 4)
         self.assertGreater(float(sess["turn_started_epoch"]), 0.0)
 
-        # Backdate turn_started_epoch by 75s to verify clean timer formatting in agy-statusline
-        sess["turn_started_epoch"] = time.time() - 75.0
-        sess_path.write_text(json.dumps(sess), encoding="utf-8")
-
-        t0 = time.monotonic()
-        p_sl = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp/demo"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        dt_ms = (time.monotonic() - t0) * 1000
-        self.assertEqual(p_sl.returncode, 0)
-        self.assertIn("watch: ✓", p_sl.stdout)
-        self.assertIn("1s/4t", p_sl.stdout)
-        self.assertIn("1m1", p_sl.stdout)
-        self.assertLess(dt_ms, 200)
-
         # 2. Simulate parallel tool batch jumping past 45 tools (44 -> 47) and verify warning fires on next step
         sess["turn_tool_count"] = 47
         sess["warned_step_45"] = False
@@ -1046,116 +989,6 @@ class WatchdogTestCase(unittest.TestCase):
         sess = json.loads(sess_path.read_text(encoding="utf-8"))
         self.assertEqual(sess["inflight_tools"], {})
         self.assertIsNone(sess["last_alert"])
-
-        p_sl2 = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp/demo"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_sl2.returncode, 0)
-        self.assertIn("watch: ✓", p_sl2.stdout)
-        self.assertNotIn("watch: ⚠", p_sl2.stdout)
-
-    def test_10_statusline_renders_context_size(self) -> None:
-        cid = "cid-ctx-0010"
-
-        # 1. Empty / no transcript -> placeholder
-        p_empty = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_empty.returncode, 0)
-        self.assertIn("ctx: —", p_empty.stdout)
-
-        # 2. context_window.current_usage in payload (<100k)
-        p_cw = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps(
-                {
-                    "conversationId": cid,
-                    "cwd": "/tmp",
-                    "context_window": {
-                        "current_usage": {
-                            "input_tokens": 15000,
-                            "cache_read_input_tokens": 28000,
-                            "cache_creation_input_tokens": 1500,
-                            "output_tokens": 500,
-                        }
-                    },
-                }
-            ),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_cw.returncode, 0)
-        self.assertIn("ctx:\033[0m 45.0k", p_cw.stdout)
-
-        # 3. Transcript tail fallback (100k..179k -> yellow)
-        log_dir = self.cli_dir / "brain" / cid / ".system_generated" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        tpath = log_dir / "transcript.jsonl"
-        tpath.write_text(
-            "\n".join(
-                [
-                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}),
-                    json.dumps(
-                        {
-                            "step_index": 1,
-                            "type": "PLANNER_RESPONSE",
-                            "input_tokens": 2868,
-                            "cache_read_tokens": 154944,
-                            "output_tokens": 483,
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        p_tr_med = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_tr_med.returncode, 0)
-        self.assertIn("\033[33mctx: 158k\033[0m", p_tr_med.stdout)
-
-        # 4. Transcript tail >= 180k -> red
-        with tpath.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {
-                        "step_index": 2,
-                        "type": "PLANNER_RESPONSE",
-                        "input_tokens": 20000,
-                        "cache_read_tokens": 185000,
-                        "output_tokens": 1000,
-                    }
-                )
-                + "\n"
-            )
-        p_tr_high = subprocess.run(
-            [str(STATUSLINE_BIN)],
-            input=json.dumps({"conversationId": cid, "cwd": "/tmp"}),
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=2,
-        )
-        self.assertEqual(p_tr_high.returncode, 0)
-        self.assertIn("\033[31mctx: 206k\033[0m", p_tr_high.stdout)
 
     def test_11_git_safety_guard_env_force_push_and_reset(self) -> None:
         cid = "cid-git-guard-0011"
@@ -1243,11 +1076,13 @@ class WatchdogTestCase(unittest.TestCase):
             )
             return json.loads(proc.stdout or "{}")
 
-        # Turn 1: fresh turn gets Step-1 Margin Overview reminder
+        # Turn 1: fresh turn gets Step-1 Margin Overview reminder instructing parallel batch / never solo
         r1 = run_pre({"conversationId": cid, "lastUserInput": "Fix auth bug"})
         msg1 = ((r1.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
         self.assertIn("Margin Overview (Step 1)", msg1)
         self.assertIn("wants", msg1)
+        self.assertIn("parallel batch", msg1)
+        self.assertIn("never solo", msg1)
         self.assertNotIn("now: 1", msg1)
 
         # Turn 2 without writing intent.json in Turn 1: flags missed last turn
@@ -1392,17 +1227,591 @@ class WatchdogTestCase(unittest.TestCase):
         r_b4 = run_pre({"conversationId": cid, "lastUserInput": "go"})
         self.assertEqual(r_b4, {})
 
-        # Case C & D: Identical prompt string "go" at userStep=12 after userStep=8 missed reporting -> detects new turn & missed last turn
+        # Case C & D: Identical prompt string "go" at userStep=12 after userStep=8 work turn missed reporting -> detects new turn & missed last turn
         write_tx([
             {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "First task"},
             {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Scout around"},
             {"step_index": 8, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "go"},
-            {"step_index": 11, "type": "PLANNER_RESPONSE", "status": "DONE"},
+            {"step_index": 11, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "a.py"}}]},
             {"step_index": 12, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "go"},
         ])
         r_cd = run_pre({"conversationId": cid, "lastUserInput": "go"})
         msg_cd = ((r_cd.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
         self.assertIn("Margin missed last turn", msg_cd)
+
+        # Case E: Tool-free direct-answer turn at userStep=12 must NOT emit "Margin missed last turn" on userStep=14
+        write_tx([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "First task"},
+            {"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Scout around"},
+            {"step_index": 8, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "go"},
+            {"step_index": 11, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "a.py"}}]},
+            {"step_index": 12, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "pure question"},
+            {"step_index": 13, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Direct answer without tools."},
+            {"step_index": 14, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "next question"},
+        ])
+        r_e = run_pre({"conversationId": cid, "lastUserInput": "next question"})
+        msg_e = ((r_e.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("Margin Overview (Step 1)", msg_e)
+        self.assertNotIn("Margin missed last turn", msg_e)
+
+    def test_15_broad_search_delegate_guard_and_exemptions(self) -> None:
+        cid = "44444444-5555-6666-7777-888888888888"
+        sub_cid = "55555555-6666-7777-8888-999999999999"
+        src_dir = self.tmp / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        app_file = src_dir / "app.py"
+        app_file.write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+        def pre_tool(target_cid: str, step_idx: int, name: str, args: dict[str, Any], is_sub: bool = False) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "conversationId": target_cid,
+                "stepIdx": step_idx,
+                "cwd": str(self.tmp),
+                "toolCall": {"id": f"tc-{step_idx}", "name": name, "args": args},
+            }
+            if is_sub:
+                payload["isSubagent"] = True
+            rc, out, _ = self._run_watch("pre-tool-hook", payload)
+            self.assertEqual(rc, 0)
+            return json.loads(out)
+
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Find router", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+
+        # Exempt calls must never increment broad search counter or block
+        exempt_calls = [
+            ("read_file", {"Path": str(app_file)}),
+            ("run_command", {"CommandLine": "rg foo src/app.py"}),
+            ("run_command", {"CommandLine": "rg foo src/app.py 2>/dev/null"}),
+            ("run_command", {"CommandLine": "git grep foo -- src/app.py"}),
+            ("run_command", {"CommandLine": "pytest -q | grep FAIL"}),
+            ("run_command", {"CommandLine": "python3 -c 'print(\"rg foo . && find .\")'"}),
+        ]
+        for idx, (tname, targs) in enumerate(exempt_calls, 1):
+            resp = pre_tool(cid, idx, tname, targs)
+            self.assertEqual(resp["decision"], "allow", f"Expected allow for exempt call {tname} {targs}")
+
+        # Broad searches: 1st and 2nd allowed silently, 3rd allowed + queues non-blocking warning once (Pick 2A)
+        r1 = pre_tool(cid, 10, "run_command", {"CommandLine": "rg foo src/"})
+        self.assertEqual(r1["decision"], "allow")
+        r2 = pre_tool(cid, 11, "run_command", {"CommandLine": "find . -name '*.py' 2>/dev/null"})
+        self.assertEqual(r2["decision"], "allow")
+        r3 = pre_tool(cid, 12, "run_command", {"CommandLine": "fd router src"})
+        self.assertEqual(r3["decision"], "allow")
+
+        rc, out_warn, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Find router", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        warn_msg = ((json.loads(out_warn).get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("SEARCH-GUARD", warn_msg)
+        self.assertIn("research", warn_msg)
+
+        # 4th broad search in the same turn is allowed without duplicating warning
+        r3b = pre_tool(cid, 120, "run_command", {"CommandLine": "rg bar src/"})
+        self.assertEqual(r3b["decision"], "allow")
+        rc, out_nowarn, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Find router", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_nowarn), {})
+
+        # Subagent turns are exempt from broad search guard
+        for idx, cmd in enumerate(("rg a", "rg b", "find ."), 1):
+            sr = pre_tool(sub_cid, idx, "run_command", {"CommandLine": cmd}, is_sub=True)
+            self.assertEqual(sr["decision"], "allow")
+
+        # Running a research subagent unlocks further searches in the turn
+        r_scout = pre_tool(cid, 13, "invoke_subagent", {"TypeName": "research", "Model": "flash", "Role": "Scout", "Prompt": "Find router"})
+        self.assertEqual(r_scout["decision"], "allow")
+        r4 = pre_tool(cid, 14, "run_command", {"CommandLine": "fd router src"})
+        self.assertEqual(r4["decision"], "allow")
+
+        # New user turn resets counter and warns once on 3rd broad search
+        rc, _, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "New search turn", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(pre_tool(cid, 20, "run_command", {"CommandLine": "rg alpha src/"})["decision"], "allow")
+        self.assertEqual(pre_tool(cid, 21, "run_command", {"CommandLine": "rg beta src/"})["decision"], "allow")
+        self.assertEqual(pre_tool(cid, 22, "run_command", {"CommandLine": "rg gamma src/"})["decision"], "allow")
+        rc, out_warn2, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "New search turn", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        warn_msg2 = ((json.loads(out_warn2).get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("SEARCH-GUARD", warn_msg2)
+        st = json.loads((self.wd_home / "state.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(int(st.get("search_guards_warned") or 0), 2)
+
+    def test_16_consecutive_different_verify_failures_escalation_nudge(self) -> None:
+        cid = "66666666-7777-8888-9999-000000000000"
+        logs = self.cli_dir / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        tp = logs / "transcript.jsonl"
+
+        def write_tx(rows: list[dict[str, Any]]) -> None:
+            tp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+        rows: list[dict[str, Any]] = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Fix tests"},
+        ]
+        write_tx(rows)
+
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Fix tests", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+
+        # 3 different non-zero command failures in transcript.jsonl
+        rows.extend([
+            {"step_index": 1, "type": "GENERIC", "status": "ERROR", "content": "AssertionError: alpha\nCommand exited with code 1"},
+            {"step_index": 2, "type": "GENERIC", "status": "ERROR", "content": "TypeError: beta\nCommand exited with code 1"},
+            {"step_index": 3, "type": "GENERIC", "status": "ERROR", "content": "ValueError: gamma\nCommand exited with code 1"},
+        ])
+        write_tx(rows)
+
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Fix tests", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        resp = json.loads(out)
+        msg = ((resp.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("Verify-Escalation Check", msg)
+        self.assertIn("3 consecutive failed", msg)
+        self.assertNotIn("Thrash Circuit-Breaker", msg)
+
+        # No new step -> no duplicate spam
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Fix tests", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+
+        # Passing step resets consecutive_any_err cleanly; a single subsequent failure does not re-trigger
+        rows.append({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "14 passed\nCommand exited with code 0"})
+        write_tx(rows)
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Fix tests", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+
+        rows.append({"step_index": 5, "type": "GENERIC", "status": "ERROR", "content": "SyntaxError: delta\nCommand exited with code 1"})
+        write_tx(rows)
+        rc, out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Fix tests", "cwd": str(self.tmp)},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+
+    def test_17_secret_access_guard_file_tools_and_shell(self) -> None:
+        cid = "77777777-8888-9999-0000-111111111111"
+        self._run_watch("pre-invocation-hook", {"conversationId": cid, "lastUserInput": "Check secret guard", "cwd": str(self.tmp)})
+
+        def pre_tool(name: str, args: dict[str, Any], step_idx: int = 2) -> dict[str, Any]:
+            rc, out, _ = self._run_watch(
+                "pre-tool-hook",
+                {
+                    "conversationId": cid,
+                    "stepIdx": step_idx,
+                    "cwd": str(self.tmp),
+                    "toolCall": {"id": f"sg-{step_idx}", "name": name, "args": args},
+                },
+            )
+            self.assertEqual(rc, 0)
+            return json.loads(out)
+
+        home = Path.home()
+        blocked_file_cases = [
+            ("read_file", {"Path": str(home / "Downloads" / "secret.txt")}),
+            ("view_file", {"AbsolutePath": str(home / ".ssh" / "id_ed25519")}),
+            ("read_file", {"Path": "~/.gnupg/secring.gpg"}),
+            ("read_file", {"Path": "~/.aws/credentials"}),
+            ("read_file", {"Path": "~/.azure/accessTokens.json"}),
+            ("read_file", {"Path": "~/.kube/config"}),
+            ("read_file", {"Path": "~/.docker/config.json"}),
+            ("read_file", {"Path": "~/.config/gcloud/application_default_credentials.json"}),
+            ("read_file", {"Path": "~/.git-credentials"}),
+            ("read_file", {"Path": str(self.tmp / ".env")}),
+            ("edit_file", {"Path": str(self.tmp / ".env.local")}),
+            ("write_file", {"Path": str(self.tmp / "server.pem")}),
+            ("read_file", {"Path": str(self.tmp / "priv.key")}),
+            ("read_file", {"Path": str(self.tmp / "cert.p12")}),
+            ("read_file", {"Path": str(self.tmp / "trust.jks")}),
+            ("read_file", {"Path": str(self.tmp / "credentials.json")}),
+            ("read_file", {"Path": str(self.tmp / "db-credentials.yaml")}),
+            ("grep_search", {"SearchPath": str(home / ".ssh"), "Query": "BEGIN"}),
+            ("list_dir", {"DirectoryPath": str(home / "Downloads")}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": [".env"]}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": ["*.pem"]}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": [".env*"]}),
+            ("grep_search", {"SearchPath": str(self.tmp), "Includes": ["**/*.key"], "Query": "BEGIN"}),
+            ("grep_search", {"SearchPath": "~", "Includes": [".ssh/*"], "Query": "BEGIN"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/.env"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "certs/*.pem"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/.env*"}),
+            ("grep_search", {"SearchPath": "/", "Includes": ["**/.aws/*"], "Query": "SECRET"}),
+            ("grep_search", {"SearchPath": str(self.tmp), "Includes": ["*.{pem,key}"], "Query": "BEGIN"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/*.env*"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "{.env,.env.local}"}),
+            ("grep_search", {"SearchPath": "~", "Includes": [".{ssh,aws}/*"], "Query": "BEGIN"}),
+            ("Glob", {"path": str(self.tmp), "pattern": ".env"}),
+            ("Glob", {"path": str(self.tmp), "pattern": "*.pem"}),
+            ("Grep", {"path": str(self.tmp), "glob": "*.pem"}),
+        ]
+        for idx, (tname, targs) in enumerate(blocked_file_cases, 10):
+            resp = pre_tool(tname, targs, step_idx=idx)
+            self.assertEqual(resp["decision"], "deny", f"Expected deny for {tname} {targs}")
+            self.assertIn("Watchdog Secret Guard", resp["reason"])
+
+        allowed_file_cases = [
+            ("read_file", {"Path": str(self.tmp / ".env.example")}),
+            ("read_file", {"Path": str(self.tmp / ".env.sample")}),
+            ("read_file", {"Path": str(self.tmp / ".env.template")}),
+            ("read_file", {"Path": str(self.tmp / "src" / "credentials.ts")}),
+            ("edit_file", {"Path": str(self.tmp / "src" / "auth_credentials.py")}),
+            ("read_file", {"Path": str(self.tmp / "src" / "env_helper.ts")}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/.env.example"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/*.env.example"}),
+            ("grep_search", {"SearchPath": str(self.tmp), "Includes": ["src/*.ts"], "Query": "export"}),
+            ("Grep", {"path": str(self.tmp), "pattern": ".env"}),
+        ]
+        for idx, (tname, targs) in enumerate(allowed_file_cases, 100):
+            resp = pre_tool(tname, targs, step_idx=idx)
+            self.assertEqual(resp["decision"], "allow", f"Expected allow for {tname} {targs}")
+
+        blocked_cmds = [
+            "cat ~/.ssh/id_rsa",
+            "cat $HOME/.aws/credentials",
+            "ls ~/Downloads",
+            "cd ~/.ssh && ls",
+            "cd $HOME && cat .ssh/id_rsa",
+            "cd -P $HOME && cat .ssh/id_rsa",
+            "cd -P ~/.ssh && cat id_rsa",
+            "cd ${HOME} && cat .aws/credentials",
+            "cd && cat .ssh/id_rsa",
+            "cat .env",
+            "cat .env*",
+            "cat *.env*",
+            "cat *.env",
+            "head .env*",
+            "grep KEY .env*",
+            "cat .env.*",
+            "cat<.env",
+            "<.env cat",
+            "(cat .env)",
+            '(FOO=.env; cat "$FOO")',
+            "(cd $HOME && cat .ssh/id_rsa)",
+            "echo $(cat .env)",
+            "node --env-file=.env app.js",
+            'FOO=.env cat "$FOO"',
+            'FOO=.env; cat "$FOO"',
+            'env FOO=.env cat "$FOO"',
+            'D=.ssh; cat ~/"$D"/id_rsa',
+            'S=~/.ssh/id_rsa python3 -c "import os; print(open(os.environ[\'S\']).read())"',
+            "bash -c 'cat ~/.ssh/id_rsa'",
+            "sh -c 'env'",
+            f"python3 -c 'open(\"{home / '.ssh' / 'id_rsa'}\").read()'",
+            "python3 -c'open(\".env\").read()'",
+            "python3 -uc \"open('.env').read()\"",
+            "node -pe \"require('fs').readFileSync('.env','utf8')\"",
+            "node -pe \"require('fs').readFileSync(`.env`,'utf8')\"",
+            "node --eval \"require('fs').readFileSync('.env','utf8')\"",
+            "node --eval=\"require('fs').readFileSync('.env','utf8')\"",
+            "node -p \"require('fs').readFileSync('.env','utf8')\"",
+            "node -e\"require('fs').readFileSync('.env','utf8')\"",
+            "perl -pe 'open(F,\".env\")'",
+            "perl -pe 'open(F,\"<.env\")'",
+            "perl -lne 'open(F,\".env\")'",
+            "perl -E 'open(F,\".env\")'",
+            "perl -ne 'open(F,\".env\")'",
+            "env",
+            "sudo env",
+            "printenv",
+            "export",
+            "export -p",
+            "declare -x",
+            "set",
+            "cat /proc/self/environ",
+            "cat /proc/*/environ",
+        ]
+        for idx, cmd_str in enumerate(blocked_cmds, 200):
+            resp = pre_tool("run_command", {"CommandLine": cmd_str}, step_idx=idx)
+            self.assertEqual(resp["decision"], "deny", f"Expected deny for command: {cmd_str}")
+            self.assertIn("Watchdog Secret Guard", resp["reason"])
+
+        allowed_cmds = [
+            "env VAR=1 pytest -q",
+            "export FOO=bar && echo ok",
+            "declare -x FOO=bar",
+            "set -euo pipefail && echo ok",
+            "git restore --staged .env",
+            'git commit -m "avoid leaking .env secrets"',
+            "git commit --message=.env",
+            "cat .env.example",
+            "cat *.env.ts",
+            'FOO=.env.example cat "$FOO"',
+            "bash -c 'echo ok'",
+            "python3 -m unittest discover -v",
+            "python3 -c 'print(\"rg foo . && find .\", obj.key)'",
+            "python3 -c'print(\"ok\")'",
+            "node -pe \"1 + 1\"",
+            "perl -pe 's/foo/bar/g' src/app.ts",
+        ]
+        for idx, cmd_str in enumerate(allowed_cmds, 300):
+            resp = pre_tool("run_command", {"CommandLine": cmd_str}, step_idx=idx)
+            self.assertEqual(resp["decision"], "allow", f"Expected allow for command: {cmd_str}")
+
+    def test_18_desktop_subagent_detection_and_sqlite_memoization(self) -> None:
+        desk_dir = self.tmp / "desktop_data"
+        (desk_dir / "brain").mkdir(parents=True, exist_ok=True)
+        env_desk = {**self.env, "AGY_DESKTOP_DATA_DIR": str(desk_dir)}
+
+        # Case 1: Desktop subagent metadata JSON under desktop_data/brain/<parent>/.system_generated/subagents/<cid>.json
+        parent_cid = "88888888-1111-2222-3333-444444444444"
+        sub_desk = "88888888-aaaa-bbbb-cccc-111111111111"
+        sub_meta = desk_dir / "brain" / parent_cid / ".system_generated" / "subagents" / f"{sub_desk}.json"
+        sub_meta.parent.mkdir(parents=True, exist_ok=True)
+        sub_meta.write_text("{}", encoding="utf-8")
+
+        self._run_watch("pre-invocation-hook", {"conversationId": sub_desk, "lastUserInput": "rg something"}, extra_env=env_desk)
+        sess_desk = json.loads((self.wd_home / "sessions" / f"{sub_desk}.json").read_text(encoding="utf-8"))
+        self.assertTrue(sess_desk["is_subagent"])
+
+        # Case 2: Desktop conversation_summaries.db fallback (nesting_depth > 0 / parent_conversation_id)
+        sub_sql = "88888888-dddd-eeee-ffff-222222222222"
+        sum_db = desk_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(str(sum_db))
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, nesting_depth INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            (sub_sql, parent_cid, 1),
+        )
+        conn.commit()
+        conn.close()
+
+        self._run_watch("pre-invocation-hook", {"conversationId": sub_sql, "lastUserInput": "find all"}, extra_env=env_desk)
+        sess_sql = json.loads((self.wd_home / "sessions" / f"{sub_sql}.json").read_text(encoding="utf-8"))
+        self.assertTrue(sess_sql["is_subagent"])
+        self.assertEqual(sess_sql["parent_cid"], parent_cid)
+
+        # Memoized even after DB removal; subagent broad searches remain exempt
+        sum_db.unlink()
+        for idx, cmd in enumerate(("rg a src/", "rg b src/", "find ."), 1):
+            rc, out, _ = self._run_watch(
+                "pre-tool-hook",
+                {
+                    "conversationId": sub_sql,
+                    "stepIdx": idx,
+                    "cwd": str(self.tmp),
+                    "toolCall": {"id": f"dsub-{idx}", "name": "run_command", "args": {"CommandLine": cmd}},
+                },
+                extra_env=env_desk,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "allow")
+        sess_after = json.loads((self.wd_home / "sessions" / f"{sub_sql}.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess_after["turn_broad_searches"], 0)
+
+    def test_19_parallel_batch_thrash_coalescing_and_hook_denial_ignored(self) -> None:
+        cid = "99999999-1111-2222-3333-444444444444"
+        logs = self.cli_dir / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        tp = logs / "transcript.jsonl"
+
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Run checks"},
+        ]
+        tp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self._run_watch("pre-invocation-hook", {"conversationId": cid, "lastUserInput": "Run checks", "cwd": str(self.tmp)})
+
+        rows.extend([
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE"},
+            # 3 parallel failures in the same batch (step_index 2, 3, 4 under PLANNER_RESPONSE 1) -> coalesced to +1
+            {"step_index": 2, "type": "GENERIC", "status": "ERROR", "content": "AssertionError: a\nCommand exited with code 1"},
+            {"step_index": 3, "type": "GENERIC", "status": "ERROR", "content": "AssertionError: b\nCommand exited with code 1"},
+            {"step_index": 4, "type": "GENERIC", "status": "ERROR", "content": "AssertionError: c\nCommand exited with code 1"},
+            # Hook denials must be ignored completely
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE"},
+            {"step_index": 6, "type": "GENERIC", "status": "ERROR", "content": "[Watchdog] Blocked 3rd identical call"},
+            {"step_index": 7, "type": "GENERIC", "status": "ERROR", "content": "[Watchdog Secret Guard] Blocked access"},
+            {"step_index": 8, "type": "GENERIC", "status": "ERROR", "content": "tool call denied by pre-tool hook"},
+        ])
+        tp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+        # Simulate next model step picking up transcript errors
+        rc, out, _ = self._run_watch("pre-invocation-hook", {"conversationId": cid, "lastUserInput": "Run checks", "cwd": str(self.tmp)})
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {})
+        sess = json.loads((self.wd_home / "sessions" / f"{cid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess["consecutive_any_err"]["count"], 1)
+        self.assertEqual(sess["consecutive_same_err"]["count"], 1)
+
+    def test_20_monotonic_tool_stall_desktop_pruning_session_gc_and_enospc(self) -> None:
+        self._release_watcher_lock()
+        desk_dir = self.tmp / "desktop_data"
+        (desk_dir / "brain").mkdir(parents=True, exist_ok=True)
+        env_desk = {**self.env, "AGY_DESKTOP_DATA_DIR": str(desk_dir)}
+
+        (self.wd_home / "state.json").write_text(
+            json.dumps({"enabled": True, "tool_warn_s": 60}),
+            encoding="utf-8",
+        )
+        sess_dir = self.wd_home / "sessions"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+
+        loader = importlib.machinery.SourceFileLoader("agy_watch_mod2", str(WATCH_BIN))
+        spec = importlib.util.spec_from_loader("agy_watch_mod2", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        boot_id = mod._get_boot_id()
+
+        # 1. Wall-clock jump (+200s) with recent monotonic ns -> NO tool_stall_alert
+        cid_mono = "aaaa0000-1111-2222-3333-444444444444"
+        self._create_conv_db(cid_mono, [(1, 15, 3), (2, 132, 2)])
+        (sess_dir / f"{cid_mono}.json").write_text(
+            json.dumps(
+                {
+                    "cid": cid_mono,
+                    "phase": "tool",
+                    "inflight_tools": {
+                        "m1": {
+                            "started_mono_ns": time.monotonic_ns() - 1_000_000_000,
+                            "started_epoch": time.time() - 200.0,
+                            "boot_id": boot_id,
+                            "step_idx": 2,
+                            "name": "run_command",
+                        },
+                        # call_mcp_tool at 120s must NOT trigger (<360s threshold)
+                        "m2": {
+                            "started_mono_ns": time.monotonic_ns() - 120_000_000_000,
+                            "started_epoch": time.time() - 120.0,
+                            "boot_id": boot_id,
+                            "step_idx": 2,
+                            "name": "call_mcp_tool",
+                        },
+                    },
+                    "last_alert": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Desktop task-<idx>.log prunes inflight tool cleanly
+        cid_desk_prune = "bbbb0000-1111-2222-3333-444444444444"
+        desk_task = desk_dir / "brain" / cid_desk_prune / ".system_generated" / "tasks" / "task-7.log"
+        desk_task.parent.mkdir(parents=True, exist_ok=True)
+        desk_task.write_text("running in background\n", encoding="utf-8")
+        (sess_dir / f"{cid_desk_prune}.json").write_text(
+            json.dumps(
+                {
+                    "cid": cid_desk_prune,
+                    "phase": "tool",
+                    "inflight_tools": {
+                        "dp1": {
+                            "started_mono_ns": time.monotonic_ns() - 10_000_000_000,
+                            "started_epoch": time.time() - 10.0,
+                            "boot_id": boot_id,
+                            "step_idx": 7,
+                            "name": "run_command",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Keep cid_desk_prune presence unlocked? No, make sure it's closed only after prune or check directly:
+        # Run daemon-loop while holding presence lock for both so it inspects them and exits once idle?
+        # Wait: daemon-loop only exits when any_active is False; so run 1 tick by letting phase=tool exit?
+        # Wait: if phase="tool" and has_running_db=True, any_active is True!
+        # So test Desktop pruning & monotonic stall in daemon-loop via a closed-on-2nd-tick or presence lock release,
+        # OR test monotonic/pruning by releasing presence lock after 1 poll!
+        pl1 = self.cli_dir / "presence" / f"{cid_mono}.lock"
+        pl2 = self.cli_dir / "presence" / f"{cid_desk_prune}.lock"
+        with pl1.open("w+") as fh1, pl2.open("w+") as fh2:
+            fcntl.flock(fh1.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(fh2.fileno(), fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                [str(WATCH_BIN), "daemon-loop"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env_desk,
+            )
+            try:
+                time.sleep(0.35)
+                fcntl.flock(fh1.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fh2.fileno(), fcntl.LOCK_UN)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+        s_mono = json.loads((sess_dir / f"{cid_mono}.json").read_text(encoding="utf-8"))
+        self.assertIsNone(s_mono.get("last_alert"))
+        s_dp = json.loads((sess_dir / f"{cid_desk_prune}.json").read_text(encoding="utf-8"))
+        self.assertEqual(s_dp["inflight_tools"], {})
+
+        # 3. Stale >7d session GC on prune_stale_sessions
+        old_json = sess_dir / "cccc0000-1111-2222-3333-444444444444.json"
+        old_lock = sess_dir / "cccc0000-1111-2222-3333-444444444444.lock"
+        fresh_json = sess_dir / "dddd0000-1111-2222-3333-444444444444.json"
+        fresh_sibling_old_lock = sess_dir / "dddd0000-1111-2222-3333-444444444444.lock"
+        orphan_old_lock = sess_dir / "eeee0000-1111-2222-3333-444444444444.lock"
+        old_json.write_text("{}", encoding="utf-8")
+        old_lock.write_text("", encoding="utf-8")
+        fresh_json.write_text("{}", encoding="utf-8")
+        fresh_sibling_old_lock.write_text("", encoding="utf-8")
+        orphan_old_lock.write_text("", encoding="utf-8")
+        old_ts = time.time() - (8 * 86400)
+        os.utime(old_json, (old_ts, old_ts))
+        os.utime(old_lock, (old_ts, old_ts))
+        os.utime(fresh_sibling_old_lock, (old_ts, old_ts))
+        os.utime(orphan_old_lock, (old_ts, old_ts))
+
+        with mock.patch.object(mod, "SESSIONS_DIR", sess_dir), mock.patch.object(
+            mod, "CLI_DATA_DIR", self.cli_dir
+        ):
+            removed = mod.prune_stale_sessions()
+        self.assertEqual(removed, 3)
+        self.assertFalse(old_json.exists())
+        self.assertFalse(old_lock.exists())
+        self.assertTrue(fresh_json.exists())
+        self.assertTrue(fresh_sibling_old_lock.exists())
+        self.assertFalse(orphan_old_lock.exists())
+
+        # 4. ENOSPC fail-open on atomic_write_json, append_event, log_line
+        import errno as _errno
+        with mock.patch.object(Path, "write_text", side_effect=OSError(_errno.ENOSPC, "No space left")):
+            ok = mod.atomic_write_json(self.tmp / "fail.json", {"a": 1})
+            self.assertFalse(ok)
+        with mock.patch.object(Path, "open", side_effect=OSError(_errno.ENOSPC, "No space left")):
+            mod.append_event(cid_mono, "test_ev")
+            mod.log_line("test log")
 
 
 if __name__ == "__main__":

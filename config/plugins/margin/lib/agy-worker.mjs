@@ -7,7 +7,7 @@ import { join } from 'node:path';
 export const INTERNAL_MARKER = '[AGY_INTERNAL_WORKER]';
 export const AGY_PRODUCTS = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
 export const UUID_STEM_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const DEFAULT_MODEL = 'gemini-3.8-flash-low';
+export const DEFAULT_MODEL = 'gemini-4-hydrogen-low';
 const IS_WIN = process.platform === 'win32';
 
 function sqliteReadOnlyUri(dbPath) {

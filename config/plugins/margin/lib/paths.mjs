@@ -1,5 +1,5 @@
-// Locating conversation brain dirs, shared by the MCP server and the sidecar.
-import { existsSync, readdirSync } from 'node:fs';
+// Locating conversation brain dirs, shared by the MCP server and workers.
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -43,3 +43,21 @@ export const transcriptFullPath = (brain) => join(brain, '.system_generated', 'l
 export const intentPath = (brain) => join(brain, '.system_generated', 'margin', 'intent.json');
 export const topicsPath = (brain) => join(brain, '.system_generated', 'margin', 'topics.json');
 export const outcomePath = (brain) => join(brain, '.system_generated', 'margin', 'outcome.json');
+
+/** Newest-modified conversation transcript: the fallback when the model omits/garbles its id. */
+export function newestConversation(dirs = appDataDirs()) {
+  let best = null;
+  for (const d of dirs) {
+    const root = join(d, 'brain');
+    let names = [];
+    try { names = readdirSync(root); } catch { continue; }
+    for (const n of names) {
+      if (!ID_RE.test(n)) continue;
+      const t = transcriptPath(join(root, n));
+      if (!existsSync(t)) continue;
+      const m = statSync(t).mtimeMs;
+      if (!best || m > best.m) best = { id: n, m };
+    }
+  }
+  return best?.id ?? null;
+}
