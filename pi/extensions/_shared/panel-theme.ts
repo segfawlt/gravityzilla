@@ -1,0 +1,285 @@
+import { highlightCode, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { MarkdownTheme } from "@earendil-works/pi-tui";
+
+export const FULL_RESET = "\x1b[0m";
+export const SAFE_RESET = "\x1b[39;22;23;24;27;29m";
+
+export type PanelColorRole =
+	| "border"
+	| "divider"
+	| "focusBorder"
+	| "title"
+	| "label"
+	| "active"
+	| "text"
+	| "muted"
+	| "faint"
+	| "success"
+	| "warning"
+	| "error"
+	| "waiting";
+
+const ROLE_TO_THEME_COLOR: Record<PanelColorRole, ThemeColor> = {
+	border: "borderMuted",
+	divider: "scrollbarTrack",
+	focusBorder: "borderAccent",
+	title: "accent",
+	label: "customMessageLabel",
+	active: "accent",
+	text: "text",
+	muted: "muted",
+	faint: "dim",
+	success: "success",
+	warning: "warning",
+	error: "error",
+	waiting: "mdLink",
+};
+
+const SIGNATURE_FG_TOKENS: readonly ThemeColor[] = [
+	"borderMuted",
+	"scrollbarTrack",
+	"borderAccent",
+	"accent",
+	"customMessageLabel",
+	"text",
+	"muted",
+	"dim",
+	"success",
+	"warning",
+	"error",
+	"mdLink",
+	"mdHeading",
+	"mdLinkUrl",
+	"mdCode",
+	"mdCodeBlock",
+	"mdCodeBlockBorder",
+	"mdQuote",
+	"mdQuoteBorder",
+	"mdHr",
+	"mdListBullet",
+	"toolDiffAdded",
+	"toolDiffRemoved",
+	"syntaxComment",
+	"syntaxKeyword",
+	"syntaxFunction",
+	"syntaxVariable",
+	"syntaxString",
+	"syntaxNumber",
+	"syntaxType",
+	"syntaxOperator",
+	"syntaxPunctuation",
+];
+
+const AGENT_ROLE_FIXED: Record<string, PanelColorRole> = {
+	"general-purpose": "label",
+	research: "success",
+	reviewer: "active",
+	builder: "warning",
+	swarm: "waiting",
+};
+
+const AGENT_ROLE_HASHED: readonly PanelColorRole[] = ["waiting", "label", "active", "success", "warning"];
+
+export function resolveAgentRole(type?: string): PanelColorRole {
+	const clean = String(type ?? "")
+		.replace(/^[^:]+:/, "")
+		.trim()
+		.toLowerCase();
+	const fixed = clean ? AGENT_ROLE_FIXED[clean] : undefined;
+	if (fixed) return fixed;
+	if (!clean) return "muted";
+	let h = 0;
+	for (let i = 0; i < clean.length; i++) {
+		h = (h * 31 + clean.charCodeAt(i)) >>> 0;
+	}
+	return AGENT_ROLE_HASHED[h % AGENT_ROLE_HASHED.length] ?? "waiting";
+}
+
+interface StubPalette extends Record<PanelColorRole, string> {
+	selectedBg: string;
+}
+
+const STUB_DARK: StubPalette = {
+	border: "#58534a",
+	divider: "#2a251c",
+	focusBorder: "#fdce6d",
+	title: "#fdce6d",
+	label: "#ffb786",
+	active: "#fdce6d",
+	text: "#fff7ee",
+	muted: "#b5ada3",
+	faint: "#827b72",
+	success: "#82fd6d",
+	warning: "#ffe45f",
+	error: "#ff6c5f",
+	waiting: "#f0ba4c",
+	selectedBg: "#241f17",
+};
+
+const STUB_LIGHT: StubPalette = {
+	border: "#a49d93",
+	divider: "#e6dbcd",
+	focusBorder: "#6d5000",
+	title: "#6d5000",
+	label: "#7f461b",
+	active: "#6d5000",
+	text: "#2f2b24",
+	muted: "#59544c",
+	faint: "#766f66",
+	success: "#0d5f00",
+	warning: "#826b00",
+	error: "#790a00",
+	waiting: "#725400",
+	selectedBg: "#ebe1d4",
+};
+
+function parseHex(hex: string): [number, number, number] {
+	const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+	const n = Number.parseInt(clean, 16);
+	return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+}
+
+function fgHex(hex: string, text: string, opts?: { bold?: boolean; dim?: boolean }): string {
+	if (!text) return "";
+	const [r, g, b] = parseHex(hex);
+	let prefix = `\x1b[38;2;${r};${g};${b}m`;
+	if (opts?.bold) prefix += "\x1b[1m";
+	if (opts?.dim) prefix += "\x1b[2m";
+	const suffix = `${opts?.bold || opts?.dim ? "\x1b[22m" : ""}\x1b[39m`;
+	return `${prefix}${text}${suffix}`;
+}
+
+function bgHex(hex: string, text: string): string {
+	const [r, g, b] = parseHex(hex);
+	const ansi = `\x1b[48;2;${r};${g};${b}m`;
+	const safe = text.replaceAll(FULL_RESET, "\x1b[39;22m").replaceAll("\x1b[49m", ansi);
+	return `${ansi}${safe}\x1b[49m`;
+}
+
+export interface PanelTheme {
+	appearance: "dark" | "light";
+	signature: string;
+	fg(role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string;
+	bgSelected(text: string): string;
+	buildMarkdownTheme(): MarkdownTheme;
+}
+
+function isLivePiTheme(value: unknown): value is Theme {
+	if (!value || typeof value !== "object") return false;
+	const candidate = value as Partial<Theme>;
+	return (
+		typeof candidate.fg === "function" &&
+		typeof candidate.getFgAnsi === "function" &&
+		typeof candidate.getBgAnsi === "function"
+	);
+}
+
+function resolveLiveToken(role: PanelColorRole, t: Theme): ThemeColor {
+	const mapped = ROLE_TO_THEME_COLOR[role];
+	if (role === "divider" && t.getFgAnsi("scrollbarTrack") === "\x1b[39m") {
+		return "borderMuted";
+	}
+	return mapped;
+}
+
+export function createPanelTheme(theme?: unknown): PanelTheme {
+	if (isLivePiTheme(theme)) {
+		const appearance: "dark" | "light" = theme.appearance === "light" ? "light" : "dark";
+		const selectedBgAnsi = theme.getBgAnsi("selectedBg");
+		const signature = [
+			"live",
+			appearance,
+			theme.name ?? "",
+			...SIGNATURE_FG_TOKENS.map((tok) => theme.getFgAnsi(tok)),
+			selectedBgAnsi,
+		].join("|");
+
+		const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string => {
+			if (!text) return "";
+			const token = resolveLiveToken(role, theme);
+			if (!opts?.bold && !opts?.dim) {
+				return theme.fg(token, text);
+			}
+			const fgAnsi = theme.getFgAnsi(token);
+			const boldSeq = opts.bold ? "\x1b[1m" : "";
+			const dimSeq = opts.dim && !fgAnsi.includes("\x1b[2m") ? "\x1b[2m" : "";
+			return `${fgAnsi}${boldSeq}${dimSeq}${text}\x1b[22;39m`;
+		};
+
+		const bgSelected = (text: string): string => {
+			if (selectedBgAnsi && selectedBgAnsi !== "\x1b[49m") {
+				const safe = text.replaceAll(FULL_RESET, "\x1b[39;22m").replaceAll("\x1b[49m", selectedBgAnsi);
+				return `${selectedBgAnsi}${safe}\x1b[49m`;
+			}
+			const safe = text
+				.replaceAll(FULL_RESET, "\x1b[39;22m")
+				.replaceAll(SAFE_RESET, "\x1b[39;22;23;24;29m")
+				.replaceAll("\x1b[27m", "");
+			return `\x1b[7m${safe}\x1b[27m`;
+		};
+
+		const buildMarkdownTheme = (): MarkdownTheme => ({
+			heading: (text) => theme.fg("mdHeading", text),
+			link: (text) => theme.fg("mdLink", text),
+			linkUrl: (text) => theme.fg("mdLinkUrl", text),
+			code: (text) => theme.fg("mdCode", text),
+			codeBlock: (text) => theme.fg("mdCodeBlock", text),
+			codeBlockBorder: (text) => theme.fg("mdCodeBlockBorder", text),
+			quote: (text) => theme.fg("mdQuote", text),
+			quoteBorder: (text) => theme.fg("mdQuoteBorder", text),
+			hr: (text) => theme.fg("mdHr", text),
+			listBullet: (text) => theme.fg("mdListBullet", text),
+			bold: (text) => `\x1b[1m${text}\x1b[22m`,
+			italic: (text) => `\x1b[3m${text}\x1b[23m`,
+			underline: (text) => `\x1b[4m${text}\x1b[24m`,
+			strikethrough: (text) => `\x1b[9m${text}\x1b[29m`,
+			codeBlockIndent: "  ",
+			highlightCode: (code, lang) => {
+				try {
+					return highlightCode(code, lang);
+				} catch {
+					return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+				}
+			},
+		});
+
+		return { appearance, signature, fg, bgSelected, buildMarkdownTheme };
+	}
+
+	const rawAppearance = (theme as { appearance?: unknown } | undefined)?.appearance;
+	const appearance: "dark" | "light" = rawAppearance === "light" ? "light" : "dark";
+	const palette = appearance === "light" ? STUB_LIGHT : STUB_DARK;
+	const signature = `stub:${appearance}`;
+
+	const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string =>
+		fgHex(palette[role], text, opts);
+
+	const bgSelected = (text: string): string => bgHex(palette.selectedBg, text);
+
+	const buildMarkdownTheme = (): MarkdownTheme => ({
+		heading: (text) => fg("warning", text),
+		link: (text) => fg("waiting", text),
+		linkUrl: (text) => fg("muted", text),
+		code: (text) => fg("label", text),
+		codeBlock: (text) => fg("success", text),
+		codeBlockBorder: (text) => fg("faint", text),
+		quote: (text) => fg("muted", text),
+		quoteBorder: (text) => fg("faint", text),
+		hr: (text) => fg("border", text),
+		listBullet: (text) => fg("label", text),
+		bold: (text) => `\x1b[1m${text}\x1b[22m`,
+		italic: (text) => `\x1b[3m${text}\x1b[23m`,
+		underline: (text) => `\x1b[4m${text}\x1b[24m`,
+		strikethrough: (text) => `\x1b[9m${text}\x1b[29m`,
+		codeBlockIndent: "  ",
+		highlightCode: (code, lang) => {
+			try {
+				return highlightCode(code, lang);
+			} catch {
+				return code.split("\n").map((line) => fg("success", line));
+			}
+		},
+	});
+
+	return { appearance, signature, fg, bgSelected, buildMarkdownTheme };
+}

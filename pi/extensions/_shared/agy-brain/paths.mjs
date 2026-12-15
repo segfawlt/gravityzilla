@@ -1,0 +1,45 @@
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+
+export const ID_RE = /^[0-9a-f-]{8,64}$/i;
+
+function safeReaddir(p) {
+	try {
+		return readdirSync(p);
+	} catch {
+		return [];
+	}
+}
+
+export function appDataDirs({ env = process.env, home = homedir() } = {}) {
+	const dataDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+	if (dataDir) {
+		for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
+			if (basename(d) !== "sidecar_data") continue;
+			const appData = dirname(d);
+			return existsSync(join(appData, "brain")) ? [appData] : [];
+		}
+		return [];
+	}
+	const root = join(home, ".gemini");
+	return safeReaddir(root)
+		.sort()
+		.map((n) => join(root, n))
+		.filter((d) => existsSync(join(d, "brain")));
+}
+
+export function brainDirOf(conv, dirs = appDataDirs()) {
+	if (typeof conv !== "string" || !ID_RE.test(conv)) return null;
+	for (const d of dirs) {
+		const p = join(d, "brain", conv);
+		if (existsSync(p)) return p;
+	}
+	return null;
+}
+
+export const transcriptPath = (brain) => join(brain, ".system_generated", "logs", "transcript.jsonl");
+export const transcriptFullPath = (brain) => join(brain, ".system_generated", "logs", "transcript_full.jsonl");
+export const intentPath = (brain) => join(brain, ".system_generated", "margin", "intent.json");
+export const topicsPath = (brain) => join(brain, ".system_generated", "margin", "topics.json");
+export const outcomePath = (brain) => join(brain, ".system_generated", "margin", "outcome.json");

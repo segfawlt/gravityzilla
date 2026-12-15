@@ -1,0 +1,71 @@
+{
+	"name": "@segfawlt/gravityzilla",
+	"version": "0.1.0",
+	"private": false,
+	"description": "Headless Antigravity CLI/ACP harness and portable Pi ACP bridge, sidebars, session mux, and TUI extensions",
+	"keywords": [
+		"pi-package"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/segfawlt/gravityzilla.git"
+	},
+	"engines": {
+		"node": ">=22.23.5"
+	},
+	"type": "module",
+	"scripts": {
+		"check": "biome ci --error-on-warnings . && npm --prefix pi/pi-antigravity-cli-acp run check && tsc --noEmit -p tsconfig.json",
+		"typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p pi/pi-antigravity-cli-acp/tsconfig.json",
+		"test": "vitest run --config vitest.config.ts --root pi/pi-antigravity-cli-acp && node pi/scripts/run-extension-tests.mjs",
+		"test:acp": "vitest run --config vitest.config.ts --root pi/pi-antigravity-cli-acp",
+		"test:extensions": "node pi/scripts/run-extension-tests.mjs",
+		"test:package": "node pi/scripts/smoke-package.ts",
+		"pack:check": "npm pack --dry-run --ignore-scripts"
+	},
+	"dependencies": {
+		"@agentclientprotocol/sdk": "2.12.0",
+		"zod": "4.6.7"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": ">=1.10.0",
+		"@earendil-works/pi-tui": ">=1.10.0",
+		"typebox": "*"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.8",
+		"@earendil-works/pi-ai": "1.10.0",
+		"@earendil-works/pi-coding-agent": "1.10.0",
+		"@earendil-works/pi-tui": "1.10.0",
+		"@types/node": "22.19.19",
+		"@vitest/coverage-v8": "5.1.2",
+		"typebox": "1.4.7",
+		"typescript": "7.0.2",
+		"vitest": "5.1.2"
+	},
+	"files": [
+		"pi/pi-antigravity-cli-acp/src/",
+		"pi/extensions/",
+		"pi/themes/",
+		"README.md"
+	],
+	"pi": {
+		"extensions": [
+			"./pi/pi-antigravity-cli-acp/src/index.ts",
+			"./pi/extensions/agy-helpers/index.ts",
+			"./pi/extensions/btw-chat/index.ts",
+			"./pi/extensions/details-dropdown/index.ts",
+			"./pi/extensions/dms-theme/index.ts",
+			"./pi/extensions/gemini-web/index.ts",
+			"./pi/extensions/margin-overview/index.ts",
+			"./pi/extensions/model-effort/index.ts",
+			"./pi/extensions/session-mux/index.ts",
+			"./pi/extensions/shared-memory.ts"
+		],
+		"themes": [
+			"./pi/themes"
+		]
+	}
+}

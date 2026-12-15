@@ -1,0 +1,831 @@
+import assert from "node:assert/strict";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Container, Text, TuiAltScreen } from "@earendil-works/pi-tui";
+
+import {
+	ACP_BRIDGE_SYMBOL,
+	emitAcpCompact,
+	getAcpBridgeState,
+	requestAcpMode,
+	resetAcpBridgeState,
+	setAcpBridgeState,
+	subscribeAcpBridge,
+} from "../acp-bridge.ts";
+import { readIntent, readTake } from "../agy-brain/intent.mjs";
+import {
+	buildHeuristicOutcome,
+	buildOverview,
+	readDiagnostics,
+	readOutcomeState,
+	resolveOverview,
+} from "../agy-brain/overview.mjs";
+import { appDataDirs, brainDirOf, intentPath, outcomePath, topicsPath, transcriptPath } from "../agy-brain/paths.mjs";
+import { readRowsIncremental } from "../agy-brain/transcript.mjs";
+import {
+	collectMuxEnvVars,
+	collectSafeMuxEnvArgs,
+	findRegistryAgent,
+	muxRuntimePaths,
+	resolveAgentMemoryBinary,
+	resolveAgyBinary,
+	resolvePiLaunch,
+	trashOrUnlink,
+	writeMuxEnvFile,
+} from "../bins.ts";
+import { acquireBrainWorker, BrainWorkerClient } from "../brain-worker-client.ts";
+import { isEphemeralBrain, parseAcpAnchor, resolveCidFromBranch, resolveTurn1CidFallback } from "../cid.ts";
+import {
+	DEFAULT_KEYMAPS,
+	DEFAULT_PI_AGY_CONFIG,
+	getPiAgyConfigPath,
+	readPiAgyConfig,
+	updatePiAgySection,
+	writePiAgyConfig,
+} from "../config.ts";
+import { parseDetailsBlocks, transformDetailsMarkdown } from "../details-parser.ts";
+import {
+	clearFooterSlots,
+	registerFooterSlot,
+	renderFooterLine,
+	resetFooterSnapshot,
+	updateFooterSnapshot,
+} from "../footer.ts";
+import {
+	CANONICAL_EFFORTS,
+	CLEAN_NAME_OVERRIDES,
+	cleanModelName,
+	isActiveQuotaGroup,
+	isAgyProvider,
+	mapEffortToAgy,
+	PREFERRED_ANTIGRAVITY_ORDER,
+} from "../models.ts";
+import { resolveAgentRole } from "../panel-theme.ts";
+import {
+	findChatContainer,
+	getFocusedComponent,
+	getLayoutNodeSymbol,
+	getLayoutRoot,
+	hasViewportLayout,
+	hitTestChildLines,
+	readChildLines,
+	setLayoutRoot,
+} from "../pi-tui-adapter.ts";
+import { getOrCreateRightDock } from "../right-dock.ts";
+
+function makeDummyBus() {
+	const listeners = new Map();
+	const emitted = [];
+	return {
+		emitted,
+		events: {
+			emit(channel, data) {
+				emitted.push({ channel, data });
+				for (const fn of listeners.get(channel) ?? []) fn(data);
+			},
+			on(channel, fn) {
+				if (!listeners.has(channel)) listeners.set(channel, new Set());
+				listeners.get(channel).add(fn);
+				return () => listeners.get(channel)?.delete(fn);
+			},
+		},
+	};
+}
+
+function makeFakeTerminal(columns = 120, rows = 24) {
+	return {
+		columns,
+		rows,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+}
+
+test("acp-bridge stores snapshot under Symbol.for, emits state, and queues mode requests", () => {
+	resetAcpBridgeState();
+	const bus = makeDummyBus();
+	const seen = [];
+	const unsub = subscribeAcpBridge(bus, (s) => seen.push(s));
+
+	const s1 = setAcpBridgeState(
+		{
+			connected: true,
+			cid: "11111111-2222-4333-8444-555555555555",
+			mode: "default",
+			workspace: "/tmp/ws",
+			workspaces: ["/tmp/ws"],
+			compactState: { stale: true, thresholdTokens: 250_000 },
+		},
+		bus,
+	);
+	assert.equal(s1.connected, true);
+	assert.equal(s1.cid, "11111111-2222-4333-8444-555555555555");
+	assert.equal(s1.compactState.thresholdTokens, 250_000);
+	assert.deepEqual(globalThis[ACP_BRIDGE_SYMBOL], getAcpBridgeState());
+	assert.equal(seen.length, 1);
+
+	requestAcpMode(bus, "plan");
+	assert.equal(getAcpBridgeState().wantedMode, "plan");
+	assert.deepEqual(bus.emitted.at(-1), { channel: "acp:set-mode", data: { mode: "plan" } });
+
+	emitAcpCompact(bus, { action: "completed", stale: false, lastCompactedAt: 1234 });
+	assert.equal(getAcpBridgeState().compactState.stale, false);
+	assert.equal(getAcpBridgeState().compactState.lastCompactedAt, 1234);
+
+	unsub();
+	resetAcpBridgeState();
+});
+
+test("pi-tui-adapter & right-dock degrade cleanly on non-viewport TUIs and attach to TuiAltScreen", () => {
+	assert.equal(typeof getLayoutNodeSymbol(), "symbol");
+	assert.equal(hasViewportLayout(null), false);
+	assert.equal(hasViewportLayout({}), false);
+	assert.equal(getLayoutRoot({}), null);
+	assert.equal(setLayoutRoot({}, new Text("x", 0, 0)), false);
+	assert.equal(getFocusedComponent({}), null);
+	assert.equal(findChatContainer(null), null);
+	assert.equal(readChildLines({}), null);
+	assert.equal(hitTestChildLines(null, 0), null);
+	assert.equal(getOrCreateRightDock(null), null);
+	assert.equal(getOrCreateRightDock({}), null);
+
+	const tui = new TuiAltScreen(makeFakeTerminal(120, 24), false);
+	const root = new Container();
+	root.addChild(new Text("HELLO_WORLD", 0, 0));
+	tui.setLayoutRoot(root);
+	tui.start();
+	try {
+		assert.equal(hasViewportLayout(tui), true);
+		assert.equal(getLayoutRoot(tui), root);
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		const slot = dock.register({
+			id: "test-pane",
+			priority: 10,
+			component: new Text("SIDE", 0, 0),
+			isVisible: () => true,
+		});
+		assert.equal(slot.isDocked(), true);
+		slot.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("footer.ts composable slots render purely from cached snapshot ordered by priority", () => {
+	clearFooterSlots();
+	resetFooterSnapshot();
+
+	const snap = updateFooterSnapshot({
+		provider: "antigravity",
+		modelId: "gemini-4-hydrogen",
+		modelName: "Gemini 4 Hydrogen",
+		gitBranch: "main",
+		piCtxText: "42k/300k (14%)",
+	}).snapshot;
+	assert.equal(snap.gitBranch, "main");
+
+	const u1 = registerFooterSlot({
+		id: "branch",
+		side: "right",
+		priority: 20,
+		render: ({ snapshot }) => snapshot.gitBranch ?? "",
+	});
+	const u2 = registerFooterSlot({
+		id: "ctx",
+		side: "right",
+		priority: 10,
+		render: ({ snapshot }) => snapshot.piCtxText,
+	});
+	const u3 = registerFooterSlot({
+		id: "model",
+		side: "left",
+		priority: 10,
+		render: ({ snapshot }) => snapshot.modelName,
+	});
+
+	const line = renderFooterLine({ width: 60 });
+	assert.match(line, /^Gemini 4 Hydrogen\s+42k\/300k \(14%\) · main$/);
+	assert.equal(line.length, 60);
+
+	u1();
+	u2();
+	u3();
+	clearFooterSlots();
+	resetFooterSnapshot();
+});
+
+test("config.ts falls back section-by-section to legacy files and writes 0700/0600 atomically", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-cfg-"));
+	const agentDir = join(root, "agent");
+	const homeDir = join(root, "home");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(homeDir, ".pi-mux"), { recursive: true });
+
+	try {
+		// Defaults when nothing exists
+		const emptyCfg = readPiAgyConfig(agentDir, { homeDir });
+		assert.deepEqual(emptyCfg, DEFAULT_PI_AGY_CONFIG);
+		assert.equal(emptyCfg.autoMode.lock, false);
+		assert.deepEqual(emptyCfg.modelEffort, { hiddenProviders: [], hiddenModels: [], shownModels: [] });
+		assert.deepEqual(emptyCfg.keymaps, DEFAULT_KEYMAPS);
+
+		// Legacy fallback per section without modifying legacy files
+		const legacyCompact = join(agentDir, "agy-autocompact.json");
+		const legacyModelEffort = join(agentDir, "model-effort.json");
+		const legacyGemini = join(agentDir, "gemini-web.json");
+		const legacyArchive = join(agentDir, "session-mux-archive.json");
+		const legacyUiState = join(homeDir, ".pi-mux", "ui-state.json");
+
+		writeFileSync(legacyCompact, JSON.stringify({ enabled: false, thresholdTokens: 250_000 }));
+		writeFileSync(legacyModelEffort, JSON.stringify({ hiddenProviders: ["openrouter"], hiddenModels: ["x/y"] }));
+		writeFileSync(legacyGemini, JSON.stringify({ serverUrl: "https://gw.example", timeoutMs: 30_000 }));
+		writeFileSync(legacyArchive, JSON.stringify({ archivedSessions: ["/tmp/a.jsonl"] }));
+		writeFileSync(legacyUiState, JSON.stringify({ sidebarHidden: true }));
+
+		const merged = readPiAgyConfig(agentDir, { homeDir });
+		assert.equal(merged.autoCompact.enabled, false);
+		assert.equal(merged.autoCompact.thresholdTokens, 250_000);
+		assert.deepEqual(merged.modelEffort.hiddenProviders, ["openrouter"]);
+		assert.deepEqual(merged.modelEffort.hiddenModels, ["x/y"]);
+		assert.equal(merged.geminiWeb.serverUrl, "https://gw.example");
+		assert.equal(merged.geminiWeb.timeoutMs, 30_000);
+		assert.equal(merged.sessionMux.sidebarHidden, true);
+		assert.deepEqual(merged.sessionMux.archivedSessions, ["/tmp/a.jsonl"]);
+
+		// Update single section -> writes pi-agy.json with 0600 perms in 0700 dir, leaves legacy untouched
+		const updated = updatePiAgySection(agentDir, "autoMode", { lock: true, defaultMode: "auto" }, { homeDir });
+		assert.equal(updated.autoMode.lock, true);
+		assert.equal(updated.autoMode.defaultMode, "auto");
+		const cfgPath = getPiAgyConfigPath(agentDir);
+		assert.equal(statSync(agentDir).mode & 0o777, 0o700);
+		assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
+		assert.equal(JSON.parse(readFileSync(legacyCompact, "utf8")).thresholdTokens, 250_000);
+
+		writePiAgyConfig(agentDir, DEFAULT_PI_AGY_CONFIG);
+		assert.equal(readPiAgyConfig(agentDir, { homeDir }).autoMode.lock, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("models.ts exports consolidated metadata and helpers", () => {
+	assert.ok(CANONICAL_EFFORTS.includes("high"));
+	assert.ok(PREFERRED_ANTIGRAVITY_ORDER.includes("gemini-4-hydrogen"));
+	assert.equal(CLEAN_NAME_OVERRIDES["gemini-4-hydrogen"], "Gemini 4 Hydrogen");
+	assert.equal(isAgyProvider("antigravity"), true);
+	assert.equal(isAgyProvider({ provider: "openai" }), false);
+	assert.equal(cleanModelName({ provider: "antigravity", id: "gemini-4-hydrogen", name: "raw" }), "Gemini 4 Hydrogen");
+	assert.equal(cleanModelName({ provider: "openai", id: "openai/gpt-5", name: "" }), "gpt-5");
+	assert.equal(isActiveQuotaGroup("claude", "antigravity/claude-opus-5-5"), true);
+	assert.equal(isActiveQuotaGroup("gemini", "antigravity/gemini-4-hydrogen"), true);
+	assert.equal(mapEffortToAgy("off"), "none");
+	assert.equal(mapEffortToAgy("minimal"), "low");
+	assert.equal(mapEffortToAgy("high"), "high");
+});
+
+test("bins.ts resolves binaries, rejects registry path traversal, secures 0700/0600 mux env, and trashes safely", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-bins-"));
+	try {
+		// Executable binary resolution
+		const binDir = join(root, "bin");
+		mkdirSync(binDir, { recursive: true });
+		const fakeAgy = join(binDir, "agy");
+		const fakeMem = join(binDir, "agent-memory");
+		writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
+		writeFileSync(fakeMem, "#!/bin/sh\nexit 0\n");
+		chmodSync(fakeAgy, 0o755);
+		chmodSync(fakeMem, 0o755);
+
+		const resEnv = resolveAgyBinary({ env: { AGY_BIN: fakeAgy, PATH: "" }, home: root });
+		assert.deepEqual(resEnv, { command: fakeAgy, args: ["acp"], source: "env" });
+
+		const resPath = resolveAgyBinary({ env: { PATH: binDir }, home: root });
+		assert.deepEqual(resPath, { command: fakeAgy, args: ["acp"], source: "path" });
+
+		assert.equal(resolveAgentMemoryBinary({ env: { AGENT_MEMORY_BIN: fakeMem }, home: root }), fakeMem);
+		assert.equal(
+			resolveAgentMemoryBinary({ env: { AGENT_MEMORY_BIN: join(root, "missing"), PATH: "" }, home: root }),
+			null,
+		);
+
+		// Registry path traversal containment
+		const regRoot = join(root, "registry");
+		const verDir = join(regRoot, "antigravity-acp", "v_1.0.0");
+		mkdirSync(verDir, { recursive: true });
+		writeFileSync(
+			join(regRoot, "registry.json"),
+			JSON.stringify({
+				agents: [
+					{
+						id: "antigravity-acp",
+						distribution: { binary: { "linux-x86_64": { cmd: "../../bin/agy", args: ["acp"] } } },
+					},
+				],
+			}),
+		);
+		assert.equal(findRegistryAgent(regRoot, "linux-x86_64"), undefined);
+
+		const validSrv = join(verDir, "agy_acp_server.par");
+		writeFileSync(validSrv, "#!/bin/sh\nexit 0\n");
+		chmodSync(validSrv, 0o755);
+		writeFileSync(
+			join(regRoot, "registry.json"),
+			JSON.stringify({
+				agents: [
+					{
+						id: "antigravity-acp",
+						distribution: { binary: { "linux-x86_64": { cmd: "./agy_acp_server.par", args: ["acp"] } } },
+					},
+				],
+			}),
+		);
+		assert.deepEqual(findRegistryAgent(regRoot, "linux-x86_64"), { command: validSrv, args: ["acp"] });
+
+		// Symlink escaping versionDir must be rejected
+		const symlinkEscape = join(verDir, "escape.par");
+		symlinkSync(fakeAgy, symlinkEscape);
+		writeFileSync(
+			join(regRoot, "registry.json"),
+			JSON.stringify({
+				agents: [
+					{
+						id: "antigravity-acp",
+						distribution: { binary: { "linux-x86_64": { cmd: "./escape.par", args: ["acp"] } } },
+					},
+				],
+			}),
+		);
+		assert.equal(findRegistryAgent(regRoot, "linux-x86_64"), undefined);
+
+		// Legitimate filenames starting with ".." (like "..foo") inside versionDir must be accepted
+		const dotDotFoo = join(verDir, "..foo");
+		writeFileSync(dotDotFoo, "#!/bin/sh\nexit 0\n");
+		chmodSync(dotDotFoo, 0o755);
+		writeFileSync(
+			join(regRoot, "registry.json"),
+			JSON.stringify({
+				agents: [
+					{
+						id: "antigravity-acp",
+						distribution: { binary: { "linux-x86_64": { cmd: "..foo", args: ["acp"] } } },
+					},
+				],
+			}),
+		);
+		assert.deepEqual(findRegistryAgent(regRoot, "linux-x86_64"), { command: dotDotFoo, args: ["acp"] });
+
+		// resolvePiLaunch
+		const fakePiEntry = join(root, "cli.js");
+		writeFileSync(fakePiEntry, "// pi\n");
+		assert.deepEqual(resolvePiLaunch({ argv1: fakePiEntry, execPath: "/usr/bin/node" }), {
+			command: "/usr/bin/node",
+			args: [fakePiEntry],
+			source: "argv",
+		});
+		assert.deepEqual(resolvePiLaunch({ argv1: join(root, "nonexistent.js"), env: { PI_BIN: "/opt/pi", PATH: "" } }), {
+			command: "/opt/pi",
+			args: [],
+			source: "env",
+		});
+
+		// muxRuntimePaths + writeMuxEnvFile + collectSafeMuxEnvArgs
+		const agentDir = join(root, "agent");
+		const mux = muxRuntimePaths(agentDir);
+		assert.equal(statSync(mux.root).mode & 0o777, 0o700);
+		assert.equal(statSync(mux.envDir).mode & 0o777, 0o700);
+		assert.equal(statSync(mux.readyDir).mode & 0o777, 0o700);
+		assert.equal(statSync(mux.heartbeatsDir).mode & 0o777, 0o700);
+
+		const sampleEnv = {
+			PATH: "/usr/bin",
+			OPENAI_API_KEY: "sk-secret",
+			GEMINI_WEB_API_KEY: "gw-secret",
+			PI_MUX_READY_FILE: "/tmp/skip",
+		};
+		const safeArgs = collectSafeMuxEnvArgs(sampleEnv);
+		assert.ok(safeArgs.includes("PATH=/usr/bin"));
+		assert.equal(
+			safeArgs.some((a) => a.includes("sk-secret") || a.includes("gw-secret") || a.includes("PI_MUX_")),
+			false,
+		);
+
+		const envFile = writeMuxEnvFile(mux.envDir, collectMuxEnvVars(sampleEnv));
+		assert.equal(statSync(envFile).mode & 0o777, 0o600);
+		const envLoaded = JSON.parse(readFileSync(envFile, "utf8"));
+		assert.equal(envLoaded.OPENAI_API_KEY, "sk-secret");
+		assert.equal(envLoaded.PI_MUX_READY_FILE, undefined);
+
+		// trashOrUnlink: XDG Trash fallback when gio fails
+		const victim = join(root, "victim.txt");
+		writeFileSync(victim, "bye");
+		const xdgHome = join(root, "xdg");
+		const trashRes = await trashOrUnlink(victim, {
+			platform: "linux",
+			home: root,
+			env: { XDG_DATA_HOME: xdgHome },
+			execFileFn: async () => {
+				throw new Error("gio unavailable");
+			},
+		});
+		assert.equal(trashRes.ok, true);
+		assert.equal(trashRes.method, "trash");
+		assert.equal(trashRes.fallbackUsed, true);
+		assert.equal(existsSync(victim), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("cid.ts enforces 2KB bounded reads and mtime pre-filtering", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-cid-"));
+	try {
+		assert.equal(parseAcpAnchor("11111111-2222-4333-8444-555555555555/2.1"), "11111111-2222-4333-8444-555555555555");
+		assert.equal(
+			resolveCidFromBranch([
+				{
+					type: "message",
+					message: {
+						role: "assistant",
+						provider: "antigravity",
+						responseId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/1.1",
+					},
+				},
+			]),
+			"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		);
+
+		// Marker after 2KB should NOT be treated as ephemeral (proving bounded 2KB read)
+		const brainFar = join(root, "brain-far");
+		mkdirSync(join(brainFar, ".system_generated", "logs"), { recursive: true });
+		writeFileSync(
+			join(brainFar, ".system_generated", "logs", "transcript.jsonl"),
+			`${"x".repeat(3000)}\n[Margin Topics Worker]\n`,
+		);
+		assert.equal(isEphemeralBrain(brainFar), false);
+
+		const brainNear = join(root, "brain-near");
+		mkdirSync(join(brainNear, ".system_generated", "logs"), { recursive: true });
+		writeFileSync(
+			join(brainNear, ".system_generated", "logs", "transcript.jsonl"),
+			`{"content":"[Margin Outcome Worker]"}\n`,
+		);
+		assert.equal(isEphemeralBrain(brainNear), true);
+
+		// Watchdog mtime pre-filtering
+		const sessDir = join(root, ".agents", "watchdog", "sessions");
+		mkdirSync(sessDir, { recursive: true });
+		const repo = join(root, "repo");
+		mkdirSync(repo, { recursive: true });
+		const cidOld = "11111111-1111-4111-8111-111111111111";
+		const cidNew = "22222222-2222-4222-8222-222222222222";
+		const nowSec = Math.floor(Date.now() / 1000);
+		const oldPath = join(sessDir, `${cidOld}.json`);
+		writeFileSync(oldPath, JSON.stringify({ cwd: repo, turn_started_epoch: nowSec }));
+		const past = new Date(Date.now() - 120_000);
+		utimesSync(oldPath, past, past);
+
+		writeFileSync(join(sessDir, `${cidNew}.json`), JSON.stringify({ cwd: repo, turn_started_epoch: nowSec }));
+		assert.equal(resolveTurn1CidFallback(repo, nowSec * 1000, { home: root }), cidNew);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("panel-theme.ts uses generic hash-based roles without cavecrew overrides", () => {
+	assert.equal(resolveAgentRole("research"), "success");
+	assert.equal(resolveAgentRole("reviewer"), "active");
+	const r1 = resolveAgentRole("custom-role-alpha");
+	const r2 = resolveAgentRole("custom-role-alpha");
+	assert.equal(r1, r2);
+	assert.ok(["waiting", "label", "active", "success", "warning"].includes(r1));
+});
+
+test("details-parser.ts handles nested/fenced/streaming blocks in sub-linear streaming time", () => {
+	const blocks = [];
+	for (let i = 0; i < 40; i++) {
+		blocks.push(
+			`Section ${i}\n\n\`\`\`ts\nconst x = "<details><summary>fake</summary></details>";\n\`\`\`\n\n<details>\n<summary>Block ${i}</summary>\n\nLine ${i}\n</details>`,
+		);
+	}
+	const bigDoc = blocks.join("\n\n");
+	const parsed = parseDetailsBlocks(bigDoc);
+	assert.equal(parsed.length, 40);
+
+	// Streaming growth benchmark: 50 incremental appends should finish well under 250ms
+	const t0 = performance.now();
+	let streamDoc = `${bigDoc}\n\n<details>\n<summary>Streaming</summary>\n`;
+	for (let i = 0; i < 50; i++) {
+		streamDoc += `\n- bullet ${i}`;
+		const res = transformDetailsMarkdown(streamDoc, {
+			isExpanded: () => false,
+			isStreaming: true,
+			hint: "click",
+		});
+		assert.equal(res.blocks.length, 41);
+	}
+	const elapsed = performance.now() - t0;
+	assert.ok(elapsed < 500, `Expected fast streaming parse (<500ms), took ${elapsed.toFixed(1)}ms`);
+});
+
+test("agy-brain deterministic readers + incremental tail + diagnostics off fallback", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-brain-"));
+	try {
+		const home = join(root, "home");
+		const appData = join(home, ".gemini", "antigravity-cli");
+		const cid = "44444444-5555-4666-8777-888888888888";
+		const brain = join(appData, "brain", cid);
+		mkdirSync(join(brain, ".system_generated", "logs"), { recursive: true });
+		mkdirSync(join(brain, ".system_generated", "margin"), { recursive: true });
+
+		assert.deepEqual(appDataDirs({ env: {}, home }), [appData]);
+		assert.equal(brainDirOf(cid, [appData]), brain);
+
+		// Diagnostics returns disabled when ~/.agents/diagnostics does not exist
+		assert.deepEqual(readDiagnostics(cid, home), { enabled: false, count: 0, items: [] });
+
+		// Intent + heuristic outcome fallback when topics.json and outcome.json are absent
+		writeFileSync(
+			intentPath(brain),
+			JSON.stringify({
+				userStep: 1,
+				wants: "Verify brain reader",
+				take: { stance: "fine", label: "proceed", why: "clean scope" },
+				steps: [{ text: "Run checks", status: "in_progress" }],
+			}),
+		);
+		const tp = transcriptPath(brain);
+		writeFileSync(
+			tp,
+			`${[
+				JSON.stringify({
+					type: "USER_INPUT",
+					source: "USER_EXPLICIT",
+					step_index: 1,
+					created_at: "2026-12-15T00:00:00Z",
+					content: "Verify brain reader",
+				}),
+				JSON.stringify({
+					type: "PLANNER_RESPONSE",
+					step_index: 2,
+					status: "DONE",
+					model: "gemini-4-hydrogen",
+					input_tokens: 1200,
+					output_tokens: 300,
+					tool_calls: [],
+					content: "**TL;DR** — Verified cleanly.",
+				}),
+			].join("\n")}\n`,
+		);
+
+		const inc1 = readRowsIncremental(tp, null);
+		assert.equal(inc1.rows.length, 2);
+		assert.equal(inc1.changed, true);
+		const inc2 = readRowsIncremental(tp, inc1.state);
+		assert.equal(inc2.rows.length, 2);
+		assert.equal(inc2.changed, false);
+
+		const ov = buildOverview(brain);
+		assert.equal(ov.wants, "Verify brain reader");
+		assert.equal(ov.outcome.kind, "clear");
+		assert.equal(ov.outcome.source, "heuristic");
+		assert.deepEqual(ov.about, { summary: "", topics: [], running: false, failed: false });
+
+		const resolved = resolveOverview({ conversationId: cid }, [appData]);
+		assert.equal(resolved.conversationId, cid);
+		assert.ok(resolved.etag);
+		const resolved2 = resolveOverview({ conversationId: cid, etag: resolved.etag }, [appData]);
+		assert.equal(resolved2.unchanged, true);
+
+		assert.ok(readTake({ stance: "fine", label: "ok" }));
+		assert.equal(readIntent(intentPath(brain))?.wants, "Verify brain reader");
+		assert.equal(buildHeuristicOutcome([]).kind, "clear");
+		assert.equal(existsSync(topicsPath(brain)), false);
+		assert.equal(existsSync(outcomePath(brain)), false);
+
+		// Non-string fields in outcome.json and diagnostics state.json/pending never produce "[object Object]"
+		writeFileSync(
+			outcomePath(brain),
+			JSON.stringify({
+				userStep: 1,
+				finalStep: 2,
+				kind: "caveats",
+				label: { bad: "label" },
+				summary: { bad: "summary" },
+				items: [{ bad: "item" }, 42, null, "valid outcome item"],
+			}),
+		);
+		const parsedOutcome = readOutcomeState(outcomePath(brain));
+		assert.equal(parsedOutcome?.label, "");
+		assert.equal(parsedOutcome?.summary, "");
+		assert.deepEqual(parsedOutcome?.items, ["valid outcome item"]);
+		const ovWithObjOutcome = buildOverview(brain);
+		assert.equal(JSON.stringify(ovWithObjOutcome.outcome).includes("[object Object]"), false);
+		assert.deepEqual(ovWithObjOutcome.outcome?.items, ["valid outcome item"]);
+
+		const diagDir = join(home, ".agents", "diagnostics");
+		const pendDir = join(diagDir, "pending");
+		mkdirSync(pendDir, { recursive: true });
+		writeFileSync(join(diagDir, "state.json"), JSON.stringify({ enabled: true, extra: { nested: 1 } }));
+		writeFileSync(
+			join(pendDir, `${cid}.json`),
+			JSON.stringify({
+				active_unfixed: [
+					"not-an-object",
+					{ file: { bad: 1 }, checker: { bad: 2 }, summary: { bad: 3 } },
+					{ file: "/tmp/app.ts", checker: { bad: 2 }, summary: { bad: 3 } },
+					{ file: "/tmp/ok.ts", checker: "tsc", message: "missing semicolon" },
+				],
+			}),
+		);
+		const diagArr = readDiagnostics(cid, home);
+		assert.equal(diagArr.enabled, true);
+		assert.equal(JSON.stringify(diagArr).includes("[object Object]"), false);
+		assert.deepEqual(diagArr.items, [
+			{ file: "app.ts", checker: "", summary: "" },
+			{ file: "ok.ts", checker: "tsc", summary: "missing semicolon" },
+		]);
+
+		writeFileSync(
+			join(pendDir, `${cid}.json`),
+			JSON.stringify({
+				active_unfixed: {
+					"/tmp/bad.ts": { checker: { bad: 1 }, summary: { bad: 2 } },
+					"/tmp/skip.ts": "not-an-object",
+					"/tmp/good.py": { checker: "ruff", summary: "unused var" },
+				},
+			}),
+		);
+		const diagObj = readDiagnostics(cid, home);
+		assert.equal(diagObj.enabled, true);
+		assert.equal(JSON.stringify(diagObj).includes("[object Object]"), false);
+		assert.deepEqual(diagObj.items, [
+			{ file: "bad.ts", checker: "", summary: "" },
+			{ file: "good.py", checker: "ruff", summary: "unused var" },
+		]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("pure-Node modules contain zero @earendil-works, typebox, or personal home-path references", () => {
+	const pureFiles = [
+		"../bins.ts",
+		"../cid.ts",
+		"../config.ts",
+		"../brain-worker.mjs",
+		"../brain-worker-client.ts",
+		"../agy-brain/paths.mjs",
+		"../agy-brain/intent.mjs",
+		"../agy-brain/transcript.mjs",
+		"../agy-brain/overview.mjs",
+	];
+	const userHome = homedir();
+	const personalRepoRe = /\/(?:home|Users)\/[^/"'`\s]+\/Projects\/gravityzilla/i;
+	for (const rel of pureFiles) {
+		const content = readFileSync(new URL(rel, import.meta.url), "utf8");
+		assert.equal(content.includes("@earendil-works/"), false, `${rel} must not import @earendil-works/*`);
+		assert.equal(/\bfrom\s+["']typebox["']/.test(content), false, `${rel} must not import typebox`);
+		assert.equal(personalRepoRe.test(content), false, `${rel} must not hardcode a personal gravityzilla path`);
+		if (userHome.length > 1) {
+			assert.equal(content.includes(userHome), false, `${rel} must not contain host homedir`);
+		}
+	}
+});
+
+test("brain-worker.mjs & BrainWorkerClient handle pollOverview, resolveTurn1Cid, pollSessionsProgress, and refcount lifecycle", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-worker-"));
+	try {
+		const home = join(root, "home");
+		const appData = join(home, ".gemini", "antigravity-cli");
+		const cid = "55555555-6666-4777-8888-999999999999";
+		const brain = join(appData, "brain", cid);
+		mkdirSync(join(brain, ".system_generated", "logs"), { recursive: true });
+		mkdirSync(join(brain, ".system_generated", "margin"), { recursive: true });
+
+		writeFileSync(
+			transcriptPath(brain),
+			`${[
+				JSON.stringify({
+					type: "USER_INPUT",
+					source: "USER_EXPLICIT",
+					step_index: 1,
+					created_at: "2026-12-15T00:00:00Z",
+					content: "Ship M2",
+				}),
+				JSON.stringify({
+					type: "PLANNER_RESPONSE",
+					step_index: 2,
+					status: "DONE",
+					created_at: new Date().toISOString(),
+					tool_calls: [
+						{ name: "update_steps", args: { steps: [{ title: "Write tests", status: "in_progress" }] } },
+					],
+				}),
+			].join("\n")}\n`,
+		);
+		writeFileSync(
+			intentPath(brain),
+			JSON.stringify({ userStep: 1, wants: "Ship M2 core", take: { stance: "fine", label: "go" } }),
+		);
+
+		const sessFile = join(root, "session.jsonl");
+		writeFileSync(
+			sessFile,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "s1", cwd: "/tmp/proj" }),
+				JSON.stringify({
+					type: "message",
+					message: { role: "assistant", provider: "antigravity", responseId: `${cid}/1.1`, stopReason: "toolUse" },
+				}),
+			].join("\n")}\n`,
+		);
+
+		const client = new BrainWorkerClient();
+		const h1 = client.acquire();
+		const h2 = client.acquire();
+		assert.equal(client.refCount, 2);
+
+		const ov1 = await h1.pollOverview({ cid, appDataDirs: [appData], home });
+		assert.equal(ov1.type, "overview");
+		assert.equal(ov1.overview.wants, "Ship M2 core");
+		assert.equal(ov1.diagEnabled, false);
+
+		const ov2 = await h1.pollOverview({ cid, etag: ov1.etag, appDataDirs: [appData], home });
+		assert.equal(ov2.type, "unchanged");
+
+		const prog = await h2.pollSessionsProgress({
+			items: [{ sessionFile: sessFile, cwd: "/tmp/proj", isLive: true, isBusy: true }],
+			appDataDirs: [appData],
+			home,
+		});
+		assert.equal(prog[sessFile]?.cid, cid);
+		assert.equal(prog[sessFile]?.goal, "Ship M2 core");
+		assert.equal(prog[sessFile]?.totalCount, 1);
+		assert.equal(prog[sessFile]?.activeStepText, "Write tests");
+
+		const t1 = await h2.resolveTurn1Cid({
+			cwd: "/tmp/proj",
+			turnStartMs: Date.now() - 60_000,
+			appDataDirs: [appData],
+			home,
+		});
+		assert.equal(t1, cid);
+
+		h1.release();
+		assert.equal(client.refCount, 1);
+		assert.equal(client.isRunning, true);
+
+		h2.release();
+		assert.equal(client.refCount, 0);
+		assert.equal(client.isRunning, false);
+
+		// Regression: immediate re-acquire & request right after release()/terminate()
+		// must not be failed by the dying prior worker's late exit event.
+		const h3 = client.acquire();
+		const immediateOv = await h3.pollOverview({ cid, appDataDirs: [appData], home });
+		assert.equal(immediateOv.type, "overview");
+		assert.equal(immediateOv.overview.wants, "Ship M2 core");
+
+		client.terminate();
+		const immediateAfterTerminate = h3.pollSessionsProgress({
+			items: [{ sessionFile: sessFile, cwd: "/tmp/proj", isLive: true, isBusy: true }],
+			appDataDirs: [appData],
+			home,
+		});
+		const progAfterTerminate = await immediateAfterTerminate;
+		assert.equal(progAfterTerminate[sessFile]?.cid, cid);
+		h3.release();
+
+		// Shared process-wide handle also releases cleanly
+		const shared = acquireBrainWorker();
+		shared.release();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

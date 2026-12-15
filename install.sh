@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# gravityzilla: Antigravity Linux Setup & Selectable Installer
+# gravityzilla: Headless Antigravity CLI/ACP Setup & Selectable Installer
 # Dual-mode (interactive TTY checklist + non-interactive CLI flags) with live
-# host detection, per-skill linking, and external/latest RTK support.
+# host detection, per-skill linking, external/latest RTK, and optional Pi setup.
 # Never modifies shell rc files (~/.bashrc, ~/.zshrc, fish).
 # ==============================================================================
 
@@ -65,21 +65,21 @@ ALL_COMPONENTS=(
   memory
   rtk
   playwright
-  desktop-patch
+  pi-setup
 )
 
 declare -A COMP_DESC=(
   [rules]="Global GEMINI.md rules, base mcp_config.json, config.json, settings.json"
   [skills]="Core Antigravity skills (13 skills under ~/.agents/skills/)"
   [ship]="/ship worktree workflow + git-wt-sync"
-  [margin]="Right-pane Overview sidecar + margin_intent MCP"
+  [margin]="Headless Margin intent MCP + background topic/outcome workers"
   [diagnostics]="Instant post-edit syntax checks (agy-diagnostics)"
-  [stats]="/stats telemetry, quota, & web dashboard (agy-stats)"
-  [watchdog]="Loop circuit-breaker, hang recovery, & agy-statusline"
+  [stats]="/stats telemetry, quota, & web dashboard (agy-stats, opt-in)"
+  [watchdog]="Loop circuit-breaker & hang recovery (agy-watch)"
   [memory]="Cross-session memory & compound learnings (agent-memory, agy-compound)"
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
-  [playwright]="On-demand Playwright UI audit MCP (disabled by default)"
-  [desktop-patch]="Antigravity Desktop app.asar patcher (agy-desktop-patch)"
+  [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
+  [pi-setup]="Optional Pi TUI & agy acp package (installs this repo into Pi via pi install)"
 )
 
 declare -A COMP_SELECTED=()
@@ -89,15 +89,14 @@ declare -A COMP_INSTALLED=()
 RTK_STATE="MISSING"   # COMPATIBLE | INCOMPATIBLE | MISSING
 RTK_PATH=""
 RTK_VER=""
-ASAR_PATH=""
 
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
 Modes:
-  (Default on TTY)   Interactive checklist to toggle components & RTK download
-  -y, --yes          Non-interactive install of default/detected components
+  (Default on TTY)   Interactive checklist to toggle components & optional Pi setup
+  -y, --yes          Non-interactive install of core CLI/ACP components
   -i, --interactive  Force interactive TTY checklist (errors if not a TTY)
   --list             Show component inventory, host detection, and install state
   --status           Check deployed components for drift/missing targets
@@ -117,8 +116,8 @@ Selection & Flags (agent / automation friendly):
   -h, --help         Show this help message
 
 Components:
-  rules, skills, ship, margin, diagnostics, stats, watchdog,
-  memory, rtk, playwright, desktop-patch
+  Core:   rules, skills, ship, margin, diagnostics, watchdog, memory, rtk
+  Opt-in: stats, playwright, pi-setup
 EOF
   exit 0
 }
@@ -174,6 +173,13 @@ while [[ $# -gt 0 ]]; do
       DOWNLOAD_RTK="no"
       shift
       ;;
+    --profile)
+      [[ $# -ge 2 ]] || { echo "Error: --profile requires a value (acp)" >&2; exit 1; }
+      shift 2
+      ;;
+    --profile=*)
+      shift
+      ;;
     --only)
       [[ $# -ge 2 ]] || { echo "Error: --only requires a comma-separated list" >&2; exit 1; }
       ONLY_RAW="$2"
@@ -207,23 +213,25 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ------------------------------------------------------------------------------
-# Host Detection (RTK, Antigravity Desktop, Runtimes, Tools)
+# Host Detection (RTK, Pi, Runtimes, Tools)
 # ------------------------------------------------------------------------------
 
-detect_asar_path() {
-  local cand
-  for cand in \
-    "/opt/Antigravity/resources/app.asar" \
-    "/usr/lib/antigravity/resources/app.asar" \
-    "/usr/share/antigravity/resources/app.asar" \
-    "$HOME/.local/share/Antigravity/resources/app.asar"; do
-    if [[ -f "$cand" ]]; then
-      ASAR_PATH="$cand"
-      return 0
-    fi
-  done
-  ASAR_PATH=""
-  return 1
+pi_setup_configured() {
+  local settings="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/settings.json"
+  [[ -f "$settings" ]] || return 1
+  python3 - "$settings" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+pkgs = data.get("packages") or []
+for item in pkgs:
+    src = item.get("source") if isinstance(item, dict) else item
+    if isinstance(src, str) and ("gravityzilla" in src or "pi-antigravity-setup" in src):
+        sys.exit(0)
+sys.exit(1)
+PY
 }
 
 detect_rtk() {
@@ -296,7 +304,6 @@ is_link_or_copy_present() {
 }
 
 probe_all_components() {
-  detect_asar_path || true
   detect_rtk
 
   local py_ver="missing"
@@ -357,7 +364,8 @@ probe_all_components() {
   local sq="no sqlite3"
   command -v sqlite3 >/dev/null 2>&1 && sq="sqlite3 ok"
   COMP_DETECTED[margin]="node: $node_ver, $sq"
-  if is_link_or_copy_present "$HOME/.gemini/config/plugins/margin"; then
+  local margin_dest="$HOME/.gemini/config/plugins/margin"
+  if is_link_or_copy_present "$margin_dest"; then
     COMP_INSTALLED[margin]="installed"
   else
     COMP_INSTALLED[margin]="not installed"
@@ -391,7 +399,8 @@ probe_all_components() {
   local ns="no notify-send"
   command -v notify-send >/dev/null 2>&1 && ns="notify-send ok"
   COMP_DETECTED[watchdog]="python: $py_ver, agy: $agy_ver, $ns"
-  if is_link_or_copy_present "$HOME/.local/bin/agy-watch" && is_link_or_copy_present "$HOME/.local/bin/agy-statusline" && is_link_or_copy_present "$HOME/.gemini/config/plugins/watchdog"; then
+  if is_link_or_copy_present "$HOME/.local/bin/agy-watch" \
+     && is_link_or_copy_present "$HOME/.gemini/config/plugins/watchdog"; then
     COMP_INSTALLED[watchdog]="installed"
   else
     COMP_INSTALLED[watchdog]="not installed"
@@ -435,16 +444,19 @@ probe_all_components() {
     COMP_INSTALLED[playwright]="not installed"
   fi
 
-  # 11. desktop-patch
-  if [[ -n "$ASAR_PATH" ]]; then
-    COMP_DETECTED[desktop-patch]="node: $node_ver, app.asar: $ASAR_PATH"
-  else
-    COMP_DETECTED[desktop-patch]="node: $node_ver, Desktop app.asar not detected"
+  # 11. pi-setup (optional)
+  local pi_ver="not found" tmux_ver="no tmux"
+  if command -v pi >/dev/null 2>&1; then
+    pi_ver="$(pi --version 2>/dev/null | head -n1 || echo "installed")"
   fi
-  if is_link_or_copy_present "$HOME/.local/bin/agy-desktop-patch"; then
-    COMP_INSTALLED[desktop-patch]="installed"
+  if command -v tmux >/dev/null 2>&1; then
+    tmux_ver="$(tmux -V 2>/dev/null | head -n1 || echo "installed")"
+  fi
+  COMP_DETECTED[pi-setup]="pi: $pi_ver, $tmux_ver"
+  if pi_setup_configured; then
+    COMP_INSTALLED[pi-setup]="installed"
   else
-    COMP_INSTALLED[desktop-patch]="not installed"
+    COMP_INSTALLED[pi-setup]="not installed"
   fi
 }
 
@@ -465,11 +477,10 @@ resolve_selection() {
     done
   else
     for c in "${ALL_COMPONENTS[@]}"; do
-      if [[ "$c" == "desktop-patch" && -z "$ASAR_PATH" && "${COMP_INSTALLED[desktop-patch]}" != "installed" ]]; then
-        COMP_SELECTED[$c]=false
-      else
-        COMP_SELECTED[$c]=true
-      fi
+      case "$c" in
+        stats|playwright|pi-setup) COMP_SELECTED[$c]=false ;;
+        *) COMP_SELECTED[$c]=true ;;
+      esac
     done
   fi
 
@@ -510,7 +521,7 @@ run_interactive_menu() {
 
   while true; do
     printf '\033[2J\033[H'
-    printf '%b◆%b  %bgravityzilla%b %b— component installer (mode: %b%s%b)%b\n' \
+    printf '%b◆%b  %bgravityzilla%b %b— headless CLI/ACP installer (mode: %b%s%b)%b\n' \
       "$C_BCYAN" "$C_RST" "$C_BOLD" "$C_RST" "$C_DIM" "$C_CYAN" "$MODE" "$C_DIM" "$C_RST"
     printf '%b│%b  %b↑/↓ or j/k: move  •  Space/1-9: toggle  •  a: all  •  n: none  •  Enter: apply  •  q: quit%b\n' \
       "$C_DIM" "$C_RST" "$C_DIM" "$C_RST"
@@ -842,7 +853,7 @@ run_status_human() {
   if should_check_comp rules; then
     echo "-- [rules] (detected: ${COMP_DETECTED[rules]}):"
     check_entry "$SCRIPT_DIR/config/GEMINI.md" "$HOME/.gemini/config/GEMINI.md" "~/.gemini/config/GEMINI.md" || true
-    check_entry "$SCRIPT_DIR/config/mcp_config.json" "$HOME/.gemini/config/mcp_config.json" "~/.gemini/config/mcp_config.json" || true
+    check_local_config "$HOME/.gemini/config/mcp_config.json" "~/.gemini/config/mcp_config.json"
     check_local_config "$HOME/.gemini/config/config.json" "~/.gemini/config/config.json"
     check_local_config "$HOME/.gemini/antigravity-cli/settings.json" "~/.gemini/antigravity-cli/settings.json"
   fi
@@ -889,7 +900,6 @@ run_status_human() {
   if should_check_comp watchdog; then
     echo "-- [watchdog] (detected: ${COMP_DETECTED[watchdog]}):"
     check_entry "$SCRIPT_DIR/bin/agy-watch" "$HOME/.local/bin/agy-watch" "~/.local/bin/agy-watch" || true
-    check_entry "$SCRIPT_DIR/bin/agy-statusline" "$HOME/.local/bin/agy-statusline" "~/.local/bin/agy-statusline" || true
     check_entry "$SCRIPT_DIR/config/plugins/watchdog" "$HOME/.gemini/config/plugins/watchdog" "~/.gemini/config/plugins/watchdog" || true
   fi
 
@@ -912,19 +922,13 @@ run_status_human() {
     check_entry "$SCRIPT_DIR/config/plugins/playwright" "$HOME/.gemini/config/plugins/playwright" "~/.gemini/config/plugins/playwright" || true
   fi
 
-  if should_check_comp desktop-patch; then
-    echo "-- [desktop-patch] (detected: ${COMP_DETECTED[desktop-patch]}):"
-    local dp_dest="$HOME/.local/bin/agy-desktop-patch"
-    local dp_share="$MANIFEST_DIR/desktop-patch"
-    if [[ -f "$dp_dest" && ! -L "$dp_dest" ]] && grep -q "gravityzilla/desktop-patch/patch.mjs" "$dp_dest" 2>/dev/null; then
-      if [[ -f "$dp_share/patch.mjs" && -d "$dp_share/lib" ]]; then
-        echo "  [OK]      ~/.local/bin/agy-desktop-patch (copy wrapper)"
-      else
-        echo "  [DRIFT]   ~/.local/bin/agy-desktop-patch (missing $dp_share/patch.mjs or lib/)"
-        DRIFT_COUNT=$((DRIFT_COUNT + 1))
-      fi
+  if should_check_comp pi-setup; then
+    echo "-- [pi-setup] (detected: ${COMP_DETECTED[pi-setup]}):"
+    if pi_setup_configured; then
+      printf '  %b[OK]%b      ~/.pi/agent/settings.json (gravityzilla Pi package)\n' "$C_GREEN" "$C_RST"
     else
-      check_entry "$SCRIPT_DIR/bin/agy-desktop-patch" "$dp_dest" "~/.local/bin/agy-desktop-patch" || true
+      printf '  %b[MISSING]%b ~/.pi/agent/settings.json (gravityzilla Pi package not configured)\n' "$C_RED" "$C_RST"
+      DRIFT_COUNT=$((DRIFT_COUNT + 1))
     fi
   fi
 
@@ -1022,7 +1026,19 @@ run_uninstall() {
   fi
 
   if [[ "${rm_comp[margin]}" == true ]]; then
-    remove_target_if_managed "$HOME/.gemini/config/plugins/margin"
+    local margin_dest="$HOME/.gemini/config/plugins/margin"
+    if [[ -d "$margin_dest" && ! -L "$margin_dest" ]] && ! grep -qxF "$margin_dest" "$MANIFEST_FILE" 2>/dev/null; then
+      local m_entry
+      for m_entry in "$margin_dest"/*; do
+        [[ -e "$m_entry" || -L "$m_entry" ]] || continue
+        remove_target_if_managed "$m_entry"
+      done
+      if rmdir "$margin_dest" 2>/dev/null; then
+        echo "  [REMOVED] $margin_dest"
+      fi
+    else
+      remove_target_if_managed "$margin_dest"
+    fi
   fi
 
   if [[ "${rm_comp[diagnostics]}" == true ]]; then
@@ -1040,7 +1056,6 @@ run_uninstall() {
 
   if [[ "${rm_comp[watchdog]}" == true ]]; then
     remove_target_if_managed "$HOME/.local/bin/agy-watch"
-    remove_target_if_managed "$HOME/.local/bin/agy-statusline"
     remove_target_if_managed "$HOME/.gemini/config/plugins/watchdog"
   fi
 
@@ -1058,19 +1073,8 @@ run_uninstall() {
     remove_target_if_managed "$HOME/.gemini/config/plugins/playwright"
   fi
 
-  if [[ "${rm_comp[desktop-patch]}" == true ]]; then
-    local dp_dest="$HOME/.local/bin/agy-desktop-patch"
-    if [[ -L "$dp_dest" ]]; then
-      remove_target_if_managed "$dp_dest"
-    elif [[ -f "$dp_dest" ]] && grep -q "gravityzilla/desktop-patch/patch.mjs" "$dp_dest" 2>/dev/null; then
-      rm -f "$dp_dest"
-      remove_from_manifest "$dp_dest"
-      echo "  [REMOVED] $dp_dest"
-    fi
-    if [[ -d "$MANIFEST_DIR/desktop-patch" ]]; then
-      rm -rf "$MANIFEST_DIR/desktop-patch"
-      echo "  [REMOVED] $MANIFEST_DIR/desktop-patch"
-    fi
+  if [[ "${rm_comp[pi-setup]}" == true ]] && pi_setup_configured; then
+    echo "  [INFO]    pi-setup is managed by Pi; run 'pi remove $REPO_REAL' (or 'pi remove git:github.com/segfawlt/gravityzilla') if desired."
   fi
 
   if [[ -z "$ONLY_RAW" && -L "$HOME/.gemini/config/plugins" ]]; then
@@ -1149,6 +1153,21 @@ deploy_template() {
   local src="$1"
   local dest="$2"
   local label="${3:-$dest}"
+  local file_mode="${4:-}"
+
+  if [[ -L "$dest" ]]; then
+    local target src_real
+    target="$(readlink -f "$dest" 2>/dev/null || readlink "$dest")"
+    src_real="$(readlink -f "$src" 2>/dev/null || echo "$src")"
+    if [[ "$target" == "$src_real" ]]; then
+      rm -f "$dest"
+      mkdir -p "$(dirname "$dest")"
+      cp "$src" "$dest"
+      [[ -n "$file_mode" ]] && chmod "$file_mode" "$dest"
+      printf '  %b[MIGRATE]%b %s (symlink -> local config)\n' "$C_GREEN" "$C_RST" "$label"
+      return 0
+    fi
+  fi
 
   if [[ -e "$dest" || -L "$dest" ]]; then
     if [[ "$FORCE" == false ]]; then
@@ -1164,45 +1183,8 @@ deploy_template() {
   fi
   mkdir -p "$(dirname "$dest")"
   cp "$src" "$dest"
+  [[ -n "$file_mode" ]] && chmod "$file_mode" "$dest"
   printf '  %b[INIT]%b    %s\n' "$C_GREEN" "$C_RST" "$label"
-}
-
-deploy_desktop_patch_copy() {
-  local share_dir="$MANIFEST_DIR/desktop-patch"
-  local dest_bin="$HOME/.local/bin/agy-desktop-patch"
-
-  if [[ -e "$dest_bin" || -L "$dest_bin" ]]; then
-    local is_our_wrapper=false
-    if [[ -f "$dest_bin" && ! -L "$dest_bin" ]] && grep -q "gravityzilla/desktop-patch/patch.mjs" "$dest_bin" 2>/dev/null; then
-      is_our_wrapper=true
-    fi
-    if [[ "$is_our_wrapper" == false ]]; then
-      if [[ "$FORCE" == false ]]; then
-        echo "  [SKIP]    $dest_bin already exists (preserving; re-run with --force to back up and replace)"
-        SKIP_COUNT=$((SKIP_COUNT + 1))
-        return 0
-      fi
-      if [[ -L "$dest_bin" ]]; then
-        rm -f "$dest_bin"
-      else
-        mv "$dest_bin" "${dest_bin}.bak.${BACKUP_STAMP}"
-        echo "  [BACKUP]  $dest_bin -> ${dest_bin}.bak.${BACKUP_STAMP}"
-      fi
-    fi
-  fi
-
-  mkdir -p "$share_dir"
-  cp -p "$SCRIPT_DIR/desktop-patch/patch.mjs" "$share_dir/patch.mjs"
-  rm -rf "$share_dir/lib"
-  cp -a "$SCRIPT_DIR/desktop-patch/lib" "$share_dir/lib"
-
-  cat > "$dest_bin" <<EOF
-#!/usr/bin/env bash
-exec node "$share_dir/patch.mjs" "\$@"
-EOF
-  chmod +x "$dest_bin"
-  record_manifest "$dest_bin"
-  echo "  [WRAP]    $dest_bin -> $share_dir/patch.mjs"
 }
 
 ensure_real_skills_dir() {
@@ -1252,6 +1234,73 @@ ensure_real_plugins_dir() {
     fi
   fi
   mkdir -p "$pdir"
+}
+
+deploy_margin() {
+  local src="$SCRIPT_DIR/config/plugins/margin"
+  local dest="$HOME/.gemini/config/plugins/margin"
+  local entry
+
+  # Migrate prior split headless-margin container dir or copy mode cleanly
+  if [[ -d "$dest" && ! -L "$dest" ]]; then
+    if [[ -f "$MANIFEST_FILE" ]] && grep -qxF "$dest" "$MANIFEST_FILE" 2>/dev/null; then
+      if [[ "$MODE" == "symlink" ]]; then
+        rm -rf "$dest"
+        remove_from_manifest "$dest"
+        echo "  [MIGRATE] Switched margin from copy to symlink"
+      fi
+    else
+      local has_managed_sub=false target
+      for entry in "$dest"/*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        if [[ -L "$entry" ]]; then
+          target="$(readlink -f "$entry" 2>/dev/null || readlink "$entry")"
+          [[ "$target" == "$REPO_REAL/config/plugins/margin"* ]] && has_managed_sub=true
+        elif [[ -f "$MANIFEST_FILE" ]] && grep -qxF "$entry" "$MANIFEST_FILE" 2>/dev/null; then
+          has_managed_sub=true
+        fi
+      done
+      if [[ "$has_managed_sub" == true ]]; then
+        for entry in "$dest"/*; do
+          [[ -e "$entry" || -L "$entry" ]] || continue
+          remove_target_if_managed "$entry"
+        done
+        if rmdir "$dest" 2>/dev/null; then
+          echo "  [MIGRATE] Consolidated split margin directory into single plugin link"
+        fi
+      fi
+    fi
+  elif [[ "$MODE" == "copy" && -L "$dest" ]]; then
+    local target
+    target="$(readlink -f "$dest" 2>/dev/null || readlink "$dest")"
+    if [[ "$target" == "$REPO_REAL/config/plugins/margin" ]]; then
+      rm -f "$dest"
+      remove_from_manifest "$dest"
+      echo "  [MIGRATE] Switched margin from symlink to copy"
+    fi
+  fi
+
+  deploy_entry "$src" "$dest"
+}
+
+deploy_pi_setup() {
+  if pi_setup_configured; then
+    printf '  %b[KEEP]%b    gravityzilla Pi package already configured in ~/.pi/agent/settings.json\n' "$C_CYAN" "$C_RST"
+  elif command -v pi >/dev/null 2>&1; then
+    printf '  %b[PI]%b      Running: pi install %s\n' "$C_CYAN" "$C_RST" "$REPO_REAL"
+    if pi install "$REPO_REAL"; then
+      printf '  %b[PASS]%b    Installed gravityzilla Pi package via pi\n' "$C_GREEN" "$C_RST"
+    else
+      printf '  %b[WARN]%b    pi install failed; run manually: pi install %s\n' "$C_YELLOW" "$C_RST" "$REPO_REAL"
+    fi
+  else
+    printf '  %b[NOTICE]%b  pi CLI not found. Install @earendil-works/pi-coding-agent first, then run:\n' "$C_YELLOW" "$C_RST"
+    printf '            pi install %s  # or: pi install git:github.com/segfawlt/gravityzilla\n' "$REPO_REAL"
+  fi
+
+  if command -v tmux >/dev/null 2>&1; then
+    printf '  %b[TIP]%b     tmux detected: add '\''set -g extended-keys on'\'' and '\''set -g extended-keys-format csi-u'\'' to ~/.tmux.conf for Alt+* shortcuts.\n' "$C_DIM" "$C_RST"
+  fi
 }
 
 download_latest_rtk() {
@@ -1365,7 +1414,6 @@ download_latest_rtk() {
 render_settings_json() {
   local src="$SCRIPT_DIR/templates/settings.json.template"
   local dest="$HOME/.gemini/antigravity-cli/settings.json"
-  local include_statusline="${COMP_SELECTED[watchdog]}"
 
   if [[ -f "$dest" && "$FORCE" == false ]]; then
     echo "  [KEEP]    ~/.gemini/antigravity-cli/settings.json (preserving existing)"
@@ -1381,16 +1429,15 @@ render_settings_json() {
   fi
 
   mkdir -p "$(dirname "$dest")"
-  python3 - "$src" "$dest" "$HOME" "$include_statusline" <<'PY'
+  python3 - "$src" "$dest" "$HOME" <<'PY'
 import json, pathlib, sys
-src, dest, home, with_sl = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
+src, dest, home = sys.argv[1], sys.argv[2], sys.argv[3]
 raw = pathlib.Path(src).read_text(encoding="utf-8").replace("{{HOME}}", home)
 data = json.loads(raw)
-if not with_sl:
-    data.pop("statusLine", None)
+data.pop("statusLine", None)
 pathlib.Path(dest).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
-  echo "  [INIT]    ~/.gemini/antigravity-cli/settings.json (HOME=$HOME, statusLine=$include_statusline)"
+  echo "  [INIT]    ~/.gemini/antigravity-cli/settings.json (HOME=$HOME)"
 }
 
 # ------------------------------------------------------------------------------
@@ -1438,7 +1485,7 @@ if [[ "$INTERACTIVE" == "yes" ]]; then
   run_interactive_menu
 fi
 
-printf '%b==> Starting gravityzilla Linux setup (Mode: %s, Force: %s)...%b\n' "$C_BCYAN" "$MODE" "$FORCE" "$C_RST"
+printf '%b==> Starting gravityzilla headless CLI/ACP setup (Mode: %s, Force: %s)...%b\n' "$C_BCYAN" "$MODE" "$FORCE" "$C_RST"
 
 # 1. System prerequisite checks
 printf '%b==> Verifying system requirements...%b\n' "$C_CYAN" "$C_RST"
@@ -1462,13 +1509,13 @@ else
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-  printf '  %b[WARN]%b    node not found (Margin, agy-desktop-patch, and UI skills require Node.js >= 22.13).\n' "$C_YELLOW" "$C_RST"
+  printf '  %b[WARN]%b    node not found (Margin MCP and workers require Node.js >= 22.13).\n' "$C_YELLOW" "$C_RST"
 else
   NODE_VER=$(node -v 2>/dev/null || echo "v0.0.0")
   NODE_MAJ=$(node -e "const v=process.versions.node.split('.').map(Number); console.log(v[0])" 2>/dev/null || echo 0)
   NODE_MIN=$(node -e "const v=process.versions.node.split('.').map(Number); console.log(v[1])" 2>/dev/null || echo 0)
   if [[ "$NODE_MAJ" -lt 22 ]] || { [[ "$NODE_MAJ" -eq 22 ]] && [[ "$NODE_MIN" -lt 13 ]]; }; then
-    printf '  %b[WARN]%b    Node.js %s (< v22.13); Margin memory.db queries degrade gracefully.\n' "$C_YELLOW" "$C_RST" "$NODE_VER"
+    printf '  %b[WARN]%b    Node.js %s (< v22.13); Margin requires Node.js >= 22.13.\n' "$C_YELLOW" "$C_RST" "$NODE_VER"
   else
     printf '  %b[PASS]%b    Node.js %s\n' "$C_GREEN" "$C_RST" "$NODE_VER"
   fi
@@ -1479,10 +1526,18 @@ mkdir -p "$HOME/.local/bin" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cl
 ensure_real_plugins_dir
 ensure_real_skills_dir
 
-# Remove obsolete legacy components
+# Remove obsolete legacy & retired Desktop components
 rm -rf "$HOME/.gemini/config/plugins/ledger" "$HOME/.local/bin/agy-ledger" "$HOME/.agents/ledger" \
        "$HOME/.gemini/config/plugins/advisor" "$HOME/.gemini/config/agents/advisor-core.md" \
-       "$HOME/.local/bin/agy-advisor" "$HOME/.agents/advisor"
+       "$HOME/.local/bin/agy-advisor" "$HOME/.agents/advisor" \
+       "$MANIFEST_DIR/desktop-patch"
+for retired_bin in "$HOME/.local/bin/agy-desktop-patch" "$HOME/.local/bin/agy-statusline"; do
+  remove_target_if_managed "$retired_bin"
+  if [[ -f "$retired_bin" ]] && grep -q "gravityzilla/desktop-patch/patch.mjs" "$retired_bin" 2>/dev/null; then
+    rm -f "$retired_bin"
+    remove_from_manifest "$retired_bin"
+  fi
+done
 if [[ -L "$HOME/.gemini/config/agents" && ! -e "$HOME/.gemini/config/agents" ]]; then
   rm -f "$HOME/.gemini/config/agents"
 fi
@@ -1498,7 +1553,7 @@ printf '%b==> Deploying selected components...%b\n' "$C_CYAN" "$C_RST"
 if [[ "${COMP_SELECTED[rules]}" == true ]]; then
   printf '%b-- [rules]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[rules]}" "$C_RST"
   deploy_entry "$SCRIPT_DIR/config/GEMINI.md" "$HOME/.gemini/config/GEMINI.md"
-  deploy_entry "$SCRIPT_DIR/config/mcp_config.json" "$HOME/.gemini/config/mcp_config.json"
+  deploy_template "$SCRIPT_DIR/config/mcp_config.json" "$HOME/.gemini/config/mcp_config.json" "~/.gemini/config/mcp_config.json" "0600"
   deploy_template "$SCRIPT_DIR/config/config.json" "$HOME/.gemini/config/config.json" "~/.gemini/config/config.json"
   render_settings_json
 fi
@@ -1520,7 +1575,7 @@ fi
 
 if [[ "${COMP_SELECTED[margin]}" == true ]]; then
   printf '%b-- [margin]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[margin]}" "$C_RST"
-  deploy_entry "$SCRIPT_DIR/config/plugins/margin" "$HOME/.gemini/config/plugins/margin"
+  deploy_margin
 fi
 
 if [[ "${COMP_SELECTED[diagnostics]}" == true ]]; then
@@ -1546,7 +1601,6 @@ if [[ "${COMP_SELECTED[watchdog]}" == true ]]; then
   printf '%b-- [watchdog]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[watchdog]}" "$C_RST"
   mkdir -p "$HOME/.agents/watchdog"
   deploy_entry "$SCRIPT_DIR/bin/agy-watch" "$HOME/.local/bin/agy-watch" "true"
-  deploy_entry "$SCRIPT_DIR/bin/agy-statusline" "$HOME/.local/bin/agy-statusline" "true"
   deploy_entry "$SCRIPT_DIR/config/plugins/watchdog" "$HOME/.gemini/config/plugins/watchdog"
 fi
 
@@ -1583,18 +1637,14 @@ if [[ "${COMP_SELECTED[playwright]}" == true ]]; then
   deploy_entry "$SCRIPT_DIR/config/plugins/playwright" "$HOME/.gemini/config/plugins/playwright"
 fi
 
-if [[ "${COMP_SELECTED[desktop-patch]}" == true ]]; then
-  printf '%b-- [desktop-patch]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[desktop-patch]}" "$C_RST"
-  if [[ "$MODE" == "copy" ]]; then
-    deploy_desktop_patch_copy
-  else
-    deploy_entry "$SCRIPT_DIR/bin/agy-desktop-patch" "$HOME/.local/bin/agy-desktop-patch" "true"
-  fi
+if [[ "${COMP_SELECTED[pi-setup]}" == true ]]; then
+  printf '%b-- [pi-setup]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[pi-setup]}" "$C_RST"
+  deploy_pi_setup
 fi
 
 # 4. Syntax verification of deployed artifacts
 printf '%b==> Verifying deployed scripts...%b\n' "$C_CYAN" "$C_RST"
-for py_bin in agy-compound agy-diagnostics agy-stats agy-statusline agy-watch agent-memory; do
+for py_bin in agy-compound agy-diagnostics agy-stats agy-watch agent-memory; do
   if [[ -f "$HOME/.local/bin/$py_bin" ]]; then
     python3 -m py_compile "$HOME/.local/bin/$py_bin" >/dev/null 2>&1 && \
       printf '  %b[PASS]%b    %s syntax OK\n' "$C_GREEN" "$C_RST" "$py_bin" || \
@@ -1608,20 +1658,6 @@ if [[ -f "$HOME/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py" ]]; then
     printf '  %b[WARN]%b    rtk-safe-hook.py syntax warning\n' "$C_YELLOW" "$C_RST"
 fi
 
-if command -v node >/dev/null 2>&1; then
-  DP_SCRIPT=""
-  if [[ -f "$MANIFEST_DIR/desktop-patch/patch.mjs" ]]; then
-    DP_SCRIPT="$MANIFEST_DIR/desktop-patch/patch.mjs"
-  elif [[ -f "$HOME/.local/bin/agy-desktop-patch" ]]; then
-    DP_SCRIPT="$HOME/.local/bin/agy-desktop-patch"
-  fi
-  if [[ -n "$DP_SCRIPT" ]]; then
-    node --check "$DP_SCRIPT" >/dev/null 2>&1 && \
-      printf '  %b[PASS]%b    agy-desktop-patch syntax OK\n' "$C_GREEN" "$C_RST" || \
-      printf '  %b[WARN]%b    agy-desktop-patch syntax warning\n' "$C_YELLOW" "$C_RST"
-  fi
-fi
-
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) printf '  %b[PASS]%b    ~/.local/bin is in PATH\n' "$C_GREEN" "$C_RST" ;;
   *) printf '  %b[NOTICE]%b  ~/.local/bin is not in PATH (add manually to your shell if desired; installer never edits shell rc files)\n' "$C_YELLOW" "$C_RST" ;;
@@ -1629,6 +1665,9 @@ esac
 
 echo ""
 printf '%b==> gravityzilla setup completed (Mode: %s)%b\n' "$C_BGREEN" "$MODE" "$C_RST"
+if [[ "${COMP_SELECTED[pi-setup]}" != true ]]; then
+  printf '    %bOptional Pi TUI + agy acp package:%b pi install %s\n' "$C_DIM" "$C_RST" "$REPO_REAL"
+fi
 if [[ "$SKIP_COUNT" -gt 0 ]]; then
   printf '    %bPreserved %d existing target(s); re-run with --force to back up and replace.%b\n' "$C_YELLOW" "$SKIP_COUNT" "$C_RST"
 fi

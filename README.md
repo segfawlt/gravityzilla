@@ -1,88 +1,95 @@
 # gravityzilla
 
-Antigravity setup with comfortable in mind. Supports both Antigravity Desktop and CLI. 
-Inspired by [claudzilla](https://github.com/HT0710/claudzilla)
+Unified headless **Antigravity (`agy`) CLI/ACP harness** and **Pi (`pi`) ACP + TUI package** in a single repository.
+Inspired by [claudzilla](https://github.com/HT0710/claudzilla).
 
-> **Alpha:** Expect rough edges — this is personal tooling, not a polished release. Tested on Linux; Windows is unsupported.
+> **Alpha:** Expect rough edges — personal Linux tooling (`x86_64`, `aarch64`) for the `agy` harness; the `pi/` package targets cross-platform Node `>= 22.23.5` and `@earendil-works/pi-coding-agent >= 1.10.0`.
+
+---
 
 ## Install
 
-Best way to install is to let your AI agent handle it:
+### Option A — Full setup (`agy` harness + optional Pi package)
 
-```text
-Clone https://github.com/segfawlt/gravityzilla.git to ~/gravityzilla, inspect available components with ./install.sh --list --json, install what fits this machine, and verify with ./install.sh --status --json.
-```
-
-Or run interactively yourself:
+Clone once and run the interactive installer (checklist toggles `agy` plugins, RTK download, and `pi-setup`):
 
 ```bash
-git clone https://github.com/segfawlt/gravityzilla.git ~/gravityzilla && ~/gravityzilla/install.sh
+git clone https://github.com/segfawlt/gravityzilla.git ~/Projects/gravityzilla && ~/Projects/gravityzilla/install.sh
 ```
 
-See [docs/INSTALL.md](./docs/INSTALL.md) for flags, target paths, RTK detection, Desktop patches, and manual steps.
+Or deploy non-interactively (core `agy` harness first, then Pi package):
+
+```bash
+~/Projects/gravityzilla/install.sh --yes
+pi install ~/Projects/gravityzilla
+```
+
+### Option B — Pi package only (portable standalone)
+
+If you only want the `agy acp` bridge, sidebars, session multiplexer, and TUI extensions on any machine with `pi` (`@earendil-works/pi-coding-agent`) and `agy`:
+
+```bash
+pi install git:github.com/segfawlt/gravityzilla
+```
+
+Inside `tmux`, enable CSI-u extended keys in `~/.tmux.conf` so `Alt+*` shortcuts work:
+
+```tmux
+set -g extended-keys on
+set -g extended-keys-format csi-u
+```
+
+Full flags, target paths, RTK detection, and manual steps: [docs/INSTALL.md](./docs/INSTALL.md).
 
 ---
 
-## Margin Overview Sidebar
+## Repository Layout
 
-<img src="docs/assets/margin-overview.jpg" alt="Margin Overview Sidebar" align="right" width="320" />
-
-- **Session & Topic:** Background summary of your current task and collapsible topic history (`show all`).
-- **Ask & Take:** `Ask` echoes your request; `Take` shows the agent's pre-work stance (`✓ clear`, `! check first`, `✗ data loss`, `? needs repro`).
-- **Plan & Subagents:** Live `update_steps` checklist with nested subagent and swarm trees.
-- **Result & Used:** Turn outcome triage (`✓ clear`, `? needs input`, `! caveats`, `✗ blocked`) and a `Used` drawer for touched files.
-- **Live HUD Footer:** 1-second context gauge (`ctx`), step count, and Watchdog timer.
-
-<br clear="all" />
-
----
-
-## Desktop Patches (`agy-desktop-patch`)
-
-<img src="docs/assets/model-picker.png" alt="Model Picker Search" align="right" width="320" />
-
-- **Model Picker Search:** Live search input inside model selector (`Ctrl+N`/`Ctrl+P` + typeahead).
-- **Model Display List:** Hide unused models under **Settings → Models & Usage** (persisted across restarts).
-
-<br clear="all" />
-
-| Patch | Effect |
-| :--- | :--- |
-| `model-search` | Live model picker search and visibility toggles |
-| `top-bar` | Hide Desktop hub top bar (`.agy-shell > div.shrink-0`) for vertical space |
-| `overview` | Pin and auto-open Margin **Overview** once per conversation |
-
-See [Desktop Patches](./docs/INSTALL.md#desktop-patches) for `status` / `check` / `apply` / `restore` commands.
-
----
-
-## CLI Status Line (`agy-statusline`)
-
-![CLI Custom Status Line](docs/assets/statusline.png)
-
-| Segment | Shows |
-| :--- | :--- |
-| **Git & Worktrees** | Branch, dirty state, active worktrees |
-| **Context (`ctx:`)** | Post-`CHECKPOINT` reverse transcript scan with model limits (`<15 ms`) |
-| **Live Telemetry** | Unfixed diagnostics errors, Watchdog steps/tools, toggleable MCP state |
+```text
+gravityzilla/
+├── package.json                 # Root Pi package manifest (@segfawlt/gravityzilla)
+├── install.sh                   # Interactive/CLI installer for agy harness + optional pi-setup
+├── config/
+│   ├── GEMINI.md                # Global agent rules & git/verification contract
+│   ├── mcp_config.json          # Base MCP config
+│   └── plugins/                 # Headless agy plugins: margin, memory, watchdog, diagnostics, rtk, stats, playwright
+├── bin/                         # agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
+├── .agents/skills/              # Shared engineering, learnings, worktree, and UI skills
+├── config-extra/                # rtk and agy-stats config templates
+├── templates/                   # agy CLI settings.json template
+└── pi/
+    ├── pi-antigravity-cli-acp/  # Forked ACP bridge to `agy acp` (lazy connect, 5m idle disconnect, compact tools)
+    ├── themes/dms-matugen.json  # Bundled fallback TUI theme
+    ├── scripts/                 # Hermetic extension test runner + clean-room package smoke tests
+    └── extensions/
+        ├── _shared/             # Core Platform Layer: ACP bridge, split dock, footer slots, config/keymap, bins, models, shared brain worker
+        ├── session-mux/         # Tmux-backed session multiplexer + left opened-sessions sidebar
+        ├── margin-overview/     # Right-side Overview sidebar + live quota HUD
+        ├── btw-chat/            # Read-only side chat over headless `agy`
+        ├── model-effort/        # Unified model & thinking-level picker with visibility filters
+        ├── agy-helpers/         # /swarm, /boost, /teamwork aliases, auto-compact, lazy --agy-mode
+        ├── details-dropdown/    # Collapsible <details> markdown blocks
+        ├── dms-theme/           # Optional live DMS Matugen / Ghostty color sync
+        ├── gemini-web/          # Optional local geminiweb2api proxy provider
+        └── shared-memory.ts     # Async memory hook (auto-skips on ACP where agy handles memory)
+```
 
 ---
 
-## Core Features
+## Layer 1 — Headless `agy` Harness
 
 | Feature | Tool / Path | What it does |
 | :--- | :--- | :--- |
+| **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `caveman lite` style, Git hygiene, safe `settings.json` template |
+| **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
 | **Memory** | `agent-memory` | 2-stage memory under `~/.agents/memories/` (`memory.db` FTS5 + `~280`-token `SessionStart`) |
 | **Watchdog** | `agy-watch` | Loop circuit-breaker (`>=3` identical calls), `ABAB` oscillation, error thrash, hang cleanup |
-| **Stats** | `agy-stats` | Zero-LLM `/stats` slash commands (`5h`, `today`, `days`, `quota`) + web dashboard (`:3872`) |
 | **RTK** | `rtk-safe-hook.py` | Reuses or downloads latest `rtk-ai/rtk` + Git/Shell safety gate (blocks `.env`, bad worktrees) |
-| **Playwright** | `config/plugins/playwright/` | On-demand browser audit MCP (disabled by default) |
-| **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `ultracave` style, Git hygiene, safe `settings.json` template |
+| **Stats** *(opt-in)* | `agy-stats` | Zero-LLM `/stats` slash commands (`5h`, `today`, `days`, `quota`) + web dashboard (`:3872`) |
+| **Playwright** *(opt-in)* | `config/plugins/playwright/` | On-demand browser audit MCP (disabled by default) |
 
----
-
-## Skills
+### Skills
 
 | Group | Skills | Purpose |
 | :--- | :--- | :--- |
@@ -94,11 +101,43 @@ See [Desktop Patches](./docs/INSTALL.md#desktop-patches) for `status` / `check` 
 
 ---
 
-## Requirements
+## Layer 2 — Pi Package (`pi/`)
 
-| Platform | Support | Core dependencies |
+| Extension / Module | Role | Default Shortcuts / Commands |
 | :--- | :--- | :--- |
-| **Linux** | Full (`x86_64`, `aarch64`) | Python `>= 3.11`, Node.js `>= 22.13`, `git`, `curl`, `agy` |
-| **Windows** | Portable subset ([install.ps1](./install.ps1)) | Python `>= 3.11`, Node.js `>= 22.13`, `agy` (`rules`, `skills`, `margin`, `diagnostics`, `stats`, `playwright`) |
+| `pi-antigravity-cli-acp` | Bridges Pi to `agy acp` with lazy startup, idle disconnect, and compact tool rendering | `/agy`, `--agy-mode`, `--agy-agent` |
+| `_shared/` | Typed ACP state bridge, left/right split dock, composable footer, `pi-agy.json` config/keymap, deterministic `agy-brain` reader, shared worker | — |
+| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive | `Alt+S` switcher, `Alt+J` sidebar, `Alt+H` hide, `/sessions` |
+| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) | `Alt+K` toggle, `Alt+L` focus, `/margin` |
+| `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
+| `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+N`, `/models`, `/effort` |
+| `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
+| `details-dropdown` | Collapsible `<details>` blocks in chat output | `/details` |
+| `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty (falls back to bundled `pi/themes/dms-matugen.json`) | — |
+| `gemini-web` | Provider integration for a local `geminiweb2api` server | `/gemini-web-config` |
+| `shared-memory.ts` | Async memory context + `/memory` for direct Pi providers (no-op on ACP where `agy` handles memory) | `/memory` |
 
-Full optional tools and installer reference: [docs/INSTALL.md](./docs/INSTALL.md).
+---
+
+## Requirements & Verification
+
+- **Node.js:** `>= 22.23.5`
+- **Python:** `>= 3.11` (for `agy` hooks and diagnostics)
+- **Tools:** `git`, `curl`, `agy`, optional `@earendil-works/pi-coding-agent >= 1.10.0`, `tmux >= 3.2`, `sqlite3`
+
+Run the full verification suite from repo root:
+
+```bash
+# Pi ACP bridge + all 10 extension suites + clean-room package smoke test
+npm run check
+npm test
+npm run test:package
+
+# Headless agy harness checks & unit suites
+bash -n install.sh
+./install.sh --status --json
+node --test config/plugins/margin/tests/margin.test.mjs
+python3 -m unittest discover -s config/plugins/diagnostics/tests -v
+python3 -m unittest discover -s config/plugins/memory/tests -v
+python3 -m unittest discover -s config/plugins/watchdog/tests -v
+```
