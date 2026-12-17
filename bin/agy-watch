@@ -94,6 +94,7 @@ EVENTS_FILE = WATCHDOG_HOME / "events.jsonl"
 EVENTS_LOCK = WATCHDOG_HOME / ".events.lock"
 LOG_FILE = WATCHDOG_HOME / "watchdog.log"
 WATCHER_LOCK = WATCHDOG_HOME / "watcher.lock"
+RECENT_EDITS_FILE = WATCHDOG_HOME / "recent_edits.json"
 
 MAX_EVENTS_BYTES = 1_048_576
 MAX_LOG_BYTES = 524_288
@@ -212,6 +213,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "search_guards_warned": 0,
     "thrash_pivots": 0,
     "hangs_bounced": 0,
+    "verify_bounces": 0,
     "late_hangs_killed": 0,
 }
 
@@ -341,6 +343,9 @@ def default_session(cid: str) -> dict[str, Any]:
         "last_step": None,
         "pending_guidance": [],
         "stop_bounced_tasks": [],
+        "dirty_code_files": [],
+        "done_claim_bounced": False,
+        "collision_warned_files": [],
         "last_alert": None,
         "updated_at": 0.0,
     }
@@ -952,6 +957,34 @@ def is_broad_repo_search(cmd: str, cwd: str = "") -> bool:
                     paths = pos if saw_pat_flag else pos[1:]
                 if not paths or not all(_is_single_file_target(p, git_dir) for p in paths):
                     return True
+            elif i < len(rest) and rest[i] == "ls-files":
+                ls_rest = rest[i + 1 :]
+                paths, _ = _consume_flag_args(ls_rest, {"--exclude", "-x", "--exclude-from", "-X", "--exclude-per-directory"})
+                if not paths or not all(_is_single_file_target(p, git_dir) for p in paths):
+                    return True
+            continue
+
+        if verb == "tree":
+            pos, _ = _consume_flag_args(rest, {"-L", "-P", "-I", "-o", "--charset", "--filelimit", "--sort"})
+            if not pos or not all(_is_single_file_target(p, cur_dir) for p in pos):
+                return True
+            continue
+
+        if verb == "ls":
+            has_rec = any(
+                t in {"-R", "--recursive"} or (t.startswith("-") and not t.startswith("--") and "R" in t[1:])
+                for t in rest
+            )
+            if has_rec:
+                pos, _ = _consume_flag_args(rest, {"-w", "--width", "-T", "--tabsize", "--color", "--time-style", "--ignore", "-I"})
+                if not pos or not all(_is_single_file_target(p, cur_dir) for p in pos):
+                    return True
+            continue
+
+        if verb in {"cat", "head", "tail"}:
+            pos, _ = _consume_flag_args(rest, {"-n", "--lines", "-c", "--bytes"})
+            if any(any(ch in p for ch in "*?[]{}") for p in pos) or len(pos) >= 4:
+                return True
             continue
 
         if verb == "find":
@@ -971,6 +1004,290 @@ def is_broad_repo_search(cmd: str, cwd: str = "") -> bool:
             if not paths or not all(_is_single_file_target(p, cur_dir) for p in paths):
                 return True
             continue
+    return False
+
+
+SCOUT_SUBAGENT_TYPES = frozenset({"research", "atlas", "reviewer", "spec-checker"})
+NATIVE_SEARCH_TOOLS = frozenset({"grep_search", "find_by_name", "Grep", "Glob"})
+_NON_CODE_EXTS = frozenset(
+    {".md", ".markdown", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".pdf", ".lock"}
+)
+_VERIFY_CMD_RUNNERS = frozenset(
+    {
+        "pytest",
+        "vitest",
+        "jest",
+        "mocha",
+        "ava",
+        "tsc",
+        "biome",
+        "ruff",
+        "eslint",
+        "flake8",
+        "mypy",
+        "pyright",
+        "shellcheck",
+        "gofmt",
+        "golangci-lint",
+        "install.sh",
+    }
+)
+
+
+def is_broad_native_search(tname: str, targs: dict[str, Any], cwd: str = "") -> bool:
+    """Return True when a native grep/find tool scans across directories rather than a single file."""
+    if tname not in NATIVE_SEARCH_TOOLS or not isinstance(targs, dict):
+        return False
+    target = ""
+    for key in ("SearchPath", "SearchDirectory", "DirectoryPath", "Path", "path", "dir"):
+        val = str(targs.get(key) or "").strip()
+        if val:
+            target = val
+            break
+    if tname in {"find_by_name", "Glob"}:
+        return not (target and _is_single_file_target(target, cwd))
+    if not target:
+        return True
+    return not _is_single_file_target(target, cwd)
+
+
+def _is_verifiable_code_path(fpath: Path) -> bool:
+    if fpath.suffix.lower() in _NON_CODE_EXTS:
+        return False
+    if fpath.name in {"LICENSE", "CHANGELOG", "AUTHORS", ".gitignore", "exclude"}:
+        return False
+    posix = fpath.as_posix()
+    if any(seg in posix for seg in ("/docs/plans/", "/docs/superpowers/", "/.git/", "/.system_generated/")):
+        return False
+    return True
+
+
+def _is_verification_shell_command(cmd: str) -> bool:
+    stripped = RTK_PREFIX_RE.sub("", (cmd or "").strip())
+    if not stripped:
+        return False
+    for raw_seg, masked_seg in _split_unquoted_command_segments(stripped):
+        tokens, _ = _tokenize_segment(raw_seg, masked_seg)
+        if not tokens:
+            continue
+        verb = Path(tokens[0]).name.lower()
+        rest = tokens[1:]
+        if verb in _VERIFY_CMD_RUNNERS:
+            return True
+        if verb in {"bash", "sh", "zsh"} and "-n" in rest:
+            return True
+        if verb.startswith("python") and any(t in {"unittest", "pytest", "py_compile", "mypy", "ruff"} for t in rest):
+            return True
+        if verb == "node" and any(t in {"--test", "--check"} or t.endswith((".test.mjs", ".test.js", ".test.ts")) for t in rest):
+            return True
+        if verb in {"npm", "pnpm", "yarn", "bun"} and any(
+            t in {"test", "check", "typecheck", "lint", "verify", "build", "pack:check"} or t.startswith("test:")
+            for t in rest
+        ):
+            return True
+        if verb in {"cargo", "go"} and any(t in {"test", "check", "clippy", "vet", "build"} for t in rest):
+            return True
+        if verb in {"uv", "poetry"} and "run" in rest:
+            return True
+        if verb == "make" and (not rest or any(t in {"test", "check", "lint", "verify"} for t in rest)):
+            return True
+    return False
+
+
+def _did_post_tool_command_fail(payload: dict[str, Any]) -> bool:
+    if str(payload.get("error") or "").strip():
+        return True
+    rc = payload.get("exitCode")
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+        return True
+    resp = payload.get("toolResponse") or payload.get("output") or ""
+    resp_txt = json.dumps(resp) if isinstance(resp, dict) else str(resp)
+    m = CMD_EXIT_CODE_RE.search(resp_txt)
+    if m:
+        with contextlib.suppress(ValueError):
+            return int(m.group(1)) != 0
+    return False
+
+
+def _maybe_auto_exclude_local_plan_dir(fpath: Path) -> None:
+    """Ensure untracked local docs/plans/ or docs/superpowers/ is listed in .git/info/exclude."""
+    posix = fpath.as_posix()
+    if "docs/plans" not in posix and "docs/superpowers" not in posix:
+        return
+    parent_dir = str(fpath.parent if fpath.parent.is_dir() else Path.cwd())
+    ok_top, top_out = _run_git_readonly(parent_dir, "rev-parse", "--show-toplevel")
+    if not ok_top or not top_out.strip():
+        return
+    toplevel = Path(top_out.strip())
+    try:
+        rel = fpath.resolve().relative_to(toplevel.resolve())
+    except Exception:
+        return
+    if len(rel.parts) < 2 or rel.parts[0] != "docs" or rel.parts[1] not in {"plans", "superpowers"}:
+        return
+    plan_rel = f"docs/{rel.parts[1]}"
+    ok_ls, ls_out = _run_git_readonly(str(toplevel), "ls-files", "--", plan_rel)
+    if not ok_ls or ls_out.strip():
+        return
+    ok_ex, ex_out = _run_git_readonly(str(toplevel), "rev-parse", "--git-path", "info/exclude")
+    if not ok_ex or not ex_out.strip():
+        return
+    ex_path = Path(ex_out.strip())
+    if not ex_path.is_absolute():
+        ex_path = toplevel / ex_path
+    entry = f"{plan_rel}/"
+    try:
+        ex_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_text = ex_path.read_text(encoding="utf-8") if ex_path.is_file() else ""
+        existing_lines = {ln.strip() for ln in existing_text.splitlines()}
+        if entry in existing_lines or plan_rel in existing_lines or f"/{entry}" in existing_lines:
+            return
+        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+        with ex_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}{entry}\n")
+    except OSError:
+        pass
+
+
+def _record_and_check_edit_collision(
+    cid: str,
+    sess: dict[str, Any],
+    fpath: Path,
+    now: float,
+    ttl_sec: float = 1800.0,
+) -> str:
+    """Track edited realpaths across sessions and return a 1-line warning on independent concurrent edits."""
+    try:
+        real_key = str(fpath.resolve())
+    except OSError:
+        return ""
+    my_parent = str(sess.get("parent_cid") or "")
+    warn_msg = ""
+    with file_lock(STATE_LOCK):
+        records: dict[str, Any] = {}
+        if RECENT_EDITS_FILE.is_file():
+            with contextlib.suppress(Exception):
+                loaded = json.loads(RECENT_EDITS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    records = loaded
+        cutoff = now - ttl_sec
+        records = {
+            k: v
+            for k, v in records.items()
+            if isinstance(v, dict) and float(v.get("ts") or 0.0) >= cutoff
+        }
+        prev = records.get(real_key)
+        if isinstance(prev, dict):
+            other_cid = str(prev.get("cid") or "")
+            other_parent = str(prev.get("parent_cid") or "")
+            same_family = (
+                not other_cid
+                or other_cid == cid
+                or (my_parent and other_cid == my_parent)
+                or (other_parent and other_parent == cid)
+                or (my_parent and other_parent == my_parent)
+            )
+            if not same_family:
+                warned = list(sess.get("collision_warned_files") or [])
+                if real_key not in warned:
+                    warned.append(real_key)
+                    sess["collision_warned_files"] = warned[-20:]
+                    age_min = max(1, int(round((now - float(prev.get("ts") or now)) / 60.0)))
+                    warn_msg = (
+                        f"Cross-session edit notice: `{fpath.name}` was also modified by session "
+                        f"`{other_cid[:8]}` ~{age_min}m ago. Check `git --no-optional-locks diff` before overwriting."
+                    )
+        records[real_key] = {"cid": cid, "parent_cid": my_parent, "ts": now}
+        atomic_write_json(RECENT_EDITS_FILE, records)
+    return warn_msg
+
+
+def _read_low_quota_bursar_hint(now: float, threshold: float = 0.25) -> str:
+    """Read local cached quota_cache.json (<30m old) and return a 1-line Bursar budget warning if <25%."""
+    for ddir in _data_dirs():
+        qpath = ddir / "cache" / "quota_cache.json"
+        if not qpath.is_file():
+            continue
+        try:
+            cached = json.loads(qpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(cached, dict):
+            continue
+        ts = float(cached.get("timestamp") or 0.0)
+        if ts <= 0.0 or (now - ts) > 1800.0:
+            continue
+        groups = cached.get("groups")
+        if not isinstance(groups, list):
+            continue
+        lowest: tuple[float, str, str] | None = None
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gname = str(g.get("name") or g.get("groupName") or "Quota").strip()
+            short = "Gemini" if "gemini" in gname.lower() else ("Claude" if "claude" in gname.lower() else gname[:12])
+            buckets = g.get("buckets") if isinstance(g.get("buckets"), list) else [g]
+            for b in buckets:
+                if not isinstance(b, dict):
+                    continue
+                raw_frac = b.get("remaining_fraction")
+                if raw_frac is None:
+                    raw_frac = b.get("remainingFraction")
+                if not isinstance(raw_frac, (int, float)) or isinstance(raw_frac, bool):
+                    continue
+                frac = float(raw_frac)
+                rt = str(b.get("reset_time") or b.get("resetTime") or "").strip()
+                if rt:
+                    rst_epoch = _parse_iso_epoch(rt)
+                    if rst_epoch > 0.0 and rst_epoch <= now:
+                        continue
+                if 0.0 <= frac < threshold:
+                    win = str(b.get("window") or b.get("windowLabel") or "pool").strip()
+                    if lowest is None or frac < lowest[0]:
+                        lowest = (frac, short, win)
+        if lowest is not None:
+            pct = int(round(lowest[0] * 100))
+            return (
+                f"Quota budget low ({lowest[1]} {lowest[2]}: {pct}% remaining): "
+                "avoid unapproved multi-worker fan-out or Carbon/Opus runs; prefer lean Flash scouts (`atlas`/`taster`) or pause with a Decision table."
+            )
+    return ""
+
+
+def _latest_planner_reply_asks_user(cid: str, payload: dict[str, Any] | None = None) -> bool:
+    """Return True if the latest PLANNER_RESPONSE in transcript paused on a Decision or direct question."""
+    tpath = resolve_transcript_path(cid, payload)
+    if tpath is None or not tpath.is_file():
+        return False
+    try:
+        size = tpath.stat().st_size
+        with tpath.open("rb") as fh:
+            if size > 16384:
+                fh.seek(size - 16384)
+                fh.readline()
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return False
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        etype = str(d.get("type") or "")
+        if etype == "USER_INPUT":
+            return False
+        if etype == "PLANNER_RESPONSE":
+            txt = str(d.get("response") or d.get("content") or "").strip()
+            if not txt:
+                return False
+            if any(tok in txt for tok in ("Decision ", "**Recommend:", "**Next:**", "**Picks:**")):
+                return True
+            last_ln = txt.splitlines()[-1].strip()
+            return last_ln.endswith("?")
     return False
 
 
@@ -1701,12 +2018,15 @@ def _read_hook_payload() -> dict[str, Any]:
 
 def _is_subagent_turn(cid: str, sess: dict[str, Any], payload: dict[str, Any], user_in: str) -> bool:
     """Return True when the hook fired inside a CLI or Desktop subagent / internal worker session."""
+    p_from_payload = sanitize_cid(str(payload.get("parentConversationId") or ""))
+    if p_from_payload and p_from_payload != cid and not sess.get("parent_cid"):
+        sess["parent_cid"] = p_from_payload
     if sess.get("is_subagent") is True:
         return True
     detected = False
     if sess.get("parent_cid") or sess.get("role"):
         detected = True
-    elif payload.get("parentConversationId") or payload.get("isSubagent"):
+    elif p_from_payload or payload.get("isSubagent"):
         detected = True
     elif user_in.lstrip().startswith("[AGY_INTERNAL_WORKER]"):
         detected = True
@@ -1716,7 +2036,11 @@ def _is_subagent_turn(cid: str, sess: dict[str, Any], payload: dict[str, Any], u
             brain_root = ddir / "brain"
             if brain_root.is_dir():
                 with contextlib.suppress(OSError):
-                    if any(brain_root.glob(f"*/.system_generated/subagents/{cid}.json")):
+                    matches = list(brain_root.glob(f"*/.system_generated/subagents/{cid}.json"))
+                    if matches:
+                        p_cand = sanitize_cid(matches[0].parents[2].name)
+                        if p_cand and p_cand != cid and not sess.get("parent_cid"):
+                            sess["parent_cid"] = p_cand
                         detected = True
                         break
 
@@ -2099,7 +2423,14 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                 sess["recent_calls"] = []
                 sess["file_hashes"] = {}
                 sess["stop_bounced_tasks"] = []
+                sess["dirty_code_files"] = []
+                sess["done_claim_bounced"] = False
+                sess["collision_warned_files"] = []
                 sess["last_alert"] = None
+                if not is_sub and os.environ.get("AGY_WATCHDOG_NO_QUOTA_HINT") != "1":
+                    q_hint = _read_low_quota_bursar_hint(now)
+                    if q_hint:
+                        inject_msgs.append(q_hint)
                 sync_transcript_errors(sess, cid, payload, advance_only=True)
             else:
                 sess["turn_step_count"] = max(int(sess.get("turn_step_count") or 0) + 1, t_turn_steps + 1)
@@ -2845,7 +3176,7 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
             proj = str(sess.get("project") or "")
             target = summarize_tool_target(tname, targs, cwd)
             is_sub = _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or ""))
-            if tname == "invoke_subagent" and str(targs.get("TypeName") or "").strip().lower() == "research":
+            if tname == "invoke_subagent" and str(targs.get("TypeName") or "").strip().lower() in SCOUT_SUBAGENT_TYPES:
                 sess["turn_scout_ran"] = True
             elif tname == "swarm":
                 sess["turn_scout_ran"] = True
@@ -2879,19 +3210,24 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
                 not blocked_reason
                 and not is_sub
                 and not sess.get("turn_scout_ran")
-                and tname == "run_command"
+                and (tname == "run_command" or tname in NATIVE_SEARCH_TOOLS)
                 and os.environ.get("AGY_WATCHDOG_NO_SEARCH_GUARD") != "1"
             ):
-                cmd_str = str(targs.get("CommandLine") or "")
-                if is_broad_repo_search(cmd_str, cwd):
+                broad_hit = (
+                    is_broad_repo_search(str(targs.get("CommandLine") or ""), cwd)
+                    if tname == "run_command"
+                    else is_broad_native_search(tname, targs, cwd)
+                )
+                if broad_hit:
                     search_cnt = int(sess.get("turn_broad_searches") or 0)
                     sess["turn_broad_searches"] = search_cnt + 1
                     if search_cnt >= 2 and not sess.get("search_guard_warned"):
                         sess["search_guard_warned"] = True
                         pending = list(sess.get("pending_guidance") or [])
                         pending.append(
-                            "[Watchdog SEARCH-GUARD] 3+ broad repo searches (`rg`/`grep`/`find`/`fd`) in this turn without a scout. "
-                            "Prefer delegating multi-file discovery to a Flash `research` subagent (`invoke_subagent` with `TypeName: \"research\"`, `Model: \"flash\"`), "
+                            "[Watchdog SEARCH-GUARD] 3+ broad directory searches in this turn without a scout. "
+                            "Delegate multi-file discovery or call tracing to a lean `atlas` or `research` subagent "
+                            "(`invoke_subagent` with `TypeName: \"atlas\"` or `\"research\"`, `Model: \"flash\"`), "
                             "or narrow to a single known file (`read_file` / single-file `rg`)."
                         )
                         sess["pending_guidance"] = pending
@@ -3032,10 +3368,24 @@ def cmd_post_tool_hook(_args: argparse.Namespace) -> int:
                         sess["last_alert"] = None
                     if step_idx is not None:
                         sess["err_cursor_step_idx"] = max(int(sess.get("err_cursor_step_idx") or -1), step_idx)
+                is_sub_post = _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or ""))
                 if tname in MUTATING_FILE_TOOLS:
                     sess["mutation_seq"] = int(sess.get("mutation_seq") or 0) + 1
                     fpath = resolve_edited_file_path(targs, cwd)
+                    if fpath:
+                        _maybe_auto_exclude_local_plan_dir(fpath)
                     if fpath and fpath.is_file():
+                        collision_note = _record_and_check_edit_collision(cid, sess, fpath, time.time())
+                        if collision_note:
+                            pending = list(sess.get("pending_guidance") or [])
+                            pending.append(collision_note)
+                            sess["pending_guidance"] = pending
+                        if not is_sub_post and _is_verifiable_code_path(fpath):
+                            rel_label = _shorten_target_path(str(fpath), cwd)
+                            dirty = list(sess.get("dirty_code_files") or [])
+                            if rel_label and rel_label not in dirty:
+                                dirty.append(rel_label)
+                                sess["dirty_code_files"] = dirty[-10:]
                         with contextlib.suppress(Exception):
                             if fpath.stat().st_size <= MAX_HASH_FILE_BYTES:
                                 digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
@@ -3056,6 +3406,8 @@ def cmd_post_tool_hook(_args: argparse.Namespace) -> int:
                     cmd = str(targs.get("CommandLine") or "")
                     if is_mutating_shell_command(cmd):
                         sess["mutation_seq"] = int(sess.get("mutation_seq") or 0) + 1
+                    if _is_verification_shell_command(cmd) and not _did_post_tool_command_fail(payload):
+                        sess["dirty_code_files"] = []
 
             save_session(cid, sess)
 
@@ -3149,7 +3501,43 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
         )
 
         if fully_idle is not False:
-            if not _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or "")) and _is_margin_enabled():
+            is_sub_stop = _is_subagent_turn(cid, sess, payload, str(sess.get("last_user_input") or ""))
+            dirty_files = list(sess.get("dirty_code_files") or [])
+            if (
+                term_reason == "NO_TOOL_CALL"
+                and not continuation_active
+                and not is_sub_stop
+                and dirty_files
+                and not sess.get("done_claim_bounced")
+                and os.environ.get("AGY_WATCHDOG_NO_VERIFY_BOUNCE") != "1"
+                and not _latest_planner_reply_asks_user(cid, payload)
+            ):
+                with file_lock(session_lock_path(cid)):
+                    sess = load_session(cid)
+                    sess["done_claim_bounced"] = True
+                    sess["phase"] = "model"
+                    save_session(cid, sess)
+                update_state_field(lambda st: st.__setitem__("verify_bounces", int(st.get("verify_bounces") or 0) + 1))
+                listed = ", ".join(f"`{f}`" for f in dirty_files[:5])
+                append_event(
+                    cid=cid,
+                    event="verify_bounce",
+                    status="bounced",
+                    detail=f"unverified edits: {', '.join(dirty_files[:3])}",
+                    project=proj,
+                )
+                log_line(f"[VERIFY-BOUNCE] cid={cid[:8]} files={','.join(dirty_files[:3])}")
+                reason = (
+                    "<watchdog>\n"
+                    f"Code files were modified in this turn without a subsequent verification check ({listed}).\n"
+                    "Run the relevant test, typecheck, or live verification command before finishing, "
+                    "or state `unverified` explicitly with the cheapest check if execution is blocked.\n"
+                    "</watchdog>"
+                )
+                print(json.dumps({"decision": "continue", "reason": reason}))
+                return 0
+
+            if not is_sub_stop and _is_margin_enabled():
                 _spawn_margin_outcome(_resolve_brain_dir(cid, payload))
             prune_stale_sessions()
             print(json.dumps({"decision": "stop"}))

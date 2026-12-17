@@ -1814,5 +1814,319 @@ class WatchdogTestCase(unittest.TestCase):
             mod.log_line("test log")
 
 
+    def test_21_search_guard_native_tools_disguised_scans_and_atlas_scout(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("agy_watch_mod21", str(WATCH_BIN))
+        spec = importlib.util.spec_from_loader("agy_watch_mod21", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        proj = self.tmp / "search_proj"
+        (proj / "src").mkdir(parents=True, exist_ok=True)
+        single_file = proj / "src" / "main.ts"
+        single_file.write_text("export const x = 1;\n", encoding="utf-8")
+
+        # 1. Disguised multi-file shell scans must count as broad searches
+        for broad_cmd in (
+            "git ls-files",
+            "git ls-files 'src/*.ts'",
+            "tree src",
+            "ls -laR src",
+            "cat src/*.ts | grep export",
+        ):
+            self.assertTrue(
+                mod.is_broad_repo_search(broad_cmd, str(proj)),
+                f"Expected broad search True for: {broad_cmd}",
+            )
+        # Single-file lookups stay exempt
+        for narrow_cmd in (
+            "git ls-files src/main.ts",
+            "cat src/main.ts | grep export",
+            "ls -la src/main.ts",
+        ):
+            self.assertFalse(
+                mod.is_broad_repo_search(narrow_cmd, str(proj)),
+                f"Expected broad search False for: {narrow_cmd}",
+            )
+
+        # 2. Native directory grep_search + find_by_name count toward 3-search warning
+        cid = "cid-native-search-21"
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Find callers", "cwd": str(proj)},
+        )
+        # Single-file grep_search should NOT increment turn_broad_searches
+        self._run_watch(
+            "pre-tool-hook",
+            {
+                "conversationId": cid,
+                "stepIdx": 1,
+                "cwd": str(proj),
+                "toolCall": {
+                    "id": "ns-0",
+                    "name": "grep_search",
+                    "args": {"Query": "export", "SearchPath": str(single_file)},
+                },
+            },
+        )
+        sess0 = json.loads((self.wd_home / "sessions" / f"{cid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess0["turn_broad_searches"], 0)
+
+        # 3 broad native directory searches trigger SEARCH-GUARD guidance mentioning atlas
+        for idx, (tname, targs) in enumerate(
+            (
+                ("grep_search", {"Query": "foo", "SearchPath": str(proj / "src")}),
+                ("find_by_name", {"Pattern": "*.ts", "SearchDirectory": str(proj)}),
+                ("grep_search", {"Query": "bar"}),
+            ),
+            start=2,
+        ):
+            rc, out, _ = self._run_watch(
+                "pre-tool-hook",
+                {
+                    "conversationId": cid,
+                    "stepIdx": idx,
+                    "cwd": str(proj),
+                    "toolCall": {"id": f"ns-{idx}", "name": tname, "args": targs},
+                },
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "allow")
+
+        sess1 = json.loads((self.wd_home / "sessions" / f"{cid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(sess1["turn_broad_searches"], 3)
+        self.assertTrue(sess1["search_guard_warned"])
+        self.assertTrue(any("atlas" in g for g in sess1["pending_guidance"]))
+
+        # 3. Spawning TypeName: "atlas" marks turn_scout_ran = True and suppresses warnings
+        cid_atlas = "cid-atlas-scout-21"
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid_atlas, "lastUserInput": "Trace symbols", "cwd": str(proj)},
+        )
+        self._run_watch(
+            "pre-tool-hook",
+            {
+                "conversationId": cid_atlas,
+                "stepIdx": 1,
+                "cwd": str(proj),
+                "toolCall": {
+                    "id": "at-1",
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": "atlas", "Task": "Trace callers"},
+                },
+            },
+        )
+        for idx in range(2, 6):
+            self._run_watch(
+                "pre-tool-hook",
+                {
+                    "conversationId": cid_atlas,
+                    "stepIdx": idx,
+                    "cwd": str(proj),
+                    "toolCall": {"id": f"at-{idx}", "name": "grep_search", "args": {"Query": f"q{idx}"}},
+                },
+            )
+        sess_atlas = json.loads((self.wd_home / "sessions" / f"{cid_atlas}.json").read_text(encoding="utf-8"))
+        self.assertTrue(sess_atlas["turn_scout_ran"])
+        self.assertFalse(sess_atlas["search_guard_warned"])
+
+    def test_22_auto_exclude_untracked_docs_plans(self) -> None:
+        # Repo A: docs/plans is untracked -> PostToolUse adds docs/plans/ to .git/info/exclude once
+        repo_a = self.tmp / "plan_repo_untracked"
+        repo_a.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo_a), "init"], check=True, capture_output=True)
+        spec_file = repo_a / "docs" / "plans" / "2026-12-17-demo" / "spec.md"
+        spec_file.parent.mkdir(parents=True, exist_ok=True)
+        spec_file.write_text("# Spec\n", encoding="utf-8")
+
+        cid_a = "cid-plan-excl-a"
+        for call_id in ("pa-1", "pa-2"):
+            self._run_watch(
+                "post-tool-hook",
+                {
+                    "conversationId": cid_a,
+                    "stepIdx": 1,
+                    "cwd": str(repo_a),
+                    "toolCall": {"id": call_id, "name": "write_file", "args": {"Path": str(spec_file)}},
+                },
+            )
+        excl_a = repo_a / ".git" / "info" / "exclude"
+        lines_a = [ln.strip() for ln in excl_a.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(lines_a.count("docs/plans/"), 1)
+
+        # Repo B: docs/plans already has a tracked file -> do NOT add docs/plans/ to info/exclude
+        repo_b = self.tmp / "plan_repo_tracked"
+        repo_b.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo_b), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo_b), "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo_b), "config", "user.email", "t@example.invalid"], check=True, capture_output=True)
+        tracked_plan = repo_b / "docs" / "plans" / "existing.md"
+        tracked_plan.parent.mkdir(parents=True, exist_ok=True)
+        tracked_plan.write_text("# Tracked\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_b), "add", "docs/plans/existing.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo_b), "commit", "-m", "chore: tracked plan"], check=True, capture_output=True)
+
+        new_plan = repo_b / "docs" / "plans" / "2026-12-17-new" / "spec.md"
+        new_plan.parent.mkdir(parents=True, exist_ok=True)
+        new_plan.write_text("# New\n", encoding="utf-8")
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": "cid-plan-excl-b",
+                "stepIdx": 1,
+                "cwd": str(repo_b),
+                "toolCall": {"id": "pb-1", "name": "write_file", "args": {"Path": str(new_plan)}},
+            },
+        )
+        excl_b = repo_b / ".git" / "info" / "exclude"
+        excl_b_txt = excl_b.read_text(encoding="utf-8") if excl_b.is_file() else ""
+        self.assertNotIn("docs/plans/", excl_b_txt)
+
+    def test_23_verify_freshness_stop_bounce_collision_and_quota_bursar(self) -> None:
+        proj = self.tmp / "verify_proj"
+        (proj / "src").mkdir(parents=True, exist_ok=True)
+        code_file = proj / "src" / "handler.py"
+        code_file.write_text("def run(): return 1\n", encoding="utf-8")
+        doc_file = proj / "README.md"
+        doc_file.write_text("# Readme\n", encoding="utf-8")
+
+        # 1. Quota-native Bursar warning when cached pool < 25% on new main turn
+        qcache = self.cli_dir / "cache" / "quota_cache.json"
+        qcache.parent.mkdir(parents=True, exist_ok=True)
+        qcache.write_text(
+            json.dumps(
+                {
+                    "timestamp": time.time(),
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gem-5h", "window": "5h", "remaining_fraction": 0.18},
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        cid1 = "cid-verify-main-1"
+        rc, pre_out, _ = self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid1, "lastUserInput": "Update handler", "cwd": str(proj)},
+        )
+        self.assertEqual(rc, 0)
+        pre_msg = ((json.loads(pre_out).get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("Quota budget low", pre_msg)
+        self.assertIn("18%", pre_msg)
+
+        # 2. Markdown edit alone does NOT bounce Stop
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": cid1,
+                "stepIdx": 1,
+                "cwd": str(proj),
+                "toolCall": {"id": "ed-doc", "name": "edit_file", "args": {"Path": str(doc_file)}},
+            },
+        )
+        _, stop_doc_out, _ = self._run_watch(
+            "stop-hook",
+            {"conversationId": cid1, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "cwd": str(proj)},
+        )
+        self.assertEqual(json.loads(stop_doc_out)["decision"], "stop")
+
+        # 3. Code edit without subsequent test/check bounces Stop ONCE, then allows second Stop
+        code_file.write_text("def run(): return 2\n", encoding="utf-8")
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": cid1,
+                "stepIdx": 2,
+                "cwd": str(proj),
+                "toolCall": {"id": "ed-code", "name": "edit_file", "args": {"Path": str(code_file)}},
+            },
+        )
+        _, stop_b1, _ = self._run_watch(
+            "stop-hook",
+            {"conversationId": cid1, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "cwd": str(proj)},
+        )
+        b1 = json.loads(stop_b1)
+        self.assertEqual(b1["decision"], "continue")
+        self.assertIn("src/handler.py", b1["reason"])
+
+        _, stop_b2, _ = self._run_watch(
+            "stop-hook",
+            {"conversationId": cid1, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "cwd": str(proj)},
+        )
+        self.assertEqual(json.loads(stop_b2)["decision"], "stop")
+
+        # 4. New turn: code edit followed by passing verification command stops cleanly without bounce
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid1, "lastUserInput": "Update handler again", "cwd": str(proj)},
+        )
+        code_file.write_text("def run(): return 3\n", encoding="utf-8")
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": cid1,
+                "stepIdx": 3,
+                "cwd": str(proj),
+                "toolCall": {"id": "ed-code-2", "name": "edit_file", "args": {"Path": str(code_file)}},
+            },
+        )
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": cid1,
+                "stepIdx": 4,
+                "cwd": str(proj),
+                "toolCall": {"id": "chk-1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            },
+        )
+        _, stop_clean, _ = self._run_watch(
+            "stop-hook",
+            {"conversationId": cid1, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "cwd": str(proj)},
+        )
+        self.assertEqual(json.loads(stop_clean)["decision"], "stop")
+
+        # 5. Cross-session edit collision: independent cid2 editing same file gets passive warning; child subagent does NOT
+        sub_cid = "cid-verify-child-1"
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": sub_cid, "parentConversationId": cid1, "lastUserInput": "Subagent edit", "cwd": str(proj)},
+        )
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": sub_cid,
+                "stepIdx": 1,
+                "cwd": str(proj),
+                "toolCall": {"id": "sub-ed", "name": "edit_file", "args": {"Path": str(code_file)}},
+            },
+        )
+        sub_sess = json.loads((self.wd_home / "sessions" / f"{sub_cid}.json").read_text(encoding="utf-8"))
+        self.assertFalse(any("Cross-session edit notice" in g for g in sub_sess.get("pending_guidance", [])))
+
+        cid2 = "cid-verify-other-2"
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid2, "lastUserInput": "Concurrent edit", "cwd": str(proj)},
+        )
+        self._run_watch(
+            "post-tool-hook",
+            {
+                "conversationId": cid2,
+                "stepIdx": 1,
+                "cwd": str(proj),
+                "toolCall": {"id": "c2-ed", "name": "edit_file", "args": {"Path": str(code_file)}},
+            },
+        )
+        sess2 = json.loads((self.wd_home / "sessions" / f"{cid2}.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("Cross-session edit notice" in g and "handler.py" in g for g in sess2.get("pending_guidance", [])))
+
+
 if __name__ == "__main__":
     unittest.main()
