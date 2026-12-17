@@ -248,6 +248,54 @@ export function listActiveHeartbeats(opts?: {
 	return [...bySession.values()].map((entry) => entry.hb);
 }
 
+export function isTmuxPaneId(paneId: string): boolean {
+	return /^%\d+$/.test(paneId);
+}
+
+export function resolveHeartbeatSlotId(inTmuxNow: boolean, tmuxPane: string | undefined, pid: number): string {
+	if (inTmuxNow && tmuxPane) return tmuxPane;
+	return `local-${pid}`;
+}
+
+/** Detect another live Pi process currently attached to the same sessionFile (tmux or non-tmux). */
+export function findDoubleAttachConflict(opts: {
+	sessionFile: string | undefined;
+	selfPid: number;
+	selfSlotId: string;
+	dir?: string;
+	nowMs?: number;
+	isPidAlive?: (pid: number) => boolean;
+}): SessionHeartbeat | undefined {
+	if (!opts.sessionFile) return undefined;
+	const dir = opts.dir ?? defaultHeartbeatDir();
+	if (!existsSync(dir)) return undefined;
+	const cutoff = (opts.nowMs ?? Date.now()) - HEARTBEAT_STALE_MS;
+	const isAlive = opts.isPidAlive ?? defaultIsPidAlive;
+
+	let names: string[] = [];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return undefined;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		const full = join(dir, name);
+		try {
+			if (statSync(full).mtimeMs < cutoff) continue;
+		} catch {
+			continue;
+		}
+		const hb = readHeartbeatFile(full);
+		if (!hb) continue;
+		if (hb.sessionFile !== opts.sessionFile) continue;
+		if (hb.pid === opts.selfPid || hb.paneId === opts.selfSlotId) continue;
+		if (!isAlive(hb.pid)) continue;
+		return hb;
+	}
+	return undefined;
+}
+
 /** Match a live Pi session across all working directories by exact session file path. */
 export function findLiveBySessionFile(
 	heartbeats: readonly SessionHeartbeat[],

@@ -15,10 +15,13 @@ import { deleteSessionAndConversation, readArchivedSessions, writeArchivedSessio
 import { expandUserPath, isExistingDirectory, isHomeDir } from "./folders.ts";
 import {
 	defaultHeartbeatDir,
+	findDoubleAttachConflict,
 	findLiveBySessionFile,
 	hasStaleHeartbeats,
 	heartbeatFilePath,
+	isTmuxPaneId,
 	listActiveHeartbeats,
+	resolveHeartbeatSlotId,
 	type SessionHeartbeat,
 	SessionHeartbeatTracker,
 } from "./heartbeat.ts";
@@ -138,7 +141,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 		const live = listActiveHeartbeats({
 			dir: getHeartbeatsDir(),
 			isPaneAlive: allPanes.size > 0 ? (paneId) => allPanes.has(paneId) : undefined,
-		});
+		}).filter((hb) => isTmuxPaneId(hb.paneId));
 		return { live, poolPanes };
 	};
 
@@ -159,24 +162,34 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 	};
 
 	const syncHeartbeat = (ctx: ExtensionContext, busy: boolean) => {
-		const paneId = process.env.TMUX_PANE;
-		if (!inTmux() || !paneId) {
-			tracker.stop();
-			return;
-		}
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		if (!sessionFile) {
 			tracker.stop();
 			return;
 		}
+		const slotId = resolveHeartbeatSlotId(inTmux(), process.env.TMUX_PANE, process.pid);
 		const runtime = muxRuntimePaths(getAgentDir());
+		if (ctx.hasUI) {
+			const conflict = findDoubleAttachConflict({
+				dir: runtime.heartbeatsDir,
+				sessionFile,
+				selfPid: process.pid,
+				selfSlotId: slotId,
+			});
+			if (conflict) {
+				ctx.ui.notify(
+					`Session is already open in another terminal (PID ${conflict.pid}, ${conflict.paneId}). Concurrent edits or turns may collide.`,
+					"warning",
+				);
+			}
+		}
 		tracker.setDir(runtime.heartbeatsDir);
 		tracker.start({
-			paneId,
+			paneId: slotId,
 			sessionFile,
 			cwd: ctx.cwd,
 			pid: process.pid,
-			owner: paneId,
+			owner: slotId,
 			busy,
 			label: computeSessionLabel(ctx.sessionManager),
 			parentSessionFile: ctx.sessionManager.getHeader()?.parentSession,
@@ -419,7 +432,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 			const live = listActiveHeartbeats({
 				dir,
 				isPaneAlive: cachedAllPanes.size > 0 ? (paneId) => cachedAllPanes.has(paneId) : undefined,
-			});
+			}).filter((hb) => isTmuxPaneId(hb.paneId));
 			return { live, poolPanes: new Set(cachedPoolPanes) };
 		}
 		const synth: SessionHeartbeat[] = currentFile

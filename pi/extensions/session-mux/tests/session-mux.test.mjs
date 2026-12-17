@@ -2943,3 +2943,81 @@ test("cleanup-worker falls back to XDG Trash when gio is unavailable in PATH", a
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("non-tmux session_start writes local-<pid> heartbeat, warns on live double-attach, and cleans up on shutdown", () =>
+	withHermeticEnv(({ root, agentDir }) => {
+		delete process.env.TMUX;
+		delete process.env.TMUX_PANE;
+
+		const sharedSessionFile = join(root, "shared-session.jsonl");
+		writeFileSync(sharedSessionFile, '{"type":"session","id":"s1","cwd":"/work/proj"}\n');
+
+		// Spawn a lightweight background sleeper so we have a real, distinct living PID on this host.
+		const peerProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+		const hbDir = join(agentDir, "mux", "heartbeats");
+		const peerTracker = new SessionHeartbeatTracker({ dir: hbDir });
+
+		try {
+			assert.ok(peerProc.pid && peerProc.pid !== process.pid);
+			peerTracker.start({
+				paneId: `local-${peerProc.pid}`,
+				sessionFile: sharedSessionFile,
+				cwd: "/work/proj",
+				pid: peerProc.pid,
+				owner: `local-${peerProc.pid}`,
+				busy: true,
+			});
+
+			const handlers = new Map();
+			const notifications = [];
+			const pi = {
+				on(name, fn) {
+					handlers.set(name, fn);
+				},
+				registerCommand() {},
+				registerShortcut() {},
+				sendUserMessage() {},
+				setSessionName() {},
+			};
+			sessionMuxExtension(pi);
+
+			const ctx = {
+				mode: "rpc",
+				hasUI: true,
+				cwd: "/work/proj",
+				isIdle: () => true,
+				sessionManager: {
+					getSessionFile: () => sharedSessionFile,
+					getSessionName: () => "Shared Work",
+					getBranch: () => [],
+					getHeader: () => ({ cwd: "/work/proj" }),
+				},
+				ui: {
+					setStatus() {},
+					notify(msg, level) {
+						notifications.push({ msg, level });
+					},
+				},
+			};
+
+			handlers.get("session_start")({}, ctx);
+
+			// 1. Warned about concurrent double-attach by peerProc.pid
+			assert.ok(
+				notifications.some((n) => n.level === "warning" && n.msg.includes(String(peerProc.pid))),
+				`Expected double-attach warning mentioning PID ${peerProc.pid}, got: ${JSON.stringify(notifications)}`,
+			);
+
+			// 2. Wrote our own local-<process.pid>.json heartbeat outside tmux
+			const ownHbFile = join(hbDir, `local-${process.pid}.json`);
+			assert.equal(existsSync(ownHbFile), true, "Expected local-<pid>.json heartbeat outside tmux");
+
+			// 3. Shutdown removes our own heartbeat while leaving peer heartbeat intact
+			handlers.get("session_shutdown")({}, ctx);
+			assert.equal(existsSync(ownHbFile), false, "Expected local-<pid>.json removed on session_shutdown");
+			assert.equal(existsSync(join(hbDir, `local-${peerProc.pid}.json`)), true);
+		} finally {
+			peerTracker.stop();
+			peerProc.kill("SIGTERM");
+		}
+	}));
