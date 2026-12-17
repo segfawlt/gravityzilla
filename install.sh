@@ -69,8 +69,8 @@ ALL_COMPONENTS=(
 )
 
 declare -A COMP_DESC=(
-  [rules]="Global GEMINI.md rules, base mcp_config.json, config.json, settings.json"
-  [skills]="Core Antigravity skills (13 skills under ~/.agents/skills/)"
+  [rules]="Global GEMINI.md rules, custom subagents, base mcp_config.json, config.json, settings.json"
+  [skills]="Core Antigravity skills (14 skills under ~/.agents/skills/)"
   [ship]="/ship worktree workflow + git-wt-sync"
   [margin]="Headless Margin intent MCP + background topic/outcome workers"
   [diagnostics]="Instant post-edit syntax checks (agy-diagnostics)"
@@ -298,6 +298,14 @@ core_skills_list() {
   done
 }
 
+core_agents_list() {
+  local f
+  for f in "$SCRIPT_DIR/config/agents/"*.md; do
+    [[ -f "$f" ]] || continue
+    basename "$f"
+  done
+}
+
 is_link_or_copy_present() {
   local dest="$1"
   [[ -e "$dest" || -L "$dest" ]]
@@ -327,10 +335,20 @@ probe_all_components() {
   fi
 
   # 1. rules
-  COMP_DETECTED[rules]="agy: $agy_ver"
+  local agents_total=0 agents_present=0 aname
+  while IFS= read -r aname; do
+    agents_total=$((agents_total + 1))
+    if is_link_or_copy_present "$HOME/.gemini/config/agents/$aname"; then
+      agents_present=$((agents_present + 1))
+    fi
+  done < <(core_agents_list)
+  COMP_DETECTED[rules]="agy: $agy_ver, $agents_total agents"
   if [[ -e "$HOME/.gemini/config/GEMINI.md" || -L "$HOME/.gemini/config/GEMINI.md" ]] \
-     && [[ -f "$HOME/.gemini/antigravity-cli/settings.json" ]]; then
+     && [[ -f "$HOME/.gemini/antigravity-cli/settings.json" ]] \
+     && [[ "$agents_present" -eq "$agents_total" ]]; then
     COMP_INSTALLED[rules]="installed"
+  elif [[ -e "$HOME/.gemini/config/GEMINI.md" || -L "$HOME/.gemini/config/GEMINI.md" || "$agents_present" -gt 0 ]]; then
+    COMP_INSTALLED[rules]="partial"
   else
     COMP_INSTALLED[rules]="not installed"
   fi
@@ -853,6 +871,10 @@ run_status_human() {
   if should_check_comp rules; then
     echo "-- [rules] (detected: ${COMP_DETECTED[rules]}):"
     check_entry "$SCRIPT_DIR/config/GEMINI.md" "$HOME/.gemini/config/GEMINI.md" "~/.gemini/config/GEMINI.md" || true
+    local aname
+    while IFS= read -r aname; do
+      check_entry "$SCRIPT_DIR/config/agents/$aname" "$HOME/.gemini/config/agents/$aname" "~/.gemini/config/agents/$aname" || true
+    done < <(core_agents_list)
     check_local_config "$HOME/.gemini/config/mcp_config.json" "~/.gemini/config/mcp_config.json"
     check_local_config "$HOME/.gemini/config/config.json" "~/.gemini/config/config.json"
     check_local_config "$HOME/.gemini/antigravity-cli/settings.json" "~/.gemini/antigravity-cli/settings.json"
@@ -1003,6 +1025,11 @@ run_uninstall() {
   if [[ "${rm_comp[rules]}" == true ]]; then
     remove_target_if_managed "$HOME/.gemini/config/GEMINI.md"
     remove_target_if_managed "$HOME/.gemini/config/mcp_config.json"
+    local aname
+    while IFS= read -r aname; do
+      remove_target_if_managed "$HOME/.gemini/config/agents/$aname"
+    done < <(core_agents_list)
+    rmdir "$HOME/.gemini/config/agents" 2>/dev/null || true
   fi
 
   if [[ "${rm_comp[skills]}" == true ]]; then
@@ -1234,6 +1261,18 @@ ensure_real_plugins_dir() {
     fi
   fi
   mkdir -p "$pdir"
+}
+
+ensure_real_agents_dir() {
+  local adir="$HOME/.gemini/config/agents"
+  if [[ -L "$adir" ]]; then
+    local target
+    target="$(readlink -f "$adir" 2>/dev/null || echo "")"
+    if [[ "$target" == "$REPO_REAL/config/agents" ]]; then
+      rm -f "$adir"
+    fi
+  fi
+  mkdir -p "$adir"
 }
 
 deploy_margin() {
@@ -1552,7 +1591,11 @@ printf '%b==> Deploying selected components...%b\n' "$C_CYAN" "$C_RST"
 
 if [[ "${COMP_SELECTED[rules]}" == true ]]; then
   printf '%b-- [rules]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[rules]}" "$C_RST"
+  ensure_real_agents_dir
   deploy_entry "$SCRIPT_DIR/config/GEMINI.md" "$HOME/.gemini/config/GEMINI.md"
+  while IFS= read -r aname; do
+    deploy_entry "$SCRIPT_DIR/config/agents/$aname" "$HOME/.gemini/config/agents/$aname"
+  done < <(core_agents_list)
   deploy_template "$SCRIPT_DIR/config/mcp_config.json" "$HOME/.gemini/config/mcp_config.json" "~/.gemini/config/mcp_config.json" "0600"
   deploy_template "$SCRIPT_DIR/config/config.json" "$HOME/.gemini/config/config.json" "~/.gemini/config/config.json"
   render_settings_json
