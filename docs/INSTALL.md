@@ -28,8 +28,8 @@
 
 | Component | Default | Installs |
 | :--- | :--- | :--- |
-| `rules` | On | `GEMINI.md`, `mcp_config.json`, `config.json`, `settings.json` |
-| `skills` | On | 13 core `.agents/skills/*` (per-skill link/copy; preserves user skills) |
+| `rules` | On | `GEMINI.md`, custom subagents (`config/agents/*.md`), `mcp_config.json`, `config.json`, `settings.json` |
+| `skills` | On | 14 core `.agents/skills/*` (per-skill link/copy; preserves user skills) |
 | `ship` | On | `ship` skill + `~/.local/bin/git-wt-sync` |
 | `margin` | On | Headless `margin_intent` MCP + detached topic/outcome workers |
 | `diagnostics` | On | `diagnostics` plugin + `agy-diagnostics` |
@@ -50,6 +50,7 @@
 | `~/.local/share/gravityzilla/` | Copy (`--copy` mode) | `manifest.txt` |
 | `~/.agents/skills/<skill>` | Per-skill link or copy | Preserves user-local skills inside `~/.agents/skills/` |
 | `~/.gemini/config/GEMINI.md` | Symlink or copy | Global rules |
+| `~/.gemini/config/agents/<name>.md` | Per-agent link or copy | Lean custom subagents (`atlas`, `taster`, `reviewer`, `spec-checker`; preserves user agents) |
 | `~/.gemini/config/mcp_config.json` | Copied once (`0600`) | Default MCP servers (`drawio`, disabled by default) |
 | `~/.gemini/config/config.json` | Copied once | Local mutable plugin toggle state |
 | `~/.gemini/config/plugins/<name>` | Per-plugin link or copy | Preserves Marketplace plugins |

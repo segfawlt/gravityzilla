@@ -50,7 +50,8 @@ gravityzilla/
 ├── package.json                 # Root Pi package manifest (@segfawlt/gravityzilla)
 ├── install.sh                   # Interactive/CLI installer for agy harness + optional pi-setup
 ├── config/
-│   ├── GEMINI.md                # Global agent rules & git/verification contract
+│   ├── GEMINI.md                # Global 2-Gear Thin-Controller rules & git/verification contract
+│   ├── agents/                  # Lean custom subagents: atlas, taster, reviewer, spec-checker
 │   ├── mcp_config.json          # Base MCP config
 │   └── plugins/                 # Headless agy plugins: margin, memory, watchdog, diagnostics, rtk, stats, playwright
 ├── bin/                         # agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
@@ -68,6 +69,7 @@ gravityzilla/
         ├── btw-chat/            # Read-only side chat over headless `agy`
         ├── model-effort/        # Unified model & thinking-level picker with visibility filters
         ├── agy-helpers/         # /swarm, /boost, /teamwork aliases, auto-compact, lazy --agy-mode
+        ├── ballot/              # Above-editor Decision/Picks/Next picker with 1-9 hotkeys & voice swap
         ├── details-dropdown/    # Collapsible <details> markdown blocks
         ├── dms-theme/           # Optional live DMS Matugen / Ghostty color sync
         ├── gemini-web/          # Optional local geminiweb2api proxy provider
@@ -80,11 +82,11 @@ gravityzilla/
 
 | Feature | Tool / Path | What it does |
 | :--- | :--- | :--- |
-| **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `caveman lite` style, Git hygiene, safe `settings.json` template |
+| **Rules & Agents** | `config/GEMINI.md`, `config/agents/` | 2-Gear Thin-Controller subagent contract, lean `atlas`/`taster`/`reviewer`/`spec-checker` agents, `caveman lite` style |
 | **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
 | **Memory** | `agent-memory` | 2-stage memory under `~/.agents/memories/` (`memory.db` FTS5 + `~280`-token `SessionStart`) |
-| **Watchdog** | `agy-watch` | Loop circuit-breaker (`>=3` identical calls), `ABAB` oscillation, error thrash, hang cleanup |
+| **Watchdog** | `agy-watch` | Loop/thrash breaker, native+shell `SEARCH-GUARD`, unverified-edit Stop bounce, auto `docs/plans/` git exclude, `<25%` quota hint |
 | **RTK** | `rtk-safe-hook.py` | Reuses or downloads latest `rtk-ai/rtk` + Git/Shell safety gate (blocks `.env`, bad worktrees) |
 | **Stats** *(opt-in)* | `agy-stats` | Zero-LLM `/stats` slash commands (`5h`, `today`, `days`, `quota`) + web dashboard (`:3872`) |
 | **Playwright** *(opt-in)* | `config/plugins/playwright/` | On-demand browser audit MCP (disabled by default) |
@@ -95,7 +97,7 @@ gravityzilla/
 | :--- | :--- | :--- |
 | **Learnings** | `compound`, `compound-refresh` | Capture durable fixes to `docs/learnings/`; prune or promote 3x-hit lessons |
 | **Worktrees** | `ship` (`git-wt-sync`) | Audit, ghost-conflict check, rebase/merge, test, prune, push |
-| **Engineering** | `audit`, `blast-radius`, `correct`, `create-verification-skill`, `pr`, `review`, `systematic-debugging` | Deep audits, impact checks, root-cause debugging, PR prep, structural enforcement |
+| **Engineering** | `audit`, `blast-radius`, `blueprint`, `correct`, `create-verification-skill`, `pr`, `review`, `systematic-debugging` | Gear-2 `spec.md` + wave `plan.md` design, deep audits, impact checks, debugging, PR prep |
 | **Frontend UI** | `taste-skill`, `avoid-ai-design`, `hallmark`, `ui-demo-prototype` | Anti-slop UI design, CDP visual inspection, scratch port prototypes |
 | **Telemetry** | `stats` | `/stats onboard` setup and natural-language quota queries |
 
@@ -112,6 +114,7 @@ gravityzilla/
 | `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
 | `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+N`, `/models`, `/effort` |
 | `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
+| `ballot` | Above-editor Decision/Picks/Next card with pronoun voice swap and `"..., but "` override prefill | `1-9` (empty prompt), `/ballot` |
 | `details-dropdown` | Collapsible `<details>` blocks in chat output | `/details` |
 | `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty (falls back to bundled `pi/themes/dms-matugen.json`) | — |
 | `gemini-web` | Provider integration for a local `geminiweb2api` server | `/gemini-web-config` |
@@ -128,7 +131,7 @@ gravityzilla/
 Run the full verification suite from repo root:
 
 ```bash
-# Pi ACP bridge + all 10 extension suites + clean-room package smoke test
+# Pi ACP bridge + all 11 extension suites + clean-room package smoke test
 npm run check
 npm test
 npm run test:package
