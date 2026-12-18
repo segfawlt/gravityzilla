@@ -12,10 +12,14 @@ import {
 	filterModels,
 	getSupportedEfforts,
 	getVisibleModels,
+	groupModelsByProvider,
 	persistLastEffort,
 	persistLastModel,
 	readSavedDefaultModel,
 	readVisibilityConfig,
+	resolveProviderMetaMap,
+	setModelsVisibility,
+	setProvidersVisibility,
 	shouldPersistModel,
 	snapEffort,
 	sortModelsForDisplay,
@@ -29,6 +33,8 @@ import { ModelEffortPicker } from "../picker.ts";
 
 const ESC = "\x1b";
 const ANSI_SGR_RE = new RegExp(`${ESC}\\[[0-9;]*m`, "g");
+const DARK_MODAL_BG = `${ESC}[48;2;29;25;17m`;
+const DARK_SELECTED_BG = `${ESC}[48;2;36;31;23m`;
 const BG_TRUECOLOR_RE = new RegExp(`${ESC}\\[48;2;`);
 
 function stripAnsi(s) {
@@ -230,13 +236,16 @@ test("ModelEffortPicker handles filtering, navigation, per-model effort memory, 
 		assert.ok(lines.length >= 8);
 		for (const line of lines) {
 			assert.equal(visibleWidth(line), w);
-			assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+			assert.ok(line.startsWith(DARK_MODAL_BG));
+			assert.ok(line.endsWith("\x1b[0m"));
 		}
+		const selectedLine = lines.find((l) => stripAnsi(l).includes("› Gemini 4 Neon"));
+		assert.ok(selectedLine?.includes(DARK_SELECTED_BG));
 		const plain = lines.map(stripAnsi).join("\n");
 		assert.match(plain, /Model & Reasoning Effort/);
+		assert.match(plain, /antigravity \(3\)/);
 		assert.match(plain, /Gemini 4 Neon/);
 		assert.doesNotMatch(plain, /Effort:/);
-		assert.doesNotMatch(plain, /antigravity/);
 		assert.doesNotMatch(plain, /gemini-4-neon/);
 	}
 
@@ -454,13 +463,21 @@ test("ModelEffortPicker config mode toggles models/providers, persists changes, 
 		assert.ok(lines.length >= 8);
 		for (const line of lines) {
 			assert.equal(visibleWidth(line), w);
-			assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+			assert.ok(line.startsWith(DARK_MODAL_BG));
+			assert.ok(line.endsWith("\x1b[0m"));
 		}
 		const plain = lines.map(stripAnsi).join("\n");
-		assert.match(plain, /Configure Visible Models/);
-		assert.match(plain, /claude-opus-latest/);
+		assert.match(plain, /\[Models\]\s+Providers/);
+		assert.doesNotMatch(plain, /claude-opus-latest/);
 		assert.match(plain, /Gemini 4 Neon/);
 	}
+
+	// Press 'H' on Models tab to reveal hidden providers temporarily
+	picker.handleInput("H");
+	assert.equal(picker.showHiddenProviders, true);
+	assert.match(picker.render(84).map(stripAnsi).join("\n"), /claude-opus-latest/);
+	picker.handleInput("H");
+	assert.equal(picker.showHiddenProviders, false);
 
 	// Filter for neon, lock search, toggle it visible with Space
 	picker.handleInput("/");
@@ -471,16 +488,18 @@ test("ModelEffortPicker config mode toggles models/providers, persists changes, 
 	assert.equal(picker.visibilityConfig.hiddenModels.includes("antigravity/gemini-4-neon"), false);
 	assert.equal(persisted.length, 1);
 
-	// Clear search with Esc, filter for openrouter, lock, toggle whole provider with 'p'
+	// Clear search with Esc, switch to Providers tab via Tab, search openrouter, toggle it on with Space
 	picker.handleInput("\x1b");
 	assert.equal(picker.configMode, true);
 	assert.equal(picker.query, "");
+	picker.handleInput("\t");
+	assert.equal(picker.configTab, "providers");
 	picker.handleInput("/");
 	for (const ch of "openrouter") picker.handleInput(ch);
 	picker.handleInput("\r");
-	assert.equal(picker.selectedModel?.provider, "openrouter");
-	picker.handleInput("p");
-	assert.equal(picker.visibilityConfig.hiddenProviders.includes("openrouter"), false);
+	assert.equal(picker.selectedProvider, "openrouter");
+	picker.handleInput(" ");
+	assert.equal(picker.visibilityConfig.enabledProviders?.includes("openrouter"), true);
 	assert.equal(persisted.length, 2);
 
 	// Clear search then exit config mode with Enter -> both newly enabled models appear in normal mode
@@ -492,12 +511,15 @@ test("ModelEffortPicker config mode toggles models/providers, persists changes, 
 	assert.match(normalPlain, /Gemini 4 Neon/);
 	assert.match(normalPlain, /claude-opus-latest/);
 
-	// Re-enter config mode, search for a hidden model, lock search, verify h/l don't mutate effort,
-	// and exit directly with Enter -> clears stale query and falls back cleanly
+	// Re-enter config mode, verify h/l switch tabs without mutating effort,
+	// search for a hidden model, lock search, and exit directly with Enter -> clears stale query
 	picker.handleInput("c");
 	assert.equal(picker.configMode, true);
 	const effortBefore = picker.getSelectedEffort(hydrogenModel);
 	picker.handleInput("l");
+	assert.equal(picker.configTab, "providers");
+	picker.handleInput("h");
+	assert.equal(picker.configTab, "models");
 	assert.equal(picker.getSelectedEffort(hydrogenModel), effortBefore);
 	picker.handleInput("/");
 	for (const ch of "default") picker.handleInput(ch);
@@ -526,8 +548,8 @@ test("ModelEffortPicker config mode toggles models/providers, persists changes, 
 	assert.equal(directConfigPicker.configMode, false);
 });
 
-test("ModelEffortPicker follows live Pi Theme without emitting 24-bit background fills", () => {
-	const makeTheme = (accentHex, borderMutedHex, appearance) =>
+test("ModelEffortPicker follows live Pi Theme and handles narrow inverse chip truncation", () => {
+	const makeTheme = (accentHex, borderMutedHex, appearance, bgs = {}) =>
 		new Theme(
 			{
 				accent: accentHex,
@@ -588,6 +610,7 @@ test("ModelEffortPicker follows live Pi Theme without emitting 24-bit background
 				toolPendingBg: "#17130c",
 				toolSuccessBg: "#1d1911",
 				toolErrorBg: "#40221d",
+				...bgs,
 			},
 			"truecolor",
 			{ name: `me-${appearance}`, appearance },
@@ -605,24 +628,66 @@ test("ModelEffortPicker follows live Pi Theme without emitting 24-bit background
 	});
 
 	const darkLines = picker.render(76);
-	for (const line of darkLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
-	assert.match(darkLines[0], new RegExp(`${ESC}\\[38;2;88;83;74m╭`));
+	for (const line of darkLines) assert.ok(line.startsWith(DARK_MODAL_BG));
+	assert.match(stripAnsi(darkLines[0]), /^╭─+╮$/);
+	assert.match(stripAnsi(darkLines[1]), /^│ .* │$/);
+	assert.match(stripAnsi(darkLines.at(-1)), /^╰─+╯$/);
+	const darkSelected = darkLines.find((l) => stripAnsi(l).includes("› Gemini 4 Neon"));
+	assert.ok(darkSelected?.includes(DARK_SELECTED_BG));
 	assert.match(darkLines.join("\n"), new RegExp(`${ESC}\\[38;2;253;206;109m`));
 
-	activeTheme = makeTheme("#6d5000", "#a49d93", "light");
+	activeTheme = makeTheme("#6d5000", "#a49d93", "light", {
+		selectedBg: "#ebe1d4",
+		userMessageBg: "#efe6da",
+		toolPendingBg: "#f3ebe0",
+	});
 	const lightLines = picker.render(76);
-	for (const line of lightLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
-	assert.match(lightLines[0], new RegExp(`${ESC}\\[38;2;164;157;147m╭`));
+	for (const line of lightLines) assert.ok(line.startsWith(`${ESC}[48;2;239;230;218m`));
+	assert.match(stripAnsi(lightLines[0]), /^╭─+╮$/);
 	assert.match(lightLines.join("\n"), new RegExp(`${ESC}\\[38;2;109;80;0m`));
 
-	// Truncating inside an active inverse effort chip at narrow width never bleeds \x1b[7m onto right border
+	// Truncating inside an active inverse effort chip at narrow width never bleeds \x1b[7m onto right edge
 	const narrowLines = picker.render(30);
+	for (const line of narrowLines) assert.equal(visibleWidth(line), 30);
 	const rowWithChip = narrowLines.find((l) => l.includes("\x1b[7m"));
 	if (rowWithChip) {
 		const lastInvOn = rowWithChip.lastIndexOf("\x1b[7m");
 		const lastInvOff = Math.max(rowWithChip.lastIndexOf("\x1b[27m"), rowWithChip.lastIndexOf(";27"));
-		assert.ok(lastInvOff > lastInvOn, "expected inverse SGR to close before right border");
+		assert.ok(lastInvOff > lastInvOn, "expected inverse SGR to close before right edge");
 	}
+
+	// Narrow fallback (no modal bg, active selectedBg) must reset selectedBg before trailing padding and right │
+	activeTheme = makeTheme("#fdce6d", "#58534a", "dark", {
+		selectedBg: "#241f17",
+		searchMatchBg: "",
+		userMessageBg: "",
+		customMessageBg: "",
+		toolPendingBg: "",
+		toolSuccessBg: "",
+		toolErrorBg: "",
+	});
+	const narrowFallback = picker.render(30);
+	const narrowSel = narrowFallback.find((l) => l.includes(DARK_SELECTED_BG));
+	assert.ok(narrowSel);
+	assert.ok(
+		narrowSel.lastIndexOf("\x1b[49m") > narrowSel.indexOf(DARK_SELECTED_BG) &&
+			narrowSel.lastIndexOf("\x1b[49m") < narrowSel.lastIndexOf("│"),
+		"expected \\x1b[49m to reset selectedBg before right hairline border",
+	);
+
+	// Empty-bg theme falls back cleanly to rounded box borders with zero truecolor bg
+	activeTheme = makeTheme("#fdce6d", "#58534a", "dark", {
+		selectedBg: "",
+		searchMatchBg: "",
+		userMessageBg: "",
+		customMessageBg: "",
+		toolPendingBg: "",
+		toolSuccessBg: "",
+		toolErrorBg: "",
+	});
+	const fallbackLines = picker.render(76);
+	for (const line of fallbackLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+	assert.match(fallbackLines[0], new RegExp(`${ESC}\\[38;2;88;83;74m╭`));
 });
 
 test("modelEffortExtension honors configurable keymaps from pi-agy.json hermetically", () => {
@@ -666,4 +731,245 @@ test("modelEffortExtension honors configurable keymaps from pi-agy.json hermetic
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("resolveProviderMetaMap classifies extension, models.json, auth, env, runtime, and built-in sources", () => {
+	const registry = {
+		getRegisteredProviderIds: () => ["antigravity", "gemini-web"],
+		getProviderDisplayName: (id) => (id === "antigravity" ? "Antigravity (ACP)" : id),
+		getProviderAuthStatus: (id) => {
+			if (id === "openrouter") return { configured: true, source: "models_json_key" };
+			if (id === "anthropic") return { configured: true, source: "stored" };
+			if (id === "openai") return { configured: true, source: "environment", label: "OPENAI_API_KEY" };
+			if (id === "custom") return { configured: true, source: "runtime" };
+			return { configured: false };
+		},
+	};
+	const meta = resolveProviderMetaMap(registry, [
+		"antigravity",
+		"gemini-web",
+		"openrouter",
+		"anthropic",
+		"openai",
+		"custom",
+		"xai",
+	]);
+	assert.equal(meta.get("antigravity")?.source, "extension");
+	assert.equal(meta.get("antigravity")?.displayName, "Antigravity (ACP)");
+	assert.equal(meta.get("gemini-web")?.source, "extension");
+	assert.equal(meta.get("openrouter")?.source, "models.json");
+	assert.equal(meta.get("anthropic")?.source, "auth");
+	assert.equal(meta.get("openai")?.source, "env");
+	assert.equal(meta.get("openai")?.sourceDetail, "OPENAI_API_KEY");
+	assert.equal(meta.get("custom")?.source, "runtime");
+	assert.equal(meta.get("xai")?.source, "built-in");
+});
+
+test("strict provider allowlist (enabledProviders) auto-hides new providers and supports batch setModels/setProviders", () => {
+	const mAgy = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+	const mWeb = { provider: "gemini-web", id: "neon:tasks", name: "Gemini Web Neon", reasoning: false };
+	const mOpenAI = { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true };
+
+	const initial = { hiddenProviders: [], hiddenModels: [], shownModels: [] };
+	// Toggling gemini-web off materializes strict allowlist with antigravity only
+	const allowlisted = setProvidersVisibility(initial, ["gemini-web"], false, ["antigravity", "gemini-web"]);
+	assert.deepEqual(allowlisted.enabledProviders, ["antigravity"]);
+
+	// Newly discovered provider 'openai' is auto-hidden until manually enabled
+	const visibleAfterNew = getVisibleModels([mAgy, mWeb, mOpenAI], allowlisted);
+	assert.deepEqual(
+		visibleAfterNew.map((m) => `${m.provider}/${m.id}`),
+		["antigravity/gemini-4-hydrogen"],
+	);
+
+	// Enabling openai adds it while keeping gemini-web hidden
+	const withOpenAI = setProvidersVisibility(allowlisted, ["openai"], true, ["antigravity", "gemini-web", "openai"]);
+	assert.deepEqual(withOpenAI.enabledProviders, ["antigravity", "openai"]);
+	assert.deepEqual(
+		getVisibleModels([mAgy, mWeb, mOpenAI], withOpenAI).map((m) => `${m.provider}/${m.id}`),
+		["antigravity/gemini-4-hydrogen", "openai/gpt-5"],
+	);
+
+	// Batch setModelsVisibility hides and shows without losing enabledProviders
+	const hidBoth = setModelsVisibility(withOpenAI, [mAgy, mOpenAI], false);
+	assert.deepEqual(hidBoth.enabledProviders, ["antigravity", "openai"]);
+	assert.deepEqual(hidBoth.hiddenModels, ["antigravity/gemini-4-hydrogen", "openai/gpt-5"]);
+	const showedBoth = setModelsVisibility(hidBoth, [mAgy, mOpenAI], true);
+	assert.deepEqual(showedBoth.hiddenModels, []);
+
+	// groupModelsByProvider places antigravity first, then extension -> models.json -> env -> built-in
+	const meta = resolveProviderMetaMap(
+		{
+			getRegisteredProviderIds: () => ["antigravity", "gemini-web"],
+			getProviderAuthStatus: (id) =>
+				id === "openai"
+					? { configured: true, source: "environment" }
+					: { configured: true, source: "models_json_key" },
+		},
+		["openai", "openrouter", "gemini-web", "antigravity"],
+	);
+	const grouped = groupModelsByProvider(
+		[mOpenAI, { provider: "openrouter", id: "r1", name: "R1", reasoning: true }, mWeb, mAgy],
+		meta,
+	);
+	assert.deepEqual(
+		grouped.map((g) => g.provider),
+		["antigravity", "gemini-web", "openrouter", "openai"],
+	);
+});
+
+test("ModelEffortPicker supports provider headers, Providers tab search, Vim v visual selection, Ctrl+a, g/G, PageUp/Down, and Ctrl+u", () => {
+	const mAgy1 = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+	const mAgy2 = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true };
+	const mWeb1 = { provider: "gemini-web", id: "neon:tasks", name: "Web Neon", reasoning: false };
+	const mEnv1 = { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true };
+	const mOr1 = { provider: "openrouter", id: "r1", name: "Router One", reasoning: true };
+
+	const allModels = sortModelsForDisplay([mOr1, mEnv1, mWeb1, mAgy1, mAgy2]);
+	const meta = resolveProviderMetaMap(
+		{
+			getRegisteredProviderIds: () => ["antigravity", "gemini-web"],
+			getProviderAuthStatus: (id) =>
+				id === "openai"
+					? { configured: true, source: "environment", label: "OPENAI_API_KEY" }
+					: id === "openrouter"
+						? { configured: true, source: "models_json_key" }
+						: { configured: false },
+		},
+		["antigravity", "gemini-web", "openai", "openrouter"],
+	);
+
+	const persisted = [];
+	const picker = new ModelEffortPicker({
+		models: allModels,
+		allModels,
+		providerMeta: meta,
+		initialModel: mAgy1,
+		initialEffort: "medium",
+		tui: { terminal: { rows: 30, columns: 100 }, requestRender() {} },
+		getTheme: () => ({ appearance: "dark" }),
+		onVisibilityChange: (next) => {
+			persisted.push(next);
+		},
+		onApply: () => {},
+		onCancel: () => {},
+	});
+
+	// Normal mode renders grouped provider headers without per-row provider suffixes
+	const normalPlain = picker.render(84).map(stripAnsi).join("\n");
+	assert.match(normalPlain, /antigravity \(2\)/);
+	assert.match(normalPlain, /gemini-web \(1\)/);
+	assert.match(normalPlain, /openrouter \(1\)/);
+	assert.match(normalPlain, /openai \(1\)/);
+	assert.doesNotMatch(normalPlain, / · gemini-web/);
+
+	// g / G and PageUp / PageDown move across grouped models
+	picker.handleInput("G");
+	assert.equal(picker.selectedModel?.provider, "openai");
+	picker.handleInput("g");
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+	picker.handleInput("\x1b[6~"); // PageDown
+	assert.equal(picker.selectedModel?.provider, "openai");
+	picker.handleInput("\x1b[5~"); // PageUp
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+
+	// Ctrl+u clears query in search mode
+	picker.handleInput("/");
+	for (const ch of "gpt") picker.handleInput(ch);
+	assert.equal(picker.query, "gpt");
+	picker.handleInput("\x15"); // Ctrl+u
+	assert.equal(picker.query, "");
+	picker.handleInput("\x1b");
+
+	// Enter config mode -> return to top -> Models tab -> visual 'v' range across provider boundary
+	picker.handleInput("c");
+	assert.equal(picker.configMode, true);
+	assert.equal(picker.configTab, "models");
+	picker.handleInput("g");
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+	picker.handleInput("v");
+	assert.equal(picker.visualActive, true);
+	// Move down 2 rows (selecting 3 models across antigravity and gemini-web: mAgy1, mAgy2, mWeb1)
+	picker.handleInput("j");
+	picker.handleInput("j");
+	const visLines = picker.render(84);
+	for (const line of visLines) {
+		assert.equal(visibleWidth(line), 84);
+		assert.ok(line.startsWith(DARK_MODAL_BG));
+		assert.ok(line.endsWith("\x1b[0m"));
+	}
+	assert.match(visLines.map(stripAnsi).join("\n"), /-- VISUAL \(3\) --/);
+
+	// j at bottom clamps instead of wrapping while in visual mode
+	picker.handleInput("G");
+	picker.handleInput("j");
+	assert.equal(picker.selectedModel?.provider, "openai");
+	// k at top clamps instead of wrapping while in visual mode
+	picker.handleInput("g");
+	picker.handleInput("k");
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+	picker.handleInput("j");
+	// Esc exits visual mode without leaving config mode
+	picker.handleInput("\x1b");
+	assert.equal(picker.visualActive, false);
+	assert.equal(picker.configMode, true);
+
+	// Mixed shown/hidden range: hide mAgy1, check header shownCount updates immediately, then visually toggle range
+	picker.handleInput("g");
+	picker.handleInput(" ");
+	assert.deepEqual(picker.visibilityConfig.hiddenModels, ["antigravity/gemini-4-hydrogen"]);
+	assert.match(picker.render(84).map(stripAnsi).join("\n"), /antigravity \(1\/2\)/);
+	picker.handleInput("v");
+	picker.handleInput("j");
+	picker.handleInput(" ");
+	assert.deepEqual(picker.visibilityConfig.hiddenModels, [
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-4-neon",
+	]);
+	assert.match(picker.render(84).map(stripAnsi).join("\n"), /antigravity \(0\/2\)/);
+	picker.handleInput("v");
+	picker.handleInput("k");
+	picker.handleInput(" ");
+	assert.deepEqual(picker.visibilityConfig.hiddenModels, []);
+
+	// Select all with Ctrl+a -> uniform hide all 5 models, then Space again shows all 5
+	picker.handleInput("\x01"); // Ctrl+a
+	assert.equal(picker.visualActive, true);
+	picker.handleInput(" ");
+	assert.equal(picker.visualActive, false);
+	assert.equal(picker.visibilityConfig.hiddenModels.length, 5);
+	picker.handleInput("\x01");
+	picker.handleInput(" ");
+	assert.equal(picker.visibilityConfig.hiddenModels.length, 0);
+
+	// Switch to Providers tab -> inspect source badges, search by source, visual toggle providers
+	picker.handleInput("\t");
+	assert.equal(picker.configTab, "providers");
+	const provLines52 = picker.render(52);
+	for (const line of provLines52) assert.equal(visibleWidth(line), 52);
+	const provPlain = picker.render(84).map(stripAnsi).join("\n");
+	assert.match(provPlain, /\[ext\]/);
+	assert.match(provPlain, /\[models\.json\]/);
+	assert.match(provPlain, /\[env\]/);
+
+	// Search by source 'env' in Providers tab
+	picker.handleInput("/");
+	for (const ch of "env") picker.handleInput(ch);
+	assert.equal(picker.selectedProvider, "openai");
+	picker.handleInput("\r");
+	// Toggle openai off -> materializes strict allowlist without openai
+	picker.handleInput(" ");
+	assert.deepEqual(picker.visibilityConfig.enabledProviders, ["antigravity", "gemini-web", "openrouter"]);
+
+	// Clear filter -> disable remaining providers with visual range -> verify Models tab empty state
+	picker.handleInput("\x1b");
+	picker.handleInput("g");
+	picker.handleInput("v");
+	picker.handleInput("j");
+	picker.handleInput("j");
+	picker.handleInput(" ");
+	assert.deepEqual(picker.visibilityConfig.enabledProviders, []);
+	picker.handleInput("\t");
+	const emptyModelsPlain = picker.render(84).map(stripAnsi).join("\n");
+	assert.match(emptyModelsPlain, /All providers disabled — press Tab for Providers or H to show all\./);
 });

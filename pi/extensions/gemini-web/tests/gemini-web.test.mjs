@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { getFooterSlots } from "../../_shared/footer.ts";
+import registerSharedMemory from "../../shared-memory.ts";
 import { createTasksStreamHandler, PiDraftSink } from "../adapter.ts";
 import {
 	CONFIG_FILENAME,
@@ -30,6 +32,14 @@ import {
 	parseTasksModelsResponse,
 } from "../models.ts";
 import { formatAnchor, parseAnchor, planTasksTurn } from "../session.ts";
+import {
+	applyRemoteStatus,
+	createIdleUiState,
+	formatFooterBadge,
+	formatStatusWidgetLines,
+	formatWorkingLine,
+	normalizeLiveStatus,
+} from "../status.ts";
 import { streamGeminiWebTasks } from "../stream.ts";
 
 async function withHttpServer(handler, fn) {
@@ -988,4 +998,506 @@ test("R3: PiDraftSink and streamGeminiWebTasks handle many deltas and multi-line
 			assert.ok(out.text.endsWith("48,49,"));
 		},
 	);
+});
+
+test("createTasksStreamHandler enforces pure pass-through when prompt toggles are off and blocks shared-memory leak", async () => {
+	// 1. Even if a stray system message enters context.messages, all-OFF config drops it outbound
+	const capturedRequests = [];
+	await withHttpServer(
+		(req, res) => {
+			let raw = "";
+			req.on("data", (chunk) => {
+				raw += chunk;
+			});
+			req.on("end", () => {
+				capturedRequests.push(JSON.parse(raw));
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+				res.end("data: [DONE]\n\n");
+			});
+		},
+		async (baseUrl) => {
+			const offHandler = createTasksStreamHandler({
+				getConfig: () => ({ ...DEFAULT_CONFIG, serverUrl: baseUrl }),
+				getFingerprint: () => "fp-off",
+			});
+			for await (const _ev of offHandler(
+				{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+				{
+					messages: [
+						{ role: "system", content: "LEAKED_BY_OTHER_EXT", timestamp: 1 },
+						{ role: "user", content: "hi", timestamp: 2 },
+					],
+				},
+			)) {
+				// drain stream
+			}
+
+			const customHandler = createTasksStreamHandler({
+				getConfig: () => ({ ...DEFAULT_CONFIG, serverUrl: baseUrl, customPrompt: "Be brief." }),
+				getFingerprint: () => "fp-custom",
+			});
+			for await (const _ev of customHandler(
+				{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+				{
+					messages: [
+						{ role: "system", content: "Be brief.", timestamp: 1 },
+						{ role: "user", content: "hi", timestamp: 2 },
+					],
+				},
+			)) {
+				// drain stream
+			}
+
+			const projHandler = createTasksStreamHandler({
+				getConfig: () => ({ ...DEFAULT_CONFIG, serverUrl: baseUrl, includeProjectContext: true }),
+				getFingerprint: () => "fp-proj",
+			});
+			for await (const _ev of projHandler(
+				{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+				{
+					messages: [
+						{ role: "system", content: "Project rules", timestamp: 1 },
+						{ role: "user", content: "hi", timestamp: 2 },
+					],
+				},
+			)) {
+				// drain stream
+			}
+		},
+	);
+
+	assert.equal(capturedRequests.length, 3);
+	assert.deepEqual(capturedRequests[0].messages, [{ role: "user", content: "hi" }]);
+	assert.deepEqual(capturedRequests[1].messages, [
+		{ role: "system", content: "Be brief." },
+		{ role: "user", content: "hi" },
+	]);
+	assert.deepEqual(capturedRequests[2].messages, [
+		{ role: "system", content: "Project rules" },
+		{ role: "user", content: "hi" },
+	]);
+
+	// 2. Integration: geminiWebExtension followed by registerSharedMemory in a project cwd yields empty systemPrompt
+	const dir = mkdtempSync(join(tmpdir(), "gw-mem-chain-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevOffline = process.env.PI_OFFLINE;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		process.env.PI_OFFLINE = "1";
+
+		const handlers = new Map();
+		const pi = {
+			registerProvider() {},
+			on(event, fn) {
+				if (!handlers.has(event)) handlers.set(event, []);
+				handlers.get(event).push(fn);
+			},
+			registerCommand() {},
+		};
+
+		let memoryExecCalls = 0;
+		geminiWebExtension(pi);
+		registerSharedMemory(pi, {
+			resolveBinary: () => "/mock/bin/agent-memory",
+			isEnabled: async () => true,
+			execFile: async () => {
+				memoryExecCalls += 1;
+				return { stdout: "LEAKED_MEMORY\n", stderr: "" };
+			},
+			spawn: () => {
+				throw new Error("should not spawn memory sync for gemini-web");
+			},
+		});
+
+		const ctx = {
+			cwd: "/tmp/non-home-project",
+			hasUI: false,
+			model: { provider: PROVIDER, id: "carbon:tasks" },
+		};
+		for (const fn of handlers.get("session_start") ?? []) {
+			await fn({}, ctx);
+		}
+
+		let currentSystemPrompt = "BASE_PI_SYSTEM_PROMPT";
+		const promptOpts = {
+			selectedTools: ["read", "bash"],
+			hiddenTools: [],
+			skills: [{ name: "audit" }],
+			contextFiles: [{ path: "/tmp/non-home-project/AGENTS.md", content: "Repo rules" }],
+			appendSystemPrompt: "",
+			forceSystemPrompt: undefined,
+		};
+		for (const fn of handlers.get("before_agent_start") ?? []) {
+			const res = await fn(
+				{
+					type: "before_agent_start",
+					systemPrompt: currentSystemPrompt,
+					systemPromptOptions: promptOpts,
+				},
+				ctx,
+			);
+			if (res && res.systemPrompt !== undefined) {
+				currentSystemPrompt = res.systemPrompt;
+			}
+		}
+
+		assert.equal(currentSystemPrompt, "");
+		assert.equal(memoryExecCalls, 0);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = prevOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("status formatters, SSE status comments, and adapter lifecycle hooks", async () => {
+	// 1. status.ts normalization & formatting
+	assert.equal(formatStatusWidgetLines(createIdleUiState()), undefined);
+	assert.equal(formatFooterBadge(createIdleUiState()), "gw: tasks");
+
+	const remote = normalizeLiveStatus({
+		cid: "c_live",
+		running: true,
+		phase: "subagents",
+		headline: "Auditing PR",
+		latest_thought: "Line 1\nTracing drag states\n",
+		latest_step: "Checking slider control",
+		steps_count: 132,
+		main_steps_count: 12,
+		subagents_running: 2,
+		subagents_total: 3,
+		subagents: [
+			{ title: "Done Subagent", cid: "c_s0", running: false, done: true, steps_count: 20 },
+			{
+				title: "Settings UI Diff",
+				cid: "c_s1",
+				running: true,
+				done: false,
+				steps_count: 71,
+				latest_thought: "Scanning workflow files",
+			},
+			{
+				title: "Wallpaper Review",
+				cid: "c_s2",
+				running: true,
+				done: false,
+				steps_count: 41,
+				latest_step: "Inspecting WallpaperPosition.js",
+			},
+			{ title: "Extra Agent", cid: "c_s3", running: false, done: true, steps_count: 5 },
+		],
+		turns_count: 2,
+		latest_rid: "r_2",
+	});
+	assert.ok(remote);
+	const merged = applyRemoteStatus({ ...createIdleUiState(), streamActive: true, startedAtMs: 1_000 }, remote, 16_000);
+	assert.match(formatWorkingLine(merged, 16_000), /^2\/3 subagents running · 132 steps · Checking slider control/);
+	assert.equal(formatFooterBadge(merged), "gw: tasks · 2/3 subagents · 132 steps");
+
+	const widgetLines = formatStatusWidgetLines(merged, 90, 16_000);
+	assert.ok(widgetLines);
+	assert.match(widgetLines[0], /^Gemini Web · Running subagents · 2\/3 subagents · 132 steps · 15s$/);
+	assert.equal(widgetLines[1], "  › Checking slider control");
+	// Running subagents sorted first, capped at 3 visible + overflow count
+	assert.match(widgetLines[2], /^ {2}● Settings UI Diff \(71 steps\) — Scanning workflow files/);
+	assert.match(widgetLines[3], /^ {2}● Wallpaper Review \(41 steps\) — Inspecting WallpaperPosition\.js/);
+	assert.match(widgetLines[4], /^ {2}✓ Done Subagent \(20 steps\)/);
+	assert.equal(widgetLines[5], "  +1 more subagents");
+
+	// Starting subagent (steps_count=0, running=true) renders "(starting)"
+	const startingRemote = normalizeLiveStatus({
+		cid: "c_start",
+		running: true,
+		phase: "subagents",
+		subagents_running: 1,
+		subagents_total: 1,
+		subagents: [{ title: "Wave 2 Implementer", cid: "c_sa_new", running: true, done: false, steps_count: 0 }],
+	});
+	assert.ok(startingRemote);
+	const startingLines = formatStatusWidgetLines(
+		applyRemoteStatus(createIdleUiState(), startingRemote, 2_000),
+		90,
+		2_000,
+	);
+	assert.ok(startingLines?.some((line) => line.includes("● Wave 2 Implementer (starting)")));
+
+	// 2. stream.ts parses : stream-open, : status, : keep-alive comments without breaking bad JSON
+	const seenComments = [];
+	await withHttpServer(
+		(_req, res) => {
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.write(': stream-open {"req_id":"req-1","account":1}\n\n');
+			res.write(": status {malformed-json\n\n");
+			res.write(
+				'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking step\\n"},"finish_reason":null}]}\n\n: status {"cid":"c_123","phase":"thinking","request_id":"req-1"}\n\n',
+			);
+			res.write(': keep-alive {"phase":"streaming","cid":"c_123"}\n\n');
+			res.write('data: {"choices":[{"index":0,"delta":{"content":"Plan ready"},"finish_reason":"stop"}]}\n\n');
+			res.end("data: [DONE]\n\n");
+		},
+		async (baseUrl) => {
+			const rec = makeRecorderSink();
+			await streamGeminiWebTasks(
+				{
+					baseUrl,
+					modelId: "carbon:tasks",
+					sessionId: "gw-comments",
+					nextAnchor: "gw-comments/1|fp",
+					messages: [{ role: "user", content: "hi" }],
+					onStatusComment: (c) => seenComments.push(c),
+				},
+				rec.sink,
+			);
+			assert.equal(rec.result().finishReason, "stop");
+			assert.equal(rec.result().text, "Plan ready");
+			assert.deepEqual(seenComments, [
+				{ kind: "stream-open", requestId: "req-1", account: 1 },
+				{ kind: "status", cid: "c_123", phase: "thinking", requestId: "req-1" },
+				{ kind: "keep-alive", cid: "c_123", phase: "streaming" },
+			]);
+
+			// 3. adapter.ts fires lifecycle hooks
+			const hookTrace = [];
+			const adapter = createTasksStreamHandler({
+				getConfig: () => ({ ...DEFAULT_CONFIG, serverUrl: baseUrl }),
+				getFingerprint: () => "fp-hook",
+				onTurnStart: (info) => hookTrace.push(`start:${info.sessionId}`),
+				onStatusComment: (c) => hookTrace.push(`comment:${c.kind}:${c.cid ?? ""}`),
+				onThinkingDelta: (d) => hookTrace.push(`think:${d.trim()}`),
+				onTextDelta: (d) => hookTrace.push(`text:${d}`),
+				onTurnEnd: (info) => hookTrace.push(`end:${info.outcome}`),
+			});
+			for await (const _ev of adapter(
+				{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+				{ messages: [{ role: "user", content: "hi" }] },
+			)) {
+				// drain
+			}
+			assert.equal(hookTrace[0].startsWith("start:"), true);
+			assert.ok(hookTrace.includes("comment:status:c_123"));
+			assert.ok(hookTrace.includes("think:Thinking step"));
+			assert.ok(hookTrace.includes("text:Plan ready"));
+			assert.equal(hookTrace.at(-1), "end:done");
+		},
+	);
+});
+
+test("geminiWebExtension tracks live status across post-stream subagents, mux:parked, errors, and /gemini-web-status", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-live-ext-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevOffline = process.env.PI_OFFLINE;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		process.env.PI_OFFLINE = "1";
+
+		let statusStep = 0;
+		let statusHits = 0;
+		let failStatus = false;
+
+		await withHttpServer(
+			(req, res) => {
+				if (req.url?.startsWith("/v1/chat/completions")) {
+					res.writeHead(200, { "Content-Type": "text/event-stream" });
+					res.write(': stream-open {"req_id":"req-9"}\n\n');
+					res.write(
+						'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Launching subagents\\n"},"finish_reason":null}]}\n\n: status {"cid":"c_run","phase":"thinking","request_id":"req-9"}\n\n',
+					);
+					res.write(
+						'data: {"choices":[{"index":0,"delta":{"content":"Plan posted."},"finish_reason":"stop"}]}\n\n',
+					);
+					res.end("data: [DONE]\n\n");
+					return;
+				}
+				if (req.url?.startsWith("/v1/chats/status")) {
+					statusHits += 1;
+					if (failStatus) {
+						res.writeHead(503, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ detail: "bridge offline" }));
+						return;
+					}
+					statusStep += 1;
+					res.writeHead(200, { "Content-Type": "application/json" });
+					if (statusStep <= 2) {
+						res.end(
+							JSON.stringify({
+								cid: "c_run",
+								running: true,
+								phase: "subagents",
+								headline: "Auditing wallpaper PR",
+								latest_step: "Checking QML diff",
+								steps_count: 10 + statusStep,
+								subagents_running: 1,
+								subagents_total: 2,
+								subagents: [
+									{ title: "UI Diff", cid: "c_sa1", running: true, done: false, steps_count: 8 + statusStep },
+									{ title: "Drift Trace", cid: "c_sa2", running: false, done: true, steps_count: 2 },
+								],
+								turns_count: 1,
+								latest_rid: "r_1",
+							}),
+						);
+					} else {
+						res.end(
+							JSON.stringify({
+								cid: "c_run",
+								running: false,
+								phase: "idle",
+								headline: "Audit complete",
+								steps_count: 15,
+								subagents_running: 0,
+								subagents_total: 2,
+								turns_count: 2,
+								latest_rid: "r_2",
+							}),
+						);
+					}
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				writeConfig(dir, { ...DEFAULT_CONFIG, serverUrl: baseUrl });
+
+				let providerDef = null;
+				const handlers = new Map();
+				const commands = new Map();
+				const busListeners = new Map();
+				const emittedBus = [];
+
+				const pi = {
+					registerProvider(def) {
+						providerDef = def;
+					},
+					on(ev, fn) {
+						if (!handlers.has(ev)) handlers.set(ev, []);
+						handlers.get(ev).push(fn);
+					},
+					registerCommand(name, def) {
+						commands.set(name, def);
+					},
+					events: {
+						on(ev, fn) {
+							if (!busListeners.has(ev)) busListeners.set(ev, new Set());
+							busListeners.get(ev).add(fn);
+							return () => busListeners.get(ev)?.delete(fn);
+						},
+						emit(ev, data) {
+							emittedBus.push({ ev, data });
+							for (const fn of busListeners.get(ev) ?? []) fn(data);
+						},
+					},
+				};
+
+				const widgetCalls = [];
+				const workingCalls = [];
+				const notifyCalls = [];
+				const statusCalls = [];
+
+				const ctx = {
+					hasUI: true,
+					model: { provider: PROVIDER, id: "carbon:tasks" },
+					sessionManager: { getBranch: () => [] },
+					ui: {
+						setStatus(key, text) {
+							statusCalls.push({ key, text });
+						},
+						setWorkingMessage(msg) {
+							workingCalls.push(msg);
+						},
+						setWidget(key, lines, opts) {
+							widgetCalls.push({ key, lines, opts });
+						},
+						notify(msg, type) {
+							notifyCalls.push({ msg, type });
+						},
+					},
+				};
+
+				geminiWebExtension(pi, { pollIntervalMs: 35, firstPollDelayMs: 15 });
+				assert.ok(providerDef);
+				for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+				const gwSlot = getFooterSlots("left").find((s) => s.id === "gemini-web:status");
+				assert.ok(gwSlot);
+				const idTheme = { fg: (_c, t) => t };
+				assert.equal(gwSlot.render({ width: 80, snapshot: { provider: "antigravity" }, theme: idTheme }), "");
+				assert.equal(gwSlot.render({ width: 80, snapshot: { provider: PROVIDER }, theme: idTheme }), "gw: tasks");
+
+				// Stream turn -> initial subagent state persists post-stream -> settles on turn 2
+				const evStream = providerDef.stream(
+					{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+					{ messages: [{ role: "user", content: "audit all" }] },
+				);
+				for await (const _ev of evStream) {
+					// drain
+				}
+
+				for (let i = 0; i < 40; i++) {
+					if (emittedBus.some((e) => e.ev === "gemini-web:busy" && e.data?.settled === true)) break;
+					await new Promise((r) => setTimeout(r, 20));
+				}
+
+				assert.ok(workingCalls.some((m) => typeof m === "string" && m.includes("Thinking")));
+				assert.equal(workingCalls.at(-1), undefined);
+				assert.ok(widgetCalls.some((w) => Array.isArray(w.lines) && w.lines[0].includes("1/2 subagents")));
+				assert.equal(widgetCalls.at(-1)?.lines, undefined);
+				assert.ok(
+					emittedBus.some((e) => e.ev === "gemini-web:busy" && e.data?.busy === true),
+					"expected remote busy=true event",
+				);
+				assert.ok(
+					emittedBus.some((e) => e.ev === "gemini-web:busy" && e.data?.busy === false && e.data?.settled === true),
+					"expected remote settled event",
+				);
+				assert.ok(notifyCalls.some((n) => n.msg.includes("Gemini Web background task finished")));
+
+				// /gemini-web-status attaches watch, mux:parked pauses polling, /gemini-web-status off stops
+				statusStep = 0;
+				const statusCmd = commands.get("gemini-web-status");
+				assert.ok(statusCmd);
+				await statusCmd.handler("https://gemini.google.com/u/1/app/run", ctx);
+				assert.ok(notifyCalls.some((n) => n.msg.includes("1/2 subagents")));
+
+				pi.events.emit("mux:parked", { parked: true });
+				const hitsWhileParked = statusHits;
+				await new Promise((r) => setTimeout(r, 90));
+				assert.equal(statusHits, hitsWhileParked);
+
+				await statusCmd.handler("off", ctx);
+				assert.equal(widgetCalls.at(-1)?.lines, undefined);
+
+				// Bounded error backoff stops cleanly on repeated 503s (unpark first so polling runs)
+				pi.events.emit("mux:parked", { parked: false });
+				statusStep = 0;
+				await statusCmd.handler("c_run", ctx);
+				const hitsBeforeBackoff = statusHits;
+				failStatus = true;
+				for (let i = 0; i < 80; i++) {
+					if (widgetCalls.at(-1)?.lines === undefined) break;
+					await new Promise((r) => setTimeout(r, 35));
+				}
+				assert.ok(
+					statusHits >= hitsBeforeBackoff + 5,
+					`expected backoff retries >= 5, got ${statusHits - hitsBeforeBackoff}`,
+				);
+				assert.equal(widgetCalls.at(-1)?.lines, undefined);
+
+				for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+				assert.equal(
+					getFooterSlots("left").some((s) => s.id === "gemini-web:status"),
+					false,
+				);
+			},
+		);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = prevOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

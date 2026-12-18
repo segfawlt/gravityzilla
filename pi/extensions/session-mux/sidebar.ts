@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { DEFAULT_KEYMAPS } from "../_shared/config.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import { VisualRangeSelection } from "../_shared/visual-select.ts";
 import type { DeleteSessionResult } from "./archive.ts";
 import type { SessionHeartbeat } from "./heartbeat.ts";
 import {
@@ -22,6 +23,7 @@ import {
 	normalizeSessionPath,
 	normDir,
 	type OpenedSessionItem,
+	resolveProgressPillRole,
 	type SessionProgress,
 	type SessionProgressCache,
 } from "./progress.ts";
@@ -218,8 +220,10 @@ export class OpenedSessionsSidebar implements Component {
 	#scrollRow = 0;
 	#focused = false;
 	#paused = false;
-	#confirm: { op: ConfirmOp; item: OpenedSessionItem } | null = null;
+	#visual = new VisualRangeSelection();
+	#confirm: { op: ConfirmOp; items: OpenedSessionItem[] } | null = null;
 	#notice: string | null = null;
+	#opInFlight = false;
 	#busyFiles = new Set<string>();
 	#spinnerFrame = 0;
 	#spinnerTimer: ReturnType<typeof setInterval> | undefined;
@@ -274,6 +278,10 @@ export class OpenedSessionsSidebar implements Component {
 		return this.#paused;
 	}
 
+	get visualActive(): boolean {
+		return this.#visual.active;
+	}
+
 	get hasSpinnerTimer(): boolean {
 		return Boolean(this.#spinnerTimer);
 	}
@@ -312,8 +320,9 @@ export class OpenedSessionsSidebar implements Component {
 		if (focused && !this.#confirm) {
 			const curIdx = this.#items.findIndex((it) => it.isCurrent);
 			if (curIdx >= 0) this.#selectedIndex = curIdx;
-		} else if (!focused && this.#confirm) {
-			this.#confirm = null;
+		} else if (!focused) {
+			this.#visual.clear();
+			if (this.#confirm) this.#confirm = null;
 		}
 		this.invalidate();
 		this.#tui.requestRender();
@@ -343,7 +352,7 @@ export class OpenedSessionsSidebar implements Component {
 		return items
 			.map(
 				(it) =>
-					`${it.paneId}:${it.sessionFile}:${it.cwd}:${it.title}:${it.isCurrent ? 1 : 0}:${it.isBusy ? 1 : 0}:${it.inPool ? 1 : 0}:${it.progress?.pill ?? ""}:${it.progress?.status ?? ""}`,
+					`${it.paneId}:${it.sessionFile}:${it.cwd}:${it.title}:${it.isCurrent ? 1 : 0}:${it.isBusy ? 1 : 0}:${it.inPool ? 1 : 0}:${it.unreadDone ? 1 : 0}:${it.progress?.pill ?? ""}:${it.progress?.status ?? ""}`,
 			)
 			.join("|");
 	}
@@ -445,6 +454,24 @@ export class OpenedSessionsSidebar implements Component {
 		return this.#busyFiles.has(filePath) || this.#busyFiles.has(normalizeSessionPath(filePath));
 	}
 
+	#sessionKey(filePath: string): string {
+		return normalizeSessionPath(filePath) || filePath;
+	}
+
+	#getVisualTargets(): OpenedSessionItem[] {
+		if (!this.#visual.active) {
+			return this.selectedItem ? [this.selectedItem] : [];
+		}
+		return this.#visual.resolveItems(this.#items, (it) => this.#sessionKey(it.sessionFile), this.#selectedIndex);
+	}
+
+	#reportActionError(prefix: string, err: unknown): void {
+		if (this.#disposed) return;
+		this.#notice = `${prefix}: ${err instanceof Error ? err.message : String(err)}`;
+		this.invalidate();
+		this.#tui.requestRender();
+	}
+
 	#moveSelection(delta: number): void {
 		if (this.#items.length === 0) return;
 		this.#selectedIndex = Math.max(0, Math.min(this.#items.length - 1, this.#selectedIndex + delta));
@@ -453,39 +480,158 @@ export class OpenedSessionsSidebar implements Component {
 		this.#tui.requestRender();
 	}
 
-	#requestAction(op: ConfirmOp, item: OpenedSessionItem, skipConfirmIfIdle = false): boolean {
-		if (this.#isBusyPath(item.sessionFile)) {
+	#clearVisualAndUnfocus(): void {
+		this.#visual.clear();
+		this.invalidate();
+		this.#onUnfocus();
+	}
+
+	#requestAction(op: ConfirmOp, items: readonly OpenedSessionItem[], skipConfirmIfIdle = false): boolean {
+		if (items.length === 0) return false;
+		if (this.#opInFlight || items.some((item) => this.#isBusyPath(item.sessionFile))) {
 			this.#notice = "Action already in progress";
 			this.invalidate();
 			this.#tui.requestRender();
 			return false;
 		}
-		if (op === "delete" || !skipConfirmIfIdle || item.isBusy) {
-			this.#notice = null;
-			this.#confirm = { op, item };
-			this.invalidate();
-			this.#tui.requestRender();
-			return true;
-		}
-		this.#executeOp(op, item);
-		return false;
-	}
-
-	#executeOp(op: ConfirmOp, item: OpenedSessionItem): void {
-		if (item.isCurrent) {
-			this.#onUnfocus();
-			void Promise.resolve(this.#onCurrentOp(op, item)).catch((err) => {
-				if (this.#disposed) return;
-				this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+		if (items.length === 1 && items[0]) {
+			const only = items[0];
+			if (op === "delete" || !skipConfirmIfIdle || only.isBusy) {
+				this.#notice = null;
+				this.#confirm = { op, items: [only] };
 				this.invalidate();
 				this.#tui.requestRender();
-			});
+				return true;
+			}
+			this.#visual.clear();
+			this.#executeOp(op, only);
+			return false;
+		}
+		this.#notice = null;
+		this.#confirm = { op, items: [...items] };
+		this.invalidate();
+		this.#tui.requestRender();
+		return true;
+	}
+
+	#executeBulkOp(op: ConfirmOp, items: readonly OpenedSessionItem[]): void {
+		const currentItem = items.find((it) => it.isCurrent);
+		const nonCurrent = items.filter((it) => !it.isCurrent);
+		if (nonCurrent.length === 0 && currentItem) {
+			this.#executeOp(op, currentItem);
 			return;
 		}
 
+		this.#opInFlight = true;
+		for (const item of items) {
+			const norm = normalizeSessionPath(item.sessionFile);
+			this.#busyFiles.add(item.sessionFile);
+			if (norm) this.#busyFiles.add(norm);
+		}
+
+		const verbGerund = op === "delete" ? "Deleting" : op === "archive" ? "Archiving" : "Closing";
+		this.#notice = `${verbGerund} 1/${items.length}…`;
+		this.invalidate();
+		this.#tui.requestRender();
+
+		void (async () => {
+			let succeeded = 0;
+			let failed = 0;
+			try {
+				for (let i = 0; i < nonCurrent.length; i++) {
+					const item = nonCurrent[i];
+					if (!item) continue;
+					if (!this.#disposed) {
+						this.#notice = `${verbGerund} ${i + 1}/${items.length}…`;
+						this.invalidate();
+						this.#tui.requestRender();
+					}
+					try {
+						const res =
+							op === "delete"
+								? await this.#onDelete(item)
+								: op === "archive"
+									? await this.#onArchive(item)
+									: await this.#onClose(item);
+						if (res.ok) {
+							const normTarget = normalizeSessionPath(item.sessionFile);
+							this.#live = this.#live.filter(
+								(hb) =>
+									hb.sessionFile !== item.sessionFile &&
+									(!normTarget || normalizeSessionPath(hb.sessionFile) !== normTarget),
+							);
+							succeeded++;
+						} else {
+							failed++;
+						}
+					} catch {
+						failed++;
+					}
+				}
+
+				if (this.#disposed) return;
+				this.#rebuildItems();
+
+				if (currentItem && failed === 0) {
+					this.#onUnfocus();
+					try {
+						await this.#onCurrentOp(op, currentItem);
+					} catch (err) {
+						if (!this.#disposed) {
+							this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+							this.invalidate();
+							this.#tui.requestRender();
+						}
+					}
+					return;
+				}
+
+				const pastVerb = op === "delete" ? "Deleted" : op === "archive" ? "Archived" : "Closed";
+				if (failed > 0 && succeeded === 0) {
+					this.#notice = currentItem ? `${failed} failed; kept current` : `${op} failed (${failed})`;
+				} else if (failed > 0) {
+					this.#notice = currentItem
+						? `${succeeded} ok, ${failed} fail; kept current`
+						: `${pastVerb} ${succeeded} (${failed} failed)`;
+				} else {
+					this.#notice = `${pastVerb} ${succeeded} sessions`;
+				}
+				this.invalidate();
+				this.#tui.requestRender();
+			} finally {
+				for (const item of items) {
+					const norm = normalizeSessionPath(item.sessionFile);
+					this.#busyFiles.delete(item.sessionFile);
+					if (norm) this.#busyFiles.delete(norm);
+				}
+				this.#opInFlight = false;
+			}
+		})();
+	}
+
+	#executeOp(op: ConfirmOp, item: OpenedSessionItem): void {
 		const normTarget = normalizeSessionPath(item.sessionFile);
+		this.#opInFlight = true;
 		this.#busyFiles.add(item.sessionFile);
 		if (normTarget) this.#busyFiles.add(normTarget);
+
+		if (item.isCurrent) {
+			this.#onUnfocus();
+			void Promise.resolve(this.#onCurrentOp(op, item))
+				.catch((err) => {
+					if (this.#disposed) return;
+					this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+					this.invalidate();
+					this.#tui.requestRender();
+				})
+				.finally(() => {
+					this.#busyFiles.delete(item.sessionFile);
+					if (normTarget) this.#busyFiles.delete(normTarget);
+					this.#opInFlight = false;
+				});
+			return;
+		}
+
 		this.#notice =
 			op === "delete"
 				? `Deleting "${item.title}"…`
@@ -535,6 +681,7 @@ export class OpenedSessionsSidebar implements Component {
 			.finally(() => {
 				this.#busyFiles.delete(item.sessionFile);
 				if (normTarget) this.#busyFiles.delete(normTarget);
+				this.#opInFlight = false;
 			});
 	}
 
@@ -550,8 +697,9 @@ export class OpenedSessionsSidebar implements Component {
 				return { handled: true, focus: true, render: true };
 			}
 			this.#selectedIndex = hit.index;
+			this.#visual.clear();
 			if (event.x >= hit.closeColStart && event.x <= hit.closeColEnd) {
-				const needsConfirm = this.#requestAction("close", item, true);
+				const needsConfirm = this.#requestAction("close", [item], true);
 				return needsConfirm ? { handled: true, focus: true, render: true } : { handled: true, render: true };
 			}
 			this.#confirm = null;
@@ -559,10 +707,7 @@ export class OpenedSessionsSidebar implements Component {
 			this.invalidate();
 			if (!item.isCurrent) {
 				void Promise.resolve(this.#onSwitch(item)).catch((err) => {
-					if (this.#disposed) return;
-					this.#notice = `Switch failed: ${err instanceof Error ? err.message : String(err)}`;
-					this.invalidate();
-					this.#tui.requestRender();
+					this.#reportActionError("Switch failed", err);
 				});
 				return { handled: true, render: true };
 			}
@@ -576,19 +721,21 @@ export class OpenedSessionsSidebar implements Component {
 
 		if (matchesKey(data, this.#hideKey as KeyId)) {
 			this.#confirm = null;
+			this.#visual.clear();
 			this.invalidate();
 			(this.#onHide ?? this.#onUnfocus)();
 			return;
 		}
 		if (matchesKey(data, this.#focusKey as KeyId)) {
 			this.#confirm = null;
+			this.#visual.clear();
 			this.invalidate();
 			this.#onUnfocus();
 			return;
 		}
 
 		if (this.#confirm) {
-			const { op, item } = this.#confirm;
+			const { op, items } = this.#confirm;
 			const ch = decodedChar(data)?.toLowerCase();
 			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || ch === "n") {
 				this.#confirm = null;
@@ -598,19 +745,33 @@ export class OpenedSessionsSidebar implements Component {
 			}
 			if (matchesKey(data, "enter") || matchesKey(data, "return") || ch === "y") {
 				this.#confirm = null;
+				this.#visual.clear();
 				this.refresh();
-				const liveItem =
-					this.#items.find(
-						(it) => normalizeSessionPath(it.sessionFile) === normalizeSessionPath(item.sessionFile),
-					) ?? item;
-				this.#executeOp(op, liveItem);
+				const liveItems = items.map(
+					(it) =>
+						this.#items.find(
+							(cur) => normalizeSessionPath(cur.sessionFile) === normalizeSessionPath(it.sessionFile),
+						) ?? it,
+				);
+				if (liveItems.length === 1 && liveItems[0]) {
+					this.#executeOp(op, liveItems[0]);
+				} else if (liveItems.length > 1) {
+					this.#executeBulkOp(op, liveItems);
+				}
 				return;
 			}
 			return;
 		}
 
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-			this.#onUnfocus();
+			if (this.#visual.active && matchesKey(data, "escape")) {
+				this.#visual.clear();
+				this.#notice = null;
+				this.invalidate();
+				this.#tui.requestRender();
+				return;
+			}
+			this.#clearVisualAndUnfocus();
 			return;
 		}
 		const ch = decodedChar(data);
@@ -620,21 +781,17 @@ export class OpenedSessionsSidebar implements Component {
 			if (item) {
 				this.#selectedIndex = targetIdx;
 				this.#notice = null;
-				this.invalidate();
-				this.#onUnfocus();
+				this.#clearVisualAndUnfocus();
 				if (!item.isCurrent) {
 					void Promise.resolve(this.#onSwitch(item)).catch((err) => {
-						if (this.#disposed) return;
-						this.#notice = `Switch failed: ${err instanceof Error ? err.message : String(err)}`;
-						this.invalidate();
-						this.#tui.requestRender();
+						this.#reportActionError("Switch failed", err);
 					});
 				}
 			}
 			return;
 		}
 		if (ch === "q") {
-			this.#onUnfocus();
+			this.#clearVisualAndUnfocus();
 			return;
 		}
 		if (matchesKey(data, "up") || matchesKey(data, "ctrl+k") || ch === "k") {
@@ -645,46 +802,94 @@ export class OpenedSessionsSidebar implements Component {
 			this.#moveSelection(1);
 			return;
 		}
+		if (matchesKey(data, "pageUp")) {
+			this.#moveSelection(-6);
+			return;
+		}
+		if (matchesKey(data, "pageDown")) {
+			this.#moveSelection(6);
+			return;
+		}
+		if (ch === "g") {
+			if (this.#items.length > 0) {
+				this.#selectedIndex = 0;
+				this.#notice = null;
+				this.invalidate();
+				this.#tui.requestRender();
+			}
+			return;
+		}
+		if (ch === "G") {
+			if (this.#items.length > 0) {
+				this.#selectedIndex = this.#items.length - 1;
+				this.#notice = null;
+				this.invalidate();
+				this.#tui.requestRender();
+			}
+			return;
+		}
+		if (ch === "v") {
+			const item = this.selectedItem;
+			if (item) {
+				this.#visual.toggle(this.#sessionKey(item.sessionFile));
+				this.#notice = null;
+				this.invalidate();
+				this.#tui.requestRender();
+			}
+			return;
+		}
+		if (matchesKey(data, "ctrl+a")) {
+			const first = this.#items[0];
+			if (first) {
+				this.#visual.enter(this.#sessionKey(first.sessionFile));
+				this.#selectedIndex = this.#items.length - 1;
+				this.#notice = null;
+				this.invalidate();
+				this.#tui.requestRender();
+			}
+			return;
+		}
 		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
 			const item = this.selectedItem;
-			if (!item) {
-				this.#onUnfocus();
-				return;
-			}
-			this.#onUnfocus();
+			this.#clearVisualAndUnfocus();
+			if (!item) return;
 			if (!item.isCurrent) {
-				void Promise.resolve(this.#onSwitch(item)).catch(() => {});
+				void Promise.resolve(this.#onSwitch(item)).catch((err) => {
+					this.#reportActionError("Switch failed", err);
+				});
 			}
 			return;
 		}
 		if (ch === "x" || ch === "X") {
-			const item = this.selectedItem;
-			if (item) this.#requestAction("close", item, true);
+			const targets = this.#getVisualTargets();
+			if (targets.length > 0) this.#requestAction("close", targets, true);
 			return;
 		}
 		if (ch === "a") {
-			const item = this.selectedItem;
-			if (item) this.#requestAction("archive", item, true);
+			const targets = this.#getVisualTargets();
+			if (targets.length > 0) this.#requestAction("archive", targets, true);
 			return;
 		}
 		if (ch === "d" || ch === "D") {
-			const item = this.selectedItem;
-			if (item) this.#requestAction("delete", item, false);
+			const targets = this.#getVisualTargets();
+			if (targets.length > 0) this.#requestAction("delete", targets, false);
 			return;
 		}
 		if (ch === "n" || ch === "N") {
 			const targetCwd = this.selectedItem?.cwd || this.#currentCwd;
-			this.#onUnfocus();
-			void Promise.resolve(this.#onNewInDir(targetCwd)).catch(() => {});
+			this.#clearVisualAndUnfocus();
+			void Promise.resolve(this.#onNewInDir(targetCwd)).catch((err) => {
+				this.#reportActionError("New session failed", err);
+			});
 			return;
 		}
 		if (ch === "s" || ch === "S") {
-			this.#onUnfocus();
+			this.#clearVisualAndUnfocus();
 			void Promise.resolve(this.#onOpenSwitcher("sessions")).catch(() => {});
 			return;
 		}
 		if (ch === "o" || ch === "O") {
-			this.#onUnfocus();
+			this.#clearVisualAndUnfocus();
 			void Promise.resolve(this.#onOpenSwitcher("pick-folder")).catch(() => {});
 			return;
 		}
@@ -723,12 +928,23 @@ export class OpenedSessionsSidebar implements Component {
 		if (this.#confirm) {
 			const verb = this.#confirm.op === "delete" ? "Delete" : this.#confirm.op === "archive" ? "Archive" : "Stop";
 			const role: PanelColorRole = this.#confirm.op === "delete" ? "error" : "warning";
-			const maxT = Math.max(6, innerW - verb.length - 4);
-			const safeT = truncateToWidth(this.#confirm.item.title, maxT, "…");
-			footerLines.push(paintSidebarLine(pt.fg(role, `${verb} "${safeT}"?`), w, pt, borderRole));
+			if (this.#confirm.items.length === 1 && this.#confirm.items[0]) {
+				const maxT = Math.max(6, innerW - verb.length - 4);
+				const safeT = truncateToWidth(this.#confirm.items[0].title, maxT, "…");
+				footerLines.push(paintSidebarLine(pt.fg(role, `${verb} "${safeT}"?`), w, pt, borderRole));
+			} else {
+				footerLines.push(
+					paintSidebarLine(pt.fg(role, `${verb} ${this.#confirm.items.length} sessions?`), w, pt, borderRole),
+				);
+			}
 			footerLines.push(paintSidebarLine(pt.fg("muted", "y/Enter yes · n/Esc no"), w, pt, borderRole));
 		} else if (this.#notice) {
 			footerLines.push(paintSidebarLine(pt.fg("warning", this.#notice), w, pt, borderRole));
+		} else if (this.#focused && this.#visual.active) {
+			const visCount = this.#getVisualTargets().length;
+			footerLines.push(
+				paintSidebarLine(pt.fg("muted", `VISUAL (${visCount}) · x · a · d · Esc`), w, pt, borderRole),
+			);
 		} else if (this.#focused) {
 			const focusHint = innerW >= 25 ? "1-9 · Enter · x · d · Esc" : "1-9 · Enter · x · d";
 			footerLines.push(paintSidebarLine(pt.fg("muted", focusHint), w, pt, borderRole));
@@ -785,6 +1001,13 @@ export class OpenedSessionsSidebar implements Component {
 
 			const numWidth = String(this.#items.length).length;
 			const visibleRows = displayRows.slice(this.#scrollRow, this.#scrollRow + listBudget);
+			const visualIndices =
+				(this.#focused || this.#confirm !== null) && this.#visual.active
+					? this.#visual.resolveIndices(
+							this.#items.map((it) => this.#sessionKey(it.sessionFile)),
+							this.#selectedIndex,
+						)
+					: new Set<number>();
 
 			for (const row of visibleRows) {
 				if (row.kind === "spacer") {
@@ -798,8 +1021,9 @@ export class OpenedSessionsSidebar implements Component {
 
 				const { item, itemIndex, displayNumber } = row;
 				const isSelected = itemIndex === this.#selectedIndex;
+				const inVisual = visualIndices.has(itemIndex);
 				const focusActive = this.#focused || this.#confirm !== null;
-				const highlightRow = focusActive ? isSelected : item.isCurrent;
+				const highlightRow = focusActive ? isSelected || inVisual : item.isCurrent;
 
 				const numStr = String(displayNumber).padStart(numWidth, " ");
 				const numRole: PanelColorRole = item.isCurrent || highlightRow ? "active" : "muted";
@@ -807,26 +1031,26 @@ export class OpenedSessionsSidebar implements Component {
 
 				const prefixParts: string[] = [];
 				if (item.progress?.pill) {
-					const pillRole: PanelColorRole =
-						item.progress.status === "working" || item.progress.status === "planning"
-							? "warning"
-							: item.progress.doneCount === item.progress.totalCount
-								? "success"
-								: "active";
-					prefixParts.push(pt.fg(pillRole, item.progress.pill));
+					prefixParts.push(pt.fg(resolveProgressPillRole(item.progress), item.progress.pill));
 				}
 
 				const closeGlyph = pt.fg(highlightRow || isSelected ? "muted" : "faint", "×");
 				const titleRole: PanelColorRole = item.isCurrent ? "active" : "text";
-				const rawLeft = ` ${numPart} ${pt.fg(titleRole, item.title, { bold: item.isCurrent || highlightRow })}`;
+				const leadGlyph = inVisual && !isSelected ? pt.fg("active", "▌") : " ";
+				const rawLeft = `${leadGlyph}${numPart} ${pt.fg(titleRole, item.title, { bold: item.isCurrent || highlightRow })}`;
 
 				const buildRow = (spinGlyph: string): string => {
-					const stateIcon = item.isBusy
-						? pt.fg("warning", spinGlyph)
-						: !item.inPool && this.#inTmux && !item.isCurrent
-							? pt.fg("muted", "◫")
-							: pt.fg(highlightRow ? "muted" : "faint", "○");
-					const rightStr = [...prefixParts, stateIcon, closeGlyph].join(" ");
+					const isSplitVisible = !item.inPool && this.#inTmux && !item.isCurrent;
+					const stateIcons: string[] = [];
+					if (item.isBusy) {
+						stateIcons.push(pt.fg("warning", spinGlyph));
+					} else if (item.unreadDone) {
+						stateIcons.push(pt.fg("success", "✓"));
+					}
+					if (isSplitVisible && !item.isBusy) {
+						stateIcons.push(pt.fg("muted", "◫"));
+					}
+					const rightStr = [...prefixParts, ...stateIcons, closeGlyph].join(" ");
 					const rightW = visibleWidth(rightStr);
 					const leftBudget = Math.max(5, innerW - rightW - 1);
 					const safeLeft = truncateToWidth(rawLeft, leftBudget, "…");

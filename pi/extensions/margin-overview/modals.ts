@@ -1,6 +1,6 @@
 import { relative } from "node:path";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { FULL_RESET, type PanelColorRole, type PanelTheme, resolveAgentRole, SAFE_RESET } from "./palette.ts";
+import { type PanelColorRole, type PanelTheme, resolveAgentRole } from "./palette.ts";
 import type { OverviewUsedCategory, OverviewUsedItem } from "./store.ts";
 
 export const USED_CATEGORIES = ["files", "memory", "learnings", "skills", "shell", "web", "agents"] as const;
@@ -101,21 +101,25 @@ function frameModalBox(
 ): string[] {
 	const boxW = Math.max(20, innerWidth - 2);
 	const contentW = Math.max(10, boxW - 4);
+	const maxBody = Math.max(2, maxHeight - 3);
+
 	const border = (ch: string) => pt.fg("border", ch);
 
 	const wrapBoxLine = (styledText: string): string => {
-		const trunc = truncateToWidth(styledText, contentW, "").replaceAll("\x1b[0m", SAFE_RESET);
+		const trunc = truncateToWidth(styledText, contentW, "");
 		const pad = Math.max(0, contentW - visibleWidth(trunc));
-		return `${border("│")} ${trunc}${" ".repeat(pad)} ${border("│")}${FULL_RESET}`;
+		return pt.paintSurface("modal", `${border("│")} ${trunc}${" ".repeat(pad)} ${border("│")}`);
 	};
 
 	const safeTitle = truncateToWidth(title, Math.max(4, boxW - 4), "…").replaceAll("\x1b[0m", "");
 	const titlePad = Math.max(0, boxW - 4 - visibleWidth(safeTitle));
-	const top = `${border("╭─ ")}${pt.fg("label", safeTitle, { bold: true })}${border(`${"─".repeat(titlePad)}╮`)}${FULL_RESET}`;
-	const bottom = `${border(`╰${"─".repeat(Math.max(1, boxW - 2))}╯`)}${FULL_RESET}`;
+	const top = pt.paintSurface(
+		"modal",
+		`${border("╭─ ")}${pt.fg("label", safeTitle, { bold: true })}${border(`${"─".repeat(titlePad)}╮`)}`,
+	);
+	const bottom = pt.paintSurface("modal", border(`╰${"─".repeat(Math.max(1, boxW - 2))}╯`));
 	const hintLine = wrapBoxLine(pt.fg("faint", footerHint));
 
-	const maxBody = Math.max(2, maxHeight - 3);
 	const visibleBody = bodyLines.slice(0, maxBody).map(wrapBoxLine);
 	return [top, ...visibleBody, hintLine, bottom];
 }
@@ -197,7 +201,13 @@ export function renderUsedModal(
 		const wrappedEntry = wrapTextWithAnsi(entry.text, Math.max(8, contentW - 2));
 		wrappedEntry.forEach((chunk, lineIdx) => {
 			const lead = lineIdx === 0 ? marker : "  ";
-			rowLines.push(`${lead}${pt.fg(textRole, chunk, { bold: isSel })}`);
+			const rawLine = `${lead}${pt.fg(textRole, chunk, { bold: isSel })}`;
+			if (isSel && pt.hasSelectedBg()) {
+				const pad = Math.max(0, contentW - visibleWidth(rawLine));
+				rowLines.push(pt.bgSelected(`${rawLine}${" ".repeat(pad)}`));
+			} else {
+				rowLines.push(rawLine);
+			}
 		});
 		if (isSel && entry.summary) {
 			const wrapped = wrapTextWithAnsi(entry.summary, Math.max(8, contentW - 4));

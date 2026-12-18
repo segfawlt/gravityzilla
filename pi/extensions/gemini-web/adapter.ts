@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { type GeminiWebConfig, resolveServerUrl } from "./config.ts";
 import { planTasksTurn, type TranscriptMessageLike } from "./session.ts";
-import { type StreamSink, streamGeminiWebTasks } from "./stream.ts";
+import { type StreamSink, type StreamStatusComment, streamGeminiWebTasks } from "./stream.ts";
 
 type ContentBlock = AssistantMessage["content"][number];
 
@@ -151,9 +151,26 @@ export class PiDraftSink implements StreamSink {
 	}
 }
 
+export interface TasksTurnStartInfo {
+	sessionId: string;
+	baseUrl: string;
+	apiKey?: string;
+	modelId: string;
+}
+
+export interface TasksTurnEndInfo {
+	sessionId: string;
+	outcome: "done" | "aborted" | "error";
+}
+
 export interface TasksStreamAdapterDeps {
 	getConfig: () => GeminiWebConfig;
 	getFingerprint: () => string;
+	onTurnStart?: (info: TasksTurnStartInfo) => void;
+	onStatusComment?: (comment: StreamStatusComment) => void;
+	onThinkingDelta?: (delta: string) => void;
+	onTextDelta?: (delta: string) => void;
+	onTurnEnd?: (info: TasksTurnEndInfo) => void;
 }
 
 export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
@@ -162,9 +179,11 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 		context: TranscriptContext,
 		options?: SimpleStreamOptions | ApiStreamOptions<TApi>,
 	): AssistantMessageEventStream => {
-		const sink = new PiDraftSink(model);
+		const baseSink = new PiDraftSink(model);
 		const config = deps.getConfig();
-		const systemPrompt = getCurrentSystemPrompt(context.messages);
+		const allowSystemPrompt =
+			config.includeSystemPrompt || config.includeProjectContext || config.customPrompt.trim().length > 0;
+		const systemPrompt = allowSystemPrompt ? getCurrentSystemPrompt(context.messages) : "";
 		const plan = planTasksTurn({
 			messages: context.messages as readonly TranscriptMessageLike[],
 			piSessionId: options?.sessionId,
@@ -176,18 +195,62 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 		const onResponse = options?.onResponse;
 		const onProviderStreamEvent = options?.onProviderStreamEvent;
 
+		let outcome: TasksTurnEndInfo["outcome"] | undefined;
+		const finalizeTurn = (nextOutcome: TasksTurnEndInfo["outcome"]) => {
+			if (outcome !== undefined) return;
+			outcome = nextOutcome;
+			try {
+				deps.onTurnEnd?.({ sessionId: plan.sessionId, outcome: nextOutcome });
+			} catch {}
+		};
+
+		const sink: StreamSink = {
+			begin() {
+				baseSink.begin();
+			},
+			append(kind, delta) {
+				baseSink.append(kind, delta);
+				if (delta) {
+					try {
+						if (kind === "thinking") deps.onThinkingDelta?.(delta);
+						else deps.onTextDelta?.(delta);
+					} catch {}
+				}
+			},
+			stamp(responseId) {
+				baseSink.stamp(responseId);
+			},
+			finish(reason) {
+				baseSink.finish(reason);
+				finalizeTurn("done");
+			},
+			fail(reason, message) {
+				baseSink.fail(reason, message);
+				finalizeTurn(reason === "aborted" ? "aborted" : "error");
+			},
+		};
+
 		let baseUrl: string;
 		try {
 			baseUrl = resolveServerUrl(config);
 		} catch (error) {
 			sink.begin();
 			sink.fail("error", error instanceof Error ? error.message : String(error));
-			sink.end();
-			return sink.events;
+			baseSink.end();
+			return baseSink.events;
 		}
 
 		const apiKey = options?.apiKey ?? process.env.GEMINI_WEB_API_KEY;
 		const timeoutMs = options?.timeoutMs ?? config.timeoutMs;
+
+		try {
+			deps.onTurnStart?.({
+				sessionId: plan.sessionId,
+				baseUrl,
+				apiKey,
+				modelId: model.id,
+			});
+		} catch {}
 
 		void streamGeminiWebTasks(
 			{
@@ -203,6 +266,7 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 				onPayload: onPayload ? (payload) => onPayload(payload, model) : undefined,
 				onResponse: onResponse ? (resp) => onResponse(resp, model) : undefined,
 				onStreamEvent: onProviderStreamEvent ? (data) => onProviderStreamEvent(data, model) : undefined,
+				onStatusComment: deps.onStatusComment,
 			},
 			sink,
 		)
@@ -210,9 +274,10 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 				sink.fail("error", error instanceof Error ? error.message : String(error));
 			})
 			.finally(() => {
-				sink.end();
+				finalizeTurn("error");
+				baseSink.end();
 			});
 
-		return sink.events;
+		return baseSink.events;
 	};
 }

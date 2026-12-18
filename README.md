@@ -59,7 +59,6 @@ gravityzilla/
 ├── templates/                   # agy CLI settings.json template
 └── pi/
     ├── pi-antigravity-cli-acp/  # Forked ACP bridge to `agy acp` (lazy connect, 5m idle disconnect, compact tools)
-    ├── themes/dms-matugen.json  # Bundled fallback TUI theme
     ├── scripts/                 # Hermetic extension test runner + clean-room package smoke tests
     └── extensions/
         ├── _shared/             # Core Platform Layer: ACP bridge, split dock, footer slots, config/keymap, bins, models, shared brain worker
@@ -113,7 +112,7 @@ gravityzilla/
 | `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+N`, `/models`, `/effort` |
 | `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
 | `details-dropdown` | Collapsible `<details>` blocks in chat output | `/details` |
-| `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty (falls back to bundled `pi/themes/dms-matugen.json`) | — |
+| `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty into `~/.pi/agent/themes/dms-matugen.json` | — |
 | `gemini-web` | Provider integration for a local `geminiweb2api` server | `/gemini-web-config` |
 | `shared-memory.ts` | Async memory context + `/memory` for direct Pi providers (no-op on ACP where `agy` handles memory) | `/memory` |
 

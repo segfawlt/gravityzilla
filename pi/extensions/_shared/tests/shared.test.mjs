@@ -14,6 +14,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen } from "@earendil-works/pi-tui";
 
 import {
@@ -73,7 +74,7 @@ import {
 	mapEffortToAgy,
 	PREFERRED_ANTIGRAVITY_ORDER,
 } from "../models.ts";
-import { resolveAgentRole } from "../panel-theme.ts";
+import { createPanelTheme, FULL_RESET, resolveAgentRole, SAFE_RESET } from "../panel-theme.ts";
 import {
 	findChatContainer,
 	getFocusedComponent,
@@ -85,6 +86,7 @@ import {
 	setLayoutRoot,
 } from "../pi-tui-adapter.ts";
 import { getOrCreateRightDock } from "../right-dock.ts";
+import { VisualRangeSelection } from "../visual-select.ts";
 
 function makeDummyBus() {
 	const listeners = new Map();
@@ -526,6 +528,120 @@ test("panel-theme.ts uses generic hash-based roles without cavecrew overrides", 
 	assert.ok(["waiting", "label", "active", "success", "warning"].includes(r1));
 });
 
+test("panel-theme.ts paints surfaces, restores bg after resets, and handles empty-bg / colliding-bg themes", () => {
+	const makeLiveTheme = (bgs) =>
+		new Theme(
+			{
+				accent: "#9abffe",
+				border: "#7b7c81",
+				borderAccent: "#9abffe",
+				borderMuted: "#525358",
+				success: "#7ffe91",
+				error: "#ff729a",
+				warning: "#fff872",
+				muted: "#adadb3",
+				dim: "#7b7c81",
+				text: "",
+				thinkingText: "#7b7c81",
+				scrollbarTrack: "#23262b",
+				scrollbarThumb: "#7b7c81",
+				searchMatchText: "",
+				userMessageText: "",
+				customMessageText: "#adadb3",
+				customMessageLabel: "#d9c6ff",
+				toolTitle: "",
+				toolOutput: "#adadb3",
+				mdHeading: "#9abffe",
+				mdLink: "#7fa9f1",
+				mdLinkUrl: "#7b7c81",
+				mdCode: "#d9c6ff",
+				mdCodeBlock: "#7ffe91",
+				mdCodeBlockBorder: "#525358",
+				mdQuote: "#adadb3",
+				mdQuoteBorder: "#525358",
+				mdHr: "#525358",
+				mdListBullet: "#9abffe",
+				toolDiffAdded: "#7ffe91",
+				toolDiffRemoved: "#ff729a",
+				toolDiffContext: "#adadb3",
+				syntaxComment: "#7b7c81",
+				syntaxKeyword: "#9abffe",
+				syntaxFunction: "#7fa9f1",
+				syntaxVariable: "#d9c6ff",
+				syntaxString: "#7ffe91",
+				syntaxNumber: "#fff872",
+				syntaxType: "#bfd5ff",
+				syntaxOperator: "#adadb3",
+				syntaxPunctuation: "#adadb3",
+				thinkingOff: "#525358",
+				thinkingMinimal: "#7b7c81",
+				thinkingLow: "#adadb3",
+				thinkingMedium: "#7fa9f1",
+				thinkingHigh: "#9abffe",
+				thinkingXhigh: "#d9c6ff",
+				thinkingMax: "#ff729a",
+				bashMode: "#7ffe91",
+			},
+			bgs,
+			"truecolor",
+			{ name: "surface-test", appearance: "dark" },
+		);
+
+	// 1. Distinct tokens: modal=userMessageBg, selected=selectedBg
+	const distinct = createPanelTheme(
+		makeLiveTheme({
+			selectedBg: "#1d2025",
+			searchMatchBg: "#3b4659",
+			userMessageBg: "#171a1e",
+			customMessageBg: "#171a1e",
+			toolPendingBg: "#111317",
+			toolSuccessBg: "#171a1e",
+			toolErrorBg: "#412a34",
+		}),
+	);
+	assert.equal(distinct.hasSelectedBg(), true);
+	assert.equal(distinct.bgSelected("hi"), "\x1b[48;2;29;32;37mhi\x1b[49m");
+
+	const paintedModal = distinct.paintSurface("modal", `a${FULL_RESET}b\x1b[49mc`);
+	assert.equal(paintedModal, `\x1b[48;2;23;26;30ma${SAFE_RESET}\x1b[48;2;23;26;30mb\x1b[48;2;23;26;30mc${FULL_RESET}`);
+
+	// 2. Colliding userMessageBg === selectedBg falls back to toolPendingBg for modal
+	const colliding = createPanelTheme(
+		makeLiveTheme({
+			selectedBg: "#2a2d3a",
+			searchMatchBg: "#2a2d3a",
+			userMessageBg: "#2a2d3a",
+			customMessageBg: "#442255",
+			toolPendingBg: "#181a20",
+			toolSuccessBg: "#182820",
+			toolErrorBg: "#281820",
+		}),
+	);
+	assert.ok(colliding.paintSurface("modal", "x").startsWith("\x1b[48;2;24;26;32m"));
+	assert.notEqual(colliding.signature, distinct.signature);
+
+	// 3. Empty background tokens (\x1b[49m) disable surface fills cleanly
+	const noBg = createPanelTheme(
+		makeLiveTheme({
+			selectedBg: "",
+			searchMatchBg: "",
+			userMessageBg: "",
+			customMessageBg: "",
+			toolPendingBg: "",
+			toolSuccessBg: "",
+			toolErrorBg: "",
+		}),
+	);
+	assert.equal(noBg.hasSelectedBg(), false);
+	assert.equal(noBg.bgSelected("hi"), "\x1b[7mhi\x1b[27m");
+	assert.equal(noBg.paintSurface("modal", `a${FULL_RESET}b`), `a${SAFE_RESET}\x1b[49mb${FULL_RESET}`);
+
+	// 4. Stub theme always has modal + selectedBg
+	const stub = createPanelTheme({ appearance: "dark" });
+	assert.equal(stub.hasSelectedBg(), true);
+	assert.ok(stub.paintSurface("modal", "ok").startsWith("\x1b[48;2;29;25;17m"));
+});
+
 test("details-parser.ts handles nested/fenced/streaming blocks in sub-linear streaming time", () => {
 	const blocks = [];
 	for (let i = 0; i < 40; i++) {
@@ -825,6 +941,73 @@ test("brain-worker.mjs & BrainWorkerClient handle pollOverview, resolveTurn1Cid,
 		// Shared process-wide handle also releases cleanly
 		const shared = acquireBrainWorker();
 		shared.release();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("VisualRangeSelection tracks contiguous ranges, backward drags, and vanished anchors", () => {
+	const vis = new VisualRangeSelection();
+	assert.equal(vis.active, false);
+	assert.equal(vis.anchorKey, null);
+	assert.deepEqual([...vis.resolveIndices(["a", "b", "c"], 1)], []);
+
+	assert.equal(vis.toggle("b"), true);
+	assert.equal(vis.active, true);
+	assert.equal(vis.anchorKey, "b");
+
+	// Forward range b..d
+	assert.deepEqual([...vis.resolveIndices(["a", "b", "c", "d", "e"], 3)], [1, 2, 3]);
+	// Backward range b..a
+	assert.deepEqual([...vis.resolveIndices(["a", "b", "c", "d", "e"], 0)], [0, 1]);
+
+	const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+	assert.deepEqual(
+		vis.resolveItems(items, (it) => it.id, 3).map((it) => it.id),
+		["b", "c", "d"],
+	);
+
+	// Anchor vanishes after a background refresh -> re-anchors safely to cursor without drifting
+	assert.deepEqual([...vis.resolveIndices(["a", "c", "d"], 1)], [1]);
+	assert.equal(vis.anchorKey, "c");
+
+	assert.equal(vis.toggle("c"), false);
+	assert.equal(vis.active, false);
+	vis.enter("a");
+	assert.equal(vis.active, true);
+	vis.clear();
+	assert.equal(vis.active, false);
+});
+
+test("config.ts preserves enabledProviders allowlist (including []) and omits when unset", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-allow-"));
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	try {
+		const initial = readPiAgyConfig(agentDir, { homeDir: root });
+		assert.equal("enabledProviders" in initial.modelEffort, false);
+
+		const emptyAllow = updatePiAgySection(
+			agentDir,
+			"modelEffort",
+			{ enabledProviders: [], hiddenProviders: [], hiddenModels: [], shownModels: [] },
+			{ homeDir: root },
+		);
+		assert.deepEqual(emptyAllow.modelEffort.enabledProviders, []);
+		assert.deepEqual(readPiAgyConfig(agentDir, { homeDir: root }).modelEffort.enabledProviders, []);
+
+		const setAllow = updatePiAgySection(
+			agentDir,
+			"modelEffort",
+			{
+				enabledProviders: ["gemini-web", "antigravity", " antigravity "],
+				hiddenProviders: [],
+				hiddenModels: [],
+				shownModels: [],
+			},
+			{ homeDir: root },
+		);
+		assert.deepEqual(setAllow.modelEffort.enabledProviders, ["antigravity", "gemini-web"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -96,6 +96,7 @@ export function resolveAgentRole(type?: string): PanelColorRole {
 }
 
 interface StubPalette extends Record<PanelColorRole, string> {
+	modalBg: string;
 	selectedBg: string;
 }
 
@@ -113,6 +114,7 @@ const STUB_DARK: StubPalette = {
 	warning: "#ffe45f",
 	error: "#ff6c5f",
 	waiting: "#f0ba4c",
+	modalBg: "#1d1911",
 	selectedBg: "#241f17",
 };
 
@@ -130,6 +132,7 @@ const STUB_LIGHT: StubPalette = {
 	warning: "#826b00",
 	error: "#790a00",
 	waiting: "#725400",
+	modalBg: "#efe6da",
 	selectedBg: "#ebe1d4",
 };
 
@@ -149,9 +152,27 @@ function fgHex(hex: string, text: string, opts?: { bold?: boolean; dim?: boolean
 	return `${prefix}${text}${suffix}`;
 }
 
-function bgHex(hex: string, text: string): string {
+export type PanelSurface = "modal";
+
+function normalizeBgAnsi(ansi: string | undefined): string {
+	return !ansi || ansi === "\x1b[49m" ? "" : ansi;
+}
+
+function hexToBgAnsi(hex: string): string {
 	const [r, g, b] = parseHex(hex);
-	const ansi = `\x1b[48;2;${r};${g};${b}m`;
+	return `\x1b[48;2;${r};${g};${b}m`;
+}
+
+function applySurfaceBg(bgAnsi: string, text: string): string {
+	if (!bgAnsi) {
+		return `${text.replaceAll(FULL_RESET, `${SAFE_RESET}\x1b[49m`)}${FULL_RESET}`;
+	}
+	const safe = text.replaceAll(FULL_RESET, `${SAFE_RESET}${bgAnsi}`).replaceAll("\x1b[49m", bgAnsi);
+	return `${bgAnsi}${safe}${FULL_RESET}`;
+}
+
+function bgHex(hex: string, text: string): string {
+	const ansi = hexToBgAnsi(hex);
 	const safe = text.replaceAll(FULL_RESET, "\x1b[39;22m").replaceAll("\x1b[49m", ansi);
 	return `${ansi}${safe}\x1b[49m`;
 }
@@ -161,6 +182,8 @@ export interface PanelTheme {
 	signature: string;
 	fg(role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string;
 	bgSelected(text: string): string;
+	hasSelectedBg(): boolean;
+	paintSurface(surface: PanelSurface, text: string): string;
 	buildMarkdownTheme(): MarkdownTheme;
 }
 
@@ -185,13 +208,19 @@ function resolveLiveToken(role: PanelColorRole, t: Theme): ThemeColor {
 export function createPanelTheme(theme?: unknown): PanelTheme {
 	if (isLivePiTheme(theme)) {
 		const appearance: "dark" | "light" = theme.appearance === "light" ? "light" : "dark";
-		const selectedBgAnsi = theme.getBgAnsi("selectedBg");
+		const selectedBgAnsi = normalizeBgAnsi(theme.getBgAnsi("selectedBg"));
+		const fallbackModalBgAnsi = normalizeBgAnsi(theme.getBgAnsi("toolPendingBg"));
+		const userBgAnsi = normalizeBgAnsi(theme.getBgAnsi("userMessageBg"));
+		// Built-in dark/light themes set userMessageBg === selectedBg (blueBg) and customMessageBg to purple,
+		// so fall back to neutral toolPendingBg when userMessageBg would collide with selected row highlights.
+		const modalBgAnsi = userBgAnsi && userBgAnsi !== selectedBgAnsi ? userBgAnsi : fallbackModalBgAnsi;
 		const signature = [
 			"live",
 			appearance,
 			theme.name ?? "",
 			...SIGNATURE_FG_TOKENS.map((tok) => theme.getFgAnsi(tok)),
 			selectedBgAnsi,
+			modalBgAnsi,
 		].join("|");
 
 		const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string => {
@@ -207,7 +236,7 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 		};
 
 		const bgSelected = (text: string): string => {
-			if (selectedBgAnsi && selectedBgAnsi !== "\x1b[49m") {
+			if (selectedBgAnsi) {
 				const safe = text.replaceAll(FULL_RESET, "\x1b[39;22m").replaceAll("\x1b[49m", selectedBgAnsi);
 				return `${selectedBgAnsi}${safe}\x1b[49m`;
 			}
@@ -217,6 +246,10 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 				.replaceAll("\x1b[27m", "");
 			return `\x1b[7m${safe}\x1b[27m`;
 		};
+
+		const hasSelectedBg = (): boolean => Boolean(selectedBgAnsi);
+
+		const paintSurface = (_surface: PanelSurface, text: string): string => applySurfaceBg(modalBgAnsi, text);
 
 		const buildMarkdownTheme = (): MarkdownTheme => ({
 			heading: (text) => theme.fg("mdHeading", text),
@@ -243,18 +276,31 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 			},
 		});
 
-		return { appearance, signature, fg, bgSelected, buildMarkdownTheme };
+		return {
+			appearance,
+			signature,
+			fg,
+			bgSelected,
+			hasSelectedBg,
+			paintSurface,
+			buildMarkdownTheme,
+		};
 	}
 
 	const rawAppearance = (theme as { appearance?: unknown } | undefined)?.appearance;
 	const appearance: "dark" | "light" = rawAppearance === "light" ? "light" : "dark";
 	const palette = appearance === "light" ? STUB_LIGHT : STUB_DARK;
+	const modalBgAnsi = hexToBgAnsi(palette.modalBg);
 	const signature = `stub:${appearance}`;
 
 	const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string =>
 		fgHex(palette[role], text, opts);
 
 	const bgSelected = (text: string): string => bgHex(palette.selectedBg, text);
+
+	const hasSelectedBg = (): boolean => true;
+
+	const paintSurface = (_surface: PanelSurface, text: string): string => applySurfaceBg(modalBgAnsi, text);
 
 	const buildMarkdownTheme = (): MarkdownTheme => ({
 		heading: (text) => fg("warning", text),
@@ -281,5 +327,13 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 		},
 	});
 
-	return { appearance, signature, fg, bgSelected, buildMarkdownTheme };
+	return {
+		appearance,
+		signature,
+		fg,
+		bgSelected,
+		hasSelectedBg,
+		paintSurface,
+		buildMarkdownTheme,
+	};
 }

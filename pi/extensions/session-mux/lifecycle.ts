@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ import {
 	writeFileAtomicSecure,
 } from "../_shared/config.ts";
 import { defaultHeartbeatDir, heartbeatFilePath, listActiveHeartbeats, type SessionHeartbeat } from "./heartbeat.ts";
-import { normalizeSessionPath } from "./progress.ts";
+import { normalizeSessionPath, normDir } from "./progress.ts";
 import { killPoolPane, listAllTmuxPanes, listPoolPanes, POOL_SESSION } from "./tmux-pool.ts";
 
 export interface SidebarUiState {
@@ -119,6 +119,88 @@ async function waitUntilDead(pid: number, isAlive: (pid: number) => boolean, tim
 	return !isAlive(pid);
 }
 
+const MAX_EMPTY_SESSION_BYTES = 65_536;
+const EMPTY_SESSION_SETUP_TYPES = new Set(["model_change", "thinking_level_change"]);
+
+/** Return true strictly when a session JSONL file contains only a session header and setup entries. */
+export function isEmptyUnnamedSessionFile(filePath: string): boolean {
+	if (!filePath || !existsSync(filePath)) return false;
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size === 0 || st.size > MAX_EMPTY_SESSION_BYTES) return false;
+		const raw = readFileSync(filePath, "utf8");
+		const lines = raw
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean);
+		if (lines.length === 0) return false;
+		for (let i = 0; i < lines.length; i++) {
+			const parsed = JSON.parse(lines[i] ?? "") as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+			const entryType = (parsed as { type?: unknown }).type;
+			if (i === 0) {
+				if (entryType !== "session") return false;
+			} else if (typeof entryType !== "string" || !EMPTY_SESSION_SETUP_TYPES.has(entryType)) {
+				return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function parsePaneNumber(paneId: string): number {
+	const match = /^%(\d+)$/.exec(paneId.trim());
+	return match?.[1] ? Number.parseInt(match[1], 10) : -1;
+}
+
+/** Rank fallback live sessions, preferring non-empty, recent, busy, matching-cwd panes. */
+export function rankFallbackLiveSessions(
+	candidates: readonly SessionHeartbeat[],
+	currentCwd?: string,
+): SessionHeartbeat[] {
+	if (candidates.length === 0) return [];
+	const targetNormCwd = currentCwd ? normDir(currentCwd) : "";
+	const ranked = candidates.map((hb) => {
+		let mtimeMs = 0;
+		let fileExists = false;
+		if (hb.sessionFile) {
+			try {
+				const st = statSync(hb.sessionFile);
+				if (st.isFile()) {
+					fileExists = true;
+					mtimeMs = st.mtimeMs;
+				}
+			} catch {}
+		}
+		const nonEmpty =
+			Boolean(hb.label?.trim()) || hb.busy || (fileExists && !isEmptyUnnamedSessionFile(hb.sessionFile));
+		const sameCwd = Boolean(targetNormCwd && hb.cwd && normDir(hb.cwd) === targetNormCwd);
+		const paneNum = parsePaneNumber(hb.paneId);
+		return { hb, nonEmpty, mtimeMs, sameCwd, paneNum };
+	});
+
+	ranked.sort((a, b) => {
+		if (a.nonEmpty !== b.nonEmpty) return a.nonEmpty ? -1 : 1;
+		if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+		if (a.hb.busy !== b.hb.busy) return a.hb.busy ? -1 : 1;
+		if (a.sameCwd !== b.sameCwd) return a.sameCwd ? -1 : 1;
+		if (a.paneNum !== b.paneNum) return b.paneNum - a.paneNum;
+		return a.hb.paneId.localeCompare(b.hb.paneId);
+	});
+
+	return ranked.map((entry) => entry.hb);
+}
+
+/** Pick the best fallback live session, preferring non-empty, recent, busy, matching-cwd panes. */
+export function pickFallbackLiveSession(
+	candidates: readonly SessionHeartbeat[],
+	currentCwd?: string,
+): SessionHeartbeat | undefined {
+	return rankFallbackLiveSessions(candidates, currentCwd)[0];
+}
+
 export interface CloseBackgroundOptions {
 	sessionFile: string;
 	paneId?: string;
@@ -126,6 +208,7 @@ export interface CloseBackgroundOptions {
 	tmuxSocket?: string;
 	termTimeoutMs?: number;
 	killTimeoutMs?: number;
+	cleanupEmptySessionFile?: boolean;
 	readLiveHeartbeats?: () => SessionHeartbeat[];
 	listPoolPanes?: () => Set<string>;
 	killPoolPane?: (paneId: string) => boolean;
@@ -207,6 +290,12 @@ export async function closeBackgroundLiveSession(opts: CloseBackgroundOptions): 
 	const stillRegistered = readHeartbeats().some((hb) => hb.paneId === liveMatch.paneId);
 	if (poolPanes.has(liveMatch.paneId) && !stillRegistered) {
 		killPool(liveMatch.paneId);
+	}
+
+	if (opts.cleanupEmptySessionFile !== false && isEmptyUnnamedSessionFile(opts.sessionFile)) {
+		try {
+			unlinkSync(opts.sessionFile);
+		} catch {}
 	}
 
 	return { ok: true, alreadyClosed: false };

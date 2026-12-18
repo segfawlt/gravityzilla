@@ -24,6 +24,7 @@ export interface AutoModeConfig {
 }
 
 export interface ModelEffortConfig {
+	enabledProviders?: string[];
 	hiddenProviders: string[];
 	hiddenModels: string[];
 	shownModels: string[];
@@ -173,7 +174,11 @@ export function normalizeModelEffortSection(raw: unknown): ModelEffortConfig {
 			shownModels: [],
 		};
 	}
+	const enabledProviders = Array.isArray(obj.enabledProviders)
+		? normalizeStringList(obj.enabledProviders, [])
+		: undefined;
 	return {
+		...(enabledProviders !== undefined ? { enabledProviders } : {}),
 		hiddenProviders: normalizeStringList(obj.hiddenProviders, []),
 		hiddenModels: normalizeStringList(obj.hiddenModels, []),
 		shownModels: normalizeStringList(obj.shownModels, []),

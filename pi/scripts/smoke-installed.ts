@@ -23,10 +23,4 @@ const result = loader.getExtensions();
 assert.equal(result.errors.length, 0, "Packed extensions must load without errors");
 assert.equal(result.extensions.length, 10, "Expected all 10 packed extension entries");
 
-const themes = loader.getThemes();
-assert.ok(
-	themes.themes.some((theme) => theme.name === "dms-matugen"),
-	"Expected bundled dms-matugen theme to load",
-);
-
-process.stdout.write("All 10 packed extensions and dms-matugen theme loaded through Pi.\n");
+process.stdout.write("All 10 packed extensions loaded through Pi.\n");

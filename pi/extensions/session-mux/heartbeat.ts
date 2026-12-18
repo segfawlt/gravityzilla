@@ -32,6 +32,8 @@ export interface SessionHeartbeat {
 	label?: string;
 	/** Path of the session this one was forked from, if any. */
 	parentSessionFile?: string;
+	/** True when the latest run finished cleanly while this pane was not actively viewed. */
+	unreadDone?: boolean;
 }
 
 export function heartbeatFilePath(dir: string, paneId: string): string {
@@ -72,6 +74,7 @@ function readHeartbeatFile(fullPath: string): SessionHeartbeat | undefined {
 			label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : undefined,
 			parentSessionFile:
 				typeof raw.parentSessionFile === "string" && raw.parentSessionFile ? raw.parentSessionFile : undefined,
+			unreadDone: raw.unreadDone === true && raw.busy !== true ? true : undefined,
 		};
 	} catch {
 		return undefined;
@@ -124,6 +127,7 @@ export class SessionHeartbeatTracker {
 		this.#currentEntry = {
 			...entry,
 			label: entry.label?.trim() || undefined,
+			unreadDone: entry.unreadDone === true && !entry.busy ? true : undefined,
 		};
 		writeJsonAtomic(this.#currentPath, this.#currentEntry);
 
@@ -148,18 +152,43 @@ export class SessionHeartbeatTracker {
 		this.#timer = tick;
 	}
 
-	setBusy(busy: boolean): void {
-		if (!this.#currentEntry || this.#currentEntry.busy === busy) return;
-		this.#currentEntry = { ...this.#currentEntry, busy };
+	get isUnreadDone(): boolean {
+		return Boolean(this.#currentEntry?.unreadDone);
+	}
+
+	update(patch: { busy?: boolean; label?: string | undefined; unreadDone?: boolean }): void {
+		if (!this.#currentEntry) return;
+		const nextBusy = patch.busy !== undefined ? patch.busy : this.#currentEntry.busy;
+		const nextLabel =
+			"label" in patch ? (patch.label?.trim() ? patch.label.trim() : undefined) : this.#currentEntry.label;
+		const rawUnread = "unreadDone" in patch ? patch.unreadDone : this.#currentEntry.unreadDone;
+		const nextUnreadDone = nextBusy ? undefined : rawUnread === true ? true : undefined;
+		if (
+			this.#currentEntry.busy === nextBusy &&
+			this.#currentEntry.label === nextLabel &&
+			this.#currentEntry.unreadDone === nextUnreadDone
+		) {
+			return;
+		}
+		this.#currentEntry = {
+			...this.#currentEntry,
+			busy: nextBusy,
+			label: nextLabel,
+			unreadDone: nextUnreadDone,
+		};
 		if (this.#currentPath) writeJsonAtomic(this.#currentPath, this.#currentEntry);
 	}
 
+	setBusy(busy: boolean): void {
+		this.update({ busy });
+	}
+
+	setUnreadDone(unreadDone: boolean): void {
+		this.update({ unreadDone });
+	}
+
 	setLabel(label: string | undefined): void {
-		if (!this.#currentEntry) return;
-		const next = label?.trim() ? label.trim() : undefined;
-		if (this.#currentEntry.label === next) return;
-		this.#currentEntry = { ...this.#currentEntry, label: next };
-		if (this.#currentPath) writeJsonAtomic(this.#currentPath, this.#currentEntry);
+		this.update({ label });
 	}
 
 	stop(): void {

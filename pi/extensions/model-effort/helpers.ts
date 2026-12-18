@@ -15,10 +15,39 @@ export const CANONICAL_EFFORTS: readonly ThinkingLevel[] = SHARED_CANONICAL_EFFO
 export { CLEAN_NAME_OVERRIDES, PREFERRED_ANTIGRAVITY_ORDER };
 
 export interface ModelVisibilityConfig {
+	enabledProviders?: string[];
 	hiddenProviders: string[];
 	hiddenModels: string[];
 	shownModels?: string[];
 }
+
+export type ProviderSourceKind = "extension" | "models.json" | "auth" | "env" | "runtime" | "built-in";
+
+export interface ProviderMeta {
+	id: string;
+	displayName: string;
+	source: ProviderSourceKind;
+	sourceDetail?: string;
+}
+
+export interface ModelRegistryMetaLike {
+	getRegisteredProviderIds?: () => readonly string[];
+	getProviderDisplayName?: (provider: string) => string;
+	getProviderAuthStatus?: (provider: string) => {
+		configured: boolean;
+		source?: "stored" | "runtime" | "environment" | "fallback" | "models_json_key" | "models_json_command";
+		label?: string;
+	};
+}
+
+const SOURCE_RANK: Record<ProviderSourceKind, number> = {
+	extension: 0,
+	"models.json": 1,
+	auth: 2,
+	env: 3,
+	runtime: 4,
+	"built-in": 5,
+};
 
 export const DEFAULT_VISIBILITY_CONFIG: ModelVisibilityConfig = {
 	hiddenProviders: [],
@@ -51,10 +80,74 @@ export function readVisibilityConfig(agentDir: string): ModelVisibilityConfig {
 export function writeVisibilityConfig(agentDir: string, config: ModelVisibilityConfig): void {
 	const normalized = normalizeVisibilityConfig(config);
 	updatePiAgySection(agentDir, "modelEffort", {
+		...(Array.isArray(normalized.enabledProviders) ? { enabledProviders: normalized.enabledProviders } : {}),
 		hiddenProviders: normalized.hiddenProviders,
 		hiddenModels: normalized.hiddenModels,
 		shownModels: normalized.shownModels ?? [],
 	});
+}
+
+/**
+ * Resolve provider display names and origin sources from a Pi ModelRegistry.
+ */
+export function resolveProviderMetaMap(
+	registry: ModelRegistryMetaLike | undefined,
+	providers: readonly string[],
+): Map<string, ProviderMeta> {
+	let registeredIds = new Set<string>();
+	try {
+		registeredIds = new Set(registry?.getRegisteredProviderIds?.() ?? []);
+	} catch {}
+
+	const map = new Map<string, ProviderMeta>();
+	for (const provider of providers) {
+		if (!provider || map.has(provider)) continue;
+		let displayName = provider;
+		try {
+			displayName = registry?.getProviderDisplayName?.(provider) || provider;
+		} catch {}
+
+		let auth:
+			| {
+					configured: boolean;
+					source?: "stored" | "runtime" | "environment" | "fallback" | "models_json_key" | "models_json_command";
+					label?: string;
+			  }
+			| undefined;
+		try {
+			auth = registry?.getProviderAuthStatus?.(provider);
+		} catch {}
+
+		let source: ProviderSourceKind = "built-in";
+		let sourceDetail: string | undefined;
+		if (registeredIds.has(provider)) {
+			source = "extension";
+		} else if (auth?.source === "models_json_key" || auth?.source === "models_json_command") {
+			source = "models.json";
+		} else if (auth?.source === "stored") {
+			source = "auth";
+		} else if (auth?.source === "environment") {
+			source = "env";
+			sourceDetail = auth.label;
+		} else if (auth?.source === "runtime") {
+			source = "runtime";
+		}
+
+		map.set(provider, {
+			id: provider,
+			displayName,
+			source,
+			...(sourceDetail ? { sourceDetail } : {}),
+		});
+	}
+	return map;
+}
+
+export function isProviderHidden(provider: string, config: ModelVisibilityConfig = DEFAULT_VISIBILITY_CONFIG): boolean {
+	if (Array.isArray(config.enabledProviders)) {
+		return !config.enabledProviders.includes(provider);
+	}
+	return config.hiddenProviders.includes(provider);
 }
 
 export function isHiddenModel(
@@ -64,7 +157,7 @@ export function isHiddenModel(
 	const key = modelKey(model);
 	if (config.hiddenModels.includes(key)) return true;
 	if (config.shownModels?.includes(key)) return false;
-	return config.hiddenProviders.includes(model.provider);
+	return isProviderHidden(model.provider, config);
 }
 
 export function sortModelsForDisplay(models: readonly Model<Api>[]): Model<Api>[] {
@@ -78,6 +171,38 @@ export function sortModelsForDisplay(models: readonly Model<Api>[]): Model<Api>[
 	});
 }
 
+export function groupModelsByProvider(
+	models: readonly Model<Api>[],
+	providerMeta?: ReadonlyMap<string, ProviderMeta>,
+): Array<{ provider: string; models: Model<Api>[] }> {
+	const buckets = new Map<string, Model<Api>[]>();
+	const firstSeen: string[] = [];
+	for (const model of models) {
+		let list = buckets.get(model.provider);
+		if (!list) {
+			list = [];
+			buckets.set(model.provider, list);
+			firstSeen.push(model.provider);
+		}
+		list.push(model);
+	}
+	const orderedProviders = [...firstSeen].sort((a, b) => {
+		if (a === "antigravity" && b !== "antigravity") return -1;
+		if (b === "antigravity" && a !== "antigravity") return 1;
+		if (providerMeta) {
+			const ra = SOURCE_RANK[providerMeta.get(a)?.source ?? "built-in"];
+			const rb = SOURCE_RANK[providerMeta.get(b)?.source ?? "built-in"];
+			if (ra !== rb) return ra - rb;
+			return a.localeCompare(b);
+		}
+		return firstSeen.indexOf(a) - firstSeen.indexOf(b);
+	});
+	return orderedProviders.map((provider) => ({
+		provider,
+		models: buckets.get(provider) ?? [],
+	}));
+}
+
 export function getVisibleModels(
 	models: readonly Model<Api>[],
 	config: ModelVisibilityConfig = DEFAULT_VISIBILITY_CONFIG,
@@ -87,36 +212,81 @@ export function getVisibleModels(
 	return sortModelsForDisplay(base);
 }
 
-export function toggleModelVisibility(
+export function setModelsVisibility(
 	config: ModelVisibilityConfig,
-	model: Pick<Model<Api>, "provider" | "id">,
+	models: readonly Pick<Model<Api>, "provider" | "id">[],
+	visible: boolean,
 ): ModelVisibilityConfig {
-	const key = modelKey(model);
-	const hidden = isHiddenModel(model, config);
-	const hiddenProviders = [...config.hiddenProviders];
 	const hiddenModels = new Set(config.hiddenModels);
 	const shownModels = new Set(config.shownModels ?? []);
-
-	if (hidden) {
-		hiddenModels.delete(key);
-		if (hiddenProviders.includes(model.provider)) {
-			shownModels.add(key);
-		}
-	} else {
-		shownModels.delete(key);
-		if (!hiddenProviders.includes(model.provider)) {
-			hiddenModels.add(key);
+	for (const model of models) {
+		const key = modelKey(model);
+		const providerHidden = isProviderHidden(model.provider, config);
+		if (visible) {
+			hiddenModels.delete(key);
+			if (providerHidden) {
+				shownModels.add(key);
+			}
+		} else {
+			shownModels.delete(key);
+			if (!providerHidden) {
+				hiddenModels.add(key);
+			}
 		}
 	}
-
 	return normalizeVisibilityConfig({
-		hiddenProviders,
+		...(Array.isArray(config.enabledProviders) ? { enabledProviders: [...config.enabledProviders] } : {}),
+		hiddenProviders: [...config.hiddenProviders],
 		hiddenModels: [...hiddenModels],
 		shownModels: [...shownModels],
 	});
 }
 
-export function toggleProviderVisibility(config: ModelVisibilityConfig, provider: string): ModelVisibilityConfig {
+export function toggleModelVisibility(
+	config: ModelVisibilityConfig,
+	model: Pick<Model<Api>, "provider" | "id">,
+): ModelVisibilityConfig {
+	return setModelsVisibility(config, [model], isHiddenModel(model, config));
+}
+
+export function setProvidersVisibility(
+	config: ModelVisibilityConfig,
+	providers: readonly string[],
+	visible: boolean,
+	knownProviders: readonly string[],
+): ModelVisibilityConfig {
+	const nextEnabled = Array.isArray(config.enabledProviders)
+		? new Set(config.enabledProviders)
+		: new Set(knownProviders.filter((p) => !config.hiddenProviders.includes(p)));
+	const targetSet = new Set(providers);
+	for (const provider of providers) {
+		if (visible) {
+			nextEnabled.add(provider);
+		} else {
+			nextEnabled.delete(provider);
+		}
+	}
+	const shownModels = (config.shownModels ?? []).filter((key) => {
+		const slashIdx = key.indexOf("/");
+		const prov = slashIdx >= 0 ? key.slice(0, slashIdx) : "";
+		return !targetSet.has(prov);
+	});
+	return normalizeVisibilityConfig({
+		enabledProviders: [...nextEnabled],
+		hiddenProviders: [],
+		hiddenModels: [...config.hiddenModels],
+		shownModels,
+	});
+}
+
+export function toggleProviderVisibility(
+	config: ModelVisibilityConfig,
+	provider: string,
+	knownProviders?: readonly string[],
+): ModelVisibilityConfig {
+	if (knownProviders !== undefined || Array.isArray(config.enabledProviders)) {
+		return setProvidersVisibility(config, [provider], isProviderHidden(provider, config), knownProviders ?? []);
+	}
 	const hiddenProviders = new Set(config.hiddenProviders);
 	if (hiddenProviders.has(provider)) {
 		hiddenProviders.delete(provider);

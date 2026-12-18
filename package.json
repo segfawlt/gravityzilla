@@ -48,7 +48,6 @@
 	"files": [
 		"pi/pi-antigravity-cli-acp/src/",
 		"pi/extensions/",
-		"pi/themes/",
 		"README.md"
 	],
 	"pi": {
@@ -63,9 +62,6 @@
 			"./pi/extensions/model-effort/index.ts",
 			"./pi/extensions/session-mux/index.ts",
 			"./pi/extensions/shared-memory.ts"
-		],
-		"themes": [
-			"./pi/themes"
 		]
 	}
 }

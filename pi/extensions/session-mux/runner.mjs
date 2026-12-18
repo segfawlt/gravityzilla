@@ -1,7 +1,20 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { readFileSync, unlinkSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 const POOL_SESSION = "_pi-mux";
+const MAX_EMPTY_SESSION_BYTES = 65_536;
+const EMPTY_SESSION_SETUP_TYPES = new Set(["model_change", "thinking_level_change"]);
 
 function loadAndCleanEnvFile() {
 	const envFile = process.env.PI_MUX_ENV_FILE;
@@ -31,7 +44,168 @@ function tmuxArgs(args) {
 	return socket ? ["-L", socket, ...args] : args;
 }
 
+function runTmuxOutput(args) {
+	try {
+		return execFileSync("tmux", tmuxArgs(args), {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+	} catch {
+		return "";
+	}
+}
+
+function readTmuxPaneIds(args, excludePaneId) {
+	const out = runTmuxOutput(args);
+	if (!out) return [];
+	return out
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((id) => Boolean(id) && id !== excludePaneId);
+}
+
+function runTmuxQuiet(args) {
+	try {
+		execFileSync("tmux", tmuxArgs(args), {
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function notifyMuxSwap(agentDir) {
+	try {
+		const rootDir = join(agentDir, "mux");
+		mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+		writeFileSync(join(rootDir, "swap-seq"), String(Date.now()), { encoding: "utf8", mode: 0o600 });
+	} catch {}
+}
+
+function isPidAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function isEmptyUnnamedSessionFile(filePath) {
+	if (!filePath || !existsSync(filePath)) return false;
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size === 0 || st.size > MAX_EMPTY_SESSION_BYTES) return false;
+		const raw = readFileSync(filePath, "utf8");
+		const lines = raw
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean);
+		if (lines.length === 0) return false;
+		for (let i = 0; i < lines.length; i++) {
+			const parsed = JSON.parse(lines[i]);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+			const entryType = parsed.type;
+			if (i === 0) {
+				if (entryType !== "session") return false;
+			} else if (typeof entryType !== "string" || !EMPTY_SESSION_SETUP_TYPES.has(entryType)) {
+				return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function readLiveHeartbeats(agentDir) {
+	const hbDir = join(agentDir, "mux", "heartbeats");
+	if (!existsSync(hbDir)) return [];
+	let names = [];
+	try {
+		names = readdirSync(hbDir);
+	} catch {
+		return [];
+	}
+	const out = [];
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			const raw = JSON.parse(readFileSync(join(hbDir, name), "utf8"));
+			if (
+				raw &&
+				typeof raw === "object" &&
+				typeof raw.paneId === "string" &&
+				raw.paneId &&
+				typeof raw.sessionFile === "string" &&
+				raw.sessionFile &&
+				typeof raw.pid === "number" &&
+				isPidAlive(raw.pid)
+			) {
+				out.push(raw);
+			}
+		} catch {}
+	}
+	return out;
+}
+
+function parsePaneNumber(paneId) {
+	const match = /^%(\d+)$/.exec(paneId.trim());
+	return match?.[1] ? Number.parseInt(match[1], 10) : -1;
+}
+
+function normDirPath(dirPath) {
+	if (!dirPath) return "";
+	try {
+		return realpathSync(dirPath);
+	} catch {
+		return resolve(dirPath);
+	}
+}
+
+function rankPanes(heartbeats, allowedPaneIds, currentCwd) {
+	const candidates = heartbeats.filter((hb) => allowedPaneIds.has(hb.paneId));
+	if (candidates.length === 0) return [];
+	const targetNormCwd = normDirPath(currentCwd);
+	const ranked = candidates.map((hb) => {
+		let mtimeMs = 0;
+		let fileExists = false;
+		if (hb.sessionFile) {
+			try {
+				const st = statSync(hb.sessionFile);
+				if (st.isFile()) {
+					fileExists = true;
+					mtimeMs = st.mtimeMs;
+				}
+			} catch {}
+		}
+		const nonEmpty =
+			(typeof hb.label === "string" && hb.label.trim().length > 0) ||
+			Boolean(hb.busy) ||
+			(fileExists && !isEmptyUnnamedSessionFile(hb.sessionFile));
+		const sameCwd = Boolean(
+			targetNormCwd && typeof hb.cwd === "string" && hb.cwd && normDirPath(hb.cwd) === targetNormCwd,
+		);
+		return { hb, nonEmpty, mtimeMs, sameCwd, paneNum: parsePaneNumber(hb.paneId) };
+	});
+	ranked.sort((a, b) => {
+		if (a.nonEmpty !== b.nonEmpty) return a.nonEmpty ? -1 : 1;
+		if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+		if (Boolean(a.hb.busy) !== Boolean(b.hb.busy)) return a.hb.busy ? -1 : 1;
+		if (a.sameCwd !== b.sameCwd) return a.sameCwd ? -1 : 1;
+		if (a.paneNum !== b.paneNum) return b.paneNum - a.paneNum;
+		return a.hb.paneId.localeCompare(b.hb.paneId);
+	});
+	return ranked.map((entry) => entry.hb.paneId);
+}
+
 loadAndCleanEnvFile();
+
+const muxAgentDir =
+	process.env.PI_MUX_AGENT_DIR?.trim() || process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+delete process.env.PI_MUX_AGENT_DIR;
 
 const [, , cmd, ...args] = process.argv;
 if (!cmd) {
@@ -41,7 +215,12 @@ if (!cmd) {
 const ignoreSigint = () => {};
 process.on("SIGINT", ignoreSigint);
 
-const child = spawn(cmd, args, { stdio: "inherit" });
+const child = spawn(cmd, args, {
+	stdio: "inherit",
+	env: { ...process.env, PI_MUX_RUNNER: "1" },
+});
+delete process.env.PI_MUX_READY_FILE;
+delete process.env.PI_MUX_RUNNER;
 
 child.on("error", (err) => {
 	process.off("SIGINT", ignoreSigint);
@@ -57,16 +236,7 @@ child.on("exit", (code, signal) => {
 		process.exit(exitCode);
 	}
 
-	let currentSession = "";
-	try {
-		currentSession = execFileSync("tmux", tmuxArgs(["display-message", "-t", paneId, "-p", "#{session_name}"]), {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-	} catch {
-		process.off("SIGINT", ignoreSigint);
-		process.exit(exitCode);
-	}
+	const currentSession = runTmuxOutput(["display-message", "-t", paneId, "-p", "#{session_name}"]);
 
 	// If this pane is already parked in the hidden pool, just close cleanly.
 	if (!currentSession || currentSession === POOL_SESSION) {
@@ -75,32 +245,41 @@ child.on("exit", (code, signal) => {
 	}
 
 	// Otherwise this pane is visible in the user's window (e.g. /quit):
-	// swap back to a background pool session if one exists, or drop to an interactive shell.
-	let poolPanes = [];
-	try {
-		const out = execFileSync("tmux", tmuxArgs(["list-panes", "-s", "-t", POOL_SESSION, "-F", "#{pane_id}"]), {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		});
-		poolPanes = out
-			.split("\n")
-			.map((line) => line.trim())
-			.filter((id) => Boolean(id) && id !== paneId);
-	} catch {
-		poolPanes = [];
-	}
+	// swap back to the best background pool session, focus another visible pane/window, or fall back to shell if sole pane.
+	const poolPanes = readTmuxPaneIds(["list-panes", "-s", "-t", POOL_SESSION, "-F", "#{pane_id}"], paneId);
+	const poolSet = new Set(poolPanes);
+	const heartbeats = readLiveHeartbeats(muxAgentDir);
+	const currentCwd = process.cwd();
 
 	if (poolPanes.length > 0) {
-		const targetPane = poolPanes[poolPanes.length - 1];
-		try {
-			execFileSync("tmux", tmuxArgs(["swap-pane", "-s", targetPane, "-t", paneId]), {
-				stdio: ["ignore", "ignore", "ignore"],
-			});
-			process.off("SIGINT", ignoreSigint);
-			process.exit(0);
-		} catch {
-			// Fall through to shell fallback if swap fails.
+		const rankedPool = rankPanes(heartbeats, poolSet, currentCwd);
+		const poolOrder = [...new Set([...rankedPool, ...[...poolPanes].reverse()])];
+		for (const targetPane of poolOrder) {
+			if (runTmuxQuiet(["swap-pane", "-s", targetPane, "-t", paneId])) {
+				notifyMuxSwap(muxAgentDir);
+				process.off("SIGINT", ignoreSigint);
+				process.exit(0);
+			}
 		}
+	}
+
+	const visiblePanes = readTmuxPaneIds(["list-panes", "-a", "-F", "#{pane_id}"], paneId).filter(
+		(id) => !poolSet.has(id),
+	);
+	const visibleTargets = rankPanes(heartbeats, new Set(visiblePanes), currentCwd);
+	for (const visibleTarget of visibleTargets) {
+		runTmuxQuiet(["switch-client", "-t", visibleTarget]);
+		if (runTmuxQuiet(["select-window", "-t", visibleTarget]) && runTmuxQuiet(["select-pane", "-t", visibleTarget])) {
+			notifyMuxSwap(muxAgentDir);
+			process.off("SIGINT", ignoreSigint);
+			process.exit(exitCode);
+		}
+	}
+
+	const otherSessionPanes = readTmuxPaneIds(["list-panes", "-s", "-t", currentSession, "-F", "#{pane_id}"], paneId);
+	if (otherSessionPanes.length > 0) {
+		process.off("SIGINT", ignoreSigint);
+		process.exit(exitCode);
 	}
 
 	// Keep ignoreSigint registered so Ctrl+C inside the fallback shell doesn't kill the runner.

@@ -19,6 +19,12 @@ const execFileAsync = promisify(execFile);
 const CONTEXT_TIMEOUT_MS = 8_000;
 const COMMAND_TIMEOUT_MS = 300_000;
 
+function shouldSkipSharedMemory(model: Parameters<typeof isAgyProvider>[0]): boolean {
+	if (isAgyProvider(model)) return true;
+	const provider = typeof model === "string" ? model : model?.provider;
+	return provider === "gemini-web";
+}
+
 function resolveHome(): string {
 	return process.env.HOME?.trim() || process.env.USERPROFILE?.trim() || homedir();
 }
@@ -117,7 +123,7 @@ export default function registerSharedMemory(pi: ExtensionAPI, deps?: SharedMemo
 		cachedGuidance = undefined;
 		pendingGuidancePromise = null;
 		pendingGuidanceCwd = "";
-		if (isAgyProvider(ctx?.model)) return;
+		if (shouldSkipSharedMemory(ctx?.model)) return;
 		const cwd = ctx?.cwd || process.cwd();
 		void startGuidanceFetch(cwd);
 		void triggerDetachedSync();
@@ -130,7 +136,7 @@ export default function registerSharedMemory(pi: ExtensionAPI, deps?: SharedMemo
 	// Append static per-session guidance to systemPrompt so prompt caching remains stable across turns.
 	pi.on("before_agent_start", async (event, ctx) => {
 		latestCtx = ctx;
-		if (isAgyProvider(ctx?.model)) return undefined;
+		if (shouldSkipSharedMemory(ctx?.model)) return undefined;
 		const cwd = ctx?.cwd || process.cwd();
 		if (cachedGuidance === undefined) {
 			cachedGuidance = await startGuidanceFetch(cwd);
@@ -143,7 +149,7 @@ export default function registerSharedMemory(pi: ExtensionAPI, deps?: SharedMemo
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		const activeCtx = ctx ?? latestCtx;
-		const skipSync = isAgyProvider(activeCtx?.model);
+		const skipSync = shouldSkipSharedMemory(activeCtx?.model);
 		cachedGuidance = undefined;
 		pendingGuidancePromise = null;
 		pendingGuidanceCwd = "";

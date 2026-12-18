@@ -18,6 +18,7 @@ import { MarginStore } from "../store.ts";
 const ESC = String.fromCharCode(0x1b);
 const BEL = String.fromCharCode(7);
 const ANSI_RE = new RegExp(`${ESC}\\[[0-9;]*m|${ESC}\\]8;;${BEL}`, "g");
+const DARK_MODAL_BG = `${ESC}[48;2;29;25;17m`;
 const BG_TRUECOLOR_RE = new RegExp(`${ESC}\\[48;2;`);
 
 function stripAnsi(s) {
@@ -285,8 +286,13 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 		comp.handleInput("t");
 		lines = comp.render(width);
 		assert.equal(lines.length, rows - 1);
-		for (const line of lines) assert.equal(visibleWidth(line), width);
-		for (const line of lines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+		for (const line of lines) {
+			assert.equal(visibleWidth(line), width);
+			if (!line.includes(DARK_MODAL_BG)) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+		}
+		assert.ok(lines.some((line) => line.includes(DARK_MODAL_BG)));
+		const topicsModalRow = lines.find((line) => line.includes(DARK_MODAL_BG));
+		assert.ok(topicsModalRow && topicsModalRow.lastIndexOf("\x1b[49m") > topicsModalRow.lastIndexOf(DARK_MODAL_BG));
 		assert.match(lines.map(stripAnsi).join("\n"), /Topics \(2\)/);
 		comp.handleInput("\x1b");
 		assert.equal(store.state.modal, null);
@@ -295,8 +301,13 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 		comp.handleInput("1");
 		lines = comp.render(width);
 		assert.equal(lines.length, rows - 1);
-		for (const line of lines) assert.equal(visibleWidth(line), width);
-		for (const line of lines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+		for (const line of lines) {
+			assert.equal(visibleWidth(line), width);
+		}
+		assert.ok(lines.some((line) => line.includes(DARK_MODAL_BG)));
+		assert.ok(lines.some((line) => line.includes(`${ESC}[48;2;36;31;23m`)));
+		const usedModalRow = lines.find((line) => line.includes(DARK_MODAL_BG));
+		assert.ok(usedModalRow && usedModalRow.lastIndexOf("\x1b[49m") > usedModalRow.lastIndexOf(DARK_MODAL_BG));
 		assert.match(lines.map(stripAnsi).join("\n"), /Used: files/);
 		comp.handleInput("@");
 		assert.equal(store.state.modal, null);
@@ -1377,7 +1388,7 @@ test("execAgyUsage spawns detached without controlling tty and handles abort, EN
 });
 
 test("MarginOverviewComponent uses live Pi Theme colors and busts render cache on theme change", () => {
-	const makeTheme = (accentHex, borderMutedHex, appearance) =>
+	const makeTheme = (accentHex, borderMutedHex, appearance, toolPendingBg = "#17130c", userMessageBg = "#1d1911") =>
 		new Theme(
 			{
 				accent: accentHex,
@@ -1431,13 +1442,13 @@ test("MarginOverviewComponent uses live Pi Theme colors and busts render cache o
 				bashMode: "#82fd6d",
 			},
 			{
-				selectedBg: "#241f17",
-				searchMatchBg: "#3d2f18",
-				userMessageBg: "#1d1911",
-				customMessageBg: "#1d1911",
-				toolPendingBg: "#17130c",
-				toolSuccessBg: "#1d1911",
-				toolErrorBg: "#40221d",
+				selectedBg: toolPendingBg ? "#241f17" : "",
+				searchMatchBg: toolPendingBg ? "#3d2f18" : "",
+				userMessageBg,
+				customMessageBg: userMessageBg,
+				toolPendingBg,
+				toolSuccessBg: userMessageBg,
+				toolErrorBg: toolPendingBg ? "#40221d" : "",
 			},
 			"truecolor",
 			{ name: `test-${appearance}`, appearance },
@@ -1462,11 +1473,13 @@ test("MarginOverviewComponent uses live Pi Theme colors and busts render cache o
 	assert.equal(darkLines.join("\n").includes("\x1b[38;2;88;83;74m│"), true);
 	for (const line of darkLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
 
-	activeTheme = makeTheme("#6d5000", "#a49d93", "light");
+	activeTheme = makeTheme("#6d5000", "#a49d93", "light", "#f3ebe0", "#efe6da");
 	const lightLines = comp.render(44);
 	assert.equal(lightLines.join("\n").includes("\x1b[38;2;164;157;147m│"), true);
+	for (const line of lightLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
 	assert.notEqual(darkLines.join("\n"), lightLines.join("\n"));
 
+	activeTheme = makeTheme("#fdce6d", "#58534a", "dark");
 	store.state.overview.usedDetails = {
 		files: { main: 1, agents: 0, items: Array.from({ length: 12 }, (_, idx) => ({ name: `/tmp/f${idx}.ts` })) },
 	};
@@ -1474,9 +1487,27 @@ test("MarginOverviewComponent uses live Pi Theme colors and busts render cache o
 	store.state.overview.about = { topics: Array.from({ length: 120 }, (_, i) => `Topic ${i}`) };
 	comp.invalidate();
 	const narrowModalLines = comp.render(26);
-	const topModalRow = narrowModalLines.map(stripAnsi).find((l) => l.includes("╭─"));
+	for (const line of narrowModalLines) {
+		assert.equal(visibleWidth(line), 26);
+	}
+	const modalTopicRow = narrowModalLines.find((l) => l.includes(DARK_MODAL_BG));
+	assert.ok(modalTopicRow);
+	assert.ok(
+		modalTopicRow.lastIndexOf("\x1b[49m") > modalTopicRow.lastIndexOf(DARK_MODAL_BG),
+		"expected \\x1b[49m to reset nested modal bg before unpainted trailing gutter",
+	);
+	assert.match(narrowModalLines.map(stripAnsi).join("\n"), /Topics \(120\)/);
+	assert.match(narrowModalLines.map(stripAnsi).join("\n"), /╭─ Topics \(120\)─+╮/);
+
+	// Empty-bg theme falls back to hairline │ sidebar and ╭─ ─╮ modal frame
+	activeTheme = makeTheme("#fdce6d", "#58534a", "dark", "", "");
+	comp.invalidate();
+	const fallbackModalLines = comp.render(26);
+	for (const line of fallbackModalLines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+	const topModalRow = fallbackModalLines.map(stripAnsi).find((l) => l.includes("╭─"));
 	assert.ok(topModalRow);
 	assert.match(topModalRow, /╭─ .*╮/);
+	assert.equal(fallbackModalLines.join("\n").includes("\x1b[38;2;88;83;74m│"), true);
 
 	store.dispose();
 });

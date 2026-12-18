@@ -22,6 +22,35 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const SAFE_CID_RE = /^[0-9a-f-]{8,64}$/i;
 const TAIL_BYTES = 262_144;
+const MAX_EMPTY_SESSION_BYTES = 65_536;
+const EMPTY_SESSION_SETUP_TYPES = new Set(["model_change", "thinking_level_change"]);
+
+function isEmptyUnnamedSessionFile(filePath) {
+	if (!filePath || !existsSync(filePath)) return false;
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size === 0 || st.size > MAX_EMPTY_SESSION_BYTES) return false;
+		const raw = readFileSync(filePath, "utf8");
+		const lines = raw
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean);
+		if (lines.length === 0) return false;
+		for (let i = 0; i < lines.length; i++) {
+			const parsed = JSON.parse(lines[i]);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+			const entryType = parsed.type;
+			if (i === 0) {
+				if (entryType !== "session") return false;
+			} else if (typeof entryType !== "string" || !EMPTY_SESSION_SETUP_TYPES.has(entryType)) {
+				return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 function tmuxArgs(args, tmuxSocket) {
 	const socket = typeof tmuxSocket === "string" ? tmuxSocket.trim() : "";
@@ -274,6 +303,12 @@ async function main() {
 					stdio: ["ignore", "ignore", "ignore"],
 				});
 			}
+		} catch {}
+	}
+
+	if (op === "close" && sessionFile && exited && isEmptyUnnamedSessionFile(sessionFile)) {
+		try {
+			unlinkSync(sessionFile);
 		} catch {}
 	}
 

@@ -1,5 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { registerFooterSlot } from "../_shared/footer.ts";
+import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
 import {
 	configFingerprint,
@@ -19,8 +21,26 @@ import {
 	type GeminiWebModel,
 	PROVIDER,
 } from "./models.ts";
+import { parseAnchor } from "./session.ts";
+import {
+	applyRemoteStatus,
+	createIdleUiState,
+	extractLatestLine,
+	fetchChatLiveStatus,
+	formatFooterBadge,
+	formatStatusNotification,
+	formatStatusWidgetLines,
+	formatWorkingLine,
+	type GeminiWebUiState,
+} from "./status.ts";
+import type { StreamStatusComment } from "./stream.ts";
 
 const STATUS_KEY = "gemini-web";
+const WIDGET_KEY = "gemini-web-status";
+const STATUS_POLL_MS = 4_000;
+const FIRST_POLL_DELAY_MS = 1_500;
+const MAX_POLL_BACKOFF_MS = 30_000;
+const MAX_POST_STREAM_ERRORS = 5;
 
 export const selected = (ctx: ExtensionContext | undefined): boolean => ctx?.model?.provider === PROVIDER;
 
@@ -49,7 +69,32 @@ async function resolveProviderApiKey(ctx: ExtensionContext | undefined): Promise
 	return fromEnv || undefined;
 }
 
-export default function geminiWebExtension(pi: ExtensionAPI) {
+function findLatestSessionId(ctx: ExtensionContext | undefined): string {
+	try {
+		const branch = ctx?.sessionManager?.getBranch?.();
+		if (!Array.isArray(branch)) return "";
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as {
+				type?: string;
+				message?: { role?: string; provider?: string; responseId?: string };
+			};
+			if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+			if (entry.message.provider !== PROVIDER) continue;
+			const parsed = parseAnchor(entry.message.responseId);
+			if (parsed?.sessionId) return parsed.sessionId;
+		}
+	} catch {}
+	return "";
+}
+
+export interface GeminiWebExtensionOptions {
+	pollIntervalMs?: number;
+	firstPollDelayMs?: number;
+}
+
+export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWebExtensionOptions) {
+	const pollIntervalMs = extOpts?.pollIntervalMs ?? STATUS_POLL_MS;
+	const firstPollDelayMs = extOpts?.firstPollDelayMs ?? FIRST_POLL_DELAY_MS;
 	const agentDir = getAgentDir();
 	let config: GeminiWebConfig = readConfig(agentDir);
 	let resetNonce = 0;
@@ -57,9 +102,398 @@ export default function geminiWebExtension(pi: ExtensionAPI) {
 	let publishedKey = "";
 	let refreshGen = 0;
 
+	let disposed = false;
+	let latestCtx: ExtensionContext | undefined;
+	let uiState: GeminiWebUiState = createIdleUiState();
+	let pollGen = 0;
+	let pollTimer: ReturnType<typeof setTimeout> | null = null;
+	let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+	let inFlightAbort: AbortController | null = null;
+	let pollInFlight = false;
+	let parkedInMux = false;
+	let activeBaseUrl = "";
+	let activeApiKey: string | undefined;
+	let postStreamBaseline: { turnsCount: number; latestRid: string } | null = null;
+	let lastWidgetKey = "";
+	let lastWorkingMsg: string | undefined;
+	let lastFooterBadge = "";
+	let lastEmittedBusy: boolean | null = null;
+	let unsubFooterSlot: (() => void) | null = null;
+	let unsubMuxParked: (() => void) | null = null;
+
+	const emitRemoteBusy = (busy: boolean, settled = false) => {
+		if (lastEmittedBusy === busy && !settled) return;
+		lastEmittedBusy = busy;
+		try {
+			pi.events?.emit?.("gemini-web:busy", { busy, settled });
+		} catch {}
+	};
+
+	const clearPollTimer = () => {
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	};
+
+	const clearElapsedTimer = () => {
+		if (elapsedTimer) {
+			clearInterval(elapsedTimer);
+			elapsedTimer = null;
+		}
+	};
+
+	const abortInFlight = () => {
+		if (inFlightAbort) {
+			inFlightAbort.abort();
+			inFlightAbort = null;
+		}
+		pollInFlight = false;
+	};
+
+	const stopAllPolling = () => {
+		pollGen += 1;
+		clearPollTimer();
+		clearElapsedTimer();
+		abortInFlight();
+	};
+
+	const syncElapsedTimer = () => {
+		const needsTick = !disposed && !parkedInMux && (uiState.streamActive || uiState.remoteRunning);
+		if (!needsTick) {
+			clearElapsedTimer();
+			return;
+		}
+		if (elapsedTimer) return;
+		elapsedTimer = setInterval(() => {
+			if (disposed || parkedInMux || (!uiState.streamActive && !uiState.remoteRunning)) {
+				clearElapsedTimer();
+				return;
+			}
+			renderLiveUi(latestCtx);
+		}, 1_000);
+		elapsedTimer.unref?.();
+	};
+
+	const renderLiveUi = (ctx: ExtensionContext | undefined = latestCtx) => {
+		const isSelected = selected(ctx);
+		const showWidget =
+			!disposed && (uiState.streamActive || uiState.remoteRunning) && (isSelected || uiState.manualWatch);
+		const tui = getActiveTui();
+		const maxWidth = Math.max(40, (tui?.terminal?.columns ?? 100) - 4);
+		const nextLines = showWidget ? formatStatusWidgetLines(uiState, maxWidth) : undefined;
+		const nextWidgetKey = nextLines ? nextLines.join("\n") : "";
+
+		if (ctx?.hasUI && typeof ctx.ui?.setWidget === "function" && nextWidgetKey !== lastWidgetKey) {
+			lastWidgetKey = nextWidgetKey;
+			ctx.ui.setWidget(WIDGET_KEY, nextLines, { placement: "aboveEditor" });
+		} else if (!showWidget) {
+			lastWidgetKey = "";
+		}
+
+		if (ctx?.hasUI && typeof ctx.ui?.setWorkingMessage === "function") {
+			const nextWorking = uiState.streamActive ? formatWorkingLine(uiState) : undefined;
+			if (nextWorking !== lastWorkingMsg) {
+				lastWorkingMsg = nextWorking;
+				ctx.ui.setWorkingMessage(nextWorking);
+			}
+		}
+
+		const nextBadge = isSelected ? formatFooterBadge(uiState) : "";
+		if (nextBadge !== lastFooterBadge) {
+			lastFooterBadge = nextBadge;
+			if (ctx?.hasUI) {
+				ctx.ui?.setStatus?.(STATUS_KEY, nextBadge || undefined);
+			}
+			tui?.requestRender();
+		} else if (nextLines && tui) {
+			tui.requestRender();
+		}
+		syncElapsedTimer();
+	};
+
+	const ensureFooterSlot = () => {
+		if (unsubFooterSlot) return;
+		unsubFooterSlot = registerFooterSlot({
+			id: "gemini-web:status",
+			side: "left",
+			priority: 20,
+			render: ({ snapshot, theme }) => {
+				if (snapshot.provider !== PROVIDER) return "";
+				const active = uiState.streamActive || uiState.remoteRunning;
+				return theme.fg(active ? "warning" : "dim", formatFooterBadge(uiState));
+			},
+		});
+	};
+
+	const computeNextPollDelay = (consecutiveErrors: number): number => {
+		if (consecutiveErrors <= 0) return pollIntervalMs;
+		return Math.min(MAX_POLL_BACKOFF_MS, pollIntervalMs * 2 ** Math.min(3, consecutiveErrors));
+	};
+
+	const scheduleNextPoll = (delayMs: number) => {
+		clearPollTimer();
+		if (disposed || parkedInMux) return;
+		if (!uiState.streamActive && !uiState.remoteRunning) return;
+		if (!uiState.cid && !uiState.sessionId) return;
+		const scheduledGen = pollGen;
+		pollTimer = setTimeout(() => {
+			pollTimer = null;
+			if (disposed || parkedInMux || scheduledGen !== pollGen) return;
+			void pollStatusOnce({ scheduleFollowUp: true });
+		}, delayMs);
+		pollTimer.unref?.();
+	};
+
+	const resolvePollAuth = async (): Promise<{ baseUrl: string; apiKey?: string }> => {
+		const baseUrl = activeBaseUrl || safeResolveServerUrl(config);
+		const apiKey = activeApiKey ?? (await resolveProviderApiKey(latestCtx));
+		activeBaseUrl = baseUrl;
+		activeApiKey = apiKey;
+		return { baseUrl, apiKey };
+	};
+
+	const settleRemoteIdle = (
+		opts: { notifyIfNewTurn?: boolean; latestTurnsCount?: number; latestRid?: string; headline?: string } = {},
+	) => {
+		const baseline = postStreamBaseline;
+		const shouldNotify =
+			Boolean(opts.notifyIfNewTurn && baseline) &&
+			((typeof opts.latestTurnsCount === "number" && opts.latestTurnsCount > (baseline?.turnsCount ?? 0)) ||
+				Boolean(opts.latestRid && opts.latestRid !== baseline?.latestRid));
+		const finishedHeadline = opts.headline || uiState.headline;
+		const finishedCid = uiState.cid;
+		postStreamBaseline = null;
+		uiState = {
+			...createIdleUiState(),
+			cid: finishedCid,
+			sessionId: uiState.sessionId,
+		};
+		stopAllPolling();
+		renderLiveUi(latestCtx);
+		emitRemoteBusy(false, true);
+		if (shouldNotify && latestCtx?.hasUI) {
+			const suffix = finishedHeadline ? ` (${previewText(finishedHeadline, 60)})` : "";
+			latestCtx.ui?.notify?.(`Gemini Web background task finished${suffix}.`, "info");
+		}
+	};
+
+	const pollStatusOnce = async ({
+		scheduleFollowUp = true,
+		queryOverride,
+	}: {
+		scheduleFollowUp?: boolean;
+		queryOverride?: { cid?: string; sessionId?: string };
+	} = {}) => {
+		if (disposed || pollInFlight) return;
+		const queryCid = queryOverride?.cid ?? uiState.cid;
+		const querySessionId = queryOverride?.sessionId ?? uiState.sessionId;
+		if (!queryCid && !querySessionId) return;
+
+		const myGen = pollGen;
+		const controller = new AbortController();
+		inFlightAbort = controller;
+		pollInFlight = true;
+
+		let res: Awaited<ReturnType<typeof fetchChatLiveStatus>>;
+		try {
+			const { baseUrl, apiKey } = await resolvePollAuth();
+			if (disposed || myGen !== pollGen) return;
+			res = await fetchChatLiveStatus(
+				baseUrl,
+				{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
+				{ apiKey, signal: controller.signal },
+			);
+		} finally {
+			if (inFlightAbort === controller) {
+				inFlightAbort = null;
+			}
+			pollInFlight = false;
+		}
+
+		if (disposed || myGen !== pollGen || controller.signal.aborted) return;
+
+		if (!res.ok) {
+			const nextErrCount = uiState.consecutiveErrors + 1;
+			uiState = {
+				...uiState,
+				consecutiveErrors: nextErrCount,
+				pollError: res.error,
+			};
+			if (!uiState.streamActive && !uiState.remoteRunning) {
+				stopAllPolling();
+				renderLiveUi(latestCtx);
+				emitRemoteBusy(false);
+				return;
+			}
+			if (!uiState.streamActive && uiState.remoteRunning && nextErrCount >= MAX_POST_STREAM_ERRORS) {
+				settleRemoteIdle({ notifyIfNewTurn: false });
+				return;
+			}
+			renderLiveUi(latestCtx);
+			if (scheduleFollowUp) {
+				scheduleNextPoll(computeNextPollDelay(nextErrCount));
+			}
+			return;
+		}
+
+		const remote = res.status;
+		const wasRemoteRunning = uiState.remoteRunning;
+		uiState = applyRemoteStatus(uiState, remote);
+
+		if (remote.running) {
+			if (!uiState.streamActive && !postStreamBaseline) {
+				postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
+			}
+			if (!uiState.streamActive) {
+				emitRemoteBusy(true);
+			}
+			renderLiveUi(latestCtx);
+			if (scheduleFollowUp) {
+				scheduleNextPoll(pollIntervalMs);
+			}
+			return;
+		}
+
+		if (uiState.streamActive) {
+			renderLiveUi(latestCtx);
+			if (scheduleFollowUp) {
+				scheduleNextPoll(pollIntervalMs);
+			}
+			return;
+		}
+
+		if (wasRemoteRunning || uiState.manualWatch) {
+			settleRemoteIdle({
+				notifyIfNewTurn: wasRemoteRunning,
+				latestTurnsCount: remote.turnsCount,
+				latestRid: remote.latestRid,
+				headline: remote.headline,
+			});
+			return;
+		}
+
+		stopAllPolling();
+		uiState = {
+			...createIdleUiState(),
+			cid: remote.cid || uiState.cid,
+			sessionId: uiState.sessionId,
+		};
+		renderLiveUi(latestCtx);
+		emitRemoteBusy(false);
+	};
+
+	const handleStatusComment = (comment: StreamStatusComment) => {
+		if (disposed) return;
+		const prevCid = uiState.cid;
+		const nextCid = comment.cid || uiState.cid;
+		const nextPhase =
+			uiState.subagentsRunning > 0
+				? "subagents"
+				: comment.phase && comment.phase !== "idle"
+					? comment.phase
+					: uiState.phase;
+		if (nextCid === uiState.cid && nextPhase === uiState.phase) return;
+		uiState = {
+			...uiState,
+			cid: nextCid,
+			phase: nextPhase,
+		};
+		renderLiveUi(latestCtx);
+		if (!prevCid && nextCid && !parkedInMux && !pollInFlight) {
+			clearPollTimer();
+			void pollStatusOnce({ scheduleFollowUp: true });
+		}
+	};
+
 	const streamHandler = createTasksStreamHandler({
 		getConfig: () => config,
 		getFingerprint: () => configFingerprint(config, resetNonce),
+		onTurnStart: ({ sessionId, baseUrl, apiKey }) => {
+			if (disposed) return;
+			stopAllPolling();
+			postStreamBaseline = null;
+			activeBaseUrl = baseUrl;
+			activeApiKey = apiKey;
+			uiState = {
+				...createIdleUiState(),
+				streamActive: true,
+				sessionId,
+				phase: "connecting",
+				startedAtMs: Date.now(),
+			};
+			renderLiveUi(latestCtx);
+			scheduleNextPoll(firstPollDelayMs);
+		},
+		onStatusComment: handleStatusComment,
+		onThinkingDelta: (delta) => {
+			if (disposed) return;
+			const line = extractLatestLine(delta);
+			const nextPhase =
+				uiState.subagentsRunning > 0 ? "subagents" : uiState.phase === "connecting" ? "thinking" : uiState.phase;
+			uiState = {
+				...uiState,
+				phase: nextPhase,
+				latestThoughtLine: line || uiState.latestThoughtLine,
+				lastUpdatedAtMs: Date.now(),
+			};
+			renderLiveUi(latestCtx);
+		},
+		onTextDelta: () => {
+			if (disposed) return;
+			if (uiState.subagentsRunning > 0 || uiState.phase === "streaming") return;
+			uiState = {
+				...uiState,
+				phase: "streaming",
+				lastUpdatedAtMs: Date.now(),
+			};
+			renderLiveUi(latestCtx);
+		},
+		onTurnEnd: ({ outcome }) => {
+			if (disposed) return;
+			uiState = {
+				...uiState,
+				streamActive: false,
+			};
+			if (outcome === "aborted") {
+				postStreamBaseline = null;
+				stopAllPolling();
+				uiState = {
+					...createIdleUiState(),
+					cid: uiState.cid,
+					sessionId: uiState.sessionId,
+				};
+				renderLiveUi(latestCtx);
+				emitRemoteBusy(false);
+				return;
+			}
+			if (outcome === "error" && !uiState.cid) {
+				postStreamBaseline = null;
+				stopAllPolling();
+				uiState = {
+					...createIdleUiState(),
+					sessionId: uiState.sessionId,
+				};
+				renderLiveUi(latestCtx);
+				emitRemoteBusy(false);
+				return;
+			}
+			if (!uiState.cid && !uiState.sessionId) {
+				stopAllPolling();
+				renderLiveUi(latestCtx);
+				emitRemoteBusy(false);
+				return;
+			}
+			postStreamBaseline =
+				uiState.turnsCount > 0 || uiState.latestRid
+					? { turnsCount: uiState.turnsCount, latestRid: uiState.latestRid }
+					: null;
+			renderLiveUi(latestCtx);
+			clearPollTimer();
+			abortInFlight();
+			pollGen += 1;
+			void pollStatusOnce({ scheduleFollowUp: true });
+		},
 	});
 
 	const publishProvider = () => {
@@ -94,6 +528,8 @@ export default function geminiWebExtension(pi: ExtensionAPI) {
 		const gen = ++refreshGen;
 		const baseUrl = resolveServerUrl(config);
 		const apiKey = await resolveProviderApiKey(ctx);
+		activeBaseUrl = baseUrl;
+		activeApiKey = apiKey;
 		const result = await fetchTasksModels(baseUrl, { apiKey });
 		if (gen === refreshGen) {
 			currentModels = result.models;
@@ -104,24 +540,103 @@ export default function geminiWebExtension(pi: ExtensionAPI) {
 
 	const updateStatus = (ctx: ExtensionContext | undefined) => {
 		if (!ctx?.hasUI) return;
-		ctx.ui.setStatus(STATUS_KEY, selected(ctx) ? "gw: tasks" : undefined);
+		const badge = selected(ctx) ? formatFooterBadge(uiState) : undefined;
+		lastFooterBadge = badge ?? "";
+		ctx.ui.setStatus(STATUS_KEY, badge);
 	};
 
 	const isExplicitlyConfigured = (): boolean => {
 		return Boolean(config.serverUrl.trim() || process.env.GEMINI_SERVER_URL?.trim());
 	};
 
+	const probeBranchSessionStatus = (ctx: ExtensionContext | undefined) => {
+		if (disposed || process.env.PI_OFFLINE === "1" || !selected(ctx)) return;
+		const anchorSessionId = findLatestSessionId(ctx);
+		if (!anchorSessionId) return;
+		uiState = {
+			...createIdleUiState(),
+			sessionId: anchorSessionId,
+			startedAtMs: Date.now(),
+		};
+		void pollStatusOnce({ scheduleFollowUp: true, queryOverride: { sessionId: anchorSessionId } });
+	};
+
+	const ensureMuxParkedSub = () => {
+		if (unsubMuxParked) return;
+		unsubMuxParked =
+			pi.events?.on?.("mux:parked", (data) => {
+				const rec = data as { parked?: unknown } | undefined;
+				const nextParked = Boolean(rec?.parked);
+				if (nextParked === parkedInMux) return;
+				parkedInMux = nextParked;
+				if (parkedInMux) {
+					clearPollTimer();
+					clearElapsedTimer();
+					abortInFlight();
+				} else if (!disposed && (uiState.streamActive || uiState.remoteRunning)) {
+					syncElapsedTimer();
+					void pollStatusOnce({ scheduleFollowUp: true });
+				}
+			}) ?? null;
+	};
+
+	ensureFooterSlot();
+	ensureMuxParkedSub();
 	publishProvider();
 
 	pi.on("session_start", (_event, ctx) => {
+		disposed = false;
+		latestCtx = ctx;
+		ensureFooterSlot();
+		ensureMuxParkedSub();
+		stopAllPolling();
+		postStreamBaseline = null;
+		uiState = createIdleUiState();
+		emitRemoteBusy(false);
+		renderLiveUi(ctx);
 		updateStatus(ctx);
 		if (process.env.PI_OFFLINE !== "1" && (selected(ctx) || isExplicitlyConfigured())) {
 			void refreshCatalog(ctx).catch(() => {});
 		}
+		probeBranchSessionStatus(ctx);
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		latestCtx = ctx;
+		stopAllPolling();
+		postStreamBaseline = null;
+		uiState = createIdleUiState();
+		emitRemoteBusy(false);
+		renderLiveUi(ctx);
+		probeBranchSessionStatus(ctx);
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		latestCtx = ctx;
+		if (!selected(ctx) && !uiState.remoteRunning) {
+			stopAllPolling();
+		}
+		renderLiveUi(ctx);
 		updateStatus(ctx);
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		disposed = true;
+		stopAllPolling();
+		postStreamBaseline = null;
+		uiState = createIdleUiState();
+		emitRemoteBusy(false);
+		const targetCtx = ctx ?? latestCtx;
+		if (targetCtx?.hasUI) {
+			targetCtx.ui?.setWidget?.(WIDGET_KEY, undefined);
+			targetCtx.ui?.setWorkingMessage?.(undefined);
+			targetCtx.ui?.setStatus?.(STATUS_KEY, undefined);
+		}
+		unsubFooterSlot?.();
+		unsubFooterSlot = null;
+		unsubMuxParked?.();
+		unsubMuxParked = null;
+		latestCtx = undefined;
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -136,6 +651,78 @@ export default function geminiWebExtension(pi: ExtensionAPI) {
 			ctx.ui.notify("Gemini Web owns conversation memory, so Pi compaction is skipped.", "info");
 		}
 		return { cancel: true };
+	});
+
+	pi.registerCommand("gemini-web-status", {
+		description: "Check or watch live Gemini Web running status (/gemini-web-status [cid-or-url | off])",
+		handler: async (args, ctx) => {
+			latestCtx = ctx;
+			const rawArg = (args ?? "").trim();
+			const lowerArg = rawArg.toLowerCase();
+			if (lowerArg === "off" || lowerArg === "stop") {
+				postStreamBaseline = null;
+				stopAllPolling();
+				uiState = createIdleUiState();
+				renderLiveUi(ctx);
+				emitRemoteBusy(false);
+				ctx.ui.notify("Stopped Gemini Web status watch.", "info");
+				return;
+			}
+
+			let baseUrl: string;
+			try {
+				baseUrl = resolveServerUrl(config);
+			} catch (err) {
+				ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+				return;
+			}
+			const apiKey = await resolveProviderApiKey(ctx);
+			activeBaseUrl = baseUrl;
+			activeApiKey = apiKey;
+
+			const queryCid = rawArg || uiState.cid;
+			const querySessionId = rawArg ? "" : uiState.sessionId || findLatestSessionId(ctx);
+			if (!queryCid && !querySessionId) {
+				ctx.ui.notify("No active Gemini Web session or chat ID found.", "info");
+				return;
+			}
+
+			const res = await fetchChatLiveStatus(
+				baseUrl,
+				{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
+				{ apiKey },
+			);
+			if (!res.ok) {
+				ctx.ui.notify(`Gemini Web status check failed: ${res.error}`, "warning");
+				return;
+			}
+
+			const remote = res.status;
+			ctx.ui.notify(formatStatusNotification(remote), "info");
+			if (remote.running) {
+				stopAllPolling();
+				uiState = applyRemoteStatus(
+					{
+						...createIdleUiState(),
+						manualWatch: Boolean(rawArg),
+						cid: remote.cid || queryCid,
+						sessionId: querySessionId,
+						startedAtMs: uiState.startedAtMs || Date.now(),
+					},
+					remote,
+				);
+				postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
+				emitRemoteBusy(true);
+				renderLiveUi(ctx);
+				scheduleNextPoll(pollIntervalMs);
+			} else if (!uiState.streamActive) {
+				postStreamBaseline = null;
+				stopAllPolling();
+				uiState = { ...createIdleUiState(), cid: remote.cid || queryCid, sessionId: querySessionId };
+				renderLiveUi(ctx);
+				emitRemoteBusy(false);
+			}
+		},
 	});
 
 	pi.registerCommand("gemini-web-config", {

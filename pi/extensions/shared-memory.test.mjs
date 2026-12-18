@@ -122,6 +122,36 @@ test("shared-memory skips systemPrompt injection and sync on antigravity ACP ses
 	assert.equal(spawnCalls.length, 0);
 });
 
+test("shared-memory skips systemPrompt injection and sync on gemini-web sessions", async () => {
+	const execCalls = [];
+	const spawnCalls = [];
+	const { handlers, pi } = makeFakePi();
+	registerSharedMemory(pi, {
+		resolveBinary: () => "/mock/bin/agent-memory",
+		isEnabled: async () => true,
+		execFile: async (file, args) => {
+			execCalls.push({ file, args: [...args] });
+			return { stdout: "SHOULD_NOT_INJECT", stderr: "" };
+		},
+		spawn: (file, args) => {
+			spawnCalls.push({ file, args: [...args] });
+			const child = new EventEmitter();
+			child.unref = () => {};
+			return child;
+		},
+	});
+
+	const gwCtx = { cwd: "/tmp/proj-gw", model: { provider: "gemini-web", id: "carbon:tasks" } };
+	handlers.get("session_start")({}, gwCtx);
+	const res = await handlers.get("before_agent_start")({ systemPrompt: "BASE" }, gwCtx);
+	handlers.get("session_shutdown")({}, gwCtx);
+	await new Promise((r) => setTimeout(r, 10));
+
+	assert.equal(res, undefined);
+	assert.equal(execCalls.length, 0);
+	assert.equal(spawnCalls.length, 0);
+});
+
 test("shared-memory degrades gracefully when agent-memory binary is missing", async () => {
 	const { handlers, commands, pi } = makeFakePi();
 	registerSharedMemory(pi, {

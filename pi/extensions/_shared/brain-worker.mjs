@@ -186,11 +186,8 @@ function normalizeStepStatus(raw) {
 	return "pending";
 }
 
-function formatPill(doneCount, totalCount, status) {
-	if (totalCount <= 0) return "";
-	if (doneCount === totalCount && status !== "working" && status !== "planning") {
-		return `✓ ${doneCount}/${totalCount}`;
-	}
+function formatPill(doneCount, totalCount, stepsFromPrevTurn = false) {
+	if (totalCount <= 0 || stepsFromPrevTurn) return "";
 	return `${doneCount}/${totalCount}`;
 }
 
@@ -435,7 +432,7 @@ async function handlePollSessionsProgress(msg) {
 				doneCount: stats.done,
 				totalCount: stats.total,
 				activeStepText: stats.activeText,
-				pill: formatPill(stats.done, stats.total, status),
+				pill: formatPill(stats.done, stats.total, stepsFromPrevTurn),
 			};
 		}
 

@@ -36,13 +36,36 @@ import {
 	filterAndAugmentFolders,
 	isHomeDir,
 } from "../folders.ts";
-import { findLiveBySessionFile, listActiveHeartbeats, SessionHeartbeatTracker } from "../heartbeat.ts";
-import sessionMuxExtension from "../index.ts";
-import { closeBackgroundLiveSession, readSidebarUiState, writeSidebarUiState } from "../lifecycle.ts";
-import { extractSessionTailMeta, readSessionHeaderCwd, SessionProgressCache } from "../progress.ts";
+import {
+	findLiveBySessionFile,
+	heartbeatFilePath,
+	listActiveHeartbeats,
+	SessionHeartbeatTracker,
+} from "../heartbeat.ts";
+import sessionMuxExtension, { didLastTurnFinishCleanly } from "../index.ts";
+import {
+	closeBackgroundLiveSession,
+	isEmptyUnnamedSessionFile,
+	pickFallbackLiveSession,
+	readSidebarUiState,
+	writeSidebarUiState,
+} from "../lifecycle.ts";
+import {
+	extractSessionTailMeta,
+	readSessionHeaderCwd,
+	resolveProgressPillRole,
+	SessionProgressCache,
+} from "../progress.ts";
 import { OpenedSessionsSidebar } from "../sidebar.ts";
 import { SessionMuxPicker } from "../switcher.ts";
-import { collectSafeMuxEnvArgs, resolveSafeCwd, spawnInPoolAndSwap } from "../tmux-pool.ts";
+import {
+	collectSafeMuxEnvArgs,
+	parseTmuxPaneVisibility,
+	resolveSafeCwd,
+	spawnInPoolAndSwap,
+	waitForReadyOrPromptAsync,
+	willPromptForProjectTrust,
+} from "../tmux-pool.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -587,7 +610,7 @@ test("SessionMuxPicker defaults to nav mode, handles single-key actions and sear
 		assert.match(initialWide, /press \/ to filter/);
 		assert.match(
 			initialWide,
-			/j\/k move\s+Tab section\s+\/ search\s+n new\s+o folder\s+r rename\s+x close\s+a archive\s+d delete\s+Enter switch\s+Esc\/q close/,
+			/j\/k move\s+Tab section\s+\/ search\s+v select\s+n new\s+o folder\s+r rename\s+x close\s+a archive\s+d delete\s+Enter switch\s+Esc\/q close/,
 		);
 		assert.doesNotMatch(initialWide, /Ctrl\+[NORX]|stop/);
 
@@ -868,7 +891,7 @@ test("/sessions --new calls ctx.newSession and alt+s new-in-dir outside tmux dis
 });
 
 test("SessionMuxPicker uses theme selectedBg on truecolor and inverse fallback when selectedBg is empty", () => {
-	const makeTheme = (selectedBg, appearance) =>
+	const makeTheme = (selectedBg, appearance, surfaceBgs = {}) =>
 		new Theme(
 			{
 				accent: "#fdce6d",
@@ -929,6 +952,7 @@ test("SessionMuxPicker uses theme selectedBg on truecolor and inverse fallback w
 				toolPendingBg: "#17130c",
 				toolSuccessBg: "#1d1911",
 				toolErrorBg: "#40221d",
+				...surfaceBgs,
 			},
 			"truecolor",
 			{ name: `mux-${appearance}`, appearance },
@@ -967,7 +991,10 @@ test("SessionMuxPicker uses theme selectedBg on truecolor and inverse fallback w
 	});
 
 	const truecolorLines = picker.render(104);
-	assert.equal(truecolorLines[0].includes("\x1b[38;2;88;83;74m╭"), true);
+	assert.equal(truecolorLines[0].startsWith("\x1b[48;2;29;25;17m"), true);
+	assert.match(stripAnsi(truecolorLines[0]), /^╭─+╮$/);
+	assert.match(stripAnsi(truecolorLines[1]), /^│ .* │$/);
+	assert.match(stripAnsi(truecolorLines.at(-1)), /^╰─+╯$/);
 	const selectedLine = truecolorLines.find((l) => stripAnsi(l).includes("›●"));
 	assert.ok(selectedLine);
 	assert.equal(selectedLine.includes("\x1b[48;2;36;31;23m"), true);
@@ -977,8 +1004,20 @@ test("SessionMuxPicker uses theme selectedBg on truecolor and inverse fallback w
 	const fallbackLines = picker.render(104);
 	const fallbackRow = fallbackLines.find((l) => stripAnsi(l).includes("›●"));
 	assert.ok(fallbackRow);
-	assert.equal(fallbackRow.includes("\x1b[48;2;"), false);
+	assert.equal(fallbackRow.includes("\x1b[48;2;36;31;23m"), false);
 	assert.equal(fallbackRow.includes("\x1b[7m"), true);
+
+	// Empty surface bg tokens fall back cleanly to hairline ╭─╮ frame
+	activeTheme = makeTheme("", "dark", {
+		userMessageBg: "",
+		customMessageBg: "",
+		toolPendingBg: "",
+		toolSuccessBg: "",
+		toolErrorBg: "",
+	});
+	const noBgLines = picker.render(104);
+	assert.equal(noBgLines[0].includes("\x1b[38;2;88;83;74m╭"), true);
+	assert.equal(noBgLines[0].includes("\x1b[48;2;"), false);
 	picker.dispose();
 });
 
@@ -1115,7 +1154,8 @@ test("SessionMuxPicker o folder picker mode defaults to nav, handles j/k/Tab///E
 
 		// Ctrl+O does not enter folder picker from Sessions; 'o' enters folder picker in nav mode.
 		picker.handleInput("\x0f");
-		assert.match(picker.render(130).map(stripAnsi).join("\n"), /^╭[\s\S]*Sessions/m);
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Sessions/);
+		assert.doesNotMatch(picker.render(130).map(stripAnsi).join("\n"), /New Session · Project Folder/);
 		picker.handleInput("o");
 		assert.equal(picker.searchMode, false);
 		const wide130 = picker.render(130);
@@ -2249,11 +2289,12 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.match(fullPlain, /alt\+h focus · alt\+j hide/);
 		assert.equal(fullPlain.includes("alt+l"), false);
 
-		// Row 3 = item 1 (current, highlighted), Row 4 = item 2 (idle pool ○), Row 6 = proj-beta, Row 7 = item 3 (split ◫), Row 8 = item 4 (busy ⠋)
+		// Row 3 = item 1 (current, highlighted), Row 4 = item 2 (idle pool), Row 6 = proj-beta, Row 7 = item 3 (split ◫), Row 8 = item 4 (busy ⠋)
+		assert.equal(fullPlain.includes("○"), false);
 		assert.equal(lines34[3].includes("\x1b[48;2;"), true);
-		assert.match(plain34[3], /^\s+1\s+Current Task.*○\s+×\s+│$/);
+		assert.match(plain34[3], /^\s+1\s+Current Task\s+×\s+│$/);
 		assert.equal(lines34[4].includes("\x1b[48;2;"), false);
-		assert.match(plain34[4], /^\s+2\s+Background Idle.*○\s+×\s+│$/);
+		assert.match(plain34[4], /^\s+2\s+Background Idle\s+×\s+│$/);
 		assert.match(plain34[6], /^ proj-beta\s+│$/);
 		assert.equal(lines34[7].includes("\x1b[48;2;"), false);
 		assert.match(plain34[7], /^\s+3\s+Split Visible.*◫\s+×\s+│$/);
@@ -2942,4 +2983,2619 @@ test("cleanup-worker falls back to XDG Trash when gio is unavailable in PATH", a
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("willPromptForProjectTrust mirrors Pi trust store and defaultProjectTrust rules", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-trust-pred-"));
+	try {
+		const agentDir = join(root, "agent");
+		const parentDir = join(root, "Projects");
+		const childDir = join(parentDir, "gravityzilla");
+		const outsideDir = join(root, "other");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(childDir, { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+
+		// Missing trust.json -> prompt expected.
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), true);
+
+		// defaultProjectTrust always/never bypasses prompt; ask keeps prompting.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), false);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "never" }));
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), false);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "ask" }));
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), true);
+
+		// Ancestor true covers child; child null walks to ancestor (or true if none).
+		writeFileSync(
+			join(agentDir, "trust.json"),
+			JSON.stringify({ [parentDir]: true, [childDir]: null, [outsideDir]: false }),
+		);
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), false);
+		assert.equal(willPromptForProjectTrust(outsideDir, agentDir), false);
+
+		writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [childDir]: null }));
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), true);
+
+		// Corrupt trust.json safely falls back to true (surface pane).
+		writeFileSync(join(agentDir, "trust.json"), "{bad json");
+		assert.equal(willPromptForProjectTrust(childDir, agentDir), true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("project_trust handler signals ready only for interactive undecided folders and always returns undecided", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const projDir = join(root, "repo");
+		mkdirSync(projDir, { recursive: true });
+
+		const handlers = new Map();
+		sessionMuxExtension({
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand() {},
+			registerShortcut() {},
+			sendUserMessage() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+
+		const projectTrust = handlers.get("project_trust");
+		assert.ok(projectTrust);
+
+		const readyA = join(root, "ready-a");
+		const origReady = process.env.PI_MUX_READY_FILE;
+		try {
+			// Non-interactive (hasUI: false): does not signal.
+			process.env.PI_MUX_READY_FILE = readyA;
+			const resNoUi = await projectTrust({ type: "project_trust", cwd: projDir }, { hasUI: false });
+			assert.deepEqual(resNoUi, { trusted: "undecided" });
+			assert.equal(existsSync(readyA), false);
+			assert.equal(process.env.PI_MUX_READY_FILE, readyA);
+
+			// Already trusted: does not signal early.
+			writeFileSync(join(agentDir, "trust.json"), JSON.stringify({ [projDir]: true }));
+			const resTrusted = await projectTrust({ type: "project_trust", cwd: projDir }, { hasUI: true });
+			assert.deepEqual(resTrusted, { trusted: "undecided" });
+			assert.equal(existsSync(readyA), false);
+			assert.equal(process.env.PI_MUX_READY_FILE, readyA);
+
+			// Interactive undecided folder: signals ready and clears PI_MUX_READY_FILE.
+			rmSync(join(agentDir, "trust.json"), { force: true });
+			const resUndecided = await projectTrust({ type: "project_trust", cwd: projDir }, { hasUI: true });
+			assert.deepEqual(resUndecided, { trusted: "undecided" });
+			assert.equal(existsSync(readyA), true);
+			assert.equal(process.env.PI_MUX_READY_FILE, undefined);
+		} finally {
+			if (origReady === undefined) delete process.env.PI_MUX_READY_FILE;
+			else process.env.PI_MUX_READY_FILE = origReady;
+		}
+	});
+});
+
+test("spawnInPoolAndSwap swaps on startup prompt, reports early exit, timeout diagnostics, and abort", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-spawn-cases-"));
+	const origPath = process.env.PATH;
+	try {
+		const binDir = join(root, "bin");
+		const agentDir = join(root, "agent");
+		const logPath = join(root, "tmux.log");
+		const modeFile = join(root, "mode");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync, readFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "has-session") process.exit(1);`,
+				`if (cmd === "new-session" || cmd === "new-window") { process.stdout.write("%81\\n"); process.exit(0); }`,
+				`if (cmd === "list-panes") { process.stdout.write(mode === "exit" ? "%1\\n" : "%1\\n%81\\n"); process.exit(0); }`,
+				`if (cmd === "capture-pane") {`,
+				`  if (mode === "prompt") process.stdout.write("Session cwd does not exist: /missing\\n");`,
+				`  if (mode === "timeout") process.stdout.write("────────\\nLoading package...\\nError: boom\\n");`,
+				`  process.exit(0);`,
+				`}`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+
+		// 1. Pre-extension startup prompt swaps cleanly without killing pane.
+		writeFileSync(modeFile, "prompt");
+		writeFileSync(logPath, "");
+		const swappedPane = await spawnInPoolAndSwap({
+			sessionFile: join(root, "s1.jsonl"),
+			targetCwd: root,
+			fallbackCwd: root,
+			currentPaneId: "%1",
+			commandOverride: ["true"],
+			readyTimeoutMs: 500,
+			tmuxSocket: "test-sock",
+			agentDir,
+		});
+		assert.equal(swappedPane, "%81");
+		const promptCalls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		assert.equal(
+			promptCalls.some((a) => a.includes("swap-pane") && a.includes("%81") && a.includes("%1")),
+			true,
+		);
+		assert.equal(
+			promptCalls.some((a) => a.includes("kill-pane")),
+			false,
+		);
+
+		// 2. Timeout captures last diagnostic lines before killing pane.
+		writeFileSync(modeFile, "timeout");
+		writeFileSync(logPath, "");
+		await assert.rejects(
+			() =>
+				spawnInPoolAndSwap({
+					sessionFile: join(root, "s2.jsonl"),
+					targetCwd: root,
+					fallbackCwd: root,
+					currentPaneId: "%1",
+					commandOverride: ["true"],
+					readyTimeoutMs: 120,
+					tmuxSocket: "test-sock",
+					agentDir,
+				}),
+			/did not signal ready before timeout\. \(Loading package\.\.\. \| Error: boom\)/,
+		);
+
+		// 3. Early pane exit surfaces pane exited early error.
+		writeFileSync(modeFile, "exit");
+		writeFileSync(logPath, "");
+		await assert.rejects(
+			() =>
+				spawnInPoolAndSwap({
+					sessionFile: join(root, "s3.jsonl"),
+					targetCwd: root,
+					fallbackCwd: root,
+					currentPaneId: "%1",
+					commandOverride: ["true"],
+					readyTimeoutMs: 500,
+					tmuxSocket: "test-sock",
+					agentDir,
+				}),
+			/did not signal ready \(pane exited early\)/,
+		);
+
+		// 4. AbortSignal kills unswapped pane and cancels wait.
+		writeFileSync(modeFile, "wait");
+		writeFileSync(logPath, "");
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 60);
+		await assert.rejects(
+			() =>
+				spawnInPoolAndSwap({
+					sessionFile: join(root, "s4.jsonl"),
+					targetCwd: root,
+					fallbackCwd: root,
+					currentPaneId: "%1",
+					commandOverride: ["true"],
+					readyTimeoutMs: 2000,
+					tmuxSocket: "test-sock",
+					agentDir,
+					signal: ac.signal,
+				}),
+			/cancelled before ready/,
+		);
+		const abortCalls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		assert.equal(
+			abortCalls.some((a) => a.includes("kill-pane") && a.includes("%81")),
+			true,
+		);
+		assert.equal(
+			abortCalls.some((a) => a.includes("swap-pane")),
+			false,
+		);
+
+		// 5. Direct waitForReadyOrPromptAsync immediately returns aborted when pre-aborted.
+		const preAborted = new AbortController();
+		preAborted.abort();
+		assert.equal(
+			await waitForReadyOrPromptAsync(join(root, "never"), 500, "%81", "test-sock", {
+				signal: preAborted.signal,
+			}),
+			"aborted",
+		);
+	} finally {
+		process.env.PATH = origPath;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("session_before_switch deletes failed newly created session file but keeps existing resumed file", async () => {
+	await withHermeticEnv(async ({ root }) => {
+		const origPath = process.env.PATH;
+		const binDir = join(root, "bin");
+		const sessionsDir = join(root, "sessions");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(sessionsDir, { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`const args = process.argv.slice(2);`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`if (clean[0] === "list-panes") process.exit(0);`,
+				`process.exit(1);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-test/default,1,0";
+		process.env.TMUX_PANE = "%1";
+		process.env.PI_MUX_TMUX_SOCKET = "smux-rollback-test";
+
+		const handlers = new Map();
+		sessionMuxExtension({
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand() {},
+			registerShortcut() {},
+			sendUserMessage() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+
+		const beforeSwitch = handlers.get("session_before_switch");
+		const shutdown = handlers.get("session_shutdown");
+		assert.ok(beforeSwitch);
+		assert.ok(shutdown);
+
+		const existingFile = join(sessionsDir, "existing.jsonl");
+		const resumeTarget = join(sessionsDir, "resume-target.jsonl");
+		writeFileSync(existingFile, `${JSON.stringify({ type: "session", version: 3, id: "e1", cwd: root })}\n`);
+		writeFileSync(resumeTarget, `${JSON.stringify({ type: "session", version: 3, id: "r1", cwd: root })}\n`);
+
+		const ctx = {
+			cwd: root,
+			isIdle: () => true,
+			hasUI: true,
+			sessionManager: {
+				getSessionDir: () => sessionsDir,
+				getSessionFile: () => existingFile,
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+		};
+
+		try {
+			await assert.rejects(() => beforeSwitch({ type: "session_before_switch", reason: "new" }, ctx));
+			assert.deepEqual(readdirSync(sessionsDir).sort(), ["existing.jsonl", "resume-target.jsonl"]);
+
+			await assert.rejects(() =>
+				beforeSwitch({ type: "session_before_switch", reason: "resume", targetSessionFile: resumeTarget }, ctx),
+			);
+			assert.equal(existsSync(resumeTarget), true);
+		} finally {
+			shutdown({ type: "session_shutdown" }, ctx);
+			process.env.PATH = origPath;
+		}
+	});
+});
+
+test("runner.mjs passes PI_MUX_READY_FILE to child and deletes it before fallback SHELL", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-runner-ready-"));
+	const origPath = process.env.PATH;
+	try {
+		const binDir = join(root, "bin");
+		mkdirSync(binDir, { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`const args = process.argv.slice(2);`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`if (clean[0] === "display-message") { process.stdout.write("main\\n"); process.exit(0); }`,
+				`if (clean[0] === "list-panes") { process.exit(0); }`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		const childOut = join(root, "child-ready.txt");
+		const childScript = join(root, "child.mjs");
+		writeFileSync(
+			childScript,
+			`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(childOut)}, process.env.PI_MUX_READY_FILE ?? "UNSET");`,
+		);
+
+		const shellOut = join(root, "shell-ready.txt");
+		const fakeShell = join(root, "fake-shell.sh");
+		writeFileSync(
+			fakeShell,
+			`#!/bin/sh\nprintf '%s' "\${PI_MUX_READY_FILE-UNSET}" > ${JSON.stringify(shellOut)}\nexit 0\n`,
+		);
+		chmodSync(fakeShell, 0o755);
+
+		const runnerPath = new URL("../runner.mjs", import.meta.url).pathname;
+		const readyMarker = join(root, "ready-marker");
+		await execFileAsync(process.execPath, [runnerPath, process.execPath, childScript], {
+			env: {
+				...process.env,
+				PATH: `${binDir}:${origPath ?? ""}`,
+				TMUX_PANE: "%5",
+				SHELL: fakeShell,
+				PI_MUX_READY_FILE: readyMarker,
+			},
+			timeout: 5000,
+		});
+
+		assert.equal(readFileSync(childOut, "utf8"), readyMarker);
+		assert.equal(readFileSync(shellOut, "utf8"), "UNSET");
+	} finally {
+		process.env.PATH = origPath;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("sidebar.ts surfaces Enter and n rejections in footer notice instead of swallowing errors", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sidebar-errs-"));
+	try {
+		const fCur = join(root, "cur.jsonl");
+		const fOther = join(root, "other.jsonl");
+		writeFileSync(fCur, `${JSON.stringify({ type: "session", version: 3, id: "c", cwd: root })}\n`);
+		writeFileSync(fOther, `${JSON.stringify({ type: "session", version: 3, id: "o", cwd: root })}\n`);
+
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: [
+					{ paneId: "%1", sessionFile: fCur, cwd: root, pid: process.pid, owner: "%1", busy: false, label: "Cur" },
+					{
+						paneId: "%2",
+						sessionFile: fOther,
+						cwd: root,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Other",
+					},
+				],
+				poolPanes: new Set(["%2"]),
+			}),
+			onSwitch: async () => {
+				throw new Error("boom switch");
+			},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: async () => {
+				throw new Error("boom new");
+			},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		sidebar.setFocused(true);
+		sidebar.handleInput("j");
+		assert.equal(sidebar.selectedItem?.sessionFile, fOther);
+
+		sidebar.handleInput("\r");
+		await new Promise((r) => setTimeout(r, 15));
+		assert.match(sidebar.render(40).map(stripAnsi).join("\n"), /Switch failed: boom switch/);
+
+		sidebar.handleInput("n");
+		await new Promise((r) => setTimeout(r, 15));
+		assert.match(sidebar.render(40).map(stripAnsi).join("\n"), /New session failed: boom new/);
+
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+async function waitForCondition(predicate, timeoutMs, message) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	assert.fail(message);
+}
+
+test("isEmptyUnnamedSessionFile and pickFallbackLiveSession classify and rank live candidates", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-empty-rank-"));
+	try {
+		const hdrOnly = join(root, "hdr.jsonl");
+		const setupOnly = join(root, "setup.jsonl");
+		const withMsg = join(root, "msg.jsonl");
+		const named = join(root, "named.jsonl");
+		const compacted = join(root, "compact.jsonl");
+		const zeroBytes = join(root, "zero.jsonl");
+		const corrupt = join(root, "corrupt.jsonl");
+		const dirA = join(root, "proj-a");
+		const dirB = join(root, "proj-b");
+		mkdirSync(dirA, { recursive: true });
+		mkdirSync(dirB, { recursive: true });
+
+		const headerLine = JSON.stringify({ type: "session", version: 3, id: "s1", cwd: dirA });
+		writeFileSync(hdrOnly, `${headerLine}\n`);
+		writeFileSync(
+			setupOnly,
+			`${[
+				headerLine,
+				JSON.stringify({ type: "model_change", id: "m1", parentId: null, provider: "antigravity", modelId: "x" }),
+				JSON.stringify({ type: "thinking_level_change", id: "t1", parentId: "m1", thinkingLevel: "off" }),
+			].join("\n")}\n`,
+		);
+		writeFileSync(
+			withMsg,
+			`${[headerLine, JSON.stringify({ type: "message", id: "u1", message: { role: "user", content: "hi" } })].join("\n")}\n`,
+		);
+		writeFileSync(
+			named,
+			`${[headerLine, JSON.stringify({ type: "session_info", id: "n1", name: "Keep me" })].join("\n")}\n`,
+		);
+		writeFileSync(
+			compacted,
+			`${[headerLine, JSON.stringify({ type: "compaction", id: "c1", summary: "done" })].join("\n")}\n`,
+		);
+		writeFileSync(zeroBytes, "");
+		writeFileSync(corrupt, `${headerLine}\n{broken json\n`);
+
+		assert.equal(isEmptyUnnamedSessionFile(hdrOnly), true);
+		assert.equal(isEmptyUnnamedSessionFile(setupOnly), true);
+		assert.equal(isEmptyUnnamedSessionFile(withMsg), false);
+		assert.equal(isEmptyUnnamedSessionFile(named), false);
+		assert.equal(isEmptyUnnamedSessionFile(compacted), false);
+		assert.equal(isEmptyUnnamedSessionFile(zeroBytes), false);
+		assert.equal(isEmptyUnnamedSessionFile(corrupt), false);
+		assert.equal(isEmptyUnnamedSessionFile(join(root, "missing.jsonl")), false);
+
+		assert.equal(pickFallbackLiveSession([], dirA), undefined);
+
+		const tOld = new Date(Date.now() - 20_000);
+		const tMid = new Date(Date.now() - 10_000);
+		const tNew = new Date(Date.now() - 1_000);
+		utimesSync(setupOnly, tNew, tNew);
+		utimesSync(withMsg, tOld, tOld);
+		utimesSync(named, tMid, tMid);
+
+		// Non-empty older session beats newer empty session; newer non-empty beats older non-empty.
+		const pickedBest = pickFallbackLiveSession(
+			[
+				{ paneId: "%2", sessionFile: setupOnly, cwd: dirA, pid: process.pid, owner: "%2", busy: false },
+				{ paneId: "%3", sessionFile: withMsg, cwd: dirA, pid: process.pid, owner: "%3", busy: false },
+				{ paneId: "%4", sessionFile: named, cwd: dirB, pid: process.pid, owner: "%4", busy: false },
+			],
+			dirA,
+		);
+		assert.equal(pickedBest?.paneId, "%4");
+
+		// Tie on mtime: busy beats idle -> same cwd beats other cwd -> higher paneId wins.
+		const tieA = join(root, "tie-a.jsonl");
+		const tieB = join(root, "tie-b.jsonl");
+		const tieC = join(root, "tie-c.jsonl");
+		for (const f of [tieA, tieB, tieC]) {
+			writeFileSync(
+				f,
+				`${[headerLine, JSON.stringify({ type: "message", id: "u1", message: { role: "user", content: "hi" } })].join("\n")}\n`,
+			);
+			utimesSync(f, tMid, tMid);
+		}
+		assert.equal(
+			pickFallbackLiveSession(
+				[
+					{ paneId: "%2", sessionFile: tieA, cwd: dirA, pid: process.pid, owner: "%2", busy: false },
+					{ paneId: "%10", sessionFile: tieB, cwd: dirB, pid: process.pid, owner: "%10", busy: false },
+					{ paneId: "%3", sessionFile: tieC, cwd: dirB, pid: process.pid, owner: "%3", busy: true },
+				],
+				dirA,
+			)?.paneId,
+			"%3",
+		);
+		assert.equal(
+			pickFallbackLiveSession(
+				[
+					{ paneId: "%2", sessionFile: tieB, cwd: dirB, pid: process.pid, owner: "%2", busy: false },
+					{ paneId: "%12", sessionFile: tieA, cwd: dirA, pid: process.pid, owner: "%12", busy: false },
+					{ paneId: "%3", sessionFile: tieC, cwd: dirA, pid: process.pid, owner: "%3", busy: false },
+				],
+				dirA,
+			)?.paneId,
+			"%12",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("runCurrentSessionOp swaps non-empty pool pane, focuses visible pane, or exits without spawning blank session", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-cur-op-"));
+	try {
+		const binDir = join(root, "bin");
+		const home = join(root, "home");
+		const agentDir = join(root, "agent");
+		const sessionsDir = join(root, "sessions");
+		const logPath = join(root, "tmux.log");
+		const statePath = join(root, "tmux-state.json");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(home, { recursive: true });
+		mkdirSync(join(agentDir, "mux", "heartbeats"), { recursive: true });
+		mkdirSync(sessionsDir, { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync, readFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, "utf8"));`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "list-panes") {`,
+				`  const isPool = clean.includes("_pi-mux");`,
+				`  const panes = isPool ? state.pool : state.all;`,
+				`  process.stdout.write(panes.join("\\n") + (panes.length ? "\\n" : ""));`,
+				`  process.exit(0);`,
+				`}`,
+				`if (cmd === "swap-pane" && state.failSwap) { process.exit(1); }`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		const indexUrl = new URL("../index.ts", import.meta.url).href;
+		const driverPath = join(root, "driver.mjs");
+		writeFileSync(
+			driverPath,
+			[
+				`import sessionMuxExtension from ${JSON.stringify(indexUrl)};`,
+				`const mode = process.argv[2];`,
+				`const curFile = process.argv[3];`,
+				`const cwd = process.argv[4];`,
+				`const shortcuts = new Map();`,
+				`sessionMuxExtension({`,
+				`  on() {},`,
+				`  registerCommand() {},`,
+				`  registerShortcut(key, opts) { shortcuts.set(key, opts.handler); },`,
+				`  sendUserMessage() {},`,
+				`  setSessionName() {},`,
+				`  events: { on: () => () => {}, emit: () => {} },`,
+				`});`,
+				`let shutdownCalls = 0;`,
+				`const altS = shortcuts.get("alt+s");`,
+				`await altS({`,
+				`  mode: "tui",`,
+				`  cwd,`,
+				`  isIdle: () => true,`,
+				`  hasUI: true,`,
+				`  abort() {},`,
+				`  shutdown() { shutdownCalls += 1; },`,
+				`  sessionManager: {`,
+				`    getSessionDir: () => ${JSON.stringify(sessionsDir)},`,
+				`    getSessionFile: () => curFile,`,
+				`    getSessionName: () => undefined,`,
+				`    getBranch: () => [],`,
+				`    getHeader: () => null,`,
+				`  },`,
+				`  ui: {`,
+				`    theme: { appearance: "dark" },`,
+				`    notify() {},`,
+				`    custom: async () => ({`,
+				`      kind: "current-session-op",`,
+				`      op: "close",`,
+				`      item: { kind: "opened", sessionFile: curFile, paneId: "%5", cwd, title: "cur", firstMessage: "", modifiedMs: 0, isCurrent: true, isBusy: false, inPool: false, heartbeat: { paneId: "%5", sessionFile: curFile, cwd, pid: process.pid, owner: "%5", busy: false } },`,
+				`    }),`,
+				`  },`,
+				`});`,
+				`process.stdout.write(JSON.stringify({ shutdownCalls }));`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+
+		const runDriver = async (curFile) => {
+			writeFileSync(logPath, "");
+			const { stdout } = await execFileAsync(process.execPath, [driverPath, "close", curFile, root], {
+				env: {
+					...process.env,
+					HOME: home,
+					PI_CODING_AGENT_DIR: agentDir,
+					PATH: `${binDir}:${process.env.PATH ?? ""}`,
+					TMUX: "/tmp/tmux-test/default,1,0",
+					TMUX_PANE: "%5",
+					PI_MUX_TMUX_SOCKET: "smux-cur-op",
+				},
+				timeout: 5000,
+			});
+			const calls = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l));
+			return { res: JSON.parse(stdout), calls };
+		};
+
+		// Case A: Pool has empty %2 and active labeled %9 -> swaps %9, bumps swap-seq, no new-session/new-window, cleans empty curFile.
+		const curEmpty = join(sessionsDir, "cur-empty.jsonl");
+		const fEmptyPool = join(sessionsDir, "pool-empty.jsonl");
+		const fActivePool = join(sessionsDir, "pool-active.jsonl");
+		writeFileSync(curEmpty, `${JSON.stringify({ type: "session", version: 3, id: "ce", cwd: root })}\n`);
+		writeFileSync(fEmptyPool, `${JSON.stringify({ type: "session", version: 3, id: "pe", cwd: root })}\n`);
+		writeFileSync(
+			fActivePool,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "pa", cwd: root }),
+				JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "real chat" } }),
+			].join("\n")}\n`,
+		);
+		const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		try {
+			writeFileSync(statePath, JSON.stringify({ all: ["%5", "%2", "%9"], pool: ["%2", "%9"] }));
+			writeFileSync(
+				join(agentDir, "mux", "heartbeats", "_2.json"),
+				JSON.stringify({
+					paneId: "%2",
+					sessionFile: fEmptyPool,
+					cwd: root,
+					pid: sleeper.pid,
+					owner: "%2",
+					busy: false,
+				}),
+			);
+			writeFileSync(
+				join(agentDir, "mux", "heartbeats", "_9.json"),
+				JSON.stringify({
+					paneId: "%9",
+					sessionFile: fActivePool,
+					cwd: root,
+					pid: sleeper.pid,
+					owner: "%9",
+					busy: false,
+					label: "Active",
+				}),
+			);
+
+			const swapSeqPath = join(agentDir, "mux", "swap-seq");
+			rmSync(swapSeqPath, { force: true });
+
+			const outA = await runDriver(curEmpty);
+			assert.equal(outA.res.shutdownCalls, 1);
+			assert.equal(
+				outA.calls.some((a) => a.includes("swap-pane") && a.includes("%9") && a.includes("%5")),
+				true,
+			);
+			assert.equal(
+				outA.calls.some((a) => a.includes("new-session") || a.includes("new-window")),
+				false,
+			);
+			assert.equal(existsSync(swapSeqPath), true);
+			await waitForCondition(() => !existsSync(curEmpty), 3000, "cleanup-worker did not unlink curEmpty");
+			assert.deepEqual(readdirSync(sessionsDir).sort(), ["pool-active.jsonl", "pool-empty.jsonl"]);
+
+			// Case B: Pool empty, another visible live pane %6 -> focuses %6, no swap-pane, no new-session/new-window.
+			rmSync(join(agentDir, "mux", "heartbeats", "_2.json"), { force: true });
+			rmSync(join(agentDir, "mux", "heartbeats", "_9.json"), { force: true });
+			writeFileSync(statePath, JSON.stringify({ all: ["%5", "%6"], pool: [] }));
+			writeFileSync(
+				join(agentDir, "mux", "heartbeats", "_6.json"),
+				JSON.stringify({
+					paneId: "%6",
+					sessionFile: fActivePool,
+					cwd: root,
+					pid: sleeper.pid,
+					owner: "%6",
+					busy: false,
+					label: "Visible",
+				}),
+			);
+			rmSync(swapSeqPath, { force: true });
+			const curKeep = join(sessionsDir, "cur-keep.jsonl");
+			writeFileSync(
+				curKeep,
+				`${[
+					JSON.stringify({ type: "session", version: 3, id: "ck", cwd: root }),
+					JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "keep me" } }),
+				].join("\n")}\n`,
+			);
+			const outB = await runDriver(curKeep);
+			assert.equal(outB.res.shutdownCalls, 1);
+			assert.equal(
+				outB.calls.some((a) => a.includes("select-window") && a.includes("%6")),
+				true,
+			);
+			assert.equal(
+				outB.calls.some((a) => a.includes("select-pane") && a.includes("%6")),
+				true,
+			);
+			assert.equal(
+				outB.calls.some((a) => a.includes("swap-pane") || a.includes("new-session") || a.includes("new-window")),
+				false,
+			);
+			assert.equal(existsSync(swapSeqPath), true);
+			await new Promise((r) => setTimeout(r, 120));
+			assert.equal(existsSync(curKeep), true);
+
+			// Case C: No other live sessions -> shuts down cleanly without spawning blank session or creating files.
+			rmSync(join(agentDir, "mux", "heartbeats", "_6.json"), { force: true });
+			writeFileSync(statePath, JSON.stringify({ all: ["%5"], pool: [] }));
+			const beforeFiles = readdirSync(sessionsDir).sort();
+			const outC = await runDriver(curKeep);
+			assert.equal(outC.res.shutdownCalls, 1);
+			assert.equal(
+				outC.calls.some((a) => a.includes("swap-pane") || a.includes("new-session") || a.includes("new-window")),
+				false,
+			);
+			assert.deepEqual(readdirSync(sessionsDir).sort(), beforeFiles);
+
+			// Case D: Stale pool pane %2 fails swap-pane -> falls back to visible live pane %6.
+			writeFileSync(statePath, JSON.stringify({ all: ["%5", "%2", "%6"], pool: ["%2"], failSwap: true }));
+			writeFileSync(
+				join(agentDir, "mux", "heartbeats", "_2.json"),
+				JSON.stringify({
+					paneId: "%2",
+					sessionFile: fEmptyPool,
+					cwd: root,
+					pid: sleeper.pid,
+					owner: "%2",
+					busy: false,
+				}),
+			);
+			writeFileSync(
+				join(agentDir, "mux", "heartbeats", "_6.json"),
+				JSON.stringify({
+					paneId: "%6",
+					sessionFile: fActivePool,
+					cwd: root,
+					pid: sleeper.pid,
+					owner: "%6",
+					busy: false,
+					label: "VisibleFallback",
+				}),
+			);
+			const outD = await runDriver(curKeep);
+			assert.equal(outD.res.shutdownCalls, 1);
+			assert.equal(
+				outD.calls.some((a) => a.includes("select-window") && a.includes("%6")),
+				true,
+			);
+			assert.equal(
+				outD.calls.some((a) => a.includes("select-pane") && a.includes("%6")),
+				true,
+			);
+		} finally {
+			if (sleeper.pid) {
+				try {
+					process.kill(sleeper.pid, "SIGKILL");
+				} catch {}
+			}
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("runner.mjs swaps best non-empty pool pane, exits cleanly with sibling pane, and isolates env on sole-pane shell", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-runner-exit-"));
+	const origPath = process.env.PATH;
+	let sleeper = null;
+	try {
+		const binDir = join(root, "bin");
+		const agentDir = join(root, "agent");
+		const logPath = join(root, "tmux.log");
+		const statePath = join(root, "tmux-state.json");
+		const shellMarker = join(root, "shell-ran.json");
+		const childMarker = join(root, "child-env.json");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(agentDir, "mux", "heartbeats"), { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync, readFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, "utf8"));`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "display-message") { process.stdout.write("main\\n"); process.exit(0); }`,
+				`if (cmd === "list-panes") {`,
+				`  const panes = clean.includes("_pi-mux") ? state.pool : clean.includes("-a") ? state.all : state.session;`,
+				`  process.stdout.write(panes.join("\\n") + (panes.length ? "\\n" : ""));`,
+				`  process.exit(0);`,
+				`}`,
+				`if (cmd === "swap-pane" && state.failSwap) { process.exit(1); }`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		const childScript = join(root, "child.mjs");
+		writeFileSync(
+			childScript,
+			`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(childMarker)}, JSON.stringify({ runner: process.env.PI_MUX_RUNNER ?? null, agentDir: process.env.PI_MUX_AGENT_DIR ?? null, ready: process.env.PI_MUX_READY_FILE ?? null }));`,
+		);
+
+		const fakeShell = join(root, "fake-shell.mjs");
+		writeFileSync(
+			fakeShell,
+			[
+				`#!${process.execPath}`,
+				`import { writeFileSync } from "node:fs";`,
+				`writeFileSync(${JSON.stringify(shellMarker)}, JSON.stringify({ runner: process.env.PI_MUX_RUNNER ?? null, agentDir: process.env.PI_MUX_AGENT_DIR ?? null, ready: process.env.PI_MUX_READY_FILE ?? null }));`,
+			].join("\n"),
+		);
+		chmodSync(fakeShell, 0o755);
+
+		const runnerPath = new URL("../runner.mjs", import.meta.url).pathname;
+		sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		const fEmpty = join(root, "empty.jsonl");
+		const fGood = join(root, "good.jsonl");
+		writeFileSync(fEmpty, `${JSON.stringify({ type: "session", version: 3, id: "e1", cwd: root })}\n`);
+		writeFileSync(
+			fGood,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "g1", cwd: root }),
+				JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "work" } }),
+			].join("\n")}\n`,
+		);
+
+		// 1. Pool has empty %2 and labeled %9 -> swaps %9 (not %2), writes swap-seq, skips fallback shell.
+		writeFileSync(statePath, JSON.stringify({ pool: ["%2", "%9"], all: ["%5", "%2", "%9"], session: ["%5"] }));
+		writeFileSync(
+			join(agentDir, "mux", "heartbeats", "_2.json"),
+			JSON.stringify({ paneId: "%2", sessionFile: fEmpty, cwd: root, pid: sleeper.pid, owner: "%2", busy: false }),
+		);
+		writeFileSync(
+			join(agentDir, "mux", "heartbeats", "_9.json"),
+			JSON.stringify({
+				paneId: "%9",
+				sessionFile: fGood,
+				cwd: root,
+				pid: sleeper.pid,
+				owner: "%9",
+				busy: false,
+				label: "Good",
+			}),
+		);
+		writeFileSync(logPath, "");
+		rmSync(shellMarker, { force: true });
+		const swapSeqPath = join(agentDir, "mux", "swap-seq");
+		rmSync(swapSeqPath, { force: true });
+
+		await execFileAsync(process.execPath, [runnerPath, process.execPath, childScript], {
+			env: {
+				...process.env,
+				PATH: `${binDir}:${origPath ?? ""}`,
+				TMUX_PANE: "%5",
+				SHELL: fakeShell,
+				PI_MUX_AGENT_DIR: agentDir,
+				PI_MUX_READY_FILE: join(root, "ready-file"),
+			},
+			timeout: 5000,
+		});
+		const calls1 = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		assert.equal(
+			calls1.some((a) => a.includes("swap-pane") && a.includes("%9") && a.includes("%5")),
+			true,
+		);
+		assert.equal(existsSync(swapSeqPath), true);
+		assert.equal(existsSync(shellMarker), false);
+		assert.deepEqual(JSON.parse(readFileSync(childMarker, "utf8")), {
+			runner: "1",
+			agentDir: null,
+			ready: join(root, "ready-file"),
+		});
+
+		// 2. Pool empty + another pane %7 exists in currentSession -> exits cleanly WITHOUT fallback shell.
+		rmSync(join(agentDir, "mux", "heartbeats", "_2.json"), { force: true });
+		rmSync(join(agentDir, "mux", "heartbeats", "_9.json"), { force: true });
+		writeFileSync(statePath, JSON.stringify({ pool: [], all: ["%5", "%7"], session: ["%5", "%7"] }));
+		writeFileSync(logPath, "");
+		rmSync(shellMarker, { force: true });
+		await execFileAsync(process.execPath, [runnerPath, process.execPath, childScript], {
+			env: {
+				...process.env,
+				PATH: `${binDir}:${origPath ?? ""}`,
+				TMUX_PANE: "%5",
+				SHELL: fakeShell,
+				PI_MUX_AGENT_DIR: agentDir,
+			},
+			timeout: 5000,
+		});
+		assert.equal(existsSync(shellMarker), false);
+
+		// 3. Pool empty + sole pane in currentSession -> launches fallback shell with clean env (even if PI_MUX_RUNNER leaked in parent).
+		writeFileSync(statePath, JSON.stringify({ pool: [], all: ["%5"], session: ["%5"] }));
+		writeFileSync(logPath, "");
+		rmSync(shellMarker, { force: true });
+		await execFileAsync(process.execPath, [runnerPath, process.execPath, childScript], {
+			env: {
+				...process.env,
+				PATH: `${binDir}:${origPath ?? ""}`,
+				TMUX_PANE: "%5",
+				SHELL: fakeShell,
+				PI_MUX_AGENT_DIR: agentDir,
+				PI_MUX_RUNNER: "1",
+				PI_MUX_READY_FILE: join(root, "ready-file-2"),
+			},
+			timeout: 5000,
+		});
+		assert.equal(existsSync(shellMarker), true);
+		assert.deepEqual(JSON.parse(readFileSync(shellMarker, "utf8")), {
+			runner: null,
+			agentDir: null,
+			ready: null,
+		});
+
+		// 4. swap-pane race failure does NOT switch-client into _pi-mux pool pane.
+		writeFileSync(statePath, JSON.stringify({ pool: ["%2"], all: ["%5", "%2"], session: ["%5"], failSwap: true }));
+		writeFileSync(
+			join(agentDir, "mux", "heartbeats", "_2.json"),
+			JSON.stringify({
+				paneId: "%2",
+				sessionFile: fGood,
+				cwd: root,
+				pid: sleeper.pid,
+				owner: "%2",
+				busy: false,
+				label: "Pool",
+			}),
+		);
+		writeFileSync(logPath, "");
+		rmSync(shellMarker, { force: true });
+		await execFileAsync(process.execPath, [runnerPath, process.execPath, childScript], {
+			env: {
+				...process.env,
+				PATH: `${binDir}:${origPath ?? ""}`,
+				TMUX_PANE: "%5",
+				SHELL: fakeShell,
+				PI_MUX_AGENT_DIR: agentDir,
+			},
+			timeout: 5000,
+		});
+		const calls4 = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		assert.equal(
+			calls4.some((a) => a.includes("switch-client")),
+			false,
+		);
+		assert.equal(existsSync(shellMarker), true);
+	} finally {
+		if (sleeper?.pid) {
+			try {
+				process.kill(sleeper.pid, "SIGKILL");
+			} catch {}
+		}
+		process.env.PATH = origPath;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("direct-shell session_shutdown swaps pool pane only on quit (never reload or PI_MUX_RUNNER=1) and cleans empty unnamed file", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-shutdown-quit-"));
+	let sleeper = null;
+	try {
+		const binDir = join(root, "bin");
+		const home = join(root, "home");
+		const agentDir = join(root, "agent");
+		const logPath = join(root, "tmux.log");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(home, { recursive: true });
+		mkdirSync(join(agentDir, "mux", "heartbeats"), { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "display-message") { process.stdout.write("main\\n"); process.exit(0); }`,
+				`if (cmd === "list-panes") {`,
+				`  const panes = clean.includes("_pi-mux") ? ["%2"] : ["%5", "%2"];`,
+				`  process.stdout.write(panes.join("\\n") + "\\n");`,
+				`  process.exit(0);`,
+				`}`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		const fPool = join(root, "pool.jsonl");
+		writeFileSync(
+			fPool,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "p1", cwd: root }),
+				JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "pool chat" } }),
+			].join("\n")}\n`,
+		);
+		writeFileSync(
+			join(agentDir, "mux", "heartbeats", "_2.json"),
+			JSON.stringify({
+				paneId: "%2",
+				sessionFile: fPool,
+				cwd: root,
+				pid: sleeper.pid,
+				owner: "%2",
+				busy: false,
+				label: "Pool",
+			}),
+		);
+
+		const indexUrl = new URL("../index.ts", import.meta.url).href;
+		const driverPath = join(root, "shutdown-driver.mjs");
+		writeFileSync(
+			driverPath,
+			[
+				`import sessionMuxExtension from ${JSON.stringify(indexUrl)};`,
+				`const reason = process.argv[2];`,
+				`const sessionFile = process.argv[3];`,
+				`const handlers = new Map();`,
+				`sessionMuxExtension({`,
+				`  on(name, fn) { handlers.set(name, fn); },`,
+				`  registerCommand() {},`,
+				`  registerShortcut() {},`,
+				`  sendUserMessage() {},`,
+				`  setSessionName() {},`,
+				`  events: { on: () => () => {}, emit: () => {} },`,
+				`});`,
+				`const shutdown = handlers.get("session_shutdown");`,
+				`await shutdown({ type: "session_shutdown", reason }, { cwd: ${JSON.stringify(root)}, sessionManager: { getSessionFile: () => sessionFile } });`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+
+		const runShutdown = async (reason, sessionFile, extraEnv = {}) => {
+			writeFileSync(logPath, "");
+			await execFileAsync(process.execPath, [driverPath, reason, sessionFile], {
+				env: {
+					...process.env,
+					HOME: home,
+					PI_CODING_AGENT_DIR: agentDir,
+					PATH: `${binDir}:${process.env.PATH ?? ""}`,
+					TMUX: "/tmp/tmux-test/default,1,0",
+					TMUX_PANE: "%5",
+					PI_MUX_TMUX_SOCKET: "smux-shutdown-quit",
+					...extraEnv,
+				},
+				timeout: 5000,
+			});
+			return readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l));
+		};
+
+		// 1. reload never swaps and never deletes empty file.
+		const emptyReload = join(root, "empty-reload.jsonl");
+		writeFileSync(emptyReload, `${JSON.stringify({ type: "session", version: 3, id: "er", cwd: root })}\n`);
+		const callsReload = await runShutdown("reload", emptyReload);
+		assert.equal(callsReload.length, 0);
+		assert.equal(existsSync(emptyReload), true);
+
+		// 2. quit WITH PI_MUX_RUNNER=1 cleans empty file, leaves swap to runner.mjs.
+		const emptyRunner = join(root, "empty-runner.jsonl");
+		writeFileSync(emptyRunner, `${JSON.stringify({ type: "session", version: 3, id: "eu", cwd: root })}\n`);
+		const callsRunner = await runShutdown("quit", emptyRunner, { PI_MUX_RUNNER: "1" });
+		assert.equal(
+			callsRunner.some((a) => a.includes("swap-pane")),
+			false,
+		);
+		assert.equal(existsSync(emptyRunner), false);
+
+		// 3. quit WITHOUT PI_MUX_RUNNER=1 swaps pool pane %2 into %5, writes swap-seq, unlinks empty file, and preserves non-empty file.
+		const emptyDirect = join(root, "empty-direct.jsonl");
+		writeFileSync(emptyDirect, `${JSON.stringify({ type: "session", version: 3, id: "ed", cwd: root })}\n`);
+		const swapSeqPath = join(agentDir, "mux", "swap-seq");
+		rmSync(swapSeqPath, { force: true });
+		const callsDirect = await runShutdown("quit", emptyDirect, { PI_MUX_RUNNER: "" });
+		assert.equal(
+			callsDirect.some((a) => a.includes("swap-pane") && a.includes("%2") && a.includes("%5")),
+			true,
+		);
+		assert.equal(existsSync(swapSeqPath), true);
+		assert.equal(existsSync(emptyDirect), false);
+
+		const nonEmptyDirect = join(root, "keep-direct.jsonl");
+		writeFileSync(
+			nonEmptyDirect,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "kd", cwd: root }),
+				JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "keep" } }),
+			].join("\n")}\n`,
+		);
+		await runShutdown("quit", nonEmptyDirect, { PI_MUX_RUNNER: "" });
+		assert.equal(existsSync(nonEmptyDirect), true);
+
+		// 4. Archived empty unnamed file is preserved on SIGTERM/quit shutdown.
+		const archivedEmpty = join(root, "archived-empty.jsonl");
+		writeFileSync(archivedEmpty, `${JSON.stringify({ type: "session", version: 3, id: "ae", cwd: root })}\n`);
+		writeArchivedSessions(agentDir, [archivedEmpty]);
+		await runShutdown("quit", archivedEmpty, { PI_MUX_RUNNER: "1" });
+		assert.equal(existsSync(archivedEmpty), true);
+	} finally {
+		if (sleeper?.pid) {
+			try {
+				process.kill(sleeper.pid, "SIGKILL");
+			} catch {}
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("lazy tmux session creation skips pre-writing .jsonl and cleanup-worker removes only empty unnamed files on close", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const binDir = join(root, "bin");
+		const sessionsDir = join(root, "custom-sessions");
+		const logPath = join(root, "tmux.log");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(sessionsDir, { recursive: true });
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "has-session") process.exit(1);`,
+				`if (cmd === "new-session" || cmd === "new-window") { process.stdout.write("%88\\n"); process.exit(0); }`,
+				`if (cmd === "list-panes") { process.stdout.write("%1\\n%88\\n"); process.exit(0); }`,
+				`if (cmd === "capture-pane") { process.stdout.write("Press any key to continue\\n"); process.exit(0); }`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-test/default,1,0";
+		process.env.TMUX_PANE = "%1";
+		process.env.PI_MUX_TMUX_SOCKET = "smux-lazy-test";
+
+		const handlers = new Map();
+		const shortcuts = new Map();
+		sessionMuxExtension({
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand() {},
+			registerShortcut(key, opts) {
+				shortcuts.set(key, opts.handler);
+			},
+			sendUserMessage() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+
+		const beforeSwitch = handlers.get("session_before_switch");
+		const shutdown = handlers.get("session_shutdown");
+		const altS = shortcuts.get("alt+s");
+		assert.ok(beforeSwitch);
+		assert.ok(shutdown);
+		assert.ok(altS);
+
+		const ctx = {
+			mode: "tui",
+			cwd: root,
+			isIdle: () => true,
+			hasUI: true,
+			sessionManager: {
+				getSessionDir: () => sessionsDir,
+				getSessionFile: () => undefined,
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				custom: async () => ({ kind: "new-in-dir", cwd: root }),
+			},
+		};
+
+		try {
+			// 1. session_before_switch("new") creates zero .jsonl files and passes --session-dir without --session.
+			writeFileSync(logPath, "");
+			const swRes = await beforeSwitch({ type: "session_before_switch", reason: "new" }, ctx);
+			assert.deepEqual(swRes, { cancel: true });
+			assert.deepEqual(readdirSync(sessionsDir), []);
+			const swCalls = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			const spawnCall1 = swCalls.find((a) => a.includes("new-session") || a.includes("new-window"));
+			assert.ok(spawnCall1);
+			assert.equal(spawnCall1.includes("--session"), false);
+			assert.equal(spawnCall1.includes("--session-dir"), true);
+
+			// 2. createNewSessionInDir in default dir passes neither --session nor --session-dir.
+			const subDir = join(root, "sub-proj");
+			mkdirSync(subDir, { recursive: true });
+			writeFileSync(logPath, "");
+			await altS({
+				...ctx,
+				ui: {
+					theme: { appearance: "dark" },
+					notify() {},
+					custom: async () => ({ kind: "new-in-dir", cwd: subDir }),
+				},
+			});
+			const swCalls2 = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			const spawnCall2 = swCalls2.find((a) => a.includes("new-session") || a.includes("new-window"));
+			assert.ok(spawnCall2);
+			assert.equal(spawnCall2.includes("--session"), false);
+			assert.equal(spawnCall2.includes("--session-dir"), false);
+			assert.equal(existsSync(join(agentDir, "sessions")), false);
+
+			// 3. cleanup-worker op: "close" unlinks empty unnamed file, preserves message/named files.
+			const workerPath = new URL("../cleanup-worker.mjs", import.meta.url).pathname;
+			const emptyClose = join(sessionsDir, "close-empty.jsonl");
+			const msgClose = join(sessionsDir, "close-msg.jsonl");
+			const namedClose = join(sessionsDir, "close-named.jsonl");
+			const hdr = JSON.stringify({ type: "session", version: 3, id: "c1", cwd: root });
+			writeFileSync(emptyClose, `${hdr}\n`);
+			writeFileSync(
+				msgClose,
+				`${[hdr, JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "hi" } })].join("\n")}\n`,
+			);
+			writeFileSync(
+				namedClose,
+				`${[hdr, JSON.stringify({ type: "session_info", id: "n1", name: "Keep" })].join("\n")}\n`,
+			);
+
+			for (const file of [emptyClose, msgClose, namedClose]) {
+				await execFileAsync(
+					process.execPath,
+					[
+						workerPath,
+						JSON.stringify({
+							oldPid: 999999,
+							op: "close",
+							sessionFile: file,
+							skipIdentityCheck: true,
+						}),
+					],
+					{ timeout: 5000 },
+				);
+			}
+			assert.equal(existsSync(emptyClose), false);
+			assert.equal(existsSync(msgClose), true);
+			assert.equal(existsSync(namedClose), true);
+		} finally {
+			shutdown({ type: "session_shutdown", reason: "reload" }, ctx);
+			process.env.PATH = origPath;
+		}
+	});
+});
+
+test("SessionMuxPicker supports g/G, Vim v visual selection across headers, bulk archive/close/delete, shared-CID tracking, and live refresh stability", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-visual-"));
+	try {
+		const dirA = join(root, "alpha");
+		const dirB = join(root, "beta");
+		mkdirSync(dirA, { recursive: true });
+		mkdirSync(dirB, { recursive: true });
+
+		const fCur = join(dirA, "cur.jsonl");
+		const fIdle = join(dirA, "idle.jsonl");
+		const fClosed1 = join(dirA, "closed1.jsonl");
+		const fClosed2 = join(dirB, "closed2.jsonl");
+		const fClosed3 = join(dirB, "closed3.jsonl");
+		const fExtra = join(dirB, "extra.jsonl");
+		const now = Date.now();
+
+		for (const [f, cwd] of [
+			[fCur, dirA],
+			[fIdle, dirA],
+			[fClosed1, dirA],
+			[fClosed2, dirB],
+			[fClosed3, dirB],
+			[fExtra, dirB],
+		]) {
+			writeFileSync(
+				f,
+				`${JSON.stringify({ type: "session", version: 3, id: f, timestamp: new Date(now).toISOString(), cwd })}\n`,
+			);
+		}
+
+		let liveList = [
+			{ paneId: "%1", sessionFile: fCur, cwd: dirA, pid: process.pid, owner: "%1", busy: false, label: "Current" },
+			{ paneId: "%2", sessionFile: fIdle, cwd: dirA, pid: process.pid, owner: "%1", busy: false, label: "Idle Bg" },
+		];
+		const savedSessions = [
+			{
+				path: fClosed1,
+				id: "c1",
+				cwd: dirA,
+				name: "Closed One",
+				firstMessage: "one",
+				messageCount: 1,
+				created: new Date(now - 10_000),
+				modified: new Date(now - 10_000),
+			},
+			{
+				path: fClosed2,
+				id: "c2",
+				cwd: dirB,
+				name: "Closed Two",
+				firstMessage: "two",
+				messageCount: 1,
+				created: new Date(now - 20_000),
+				modified: new Date(now - 20_000),
+			},
+			{
+				path: fClosed3,
+				id: "c3",
+				cwd: dirB,
+				name: "Closed Three",
+				firstMessage: "three",
+				messageCount: 1,
+				created: new Date(now - 30_000),
+				modified: new Date(now - 30_000),
+			},
+		];
+
+		const archiveWrites = [];
+		const closedCalls = [];
+		const deletedCalls = [];
+		const actions = [];
+
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dirA,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: liveList, poolPanes: new Set(["%2"]) }),
+			loadSavedSessions: async () => savedSessions,
+			onRename: () => {},
+			onArchiveChange: (set) => {
+				archiveWrites.push([...set].sort());
+			},
+			onCloseSession: async (item) => {
+				closedCalls.push(item.sessionFile);
+				liveList = liveList.filter((hb) => hb.sessionFile !== item.sessionFile);
+				return { ok: true };
+			},
+			onDeleteSession: async (item, otherFiles) => {
+				deletedCalls.push({ file: item.sessionFile, otherFiles: [...otherFiles] });
+				return { ok: true, method: "unlink", agyStatus: "skipped-no-cid" };
+			},
+			onDone: (a) => actions.push(a),
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		await picker.refreshProgressForTesting();
+
+		// g / G navigation in sessions list and o folder picker
+		picker.handleInput("G");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed3);
+		picker.handleInput("g");
+		assert.equal(picker.selectedItem?.sessionFile, fCur);
+		picker.handleInput("o");
+		picker.handleInput("G");
+		picker.handleInput("g");
+		picker.handleInput("\x1b");
+		assert.equal(picker.selectedItem?.sessionFile, fCur);
+
+		// Visual 'v' range across folder headers: select Closed One (alpha) through Closed Two (beta)
+		picker.handleInput("j");
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed1);
+		picker.handleInput("v");
+		assert.equal(picker.visualActive, true);
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed2);
+
+		const visLines = picker.render(130);
+		for (const line of visLines) assert.equal(visibleWidth(line), 130);
+		const visPlain = visLines.map(stripAnsi).join("\n");
+		assert.match(visPlain, /-- VISUAL \(2\) --/);
+		assert.match(visPlain, /Visual Selection \(2\)/);
+		assert.match(visPlain, /▌\s+Closed One/);
+		assert.match(visPlain, /›\s+Closed Two/);
+
+		// Esc exits visual mode without closing picker or archived mode
+		picker.handleInput("\x1b");
+		assert.equal(picker.visualActive, false);
+		assert.equal(actions.length, 0);
+
+		// Bulk archive closed range (c1..c2) -> persists archive ONCE
+		picker.handleInput("k");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed1);
+		picker.handleInput("v");
+		picker.handleInput("j");
+		picker.handleInput("a");
+		assert.equal(picker.visualActive, false);
+		assert.equal(archiveWrites.length, 1);
+		assert.deepEqual(archiveWrites[0], [fClosed1, fClosed2].sort());
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Archived 2 sessions/);
+
+		// Switch to Archived view, select all with Ctrl+a, bulk unarchive in one write
+		picker.handleInput("A");
+		assert.equal(picker.showArchived, true);
+		picker.handleInput("\x01"); // Ctrl+a
+		assert.equal(picker.visualActive, true);
+		picker.handleInput("a");
+		assert.equal(picker.visualActive, false);
+		assert.equal(archiveWrites.length, 2);
+		assert.deepEqual(archiveWrites[1], []);
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Unarchived 2 sessions/);
+		picker.handleInput("A");
+
+		// Live refresh stability: anchor on fClosed1, inject live session above it, confirm target stays anchored
+		picker.handleInput("g");
+		picker.handleInput("j");
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed1);
+		picker.handleInput("v");
+		liveList = [
+			...liveList,
+			{
+				paneId: "%9",
+				sessionFile: fExtra,
+				cwd: dirB,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "New Live",
+			},
+		];
+		await picker.refreshProgressForTesting();
+		assert.equal(picker.visualActive, true);
+		// Visual selection only spans fClosed1 (anchor stayed on fClosed1, didn't shift to fIdle)
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /-- VISUAL \(1\) --/);
+		picker.handleInput("\x1b");
+		// Remove injected extra session
+		liveList = liveList.filter((hb) => hb.sessionFile !== fExtra);
+		await picker.refreshProgressForTesting();
+
+		// Bulk close: select fCur..fClosed1 (2 opened, 1 closed) -> skips closed, closes fIdle then emits current-session-op last
+		picker.handleInput("g");
+		picker.handleInput("v");
+		picker.handleInput("j");
+		picker.handleInput("j");
+		picker.handleInput("x");
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Close 2 sessions \(includes current\)\?/);
+		picker.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(closedCalls, [fIdle]);
+		assert.equal(actions.length, 1);
+		assert.equal(actions[0].kind, "current-session-op");
+		assert.equal(actions[0].op, "close");
+		assert.equal(actions[0].item.sessionFile, fCur);
+
+		// Bulk delete on closed sessions: sequentially removes deleted paths from otherFiles for shared-CID cleanup
+		picker.handleInput("g");
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, fClosed1);
+		picker.handleInput("v");
+		picker.handleInput("j");
+		picker.handleInput("d");
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Delete 2 sessions\?/);
+		picker.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(deletedCalls.length, 2);
+		assert.equal(deletedCalls[0].file, fClosed1);
+		assert.equal(deletedCalls[1].file, fClosed2);
+		assert.equal(deletedCalls[1].otherFiles.includes(fClosed1), false);
+
+		picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar supports Vim v visual selection, Ctrl+a, g/G, PageUp/Down, and bulk ops running current last", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-visual-"));
+	try {
+		const dir = join(root, "proj");
+		mkdirSync(dir, { recursive: true });
+		const fCur = join(dir, "cur.jsonl");
+		const fBg1 = join(dir, "bg1.jsonl");
+		const fBg2 = join(dir, "bg2.jsonl");
+		for (const f of [fCur, fBg1, fBg2]) {
+			writeFileSync(
+				f,
+				`${JSON.stringify({ type: "session", version: 3, id: f, timestamp: "2026-12-12T00:00:00Z", cwd: dir })}\n`,
+			);
+		}
+
+		let live = [
+			{ paneId: "%1", sessionFile: fCur, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Cur" },
+			{ paneId: "%2", sessionFile: fBg1, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Bg1" },
+			{ paneId: "%3", sessionFile: fBg2, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Bg2" },
+		];
+		const opsLog = [];
+		let unfocused = 0;
+
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live, poolPanes: new Set(["%2", "%3"]) }),
+			onSwitch: () => {},
+			onClose: async (item) => {
+				opsLog.push(`close:${item.sessionFile}`);
+				live = live.filter((hb) => hb.sessionFile !== item.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async (item) => {
+				opsLog.push(`archive:${item.sessionFile}`);
+				live = live.filter((hb) => hb.sessionFile !== item.sessionFile);
+				return { ok: true };
+			},
+			onDelete: async (item) => {
+				opsLog.push(`delete:${item.sessionFile}`);
+				live = live.filter((hb) => hb.sessionFile !== item.sessionFile);
+				return { ok: true, method: "unlink", agyStatus: "skipped-no-cid" };
+			},
+			onCurrentOp: (op, item) => {
+				opsLog.push(`current:${op}:${item.sessionFile}`);
+			},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {
+				unfocused += 1;
+			},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		sidebar.setFocused(true);
+		sidebar.handleInput("G");
+		assert.equal(sidebar.selectedItem?.sessionFile, fBg2);
+		sidebar.handleInput("g");
+		assert.equal(sidebar.selectedItem?.sessionFile, fCur);
+		sidebar.handleInput("\x1b[6~"); // PageDown
+		assert.equal(sidebar.selectedItem?.sessionFile, fBg2);
+		sidebar.handleInput("\x1b[5~"); // PageUp
+		assert.equal(sidebar.selectedItem?.sessionFile, fCur);
+
+		// Visual 'v' selects range; Esc clears visual without unfocusing
+		sidebar.handleInput("v");
+		assert.equal(sidebar.visualActive, true);
+		sidebar.handleInput("j");
+		const visPlain = sidebar.render(34).map(stripAnsi).join("\n");
+		assert.match(visPlain, /VISUAL \(2\)/);
+		assert.match(visPlain, /▌1\s+Cur/);
+		sidebar.handleInput("\x1b");
+		assert.equal(sidebar.visualActive, false);
+		assert.equal(unfocused, 0);
+
+		// Ctrl+a selects all 3 -> bulk delete confirms -> deletes Bg1, Bg2, then calls current:delete:fCur LAST
+		sidebar.handleInput("\x01");
+		assert.equal(sidebar.visualActive, true);
+		sidebar.handleInput("d");
+		assert.match(sidebar.render(34).map(stripAnsi).join("\n"), /Delete 3 sessions\?/);
+		sidebar.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(opsLog, [`delete:${fBg1}`, `delete:${fBg2}`, `current:delete:${fCur}`]);
+		assert.equal(sidebar.visualActive, false);
+		assert.equal(unfocused, 1);
+
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker and OpenedSessionsSidebar roll back archive errors, pre-persist archive for opened sessions, and keep current on partial bulk failures", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-regress-"));
+	try {
+		const dir = join(root, "proj");
+		mkdirSync(dir, { recursive: true });
+		const fCur = join(dir, "cur.jsonl");
+		const fLive = join(dir, "live.jsonl");
+		const fClosed1 = join(dir, "c1.jsonl");
+		const fClosed2 = join(dir, "c2.jsonl");
+		for (const f of [fCur, fLive, fClosed1, fClosed2]) {
+			writeFileSync(
+				f,
+				`${JSON.stringify({ type: "session", version: 3, id: f, timestamp: "2026-12-12T00:00:00Z", cwd: dir })}\n`,
+			);
+		}
+
+		// 1. Archive save failure (sync and async) rolls back #archivedFiles and shows error without overwriting
+		let archiveErrMode = "sync";
+		const archiveEvents = [];
+		let liveList = [
+			{ paneId: "%1", sessionFile: fCur, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Cur" },
+			{ paneId: "%2", sessionFile: fLive, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Live" },
+		];
+		const saved = [
+			{
+				path: fClosed1,
+				id: "c1",
+				cwd: dir,
+				name: "Closed 1",
+				firstMessage: "c1",
+				messageCount: 1,
+				created: new Date(),
+				modified: new Date(),
+			},
+			{
+				path: fClosed2,
+				id: "c2",
+				cwd: dir,
+				name: "Closed 2",
+				firstMessage: "c2",
+				messageCount: 1,
+				created: new Date(),
+				modified: new Date(),
+			},
+		];
+		const pickerActions = [];
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: liveList, poolPanes: new Set(["%2"]) }),
+			loadSavedSessions: async () => saved,
+			initialSavedSessions: saved,
+			onRename: () => {},
+			onArchiveChange: async (set) => {
+				if (archiveErrMode === "sync") throw new Error("disk readonly");
+				if (archiveErrMode === "async") {
+					await Promise.resolve();
+					throw new Error("async write failed");
+				}
+				archiveEvents.push({ event: "archive", files: [...set] });
+			},
+			onCloseSession: async (item, opts) => {
+				archiveEvents.push({ event: "close", file: item.sessionFile, forArchive: Boolean(opts?.forArchive) });
+				liveList = liveList.filter((hb) => hb.sessionFile !== item.sessionFile);
+				return { ok: true };
+			},
+			onDeleteSession: async () => ({ ok: false, error: "locked", agyStatus: "skipped-no-cid" }),
+			onDone: (a) => pickerActions.push(a),
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		// Sync throw on archive
+		archiveErrMode = "none";
+		const syncThrowPicker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: liveList, poolPanes: new Set(["%2"]) }),
+			loadSavedSessions: async () => saved,
+			initialSavedSessions: saved,
+			onRename: () => {},
+			onArchiveChange: () => {
+				throw new Error("sync disk full");
+			},
+			onDone: () => {},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		syncThrowPicker.handleInput("G");
+		syncThrowPicker.handleInput("a");
+		assert.equal(syncThrowPicker.archivedFiles.size, 0);
+		assert.match(syncThrowPicker.render(130).map(stripAnsi).join("\n"), /Archive save failed: sync disk full/);
+		syncThrowPicker.dispose();
+
+		// Async rejection on archive
+		archiveErrMode = "async";
+		picker.handleInput("G");
+		picker.handleInput("a");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(picker.archivedFiles.size, 0);
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /Archive save failed: async write failed/);
+
+		// 2. Bulk delete failure on non-current prevents current-session-op shutdown
+		picker.handleInput("\x01"); // Ctrl+a
+		picker.handleInput("d");
+		picker.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(pickerActions.length, 0);
+		assert.match(picker.render(130).map(stripAnsi).join("\n"), /kept current/);
+
+		// 3. Bulk archive of opened live + closed sessions persists archive BEFORE close with forArchive: true
+		archiveErrMode = "none";
+		picker.handleInput("g");
+		picker.handleInput("j"); // Live
+		picker.handleInput("v");
+		picker.handleInput("j"); // Closed 1
+		picker.handleInput("a");
+		picker.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(archiveEvents[0]?.event, "archive");
+		assert.equal(archiveEvents[1]?.event, "close");
+		assert.equal(archiveEvents[1]?.file, fLive);
+		assert.equal(archiveEvents[1]?.forArchive, true);
+		picker.dispose();
+
+		// 4. OpenedSessionsSidebar keeps current open when bulk delete has a failing non-current session
+		const sbLive = [
+			{ paneId: "%1", sessionFile: fCur, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Cur" },
+			{ paneId: "%2", sessionFile: fLive, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Live" },
+		];
+		let sbCurrentCalled = 0;
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: sbLive, poolPanes: new Set(["%2"]) }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: false, error: "busy", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {
+				sbCurrentCalled += 1;
+			},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		sidebar.setFocused(true);
+		sidebar.handleInput("\x01");
+		sidebar.handleInput("d");
+		sidebar.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(sbCurrentCalled, 0);
+		assert.match(sidebar.render(34).map(stripAnsi).join("\n"), /kept current/);
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("heartbeat unreadDone invariants, parseTmuxPaneVisibility, and didLastTurnFinishCleanly", () => {
+	const dir = mkdtempSync(join(tmpdir(), "smux-unread-hb-"));
+	const tracker = new SessionHeartbeatTracker({ dir });
+	try {
+		tracker.start({
+			paneId: "%21",
+			sessionFile: "/work/s21.jsonl",
+			cwd: "/work",
+			pid: process.pid,
+			owner: "%1",
+			busy: true,
+			unreadDone: true,
+			label: "Start busy",
+		});
+		// Busy start enforces !(busy && unreadDone).
+		assert.equal(tracker.isUnreadDone, false);
+		tracker.setUnreadDone(true);
+		assert.equal(tracker.isUnreadDone, false);
+
+		tracker.update({ busy: false, label: "Finished task", unreadDone: true });
+		assert.equal(tracker.isUnreadDone, true);
+		const hbPath = heartbeatFilePath(dir, "%21");
+		const parsedOnDisk = JSON.parse(readFileSync(hbPath, "utf8"));
+		assert.equal(parsedOnDisk.unreadDone, true);
+		assert.equal(parsedOnDisk.busy, false);
+
+		const active1 = listActiveHeartbeats({
+			dir,
+			isPidAlive: (pid) => pid === process.pid,
+			isPaneAlive: (pane) => pane === "%21",
+		});
+		assert.equal(active1[0]?.unreadDone, true);
+
+		// setBusy(true) clears unreadDone in the same atomic write.
+		tracker.setBusy(true);
+		assert.equal(tracker.isUnreadDone, false);
+		assert.equal(JSON.parse(readFileSync(hbPath, "utf8")).unreadDone, undefined);
+
+		tracker.update({ busy: false, unreadDone: true });
+		assert.equal(tracker.isUnreadDone, true);
+		tracker.setUnreadDone(false);
+		assert.equal(tracker.isUnreadDone, false);
+		assert.equal(JSON.parse(readFileSync(hbPath, "utf8")).unreadDone, undefined);
+
+		// readHeartbeatFile / listActiveHeartbeats ignore stale unreadDone when on-disk JSON has busy: true.
+		writeFileSync(
+			hbPath,
+			JSON.stringify({
+				paneId: "%21",
+				sessionFile: "/work/s21.jsonl",
+				cwd: "/work",
+				pid: process.pid,
+				owner: "%1",
+				busy: true,
+				unreadDone: true,
+			}),
+		);
+		const busyDisk = listActiveHeartbeats({
+			dir,
+			isPidAlive: (pid) => pid === process.pid,
+			isPaneAlive: (pane) => pane === "%21",
+		});
+		assert.equal(busyDisk[0]?.unreadDone, undefined);
+	} finally {
+		tracker.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	assert.deepEqual(parseTmuxPaneVisibility("_pi-mux\t0\t1"), {
+		sessionName: "_pi-mux",
+		windowActive: false,
+		paneActive: true,
+		sessionAttached: true,
+		parked: true,
+		isActivelyViewed: false,
+	});
+	assert.deepEqual(parseTmuxPaneVisibility("work\t0\t1"), {
+		sessionName: "work",
+		windowActive: false,
+		paneActive: true,
+		sessionAttached: true,
+		parked: false,
+		isActivelyViewed: false,
+	});
+	assert.deepEqual(parseTmuxPaneVisibility("work\t1\t0"), {
+		sessionName: "work",
+		windowActive: true,
+		paneActive: false,
+		sessionAttached: true,
+		parked: false,
+		isActivelyViewed: false,
+	});
+	assert.deepEqual(parseTmuxPaneVisibility("work\t1\t1"), {
+		sessionName: "work",
+		windowActive: true,
+		paneActive: true,
+		sessionAttached: true,
+		parked: false,
+		isActivelyViewed: true,
+	});
+	assert.deepEqual(parseTmuxPaneVisibility("work\t1\t1\t0"), {
+		sessionName: "work",
+		windowActive: true,
+		paneActive: true,
+		sessionAttached: false,
+		parked: false,
+		isActivelyViewed: false,
+	});
+	assert.deepEqual(parseTmuxPaneVisibility("work\t1\t1\t2"), {
+		sessionName: "work",
+		windowActive: true,
+		paneActive: true,
+		sessionAttached: true,
+		parked: false,
+		isActivelyViewed: true,
+	});
+	assert.equal(parseTmuxPaneVisibility(""), null);
+	assert.equal(parseTmuxPaneVisibility("work"), null);
+	assert.equal(parseTmuxPaneVisibility("work\t2\t1"), null);
+	assert.equal(parseTmuxPaneVisibility("work\t1\t1\tbad"), null);
+
+	assert.equal(resolveProgressPillRole({ status: "done", doneCount: 0, totalCount: 0 }), "active");
+	assert.equal(resolveProgressPillRole({ status: "stopped", doneCount: 4, totalCount: 4 }), "active");
+	assert.equal(resolveProgressPillRole({ status: "done", doneCount: 4, totalCount: 4 }), "success");
+
+	const branchOf = (entries) => ({ getBranch: () => entries });
+	assert.equal(didLastTurnFinishCleanly(branchOf([])), false);
+	assert.equal(didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant" } }]), true), false);
+	assert.equal(
+		didLastTurnFinishCleanly(
+			branchOf([
+				{ type: "message", message: { role: "assistant", stopReason: "stop" } },
+				{ type: "message", message: { role: "user", content: "follow up" } },
+			]),
+		),
+		false,
+	);
+	assert.equal(
+		didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant", stopReason: "aborted" } }])),
+		false,
+	);
+	assert.equal(
+		didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant", stopReason: "error" } }])),
+		false,
+	);
+	assert.equal(
+		didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant", stopReason: "stop" } }])),
+		true,
+	);
+	assert.equal(
+		didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant", stopReason: "endTurn" } }])),
+		true,
+	);
+	assert.equal(didLastTurnFinishCleanly(branchOf([{ type: "message", message: { role: "assistant" } }])), true);
+});
+
+test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pills on taskless turns", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-pill-"));
+	const home = join(root, "home");
+	const appData = join(home, ".gemini", "antigravity-cli");
+	const cidAllDone = "dddddddd-1111-4111-8111-dddddddddddd";
+	const cidPartial = "eeeeeeee-2222-4222-8222-eeeeeeeeeeee";
+	const cidFollowUp = "ffffffff-3333-4333-8333-ffffffffffff";
+	const cidAborted = "99999999-4444-4444-8444-999999999999";
+	try {
+		const writeBrain = (cid, rows) => {
+			const brain = join(appData, "brain", cid);
+			mkdirSync(join(brain, ".system_generated", "logs"), { recursive: true });
+			writeFileSync(
+				join(brain, ".system_generated", "logs", "transcript.jsonl"),
+				`${rows.map((r) => JSON.stringify(r)).join("\n")}\n`,
+			);
+		};
+		const writeSession = (name, cid, stopReason) => {
+			const p = join(root, name);
+			writeFileSync(
+				p,
+				`${[
+					JSON.stringify({ type: "session", version: 3, id: name, cwd: "/work" }),
+					JSON.stringify({
+						type: "message",
+						message: { role: "assistant", provider: "antigravity", responseId: `${cid}/1.1`, stopReason },
+					}),
+				].join("\n")}\n`,
+			);
+			return p;
+		};
+		const makeSteps = (statuses) => [
+			{
+				name: "update_steps",
+				args: { steps: statuses.map((status, i) => ({ title: `Step ${i + 1}`, status })) },
+			},
+		];
+
+		writeBrain(cidAllDone, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Do 4 tasks" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: makeSteps(["done", "done", "done", "done"]),
+			},
+			{ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] },
+		]);
+		writeBrain(cidPartial, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Do 4 partial" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: makeSteps(["done", "done", "done", "pending"]),
+			},
+			{ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] },
+		]);
+		writeBrain(cidFollowUp, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: makeSteps(["done", "done", "done", "done"]),
+			},
+			{ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] },
+			{ step_index: 4, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 2 taskless" },
+			{ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] },
+		]);
+		writeBrain(cidAborted, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Aborted" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: makeSteps(["done", "done", "done", "done"]),
+			},
+		]);
+
+		const fAllDone = writeSession("all.jsonl", cidAllDone, "stop");
+		const fPartial = writeSession("partial.jsonl", cidPartial, "stop");
+		const fFollowUp = writeSession("followup.jsonl", cidFollowUp, "stop");
+		const fAborted = writeSession("aborted.jsonl", cidAborted, "aborted");
+
+		const cache = new SessionProgressCache();
+		try {
+			const res = await cache.getBatch(
+				[
+					{ sessionFile: fAllDone, cwd: "/work", isLive: true, isBusy: false },
+					{ sessionFile: fPartial, cwd: "/work", isLive: true, isBusy: false },
+					{ sessionFile: fFollowUp, cwd: "/work", isLive: true, isBusy: false },
+					{ sessionFile: fAborted, cwd: "/work", isLive: false, isBusy: false },
+				],
+				{ appDataDirs: [appData], home },
+			);
+			assert.equal(res[fAllDone]?.pill, "4/4");
+			assert.equal(res[fAllDone]?.doneCount, 4);
+			assert.equal(res[fAllDone]?.totalCount, 4);
+			assert.equal(res[fPartial]?.pill, "3/4");
+			assert.equal(res[fFollowUp]?.pill, "");
+			assert.equal(res[fFollowUp]?.stepsFromPrevTurn, true);
+			assert.equal(res[fFollowUp]?.steps.length, 4);
+			assert.equal(res[fAborted]?.status, "aborted");
+			assert.equal(res[fAborted]?.pill, "4/4");
+		} finally {
+			cache.dispose();
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ and suppress green on aborted pills", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-unread-ui-"));
+	const home = join(root, "home");
+	const appData = join(home, ".gemini", "antigravity-cli");
+	const dir = join(home, "proj");
+	mkdirSync(dir, { recursive: true });
+	try {
+		const theme = new Theme(
+			{
+				accent: "#fdce6d",
+				border: "#827b72",
+				borderAccent: "#fdce6d",
+				borderMuted: "#58534a",
+				success: "#82fd6d",
+				error: "#ff6c5f",
+				warning: "#ffe45f",
+				muted: "#b5ada3",
+				dim: "#827b72",
+				text: "",
+				thinkingText: "#827b72",
+				scrollbarTrack: "#2a251c",
+				scrollbarThumb: "#827b72",
+				searchMatchText: "",
+				userMessageText: "",
+				customMessageText: "#b5ada3",
+				customMessageLabel: "#ffb786",
+				toolTitle: "",
+				toolOutput: "#b5ada3",
+				mdHeading: "#fdce6d",
+				mdLink: "#f0ba4c",
+				mdLinkUrl: "#827b72",
+				mdCode: "#ffb786",
+				mdCodeBlock: "#82fd6d",
+				mdCodeBlockBorder: "#58534a",
+				mdQuote: "#b5ada3",
+				mdQuoteBorder: "#58534a",
+				mdHr: "#58534a",
+				mdListBullet: "#fdce6d",
+				toolDiffAdded: "#82fd6d",
+				toolDiffRemoved: "#ff6c5f",
+				toolDiffContext: "#b5ada3",
+				syntaxComment: "#827b72",
+				syntaxKeyword: "#fdce6d",
+				syntaxFunction: "#f0ba4c",
+				syntaxVariable: "#ffb786",
+				syntaxString: "#82fd6d",
+				syntaxNumber: "#ffe45f",
+				syntaxType: "#fedb98",
+				syntaxOperator: "#b5ada3",
+				syntaxPunctuation: "#b5ada3",
+				thinkingOff: "#58534a",
+				thinkingMinimal: "#827b72",
+				thinkingLow: "#b5ada3",
+				thinkingMedium: "#f0ba4c",
+				thinkingHigh: "#fdce6d",
+				thinkingXhigh: "#ffb786",
+				thinkingMax: "#ff6c5f",
+				bashMode: "#82fd6d",
+			},
+			{
+				selectedBg: "#241f17",
+				searchMatchBg: "#241f17",
+				userMessageBg: "#1d1911",
+				customMessageBg: "#1d1911",
+				toolPendingBg: "#17130c",
+				toolSuccessBg: "#1d1911",
+				toolErrorBg: "#40221d",
+			},
+			"truecolor",
+			{ name: "unread-test", appearance: "dark" },
+		);
+
+		const cids = {
+			done4: "11111111-1111-4111-8111-111111111111",
+			part3: "22222222-2222-4222-8222-222222222222",
+			abort4: "33333333-3333-4333-8333-333333333333",
+		};
+		const setupBrain = (cid, statuses) => {
+			const b = join(appData, "brain", cid);
+			mkdirSync(join(b, ".system_generated", "logs"), { recursive: true });
+			writeFileSync(
+				join(b, ".system_generated", "logs", "transcript.jsonl"),
+				`${[
+					JSON.stringify({ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Task" }),
+					JSON.stringify({
+						step_index: 2,
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						tool_calls: [
+							{
+								name: "update_steps",
+								args: { steps: statuses.map((status, i) => ({ title: `S${i + 1}`, status })) },
+							},
+						],
+					}),
+					JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] }),
+				].join("\n")}\n`,
+			);
+		};
+		setupBrain(cids.done4, ["done", "done", "done", "done"]);
+		setupBrain(cids.part3, ["done", "done", "done", "pending"]);
+		setupBrain(cids.abort4, ["done", "done", "done", "done"]);
+
+		const makeSession = (name, cid, stopReason = "stop") => {
+			const p = join(root, name);
+			const lines = [JSON.stringify({ type: "session", version: 3, id: name, cwd: dir })];
+			if (cid) {
+				lines.push(
+					JSON.stringify({
+						type: "message",
+						message: { role: "assistant", provider: "antigravity", responseId: `${cid}/1.1`, stopReason },
+					}),
+				);
+			}
+			writeFileSync(p, `${lines.join("\n")}\n`);
+			return p;
+		};
+
+		const fCur = makeSession("cur.jsonl", null);
+		const fTaskless = makeSession("taskless.jsonl", null);
+		const fDone4 = makeSession("done4.jsonl", cids.done4, "stop");
+		const fPart3 = makeSession("part3.jsonl", cids.part3, "stop");
+		const fSplitUnread = makeSession("split.jsonl", null);
+		const fIdle = makeSession("idle.jsonl", null);
+		const fAbort4 = makeSession("abort4.jsonl", cids.abort4, "aborted");
+
+		let tasklessUnread = true;
+		const makeLive = () => [
+			{
+				paneId: "%1",
+				sessionFile: fCur,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "CurChat",
+			},
+			{
+				paneId: "%2",
+				sessionFile: fTaskless,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: tasklessUnread,
+				label: "PlainDone",
+			},
+			{
+				paneId: "%3",
+				sessionFile: fDone4,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "AllFour",
+			},
+			{
+				paneId: "%4",
+				sessionFile: fPart3,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "PartialThree",
+			},
+			{
+				paneId: "%5",
+				sessionFile: fSplitUnread,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "SplitUnread",
+			},
+			{ paneId: "%6", sessionFile: fIdle, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "IdleQuiet" },
+			{
+				paneId: "%7",
+				sessionFile: fAbort4,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "AbortFour",
+			},
+		];
+		const poolPanes = new Set(["%2", "%3", "%4", "%6", "%7"]);
+		const cache = new SessionProgressCache();
+
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => theme,
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live: makeLive(), poolPanes }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [appData],
+			homeDir: home,
+			disableTimers: true,
+		});
+
+		// Let initial background progress poll settle, then refresh.
+		await new Promise((r) => setTimeout(r, 80));
+		sidebar.refresh();
+		await new Promise((r) => setTimeout(r, 80));
+
+		for (const w of [25, 34]) {
+			const lines = sidebar.render(w);
+			for (const line of lines) assert.equal(visibleWidth(line), w);
+		}
+
+		const lines34 = sidebar.render(34);
+		const findRow = (label) => lines34.find((l) => stripAnsi(l).includes(label)) ?? "";
+		const rowCur = findRow("CurChat");
+		const rowPlain = findRow("PlainDone");
+		const rowDone4 = findRow("AllFour");
+		const rowPart3 = findRow("PartialThree");
+		const rowSplit = findRow("SplitUnread");
+		const rowIdle = findRow("IdleQuiet");
+		const rowAbort4 = findRow("AbortFour");
+
+		assert.equal(lines34.map(stripAnsi).join("\n").includes("○"), false);
+		assert.match(stripAnsi(rowCur), /^\s+1\s+CurChat\s+×\s+│$/);
+		assert.match(stripAnsi(rowPlain), /^\s+2\s+PlainDone\s+✓\s+×\s+│$/);
+		assert.equal(rowPlain.includes("130;253;109"), true);
+		assert.match(stripAnsi(rowDone4), /^\s+3\s+AllFour\s+4\/4\s+✓\s+×\s+│$/);
+		assert.equal(stripAnsi(rowDone4).includes("✓ 4/4"), false);
+		assert.match(stripAnsi(rowPart3), /^\s+4\s+PartialThree\s+3\/4\s+✓\s+×\s+│$/);
+		assert.match(stripAnsi(rowSplit), /^\s+5\s+SplitUnread\s+✓\s+◫\s+×\s+│$/);
+		assert.match(stripAnsi(rowIdle), /^\s+6\s+IdleQuiet\s+×\s+│$/);
+		assert.match(stripAnsi(rowAbort4), /^\s+7\s+AbortFour\s+4\/4\s+×\s+│$/);
+		assert.equal(rowAbort4.includes("130;253;109"), false);
+
+		// Toggling unreadDone invalidates structure signature and updates row immediately.
+		tasklessUnread = false;
+		assert.equal(sidebar.refresh(), true);
+		assert.match(
+			stripAnsi(sidebar.render(34).find((l) => stripAnsi(l).includes("PlainDone")) ?? ""),
+			/^\s+2\s+PlainDone\s+×\s+│$/,
+		);
+		tasklessUnread = true;
+		assert.equal(sidebar.refresh(), true);
+		assert.match(
+			stripAnsi(sidebar.render(34).find((l) => stripAnsi(l).includes("PlainDone")) ?? ""),
+			/^\s+2\s+PlainDone\s+✓\s+×\s+│$/,
+		);
+
+		// Switcher list rendering checks.
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => theme,
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live: makeLive(), poolPanes }),
+			loadSavedSessions: async () => [],
+			initialSavedSessions: [],
+			onRename: () => {},
+			onDone: () => {},
+			appDataDirs: [appData],
+			homeDir: home,
+			disableTimers: true,
+		});
+		await picker.refreshProgressForTesting();
+		const pickerLines = picker.render(130);
+		for (const l of pickerLines) assert.equal(visibleWidth(l), 130);
+
+		const findPickerRow = (label) => pickerLines.find((l) => stripAnsi(l).includes(label)) ?? "";
+		const pPlain = findPickerRow("PlainDone");
+		const pSplit = findPickerRow("SplitUnread");
+		const pIdle = findPickerRow("IdleQuiet");
+		const pAbort4 = findPickerRow("AbortFour");
+
+		assert.match(stripAnsi(pPlain), /✓\s+PlainDone.*done/);
+		assert.equal(pPlain.includes("130;253;109"), true);
+		assert.match(stripAnsi(pSplit), /✓\s+SplitUnread.*done · pane/);
+		assert.doesNotMatch(stripAnsi(pIdle), /○/);
+		assert.match(stripAnsi(pIdle), /IdleQuiet.*idle/);
+		assert.equal(pIdle.includes("130;253;109"), false);
+		assert.match(stripAnsi(pAbort4), /AbortFour.*4\/4/);
+		assert.equal(pAbort4.includes("130;253;109"), false);
+
+		picker.dispose();
+		sidebar.dispose();
+		cache.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("sessionMuxExtension marks unreadDone on clean background settle and clears on focus-in/input while skipping aborts/errors", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const binDir = join(root, "bin");
+		const visFile = join(root, "tmux-vis");
+		const slowFile = join(root, "tmux-slow");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(visFile, "_pi-mux\t0\t1\t0\n");
+		const tmuxMock = join(binDir, "tmux");
+		writeFileSync(
+			tmuxMock,
+			[
+				"#!/usr/bin/env bash",
+				'if [[ "$*" == *"display-message"* ]]; then',
+				`  if mv ${JSON.stringify(slowFile)} ${JSON.stringify(`${slowFile}.taken`)} 2>/dev/null; then`,
+				`    OUT=$(cat ${JSON.stringify(visFile)})`,
+				`    : > ${JSON.stringify(`${slowFile}.ready`)}`,
+				"    sleep 0.25",
+				'    printf "%s\\n" "$OUT"',
+				"    exit 0",
+				"  fi",
+				`  cat ${JSON.stringify(visFile)}`,
+				"  exit 0",
+				"fi",
+				"exit 0",
+			].join("\n"),
+		);
+		chmodSync(tmuxMock, 0o755);
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-mock,1,0";
+		process.env.TMUX_PANE = "%42";
+
+		const handlers = new Map();
+		const busListeners = new Map();
+		const parkedEvents = [];
+		const fakePi = {
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			events: {
+				on(name, fn) {
+					if (!busListeners.has(name)) busListeners.set(name, new Set());
+					busListeners.get(name).add(fn);
+					return () => busListeners.get(name)?.delete(fn);
+				},
+				emit(name, payload) {
+					if (name === "mux:parked") parkedEvents.push(payload?.parked);
+					for (const fn of busListeners.get(name) ?? []) fn(payload);
+				},
+			},
+			registerCommand() {},
+			registerShortcut() {},
+			sendUserMessage() {},
+			setSessionName() {},
+		};
+		sessionMuxExtension(fakePi);
+
+		const sessFile = join(root, "bg-sess.jsonl");
+		writeFileSync(sessFile, `${JSON.stringify({ type: "session", version: 3, id: "bg", cwd: root })}\n`);
+		let branch = [{ type: "message", message: { role: "assistant", stopReason: "stop" } }];
+		let termHandler = null;
+		let termUnsubCalls = 0;
+
+		const ctx = {
+			mode: "rpc",
+			hasUI: true,
+			cwd: root,
+			isIdle: () => true,
+			shutdown() {},
+			sessionManager: {
+				getSessionDir: () => root,
+				getSessionFile: () => sessFile,
+				getSessionName: () => "Background Chat",
+				getBranch: () => branch,
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				setStatus() {},
+				onTerminalInput(fn) {
+					termHandler = fn;
+					return () => {
+						termUnsubCalls += 1;
+						termHandler = null;
+					};
+				},
+			},
+		};
+
+		const hbPath = heartbeatFilePath(muxRuntimePaths(agentDir).heartbeatsDir, "%42");
+		const readHb = () => JSON.parse(readFileSync(hbPath, "utf8"));
+		const waitForUnread = async (expected) => {
+			for (let i = 0; i < 40; i++) {
+				if (Boolean(readHb().unreadDone) === expected) return true;
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			return Boolean(readHb().unreadDone) === expected;
+		};
+
+		try {
+			handlers.get("session_start")({}, ctx);
+			assert.equal(typeof termHandler, "function");
+
+			// 1. Clean finish while parked sets unreadDone: true.
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			assert.equal(await waitForUnread(true), true);
+
+			// 2. Focus-out (\x1b[O) keeps unreadDone; focus-in (\x1b[I) clears it.
+			termHandler("\x1b[O");
+			assert.equal(readHb().unreadDone, true);
+			termHandler("\x1b[I");
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 3. Aborted settle does not mark unreadDone.
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: true }, ctx);
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 4. Assistant stopReason: "error" does not mark unreadDone.
+			branch = [{ type: "message", message: { role: "assistant", stopReason: "error" } }];
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 5. Clean finish while actively viewed (work\t1\t1\t1) does not mark unreadDone.
+			branch = [{ type: "message", message: { role: "assistant", stopReason: "stop" } }];
+			writeFileSync(visFile, "work\t1\t1\t1\n");
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 5b. Clean finish while detached (work\t1\t1\t0) sets unreadDone, and turn_start clears it.
+			writeFileSync(visFile, "work\t1\t1\t0\n");
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			assert.equal(await waitForUnread(true), true);
+			handlers.get("turn_start")({}, ctx);
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 6. Clean finish in unfocused split clears on interactive input.
+			writeFileSync(visFile, "work\t1\t0\t1\n");
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			assert.equal(await waitForUnread(true), true);
+			await handlers.get("input")({ source: "interactive", text: "next prompt" }, ctx);
+			assert.equal(readHb().unreadDone, undefined);
+
+			// 7. Delayed checkParkedInMuxAsync returning stale active state cannot wipe unreadDone set by agent_settled.
+			writeFileSync(visFile, "work\t1\t1\t1\n");
+			writeFileSync(slowFile, "1");
+			await handlers.get("input")({ source: "interactive", text: "start slow vis" }, ctx);
+			for (let i = 0; i < 40 && !existsSync(`${slowFile}.ready`); i++) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			assert.equal(existsSync(`${slowFile}.ready`), true);
+			writeFileSync(visFile, "_pi-mux\t0\t1\t0\n");
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			assert.equal(await waitForUnread(true), true);
+			await new Promise((r) => setTimeout(r, 300));
+			assert.equal(readHb().unreadDone, true);
+
+			// 8. Slow agent_settled started while active cannot flip parkedInMux back to false after faster checkParkedInMuxAsync parks it.
+			await handlers.get("input")({ source: "interactive", text: "clear before case 8" }, ctx);
+			writeFileSync(visFile, "work\t1\t1\t1\n");
+			await handlers.get("input")({ source: "interactive", text: "mark unparked" }, ctx);
+			await new Promise((r) => setTimeout(r, 60));
+			parkedEvents.length = 0;
+			rmSync(`${slowFile}.ready`, { force: true });
+			writeFileSync(slowFile, "1");
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			for (let i = 0; i < 40 && !existsSync(`${slowFile}.ready`); i++) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			assert.equal(existsSync(`${slowFile}.ready`), true);
+			writeFileSync(visFile, "_pi-mux\t0\t1\t0\n");
+			await handlers.get("input")({ source: "internal", text: "trigger faster park check" }, ctx);
+			await new Promise((r) => setTimeout(r, 300));
+			assert.deepEqual(parkedEvents, [true]);
+
+			// 9. gemini-web:busy keeps heartbeat busy across agent_end/agent_settled until settled=true arrives
+			writeFileSync(visFile, "work\t1\t0\t1\n");
+			await handlers.get("input")({ source: "interactive", text: "clear unread" }, ctx);
+			assert.equal(readHb().unreadDone, undefined);
+			handlers.get("agent_start")({}, ctx);
+			fakePi.events.emit("gemini-web:busy", { busy: true });
+			handlers.get("agent_end")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			await new Promise((r) => setTimeout(r, 60));
+			assert.equal(readHb().busy, true);
+			assert.equal(readHb().unreadDone, undefined);
+
+			fakePi.events.emit("gemini-web:busy", { busy: false, settled: true });
+			assert.equal(await waitForUnread(true), true);
+			assert.equal(readHb().busy, false);
+		} finally {
+			handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+			assert.equal(termUnsubCalls, 1);
+			if (origPath === undefined) delete process.env.PATH;
+			else process.env.PATH = origPath;
+		}
+	});
 });

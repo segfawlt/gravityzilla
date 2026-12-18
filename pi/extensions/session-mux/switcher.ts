@@ -12,6 +12,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import { VisualRangeSelection } from "../_shared/visual-select.ts";
 import { type DeleteSessionResult, normalizeSessionPath } from "./archive.ts";
 import {
 	detectProjectMarkers,
@@ -29,6 +30,7 @@ import {
 	type ClosedSessionItem,
 	formatDisplayPath,
 	type OpenedSessionItem,
+	resolveProgressPillRole,
 	type SessionCatalog,
 	type SessionProgress,
 	type SessionProgressCache,
@@ -47,8 +49,10 @@ function padExact(content: string, targetWidth: number): string {
 
 function paintRow(content: string, width: number, pt: PanelTheme): string {
 	const innerW = Math.max(1, width - 4);
+	const truncated = truncateToWidth(content, innerW, "…");
+	const pad = Math.max(0, innerW - visibleWidth(truncated));
 	const border = pt.fg("border", "│");
-	return `${border} ${padExact(content, innerW)} ${border}\x1b[0m`;
+	return pt.paintSurface("modal", `${border} ${truncated}${" ".repeat(pad)} ${border}`);
 }
 
 function formatRelativeAge(ms: number, nowMs = Date.now()): string {
@@ -77,7 +81,7 @@ type ListRow =
 type InputMode =
 	| null
 	| { kind: "rename"; target: CatalogSessionItem; draft: string }
-	| { kind: "confirm-action"; action: "delete" | "close" | "archive"; target: CatalogSessionItem }
+	| { kind: "confirm-action"; action: "delete" | "close" | "archive"; targets: CatalogSessionItem[] }
 	| {
 			kind: "pick-folder";
 			query: string;
@@ -112,6 +116,7 @@ export interface SessionMuxPickerOptions {
 	onArchiveChange?: (archivedFiles: ReadonlySet<string>) => Promise<void> | void;
 	onCloseSession?: (
 		item: OpenedSessionItem,
+		opts?: { forArchive?: boolean },
 	) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 	onDeleteSession?: (
 		item: CatalogSessionItem,
@@ -137,6 +142,7 @@ export class SessionMuxPicker implements Component {
 	#onArchiveChange?: (archivedFiles: ReadonlySet<string>) => Promise<void> | void;
 	#onCloseSession?: (
 		item: OpenedSessionItem,
+		opts?: { forArchive?: boolean },
 	) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 	#onDeleteSession?: (
 		item: CatalogSessionItem,
@@ -154,6 +160,8 @@ export class SessionMuxPicker implements Component {
 	#archivedFiles = new Set<string>();
 	#showArchived = false;
 	#loadingSaved = true;
+	#savedLoadPromise: Promise<void> | null = null;
+	#deletedSessionKeys = new Set<string>();
 	#deleteInFlight = false;
 	#deletingFiles = new Set<string>();
 	#progressByFile = new Map<string, SessionProgress>();
@@ -163,6 +171,7 @@ export class SessionMuxPicker implements Component {
 	#scrollOffset = 0;
 	#query = "";
 	#searchMode = false;
+	#visual = new VisualRangeSelection();
 	#inputMode: InputMode = null;
 	#notice: string | null = null;
 	#spinnerFrame = 0;
@@ -250,13 +259,24 @@ export class SessionMuxPicker implements Component {
 		this.#refreshInFlight = true;
 		try {
 			if (this.#loadingSaved) {
+				const loadTask = (async () => {
+					try {
+						const loaded = await this.#loadSavedSessions();
+						this.#savedSessions = loaded.filter((s) => !this.#deletedSessionKeys.has(this.#sessionKey(s.path)));
+					} catch {
+						this.#savedSessions = [];
+					} finally {
+						this.#loadingSaved = false;
+						this.#stateVersion += 1;
+					}
+				})();
+				this.#savedLoadPromise = loadTask;
 				try {
-					this.#savedSessions = await this.#loadSavedSessions();
-				} catch {
-					this.#savedSessions = [];
+					await loadTask;
 				} finally {
-					this.#loadingSaved = false;
-					this.#stateVersion += 1;
+					if (this.#savedLoadPromise === loadTask) {
+						this.#savedLoadPromise = null;
+					}
 				}
 				if (this.#disposed) return;
 				this.#rebuildRows(this.selectedItem?.sessionFile);
@@ -281,7 +301,7 @@ export class SessionMuxPicker implements Component {
 
 	#computeLiveSig(live: readonly SessionHeartbeat[], poolPanes: ReadonlySet<string>): string {
 		return `${[...poolPanes].sort().join(",")}::${live
-			.map((hb) => `${hb.paneId}:${hb.sessionFile}:${hb.busy ? 1 : 0}:${hb.label ?? ""}`)
+			.map((hb) => `${hb.paneId}:${hb.sessionFile}:${hb.busy ? 1 : 0}:${hb.unreadDone ? 1 : 0}:${hb.label ?? ""}`)
 			.join("|")}`;
 	}
 
@@ -384,6 +404,10 @@ export class SessionMuxPicker implements Component {
 		return this.#showArchived;
 	}
 
+	get visualActive(): boolean {
+		return this.#visual.active;
+	}
+
 	get archivedFiles(): ReadonlySet<string> {
 		return this.#archivedFiles;
 	}
@@ -402,36 +426,43 @@ export class SessionMuxPicker implements Component {
 		return this.#deletingFiles.has(filePath) || this.#deletingFiles.has(normalizeSessionPath(filePath));
 	}
 
-	#persistArchive(): void {
+	#rollbackArchiveError(prevSnapshot: ReadonlySet<string> | undefined, err: unknown): void {
+		if (prevSnapshot) {
+			this.#archivedFiles = new Set(prevSnapshot);
+		}
+		if (this.#disposed) return;
+		this.#notice = `Archive save failed: ${err instanceof Error ? err.message : String(err)}`;
+		this.#rebuildRows(this.selectedItem?.sessionFile);
+		this.#markDirtyAndRender();
+	}
+
+	#persistArchive(prevSnapshot?: ReadonlySet<string>): { ok: boolean; promise?: Promise<boolean> } {
 		try {
 			const maybePromise = this.#onArchiveChange?.(new Set(this.#archivedFiles));
 			if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
-				void Promise.resolve(maybePromise).catch((err) => {
-					if (this.#disposed) return;
-					this.#notice = `Archive save failed: ${err instanceof Error ? err.message : String(err)}`;
-					this.#tui.requestRender();
-				});
+				const promise = Promise.resolve(maybePromise).then(
+					() => true,
+					(err) => {
+						this.#rollbackArchiveError(prevSnapshot, err);
+						return false;
+					},
+				);
+				return { ok: true, promise };
 			}
+			return { ok: true };
 		} catch (err) {
-			if (this.#disposed) return;
-			this.#notice = `Archive save failed: ${err instanceof Error ? err.message : String(err)}`;
-			this.#tui.requestRender();
+			this.#rollbackArchiveError(prevSnapshot, err);
+			return { ok: false };
 		}
-	}
-
-	#archivePath(filePath: string): void {
-		const normalized = normalizeSessionPath(filePath);
-		if (!normalized) return;
-		this.#archivedFiles.add(normalized);
-		this.#persistArchive();
 	}
 
 	#unarchivePath(filePath: string, preNormalized?: string): boolean {
 		const normalized = preNormalized ?? normalizeSessionPath(filePath);
+		const prev = new Set(this.#archivedFiles);
 		const removedRaw = this.#archivedFiles.delete(filePath);
 		const removedNorm = normalized ? this.#archivedFiles.delete(normalized) : false;
 		if (removedRaw || removedNorm) {
-			this.#persistArchive();
+			this.#persistArchive(prev);
 			return true;
 		}
 		return false;
@@ -446,6 +477,88 @@ export class SessionMuxPicker implements Component {
 		const idx = sessionFiles.findIndex((f) => this.#sameSessionFile(f, excludeFile, normExclude));
 		if (idx < 0) return undefined;
 		return sessionFiles[idx + 1] ?? sessionFiles[idx - 1];
+	}
+
+	#sessionKey(filePath: string): string {
+		return normalizeSessionPath(filePath) || filePath;
+	}
+
+	#getSessionRows(): Array<{ rowIndex: number; item: CatalogSessionItem }> {
+		const out: Array<{ rowIndex: number; item: CatalogSessionItem }> = [];
+		for (let i = 0; i < this.#rows.length; i++) {
+			const row = this.#rows[i];
+			if (row?.kind === "session") out.push({ rowIndex: i, item: row.item });
+		}
+		return out;
+	}
+
+	#getVisualTargets(): CatalogSessionItem[] {
+		if (!this.#visual.active) {
+			return this.selectedItem ? [this.selectedItem] : [];
+		}
+		const sessionRows = this.#getSessionRows();
+		const cursorPos = sessionRows.findIndex((r) => r.rowIndex === this.#selectedRowIndex);
+		if (cursorPos < 0) return [];
+		return this.#visual.resolveItems(
+			sessionRows.map((r) => r.item),
+			(it) => this.#sessionKey(it.sessionFile),
+			cursorPos,
+		);
+	}
+
+	#getVisualRowIndices(): Set<number> {
+		if (!this.#visual.active) return new Set();
+		const sessionRows = this.#getSessionRows();
+		const cursorPos = sessionRows.findIndex((r) => r.rowIndex === this.#selectedRowIndex);
+		if (cursorPos < 0) return new Set();
+		const posSet = this.#visual.resolveIndices(
+			sessionRows.map((r) => this.#sessionKey(r.item.sessionFile)),
+			cursorPos,
+		);
+		const rowSet = new Set<number>();
+		for (const pos of posSet) {
+			const entry = sessionRows[pos];
+			if (entry) rowSet.add(entry.rowIndex);
+		}
+		return rowSet;
+	}
+
+	#neighborOutsideKeys(excludeKeys: ReadonlySet<string>): string | undefined {
+		const sessionRows = this.#getSessionRows();
+		let firstExcludedPos = -1;
+		let lastExcludedPos = -1;
+		for (let i = 0; i < sessionRows.length; i++) {
+			const item = sessionRows[i]?.item;
+			if (!item) continue;
+			if (excludeKeys.has(this.#sessionKey(item.sessionFile))) {
+				if (firstExcludedPos < 0) firstExcludedPos = i;
+				lastExcludedPos = i;
+			}
+		}
+		if (lastExcludedPos >= 0) {
+			for (let i = lastExcludedPos + 1; i < sessionRows.length; i++) {
+				const item = sessionRows[i]?.item;
+				if (item && !excludeKeys.has(this.#sessionKey(item.sessionFile))) return item.sessionFile;
+			}
+		}
+		if (firstExcludedPos > 0) {
+			for (let i = firstExcludedPos - 1; i >= 0; i--) {
+				const item = sessionRows[i]?.item;
+				if (item && !excludeKeys.has(this.#sessionKey(item.sessionFile))) return item.sessionFile;
+			}
+		}
+		return undefined;
+	}
+
+	#jumpSessionEdge(edge: "top" | "bottom"): void {
+		const sessionRows = this.#getSessionRows();
+		if (sessionRows.length === 0) return;
+		const target = edge === "top" ? sessionRows[0] : sessionRows[sessionRows.length - 1];
+		if (target) this.#selectedRowIndex = target.rowIndex;
+		this.#notice = null;
+		this.#ensureHighlightedProgress();
+		this.#stateVersion += 1;
+		this.#tui.requestRender();
 	}
 
 	#selectItem(item: CatalogSessionItem): void {
@@ -464,6 +577,7 @@ export class SessionMuxPicker implements Component {
 		const isCurrent =
 			hb.paneId === this.#currentPaneId ||
 			(Boolean(this.#currentSessionFile) && this.#sameSessionFile(this.#currentSessionFile ?? "", hb.sessionFile));
+		const unreadDone = Boolean(hb.unreadDone && !hb.busy && !isCurrent);
 		if (target.kind === "opened") {
 			return {
 				...target,
@@ -472,6 +586,7 @@ export class SessionMuxPicker implements Component {
 				isCurrent,
 				isBusy: hb.busy,
 				inPool: this.#poolPanes.has(hb.paneId),
+				unreadDone,
 				heartbeat: hb,
 			};
 		}
@@ -486,23 +601,72 @@ export class SessionMuxPicker implements Component {
 			isCurrent,
 			isBusy: hb.busy,
 			inPool: this.#poolPanes.has(hb.paneId),
+			unreadDone,
 			heartbeat: hb,
 			progress: target.progress,
 		};
 	}
 
-	#archiveClosedItem(item: ClosedSessionItem): void {
-		const nextFocus = this.#neighborSessionFile(item.sessionFile);
-		if (this.#showArchived) {
-			this.#unarchivePath(item.sessionFile);
-			this.#notice = `Unarchived "${item.title}"`;
-		} else {
-			this.#archivePath(item.sessionFile);
-			this.#notice = `Archived "${item.title}" (A to view)`;
+	#applyClosedArchiveBatch(targets: readonly ClosedSessionItem[], nextFocus?: string): void {
+		const first = targets[0];
+		if (!first) return;
+		const resolvedFocus = nextFocus ?? this.#neighborSessionFile(first.sessionFile);
+		const wasShowArchived = this.#showArchived;
+		const prevArchived = new Set(this.#archivedFiles);
+		for (const item of targets) {
+			const norm = normalizeSessionPath(item.sessionFile);
+			if (wasShowArchived) {
+				this.#archivedFiles.delete(item.sessionFile);
+				if (norm) this.#archivedFiles.delete(norm);
+			} else if (norm) {
+				this.#archivedFiles.add(norm);
+			}
 		}
-		this.#rebuildRows(nextFocus);
-		this.#ensureHighlightedProgress();
-		this.#tui.requestRender();
+		const finishSuccess = () => {
+			if (this.#disposed) return;
+			if (targets.length === 1) {
+				this.#notice = wasShowArchived ? `Unarchived "${first.title}"` : `Archived "${first.title}" (A to view)`;
+			} else {
+				this.#notice = wasShowArchived
+					? `Unarchived ${targets.length} sessions`
+					: `Archived ${targets.length} sessions (A to view)`;
+			}
+			this.#rebuildRows(resolvedFocus);
+			this.#ensureHighlightedProgress();
+			this.#markDirtyAndRender();
+		};
+		const persistRes = this.#persistArchive(prevArchived);
+		if (!persistRes.ok) return;
+		if (persistRes.promise) {
+			void persistRes.promise.then((saved) => {
+				if (saved) finishSuccess();
+			});
+			return;
+		}
+		finishSuccess();
+	}
+
+	#archiveClosedItem(item: ClosedSessionItem): void {
+		this.#applyClosedArchiveBatch([item]);
+	}
+
+	#dispatchSingleClose(item: CatalogSessionItem): void {
+		if (item.kind === "closed") {
+			this.#notice = "Session is already closed";
+			this.#tui.requestRender();
+			return;
+		}
+		if (item.isBusy) {
+			this.#notice = null;
+			this.#inputMode = { kind: "confirm-action", action: "close", targets: [item] };
+			this.#tui.requestRender();
+			return;
+		}
+		if (item.isCurrent) {
+			this.#onDone({ kind: "current-session-op", op: "close", item });
+			return;
+		}
+		this.#closeOrArchiveBackground(item, "close");
 	}
 
 	#closeOrArchiveBackground(item: OpenedSessionItem, op: "close" | "archive"): void {
@@ -514,16 +678,31 @@ export class SessionMuxPicker implements Component {
 		}
 		const normTarget = normalizeSessionPath(item.sessionFile);
 		const preNextFocus = this.#neighborSessionFile(item.sessionFile);
+		const prevArchived = op === "archive" ? new Set(this.#archivedFiles) : undefined;
 		this.#deleteInFlight = true;
 		this.#deletingFiles.add(item.sessionFile);
 		if (normTarget) this.#deletingFiles.add(normTarget);
 		this.#notice = op === "archive" ? `Closing & archiving "${item.title}"…` : `Closing "${item.title}"…`;
 		this.#markDirtyAndRender();
 
-		void Promise.resolve()
-			.then(() => closeSession(item))
-			.then(async (res) => {
+		void (async () => {
+			try {
+				if (op === "archive") {
+					if (normTarget) this.#archivedFiles.add(normTarget);
+					const persistRes = this.#persistArchive(prevArchived);
+					if (!persistRes.ok) return;
+					if (persistRes.promise) {
+						const saved = await persistRes.promise;
+						if (!saved) return;
+					}
+				}
+
+				const res = await closeSession(item, op === "archive" ? { forArchive: true } : undefined);
 				if (!res.ok) {
+					if (op === "archive" && prevArchived) {
+						this.#archivedFiles = new Set(prevArchived);
+						this.#persistArchive();
+					}
 					if (!this.#disposed) {
 						this.#notice = `Close failed: ${res.error || "unknown error"}`;
 						this.#markDirtyAndRender();
@@ -533,12 +712,8 @@ export class SessionMuxPicker implements Component {
 				this.#live = this.#live.filter(
 					(hb) => !this.#sameSessionFile(hb.sessionFile, item.sessionFile, normTarget),
 				);
-				if (this.#disposed) {
-					if (op === "archive") this.#archivePath(item.sessionFile);
-					return;
-				}
+				if (this.#disposed) return;
 				if (op === "archive") {
-					this.#archivePath(item.sessionFile);
 					this.#notice = `Archived "${item.title}" (A to view)`;
 				} else {
 					const hasSaved = this.#savedSessions.some((s) =>
@@ -556,17 +731,20 @@ export class SessionMuxPicker implements Component {
 				this.#rebuildRows(preferredFocus);
 				this.#ensureHighlightedProgress();
 				this.#markDirtyAndRender();
-			})
-			.catch((err) => {
+			} catch (err) {
+				if (op === "archive" && prevArchived) {
+					this.#archivedFiles = new Set(prevArchived);
+					this.#persistArchive();
+				}
 				if (this.#disposed) return;
 				this.#notice = `Close failed: ${err instanceof Error ? err.message : String(err)}`;
 				this.#markDirtyAndRender();
-			})
-			.finally(() => {
+			} finally {
 				this.#deletingFiles.delete(item.sessionFile);
 				if (normTarget) this.#deletingFiles.delete(normTarget);
 				this.#deleteInFlight = false;
-			});
+			}
+		})();
 	}
 
 	#executeDelete(target: CatalogSessionItem): void {
@@ -578,15 +756,18 @@ export class SessionMuxPicker implements Component {
 		}
 		const normTarget = normalizeSessionPath(target.sessionFile);
 		const preNextFocus = this.#neighborSessionFile(target.sessionFile);
-		const otherFiles = [...this.#savedSessions.map((s) => s.path), ...this.#live.map((hb) => hb.sessionFile)];
 		this.#deleteInFlight = true;
 		this.#deletingFiles.add(target.sessionFile);
 		if (normTarget) this.#deletingFiles.add(normTarget);
 		this.#notice = target.kind === "opened" ? `Closing & deleting "${target.title}"…` : `Deleting "${target.title}"…`;
 		this.#markDirtyAndRender();
-		void Promise.resolve()
-			.then(() => deleteSession(target, otherFiles))
-			.then((res) => {
+		void (async () => {
+			try {
+				if (this.#loadingSaved && this.#savedLoadPromise) {
+					await this.#savedLoadPromise;
+				}
+				const otherFiles = [...this.#savedSessions.map((s) => s.path), ...this.#live.map((hb) => hb.sessionFile)];
+				const res = await deleteSession(target, otherFiles);
 				if (!res.ok) {
 					if (!this.#disposed) {
 						this.#notice = `Delete failed: ${res.error || "unknown error"}`;
@@ -594,6 +775,7 @@ export class SessionMuxPicker implements Component {
 					}
 					return;
 				}
+				this.#deletedSessionKeys.add(this.#sessionKey(target.sessionFile));
 				this.#unarchivePath(target.sessionFile, normTarget);
 				if (this.#disposed) return;
 				const curSelected = this.selectedItem?.sessionFile;
@@ -625,17 +807,266 @@ export class SessionMuxPicker implements Component {
 				this.#rebuildRows(preferredFocus);
 				this.#ensureHighlightedProgress();
 				this.#markDirtyAndRender();
-			})
-			.catch((err) => {
+			} catch (err) {
 				if (this.#disposed) return;
 				this.#notice = `Delete failed: ${err instanceof Error ? err.message : String(err)}`;
 				this.#markDirtyAndRender();
-			})
-			.finally(() => {
+			} finally {
 				this.#deletingFiles.delete(target.sessionFile);
 				if (normTarget) this.#deletingFiles.delete(normTarget);
 				this.#deleteInFlight = false;
-			});
+			}
+		})();
+	}
+
+	#executeBulkAction(action: "delete" | "close" | "archive", targets: CatalogSessionItem[]): void {
+		const liveSnap = this.#loadLive();
+		this.#live = liveSnap.live;
+		this.#poolPanes = liveSnap.poolPanes;
+
+		const resolved = targets.map((item) => {
+			const norm = normalizeSessionPath(item.sessionFile);
+			const liveMatch = this.#live.find((hb) => this.#sameSessionFile(hb.sessionFile, item.sessionFile, norm));
+			const effectiveOpened = liveMatch ? this.#toOpenedItem(item, liveMatch) : undefined;
+			return { item, norm, effectiveOpened };
+		});
+
+		const currentEntry = resolved.find((r) => r.effectiveOpened?.isCurrent);
+		const nonCurrent = resolved.filter((r) => !r.effectiveOpened?.isCurrent);
+
+		if (nonCurrent.length === 0 && currentEntry?.effectiveOpened) {
+			this.#onDone({ kind: "current-session-op", op: action, item: currentEntry.effectiveOpened });
+			return;
+		}
+
+		const wasShowArchived = this.#showArchived;
+		const excludeKeys = new Set(resolved.map((r) => r.norm || r.item.sessionFile));
+		const preNextFocus = this.#neighborOutsideKeys(excludeKeys);
+
+		this.#deleteInFlight = true;
+		for (const entry of resolved) {
+			this.#deletingFiles.add(entry.item.sessionFile);
+			if (entry.norm) this.#deletingFiles.add(entry.norm);
+		}
+
+		const totalCount = nonCurrent.length + (currentEntry ? 1 : 0);
+		const verbGerund = action === "delete" ? "Deleting" : action === "close" ? "Closing" : "Archiving";
+		this.#notice = `${verbGerund} 1/${totalCount}…`;
+		this.#markDirtyAndRender();
+
+		void (async () => {
+			let succeeded = 0;
+			let failed = 0;
+			let archiveSaveFailed = false;
+			let needArchivePersist = false;
+			let needSavedReload = false;
+			const prevArchivedSnapshot = action === "archive" ? new Set(this.#archivedFiles) : undefined;
+			const failedArchiveKeys = new Set<string>();
+
+			try {
+				if (action === "archive" && prevArchivedSnapshot) {
+					for (const entry of nonCurrent) {
+						if (wasShowArchived && !entry.effectiveOpened) {
+							this.#archivedFiles.delete(entry.item.sessionFile);
+							if (entry.norm) this.#archivedFiles.delete(entry.norm);
+						} else if (entry.norm) {
+							this.#archivedFiles.add(entry.norm);
+						}
+					}
+					const prePersist = this.#persistArchive(prevArchivedSnapshot);
+					if (!prePersist.ok) {
+						archiveSaveFailed = true;
+						return;
+					}
+					if (prePersist.promise) {
+						const saved = await prePersist.promise;
+						if (!saved) {
+							archiveSaveFailed = true;
+							return;
+						}
+					}
+				}
+
+				if (action === "delete" && this.#loadingSaved && this.#savedLoadPromise) {
+					await this.#savedLoadPromise;
+				}
+				let remainingOtherFiles = [
+					...this.#savedSessions.map((s) => s.path),
+					...this.#live.map((hb) => hb.sessionFile),
+				];
+
+				for (let i = 0; i < nonCurrent.length; i++) {
+					const entry = nonCurrent[i];
+					if (!entry) continue;
+					if (!this.#disposed) {
+						this.#notice = `${verbGerund} ${i + 1}/${totalCount}…`;
+						this.#markDirtyAndRender();
+					}
+
+					if (action === "close") {
+						if (!entry.effectiveOpened) continue;
+						if (!this.#onCloseSession) {
+							failed++;
+							continue;
+						}
+						try {
+							const res = await this.#onCloseSession(entry.effectiveOpened);
+							if (res.ok) {
+								this.#live = this.#live.filter(
+									(hb) => !this.#sameSessionFile(hb.sessionFile, entry.item.sessionFile, entry.norm),
+								);
+								if (
+									!this.#savedSessions.some((s) =>
+										this.#sameSessionFile(s.path, entry.item.sessionFile, entry.norm),
+									)
+								) {
+									needSavedReload = true;
+								}
+								succeeded++;
+							} else {
+								failed++;
+							}
+						} catch {
+							failed++;
+						}
+						continue;
+					}
+
+					if (action === "archive") {
+						if (entry.effectiveOpened) {
+							if (!this.#onCloseSession) {
+								failed++;
+								failedArchiveKeys.add(entry.norm || entry.item.sessionFile);
+								continue;
+							}
+							try {
+								const res = await this.#onCloseSession(entry.effectiveOpened, { forArchive: true });
+								if (res.ok) {
+									this.#live = this.#live.filter(
+										(hb) => !this.#sameSessionFile(hb.sessionFile, entry.item.sessionFile, entry.norm),
+									);
+									succeeded++;
+								} else {
+									failed++;
+									failedArchiveKeys.add(entry.norm || entry.item.sessionFile);
+								}
+							} catch {
+								failed++;
+								failedArchiveKeys.add(entry.norm || entry.item.sessionFile);
+							}
+						} else {
+							succeeded++;
+						}
+						continue;
+					}
+
+					if (!this.#onDeleteSession) {
+						failed++;
+						continue;
+					}
+					const target = entry.effectiveOpened ?? entry.item;
+					try {
+						const res = await this.#onDeleteSession(target, remainingOtherFiles);
+						if (res.ok) {
+							this.#deletedSessionKeys.add(this.#sessionKey(entry.item.sessionFile));
+							remainingOtherFiles = remainingOtherFiles.filter(
+								(f) => !this.#sameSessionFile(f, entry.item.sessionFile, entry.norm),
+							);
+							this.#live = this.#live.filter(
+								(hb) => !this.#sameSessionFile(hb.sessionFile, entry.item.sessionFile, entry.norm),
+							);
+							this.#savedSessions = this.#savedSessions.filter(
+								(s) => !this.#sameSessionFile(s.path, entry.item.sessionFile, entry.norm),
+							);
+							for (const key of [...this.#progressByFile.keys()]) {
+								if (this.#sameSessionFile(key, entry.item.sessionFile, entry.norm)) {
+									this.#progressByFile.delete(key);
+								}
+							}
+							const removedArch =
+								this.#archivedFiles.delete(entry.item.sessionFile) ||
+								(entry.norm ? this.#archivedFiles.delete(entry.norm) : false);
+							if (removedArch) needArchivePersist = true;
+							succeeded++;
+						} else {
+							failed++;
+						}
+					} catch {
+						failed++;
+					}
+				}
+
+				if (action === "archive" && failedArchiveKeys.size > 0 && prevArchivedSnapshot) {
+					const rollbackBeforeReSave = new Set(this.#archivedFiles);
+					for (const key of failedArchiveKeys) {
+						if (prevArchivedSnapshot.has(key)) this.#archivedFiles.add(key);
+						else this.#archivedFiles.delete(key);
+					}
+					const rollbackPersist = this.#persistArchive(rollbackBeforeReSave);
+					if (!rollbackPersist.ok) {
+						archiveSaveFailed = true;
+					} else if (rollbackPersist.promise) {
+						const saved = await rollbackPersist.promise;
+						if (!saved) archiveSaveFailed = true;
+					}
+				} else if (needArchivePersist) {
+					const delPersist = this.#persistArchive();
+					if (!delPersist.ok) {
+						archiveSaveFailed = true;
+					} else if (delPersist.promise) {
+						const saved = await delPersist.promise;
+						if (!saved) archiveSaveFailed = true;
+					}
+				}
+
+				if (needSavedReload && !this.#disposed) {
+					try {
+						const reloaded = await this.#loadSavedSessions();
+						this.#savedSessions = reloaded.filter((s) => !this.#deletedSessionKeys.has(this.#sessionKey(s.path)));
+					} catch {}
+				}
+			} finally {
+				for (const entry of resolved) {
+					this.#deletingFiles.delete(entry.item.sessionFile);
+					if (entry.norm) this.#deletingFiles.delete(entry.norm);
+				}
+				this.#deleteInFlight = false;
+			}
+
+			if (this.#disposed || archiveSaveFailed) return;
+
+			this.#rebuildRows(preNextFocus);
+			if (currentEntry?.effectiveOpened && failed === 0) {
+				this.#onDone({ kind: "current-session-op", op: action, item: currentEntry.effectiveOpened });
+				return;
+			}
+
+			const pastVerb =
+				action === "delete"
+					? "Deleted"
+					: action === "close"
+						? "Closed"
+						: wasShowArchived
+							? "Unarchived"
+							: "Archived";
+			if (succeeded === 0 && failed === 0) {
+				this.#notice = "Sessions already closed";
+			} else if (failed > 0 && succeeded === 0) {
+				this.#notice = currentEntry
+					? `${action} failed (${failed} failed; kept current)`
+					: `${action} failed (${failed} failed)`;
+			} else if (failed > 0) {
+				this.#notice = currentEntry
+					? `${pastVerb} ${succeeded} (${failed} failed; kept current)`
+					: `${pastVerb} ${succeeded} session${succeeded === 1 ? "" : "s"} (${failed} failed)`;
+			} else if (action === "archive" && !wasShowArchived) {
+				this.#notice = `Archived ${succeeded} session${succeeded === 1 ? "" : "s"} (A to view)`;
+			} else {
+				this.#notice = `${pastVerb} ${succeeded} session${succeeded === 1 ? "" : "s"}`;
+			}
+			this.#ensureHighlightedProgress();
+			this.#markDirtyAndRender();
+		})();
 	}
 
 	#enterFolderPicker(preserveQuery?: string, preserveCwd?: string, searchMode = false): void {
@@ -889,6 +1320,7 @@ export class SessionMuxPicker implements Component {
 					(event.clickCount ?? 1) >= 2 ||
 					(this.#lastClick !== null && this.#lastClick.rowIndex === hitRow && now - this.#lastClick.at < 450);
 				this.#lastClick = { rowIndex: hitRow, at: now };
+				this.#visual.clear();
 				this.#selectedRowIndex = hitRow;
 				this.#notice = null;
 				this.#stateVersion += 1;
@@ -965,8 +1397,23 @@ export class SessionMuxPicker implements Component {
 				return;
 			}
 			if (matchesKey(data, "enter") || matchesKey(data, "return") || ch === "y") {
-				const target = mode.target;
+				const targets = mode.targets;
+				const action = mode.action;
 				this.#inputMode = null;
+				this.#visual.clear();
+				if (targets.length === 0) {
+					this.#tui.requestRender();
+					return;
+				}
+				if (targets.length > 1) {
+					this.#executeBulkAction(action, targets);
+					return;
+				}
+				const target = targets[0];
+				if (!target) {
+					this.#tui.requestRender();
+					return;
+				}
 				const normTarget = normalizeSessionPath(target.sessionFile);
 				const liveSnap = this.#loadLive();
 				this.#live = liveSnap.live;
@@ -976,10 +1423,10 @@ export class SessionMuxPicker implements Component {
 				);
 				const effectiveOpened = liveMatch ? this.#toOpenedItem(target, liveMatch) : undefined;
 				if (effectiveOpened?.isCurrent) {
-					this.#onDone({ kind: "current-session-op", op: mode.action, item: effectiveOpened });
+					this.#onDone({ kind: "current-session-op", op: action, item: effectiveOpened });
 					return;
 				}
-				if (mode.action === "close") {
+				if (action === "close") {
 					if (!effectiveOpened) {
 						this.#notice = "Session is already closed";
 						this.#rebuildRows(target.sessionFile);
@@ -989,7 +1436,7 @@ export class SessionMuxPicker implements Component {
 					this.#closeOrArchiveBackground(effectiveOpened, "close");
 					return;
 				}
-				if (mode.action === "archive") {
+				if (action === "archive") {
 					if (effectiveOpened) {
 						this.#closeOrArchiveBackground(effectiveOpened, "archive");
 					} else {
@@ -1108,6 +1555,18 @@ export class SessionMuxPicker implements Component {
 					this.#tui.requestRender();
 					return;
 				}
+				if (ch === "g") {
+					if (mode.filtered.length > 0) mode.selectedIndex = 0;
+					this.#notice = null;
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "G") {
+					if (mode.filtered.length > 0) mode.selectedIndex = mode.filtered.length - 1;
+					this.#notice = null;
+					this.#tui.requestRender();
+					return;
+				}
 				if (ch === "o" || ch === "O") {
 					this.#inputMode = null;
 					this.#notice = null;
@@ -1143,6 +1602,12 @@ export class SessionMuxPicker implements Component {
 		}
 
 		if (matchesKey(data, "escape")) {
+			if (this.#visual.active) {
+				this.#visual.clear();
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
 			if (this.#searchMode || this.#query.length > 0) {
 				this.#searchMode = false;
 				this.#query = "";
@@ -1214,17 +1679,48 @@ export class SessionMuxPicker implements Component {
 
 		if (!this.#searchMode) {
 			if (ch === "/") {
+				this.#visual.clear();
 				this.#searchMode = true;
 				this.#notice = null;
 				this.#tui.requestRender();
 				return;
 			}
+			if (ch === "g") {
+				this.#jumpSessionEdge("top");
+				return;
+			}
+			if (ch === "G") {
+				this.#jumpSessionEdge("bottom");
+				return;
+			}
+			if (ch === "v") {
+				const item = this.selectedItem;
+				if (!item) return;
+				this.#visual.toggle(this.#sessionKey(item.sessionFile));
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "ctrl+a")) {
+				const sessionRows = this.#getSessionRows();
+				const first = sessionRows[0];
+				const last = sessionRows[sessionRows.length - 1];
+				if (!first || !last) return;
+				this.#visual.enter(this.#sessionKey(first.item.sessionFile));
+				this.#selectedRowIndex = last.rowIndex;
+				this.#notice = null;
+				this.#ensureHighlightedProgress();
+				this.#tui.requestRender();
+				return;
+			}
 			if (ch === "n" || ch === "N") {
+				this.#visual.clear();
 				const targetCwd = this.selectedItem?.cwd || this.#currentCwd;
 				this.#onDone({ kind: "new-in-dir", cwd: targetCwd });
 				return;
 			}
 			if (ch === "o" || ch === "O") {
+				this.#visual.clear();
 				this.#notice = null;
 				this.#enterFolderPicker();
 				this.#tui.requestRender();
@@ -1243,6 +1739,7 @@ export class SessionMuxPicker implements Component {
 					this.#tui.requestRender();
 					return;
 				}
+				this.#visual.clear();
 				this.#notice = null;
 				this.#inputMode = {
 					kind: "rename",
@@ -1253,57 +1750,81 @@ export class SessionMuxPicker implements Component {
 				return;
 			}
 			if (ch === "x") {
-				const item = this.selectedItem;
-				if (!item) return;
-				if (item.kind === "closed") {
-					this.#notice = "Session is already closed";
-					this.#tui.requestRender();
-					return;
-				}
-				if (this.#deleteInFlight || this.#isDeletingPath(item.sessionFile)) {
+				const targets = this.#getVisualTargets();
+				if (targets.length === 0) return;
+				if (this.#deleteInFlight || targets.some((t) => this.#isDeletingPath(t.sessionFile))) {
 					this.#notice = "Action already in progress";
 					this.#tui.requestRender();
 					return;
 				}
-				if (item.isBusy) {
-					this.#notice = null;
-					this.#inputMode = { kind: "confirm-action", action: "close", target: item };
+				if (targets.length === 1 && !this.#visual.active) {
+					if (targets[0]) this.#dispatchSingleClose(targets[0]);
+					return;
+				}
+				const openedTargets = targets.filter((t): t is OpenedSessionItem => t.kind === "opened");
+				if (openedTargets.length === 0) {
+					this.#visual.clear();
+					this.#notice = "No opened sessions selected";
 					this.#tui.requestRender();
 					return;
 				}
-				if (item.isCurrent) {
-					this.#onDone({ kind: "current-session-op", op: "close", item });
+				if (openedTargets.length === 1 && openedTargets[0]) {
+					this.#visual.clear();
+					this.#dispatchSingleClose(openedTargets[0]);
 					return;
 				}
-				this.#closeOrArchiveBackground(item, "close");
+				this.#notice = null;
+				this.#inputMode = { kind: "confirm-action", action: "close", targets: openedTargets };
+				this.#tui.requestRender();
 				return;
 			}
 			if (ch === "a") {
-				const item = this.selectedItem;
-				if (!item) return;
-				if (this.#deleteInFlight || this.#isDeletingPath(item.sessionFile)) {
+				const targets = this.#getVisualTargets();
+				if (targets.length === 0) return;
+				if (this.#deleteInFlight || targets.some((t) => this.#isDeletingPath(t.sessionFile))) {
 					this.#notice = "Action already in progress";
 					this.#tui.requestRender();
 					return;
 				}
-				if (item.kind === "opened") {
-					if (item.isBusy) {
-						this.#notice = null;
-						this.#inputMode = { kind: "confirm-action", action: "archive", target: item };
-						this.#tui.requestRender();
+				if (targets.length === 1 && targets[0]) {
+					const item = targets[0];
+					this.#visual.clear();
+					if (item.kind === "opened") {
+						if (item.isBusy) {
+							this.#notice = null;
+							this.#inputMode = { kind: "confirm-action", action: "archive", targets: [item] };
+							this.#tui.requestRender();
+							return;
+						}
+						if (item.isCurrent) {
+							this.#onDone({ kind: "current-session-op", op: "archive", item });
+							return;
+						}
+						this.#closeOrArchiveBackground(item, "archive");
 						return;
 					}
-					if (item.isCurrent) {
-						this.#onDone({ kind: "current-session-op", op: "archive", item });
-						return;
-					}
-					this.#closeOrArchiveBackground(item, "archive");
+					this.#archiveClosedItem(item);
 					return;
 				}
-				this.#archiveClosedItem(item);
+				if (targets.some((t) => t.kind === "opened")) {
+					this.#notice = null;
+					this.#inputMode = { kind: "confirm-action", action: "archive", targets };
+					this.#tui.requestRender();
+					return;
+				}
+				this.#visual.clear();
+				const excludeKeys = new Set(targets.map((t) => this.#sessionKey(t.sessionFile)));
+				const nextFocus = this.#neighborOutsideKeys(excludeKeys);
+				this.#applyClosedArchiveBatch(targets as ClosedSessionItem[], nextFocus);
 				return;
 			}
 			if (ch === "A") {
+				if (this.#deleteInFlight) {
+					this.#notice = "Action already in progress";
+					this.#tui.requestRender();
+					return;
+				}
+				this.#visual.clear();
 				this.#showArchived = !this.#showArchived;
 				this.#searchMode = false;
 				this.#query = "";
@@ -1316,15 +1837,15 @@ export class SessionMuxPicker implements Component {
 				return;
 			}
 			if (ch === "d") {
-				const item = this.selectedItem;
-				if (!item) return;
-				if (this.#deleteInFlight || this.#isDeletingPath(item.sessionFile)) {
+				const targets = this.#getVisualTargets();
+				if (targets.length === 0) return;
+				if (this.#deleteInFlight || targets.some((t) => this.#isDeletingPath(t.sessionFile))) {
 					this.#notice = "Delete already in progress";
 					this.#tui.requestRender();
 					return;
 				}
 				this.#notice = null;
-				this.#inputMode = { kind: "confirm-action", action: "delete", target: item };
+				this.#inputMode = { kind: "confirm-action", action: "delete", targets };
 				this.#tui.requestRender();
 				return;
 			}
@@ -1382,7 +1903,14 @@ export class SessionMuxPicker implements Component {
 		this.#scrollOffset = Math.max(0, Math.min(maxScroll, this.#scrollOffset));
 	}
 
-	#renderListRow(row: ListRow, rowIndex: number, width: number, pt: PanelTheme, spinnerChar?: string): string {
+	#renderListRow(
+		row: ListRow,
+		rowIndex: number,
+		width: number,
+		pt: PanelTheme,
+		spinnerChar?: string,
+		inVisual = false,
+	): string {
 		if (row.kind === "header") {
 			const headerLine = pt.fg("text", row.label, { bold: true });
 			return padExact(headerLine, width);
@@ -1393,23 +1921,31 @@ export class SessionMuxPicker implements Component {
 		const spinner = spinnerChar ?? SPINNER_FRAMES[this.#spinnerFrame] ?? "⠋";
 		let marker: string;
 		if (item.kind === "opened") {
-			if (item.isCurrent) marker = pt.fg("active", isSelected ? "›●" : "● ", { bold: true });
-			else if (item.isBusy) marker = pt.fg("warning", isSelected ? `›${spinner}` : `${spinner} `);
-			else marker = pt.fg("success", isSelected ? "›○" : "○ ");
+			if (item.isCurrent) {
+				marker = pt.fg("active", isSelected ? "›●" : inVisual ? "▌●" : "● ", { bold: true });
+			} else if (item.isBusy) {
+				marker = isSelected
+					? pt.fg("warning", `›${spinner}`)
+					: inVisual
+						? `${pt.fg("active", "▌")}${pt.fg("warning", spinner)}`
+						: pt.fg("warning", `${spinner} `);
+			} else if (item.unreadDone) {
+				marker = isSelected
+					? pt.fg("success", "›✓")
+					: inVisual
+						? `${pt.fg("active", "▌")}${pt.fg("success", "✓")}`
+						: pt.fg("success", "✓ ");
+			} else {
+				marker = isSelected ? pt.fg("active", "› ", { bold: true }) : inVisual ? pt.fg("active", "▌ ") : "  ";
+			}
 		} else {
-			marker = isSelected ? pt.fg("active", "› ", { bold: true }) : "  ";
+			marker = isSelected ? pt.fg("active", "› ", { bold: true }) : inVisual ? pt.fg("active", "▌ ") : "  ";
 		}
 
 		const prog = item.progress;
 		const rightBadges: string[] = [];
 		if (prog?.pill) {
-			const pillRole: PanelColorRole =
-				prog.status === "working" || prog.status === "planning"
-					? "warning"
-					: prog.doneCount === prog.totalCount
-						? "success"
-						: "active";
-			rightBadges.push(pt.fg(pillRole, prog.pill));
+			rightBadges.push(pt.fg(resolveProgressPillRole(prog), prog.pill));
 		}
 
 		if (item.kind === "opened") {
@@ -1417,10 +1953,15 @@ export class SessionMuxPicker implements Component {
 				rightBadges.push(pt.fg("active", "current"));
 			} else if (item.isBusy) {
 				rightBadges.push(pt.fg("warning", "working"));
+			} else if (item.unreadDone) {
+				rightBadges.push(pt.fg("success", "done"));
+				if (!item.inPool) {
+					rightBadges.push(pt.fg("muted", "pane"));
+				}
 			} else if (!item.inPool) {
 				rightBadges.push(pt.fg("muted", "pane"));
 			} else {
-				rightBadges.push(pt.fg("success", "idle"));
+				rightBadges.push(pt.fg("muted", "idle"));
 			}
 			const shortDir = formatDisplayPath(item.cwd, this.#homeDir);
 			const tailDir = shortDir.split("/").filter(Boolean).pop() || shortDir;
@@ -1445,11 +1986,57 @@ export class SessionMuxPicker implements Component {
 		const safeLeft = truncateToWidth(rawLeft, leftBudget, "…");
 		const gap = Math.max(1, width - visibleWidth(safeLeft) - rightW);
 		const line = padExact(`${safeLeft}${" ".repeat(gap)}${rightStr}`, width);
-		return isSelected ? pt.bgSelected(line) : line;
+		return isSelected || inVisual ? pt.bgSelected(line) : line;
 	}
 
 	#renderPreviewLines(width: number, height: number, pt: PanelTheme): string[] {
 		if (height <= 0 || width <= 0) return [];
+		if (this.#visual.active) {
+			const targets = this.#getVisualTargets();
+			if (targets.length > 0) {
+				const openedCount = targets.filter((t) => t.kind === "opened").length;
+				const runningCount = targets.filter((t) => t.kind === "opened" && t.isBusy).length;
+				const closedCount = targets.length - openedCount;
+				const hasCurrent = targets.some((t) => t.kind === "opened" && t.isCurrent);
+				const lines: string[] = [];
+				lines.push(pt.fg("active", `Visual Selection (${targets.length})`, { bold: true }));
+				const countParts: string[] = [];
+				if (openedCount > 0) {
+					countParts.push(`${openedCount} opened${runningCount > 0 ? ` (${runningCount} running)` : ""}`);
+				}
+				if (closedCount > 0) countParts.push(`${closedCount} saved`);
+				if (hasCurrent) countParts.push(pt.fg("warning", "includes current"));
+				lines.push(truncateToWidth(pt.fg("muted", countParts.join(" · ")), width, "…"));
+				if (lines.length < height) lines.push("");
+				if (lines.length < height) {
+					const archVerb = this.#showArchived ? "unarchive" : "archive";
+					const acts = [
+						`a ${archVerb}`,
+						...(!this.#showArchived && openedCount > 0 ? ["x close"] : []),
+						"d delete",
+						"Esc/v cancel",
+					];
+					lines.push(truncateToWidth(pt.fg("muted", acts.join(" · ")), width, "…"));
+				}
+				if (lines.length < height) lines.push("");
+				if (lines.length < height) {
+					lines.push(pt.fg("text", `Selected (${targets.length})`, { bold: true }));
+				}
+				const remaining = Math.max(0, height - lines.length);
+				const showCount =
+					targets.length > remaining && remaining > 1 ? remaining - 1 : Math.min(targets.length, remaining);
+				for (let i = 0; i < showCount; i++) {
+					const t = targets[i];
+					if (t) lines.push(truncateToWidth(pt.fg("muted", `• ${t.title}`), width, "…"));
+				}
+				if (targets.length > showCount && lines.length < height) {
+					lines.push(pt.fg("faint", `+${targets.length - showCount} more`));
+				}
+				const padded = lines.slice(0, height).map((l) => padExact(l, width));
+				while (padded.length < height) padded.push(" ".repeat(width));
+				return padded;
+			}
+		}
 		const item = this.selectedItem;
 		if (!item) {
 			const msg = this.#loadingSaved
@@ -1677,9 +2264,9 @@ export class SessionMuxPicker implements Component {
 
 		const innerW = Math.max(1, renderWidth - 4);
 
-		const topBorder = `${pt.fg("border", `╭${"─".repeat(Math.max(0, renderWidth - 2))}╮`)}\x1b[0m`;
-		const botBorder = `${pt.fg("border", `╰${"─".repeat(Math.max(0, renderWidth - 2))}╯`)}\x1b[0m`;
-		const divider = `${pt.fg("border", `├${"─".repeat(Math.max(0, renderWidth - 2))}┤`)}\x1b[0m`;
+		const topBorder = pt.paintSurface("modal", pt.fg("border", `╭${"─".repeat(Math.max(0, renderWidth - 2))}╮`));
+		const botBorder = pt.paintSurface("modal", pt.fg("border", `╰${"─".repeat(Math.max(0, renderWidth - 2))}╯`));
+		const divider = pt.paintSurface("modal", pt.fg("border", `├${"─".repeat(Math.max(0, renderWidth - 2))}┤`));
 
 		this.#rowHitMap.clear();
 		this.#folderRowHitMap.clear();
@@ -1830,6 +2417,7 @@ export class SessionMuxPicker implements Component {
 		const searchLine = paintRow(searchPrompt, renderWidth, pt);
 
 		const bodyLines: string[] = [];
+		const visualRowSet = this.#getVisualRowIndices();
 		const emptyListMsg = this.#loadingSaved
 			? "Loading sessions…"
 			: this.#showArchived && !this.#query
@@ -1850,8 +2438,9 @@ export class SessionMuxPicker implements Component {
 				const rightText = previewLines[i] ?? " ".repeat(rightW);
 				if (row) {
 					if (row.kind === "session") this.#rowHitMap.set(listStartY + i, rowIdx);
+					const inVis = visualRowSet.has(rowIdx);
 					const renderFullRow = (spinChar: string) => {
-						const leftText = this.#renderListRow(row, rowIdx, leftW, pt, spinChar);
+						const leftText = this.#renderListRow(row, rowIdx, leftW, pt, spinChar, inVis);
 						return paintRow(`${leftText}${sep}${rightText}`, renderWidth, pt);
 					};
 					if (row.kind === "session" && row.item.kind === "opened" && !row.item.isCurrent && row.item.isBusy) {
@@ -1877,8 +2466,9 @@ export class SessionMuxPicker implements Component {
 				const row = this.#rows[rowIdx];
 				if (row) {
 					if (row.kind === "session") this.#rowHitMap.set(listStartY + i, rowIdx);
+					const inVis = visualRowSet.has(rowIdx);
 					const renderFullRow = (spinChar: string) =>
-						paintRow(this.#renderListRow(row, rowIdx, innerW, pt, spinChar), renderWidth, pt);
+						paintRow(this.#renderListRow(row, rowIdx, innerW, pt, spinChar, inVis), renderWidth, pt);
 					if (row.kind === "session" && row.item.kind === "opened" && !row.item.isCurrent && row.item.isBusy) {
 						busyRows.push({ lineIndex: listStartY + i, renderLine: renderFullRow });
 					}
@@ -1902,25 +2492,45 @@ export class SessionMuxPicker implements Component {
 		if (this.#inputMode?.kind === "rename") {
 			footerContent = `${pt.fg("active", "Rename: ")}${pt.fg("text", this.#inputMode.draft)}${pt.fg("active", "_")}  ${pt.fg("faint", "(Enter save · Esc cancel)")}`;
 		} else if (this.#inputMode?.kind === "confirm-action") {
-			const { action, target } = this.#inputMode;
+			const { action, targets } = this.#inputMode;
 			const verb = action === "delete" ? "delete" : action === "close" ? "close" : "archive";
 			const confirmHint = `Enter/y ${verb} · Esc/n cancel`;
-			const prefix =
-				action === "delete"
-					? target.kind === "opened" && target.isBusy
-						? "Stop & delete running "
-						: target.kind === "opened" && target.isCurrent
-							? "Close & delete current "
-							: target.kind === "opened"
-								? "Close & delete "
-								: "Delete "
-					: action === "close"
-						? "Stop & close running "
-						: "Stop & archive running ";
-			const maxTitleW = Math.max(8, innerW - visibleWidth(`${prefix}""?  `) - visibleWidth(confirmHint));
-			const safeTitle = truncateToWidth(target.title, maxTitleW, "…");
 			const promptRole: PanelColorRole = action === "delete" ? "error" : "warning";
-			footerContent = `${pt.fg(promptRole, `${prefix}"${safeTitle}"?`)}  ${pt.fg("muted", confirmHint)}`;
+			if (targets.length === 1 && targets[0]) {
+				const target = targets[0];
+				const prefix =
+					action === "delete"
+						? target.kind === "opened" && target.isBusy
+							? "Stop & delete running "
+							: target.kind === "opened" && target.isCurrent
+								? "Close & delete current "
+								: target.kind === "opened"
+									? "Close & delete "
+									: "Delete "
+						: action === "close"
+							? "Stop & close running "
+							: "Stop & archive running ";
+				const maxTitleW = Math.max(8, innerW - visibleWidth(`${prefix}""?  `) - visibleWidth(confirmHint));
+				const safeTitle = truncateToWidth(target.title, maxTitleW, "…");
+				footerContent = `${pt.fg(promptRole, `${prefix}"${safeTitle}"?`)}  ${pt.fg("muted", confirmHint)}`;
+			} else {
+				const runningCount = targets.filter((t) => t.kind === "opened" && t.isBusy).length;
+				const hasCurrent = targets.some((t) => t.kind === "opened" && t.isCurrent);
+				const details = [
+					...(runningCount > 0 ? [`${runningCount} running`] : []),
+					...(hasCurrent ? ["includes current"] : []),
+				];
+				const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+				const titleVerb =
+					action === "delete"
+						? "Delete"
+						: action === "close"
+							? "Close"
+							: this.#showArchived
+								? "Unarchive"
+								: "Archive";
+				footerContent = `${pt.fg(promptRole, `${titleVerb} ${targets.length} sessions${detailSuffix}?`)}  ${pt.fg("muted", confirmHint)}`;
+			}
 		} else if (this.#notice) {
 			footerContent = pt.fg("warning", this.#notice);
 		} else if (this.#searchMode) {
@@ -1929,6 +2539,16 @@ export class SessionMuxPicker implements Component {
 				renderWidth >= 78
 					? "Type to filter  ↑↓ move  Tab section  Enter lock  Esc clear"
 					: "Type to filter  ↑↓ move  Enter lock  Esc clear",
+			);
+		} else if (this.#visual.active) {
+			const visCount = this.#getVisualTargets().length;
+			const archLabel = this.#showArchived ? "unarchive" : "archive";
+			const closePart = this.#showArchived ? "" : "  x close";
+			footerContent = pt.fg(
+				"muted",
+				renderWidth >= 88
+					? `-- VISUAL (${visCount}) --  j/k extend  a ${archLabel}${closePart}  d delete  Esc/v cancel`
+					: `-- VISUAL (${visCount}) --  a ${archLabel}${closePart}  d delete  Esc/v cancel`,
 			);
 		} else if (this.#showArchived) {
 			footerContent = pt.fg(
@@ -1939,8 +2559,8 @@ export class SessionMuxPicker implements Component {
 			);
 		} else {
 			const hint =
-				renderWidth >= 122
-					? "j/k move  Tab section  / search  n new  o folder  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
+				renderWidth >= 130
+					? "j/k move  Tab section  / search  v select  n new  o folder  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
 					: renderWidth >= 96
 						? "j/k move  / search  n new  o folder  x close  a archive  d delete  Esc/q close"
 						: "j/k move  / search  n new  o folder  x close  d delete  Esc/q close";

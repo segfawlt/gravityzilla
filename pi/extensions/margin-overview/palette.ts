@@ -8,7 +8,7 @@ import {
 	SAFE_RESET,
 } from "../_shared/panel-theme.ts";
 
-export { createPanelTheme, FULL_RESET, type PanelColorRole, type PanelTheme, resolveAgentRole, SAFE_RESET };
+export { createPanelTheme, type PanelColorRole, type PanelTheme, resolveAgentRole };
 
 /**
  * Paint a sidebar row of exact visible terminal width on the terminal
@@ -28,7 +28,8 @@ export function paintLine(
 	const rightPad = Math.max(0, opts?.rightPad ?? 2);
 	const innerWidth = Math.max(0, w - prefixWidth - rightPad);
 
-	const truncated = innerWidth > 0 ? truncateToWidth(content, innerWidth, "").replaceAll("\x1b[0m", SAFE_RESET) : "";
+	const truncated =
+		innerWidth > 0 ? truncateToWidth(content, innerWidth, "").replaceAll(FULL_RESET, `${SAFE_RESET}\x1b[49m`) : "";
 	const usedWidth = visibleWidth(truncated);
 	const trailing = Math.max(0, w - prefixWidth - usedWidth);
 

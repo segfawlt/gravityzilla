@@ -14,6 +14,7 @@ import {
 	persistLastModel,
 	readSavedDefaultModel,
 	readVisibilityConfig,
+	resolveProviderMetaMap,
 	shouldPersistModel,
 	snapEffort,
 	sortModelsForDisplay,
@@ -64,6 +65,7 @@ export default function modelEffortExtension(pi: ExtensionAPI) {
 			return;
 		}
 		const models = getVisibleModels(allAvailable, visibilityConfig);
+		const providerMeta = resolveProviderMetaMap(ctx.modelRegistry, [...new Set(allAvailable.map((m) => m.provider))]);
 
 		pickerOpen = true;
 		try {
@@ -72,6 +74,7 @@ export default function modelEffortExtension(pi: ExtensionAPI) {
 					new ModelEffortPicker({
 						models,
 						allModels: allAvailable,
+						providerMeta,
 						visibilityConfig,
 						initialConfigMode,
 						initialModel: ctx.model,

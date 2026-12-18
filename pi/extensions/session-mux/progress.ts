@@ -9,6 +9,7 @@ import {
 	type SessionProgressItem,
 } from "../_shared/brain-worker-client.ts";
 import { parseAcpAnchor } from "../_shared/cid.ts";
+import type { PanelColorRole } from "../_shared/panel-theme.ts";
 import type { SessionHeartbeat } from "./heartbeat.ts";
 
 export { parseAcpAnchor };
@@ -29,6 +30,22 @@ export interface TaskStepItem {
 
 export type SessionProgress = SessionProgressItem;
 
+/** Map task progress counts and status to a semantic panel color role. */
+export function resolveProgressPillRole(
+	progress: Pick<SessionProgress, "status" | "doneCount" | "totalCount">,
+): PanelColorRole {
+	if (progress.status === "working" || progress.status === "planning") return "warning";
+	if (
+		progress.totalCount > 0 &&
+		progress.doneCount === progress.totalCount &&
+		progress.status !== "aborted" &&
+		progress.status !== "stopped"
+	) {
+		return "success";
+	}
+	return "active";
+}
+
 export interface SessionTailMeta {
 	cid: string | null;
 	lastStopReason: string | null;
@@ -46,6 +63,7 @@ export interface OpenedSessionItem {
 	isCurrent: boolean;
 	isBusy: boolean;
 	inPool: boolean;
+	unreadDone: boolean;
 	heartbeat: SessionHeartbeat;
 	progress?: SessionProgress;
 }
@@ -416,6 +434,9 @@ export function buildSessionCatalog(opts: {
 		const info = savedByPath.get(hb.sessionFile);
 		const title = hb.label || info?.name || info?.firstMessage || "(empty session)";
 		const modifiedMs = info?.modified?.getTime() ?? safeMtimeMs(hb.sessionFile) ?? opts.fallbackModifiedMs ?? 0;
+		const isCurrent =
+			hb.paneId === opts.currentPaneId ||
+			(Boolean(opts.currentSessionFile) && hb.sessionFile === opts.currentSessionFile);
 		const item: OpenedSessionItem = {
 			kind: "opened",
 			sessionFile: hb.sessionFile,
@@ -424,11 +445,10 @@ export function buildSessionCatalog(opts: {
 			title: stripControlChars(title) || "(empty session)",
 			firstMessage: info?.firstMessage ?? "",
 			modifiedMs,
-			isCurrent:
-				hb.paneId === opts.currentPaneId ||
-				(Boolean(opts.currentSessionFile) && hb.sessionFile === opts.currentSessionFile),
+			isCurrent,
 			isBusy: hb.busy,
 			inPool: opts.poolPanes.has(hb.paneId),
+			unreadDone: Boolean(hb.unreadDone && !hb.busy && !isCurrent),
 			heartbeat: hb,
 			progress: opts.progressByFile?.get(hb.sessionFile),
 		};

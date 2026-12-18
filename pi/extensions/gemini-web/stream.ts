@@ -9,6 +9,15 @@ export interface StreamSink {
 	fail(reason: "aborted" | "error", message: string): void;
 }
 
+export interface StreamStatusComment {
+	kind: "stream-open" | "keep-alive" | "status";
+	cid?: string;
+	requestId?: string;
+	sessionId?: string;
+	phase?: string;
+	account?: number;
+}
+
 export interface StreamTasksRequest {
 	baseUrl: string;
 	modelId: string;
@@ -23,6 +32,7 @@ export interface StreamTasksRequest {
 	onPayload?: (payload: Record<string, unknown>) => unknown | Promise<unknown>;
 	onResponse?: (response: { status: number; headers: Record<string, string> }) => unknown | Promise<unknown>;
 	onStreamEvent?: (data: unknown) => unknown | Promise<unknown>;
+	onStatusComment?: (comment: StreamStatusComment) => void;
 }
 
 function headersToRecord(headers: Headers): Record<string, string> {
@@ -138,6 +148,37 @@ function parseSseErrorComment(line: string): string {
 	return raw;
 }
 
+const STATUS_COMMENT_PREFIXES: ReadonlyArray<readonly [StreamStatusComment["kind"], string]> = [
+	["stream-open", ": stream-open "],
+	["keep-alive", ": keep-alive "],
+	["status", ": status "],
+];
+
+function parseSseStatusComment(line: string): StreamStatusComment | undefined {
+	for (const [kind, prefix] of STATUS_COMMENT_PREFIXES) {
+		if (!line.startsWith(prefix)) continue;
+		const raw = line.slice(prefix.length).trim();
+		if (!raw) return undefined;
+		try {
+			const parsed = JSON.parse(raw) as Record<string, unknown>;
+			if (!parsed || typeof parsed !== "object") return undefined;
+			const out: StreamStatusComment = { kind };
+			if (typeof parsed.cid === "string" && parsed.cid.trim()) out.cid = parsed.cid.trim();
+			const reqId = parsed.request_id ?? parsed.req_id;
+			if (typeof reqId === "string" && reqId.trim()) out.requestId = reqId.trim();
+			if (typeof parsed.session_id === "string" && parsed.session_id.trim()) {
+				out.sessionId = parsed.session_id.trim();
+			}
+			if (typeof parsed.phase === "string" && parsed.phase.trim()) out.phase = parsed.phase.trim();
+			if (typeof parsed.account === "number" && Number.isFinite(parsed.account)) out.account = parsed.account;
+			return out;
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
 export async function streamGeminiWebTasks(req: StreamTasksRequest, sink: StreamSink): Promise<void> {
 	const fetchImpl = req.fetchImpl ?? fetch;
 	const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -221,6 +262,12 @@ export async function streamGeminiWebTasks(req: StreamTasksRequest, sink: Stream
 					const errMsg = parseSseErrorComment(line);
 					sink.fail("error", `Gemini Web error: ${errMsg}`);
 					return "error";
+				}
+				const statusComment = parseSseStatusComment(line);
+				if (statusComment) {
+					try {
+						req.onStatusComment?.(statusComment);
+					} catch {}
 				}
 				return "continue";
 			}
