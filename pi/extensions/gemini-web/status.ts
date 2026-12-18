@@ -2,6 +2,8 @@ import { DEFAULT_SERVER_URL, normalizeBaseUrl } from "./config.ts";
 
 export const DEFAULT_STATUS_TIMEOUT_MS = 8_000;
 
+export type BackendFetchFailureKind = "unreachable" | "auth" | "not-found" | "upstream" | "http" | "invalid";
+
 export interface GeminiWebSubagentStatus {
 	title: string;
 	cid: string;
@@ -68,6 +70,43 @@ export interface GeminiWebUiState {
 	pollError: string;
 }
 
+export interface GeminiWebTranscriptTurn {
+	role: string;
+	text: string;
+	thoughts: string;
+	rid: string;
+	rcid: string;
+	ordinal: number;
+}
+
+export interface GeminiWebChatTranscript {
+	cid: string;
+	title: string;
+	webUrl: string;
+	cached: boolean;
+	inProgress: boolean;
+	totalTurns: number;
+	returnedTurns: number;
+	mode: string;
+	turns: GeminiWebTranscriptTurn[];
+}
+
+export interface GeminiWebTrackedRequest {
+	requestId: string;
+	sessionId: string;
+	cid: string;
+	state: string;
+	effectiveState: string;
+	phase: string;
+	temporary: boolean;
+	detached: boolean;
+	text: string;
+	thoughts: string;
+	rid: string;
+	rcid: string;
+	error: string;
+}
+
 export interface FetchLiveStatusOptions {
 	apiKey?: string;
 	signal?: AbortSignal;
@@ -77,7 +116,34 @@ export interface FetchLiveStatusOptions {
 
 export type FetchLiveStatusResult =
 	| { ok: true; status: GeminiWebLiveStatus }
-	| { ok: false; error: string; statusCode?: number };
+	| { ok: false; error: string; statusCode?: number; failureKind?: BackendFetchFailureKind };
+
+export interface FetchChatTranscriptOptions extends FetchLiveStatusOptions {
+	tail?: number;
+	role?: string;
+	limit?: number;
+	cached?: boolean;
+}
+
+export type FetchChatTranscriptResult =
+	| { ok: true; transcript: GeminiWebChatTranscript }
+	| { ok: false; error: string; statusCode?: number; failureKind: BackendFetchFailureKind };
+
+export interface FetchTrackedRequestOptions extends FetchLiveStatusOptions {
+	includeOutput?: boolean;
+}
+
+export type FetchTrackedRequestResult =
+	| { ok: true; request: GeminiWebTrackedRequest }
+	| { ok: false; error: string; statusCode?: number; failureKind: BackendFetchFailureKind };
+
+export interface WaitForRequestOptions extends FetchTrackedRequestOptions {
+	timeoutSec?: number;
+}
+
+export type WaitForRequestResult =
+	| { ok: true; settled: boolean; request: GeminiWebTrackedRequest }
+	| { ok: false; error: string; statusCode?: number; failureKind: BackendFetchFailureKind };
 
 export function createIdleUiState(): GeminiWebUiState {
 	return {
@@ -119,8 +185,57 @@ function asString(val: unknown): string {
 	return typeof val === "string" ? val.trim() : "";
 }
 
+function asRawString(val: unknown): string {
+	return typeof val === "string" ? val : "";
+}
+
 function asInt(val: unknown): number {
 	return typeof val === "number" && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+}
+
+function classifyHttpStatus(status: number): BackendFetchFailureKind {
+	if (status === 401 || status === 403) return "auth";
+	if (status === 404) return "not-found";
+	if (status === 502 || status === 503 || status === 504) return "upstream";
+	return "http";
+}
+
+function classifyFetchError(error: unknown): BackendFetchFailureKind {
+	const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+	if (
+		msg.includes("disallowed insecure http://") ||
+		msg.includes("unsupported url scheme") ||
+		msg.includes("invalid url")
+	) {
+		return "invalid";
+	}
+	return "unreachable";
+}
+
+function buildJsonAuthHeaders(apiKey: string | undefined): Record<string, string> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	const trimmedKey = apiKey?.trim();
+	if (trimmedKey && trimmedKey !== "unused") {
+		headers.Authorization = `Bearer ${trimmedKey}`;
+	}
+	return headers;
+}
+
+function buildCombinedSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+async function formatNonOkResponse(
+	res: Response,
+): Promise<{ ok: false; statusCode: number; error: string; failureKind: BackendFetchFailureKind }> {
+	const text = (await res.text().catch(() => "")).trim();
+	return {
+		ok: false,
+		statusCode: res.status,
+		failureKind: classifyHttpStatus(res.status),
+		error: text ? `HTTP ${res.status}: ${text.slice(0, 140)}` : `HTTP ${res.status}`,
+	};
 }
 
 function normalizeSubagent(raw: unknown): GeminiWebSubagentStatus | null {
@@ -194,6 +309,133 @@ export function normalizeLiveStatus(raw: unknown): GeminiWebLiveStatus | null {
 	};
 }
 
+function normalizeTranscriptTurn(raw: unknown, fallbackOrdinal: number): GeminiWebTranscriptTurn | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const rec = raw as Record<string, unknown>;
+	const role = asString(rec.role) || "assistant";
+	const text = asRawString(rec.text ?? rec.content);
+	const thoughts = asRawString(rec.thoughts ?? rec.thought ?? rec.reasoning_content);
+	const rid = asString(rec.rid ?? rec.response_id ?? rec.responseId);
+	const rcid = asString(rec.rcid ?? rec.choice_id ?? rec.choiceId);
+	const rawOrd = rec.ordinal ?? rec.turn ?? rec.index;
+	const ordinal =
+		typeof rawOrd === "number" && Number.isFinite(rawOrd) ? Math.max(0, Math.floor(rawOrd)) : fallbackOrdinal;
+	return { role, text, thoughts, rid, rcid, ordinal };
+}
+
+export function normalizeChatTranscript(raw: unknown, fallbackCid = ""): GeminiWebChatTranscript | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const rec = raw as Record<string, unknown>;
+	const rawTurns = Array.isArray(rec.turns) ? rec.turns : Array.isArray(rec.messages) ? rec.messages : null;
+	if (!rawTurns) return null;
+	const turns = rawTurns
+		.map((item, idx) => normalizeTranscriptTurn(item, idx + 1))
+		.filter((item): item is GeminiWebTranscriptTurn => item !== null);
+	const totalTurns = asInt(rec.total_turns ?? rec.totalTurns ?? rec.turns_count ?? rec.turnsCount) || turns.length;
+	const returnedTurns = asInt(rec.returned_turns ?? rec.returnedTurns) || turns.length;
+	return {
+		cid: asString(rec.cid) || fallbackCid,
+		title: asString(rec.title),
+		webUrl: asString(rec.web_url ?? rec.webUrl),
+		cached: Boolean(rec.cached),
+		inProgress: Boolean(rec.in_progress ?? rec.inProgress),
+		totalTurns,
+		returnedTurns,
+		mode: asString(rec.mode),
+		turns,
+	};
+}
+
+export function normalizeTrackedRequest(raw: unknown, fallbackRequestId = ""): GeminiWebTrackedRequest | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const outer = raw as Record<string, unknown>;
+	const rec =
+		outer.request && typeof outer.request === "object" && !Array.isArray(outer.request)
+			? (outer.request as Record<string, unknown>)
+			: outer;
+
+	const requestId = asString(rec.request_id ?? rec.requestId ?? rec.req_id ?? rec.id) || fallbackRequestId;
+	const state = asString(rec.state ?? rec.status).toLowerCase() || (rec.running === true ? "running" : "");
+	const effectiveState = asString(rec.effective_state ?? rec.effectiveState).toLowerCase() || state;
+	if (!requestId || (!state && !effectiveState)) return null;
+
+	let text = asRawString(rec.text ?? rec.output_text ?? rec.outputText ?? rec.final_text ?? rec.finalText);
+	if (!text && typeof rec.output === "string") {
+		text = rec.output;
+	} else if (!text && rec.output && typeof rec.output === "object" && !Array.isArray(rec.output)) {
+		const outObj = rec.output as Record<string, unknown>;
+		text = asRawString(outObj.text ?? outObj.content);
+	}
+
+	const thoughts = asRawString(
+		rec.thoughts ?? rec.thought ?? rec.reasoning_text ?? rec.reasoningText ?? rec.reasoning_content,
+	);
+	const error = asString(rec.error ?? rec.error_message ?? rec.errorMessage ?? rec.detail);
+
+	return {
+		requestId,
+		sessionId: asString(rec.session_id ?? rec.sessionId),
+		cid: asString(rec.cid),
+		state: state || effectiveState,
+		effectiveState: effectiveState || state,
+		phase: asString(rec.phase),
+		temporary: Boolean(rec.temporary ?? rec.is_temporary ?? rec.isTemporary),
+		detached: Boolean(rec.detached),
+		text,
+		thoughts,
+		rid: asString(rec.rid ?? rec.latest_rid ?? rec.latestRid),
+		rcid: asString(rec.rcid ?? rec.latest_rcid ?? rec.latestRcid),
+		error,
+	};
+}
+
+const TERMINAL_REQUEST_STATES = new Set([
+	"done",
+	"completed",
+	"complete",
+	"succeeded",
+	"success",
+	"finished",
+	"error",
+	"errored",
+	"failed",
+	"cancelled",
+	"canceled",
+	"aborted",
+	"expired",
+	"timed_out",
+	"timeout",
+]);
+
+const ACTIVE_REQUEST_STATES = new Set([
+	"running",
+	"recovering",
+	"stalled",
+	"queued",
+	"pending",
+	"starting",
+	"connecting",
+	"streaming",
+	"thinking",
+	"working",
+	"subagents",
+	"in_progress",
+	"active",
+	"detached",
+]);
+
+export function isTrackedRequestActive(
+	request: Pick<GeminiWebTrackedRequest, "state" | "effectiveState"> | null | undefined,
+): boolean {
+	if (!request) return false;
+	const eff = request.effectiveState.trim().toLowerCase();
+	const base = request.state.trim().toLowerCase();
+	const candidate = eff || base;
+	if (!candidate) return false;
+	if (TERMINAL_REQUEST_STATES.has(candidate) || TERMINAL_REQUEST_STATES.has(base)) return false;
+	return ACTIVE_REQUEST_STATES.has(candidate) || ACTIVE_REQUEST_STATES.has(base);
+}
+
 export async function fetchChatLiveStatus(
 	baseUrl: string,
 	query: { cid?: string; sessionId?: string; limit?: number },
@@ -201,8 +443,7 @@ export async function fetchChatLiveStatus(
 ): Promise<FetchLiveStatusResult> {
 	const fetchImpl = opts.fetchImpl ?? fetch;
 	const timeoutMs = opts.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
-	const timeoutSignal = AbortSignal.timeout(timeoutMs);
-	const combinedSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
+	const combinedSignal = buildCombinedSignal(opts.signal, timeoutMs);
 
 	try {
 		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
@@ -213,35 +454,229 @@ export async function fetchChatLiveStatus(
 			params.set("limit", String(Math.floor(query.limit)));
 		}
 
-		const headers: Record<string, string> = { Accept: "application/json" };
-		const trimmedKey = opts.apiKey?.trim();
-		if (trimmedKey && trimmedKey !== "unused") {
-			headers.Authorization = `Bearer ${trimmedKey}`;
-		}
-
 		const res = await fetchImpl(`${cleanBaseUrl}/v1/chats/status?${params.toString()}`, {
 			method: "GET",
-			headers,
+			headers: buildJsonAuthHeaders(opts.apiKey),
 			redirect: "error",
 			signal: combinedSignal,
 		});
 		if (!res.ok) {
-			const text = (await res.text().catch(() => "")).trim();
-			return {
-				ok: false,
-				statusCode: res.status,
-				error: text ? `HTTP ${res.status}: ${text.slice(0, 140)}` : `HTTP ${res.status}`,
-			};
+			return await formatNonOkResponse(res);
 		}
 		const json = (await res.json()) as unknown;
 		const parsed = normalizeLiveStatus(json);
 		if (!parsed) {
-			return { ok: false, error: "Invalid status response from server." };
+			return { ok: false, error: "Invalid status response from server.", failureKind: "invalid" };
 		}
 		return { ok: true, status: parsed };
 	} catch (error) {
 		return {
 			ok: false,
+			failureKind: classifyFetchError(error),
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+}
+
+export async function fetchChatTranscript(
+	baseUrl: string,
+	cid: string,
+	opts: FetchChatTranscriptOptions = {},
+): Promise<FetchChatTranscriptResult> {
+	const cleanCid = cid.trim();
+	if (!cleanCid) {
+		return { ok: false, error: "Chat ID is required.", failureKind: "invalid" };
+	}
+
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const timeoutMs = opts.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+	const combinedSignal = buildCombinedSignal(opts.signal, timeoutMs);
+
+	try {
+		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
+		const tail =
+			typeof opts.tail === "number" && Number.isFinite(opts.tail) && opts.tail > 0 ? Math.floor(opts.tail) : 20;
+		const role = opts.role === undefined ? "assistant" : opts.role.trim();
+		const limit =
+			typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : 200;
+
+		const params = new URLSearchParams();
+		params.set("tail", String(tail));
+		if (role) params.set("role", role);
+		params.set("limit", String(limit));
+		if (opts.cached !== undefined) {
+			params.set("cached", opts.cached ? "true" : "false");
+		}
+
+		const res = await fetchImpl(`${cleanBaseUrl}/v1/chats/${encodeURIComponent(cleanCid)}?${params.toString()}`, {
+			method: "GET",
+			headers: buildJsonAuthHeaders(opts.apiKey),
+			redirect: "error",
+			signal: combinedSignal,
+		});
+		if (!res.ok) {
+			return await formatNonOkResponse(res);
+		}
+		const json = (await res.json()) as unknown;
+		const parsed = normalizeChatTranscript(json, cleanCid);
+		if (!parsed) {
+			return { ok: false, error: "Invalid chat transcript response from server.", failureKind: "invalid" };
+		}
+		return { ok: true, transcript: parsed };
+	} catch (error) {
+		return {
+			ok: false,
+			failureKind: classifyFetchError(error),
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+}
+
+export async function resolveBackendRequest(
+	baseUrl: string,
+	query: { cid?: string; sessionId?: string },
+	opts: FetchTrackedRequestOptions = {},
+): Promise<FetchTrackedRequestResult> {
+	const cleanCid = query.cid?.trim() ?? "";
+	const cleanSessionId = query.sessionId?.trim() ?? "";
+	if (!cleanCid && !cleanSessionId) {
+		return { ok: false, error: "Either cid or sessionId is required.", failureKind: "invalid" };
+	}
+
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const timeoutMs = opts.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+	const combinedSignal = buildCombinedSignal(opts.signal, timeoutMs);
+
+	try {
+		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
+		const params = new URLSearchParams();
+		if (cleanCid) params.set("cid", cleanCid);
+		if (cleanSessionId) params.set("session_id", cleanSessionId);
+		if (opts.includeOutput !== undefined) {
+			params.set("include_output", opts.includeOutput ? "true" : "false");
+		}
+
+		const res = await fetchImpl(`${cleanBaseUrl}/v1/requests/resolve?${params.toString()}`, {
+			method: "GET",
+			headers: buildJsonAuthHeaders(opts.apiKey),
+			redirect: "error",
+			signal: combinedSignal,
+		});
+		if (!res.ok) {
+			return await formatNonOkResponse(res);
+		}
+		const json = (await res.json()) as unknown;
+		const parsed = normalizeTrackedRequest(json);
+		if (!parsed) {
+			return { ok: false, error: "Invalid tracked request response from server.", failureKind: "invalid" };
+		}
+		return { ok: true, request: parsed };
+	} catch (error) {
+		return {
+			ok: false,
+			failureKind: classifyFetchError(error),
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+}
+
+export async function fetchRequestOutput(
+	baseUrl: string,
+	requestId: string,
+	opts: FetchTrackedRequestOptions = {},
+): Promise<FetchTrackedRequestResult> {
+	const cleanId = requestId.trim();
+	if (!cleanId) {
+		return { ok: false, error: "Request ID is required.", failureKind: "invalid" };
+	}
+
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const timeoutMs = opts.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+	const combinedSignal = buildCombinedSignal(opts.signal, timeoutMs);
+
+	try {
+		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
+		const includeOutput = opts.includeOutput ?? true;
+		const params = new URLSearchParams({ include_output: includeOutput ? "true" : "false" });
+
+		const res = await fetchImpl(`${cleanBaseUrl}/v1/requests/${encodeURIComponent(cleanId)}?${params.toString()}`, {
+			method: "GET",
+			headers: buildJsonAuthHeaders(opts.apiKey),
+			redirect: "error",
+			signal: combinedSignal,
+		});
+		if (!res.ok) {
+			return await formatNonOkResponse(res);
+		}
+		const json = (await res.json()) as unknown;
+		const parsed = normalizeTrackedRequest(json, cleanId);
+		if (!parsed) {
+			return { ok: false, error: "Invalid request output response from server.", failureKind: "invalid" };
+		}
+		return { ok: true, request: parsed };
+	} catch (error) {
+		return {
+			ok: false,
+			failureKind: classifyFetchError(error),
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+}
+
+export function clampWaitTimeoutSec(timeoutSec: number | undefined): number {
+	if (typeof timeoutSec !== "number" || !Number.isFinite(timeoutSec)) {
+		return 5;
+	}
+	return Math.min(30, Math.max(0.1, timeoutSec));
+}
+
+export async function waitForRequest(
+	baseUrl: string,
+	requestId: string,
+	opts: WaitForRequestOptions = {},
+): Promise<WaitForRequestResult> {
+	const cleanId = requestId.trim();
+	if (!cleanId) {
+		return { ok: false, error: "Request ID is required.", failureKind: "invalid" };
+	}
+
+	const clampedSec = clampWaitTimeoutSec(opts.timeoutSec);
+	const fetchImpl = opts.fetchImpl ?? fetch;
+	const timeoutMs = opts.timeoutMs ?? Math.max(DEFAULT_STATUS_TIMEOUT_MS, Math.ceil(clampedSec * 1_000) + 3_000);
+	const combinedSignal = buildCombinedSignal(opts.signal, timeoutMs);
+
+	try {
+		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
+		const includeOutput = opts.includeOutput ?? true;
+		const params = new URLSearchParams({
+			timeout: String(clampedSec),
+			include_output: includeOutput ? "true" : "false",
+		});
+
+		const res = await fetchImpl(
+			`${cleanBaseUrl}/v1/requests/${encodeURIComponent(cleanId)}/wait?${params.toString()}`,
+			{
+				method: "GET",
+				headers: buildJsonAuthHeaders(opts.apiKey),
+				redirect: "error",
+				signal: combinedSignal,
+			},
+		);
+		if (!res.ok) {
+			return await formatNonOkResponse(res);
+		}
+		const json = (await res.json()) as unknown;
+		const parsed = normalizeTrackedRequest(json, cleanId);
+		if (!parsed) {
+			return { ok: false, error: "Invalid request wait response from server.", failureKind: "invalid" };
+		}
+		const rawRec = json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : {};
+		const settled = typeof rawRec.settled === "boolean" ? rawRec.settled : !isTrackedRequestActive(parsed);
+		return { ok: true, settled, request: parsed };
+	} catch (error) {
+		return {
+			ok: false,
+			failureKind: classifyFetchError(error),
 			error: error instanceof Error ? error.message : String(error),
 		};
 	}
