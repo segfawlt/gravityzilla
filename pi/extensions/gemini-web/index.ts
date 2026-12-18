@@ -1,5 +1,6 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Text } from "@earendil-works/pi-tui";
 import { registerFooterSlot } from "../_shared/footer.ts";
 import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
@@ -21,28 +22,70 @@ import {
 	type GeminiWebModel,
 	PROVIDER,
 } from "./models.ts";
-import { parseAnchor } from "./session.ts";
+import {
+	anchorsMateriallyEqual,
+	appendBoundedUnique,
+	formatRecoveryWarning,
+	type GeminiWebRunAnchor,
+	hashText,
+	MAX_RECONCILED_HASHES,
+	MAX_RECONCILED_RIDS,
+	MAX_WARNED_KEYS,
+	normalizeTextForHash,
+	planTrackerRecovery,
+	planTranscriptRecovery,
+	type RecoveryReason,
+	recoveryWarningKey,
+	sanitizeRunAnchor,
+} from "./recovery.ts";
+import {
+	formatAnchor,
+	isRecoveredGeminiWebMessage,
+	parseAnchor,
+	RECOVERED_CUSTOM_TYPE,
+	type TranscriptMessageLike,
+} from "./session.ts";
 import {
 	applyRemoteStatus,
+	type BackendFetchFailureKind,
 	createIdleUiState,
 	extractLatestLine,
+	type FetchLiveStatusResult,
 	fetchChatLiveStatus,
+	fetchChatTranscript,
+	fetchRequestOutput,
 	formatFooterBadge,
 	formatStatusNotification,
 	formatStatusWidgetLines,
 	formatWorkingLine,
+	type GeminiWebTrackedRequest,
 	type GeminiWebUiState,
+	isTrackedRequestActive,
+	resolveBackendRequest,
 } from "./status.ts";
-import type { StreamStatusComment } from "./stream.ts";
+import type { RequestMetaInfo, StreamStatusComment } from "./stream.ts";
 
 const STATUS_KEY = "gemini-web";
 const WIDGET_KEY = "gemini-web-status";
+const RUN_ANCHOR_CUSTOM_TYPE = "gemini-web:run";
+const RECOVERY_WARNING_CUSTOM_TYPE = "gemini-web:recovery-warning";
 const STATUS_POLL_MS = 4_000;
+const PARKED_STATUS_POLL_MS = 15_000;
 const FIRST_POLL_DELAY_MS = 1_500;
 const MAX_POLL_BACKOFF_MS = 30_000;
 const MAX_POST_STREAM_ERRORS = 5;
 
 export const selected = (ctx: ExtensionContext | undefined): boolean => ctx?.model?.provider === PROVIDER;
+
+type ReconcileTriggerReason = "settle" | "session-start" | "tree" | "unpark" | "manual";
+
+interface ReconcileRequest {
+	ctx: ExtensionContext | undefined;
+	reason: ReconcileTriggerReason;
+	forceWarn?: boolean;
+	preFetchedStatus?: FetchLiveStatusResult;
+	wasRemoteRunning?: boolean;
+}
 
 function previewText(text: string, maxLen = 40): string {
 	const single = text.replace(/\s+/g, " ").trim();
@@ -69,32 +112,263 @@ async function resolveProviderApiKey(ctx: ExtensionContext | undefined): Promise
 	return fromEnv || undefined;
 }
 
-function findLatestSessionId(ctx: ExtensionContext | undefined): string {
+function readBranchEntries(ctx: ExtensionContext | undefined): unknown[] {
 	try {
-		const branch = ctx?.sessionManager?.getBranch?.();
-		if (!Array.isArray(branch)) return "";
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i] as {
-				type?: string;
-				message?: { role?: string; provider?: string; responseId?: string };
-			};
-			if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
-			if (entry.message.provider !== PROVIDER) continue;
-			const parsed = parseAnchor(entry.message.responseId);
-			if (parsed?.sessionId) return parsed.sessionId;
+		const sm = ctx?.sessionManager as
+			| {
+					getBranch?: () => unknown[];
+					getEntries?: () => unknown[];
+			  }
+			| undefined;
+		if (!sm) return [];
+		if (typeof sm.getBranch === "function") {
+			const branch = sm.getBranch();
+			return Array.isArray(branch) ? branch : [];
+		}
+		if (typeof sm.getEntries === "function") {
+			const entries = sm.getEntries();
+			return Array.isArray(entries) ? entries : [];
 		}
 	} catch {}
-	return "";
+	return [];
+}
+
+function extractContentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as Record<string, unknown>;
+		if (rec.type === "text" && typeof rec.text === "string" && rec.text.length > 0) {
+			parts.push(rec.text);
+		}
+	}
+	return parts.join("\n");
+}
+
+function restoreBranchAnchor(ctx: ExtensionContext | undefined): {
+	anchor: GeminiWebRunAnchor | null;
+	persisted: GeminiWebRunAnchor | null;
+} {
+	const entries = readBranchEntries(ctx);
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as { type?: string; customType?: string; data?: unknown } | undefined;
+		if (entry?.type !== "custom" || entry.customType !== RUN_ANCHOR_CUSTOM_TYPE) continue;
+		const parsed = sanitizeRunAnchor(entry.data);
+		if (parsed) {
+			return { anchor: parsed, persisted: parsed };
+		}
+	}
+
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as {
+			type?: string;
+			customType?: string;
+			details?: unknown;
+			message?: {
+				role?: string;
+				provider?: string;
+				responseId?: string;
+				customType?: string;
+				details?: unknown;
+			};
+		};
+		if (entry?.type === "message" && entry.message?.role === "assistant" && entry.message.provider === PROVIDER) {
+			const parsed = parseAnchor(entry.message.responseId);
+			if (parsed?.sessionId) {
+				return {
+					anchor: {
+						version: 1,
+						sessionId: parsed.sessionId,
+						turn: parsed.turn,
+						configFingerprint: parsed.configFingerprint,
+						updatedAt: 0,
+					},
+					persisted: null,
+				};
+			}
+		}
+		const recDetails =
+			entry?.type === "custom_message" && entry.customType === RECOVERED_CUSTOM_TYPE
+				? entry.details
+				: entry?.type === "message" &&
+						entry.message?.role === "custom" &&
+						entry.message.customType === RECOVERED_CUSTOM_TYPE
+					? entry.message.details
+					: undefined;
+		if (recDetails && typeof recDetails === "object" && !Array.isArray(recDetails)) {
+			const det = recDetails as Record<string, unknown>;
+			const parsed = typeof det.anchor === "string" ? parseAnchor(det.anchor) : undefined;
+			const sid = parsed?.sessionId || (typeof det.sessionId === "string" ? det.sessionId.trim() : "");
+			if (sid) {
+				return {
+					anchor: {
+						version: 1,
+						sessionId: sid,
+						...(parsed?.turn ? { turn: parsed.turn } : {}),
+						...(parsed?.configFingerprint ? { configFingerprint: parsed.configFingerprint } : {}),
+						...(typeof det.cid === "string" && det.cid.trim() ? { cid: det.cid.trim() } : {}),
+						updatedAt: 0,
+					},
+					persisted: null,
+				};
+			}
+		}
+	}
+
+	return { anchor: null, persisted: null };
+}
+
+function findLatestSessionId(ctx: ExtensionContext | undefined): string {
+	return restoreBranchAnchor(ctx).anchor?.sessionId ?? "";
+}
+
+function extractBranchLocalAssistantState(
+	ctx: ExtensionContext | undefined,
+	targetSessionId: string,
+	streamUnfinished: boolean,
+	lastUnfinishedStreamText: string,
+): string[] {
+	const entries = readBranchEntries(ctx);
+	const texts: string[] = [];
+	let currentThreadSessionId = "";
+
+	let lastPartialCandidate: { index: number; text: string; sessionId: string } | null = null;
+	let lastCompletedOrUserIndex = -1;
+
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i] as
+			| {
+					type?: string;
+					customType?: string;
+					content?: unknown;
+					details?: unknown;
+					data?: unknown;
+					message?: {
+						role?: string;
+						provider?: string;
+						responseId?: string;
+						stopReason?: string;
+						customType?: string;
+						content?: unknown;
+						details?: unknown;
+					};
+			  }
+			| undefined;
+		if (!entry) continue;
+
+		if (entry.type === "custom" && entry.customType === RUN_ANCHOR_CUSTOM_TYPE) {
+			const parsedAnchor = sanitizeRunAnchor(entry.data);
+			if (parsedAnchor?.sessionId) {
+				currentThreadSessionId = parsedAnchor.sessionId;
+			}
+			continue;
+		}
+
+		const isCustomRecoveredEntry = entry.type === "custom_message" && entry.customType === RECOVERED_CUSTOM_TYPE;
+		const isMessageRecoveredEntry =
+			entry.type === "message" &&
+			entry.message?.role === "custom" &&
+			entry.message.customType === RECOVERED_CUSTOM_TYPE;
+
+		if (isCustomRecoveredEntry || isMessageRecoveredEntry) {
+			const rawDetails = isCustomRecoveredEntry ? entry.details : entry.message?.details;
+			const rawContent = isCustomRecoveredEntry ? entry.content : entry.message?.content;
+			const det =
+				rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
+					? (rawDetails as Record<string, unknown>)
+					: undefined;
+			const parsed = typeof det?.anchor === "string" ? parseAnchor(det.anchor) : undefined;
+			const msgSid =
+				parsed?.sessionId ||
+				(typeof det?.sessionId === "string" && det.sessionId.trim() ? det.sessionId.trim() : "") ||
+				currentThreadSessionId;
+			if (msgSid) currentThreadSessionId = msgSid;
+			lastCompletedOrUserIndex = i;
+			if (!targetSessionId || !msgSid || msgSid === targetSessionId) {
+				const text = extractContentText(rawContent);
+				if (normalizeTextForHash(text).length > 0) {
+					texts.push(text);
+				}
+			}
+			continue;
+		}
+
+		if (entry.type !== "message" || !entry.message) continue;
+		const msg = entry.message;
+
+		if (msg.role === "user") {
+			lastCompletedOrUserIndex = i;
+			continue;
+		}
+
+		if (msg.role !== "assistant" || msg.provider !== PROVIDER) continue;
+		const parsed = parseAnchor(msg.responseId);
+		if (parsed?.sessionId) {
+			currentThreadSessionId = parsed.sessionId;
+		}
+		const msgSid = parsed?.sessionId || currentThreadSessionId;
+		if (msg.stopReason === "aborted") {
+			continue;
+		}
+
+		const text = extractContentText(msg.content);
+		if (msg.stopReason === "error" || msg.stopReason === "pending") {
+			if (streamUnfinished && normalizeTextForHash(text).length > 0) {
+				lastPartialCandidate = { index: i, text, sessionId: msgSid };
+			}
+			continue;
+		}
+
+		lastCompletedOrUserIndex = i;
+		if (!targetSessionId || !msgSid || msgSid === targetSessionId) {
+			if (normalizeTextForHash(text).length > 0) {
+				texts.push(text);
+			}
+		}
+	}
+
+	if (
+		streamUnfinished &&
+		lastPartialCandidate &&
+		lastPartialCandidate.index > lastCompletedOrUserIndex &&
+		(!targetSessionId || !lastPartialCandidate.sessionId || lastPartialCandidate.sessionId === targetSessionId)
+	) {
+		texts.push(lastPartialCandidate.text);
+	}
+
+	if (streamUnfinished && normalizeTextForHash(lastUnfinishedStreamText).length > 0) {
+		const lastExisting = texts[texts.length - 1];
+		if (!lastExisting || hashText(lastExisting) !== hashText(lastUnfinishedStreamText)) {
+			texts.push(lastUnfinishedStreamText);
+		}
+	}
+
+	return texts;
+}
+
+function noUsage(): AssistantMessage["usage"] {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
 }
 
 export interface GeminiWebExtensionOptions {
 	pollIntervalMs?: number;
 	firstPollDelayMs?: number;
+	parkedPollIntervalMs?: number;
 }
 
 export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWebExtensionOptions) {
 	const pollIntervalMs = extOpts?.pollIntervalMs ?? STATUS_POLL_MS;
 	const firstPollDelayMs = extOpts?.firstPollDelayMs ?? FIRST_POLL_DELAY_MS;
+	const parkedPollIntervalMs = extOpts?.parkedPollIntervalMs ?? PARKED_STATUS_POLL_MS;
 	const agentDir = getAgentDir();
 	let config: GeminiWebConfig = readConfig(agentDir);
 	let resetNonce = 0;
@@ -105,11 +379,19 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let disposed = false;
 	let latestCtx: ExtensionContext | undefined;
 	let uiState: GeminiWebUiState = createIdleUiState();
+	let branchGen = 0;
 	let pollGen = 0;
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
 	let elapsedTimer: ReturnType<typeof setInterval> | null = null;
 	let inFlightAbort: AbortController | null = null;
 	let pollInFlight = false;
+	let reconcileAbort: AbortController | null = null;
+	let reconcileInFlight = false;
+	let reconcileLoopPromise: Promise<void> | null = null;
+	let queuedReconcile: ReconcileRequest | null = null;
+	let activeAnchor: GeminiWebRunAnchor | null = null;
+	let lastPersistedAnchor: GeminiWebRunAnchor | null = null;
+	let lastUnfinishedStreamText = "";
 	let parkedInMux = false;
 	let activeBaseUrl = "";
 	let activeApiKey: string | undefined;
@@ -121,11 +403,31 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let unsubFooterSlot: (() => void) | null = null;
 	let unsubMuxParked: (() => void) | null = null;
 
+	const notifyUi = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error") => {
+		if (ctx?.hasUI) {
+			ctx.ui?.notify?.(msg, level);
+		}
+	};
+
 	const emitRemoteBusy = (busy: boolean, settled = false) => {
 		if (lastEmittedBusy === busy && !settled) return;
 		lastEmittedBusy = busy;
 		try {
 			pi.events?.emit?.("gemini-web:busy", { busy, settled });
+		} catch {}
+	};
+
+	const persistRunAnchor = (next: GeminiWebRunAnchor) => {
+		const nextUpdatedAt = Math.max(Date.now(), (activeAnchor?.updatedAt ?? 0) + 1);
+		const sanitized = sanitizeRunAnchor({ ...next, updatedAt: nextUpdatedAt });
+		if (!sanitized) return;
+		activeAnchor = sanitized;
+		if (anchorsMateriallyEqual(lastPersistedAnchor, sanitized)) {
+			return;
+		}
+		lastPersistedAnchor = sanitized;
+		try {
+			pi.appendEntry?.(RUN_ANCHOR_CUSTOM_TYPE, sanitized);
 		} catch {}
 	};
 
@@ -151,11 +453,24 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		pollInFlight = false;
 	};
 
-	const stopAllPolling = () => {
+	const abortReconcile = () => {
+		queuedReconcile = null;
+		if (reconcileAbort) {
+			reconcileAbort.abort();
+			reconcileAbort = null;
+		}
+	};
+
+	const stopStatusPolling = () => {
 		pollGen += 1;
 		clearPollTimer();
 		clearElapsedTimer();
 		abortInFlight();
+	};
+
+	const stopAllPolling = () => {
+		stopStatusPolling();
+		abortReconcile();
 	};
 
 	const syncElapsedTimer = () => {
@@ -176,6 +491,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	};
 
 	const renderLiveUi = (ctx: ExtensionContext | undefined = latestCtx) => {
+		if (parkedInMux && (uiState.streamActive || uiState.remoteRunning)) {
+			clearElapsedTimer();
+			return;
+		}
 		const isSelected = selected(ctx);
 		const showWidget =
 			!disposed && (uiState.streamActive || uiState.remoteRunning) && (isSelected || uiState.manualWatch);
@@ -227,55 +546,818 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	};
 
 	const computeNextPollDelay = (consecutiveErrors: number): number => {
-		if (consecutiveErrors <= 0) return pollIntervalMs;
-		return Math.min(MAX_POLL_BACKOFF_MS, pollIntervalMs * 2 ** Math.min(3, consecutiveErrors));
+		const base = parkedInMux ? parkedPollIntervalMs : pollIntervalMs;
+		if (consecutiveErrors <= 0) return base;
+		return Math.min(Math.max(MAX_POLL_BACKOFF_MS, base), base * 2 ** Math.min(3, consecutiveErrors));
 	};
 
 	const scheduleNextPoll = (delayMs: number) => {
 		clearPollTimer();
-		if (disposed || parkedInMux) return;
-		if (!uiState.streamActive && !uiState.remoteRunning) return;
-		if (!uiState.cid && !uiState.sessionId) return;
+		if (disposed) return;
+		const hasActiveRun =
+			uiState.streamActive ||
+			uiState.remoteRunning ||
+			(parkedInMux && Boolean(activeAnchor && !activeAnchor.aborted && activeAnchor.awaitingReconcile));
+		if (!hasActiveRun) return;
+		const hasIdentity = Boolean(
+			uiState.cid || uiState.sessionId || activeAnchor?.cid || activeAnchor?.sessionId || activeAnchor?.requestId,
+		);
+		if (!hasIdentity) return;
+		const effectiveDelay = parkedInMux ? Math.max(delayMs, parkedPollIntervalMs) : delayMs;
 		const scheduledGen = pollGen;
 		pollTimer = setTimeout(() => {
 			pollTimer = null;
-			if (disposed || parkedInMux || scheduledGen !== pollGen) return;
+			if (disposed || scheduledGen !== pollGen) return;
 			void pollStatusOnce({ scheduleFollowUp: true });
-		}, delayMs);
+		}, effectiveDelay);
 		pollTimer.unref?.();
 	};
 
-	const resolvePollAuth = async (): Promise<{ baseUrl: string; apiKey?: string }> => {
+	const resolvePollAuth = async (
+		ctx: ExtensionContext | undefined = latestCtx,
+	): Promise<{ baseUrl: string; apiKey?: string }> => {
 		const baseUrl = activeBaseUrl || safeResolveServerUrl(config);
-		const apiKey = activeApiKey ?? (await resolveProviderApiKey(latestCtx));
+		const apiKey = activeApiKey ?? (await resolveProviderApiKey(ctx));
 		activeBaseUrl = baseUrl;
 		activeApiKey = apiKey;
 		return { baseUrl, apiKey };
 	};
 
 	const settleRemoteIdle = (
-		opts: { notifyIfNewTurn?: boolean; latestTurnsCount?: number; latestRid?: string; headline?: string } = {},
+		opts: {
+			notifyIfNewTurn?: boolean;
+			forceNotify?: boolean;
+			latestTurnsCount?: number;
+			latestRid?: string;
+			headline?: string;
+			emitSettledEvent?: boolean;
+		} = {},
 	) => {
 		const baseline = postStreamBaseline;
 		const shouldNotify =
-			Boolean(opts.notifyIfNewTurn && baseline) &&
-			((typeof opts.latestTurnsCount === "number" && opts.latestTurnsCount > (baseline?.turnsCount ?? 0)) ||
-				Boolean(opts.latestRid && opts.latestRid !== baseline?.latestRid));
+			Boolean(opts.forceNotify) ||
+			(Boolean(opts.notifyIfNewTurn && baseline) &&
+				((typeof opts.latestTurnsCount === "number" && opts.latestTurnsCount > (baseline?.turnsCount ?? 0)) ||
+					Boolean(opts.latestRid && opts.latestRid !== baseline?.latestRid)));
 		const finishedHeadline = opts.headline || uiState.headline;
-		const finishedCid = uiState.cid;
+		const finishedCid = uiState.manualWatch ? (activeAnchor?.cid ?? "") : uiState.cid || activeAnchor?.cid || "";
+		const finishedSessionId = uiState.manualWatch
+			? (activeAnchor?.sessionId ?? "")
+			: uiState.sessionId || activeAnchor?.sessionId || "";
 		postStreamBaseline = null;
 		uiState = {
 			...createIdleUiState(),
 			cid: finishedCid,
-			sessionId: uiState.sessionId,
+			sessionId: finishedSessionId,
 		};
-		stopAllPolling();
+		stopStatusPolling();
 		renderLiveUi(latestCtx);
-		emitRemoteBusy(false, true);
-		if (shouldNotify && latestCtx?.hasUI) {
+		emitRemoteBusy(false, opts.emitSettledEvent ?? true);
+		if (shouldNotify) {
 			const suffix = finishedHeadline ? ` (${previewText(finishedHeadline, 60)})` : "";
-			latestCtx.ui?.notify?.(`Gemini Web background task finished${suffix}.`, "info");
+			notifyUi(latestCtx, `Gemini Web background task finished${suffix}.`, "info");
 		}
+	};
+
+	const emitRecoveryWarning = (
+		anchor: GeminiWebRunAnchor,
+		opts: {
+			reason: RecoveryReason;
+			cid?: string;
+			requestId?: string;
+			latestRid?: string;
+			detail?: string;
+			baseUrl: string;
+			verifiedFinished: boolean;
+			forceWarn?: boolean;
+			ctx: ExtensionContext | undefined;
+		},
+	): GeminiWebRunAnchor => {
+		const key = recoveryWarningKey({
+			sessionId: anchor.sessionId,
+			cid: opts.cid,
+			requestId: opts.requestId,
+			latestRid: opts.latestRid,
+			reason: opts.reason,
+		});
+		const alreadyWarned = (anchor.warnedKeys ?? []).includes(key);
+		if (alreadyWarned && !opts.forceWarn) {
+			return anchor;
+		}
+		const message = formatRecoveryWarning({
+			reason: opts.reason,
+			cid: opts.cid,
+			baseUrl: opts.baseUrl,
+			detail: opts.detail,
+			verifiedFinished: opts.verifiedFinished,
+		});
+		try {
+			pi.appendEntry?.(RECOVERY_WARNING_CUSTOM_TYPE, {
+				version: 1,
+				cid: opts.cid || undefined,
+				sessionId: anchor.sessionId || undefined,
+				requestId: opts.requestId || undefined,
+				reason: opts.reason,
+				detail: opts.detail || undefined,
+				latestRid: opts.latestRid || undefined,
+				message,
+				createdAt: Date.now(),
+			});
+		} catch {}
+		notifyUi(opts.ctx, message, "warning");
+		return {
+			...anchor,
+			warnedKeys: appendBoundedUnique(anchor.warnedKeys, [key], MAX_WARNED_KEYS),
+		};
+	};
+
+	const executeReconcilePass = async (req: ReconcileRequest): Promise<void> => {
+		const targetCtx = req.ctx ?? latestCtx;
+		if (disposed || uiState.streamActive) return;
+
+		const myBranchGen = branchGen;
+		const restored = restoreBranchAnchor(targetCtx);
+		const workingAnchor = activeAnchor ?? restored.anchor;
+		if (!activeAnchor && restored.anchor) {
+			activeAnchor = restored.anchor;
+			lastPersistedAnchor = restored.persisted;
+		}
+
+		if (workingAnchor?.aborted && req.reason !== "manual") {
+			return;
+		}
+
+		const initialCid = workingAnchor?.cid || (!uiState.manualWatch ? uiState.cid : "") || "";
+		const sessionId = workingAnchor?.sessionId || (!uiState.manualWatch ? uiState.sessionId : "") || "";
+		const initialRequestId = workingAnchor?.requestId || "";
+		if (!initialCid && !sessionId && !initialRequestId) {
+			return;
+		}
+
+		let nextAnchor: GeminiWebRunAnchor = workingAnchor ?? {
+			version: 1,
+			sessionId,
+			...(initialCid ? { cid: initialCid } : {}),
+			...(initialRequestId ? { requestId: initialRequestId } : {}),
+			updatedAt: Date.now(),
+		};
+
+		const controller = new AbortController();
+		reconcileAbort = controller;
+		const signal = controller.signal;
+		const isStale = () => disposed || signal.aborted || myBranchGen !== branchGen || uiState.streamActive;
+
+		try {
+			const { baseUrl, apiKey } = await resolvePollAuth(targetCtx);
+			if (isStale()) return;
+
+			let statusOk = false;
+			let verifiedFinished = false;
+			let statusFailureKind: BackendFetchFailureKind | undefined;
+			let statusErrorDetail = "";
+			let resolvedCid = initialCid;
+			let latestStatusRid = "";
+			let latestStatusTurns = 0;
+			let statusHeadline = "";
+			const wasRemoteRunning = Boolean(req.wasRemoteRunning || uiState.remoteRunning);
+
+			if (resolvedCid || sessionId) {
+				const statusRes =
+					req.preFetchedStatus ??
+					(await fetchChatLiveStatus(
+						baseUrl,
+						{ cid: resolvedCid || undefined, sessionId: sessionId || undefined, limit: 6 },
+						{ apiKey, signal },
+					));
+				if (isStale()) return;
+
+				if (statusRes.ok) {
+					statusOk = true;
+					const remote = statusRes.status;
+					resolvedCid = remote.cid || resolvedCid;
+					latestStatusRid = remote.latestRid;
+					latestStatusTurns = remote.turnsCount;
+					statusHeadline = remote.headline;
+
+					if (resolvedCid && resolvedCid !== nextAnchor.cid) {
+						nextAnchor = { ...nextAnchor, cid: resolvedCid };
+					}
+
+					if (remote.running) {
+						uiState = applyRemoteStatus(
+							{
+								...uiState,
+								cid: resolvedCid || uiState.cid,
+								sessionId: sessionId || uiState.sessionId,
+								startedAtMs: uiState.startedAtMs || Date.now(),
+							},
+							remote,
+						);
+						if (!postStreamBaseline && (remote.turnsCount > 0 || remote.latestRid)) {
+							postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
+						}
+						if (nextAnchor.sessionId) {
+							persistRunAnchor(nextAnchor);
+						}
+						emitRemoteBusy(true, false);
+						renderLiveUi(targetCtx);
+						scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
+						return;
+					}
+
+					verifiedFinished = true;
+				} else {
+					statusFailureKind = statusRes.failureKind;
+					statusErrorDetail = statusRes.error;
+				}
+			}
+
+			const localAssistantTexts = extractBranchLocalAssistantState(
+				targetCtx,
+				sessionId,
+				Boolean(nextAnchor.streamUnfinished),
+				lastUnfinishedStreamText,
+			);
+
+			const baseline = postStreamBaseline;
+			const remoteNewerKnown =
+				Boolean(
+					baseline &&
+						((latestStatusTurns > 0 && latestStatusTurns > baseline.turnsCount) ||
+							(latestStatusRid && latestStatusRid !== baseline.latestRid)),
+				) ||
+				Boolean(
+					nextAnchor.lastReconciledRid &&
+						latestStatusRid &&
+						latestStatusRid !== nextAnchor.lastReconciledRid &&
+						!(nextAnchor.reconciledRids ?? []).includes(latestStatusRid),
+				) ||
+				(typeof nextAnchor.lastRemoteTurns === "number" &&
+					latestStatusTurns > nextAnchor.lastRemoteTurns &&
+					latestStatusTurns > localAssistantTexts.length) ||
+				(statusOk && latestStatusTurns > localAssistantTexts.length) ||
+				(statusOk && localAssistantTexts.length === 0 && (latestStatusTurns > 0 || Boolean(latestStatusRid)));
+
+			if (statusFailureKind === "unreachable" || statusFailureKind === "auth") {
+				const warnReason: RecoveryReason = statusFailureKind === "auth" ? "auth-rejected" : "server-unreachable";
+				nextAnchor = emitRecoveryWarning(nextAnchor, {
+					reason: warnReason,
+					cid: resolvedCid || undefined,
+					requestId: nextAnchor.requestId,
+					latestRid: latestStatusRid || nextAnchor.lastReconciledRid,
+					detail: statusErrorDetail,
+					baseUrl,
+					verifiedFinished: false,
+					forceWarn: req.forceWarn,
+					ctx: targetCtx,
+				});
+				if (nextAnchor.sessionId) {
+					persistRunAnchor(nextAnchor);
+				}
+				settleRemoteIdle({ notifyIfNewTurn: false, emitSettledEvent: false });
+				return;
+			}
+
+			const anchorTag = nextAnchor.sessionId
+				? formatAnchor(
+						nextAnchor.sessionId,
+						nextAnchor.turn ?? 1,
+						nextAnchor.configFingerprint || configFingerprint(config, resetNonce),
+					)
+				: undefined;
+
+			let transcriptFailed = !resolvedCid;
+			let transcriptFailureKind: BackendFetchFailureKind | undefined;
+			let transcriptErrorDetail = "";
+			let transcriptCandidateReason: RecoveryReason | undefined;
+
+			if (resolvedCid) {
+				const txRes = await fetchChatTranscript(baseUrl, resolvedCid, {
+					tail: 20,
+					role: "assistant",
+					limit: 200,
+					apiKey,
+					signal,
+				});
+				if (isStale()) return;
+
+				if (txRes.ok) {
+					const tx = txRes.transcript;
+					const transcriptPlan = planTranscriptRecovery({
+						remoteTurns: tx.turns,
+						localAssistantTexts,
+						anchor: nextAnchor,
+						totalTurns: tx.totalTurns || latestStatusTurns,
+					});
+
+					if (transcriptPlan.kind === "recovered" && transcriptPlan.turns.length > 0) {
+						for (const turn of transcriptPlan.turns) {
+							try {
+								pi.sendMessage?.(
+									{
+										customType: RECOVERED_CUSTOM_TYPE,
+										content: turn.text,
+										display: true,
+										details: {
+											cid: resolvedCid || undefined,
+											sessionId: sessionId || undefined,
+											anchor: anchorTag,
+											source: "chat",
+											rid: turn.rid,
+											rcid: turn.rcid,
+											ordinal: turn.ordinal,
+											recoveredAt: Date.now(),
+										},
+									},
+									{ triggerTurn: false },
+								);
+							} catch {}
+						}
+
+						const allRids = [
+							...tx.turns.map((t) => t.rid).filter(Boolean),
+							...(latestStatusRid ? [latestStatusRid] : []),
+						];
+						const allHashes = [
+							...tx.turns
+								.map((t) => t.text)
+								.filter((t) => normalizeTextForHash(t).length > 0)
+								.map(hashText),
+							...transcriptPlan.turns.map((t) => hashText(t.text)),
+						];
+						nextAnchor = {
+							...nextAnchor,
+							cid: resolvedCid,
+							temporary: false,
+							streamUnfinished: false,
+							awaitingReconcile: false,
+							lastReconciledRid: transcriptPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
+							lastReconciledRcid: transcriptPlan.latestRcid || nextAnchor.lastReconciledRcid,
+							lastRemoteTurns: Math.max(
+								nextAnchor.lastRemoteTurns ?? 0,
+								transcriptPlan.remoteTurns ?? 0,
+								latestStatusTurns,
+							),
+							reconciledRids: appendBoundedUnique(nextAnchor.reconciledRids, allRids, MAX_RECONCILED_RIDS),
+							reconciledTextHashes: appendBoundedUnique(
+								nextAnchor.reconciledTextHashes,
+								allHashes,
+								MAX_RECONCILED_HASHES,
+							),
+						};
+						lastUnfinishedStreamText = "";
+						if (nextAnchor.sessionId) {
+							persistRunAnchor(nextAnchor);
+						}
+						settleRemoteIdle({
+							notifyIfNewTurn: wasRemoteRunning,
+							forceNotify: req.reason === "settle" && wasRemoteRunning,
+							latestTurnsCount: latestStatusTurns || transcriptPlan.remoteTurns,
+							latestRid: transcriptPlan.latestRid || latestStatusRid,
+							headline: statusHeadline,
+							emitSettledEvent: wasRemoteRunning || req.reason === "settle",
+						});
+						return;
+					}
+
+					const hasNewTranscriptRid = Boolean(
+						transcriptPlan.latestRid &&
+							transcriptPlan.latestRid !== nextAnchor.lastReconciledRid &&
+							!(nextAnchor.reconciledRids ?? []).includes(transcriptPlan.latestRid),
+					);
+					const statusRidMissing = Boolean(
+						latestStatusRid && remoteNewerKnown && !tx.turns.some((t) => t.rid === latestStatusRid),
+					);
+					const unfinishedWithoutNewRid = Boolean(nextAnchor.streamUnfinished && !hasNewTranscriptRid);
+					const emptyWithExpectedOutput =
+						tx.turns.length === 0 && (remoteNewerKnown || Boolean(nextAnchor.streamUnfinished));
+
+					if (!unfinishedWithoutNewRid && !emptyWithExpectedOutput && !statusRidMissing) {
+						const allRids = [
+							...tx.turns.map((t) => t.rid).filter(Boolean),
+							...(latestStatusRid ? [latestStatusRid] : []),
+						];
+						const allHashes = tx.turns
+							.map((t) => t.text)
+							.filter((t) => normalizeTextForHash(t).length > 0)
+							.map(hashText);
+						nextAnchor = {
+							...nextAnchor,
+							cid: resolvedCid,
+							streamUnfinished: false,
+							awaitingReconcile: false,
+							lastReconciledRid: transcriptPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
+							lastReconciledRcid: transcriptPlan.latestRcid || nextAnchor.lastReconciledRcid,
+							lastRemoteTurns: Math.max(
+								nextAnchor.lastRemoteTurns ?? 0,
+								transcriptPlan.remoteTurns ?? 0,
+								latestStatusTurns,
+							),
+							reconciledRids: appendBoundedUnique(nextAnchor.reconciledRids, allRids, MAX_RECONCILED_RIDS),
+							reconciledTextHashes: appendBoundedUnique(
+								nextAnchor.reconciledTextHashes,
+								allHashes,
+								MAX_RECONCILED_HASHES,
+							),
+						};
+						lastUnfinishedStreamText = "";
+						if (nextAnchor.sessionId) {
+							persistRunAnchor(nextAnchor);
+						}
+						settleRemoteIdle({
+							notifyIfNewTurn: wasRemoteRunning,
+							latestTurnsCount: latestStatusTurns,
+							latestRid: transcriptPlan.latestRid || latestStatusRid,
+							headline: statusHeadline,
+							emitSettledEvent: wasRemoteRunning,
+						});
+						return;
+					}
+
+					transcriptFailed = true;
+					transcriptCandidateReason = nextAnchor.temporary ? "temporary-chat" : "chat-empty";
+				} else {
+					transcriptFailed = true;
+					transcriptFailureKind = txRes.failureKind;
+					transcriptErrorDetail = txRes.error;
+					if (txRes.failureKind === "unreachable") {
+						transcriptCandidateReason = "server-unreachable";
+					} else if (txRes.failureKind === "auth") {
+						transcriptCandidateReason = "auth-rejected";
+					} else if (txRes.failureKind === "not-found") {
+						transcriptCandidateReason = nextAnchor.temporary ? "temporary-chat" : "chat-not-found";
+					} else {
+						transcriptCandidateReason = nextAnchor.temporary ? "temporary-chat" : "status-unavailable";
+					}
+				}
+			}
+
+			if (transcriptFailureKind === "unreachable" || transcriptFailureKind === "auth") {
+				const warnReason: RecoveryReason =
+					transcriptFailureKind === "auth" ? "auth-rejected" : "server-unreachable";
+				nextAnchor = emitRecoveryWarning(nextAnchor, {
+					reason: warnReason,
+					cid: resolvedCid || undefined,
+					requestId: nextAnchor.requestId,
+					latestRid: latestStatusRid || nextAnchor.lastReconciledRid,
+					detail: transcriptErrorDetail,
+					baseUrl,
+					verifiedFinished: false,
+					forceWarn: req.forceWarn,
+					ctx: targetCtx,
+				});
+				if (nextAnchor.sessionId) {
+					persistRunAnchor(nextAnchor);
+				}
+				settleRemoteIdle({ notifyIfNewTurn: false, emitSettledEvent: false });
+				return;
+			}
+
+			let trackedRequest: GeminiWebTrackedRequest | null = null;
+			let trackerFailureKind: BackendFetchFailureKind | undefined;
+			let trackerErrorDetail = "";
+
+			if (nextAnchor.requestId) {
+				const outRes = await fetchRequestOutput(baseUrl, nextAnchor.requestId, {
+					includeOutput: true,
+					apiKey,
+					signal,
+				});
+				if (isStale()) return;
+				if (outRes.ok) {
+					trackedRequest = outRes.request;
+				} else {
+					trackerFailureKind = outRes.failureKind;
+					trackerErrorDetail = outRes.error;
+				}
+			}
+
+			if (
+				!trackedRequest &&
+				(resolvedCid || sessionId) &&
+				trackerFailureKind !== "unreachable" &&
+				trackerFailureKind !== "auth"
+			) {
+				const resolvedRes = await resolveBackendRequest(
+					baseUrl,
+					{ cid: resolvedCid || undefined, sessionId: sessionId || undefined },
+					{ apiKey, signal },
+				);
+				if (isStale()) return;
+				if (resolvedRes.ok) {
+					const candidate = resolvedRes.request;
+					resolvedCid = candidate.cid || resolvedCid;
+					nextAnchor = {
+						...nextAnchor,
+						...(resolvedCid ? { cid: resolvedCid } : {}),
+						requestId: candidate.requestId || nextAnchor.requestId,
+						...(candidate.temporary ? { temporary: true } : {}),
+					};
+					if (isTrackedRequestActive(candidate)) {
+						trackedRequest = candidate;
+					} else {
+						const fullRes = await fetchRequestOutput(baseUrl, candidate.requestId, {
+							includeOutput: true,
+							apiKey,
+							signal,
+						});
+						if (isStale()) return;
+						if (fullRes.ok) {
+							trackedRequest = {
+								...fullRes.request,
+								text: fullRes.request.text || candidate.text,
+								thoughts: fullRes.request.thoughts || candidate.thoughts,
+							};
+						} else if (candidate.text) {
+							trackedRequest = candidate;
+						} else {
+							trackerFailureKind = fullRes.failureKind;
+							trackerErrorDetail = fullRes.error;
+						}
+					}
+				} else {
+					trackerFailureKind = resolvedRes.failureKind;
+					trackerErrorDetail = resolvedRes.error;
+				}
+			}
+
+			if (trackedRequest) {
+				resolvedCid = trackedRequest.cid || resolvedCid;
+				if (resolvedCid && resolvedCid !== nextAnchor.cid) {
+					nextAnchor = { ...nextAnchor, cid: resolvedCid };
+				}
+				if (trackedRequest.requestId && trackedRequest.requestId !== nextAnchor.requestId) {
+					nextAnchor = { ...nextAnchor, requestId: trackedRequest.requestId };
+				}
+				if (trackedRequest.temporary && !nextAnchor.temporary) {
+					nextAnchor = { ...nextAnchor, temporary: true };
+				}
+			}
+
+			const trackerPlan = planTrackerRecovery({
+				request: trackedRequest,
+				localAssistantTexts,
+				anchor: nextAnchor,
+				transcriptFailed,
+			});
+
+			if (trackerPlan.kind === "running") {
+				uiState = {
+					...uiState,
+					remoteRunning: true,
+					cid: resolvedCid || uiState.cid,
+					sessionId: sessionId || uiState.sessionId,
+					phase: trackedRequest?.phase || "working",
+					startedAtMs: uiState.startedAtMs || Date.now(),
+				};
+				if (nextAnchor.sessionId) {
+					persistRunAnchor(nextAnchor);
+				}
+				emitRemoteBusy(true, false);
+				renderLiveUi(targetCtx);
+				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
+				return;
+			}
+
+			if (trackerPlan.kind === "recovered" || trackerPlan.kind === "partial") {
+				for (const turn of trackerPlan.turns) {
+					try {
+						pi.sendMessage?.(
+							{
+								customType: RECOVERED_CUSTOM_TYPE,
+								content: turn.text,
+								display: true,
+								details: {
+									cid: resolvedCid || undefined,
+									sessionId: sessionId || undefined,
+									anchor: anchorTag,
+									source: "tracker",
+									rid: turn.rid,
+									rcid: turn.rcid,
+									ordinal: turn.ordinal,
+									recoveredAt: Date.now(),
+								},
+							},
+							{ triggerTurn: false },
+						);
+					} catch {}
+				}
+
+				const hashesToRecord = [trackedRequest?.text ?? "", ...trackerPlan.turns.map((t) => t.text)]
+					.filter((t) => normalizeTextForHash(t).length > 0)
+					.map(hashText);
+				const ridsToRecord = [trackerPlan.latestRid ?? "", latestStatusRid].filter(Boolean);
+
+				nextAnchor = {
+					...nextAnchor,
+					...(resolvedCid ? { cid: resolvedCid } : {}),
+					streamUnfinished: false,
+					awaitingReconcile: false,
+					lastReconciledRid: trackerPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
+					lastReconciledRcid: trackerPlan.latestRcid || nextAnchor.lastReconciledRcid,
+					lastRemoteTurns: Math.max(nextAnchor.lastRemoteTurns ?? 0, latestStatusTurns),
+					reconciledRids: appendBoundedUnique(nextAnchor.reconciledRids, ridsToRecord, MAX_RECONCILED_RIDS),
+					reconciledTextHashes: appendBoundedUnique(
+						nextAnchor.reconciledTextHashes,
+						hashesToRecord,
+						MAX_RECONCILED_HASHES,
+					),
+				};
+
+				if (trackerPlan.kind === "partial") {
+					nextAnchor = emitRecoveryWarning(nextAnchor, {
+						reason: "partial-tracker",
+						cid: resolvedCid || undefined,
+						requestId: nextAnchor.requestId,
+						latestRid: trackerPlan.latestRid || latestStatusRid,
+						baseUrl,
+						verifiedFinished: true,
+						forceWarn: req.forceWarn,
+						ctx: targetCtx,
+					});
+				}
+
+				lastUnfinishedStreamText = "";
+				if (nextAnchor.sessionId) {
+					persistRunAnchor(nextAnchor);
+				}
+				settleRemoteIdle({
+					notifyIfNewTurn: wasRemoteRunning,
+					forceNotify: req.reason === "settle" && wasRemoteRunning,
+					latestTurnsCount: latestStatusTurns,
+					latestRid: trackerPlan.latestRid || latestStatusRid,
+					headline: statusHeadline,
+					emitSettledEvent: wasRemoteRunning || req.reason === "settle",
+				});
+				return;
+			}
+
+			if (trackerPlan.kind === "none") {
+				const missingPostTrackerTurn = Boolean(
+					remoteNewerKnown && latestStatusRid && trackedRequest?.rid && trackedRequest.rid !== latestStatusRid,
+				);
+				if (!missingPostTrackerTurn) {
+					nextAnchor = {
+						...nextAnchor,
+						...(resolvedCid ? { cid: resolvedCid } : {}),
+						streamUnfinished: false,
+						awaitingReconcile: false,
+						lastReconciledRid: trackerPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
+						lastReconciledRcid: trackerPlan.latestRcid || nextAnchor.lastReconciledRcid,
+						lastRemoteTurns: Math.max(nextAnchor.lastRemoteTurns ?? 0, latestStatusTurns),
+						reconciledRids: appendBoundedUnique(
+							nextAnchor.reconciledRids,
+							[trackerPlan.latestRid ?? "", latestStatusRid].filter(Boolean),
+							MAX_RECONCILED_RIDS,
+						),
+					};
+					lastUnfinishedStreamText = "";
+					if (nextAnchor.sessionId) {
+						persistRunAnchor(nextAnchor);
+					}
+					settleRemoteIdle({
+						notifyIfNewTurn: wasRemoteRunning,
+						latestTurnsCount: latestStatusTurns,
+						latestRid: trackerPlan.latestRid || latestStatusRid,
+						headline: statusHeadline,
+						emitSettledEvent: wasRemoteRunning,
+					});
+					return;
+				}
+			}
+
+			const shouldWarnUnrecoverable =
+				!statusOk ||
+				remoteNewerKnown ||
+				Boolean(nextAnchor.streamUnfinished) ||
+				localAssistantTexts.length === 0 ||
+				Boolean(req.forceWarn);
+
+			if (!shouldWarnUnrecoverable) {
+				nextAnchor = {
+					...nextAnchor,
+					...(resolvedCid ? { cid: resolvedCid } : {}),
+					streamUnfinished: false,
+					awaitingReconcile: false,
+					...(latestStatusRid ? { lastReconciledRid: latestStatusRid } : {}),
+					...(latestStatusTurns > 0 ? { lastRemoteTurns: latestStatusTurns } : {}),
+				};
+				if (nextAnchor.sessionId) {
+					persistRunAnchor(nextAnchor);
+				}
+				settleRemoteIdle({
+					notifyIfNewTurn: wasRemoteRunning,
+					latestTurnsCount: latestStatusTurns,
+					latestRid: latestStatusRid,
+					headline: statusHeadline,
+					emitSettledEvent: wasRemoteRunning,
+				});
+				return;
+			}
+
+			let failureReason: RecoveryReason;
+			if (trackerFailureKind === "unreachable") {
+				failureReason = "server-unreachable";
+			} else if (trackerFailureKind === "auth") {
+				failureReason = "auth-rejected";
+			} else if (transcriptCandidateReason === "chat-empty") {
+				failureReason = "chat-empty";
+			} else if (nextAnchor.temporary || trackedRequest?.temporary) {
+				failureReason = "temporary-chat";
+			} else if (transcriptCandidateReason === "chat-not-found") {
+				failureReason = "chat-not-found";
+			} else if (trackedRequest && normalizeTextForHash(trackedRequest.text).length === 0) {
+				failureReason = "tracker-history-missing";
+			} else if (!statusOk && trackerFailureKind === "not-found") {
+				failureReason = "tracker-missing";
+			} else {
+				failureReason = transcriptCandidateReason ?? (!statusOk ? "status-unavailable" : "tracker-missing");
+			}
+
+			const detail = transcriptErrorDetail || trackerErrorDetail || statusErrorDetail || undefined;
+			nextAnchor = emitRecoveryWarning(nextAnchor, {
+				reason: failureReason,
+				cid: resolvedCid || undefined,
+				requestId: nextAnchor.requestId,
+				latestRid: latestStatusRid || nextAnchor.lastReconciledRid,
+				detail,
+				baseUrl,
+				verifiedFinished,
+				forceWarn: req.forceWarn,
+				ctx: targetCtx,
+			});
+			if (nextAnchor.sessionId) {
+				persistRunAnchor(nextAnchor);
+			}
+			settleRemoteIdle({
+				notifyIfNewTurn: verifiedFinished && wasRemoteRunning,
+				latestTurnsCount: latestStatusTurns,
+				latestRid: latestStatusRid,
+				headline: statusHeadline,
+				emitSettledEvent: verifiedFinished && wasRemoteRunning,
+			});
+		} finally {
+			if (reconcileAbort === controller) {
+				reconcileAbort = null;
+			}
+		}
+	};
+
+	const reconcileRemoteRun = (
+		ctx: ExtensionContext | undefined,
+		opts: {
+			reason: ReconcileTriggerReason;
+			forceWarn?: boolean;
+			preFetchedStatus?: FetchLiveStatusResult;
+			wasRemoteRunning?: boolean;
+		},
+	): Promise<void> => {
+		if (disposed || uiState.streamActive) {
+			return Promise.resolve();
+		}
+
+		const incoming: ReconcileRequest = {
+			ctx: ctx ?? latestCtx,
+			reason: opts.reason,
+			forceWarn: opts.forceWarn,
+			preFetchedStatus: opts.preFetchedStatus,
+			wasRemoteRunning: opts.wasRemoteRunning,
+		};
+
+		if (reconcileInFlight) {
+			queuedReconcile = {
+				ctx: incoming.ctx ?? queuedReconcile?.ctx,
+				reason: incoming.reason === "manual" || queuedReconcile?.reason === "manual" ? "manual" : incoming.reason,
+				forceWarn: Boolean(incoming.forceWarn || queuedReconcile?.forceWarn),
+				preFetchedStatus: incoming.preFetchedStatus,
+				wasRemoteRunning: Boolean(incoming.wasRemoteRunning || queuedReconcile?.wasRemoteRunning),
+			};
+			return reconcileLoopPromise ?? Promise.resolve();
+		}
+
+		reconcileInFlight = true;
+		const startGen = branchGen;
+		const loop = (async () => {
+			let current: ReconcileRequest | null = incoming;
+			try {
+				while (current && !disposed && !uiState.streamActive && startGen === branchGen) {
+					const pass = current;
+					current = null;
+					await executeReconcilePass(pass);
+					if (queuedReconcile && !disposed && !uiState.streamActive && startGen === branchGen) {
+						current = queuedReconcile;
+						queuedReconcile = null;
+					} else {
+						queuedReconcile = null;
+					}
+				}
+			} finally {
+				reconcileInFlight = false;
+				reconcileLoopPromise = null;
+			}
+		})();
+		reconcileLoopPromise = loop;
+		return loop;
 	};
 
 	const pollStatusOnce = async ({
@@ -286,9 +1368,14 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		queryOverride?: { cid?: string; sessionId?: string };
 	} = {}) => {
 		if (disposed || pollInFlight) return;
-		const queryCid = queryOverride?.cid ?? uiState.cid;
-		const querySessionId = queryOverride?.sessionId ?? uiState.sessionId;
-		if (!queryCid && !querySessionId) return;
+		const queryCid = queryOverride?.cid ?? (uiState.cid || activeAnchor?.cid || "");
+		const querySessionId = queryOverride?.sessionId ?? (uiState.sessionId || activeAnchor?.sessionId || "");
+		if (!queryCid && !querySessionId) {
+			if (!uiState.streamActive && activeAnchor?.requestId && activeAnchor.streamUnfinished) {
+				await reconcileRemoteRun(latestCtx, { reason: "settle" });
+			}
+			return;
+		}
 
 		const myGen = pollGen;
 		const controller = new AbortController();
@@ -321,13 +1408,27 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				pollError: res.error,
 			};
 			if (!uiState.streamActive && !uiState.remoteRunning) {
-				stopAllPolling();
+				if (!uiState.manualWatch && activeAnchor && !activeAnchor.aborted && activeAnchor.streamUnfinished) {
+					stopStatusPolling();
+					await reconcileRemoteRun(latestCtx, { reason: "settle", preFetchedStatus: res });
+					return;
+				}
+				stopStatusPolling();
 				renderLiveUi(latestCtx);
 				emitRemoteBusy(false);
 				return;
 			}
 			if (!uiState.streamActive && uiState.remoteRunning && nextErrCount >= MAX_POST_STREAM_ERRORS) {
-				settleRemoteIdle({ notifyIfNewTurn: false });
+				if (!uiState.manualWatch && activeAnchor && !activeAnchor.aborted) {
+					stopStatusPolling();
+					await reconcileRemoteRun(latestCtx, {
+						reason: "settle",
+						preFetchedStatus: res,
+						wasRemoteRunning: true,
+					});
+					return;
+				}
+				settleRemoteIdle({ notifyIfNewTurn: false, emitSettledEvent: false });
 				return;
 			}
 			renderLiveUi(latestCtx);
@@ -341,6 +1442,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		const wasRemoteRunning = uiState.remoteRunning;
 		uiState = applyRemoteStatus(uiState, remote);
 
+		if (!uiState.manualWatch && activeAnchor && remote.cid && remote.cid !== activeAnchor.cid) {
+			persistRunAnchor({ ...activeAnchor, cid: remote.cid });
+		}
+
 		if (remote.running) {
 			if (!uiState.streamActive && !postStreamBaseline) {
 				postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
@@ -350,7 +1455,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			}
 			renderLiveUi(latestCtx);
 			if (scheduleFollowUp) {
-				scheduleNextPoll(pollIntervalMs);
+				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
 			}
 			return;
 		}
@@ -358,12 +1463,12 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		if (uiState.streamActive) {
 			renderLiveUi(latestCtx);
 			if (scheduleFollowUp) {
-				scheduleNextPoll(pollIntervalMs);
+				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
 			}
 			return;
 		}
 
-		if (wasRemoteRunning || uiState.manualWatch) {
+		if (uiState.manualWatch) {
 			settleRemoteIdle({
 				notifyIfNewTurn: wasRemoteRunning,
 				latestTurnsCount: remote.turnsCount,
@@ -373,7 +1478,27 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			return;
 		}
 
-		stopAllPolling();
+		if (activeAnchor && !activeAnchor.aborted && (wasRemoteRunning || activeAnchor.awaitingReconcile)) {
+			stopStatusPolling();
+			await reconcileRemoteRun(latestCtx, {
+				reason: "settle",
+				preFetchedStatus: res,
+				wasRemoteRunning,
+			});
+			return;
+		}
+
+		if (wasRemoteRunning) {
+			settleRemoteIdle({
+				notifyIfNewTurn: true,
+				latestTurnsCount: remote.turnsCount,
+				latestRid: remote.latestRid,
+				headline: remote.headline,
+			});
+			return;
+		}
+
+		stopStatusPolling();
 		uiState = {
 			...createIdleUiState(),
 			cid: remote.cid || uiState.cid,
@@ -383,8 +1508,41 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		emitRemoteBusy(false);
 	};
 
+	const handleRequestMeta = (meta: RequestMetaInfo) => {
+		if (disposed) return;
+		const prevCid = uiState.cid;
+		const nextCid = meta.cid || uiState.cid;
+		if (nextCid !== uiState.cid) {
+			uiState = {
+				...uiState,
+				cid: nextCid,
+			};
+			renderLiveUi(latestCtx);
+		}
+		if (activeAnchor && (!meta.sessionId || meta.sessionId === activeAnchor.sessionId)) {
+			persistRunAnchor({
+				...activeAnchor,
+				...(meta.cid ? { cid: meta.cid } : {}),
+				...(meta.requestId ? { requestId: meta.requestId } : {}),
+			});
+		}
+		if (!prevCid && nextCid && !parkedInMux && !pollInFlight) {
+			clearPollTimer();
+			void pollStatusOnce({ scheduleFollowUp: true });
+		}
+	};
+
 	const handleStatusComment = (comment: StreamStatusComment) => {
 		if (disposed) return;
+		if (activeAnchor && (comment.cid || comment.requestId)) {
+			if (!comment.sessionId || comment.sessionId === activeAnchor.sessionId) {
+				persistRunAnchor({
+					...activeAnchor,
+					...(comment.cid ? { cid: comment.cid } : {}),
+					...(comment.requestId ? { requestId: comment.requestId } : {}),
+				});
+			}
+		}
 		const prevCid = uiState.cid;
 		const nextCid = comment.cid || uiState.cid;
 		const nextPhase =
@@ -409,22 +1567,49 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	const streamHandler = createTasksStreamHandler({
 		getConfig: () => config,
 		getFingerprint: () => configFingerprint(config, resetNonce),
-		onTurnStart: ({ sessionId, baseUrl, apiKey }) => {
+		onTurnStart: ({ sessionId, turn, configFingerprint: turnFp, baseUrl, apiKey }) => {
 			if (disposed) return;
+			branchGen += 1;
+			queuedReconcile = null;
 			stopAllPolling();
 			postStreamBaseline = null;
+			lastUnfinishedStreamText = "";
 			activeBaseUrl = baseUrl;
 			activeApiKey = apiKey;
+
+			const baseAnchor: GeminiWebRunAnchor =
+				activeAnchor && activeAnchor.sessionId === sessionId
+					? {
+							...activeAnchor,
+							requestId: undefined,
+						}
+					: {
+							version: 1,
+							sessionId,
+							updatedAt: Date.now(),
+						};
+
+			persistRunAnchor({
+				...baseAnchor,
+				turn,
+				configFingerprint: turnFp,
+				aborted: false,
+				streamUnfinished: true,
+				awaitingReconcile: true,
+			});
+
 			uiState = {
 				...createIdleUiState(),
 				streamActive: true,
+				cid: baseAnchor.cid ?? "",
 				sessionId,
 				phase: "connecting",
 				startedAtMs: Date.now(),
 			};
 			renderLiveUi(latestCtx);
-			scheduleNextPoll(firstPollDelayMs);
+			scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : firstPollDelayMs);
 		},
+		onRequestMeta: handleRequestMeta,
 		onStatusComment: handleStatusComment,
 		onThinkingDelta: (delta) => {
 			if (disposed) return;
@@ -449,15 +1634,26 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			};
 			renderLiveUi(latestCtx);
 		},
-		onTurnEnd: ({ outcome }) => {
+		onTurnEnd: ({ sessionId, outcome, streamedText }) => {
 			if (disposed) return;
 			uiState = {
 				...uiState,
 				streamActive: false,
 			};
+
 			if (outcome === "aborted") {
+				lastUnfinishedStreamText = "";
 				postStreamBaseline = null;
 				stopAllPolling();
+				if (activeAnchor && activeAnchor.sessionId === sessionId) {
+					persistRunAnchor({
+						...activeAnchor,
+						...(uiState.cid ? { cid: uiState.cid } : {}),
+						aborted: true,
+						streamUnfinished: false,
+						awaitingReconcile: false,
+					});
+				}
 				uiState = {
 					...createIdleUiState(),
 					cid: uiState.cid,
@@ -467,23 +1663,82 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				emitRemoteBusy(false);
 				return;
 			}
-			if (outcome === "error" && !uiState.cid) {
-				postStreamBaseline = null;
+
+			const knownCid = uiState.cid || activeAnchor?.cid || "";
+			const knownReqId = activeAnchor?.requestId || "";
+
+			if (outcome === "error") {
+				if (!knownCid && !knownReqId) {
+					lastUnfinishedStreamText = "";
+					postStreamBaseline = null;
+					stopAllPolling();
+					if (activeAnchor && activeAnchor.sessionId === sessionId) {
+						persistRunAnchor({
+							...activeAnchor,
+							streamUnfinished: false,
+							awaitingReconcile: false,
+						});
+					}
+					uiState = {
+						...createIdleUiState(),
+						sessionId: uiState.sessionId,
+					};
+					renderLiveUi(latestCtx);
+					emitRemoteBusy(false);
+					return;
+				}
+
+				lastUnfinishedStreamText = streamedText;
+				if (activeAnchor && activeAnchor.sessionId === sessionId) {
+					persistRunAnchor({
+						...activeAnchor,
+						...(knownCid ? { cid: knownCid } : {}),
+						streamUnfinished: true,
+						awaitingReconcile: true,
+					});
+				}
+				postStreamBaseline =
+					uiState.turnsCount > 0 || uiState.latestRid
+						? { turnsCount: uiState.turnsCount, latestRid: uiState.latestRid }
+						: null;
+				renderLiveUi(latestCtx);
+				clearPollTimer();
+				abortInFlight();
+				pollGen += 1;
+				if (knownCid || uiState.sessionId) {
+					void pollStatusOnce({ scheduleFollowUp: true });
+				} else {
+					void reconcileRemoteRun(latestCtx, { reason: "settle" });
+				}
+				return;
+			}
+
+			lastUnfinishedStreamText = "";
+			if (activeAnchor && activeAnchor.sessionId === sessionId) {
+				const nextHashes =
+					normalizeTextForHash(streamedText).length > 0
+						? appendBoundedUnique(
+								activeAnchor.reconciledTextHashes,
+								[hashText(streamedText)],
+								MAX_RECONCILED_HASHES,
+							)
+						: activeAnchor.reconciledTextHashes;
+				persistRunAnchor({
+					...activeAnchor,
+					...(knownCid ? { cid: knownCid } : {}),
+					reconciledTextHashes: nextHashes,
+					streamUnfinished: false,
+					awaitingReconcile: true,
+				});
+			}
+
+			if (!knownCid && !uiState.sessionId && !knownReqId) {
 				stopAllPolling();
-				uiState = {
-					...createIdleUiState(),
-					sessionId: uiState.sessionId,
-				};
 				renderLiveUi(latestCtx);
 				emitRemoteBusy(false);
 				return;
 			}
-			if (!uiState.cid && !uiState.sessionId) {
-				stopAllPolling();
-				renderLiveUi(latestCtx);
-				emitRemoteBusy(false);
-				return;
-			}
+
 			postStreamBaseline =
 				uiState.turnsCount > 0 || uiState.latestRid
 					? { turnsCount: uiState.turnsCount, latestRid: uiState.latestRid }
@@ -549,16 +1804,42 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		return Boolean(config.serverUrl.trim() || process.env.GEMINI_SERVER_URL?.trim());
 	};
 
-	const probeBranchSessionStatus = (ctx: ExtensionContext | undefined) => {
-		if (disposed || process.env.PI_OFFLINE === "1" || !selected(ctx)) return;
-		const anchorSessionId = findLatestSessionId(ctx);
-		if (!anchorSessionId) return;
+	const syncBranchAnchorAndReconcile = (ctx: ExtensionContext | undefined, reason: "session-start" | "tree") => {
+		if (disposed) return;
+		const restored = restoreBranchAnchor(ctx);
+		if (!restored.anchor) {
+			activeAnchor = null;
+			lastPersistedAnchor = null;
+			return;
+		}
+
+		if (
+			reason === "session-start" &&
+			activeAnchor &&
+			activeAnchor.sessionId === restored.anchor.sessionId &&
+			activeAnchor.updatedAt > restored.anchor.updatedAt
+		) {
+			// Keep newer in-memory anchor state when a mock runtime did not append entries into getBranch()
+		} else {
+			activeAnchor = restored.anchor;
+			lastPersistedAnchor = restored.persisted;
+		}
+
+		if (activeAnchor.aborted) {
+			return;
+		}
+
+		if (!restored.persisted && process.env.PI_OFFLINE === "1" && !isExplicitlyConfigured()) {
+			return;
+		}
+
 		uiState = {
 			...createIdleUiState(),
-			sessionId: anchorSessionId,
+			cid: activeAnchor.cid ?? "",
+			sessionId: activeAnchor.sessionId,
 			startedAtMs: Date.now(),
 		};
-		void pollStatusOnce({ scheduleFollowUp: true, queryOverride: { sessionId: anchorSessionId } });
+		void reconcileRemoteRun(ctx, { reason });
 	};
 
 	const ensureMuxParkedSub = () => {
@@ -573,24 +1854,158 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					clearPollTimer();
 					clearElapsedTimer();
 					abortInFlight();
-				} else if (!disposed && (uiState.streamActive || uiState.remoteRunning)) {
+					if (
+						!disposed &&
+						(uiState.streamActive ||
+							uiState.remoteRunning ||
+							Boolean(activeAnchor && !activeAnchor.aborted && activeAnchor.awaitingReconcile))
+					) {
+						scheduleNextPoll(parkedPollIntervalMs);
+					}
+				} else if (!disposed) {
 					syncElapsedTimer();
-					void pollStatusOnce({ scheduleFollowUp: true });
+					renderLiveUi(latestCtx);
+					if (uiState.streamActive) {
+						scheduleNextPoll(pollIntervalMs);
+					} else if (uiState.manualWatch && uiState.remoteRunning) {
+						clearPollTimer();
+						void pollStatusOnce({ scheduleFollowUp: true });
+					} else if (activeAnchor && !activeAnchor.aborted) {
+						clearPollTimer();
+						void reconcileRemoteRun(latestCtx, {
+							reason: "unpark",
+							wasRemoteRunning: uiState.remoteRunning,
+						});
+					} else if (uiState.remoteRunning) {
+						clearPollTimer();
+						void pollStatusOnce({ scheduleFollowUp: true });
+					}
 				}
 			}) ?? null;
 	};
+
+	pi.registerMessageRenderer?.(RECOVERED_CUSTOM_TYPE, (message, _options, theme) => {
+		const details =
+			message.details && typeof message.details === "object" && !Array.isArray(message.details)
+				? (message.details as Record<string, unknown>)
+				: {};
+		const fromTracker = details.source === "tracker";
+		const label = fromTracker ? "Gemini Web recovered output (local tracker — partial)" : "Gemini Web recovered turn";
+		const cidPart = typeof details.cid === "string" && details.cid.trim() ? ` · ${details.cid.trim()}` : "";
+		const header = `${theme.fg("customMessageLabel", theme.bold(label))}${cidPart ? theme.fg("dim", cidPart) : ""}`;
+		const body = extractContentText(message.content);
+
+		const container = new Container();
+		const box = new Box(1, 0, (line) => theme.bg("customMessageBg", line));
+		box.addChild(new Text(header, 0, 0));
+		if (body) {
+			box.addChild(new Text(theme.fg("customMessageText", body), 0, 0));
+		}
+		container.addChild(box);
+		return container;
+	});
+
+	pi.registerEntryRenderer?.(RECOVERY_WARNING_CUSTOM_TYPE, (entry, _options, theme) => {
+		const data =
+			entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)
+				? (entry.data as Record<string, unknown>)
+				: {};
+		const messageText =
+			typeof data.message === "string" && data.message.trim()
+				? data.message.trim()
+				: formatRecoveryWarning({
+						reason:
+							typeof data.reason === "string" && data.reason
+								? (data.reason as RecoveryReason)
+								: "status-unavailable",
+						cid: typeof data.cid === "string" ? data.cid : undefined,
+						detail: typeof data.detail === "string" ? data.detail : undefined,
+						verifiedFinished: false,
+					});
+		const header = theme.fg("warning", theme.bold("! Gemini Web recovery warning"));
+		const container = new Container();
+		const box = new Box(1, 0);
+		box.addChild(new Text(header, 0, 0));
+		box.addChild(new Text(theme.fg("muted", messageText), 0, 0));
+		container.addChild(box);
+		return container;
+	});
 
 	ensureFooterSlot();
 	ensureMuxParkedSub();
 	publishProvider();
 
+	pi.on("context", (event, ctx) => {
+		if (!selected(ctx) || !Array.isArray(event.messages)) return undefined;
+		let changed = false;
+		let runningParsed = activeAnchor?.sessionId
+			? {
+					sessionId: activeAnchor.sessionId,
+					turn: activeAnchor.turn ?? 1,
+					configFingerprint: activeAnchor.configFingerprint || configFingerprint(config, resetNonce),
+				}
+			: undefined;
+		const projected = event.messages.map((msg) => {
+			const asLike = msg as unknown as TranscriptMessageLike;
+			if (asLike?.role === "assistant" && asLike.provider === PROVIDER) {
+				const parsed = parseAnchor(asLike.responseId);
+				if (parsed) runningParsed = parsed;
+				return msg;
+			}
+			if (!isRecoveredGeminiWebMessage(asLike)) {
+				return msg;
+			}
+			changed = true;
+			const rawRec = msg as unknown as {
+				content?: unknown;
+				details?: unknown;
+				timestamp?: unknown;
+			};
+			const det =
+				rawRec.details && typeof rawRec.details === "object" && !Array.isArray(rawRec.details)
+					? (rawRec.details as Record<string, unknown>)
+					: undefined;
+			const explicitAnchor = typeof det?.anchor === "string" && det.anchor.trim() ? det.anchor.trim() : undefined;
+			const detSid = typeof det?.sessionId === "string" && det.sessionId.trim() ? det.sessionId.trim() : undefined;
+			const fallbackSid = detSid || runningParsed?.sessionId;
+			const anchor =
+				explicitAnchor ||
+				(fallbackSid
+					? formatAnchor(
+							fallbackSid,
+							runningParsed?.sessionId === fallbackSid ? runningParsed.turn : 1,
+							runningParsed?.configFingerprint || configFingerprint(config, resetNonce),
+						)
+					: undefined);
+			const parsedNext = parseAnchor(anchor);
+			if (parsedNext) runningParsed = parsedNext;
+			const text = extractContentText(rawRec.content);
+			const assistantMsg: AssistantMessage = {
+				role: "assistant",
+				api: ctx.model?.api ?? "gemini-web-tasks",
+				provider: PROVIDER,
+				model: ctx.model?.id ?? "auto:tasks",
+				timestamp: typeof rawRec.timestamp === "number" ? rawRec.timestamp : Date.now(),
+				content: [{ type: "text", text }],
+				usage: noUsage(),
+				stopReason: "stop",
+				...(anchor ? { responseId: anchor } : {}),
+			};
+			return assistantMsg;
+		});
+		return changed ? { messages: projected } : undefined;
+	});
+
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
 		latestCtx = ctx;
+		branchGen += 1;
+		queuedReconcile = null;
 		ensureFooterSlot();
 		ensureMuxParkedSub();
 		stopAllPolling();
 		postStreamBaseline = null;
+		lastUnfinishedStreamText = "";
 		uiState = createIdleUiState();
 		emitRemoteBusy(false);
 		renderLiveUi(ctx);
@@ -598,23 +2013,26 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		if (process.env.PI_OFFLINE !== "1" && (selected(ctx) || isExplicitlyConfigured())) {
 			void refreshCatalog(ctx).catch(() => {});
 		}
-		probeBranchSessionStatus(ctx);
+		syncBranchAnchorAndReconcile(ctx, "session-start");
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		latestCtx = ctx;
+		branchGen += 1;
+		queuedReconcile = null;
 		stopAllPolling();
 		postStreamBaseline = null;
+		lastUnfinishedStreamText = "";
 		uiState = createIdleUiState();
 		emitRemoteBusy(false);
 		renderLiveUi(ctx);
-		probeBranchSessionStatus(ctx);
+		syncBranchAnchorAndReconcile(ctx, "tree");
 	});
 
 	pi.on("model_select", (_event, ctx) => {
 		latestCtx = ctx;
 		if (!selected(ctx) && !uiState.remoteRunning) {
-			stopAllPolling();
+			stopStatusPolling();
 		}
 		renderLiveUi(ctx);
 		updateStatus(ctx);
@@ -622,8 +2040,13 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		disposed = true;
+		branchGen += 1;
+		queuedReconcile = null;
 		stopAllPolling();
 		postStreamBaseline = null;
+		activeAnchor = null;
+		lastPersistedAnchor = null;
+		lastUnfinishedStreamText = "";
 		uiState = createIdleUiState();
 		emitRemoteBusy(false);
 		const targetCtx = ctx ?? latestCtx;
@@ -648,7 +2071,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	pi.on("session_before_compact", (event, ctx) => {
 		if (!selected(ctx)) return undefined;
 		if (event.reason === "manual") {
-			ctx.ui.notify("Gemini Web owns conversation memory, so Pi compaction is skipped.", "info");
+			notifyUi(ctx, "Gemini Web owns conversation memory, so Pi compaction is skipped.", "info");
 		}
 		return { cancel: true };
 	});
@@ -665,7 +2088,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				uiState = createIdleUiState();
 				renderLiveUi(ctx);
 				emitRemoteBusy(false);
-				ctx.ui.notify("Stopped Gemini Web status watch.", "info");
+				notifyUi(ctx, "Stopped Gemini Web status watch.", "info");
 				return;
 			}
 
@@ -673,17 +2096,31 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			try {
 				baseUrl = resolveServerUrl(config);
 			} catch (err) {
-				ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+				notifyUi(ctx, err instanceof Error ? err.message : String(err), "warning");
 				return;
 			}
 			const apiKey = await resolveProviderApiKey(ctx);
 			activeBaseUrl = baseUrl;
 			activeApiKey = apiKey;
 
-			const queryCid = rawArg || uiState.cid;
-			const querySessionId = rawArg ? "" : uiState.sessionId || findLatestSessionId(ctx);
-			if (!queryCid && !querySessionId) {
-				ctx.ui.notify("No active Gemini Web session or chat ID found.", "info");
+			if (!activeAnchor) {
+				const restored = restoreBranchAnchor(ctx);
+				activeAnchor = restored.anchor;
+				lastPersistedAnchor = restored.persisted;
+			}
+
+			const isForeignArg = Boolean(rawArg && rawArg !== activeAnchor?.cid);
+			const queryCid = rawArg || activeAnchor?.cid || uiState.cid;
+			const querySessionId = rawArg ? "" : activeAnchor?.sessionId || uiState.sessionId || findLatestSessionId(ctx);
+			const hasRequestHandle = !rawArg && Boolean(activeAnchor?.requestId);
+
+			if (!queryCid && !querySessionId && !hasRequestHandle) {
+				notifyUi(ctx, "No active Gemini Web session or chat ID found.", "info");
+				return;
+			}
+
+			if (!queryCid && !querySessionId && hasRequestHandle) {
+				await reconcileRemoteRun(ctx, { reason: "manual", forceWarn: true });
 				return;
 			}
 
@@ -692,21 +2129,39 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
 				{ apiKey },
 			);
+
 			if (!res.ok) {
-				ctx.ui.notify(`Gemini Web status check failed: ${res.error}`, "warning");
+				if (!isForeignArg && activeAnchor && !uiState.streamActive) {
+					await reconcileRemoteRun(ctx, {
+						reason: "manual",
+						forceWarn: true,
+						preFetchedStatus: res,
+					});
+					return;
+				}
+				notifyUi(ctx, `Gemini Web status check failed: ${res.error}`, "warning");
 				return;
 			}
 
 			const remote = res.status;
-			ctx.ui.notify(formatStatusNotification(remote), "info");
+			const matchesBranchCid = Boolean(
+				!rawArg || (activeAnchor?.cid && (rawArg === activeAnchor.cid || remote.cid === activeAnchor.cid)),
+			);
+			const foreignWatch = Boolean(rawArg && !matchesBranchCid);
+
+			notifyUi(ctx, formatStatusNotification(remote), "info");
+
 			if (remote.running) {
-				stopAllPolling();
+				stopStatusPolling();
+				if (!foreignWatch && activeAnchor && remote.cid && remote.cid !== activeAnchor.cid) {
+					persistRunAnchor({ ...activeAnchor, cid: remote.cid });
+				}
 				uiState = applyRemoteStatus(
 					{
 						...createIdleUiState(),
-						manualWatch: Boolean(rawArg),
+						manualWatch: foreignWatch,
 						cid: remote.cid || queryCid,
-						sessionId: querySessionId,
+						sessionId: foreignWatch ? "" : querySessionId,
 						startedAtMs: uiState.startedAtMs || Date.now(),
 					},
 					remote,
@@ -714,14 +2169,32 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
 				emitRemoteBusy(true);
 				renderLiveUi(ctx);
-				scheduleNextPoll(pollIntervalMs);
-			} else if (!uiState.streamActive) {
+				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
+				return;
+			}
+
+			if (uiState.streamActive) {
+				return;
+			}
+
+			if (foreignWatch) {
 				postStreamBaseline = null;
-				stopAllPolling();
-				uiState = { ...createIdleUiState(), cid: remote.cid || queryCid, sessionId: querySessionId };
+				stopStatusPolling();
+				uiState = {
+					...createIdleUiState(),
+					cid: activeAnchor?.cid ?? "",
+					sessionId: activeAnchor?.sessionId ?? "",
+				};
 				renderLiveUi(ctx);
 				emitRemoteBusy(false);
+				return;
 			}
+
+			await reconcileRemoteRun(ctx, {
+				reason: "manual",
+				forceWarn: true,
+				preFetchedStatus: res,
+			});
 		},
 	});
 

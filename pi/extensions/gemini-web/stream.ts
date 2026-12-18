@@ -18,6 +18,12 @@ export interface StreamStatusComment {
 	account?: number;
 }
 
+export interface RequestMetaInfo {
+	requestId?: string;
+	cid?: string;
+	sessionId?: string;
+}
+
 export interface StreamTasksRequest {
 	baseUrl: string;
 	modelId: string;
@@ -32,6 +38,7 @@ export interface StreamTasksRequest {
 	onPayload?: (payload: Record<string, unknown>) => unknown | Promise<unknown>;
 	onResponse?: (response: { status: number; headers: Record<string, string> }) => unknown | Promise<unknown>;
 	onStreamEvent?: (data: unknown) => unknown | Promise<unknown>;
+	onRequestMeta?: (meta: RequestMetaInfo) => void;
 	onStatusComment?: (comment: StreamStatusComment) => void;
 }
 
@@ -50,6 +57,7 @@ function buildRequestHeaders(
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		Accept: "text/event-stream",
+		"X-Detach-On-Disconnect": "1",
 	};
 	const trimmedKey = apiKey?.trim();
 	if (trimmedKey && trimmedKey !== "unused") {
@@ -68,6 +76,18 @@ function buildRequestHeaders(
 		}
 	}
 	return headers;
+}
+
+function extractResponseMeta(headers: Headers): RequestMetaInfo | undefined {
+	const requestId = headers.get("x-request-id")?.trim() || headers.get("x-active-request-id")?.trim() || undefined;
+	const cid = headers.get("x-active-cid")?.trim() || headers.get("x-cid")?.trim() || undefined;
+	const sessionId = headers.get("x-session-id")?.trim() || undefined;
+	if (!requestId && !cid && !sessionId) return undefined;
+	return {
+		...(requestId ? { requestId } : {}),
+		...(cid ? { cid } : {}),
+		...(sessionId ? { sessionId } : {}),
+	};
 }
 
 function extractDetail(bodyText: string): string {
@@ -230,6 +250,13 @@ export async function streamGeminiWebTasks(req: StreamTasksRequest, sink: Stream
 			signal: combinedSignal,
 		});
 
+		const responseMeta = extractResponseMeta(res.headers);
+		if (responseMeta) {
+			try {
+				req.onRequestMeta?.(responseMeta);
+			} catch {}
+		}
+
 		const responseHeaders = headersToRecord(res.headers);
 		if (!res.ok) {
 			const bodyText = await res.text().catch(() => "");
@@ -265,6 +292,18 @@ export async function streamGeminiWebTasks(req: StreamTasksRequest, sink: Stream
 				}
 				const statusComment = parseSseStatusComment(line);
 				if (statusComment) {
+					if (
+						(statusComment.kind === "stream-open" || statusComment.kind === "status") &&
+						(statusComment.requestId || statusComment.cid || statusComment.sessionId)
+					) {
+						try {
+							req.onRequestMeta?.({
+								...(statusComment.requestId ? { requestId: statusComment.requestId } : {}),
+								...(statusComment.cid ? { cid: statusComment.cid } : {}),
+								...(statusComment.sessionId ? { sessionId: statusComment.sessionId } : {}),
+							});
+						} catch {}
+					}
 					try {
 						req.onStatusComment?.(statusComment);
 					} catch {}

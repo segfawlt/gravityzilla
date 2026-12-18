@@ -3,6 +3,8 @@ import { PROVIDER } from "./models.ts";
 
 const TOOL_RESULT_LIMIT = 600;
 
+export const RECOVERED_CUSTOM_TYPE = "gemini-web:recovered";
+
 export interface ParsedAnchor {
 	sessionId: string;
 	turn: number;
@@ -19,6 +21,8 @@ export interface TranscriptMessageLike {
 	provider?: string;
 	responseId?: string;
 	stopReason?: string;
+	customType?: string;
+	details?: unknown;
 	content?: unknown;
 	toolName?: string;
 	summary?: string;
@@ -58,6 +62,31 @@ export function parseAnchor(raw: string | undefined): ParsedAnchor | undefined {
 	const turn = Number(turnStr);
 	if (!sessionId || !Number.isInteger(turn) || turn < 1) return undefined;
 	return { sessionId, turn, configFingerprint: fingerprint };
+}
+
+export function isRecoveredGeminiWebMessage(message: TranscriptMessageLike | null | undefined): boolean {
+	return Boolean(message && message.role === "custom" && message.customType === RECOVERED_CUSTOM_TYPE);
+}
+
+function extractRecoveredDetailsRecord(message: TranscriptMessageLike): Record<string, unknown> | undefined {
+	if (!isRecoveredGeminiWebMessage(message)) return undefined;
+	if (!message.details || typeof message.details !== "object" || Array.isArray(message.details)) {
+		return undefined;
+	}
+	return message.details as Record<string, unknown>;
+}
+
+function extractRecoveredSessionId(message: TranscriptMessageLike): string | undefined {
+	const rec = extractRecoveredDetailsRecord(message);
+	if (!rec) return undefined;
+	if (typeof rec.anchor === "string") {
+		const parsed = parseAnchor(rec.anchor);
+		if (parsed?.sessionId) return parsed.sessionId;
+	}
+	if (typeof rec.sessionId === "string" && rec.sessionId.trim()) {
+		return rec.sessionId.trim();
+	}
+	return undefined;
 }
 
 function defaultMintId(piSessionId?: string): string {
@@ -123,7 +152,11 @@ function toOpenAIMessage(message: TranscriptMessageLike): OpenAIChatMessage | un
 		}
 		case "custom": {
 			const text = extractTextParts(message.content);
-			return text ? { role: "user", content: text } : undefined;
+			if (!text) return undefined;
+			if (isRecoveredGeminiWebMessage(message)) {
+				return { role: "assistant", content: text };
+			}
+			return { role: "user", content: text };
 		}
 		default:
 			return undefined;
@@ -135,10 +168,20 @@ function findLatestAnchor(
 ): { index: number; anchor: ParsedAnchor } | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (message?.role !== "assistant" || message.provider !== PROVIDER) continue;
-		const parsed = parseAnchor(message.responseId);
-		if (parsed) {
-			return { index, anchor: parsed };
+		if (!message) continue;
+		if (message.role === "assistant" && message.provider === PROVIDER) {
+			const parsed = parseAnchor(message.responseId);
+			if (parsed) {
+				return { index, anchor: parsed };
+			}
+			continue;
+		}
+		const rec = extractRecoveredDetailsRecord(message);
+		if (rec && typeof rec.anchor === "string") {
+			const parsed = parseAnchor(rec.anchor);
+			if (parsed) {
+				return { index, anchor: parsed };
+			}
 		}
 	}
 	return undefined;
@@ -154,8 +197,23 @@ export function planTasksTurn(input: PlanTasksTurnInput): PlannedTasksTurn {
 
 	if (latest && latest.anchor.configFingerprint === configFingerprint) {
 		const tail = messages.slice(latest.index + 1).filter((m) => m.role !== "system");
-		const onlyTrailingUsers = tail.length > 0 && tail.every((m) => m.role === "user");
-		if (onlyTrailingUsers) {
+		let seenTrailingUser = false;
+		let validTail = false;
+		for (const m of tail) {
+			if (m.role === "user") {
+				seenTrailingUser = true;
+				validTail = true;
+				continue;
+			}
+			if (!seenTrailingUser && isRecoveredGeminiWebMessage(m)) {
+				if (extractRecoveredSessionId(m) === latest.anchor.sessionId) {
+					continue;
+				}
+			}
+			validTail = false;
+			break;
+		}
+		if (validTail && seenTrailingUser) {
 			reused = true;
 			sessionId = latest.anchor.sessionId;
 			nextTurn = latest.anchor.turn + 1;

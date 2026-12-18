@@ -1501,3 +1501,1156 @@ test("geminiWebExtension tracks live status across post-stream subagents, mux:pa
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+async function waitForCondition(predicate, timeoutMs = 2_000, stepMs = 15) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await predicate()) return true;
+		await new Promise((resolve) => setTimeout(resolve, stepMs));
+	}
+	return Boolean(await predicate());
+}
+
+function createRecoveryTestHarness(serverUrl, extOpts = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "gw-recovery-ext-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	process.env.PI_OFFLINE = "1";
+	writeConfig(dir, { ...DEFAULT_CONFIG, serverUrl });
+
+	let providerDef = null;
+	const handlers = new Map();
+	const commands = new Map();
+	const messageRenderers = new Map();
+	const entryRenderers = new Map();
+	const busListeners = new Map();
+	const emittedBus = [];
+
+	let activeBranch = [];
+	const sentMessages = [];
+	const appendedEntries = [];
+	const notifyCalls = [];
+	const widgetCalls = [];
+	const workingCalls = [];
+	const statusCalls = [];
+
+	const pi = {
+		registerProvider(def) {
+			providerDef = def;
+		},
+		on(ev, fn) {
+			if (!handlers.has(ev)) handlers.set(ev, []);
+			handlers.get(ev).push(fn);
+		},
+		registerCommand(name, def) {
+			commands.set(name, def);
+		},
+		registerMessageRenderer(customType, fn) {
+			messageRenderers.set(customType, fn);
+		},
+		registerEntryRenderer(customType, fn) {
+			entryRenderers.set(customType, fn);
+		},
+		appendEntry(customType, data) {
+			const entry = { type: "custom", customType, data };
+			appendedEntries.push(entry);
+			activeBranch.push(entry);
+		},
+		sendMessage(msg, opts) {
+			sentMessages.push({ msg, opts });
+			activeBranch.push({
+				type: "custom_message",
+				customType: msg.customType,
+				content: msg.content,
+				display: msg.display,
+				details: msg.details,
+			});
+		},
+		events: {
+			on(ev, fn) {
+				if (!busListeners.has(ev)) busListeners.set(ev, new Set());
+				busListeners.get(ev).add(fn);
+				return () => busListeners.get(ev)?.delete(fn);
+			},
+			emit(ev, data) {
+				emittedBus.push({ ev, data });
+				for (const fn of busListeners.get(ev) ?? []) fn(data);
+			},
+		},
+	};
+
+	let getEntriesCalled = 0;
+	const ctx = {
+		hasUI: true,
+		model: { provider: PROVIDER, id: "carbon:tasks", api: "gemini-web-tasks" },
+		sessionManager: {
+			getBranch: () => activeBranch,
+			getEntries: () => {
+				getEntriesCalled += 1;
+				throw new Error("getEntries must not be called when getBranch is present");
+			},
+		},
+		ui: {
+			setStatus(key, text) {
+				statusCalls.push({ key, text });
+			},
+			setWorkingMessage(msg) {
+				workingCalls.push(msg);
+			},
+			setWidget(key, lines, opts) {
+				widgetCalls.push({ key, lines, opts });
+			},
+			notify(msg, type) {
+				notifyCalls.push({ msg, type });
+			},
+		},
+	};
+
+	geminiWebExtension(pi, {
+		pollIntervalMs: 30,
+		firstPollDelayMs: 15,
+		parkedPollIntervalMs: 75,
+		...extOpts,
+	});
+
+	const emitEvent = async (name, event = {}, customCtx = ctx) => {
+		let lastResult;
+		for (const fn of handlers.get(name) ?? []) {
+			lastResult = await fn(event, customCtx);
+		}
+		return lastResult;
+	};
+
+	const cleanup = async () => {
+		try {
+			await emitEvent("session_shutdown", {}, ctx);
+		} catch {}
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = prevOffline;
+		rmSync(dir, { recursive: true, force: true });
+	};
+
+	return {
+		dir,
+		pi,
+		ctx,
+		getProvider: () => providerDef,
+		commands,
+		messageRenderers,
+		entryRenderers,
+		emittedBus,
+		sentMessages,
+		appendedEntries,
+		notifyCalls,
+		widgetCalls,
+		workingCalls,
+		statusCalls,
+		getBranch: () => activeBranch,
+		setBranch: (next) => {
+			activeBranch = next;
+		},
+		getEntriesCalled: () => getEntriesCalled,
+		emitEvent,
+		cleanup,
+	};
+}
+
+test("stream detach header, X-Request-Id + SSE metadata capture, and strict request body keys", async () => {
+	const capturedRequests = [];
+	await withHttpServer(
+		async (req, res) => {
+			if (req.url === "/v1/chat/completions") {
+				let rawBody = "";
+				for await (const chunk of req) rawBody += chunk;
+				capturedRequests.push({
+					headers: req.headers,
+					body: JSON.parse(rawBody),
+				});
+				res.writeHead(200, {
+					"Content-Type": "text/event-stream",
+					"X-Request-Id": "req-hdr-42",
+					"X-Active-Cid": "c_hdr_42",
+				});
+				res.write(': stream-open {"req_id":"req-hdr-42","account":1}\n\n');
+				res.write(': status {"cid":"c_hdr_42","phase":"streaming","request_id":"req-hdr-42"}\n\n');
+				res.write('data: {"choices":[{"index":0,"delta":{"content":"Captured ok."},"finish_reason":"stop"}]}\n\n');
+				res.end("data: [DONE]\n\n");
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/status")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_hdr_42",
+						running: false,
+						phase: "idle",
+						turns_count: 1,
+						latest_rid: "r_hdr_1",
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_hdr_42")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_hdr_42",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Captured ok.", rid: "r_hdr_1", rcid: "rc_hdr_1" }],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			// Caller override of X-Detach-On-Disconnect is honored when explicitly supplied
+			const recOverride = makeRecorderSink();
+			await streamGeminiWebTasks(
+				{
+					baseUrl,
+					modelId: "carbon:tasks",
+					sessionId: "gw-override",
+					nextAnchor: "gw-override/1|fp",
+					messages: [{ role: "user", content: "test override" }],
+					headers: { "X-Detach-On-Disconnect": "0" },
+				},
+				recOverride.sink,
+			);
+			assert.equal(capturedRequests[0].headers["x-detach-on-disconnect"], "0");
+			assert.deepEqual(Object.keys(capturedRequests[0].body).sort(), ["messages", "model", "session_id", "stream"]);
+
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				await h.emitEvent("session_start");
+				const stream = h
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: [{ role: "user", content: "run detach turn" }] },
+					);
+				let finalMsg = null;
+				for await (const ev of stream) {
+					if (ev.type === "done") finalMsg = ev.message;
+				}
+				assert.ok(finalMsg);
+				h.getBranch().push({ type: "message", message: finalMsg });
+
+				assert.equal(capturedRequests[1].headers["x-detach-on-disconnect"], "1");
+				assert.deepEqual(Object.keys(capturedRequests[1].body).sort(), [
+					"messages",
+					"model",
+					"session_id",
+					"stream",
+				]);
+
+				const settled = await waitForCondition(() => {
+					const runs = h.appendedEntries.filter((e) => e.customType === "gemini-web:run");
+					return runs.some((e) => e.data.awaitingReconcile === false && e.data.lastReconciledRid === "r_hdr_1");
+				});
+				assert.equal(settled, true);
+				const runAnchors = h.appendedEntries.filter((e) => e.customType === "gemini-web:run").map((e) => e.data);
+				assert.ok(runAnchors.some((a) => a.requestId === "req-hdr-42" && a.cid === "c_hdr_42"));
+				assert.equal(h.sentMessages.length, 0);
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("saved reopen recovery on session_start, idempotent dedupe on repeat reopen, and no-identity zero-fetch", async () => {
+	let httpHits = 0;
+	await withHttpServer(
+		(req, res) => {
+			httpHits += 1;
+			if (req.url?.startsWith("/v1/chats/status")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_saved",
+						running: false,
+						phase: "idle",
+						turns_count: 2,
+						latest_rid: "r_saved_2",
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_saved")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_saved",
+						total_turns: 2,
+						turns: [
+							{ ordinal: 0, role: "assistant", text: "Turn 1 local reply.", rid: "r_saved_1", rcid: "rc_1" },
+							{
+								ordinal: 1,
+								role: "assistant",
+								text: "Turn 2 completed while Pi was closed.",
+								rid: "r_saved_2",
+								rcid: "rc_2",
+							},
+						],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				// 1. Empty branch -> zero network fetches on session_start
+				await h.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 50));
+				assert.equal(httpHits, 0);
+				assert.equal(h.sentMessages.length, 0);
+
+				// 2. Saved branch with Turn 1 local message + awaitingReconcile anchor -> recovers Turn 2 once
+				h.setBranch([
+					{ type: "message", message: { role: "user", content: "start task" } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							responseId: "gw-saved/1|fp-saved",
+							content: [{ type: "text", text: "Turn 1 local reply." }],
+						},
+					},
+					{ type: "message", message: { role: "user", content: "continue while closed" } },
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "gw-saved",
+							turn: 2,
+							configFingerprint: "fp-saved",
+							cid: "c_saved",
+							streamUnfinished: true,
+							awaitingReconcile: true,
+							lastReconciledRid: "r_saved_1",
+							reconciledRids: ["r_saved_1"],
+							updatedAt: 100,
+						},
+					},
+				]);
+
+				await h.emitEvent("session_start");
+				const recovered = await waitForCondition(() => h.sentMessages.length === 1);
+				assert.equal(recovered, true);
+				assert.equal(h.sentMessages[0].msg.customType, "gemini-web:recovered");
+				assert.equal(h.sentMessages[0].msg.content, "Turn 2 completed while Pi was closed.");
+				assert.equal(h.sentMessages[0].opts?.triggerTurn, false);
+				assert.equal(h.sentMessages[0].msg.details?.source, "chat");
+				assert.equal(h.sentMessages[0].msg.details?.rid, "r_saved_2");
+				assert.equal(h.sentMessages[0].msg.details?.anchor, "gw-saved/2|fp-saved");
+
+				// 3. Second session_start on the reconciled branch must NOT duplicate the turn
+				const anchorCountAfterFirst = h.appendedEntries.filter((e) => e.customType === "gemini-web:run").length;
+				await h.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 80));
+				assert.equal(h.sentMessages.length, 1);
+				const anchorCountAfterSecond = h.appendedEntries.filter((e) => e.customType === "gemini-web:run").length;
+				assert.equal(anchorCountAfterSecond, anchorCountAfterFirst);
+				assert.equal(h.getEntriesCalled(), 0);
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("post-stream settle recovery and parked slow-poll + unpark recovery without duplication", async () => {
+	let phaseMode = "settle";
+	let pollHits = 0;
+
+	await withHttpServer(
+		(req, res) => {
+			if (req.url === "/v1/chat/completions") {
+				res.writeHead(200, {
+					"Content-Type": "text/event-stream",
+					"X-Request-Id": phaseMode === "settle" ? "req-settle" : "req-parked",
+				});
+				const cid = phaseMode === "settle" ? "c_settle" : "c_parked";
+				res.write(`: status {"cid":"${cid}","phase":"subagents"}\n\n`);
+				res.write(
+					'data: {"choices":[{"index":0,"delta":{"content":"Dispatched background wave."},"finish_reason":"stop"}]}\n\n',
+				);
+				res.end("data: [DONE]\n\n");
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/status")) {
+				pollHits += 1;
+				const cid = req.url.includes("c_parked") ? "c_parked" : "c_settle";
+				const stillRunning = pollHits < 3;
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid,
+						running: stillRunning,
+						phase: stillRunning ? "subagents" : "idle",
+						headline: stillRunning ? "Running subagents" : "Wave merged",
+						subagents_running: stillRunning ? 1 : 0,
+						subagents_total: 1,
+						turns_count: stillRunning ? 1 : 2,
+						latest_rid: stillRunning ? "r_init" : "r_final",
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_settle") || req.url?.startsWith("/v1/chats/c_parked")) {
+				const cid = req.url.includes("c_parked") ? "c_parked" : "c_settle";
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid,
+						total_turns: 2,
+						turns: [
+							{ ordinal: 0, role: "assistant", text: "Dispatched background wave.", rid: "r_init" },
+							{ ordinal: 1, role: "assistant", text: `Final synthesis for ${cid}.`, rid: "r_final" },
+						],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			// Part A: Post-stream settle recovery
+			const h1 = createRecoveryTestHarness(baseUrl, { pollIntervalMs: 25, firstPollDelayMs: 10 });
+			try {
+				await h1.emitEvent("session_start");
+				let assistantMsg = null;
+				for await (const ev of h1
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: [{ role: "user", content: "launch wave" }] },
+					)) {
+					if (ev.type === "done") assistantMsg = ev.message;
+				}
+				h1.getBranch().push({ type: "message", message: assistantMsg });
+
+				const done = await waitForCondition(() => h1.sentMessages.length === 1);
+				assert.equal(done, true);
+				assert.equal(h1.sentMessages[0].msg.content, "Final synthesis for c_settle.");
+				assert.ok(h1.notifyCalls.some((n) => n.msg.includes("Gemini Web background task finished")));
+			} finally {
+				await h1.cleanup();
+			}
+
+			// Part B: Parked slow-poll continues at parkedPollIntervalMs and unpark does not duplicate
+			phaseMode = "parked";
+			pollHits = 0;
+			const h2 = createRecoveryTestHarness(baseUrl, {
+				pollIntervalMs: 20,
+				parkedPollIntervalMs: 70,
+				firstPollDelayMs: 10,
+			});
+			try {
+				await h2.emitEvent("session_start");
+				h2.pi.events.emit("mux:parked", { parked: true });
+
+				let assistantMsg = null;
+				for await (const ev of h2
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: [{ role: "user", content: "launch parked wave" }] },
+					)) {
+					if (ev.type === "done") assistantMsg = ev.message;
+				}
+				h2.getBranch().push({ type: "message", message: assistantMsg });
+
+				const settledWhileParked = await waitForCondition(() => h2.sentMessages.length === 1, 2_500);
+				assert.equal(settledWhileParked, true);
+				assert.equal(h2.sentMessages[0].msg.content, "Final synthesis for c_parked.");
+
+				// Unparking after parked recovery must not inject a second copy
+				h2.pi.events.emit("mux:parked", { parked: false });
+				await new Promise((r) => setTimeout(r, 80));
+				assert.equal(h2.sentMessages.length, 1);
+			} finally {
+				await h2.cleanup();
+			}
+		},
+	);
+});
+
+test("temporary chat falls back to local request tracker and emits partial-tracker warning", async () => {
+	await withHttpServer(
+		(req, res) => {
+			if (req.url?.startsWith("/v1/chats/status")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({ cid: "c_temp", running: false, phase: "idle", turns_count: 1, latest_rid: "r_t1" }),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_temp")) {
+				res.writeHead(404, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ detail: "temporary chat transcript not persisted" }));
+				return;
+			}
+			if (req.url?.startsWith("/v1/requests/resolve")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						request: {
+							request_id: "req-temp-7",
+							status: "done",
+							cid: "c_temp",
+							session_id: "gw-temp",
+							temporary: true,
+							rid: "r_t1",
+						},
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/requests/req-temp-7")) {
+				assert.ok(req.url.includes("include_output=true"));
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						request: {
+							request_id: "req-temp-7",
+							status: "done",
+							cid: "c_temp",
+							session_id: "gw-temp",
+							temporary: true,
+							rid: "r_t1",
+							text: "Recovered from local tracker for temporary chat.",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				h.setBranch([
+					{ type: "message", message: { role: "user", content: "incognito task" } },
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "gw-temp",
+							turn: 1,
+							configFingerprint: "fp-temp",
+							cid: "c_temp",
+							temporary: true,
+							streamUnfinished: true,
+							awaitingReconcile: true,
+							updatedAt: 50,
+						},
+					},
+				]);
+
+				await h.emitEvent("session_start");
+				const ok = await waitForCondition(
+					() =>
+						h.sentMessages.length === 1 &&
+						h.appendedEntries.some((e) => e.customType === "gemini-web:recovery-warning"),
+				);
+				assert.equal(ok, true);
+				assert.equal(h.sentMessages[0].msg.content, "Recovered from local tracker for temporary chat.");
+				assert.equal(h.sentMessages[0].msg.details?.source, "tracker");
+
+				const warnEntry = h.appendedEntries.find((e) => e.customType === "gemini-web:recovery-warning");
+				assert.equal(warnEntry.data.reason, "partial-tracker");
+				assert.ok(h.notifyCalls.some((n) => n.type === "warning" && n.msg.includes("local request tracker")));
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("unrecoverable run dedupes warnings, /gemini-web-status forces warning, isolates foreign cid, and guards hasUI=false", async () => {
+	await withHttpServer(
+		(req, res) => {
+			if (req.url?.startsWith("/v1/chats/status")) {
+				const isForeign = req.url.includes("c_foreign");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: isForeign ? "c_foreign" : "c_lost",
+						running: false,
+						phase: "idle",
+						turns_count: 2,
+						latest_rid: isForeign ? "r_foreign_1" : "r_lost_2",
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_foreign")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_foreign",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Foreign chat secret output", rid: "r_foreign_1" }],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ detail: "not found" }));
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				h.setBranch([
+					{ type: "message", message: { role: "user", content: "lost run" } },
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "gw-lost",
+							turn: 1,
+							configFingerprint: "fp-lost",
+							cid: "c_lost",
+							streamUnfinished: true,
+							awaitingReconcile: true,
+							updatedAt: 50,
+						},
+					},
+				]);
+
+				await h.emitEvent("session_start");
+				const firstWarned = await waitForCondition(
+					() => h.appendedEntries.filter((e) => e.customType === "gemini-web:recovery-warning").length === 1,
+				);
+				assert.equal(firstWarned, true);
+
+				// Automatic repeat reopen is deduped by warnedKeys
+				await h.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 70));
+				assert.equal(h.appendedEntries.filter((e) => e.customType === "gemini-web:recovery-warning").length, 1);
+
+				// Manual /gemini-web-status forces warning re-emission
+				const statusCmd = h.commands.get("gemini-web-status");
+				assert.ok(statusCmd);
+				await statusCmd.handler("", h.ctx);
+				assert.equal(h.appendedEntries.filter((e) => e.customType === "gemini-web:recovery-warning").length, 2);
+
+				// Foreign /gemini-web-status <cid> must NOT overwrite activeAnchor.cid or inject foreign chat turns
+				await statusCmd.handler("c_foreign", h.ctx);
+				await new Promise((r) => setTimeout(r, 50));
+				assert.equal(h.sentMessages.length, 0);
+				const latestRunAnchor = h.appendedEntries.filter((e) => e.customType === "gemini-web:run").at(-1)?.data;
+				assert.equal(latestRunAnchor?.cid, "c_lost");
+
+				// Headless ctx (hasUI: false) must never invoke ctx.ui.notify
+				const headlessCtx = {
+					...h.ctx,
+					hasUI: false,
+					ui: {
+						notify() {
+							throw new Error("notify called when hasUI is false");
+						},
+					},
+				};
+				await statusCmd.handler("c_foreign", headlessCtx);
+				await statusCmd.handler("", headlessCtx);
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("server-unreachable emits honest could-not-verify warning without claiming finished or tight-looping", async () => {
+	const deadUrl = await getUnusedPortUrl();
+	const h = createRecoveryTestHarness(deadUrl, { pollIntervalMs: 25 });
+	try {
+		h.setBranch([
+			{ type: "message", message: { role: "user", content: "offline check" } },
+			{
+				type: "custom",
+				customType: "gemini-web:run",
+				data: {
+					version: 1,
+					sessionId: "gw-offline",
+					turn: 1,
+					configFingerprint: "fp-off",
+					cid: "c_offline",
+					streamUnfinished: true,
+					awaitingReconcile: true,
+					updatedAt: 10,
+				},
+			},
+		]);
+
+		await h.emitEvent("session_start");
+		const warned = await waitForCondition(
+			() => h.appendedEntries.filter((e) => e.customType === "gemini-web:recovery-warning").length === 1,
+		);
+		assert.equal(warned, true);
+
+		const warnEntry = h.appendedEntries.find((e) => e.customType === "gemini-web:recovery-warning");
+		assert.equal(warnEntry.data.reason, "server-unreachable");
+		assert.match(warnEntry.data.message, /could not verify/i);
+		assert.equal(/\bfinished\b/i.test(warnEntry.data.message), false);
+
+		// Confirm no tight retry loop emits extra warnings or entries
+		const entriesSnapshot = h.appendedEntries.length;
+		await new Promise((r) => setTimeout(r, 100));
+		assert.equal(h.appendedEntries.length, entriesSnapshot);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("mid-stream stopReason=error prefix slicing, turn=2 stale-transcript tracker fallthrough, and user-abort non-resurrection", async () => {
+	let mode = "midstream-drop";
+
+	await withHttpServer(
+		(req, res) => {
+			if (req.url === "/v1/chat/completions") {
+				if (mode === "midstream-drop") {
+					res.writeHead(200, {
+						"Content-Type": "text/event-stream",
+						"X-Request-Id": "req-drop-1",
+						"X-Active-Cid": "c_drop_1",
+					});
+					res.write('data: {"choices":[{"index":0,"delta":{"content":"Alpha beta "},"finish_reason":null}]}\n\n');
+					res.write(': error {"error":"upstream socket reset"}\n\n');
+					res.end();
+					return;
+				}
+				if (mode === "turn2-drop") {
+					res.writeHead(200, {
+						"Content-Type": "text/event-stream",
+						"X-Request-Id": "req-turn2",
+						"X-Active-Cid": "c_turn2",
+					});
+					res.write(
+						'data: {"choices":[{"index":0,"delta":{"content":"Turn2 prefix "},"finish_reason":null}]}\n\n',
+					);
+					res.write(': error {"error":"proxy dropped mid-turn2"}\n\n');
+					res.end();
+					return;
+				}
+				if (mode === "user-abort") {
+					res.writeHead(200, {
+						"Content-Type": "text/event-stream",
+						"X-Request-Id": "req-abort",
+						"X-Active-Cid": "c_abort",
+					});
+					res.write(
+						'data: {"choices":[{"index":0,"delta":{"content":"Partial before Ctrl-C"},"finish_reason":null}]}\n\n',
+					);
+					// Keep stream open until caller aborts signal
+					req.on("close", () => {
+						try {
+							res.end();
+						} catch {}
+					});
+					return;
+				}
+			}
+
+			if (req.url?.startsWith("/v1/chats/status")) {
+				const cid = req.url.includes("c_turn2") ? "c_turn2" : req.url.includes("c_abort") ? "c_abort" : "c_drop_1";
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid,
+						running: false,
+						phase: "idle",
+						turns_count: cid === "c_turn2" ? 1 : 1,
+						latest_rid: cid === "c_turn2" ? "r_t1" : "r_drop_1",
+					}),
+				);
+				return;
+			}
+
+			if (req.url?.startsWith("/v1/chats/c_drop_1")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_drop_1",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Alpha beta gamma delta.", rid: "r_drop_1" }],
+					}),
+				);
+				return;
+			}
+
+			if (req.url?.startsWith("/v1/chats/c_turn2")) {
+				// Stale chat transcript: still only shows Turn 1 (r_t1), while Turn 2 finished in local request tracker!
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_turn2",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Turn 1 already reconciled.", rid: "r_t1" }],
+					}),
+				);
+				return;
+			}
+
+			if (req.url?.startsWith("/v1/requests/req-turn2")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						request: {
+							request_id: "req-turn2",
+							status: "done",
+							cid: "c_turn2",
+							session_id: "gw-t2",
+							rid: "r_t2",
+							text: "Turn2 prefix and tracker suffix!",
+						},
+					}),
+				);
+				return;
+			}
+
+			if (req.url?.startsWith("/v1/chats/c_abort")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_abort",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Detached completion after abort", rid: "r_ab_1" }],
+					}),
+				);
+				return;
+			}
+
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			// 1. Mid-stream stopReason="error" slices prefix ("Alpha beta ") and injects only "gamma delta."
+			const h1 = createRecoveryTestHarness(baseUrl, { pollIntervalMs: 20, firstPollDelayMs: 10 });
+			try {
+				await h1.emitEvent("session_start");
+				h1.getBranch().push({ type: "message", message: { role: "user", content: "say alphabet" } });
+				let errMsg = null;
+				for await (const ev of h1
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: [{ role: "user", content: "say alphabet" }] },
+					)) {
+					if (ev.type === "error") errMsg = ev.error;
+				}
+				assert.equal(errMsg?.stopReason, "error");
+				h1.getBranch().push({ type: "message", message: errMsg });
+
+				const sliced = await waitForCondition(() => h1.sentMessages.length === 1);
+				assert.equal(sliced, true);
+				assert.equal(h1.sentMessages[0].msg.content, "gamma delta.");
+			} finally {
+				await h1.cleanup();
+			}
+
+			// 2. Turn 2 streamUnfinished=true with stale Turn-1 transcript falls through to tracker and slices prefix
+			mode = "turn2-drop";
+			const h2 = createRecoveryTestHarness(baseUrl, { pollIntervalMs: 20, firstPollDelayMs: 10 });
+			try {
+				const fp = configFingerprint(readConfig(h2.dir), 0);
+				h2.setBranch([
+					{ type: "message", message: { role: "user", content: "turn 1" } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							responseId: `gw-t2/1|${fp}`,
+							content: [{ type: "text", text: "Turn 1 already reconciled." }],
+						},
+					},
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "gw-t2",
+							turn: 1,
+							configFingerprint: fp,
+							cid: "c_turn2",
+							streamUnfinished: false,
+							awaitingReconcile: false,
+							lastReconciledRid: "r_t1",
+							reconciledRids: ["r_t1"],
+							updatedAt: 10,
+						},
+					},
+				]);
+				await h2.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 40));
+				assert.equal(h2.sentMessages.length, 0);
+
+				h2.getBranch().push({ type: "message", message: { role: "user", content: "turn 2" } });
+				let errMsg2 = null;
+				for await (const ev of h2.getProvider().stream(
+					{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+					{
+						messages: [
+							{ role: "user", content: "turn 1" },
+							{
+								role: "assistant",
+								provider: PROVIDER,
+								stopReason: "stop",
+								responseId: `gw-t2/1|${fp}`,
+								content: [{ type: "text", text: "Turn 1 already reconciled." }],
+							},
+							{ role: "user", content: "turn 2" },
+						],
+					},
+				)) {
+					if (ev.type === "error") errMsg2 = ev.error;
+				}
+				assert.equal(errMsg2?.stopReason, "error");
+				h2.getBranch().push({ type: "message", message: errMsg2 });
+
+				const recoveredT2 = await waitForCondition(() => h2.sentMessages.length === 1);
+				assert.equal(recoveredT2, true);
+				assert.equal(h2.sentMessages[0].msg.content, "and tracker suffix!");
+				assert.equal(h2.sentMessages[0].msg.details?.source, "tracker");
+			} finally {
+				await h2.cleanup();
+			}
+
+			// 3. User-aborted turn marks aborted=true and does NOT resurrect on automatic session_start / unpark
+			mode = "user-abort";
+			const h3 = createRecoveryTestHarness(baseUrl, { pollIntervalMs: 20, firstPollDelayMs: 10 });
+			try {
+				await h3.emitEvent("session_start");
+				const ac = new AbortController();
+				const stream3 = h3
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: [{ role: "user", content: "abort me" }] },
+						{ signal: ac.signal },
+					);
+				let abortedMsg = null;
+				for await (const ev of stream3) {
+					if (ev.type === "text_delta") {
+						ac.abort();
+					}
+					if (ev.type === "error") {
+						abortedMsg = ev.error;
+					}
+				}
+				assert.equal(abortedMsg?.stopReason, "aborted");
+				h3.getBranch().push({ type: "message", message: abortedMsg });
+
+				const lastRun = h3.appendedEntries.filter((e) => e.customType === "gemini-web:run").at(-1)?.data;
+				assert.equal(lastRun?.aborted, true);
+				assert.equal(lastRun?.awaitingReconcile, false);
+
+				await h3.emitEvent("session_start");
+				h3.pi.events.emit("mux:parked", { parked: true });
+				h3.pi.events.emit("mux:parked", { parked: false });
+				await new Promise((r) => setTimeout(r, 80));
+				assert.equal(h3.sentMessages.length, 0);
+			} finally {
+				await h3.cleanup();
+			}
+		},
+	);
+});
+
+test("branch isolation on session_tree, context projection + sessionId reuse, and TUI renderers", async () => {
+	let statusQueries = [];
+	await withHttpServer(
+		(req, res) => {
+			if (req.url?.startsWith("/v1/chats/status")) {
+				statusQueries.push(req.url);
+				const isBranchA = req.url.includes("c_branch_a");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: isBranchA ? "c_branch_a" : "c_branch_b",
+						running: false,
+						phase: "idle",
+						turns_count: 1,
+						latest_rid: isBranchA ? "r_a1" : "r_b1",
+					}),
+				);
+				return;
+			}
+			if (req.url?.startsWith("/v1/chats/c_branch_a")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_branch_a",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Branch A recovered output.", rid: "r_a1" }],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				// 1. Switching to an empty forked branch via session_tree must NOT read getEntries() or leak sibling branch
+				h.setBranch([]);
+				await h.emitEvent("session_tree");
+				await new Promise((r) => setTimeout(r, 50));
+				assert.equal(h.getEntriesCalled(), 0);
+				assert.equal(statusQueries.length, 0);
+
+				// Switching to Branch A reconciles only Branch A
+				const branchA = [
+					{ type: "message", message: { role: "user", content: "branch A prompt" } },
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "gw-branch-a",
+							turn: 1,
+							configFingerprint: "fp-a",
+							cid: "c_branch_a",
+							streamUnfinished: true,
+							awaitingReconcile: true,
+							updatedAt: 25,
+						},
+					},
+				];
+				h.setBranch(branchA);
+				await h.emitEvent("session_tree");
+				const gotA = await waitForCondition(() => h.sentMessages.length === 1);
+				assert.equal(gotA, true);
+				assert.equal(h.sentMessages[0].msg.content, "Branch A recovered output.");
+				assert.equal(h.getEntriesCalled(), 0);
+
+				// Switching back to empty sibling branch stops Branch A state and makes zero fetches
+				statusQueries = [];
+				h.setBranch([]);
+				await h.emitEvent("session_tree");
+				await new Promise((r) => setTimeout(r, 50));
+				assert.equal(statusQueries.length, 0);
+				assert.equal(h.sentMessages.length, 1);
+
+				// 2. pi.on("context") projects gemini-web:recovered into AssistantMessage and preserves planTasksTurn sessionId reuse
+				const inputMessages = [
+					{ role: "user", content: "first prompt" },
+					{
+						role: "custom",
+						customType: "gemini-web:recovered",
+						content: "Recovered Turn 1 answer.",
+						details: {
+							cid: "c_proj",
+							sessionId: "gw-proj",
+							anchor: "gw-proj/1|fp-proj",
+							source: "chat",
+							rid: "r_proj_1",
+						},
+					},
+					{ role: "user", content: "follow-up prompt" },
+				];
+
+				// Direct planTasksTurn (before projection) reuses gw-proj and maps custom message to assistant role
+				const directPlan = planTasksTurn({
+					messages: inputMessages,
+					configFingerprint: "fp-proj",
+				});
+				assert.equal(directPlan.reused, true);
+				assert.equal(directPlan.sessionId, "gw-proj");
+				assert.equal(directPlan.nextAnchor, "gw-proj/2|fp-proj");
+				assert.deepEqual(directPlan.requestMessages, [
+					{ role: "user", content: "first prompt" },
+					{ role: "assistant", content: "Recovered Turn 1 answer." },
+					{ role: "user", content: "follow-up prompt" },
+				]);
+
+				// Projected via pi.on("context") -> AssistantMessage with responseId -> planTasksTurn still reuses gw-proj
+				const contextRes = await h.emitEvent("context", { messages: inputMessages });
+				assert.ok(contextRes?.messages);
+				assert.equal(contextRes.messages[1].role, "assistant");
+				assert.equal(contextRes.messages[1].provider, PROVIDER);
+				assert.equal(contextRes.messages[1].stopReason, "stop");
+				assert.equal(contextRes.messages[1].responseId, "gw-proj/1|fp-proj");
+
+				const projectedPlan = planTasksTurn({
+					messages: contextRes.messages,
+					configFingerprint: "fp-proj",
+				});
+				assert.equal(projectedPlan.reused, true);
+				assert.equal(projectedPlan.sessionId, "gw-proj");
+				assert.equal(projectedPlan.nextAnchor, "gw-proj/2|fp-proj");
+
+				// 3. TUI renderers for gemini-web:recovered and gemini-web:recovery-warning render non-empty output cleanly
+				const mockTheme = {
+					fg: (_color, text) => text,
+					bg: (_color, text) => text,
+					bold: (text) => text,
+				};
+				const msgRenderer = h.messageRenderers.get("gemini-web:recovered");
+				const entryRenderer = h.entryRenderers.get("gemini-web:recovery-warning");
+				assert.equal(typeof msgRenderer, "function");
+				assert.equal(typeof entryRenderer, "function");
+
+				const renderedChatTurn = msgRenderer(
+					{
+						customType: "gemini-web:recovered",
+						content: "Recovered body line",
+						details: { cid: "c_tui", source: "chat" },
+					},
+					{ expanded: true },
+					mockTheme,
+				).render(80);
+				assert.ok(renderedChatTurn.some((line) => line.includes("Gemini Web recovered turn")));
+				assert.ok(renderedChatTurn.some((line) => line.includes("Recovered body line")));
+
+				const renderedTrackerTurn = msgRenderer(
+					{
+						customType: "gemini-web:recovered",
+						content: "Partial tracker line",
+						details: { cid: "c_tui", source: "tracker" },
+					},
+					{ expanded: true },
+					mockTheme,
+				).render(80);
+				assert.ok(renderedTrackerTurn.some((line) => line.includes("local tracker")));
+
+				const renderedWarning = entryRenderer(
+					{
+						type: "custom",
+						customType: "gemini-web:recovery-warning",
+						data: {
+							reason: "server-unreachable",
+							cid: "c_tui",
+							message: "Gemini Web server could not verify c_tui.",
+						},
+					},
+					{ expanded: true },
+					mockTheme,
+				).render(80);
+				assert.ok(renderedWarning.some((line) => line.includes("Gemini Web recovery warning")));
+				assert.ok(renderedWarning.some((line) => line.includes("could not verify")));
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});

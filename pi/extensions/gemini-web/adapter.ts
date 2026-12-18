@@ -11,8 +11,8 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { type GeminiWebConfig, resolveServerUrl } from "./config.ts";
-import { planTasksTurn, type TranscriptMessageLike } from "./session.ts";
-import { type StreamSink, type StreamStatusComment, streamGeminiWebTasks } from "./stream.ts";
+import { parseAnchor, planTasksTurn, type TranscriptMessageLike } from "./session.ts";
+import { type RequestMetaInfo, type StreamSink, type StreamStatusComment, streamGeminiWebTasks } from "./stream.ts";
 
 type ContentBlock = AssistantMessage["content"][number];
 
@@ -153,6 +153,9 @@ export class PiDraftSink implements StreamSink {
 
 export interface TasksTurnStartInfo {
 	sessionId: string;
+	turn: number;
+	configFingerprint: string;
+	nextAnchor: string;
 	baseUrl: string;
 	apiKey?: string;
 	modelId: string;
@@ -160,13 +163,16 @@ export interface TasksTurnStartInfo {
 
 export interface TasksTurnEndInfo {
 	sessionId: string;
+	nextAnchor: string;
 	outcome: "done" | "aborted" | "error";
+	streamedText: string;
 }
 
 export interface TasksStreamAdapterDeps {
 	getConfig: () => GeminiWebConfig;
 	getFingerprint: () => string;
 	onTurnStart?: (info: TasksTurnStartInfo) => void;
+	onRequestMeta?: (meta: RequestMetaInfo) => void;
 	onStatusComment?: (comment: StreamStatusComment) => void;
 	onThinkingDelta?: (delta: string) => void;
 	onTextDelta?: (delta: string) => void;
@@ -181,26 +187,34 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 	): AssistantMessageEventStream => {
 		const baseSink = new PiDraftSink(model);
 		const config = deps.getConfig();
+		const fingerprint = deps.getFingerprint();
 		const allowSystemPrompt =
 			config.includeSystemPrompt || config.includeProjectContext || config.customPrompt.trim().length > 0;
 		const systemPrompt = allowSystemPrompt ? getCurrentSystemPrompt(context.messages) : "";
 		const plan = planTasksTurn({
 			messages: context.messages as readonly TranscriptMessageLike[],
 			piSessionId: options?.sessionId,
-			configFingerprint: deps.getFingerprint(),
+			configFingerprint: fingerprint,
 			systemPrompt,
 		});
+		const turn = parseAnchor(plan.nextAnchor)?.turn ?? 1;
 
 		const onPayload = options?.onPayload;
 		const onResponse = options?.onResponse;
 		const onProviderStreamEvent = options?.onProviderStreamEvent;
 
+		const textChunks: string[] = [];
 		let outcome: TasksTurnEndInfo["outcome"] | undefined;
 		const finalizeTurn = (nextOutcome: TasksTurnEndInfo["outcome"]) => {
 			if (outcome !== undefined) return;
 			outcome = nextOutcome;
 			try {
-				deps.onTurnEnd?.({ sessionId: plan.sessionId, outcome: nextOutcome });
+				deps.onTurnEnd?.({
+					sessionId: plan.sessionId,
+					nextAnchor: plan.nextAnchor,
+					outcome: nextOutcome,
+					streamedText: textChunks.join(""),
+				});
 			} catch {}
 		};
 
@@ -211,6 +225,9 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 			append(kind, delta) {
 				baseSink.append(kind, delta);
 				if (delta) {
+					if (kind === "text") {
+						textChunks.push(delta);
+					}
 					try {
 						if (kind === "thinking") deps.onThinkingDelta?.(delta);
 						else deps.onTextDelta?.(delta);
@@ -246,6 +263,9 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 		try {
 			deps.onTurnStart?.({
 				sessionId: plan.sessionId,
+				turn,
+				configFingerprint: fingerprint,
+				nextAnchor: plan.nextAnchor,
 				baseUrl,
 				apiKey,
 				modelId: model.id,
@@ -266,6 +286,7 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 				onPayload: onPayload ? (payload) => onPayload(payload, model) : undefined,
 				onResponse: onResponse ? (resp) => onResponse(resp, model) : undefined,
 				onStreamEvent: onProviderStreamEvent ? (data) => onProviderStreamEvent(data, model) : undefined,
+				onRequestMeta: deps.onRequestMeta,
 				onStatusComment: deps.onStatusComment,
 			},
 			sink,
