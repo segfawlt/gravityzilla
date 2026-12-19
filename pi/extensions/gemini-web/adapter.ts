@@ -177,6 +177,7 @@ export interface TasksStreamAdapterDeps {
 	onThinkingDelta?: (delta: string) => void;
 	onTextDelta?: (delta: string) => void;
 	onTurnEnd?: (info: TasksTurnEndInfo) => void;
+	getActiveAnchor?: () => { sessionId: string; turn?: number; configFingerprint?: string; cid?: string } | null;
 }
 
 export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
@@ -196,6 +197,7 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 			piSessionId: options?.sessionId,
 			configFingerprint: fingerprint,
 			systemPrompt,
+			fallbackAnchor: deps.getActiveAnchor?.() ?? null,
 		});
 		const turn = parseAnchor(plan.nextAnchor)?.turn ?? 1;
 

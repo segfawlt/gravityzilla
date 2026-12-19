@@ -7,7 +7,7 @@ import { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { resetAcpBridgeState, setAcpBridgeState } from "../../_shared/acp-bridge.ts";
 import { BrainWorkerClient } from "../../_shared/brain-worker-client.ts";
-import { clearFooterSlots, resetFooterSnapshot } from "../../_shared/footer.ts";
+import { clearFooterSlots, getFooterSlots, getFooterSnapshot, resetFooterSnapshot } from "../../_shared/footer.ts";
 import { RightDock } from "../../_shared/right-dock.ts";
 import { parseAcpAnchor, resolveCidFromBranch, resolveCidTurn1Fallback } from "../cid.ts";
 import marginOverview from "../index.ts";
@@ -1811,6 +1811,92 @@ test("Margin overview does not call Pi runtime action methods during extension l
 		};
 		handlers.get("session_start")({}, ctx);
 		assert.equal(thinkingCalls, 1);
+
+		handlers.get("session_shutdown")({}, ctx);
+		clearFooterSlots();
+		resetFooterSnapshot();
+		resetAcpBridgeState();
+	});
+
+	test("suppresses context meter on gemini-web and restores immediately on normal provider", () => {
+		clearFooterSlots();
+		resetFooterSnapshot();
+		resetAcpBridgeState();
+		const handlers = new Map();
+		const busListeners = new Map();
+		let getContextUsageCalls = 0;
+
+		const fakePi = {
+			on(event, fn) {
+				handlers.set(event, fn);
+			},
+			registerShortcut() {},
+			registerCommand() {},
+			getThinkingLevel() {
+				return "high";
+			},
+			events: {
+				on(channel, fn) {
+					let set = busListeners.get(channel);
+					if (!set) {
+						set = new Set();
+						busListeners.set(channel, set);
+					}
+					set.add(fn);
+					return () => set.delete(fn);
+				},
+				emit(channel, payload) {
+					for (const fn of busListeners.get(channel) ?? []) fn(payload);
+				},
+			},
+		};
+
+		marginOverview(fakePi);
+
+		const normalModel = {
+			provider: "antigravity",
+			id: "gemini-4-hydrogen",
+			name: "Gemini 4 Hydrogen",
+			reasoning: true,
+		};
+		const geminiWebModel = { provider: "gemini-web", id: "carbon:tasks", name: "Carbon (Tasks)", reasoning: false };
+
+		const ctx = {
+			mode: "tui",
+			cwd: "/tmp/proj",
+			model: normalModel,
+			getContextUsage: () => {
+				getContextUsageCalls += 1;
+				return { tokens: 120_000 };
+			},
+			sessionManager: { getBranch: () => [] },
+			ui: {
+				theme: { fg: (_c, t) => t },
+				notify() {},
+				pasteToEditor() {},
+				setFooter() {},
+				custom: async () => {},
+			},
+		};
+
+		handlers.get("session_start")({}, ctx);
+		assert.equal(getContextUsageCalls, 1);
+
+		const callsBeforeSwitch = getContextUsageCalls;
+		handlers.get("model_select")({ source: "set", previousModel: normalModel, model: geminiWebModel }, ctx);
+		assert.equal(getContextUsageCalls, callsBeforeSwitch);
+		const ctxSlot = getFooterSlots().find((s) => s.id === "margin-overview:ctx");
+		assert.equal(getFooterSnapshot().piCtxText, "");
+		assert.equal(getFooterSnapshot().tokens, null);
+		if (ctxSlot) {
+			assert.equal(ctxSlot.render({ snapshot: getFooterSnapshot(), theme: ctx.ui.theme }), "");
+		}
+
+		// Switching back to normal provider via model_select immediately recomputes context usage
+		handlers.get("model_select")({ source: "set", previousModel: geminiWebModel, model: normalModel }, ctx);
+		assert.equal(getContextUsageCalls, callsBeforeSwitch + 1);
+		assert.equal(getFooterSnapshot().tokens, 120_000);
+		assert.match(getFooterSnapshot().piCtxText, /120k\/300k \(40%\)/);
 
 		handlers.get("session_shutdown")({}, ctx);
 		clearFooterSlots();

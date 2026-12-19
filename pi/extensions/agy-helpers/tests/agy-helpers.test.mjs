@@ -541,3 +541,28 @@ test("L2: preserves deferred prompt+images across non-compact events, sends only
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("/autocompact reports Gemini Web manages memory on gemini-web provider", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-helpers-gw-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const h = createHarness({ provider: "gemini-web", modelId: "carbon:tasks", tokens: 0 });
+		const autocompact = h.commands.get("autocompact");
+		assert.ok(autocompact);
+		await autocompact.handler("", h.ctx);
+		assert.equal(
+			h.notifications.at(-1)?.message,
+			"Gemini Web owns conversation memory (no Pi context meter or compaction).",
+		);
+		await autocompact.handler("status", h.ctx);
+		assert.equal(
+			h.notifications.at(-1)?.message,
+			"Gemini Web owns conversation memory (no Pi context meter or compaction).",
+		);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

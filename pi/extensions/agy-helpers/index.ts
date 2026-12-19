@@ -149,6 +149,10 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 			const cfg = ensureConfig();
 			const raw = (args ?? "").trim().toLowerCase();
 			if (!raw || raw === "status") {
+				if (ctx.model?.provider === "gemini-web") {
+					ctx.ui.notify("Gemini Web owns conversation memory (no Pi context meter or compaction).", "info");
+					return;
+				}
 				const isAgy = ctx.model?.provider === "antigravity";
 				const tokens = ctx.getContextUsage()?.tokens ?? null;
 				const staleCompact = isAgy && isPostCompactStaleUsage(ctx.sessionManager.getBranch());

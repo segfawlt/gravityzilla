@@ -30,11 +30,19 @@ export interface TranscriptMessageLike {
 	output?: string;
 }
 
+export interface FallbackRunAnchor {
+	sessionId: string;
+	turn?: number;
+	configFingerprint?: string;
+	cid?: string;
+}
+
 export interface PlanTasksTurnInput {
 	messages: readonly TranscriptMessageLike[];
 	piSessionId?: string;
 	configFingerprint: string;
 	systemPrompt?: string;
+	fallbackAnchor?: FallbackRunAnchor | null;
 	mintId?: () => string;
 }
 
@@ -187,8 +195,35 @@ function findLatestAnchor(
 	return undefined;
 }
 
+function isFailedOrAbortedAssistant(message: TranscriptMessageLike): boolean {
+	return message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted");
+}
+
+export function canReuseSessionTail(tail: readonly TranscriptMessageLike[], sessionId: string): boolean {
+	let seenTrailingUser = false;
+	let validTail = false;
+	for (const m of tail) {
+		if (m.role === "system" || isFailedOrAbortedAssistant(m)) {
+			continue;
+		}
+		if (m.role === "user") {
+			seenTrailingUser = true;
+			validTail = true;
+			continue;
+		}
+		if (!seenTrailingUser && isRecoveredGeminiWebMessage(m)) {
+			if (extractRecoveredSessionId(m) === sessionId) {
+				continue;
+			}
+		}
+		validTail = false;
+		break;
+	}
+	return validTail && seenTrailingUser;
+}
+
 export function planTasksTurn(input: PlanTasksTurnInput): PlannedTasksTurn {
-	const { messages, piSessionId, configFingerprint, systemPrompt, mintId } = input;
+	const { messages, piSessionId, configFingerprint, systemPrompt, fallbackAnchor, mintId } = input;
 	const latest = findLatestAnchor(messages);
 
 	let reused = false;
@@ -196,28 +231,21 @@ export function planTasksTurn(input: PlanTasksTurnInput): PlannedTasksTurn {
 	let nextTurn = 1;
 
 	if (latest && latest.anchor.configFingerprint === configFingerprint) {
-		const tail = messages.slice(latest.index + 1).filter((m) => m.role !== "system");
-		let seenTrailingUser = false;
-		let validTail = false;
-		for (const m of tail) {
-			if (m.role === "user") {
-				seenTrailingUser = true;
-				validTail = true;
-				continue;
-			}
-			if (!seenTrailingUser && isRecoveredGeminiWebMessage(m)) {
-				if (extractRecoveredSessionId(m) === latest.anchor.sessionId) {
-					continue;
-				}
-			}
-			validTail = false;
-			break;
-		}
-		if (validTail && seenTrailingUser) {
+		const tail = messages.slice(latest.index + 1);
+		if (canReuseSessionTail(tail, latest.anchor.sessionId)) {
 			reused = true;
 			sessionId = latest.anchor.sessionId;
 			nextTurn = latest.anchor.turn + 1;
 		}
+	} else if (
+		!latest &&
+		fallbackAnchor?.sessionId &&
+		(!fallbackAnchor.configFingerprint || fallbackAnchor.configFingerprint === configFingerprint) &&
+		canReuseSessionTail(messages, fallbackAnchor.sessionId)
+	) {
+		reused = true;
+		sessionId = fallbackAnchor.sessionId;
+		nextTurn = Math.max(1, fallbackAnchor.turn ?? 1);
 	}
 
 	if (!reused) {

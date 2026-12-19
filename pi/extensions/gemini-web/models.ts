@@ -7,7 +7,7 @@ export const DISCOVERY_TIMEOUT_MS = 4_000;
 
 export type GeminiWebModel = Model<typeof API>;
 
-const CONTEXT_WINDOW = 1_000_000;
+const CONTEXT_WINDOW = 0;
 const MAX_OUTPUT_TOKENS = 65_536;
 
 const DEFAULT_FALLBACK_SPECS: ReadonlyArray<{ id: string; name: string }> = [

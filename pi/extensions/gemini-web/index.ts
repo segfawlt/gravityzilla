@@ -4,6 +4,7 @@ import { Box, Container, Text } from "@earendil-works/pi-tui";
 import { registerFooterSlot } from "../_shared/footer.ts";
 import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
+import { registerGwCommand } from "./commands.ts";
 import {
 	configFingerprint,
 	DEFAULT_SERVER_URL,
@@ -131,6 +132,32 @@ function readBranchEntries(ctx: ExtensionContext | undefined): unknown[] {
 		}
 	} catch {}
 	return [];
+}
+
+function hasConversationTurns(entries: readonly unknown[]): boolean {
+	for (const raw of entries) {
+		const entry = raw as
+			| {
+					type?: string;
+					customType?: string;
+					message?: { role?: string; customType?: string };
+			  }
+			| undefined;
+		if (!entry) continue;
+		if (entry.type === "custom_message" && entry.customType === RECOVERED_CUSTOM_TYPE) {
+			return true;
+		}
+		if (entry.type === "message" && entry.message) {
+			const role = entry.message.role;
+			if (role === "user" || role === "assistant") {
+				return true;
+			}
+			if (role === "custom" && entry.message.customType === RECOVERED_CUSTOM_TYPE) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 function extractContentText(content: unknown): string {
@@ -402,6 +429,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let lastEmittedBusy: boolean | null = null;
 	let unsubFooterSlot: (() => void) | null = null;
 	let unsubMuxParked: (() => void) | null = null;
+	let revertingModelSelect = false;
 
 	const notifyUi = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error") => {
 		if (ctx?.hasUI) {
@@ -1567,6 +1595,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	const streamHandler = createTasksStreamHandler({
 		getConfig: () => config,
 		getFingerprint: () => configFingerprint(config, resetNonce),
+		getActiveAnchor: () => activeAnchor,
 		onTurnStart: ({ sessionId, turn, configFingerprint: turnFp, baseUrl, apiKey }) => {
 			if (disposed) return;
 			branchGen += 1;
@@ -2029,8 +2058,26 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		syncBranchAnchorAndReconcile(ctx, "tree");
 	});
 
-	pi.on("model_select", (_event, ctx) => {
+	pi.on("model_select", async (event, ctx) => {
 		latestCtx = ctx;
+		if (revertingModelSelect) return;
+		if (
+			event.source !== "restore" &&
+			event.previousModel &&
+			(event.previousModel.provider === PROVIDER) !== (event.model.provider === PROVIDER)
+		) {
+			const entries = readBranchEntries(ctx);
+			if (hasConversationTurns(entries) && typeof pi.setModel === "function") {
+				revertingModelSelect = true;
+				try {
+					await pi.setModel(event.previousModel);
+				} finally {
+					revertingModelSelect = false;
+				}
+				notifyUi(ctx, "Gemini Web runs in dedicated display chats. Use /new or /gw chats to open one.", "warning");
+				return;
+			}
+		}
 		if (!selected(ctx) && !uiState.remoteRunning) {
 			stopStatusPolling();
 		}
@@ -2076,126 +2123,154 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		return { cancel: true };
 	});
 
+	const runGeminiWebStatus = async (args: string | undefined, ctx: ExtensionContext): Promise<void> => {
+		latestCtx = ctx;
+		const rawArg = (args ?? "").trim();
+		const lowerArg = rawArg.toLowerCase();
+		if (lowerArg === "off" || lowerArg === "stop") {
+			postStreamBaseline = null;
+			stopAllPolling();
+			uiState = createIdleUiState();
+			renderLiveUi(ctx);
+			emitRemoteBusy(false);
+			notifyUi(ctx, "Stopped Gemini Web status watch.", "info");
+			return;
+		}
+
+		let baseUrl: string;
+		try {
+			baseUrl = resolveServerUrl(config);
+		} catch (err) {
+			notifyUi(ctx, err instanceof Error ? err.message : String(err), "warning");
+			return;
+		}
+		const apiKey = await resolveProviderApiKey(ctx);
+		activeBaseUrl = baseUrl;
+		activeApiKey = apiKey;
+
+		if (!activeAnchor) {
+			const restored = restoreBranchAnchor(ctx);
+			activeAnchor = restored.anchor;
+			lastPersistedAnchor = restored.persisted;
+		}
+
+		const isForeignArg = Boolean(rawArg && rawArg !== activeAnchor?.cid);
+		const queryCid = rawArg || activeAnchor?.cid || uiState.cid;
+		const querySessionId = rawArg ? "" : activeAnchor?.sessionId || uiState.sessionId || findLatestSessionId(ctx);
+		const hasRequestHandle = !rawArg && Boolean(activeAnchor?.requestId);
+
+		if (!queryCid && !querySessionId && !hasRequestHandle) {
+			notifyUi(ctx, "No active Gemini Web session or chat ID found.", "info");
+			return;
+		}
+
+		if (!queryCid && !querySessionId && hasRequestHandle) {
+			await reconcileRemoteRun(ctx, { reason: "manual", forceWarn: true });
+			return;
+		}
+
+		const res = await fetchChatLiveStatus(
+			baseUrl,
+			{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
+			{ apiKey },
+		);
+
+		if (!res.ok) {
+			if (!isForeignArg && activeAnchor && !uiState.streamActive) {
+				await reconcileRemoteRun(ctx, {
+					reason: "manual",
+					forceWarn: true,
+					preFetchedStatus: res,
+				});
+				return;
+			}
+			notifyUi(ctx, `Gemini Web status check failed: ${res.error}`, "warning");
+			return;
+		}
+
+		const remote = res.status;
+		const matchesBranchCid = Boolean(
+			!rawArg || (activeAnchor?.cid && (rawArg === activeAnchor.cid || remote.cid === activeAnchor.cid)),
+		);
+		const foreignWatch = Boolean(rawArg && !matchesBranchCid);
+
+		notifyUi(ctx, formatStatusNotification(remote), "info");
+
+		if (remote.running) {
+			stopStatusPolling();
+			if (!foreignWatch && activeAnchor && remote.cid && remote.cid !== activeAnchor.cid) {
+				persistRunAnchor({ ...activeAnchor, cid: remote.cid });
+			}
+			uiState = applyRemoteStatus(
+				{
+					...createIdleUiState(),
+					manualWatch: foreignWatch,
+					cid: remote.cid || queryCid,
+					sessionId: foreignWatch ? "" : querySessionId,
+					startedAtMs: uiState.startedAtMs || Date.now(),
+				},
+				remote,
+			);
+			postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
+			emitRemoteBusy(true);
+			renderLiveUi(ctx);
+			scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
+			return;
+		}
+
+		if (uiState.streamActive) {
+			return;
+		}
+
+		if (foreignWatch) {
+			postStreamBaseline = null;
+			stopStatusPolling();
+			uiState = {
+				...createIdleUiState(),
+				cid: activeAnchor?.cid ?? "",
+				sessionId: activeAnchor?.sessionId ?? "",
+			};
+			renderLiveUi(ctx);
+			emitRemoteBusy(false);
+			return;
+		}
+
+		await reconcileRemoteRun(ctx, {
+			reason: "manual",
+			forceWarn: true,
+			preFetchedStatus: res,
+		});
+	};
+
 	pi.registerCommand("gemini-web-status", {
 		description: "Check or watch live Gemini Web running status (/gemini-web-status [cid-or-url | off])",
 		handler: async (args, ctx) => {
-			latestCtx = ctx;
-			const rawArg = (args ?? "").trim();
-			const lowerArg = rawArg.toLowerCase();
-			if (lowerArg === "off" || lowerArg === "stop") {
-				postStreamBaseline = null;
-				stopAllPolling();
-				uiState = createIdleUiState();
-				renderLiveUi(ctx);
-				emitRemoteBusy(false);
-				notifyUi(ctx, "Stopped Gemini Web status watch.", "info");
-				return;
-			}
+			await runGeminiWebStatus(args, ctx);
+		},
+	});
 
+	registerGwCommand(pi, {
+		resolveAuth: async (ctx) => {
 			let baseUrl: string;
 			try {
 				baseUrl = resolveServerUrl(config);
 			} catch (err) {
-				notifyUi(ctx, err instanceof Error ? err.message : String(err), "warning");
-				return;
+				return { error: err instanceof Error ? err.message : String(err) };
 			}
 			const apiKey = await resolveProviderApiKey(ctx);
 			activeBaseUrl = baseUrl;
 			activeApiKey = apiKey;
-
-			if (!activeAnchor) {
-				const restored = restoreBranchAnchor(ctx);
-				activeAnchor = restored.anchor;
-				lastPersistedAnchor = restored.persisted;
-			}
-
-			const isForeignArg = Boolean(rawArg && rawArg !== activeAnchor?.cid);
-			const queryCid = rawArg || activeAnchor?.cid || uiState.cid;
-			const querySessionId = rawArg ? "" : activeAnchor?.sessionId || uiState.sessionId || findLatestSessionId(ctx);
-			const hasRequestHandle = !rawArg && Boolean(activeAnchor?.requestId);
-
-			if (!queryCid && !querySessionId && !hasRequestHandle) {
-				notifyUi(ctx, "No active Gemini Web session or chat ID found.", "info");
-				return;
-			}
-
-			if (!queryCid && !querySessionId && hasRequestHandle) {
-				await reconcileRemoteRun(ctx, { reason: "manual", forceWarn: true });
-				return;
-			}
-
-			const res = await fetchChatLiveStatus(
-				baseUrl,
-				{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
-				{ apiKey },
-			);
-
-			if (!res.ok) {
-				if (!isForeignArg && activeAnchor && !uiState.streamActive) {
-					await reconcileRemoteRun(ctx, {
-						reason: "manual",
-						forceWarn: true,
-						preFetchedStatus: res,
-					});
-					return;
-				}
-				notifyUi(ctx, `Gemini Web status check failed: ${res.error}`, "warning");
-				return;
-			}
-
-			const remote = res.status;
-			const matchesBranchCid = Boolean(
-				!rawArg || (activeAnchor?.cid && (rawArg === activeAnchor.cid || remote.cid === activeAnchor.cid)),
-			);
-			const foreignWatch = Boolean(rawArg && !matchesBranchCid);
-
-			notifyUi(ctx, formatStatusNotification(remote), "info");
-
-			if (remote.running) {
-				stopStatusPolling();
-				if (!foreignWatch && activeAnchor && remote.cid && remote.cid !== activeAnchor.cid) {
-					persistRunAnchor({ ...activeAnchor, cid: remote.cid });
-				}
-				uiState = applyRemoteStatus(
-					{
-						...createIdleUiState(),
-						manualWatch: foreignWatch,
-						cid: remote.cid || queryCid,
-						sessionId: foreignWatch ? "" : querySessionId,
-						startedAtMs: uiState.startedAtMs || Date.now(),
-					},
-					remote,
-				);
-				postStreamBaseline = { turnsCount: remote.turnsCount, latestRid: remote.latestRid };
-				emitRemoteBusy(true);
-				renderLiveUi(ctx);
-				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
-				return;
-			}
-
-			if (uiState.streamActive) {
-				return;
-			}
-
-			if (foreignWatch) {
-				postStreamBaseline = null;
-				stopStatusPolling();
-				uiState = {
-					...createIdleUiState(),
-					cid: activeAnchor?.cid ?? "",
-					sessionId: activeAnchor?.sessionId ?? "",
-				};
-				renderLiveUi(ctx);
-				emitRemoteBusy(false);
-				return;
-			}
-
-			await reconcileRemoteRun(ctx, {
-				reason: "manual",
-				forceWarn: true,
-				preFetchedStatus: res,
-			});
+			return { baseUrl, apiKey };
 		},
+		runStatus: async (ctx) => {
+			await runGeminiWebStatus("", ctx);
+		},
+		getActiveCid: (ctx) => {
+			const restored = activeAnchor ?? restoreBranchAnchor(ctx).anchor;
+			return uiState.cid || restored?.cid || "";
+		},
+		readBranchEntries: (ctx) => readBranchEntries(ctx),
+		notify: (ctx, msg, level) => notifyUi(ctx, msg, level),
 	});
 
 	pi.registerCommand("gemini-web-config", {

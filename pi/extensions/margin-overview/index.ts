@@ -104,9 +104,13 @@ export default function marginOverview(pi: ExtensionAPI) {
 			.catch(() => {});
 	};
 
-	const refreshFooterState = (ctx: ExtensionContext | null, branchOverride?: string | null): void => {
+	const refreshFooterState = (
+		ctx: ExtensionContext | null,
+		branchOverride?: string | null,
+		modelOverride?: ExtensionContext["model"],
+	): void => {
 		const acp = getAcpBridgeState();
-		const model = ctx?.model;
+		const model = modelOverride !== undefined ? modelOverride : ctx?.model;
 		const provider = model?.provider ?? "";
 		const modelId = model?.id ?? "";
 		const modelName = model?.name ?? "";
@@ -121,18 +125,23 @@ export default function marginOverview(pi: ExtensionAPI) {
 		}
 		const agyMode = acp.mode ?? "";
 		const isAgy = isAgyProvider(provider);
+		const isGeminiWeb = provider === "gemini-web";
 
-		const branchEntries = isAgy ? (ctx?.sessionManager?.getBranch?.() ?? []) : [];
-		const staleCompact = isAgy && isPostCompactStaleUsage(branchEntries);
-		const usage = ctx?.getContextUsage?.();
 		const overviewTokens =
 			typeof store.state.overview?.context?.tokens === "number" ? store.state.overview.context.tokens : null;
-		const tokens = typeof usage?.tokens === "number" ? usage.tokens : overviewTokens;
+		let staleCompact = false;
+		let tokens: number | null = null;
+		let piCtxText = "";
+		if (!isGeminiWeb) {
+			const branchEntries = isAgy ? (ctx?.sessionManager?.getBranch?.() ?? []) : [];
+			staleCompact = isAgy && isPostCompactStaleUsage(branchEntries);
+			const usage = ctx?.getContextUsage?.();
+			tokens = typeof usage?.tokens === "number" ? usage.tokens : overviewTokens;
+			piCtxText = staleCompact
+				? formatCompactedContext(compactThreshold)
+				: formatContextAgainstCompact(tokens, compactThreshold);
+		}
 		lastOverviewCtxTokens = overviewTokens;
-
-		const piCtxText = staleCompact
-			? formatCompactedContext(compactThreshold)
-			: formatContextAgainstCompact(tokens, compactThreshold);
 
 		const gitBranch =
 			branchOverride !== undefined ? branchOverride : (activeGetGitBranch?.() ?? store.state.gitBranch);
@@ -532,7 +541,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 	pi.on("model_select", (event, ctx) => {
 		latestCtx = ctx;
 		store.setModelProvider(event.model?.provider ?? ctx.model?.provider, event.model?.id ?? ctx.model?.id);
-		refreshFooterState(ctx);
+		refreshFooterState(ctx, undefined, event.model);
 		syncVisibility();
 	});
 

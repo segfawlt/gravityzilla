@@ -2654,3 +2654,176 @@ test("branch isolation on session_tree, context projection + sessionId reuse, an
 		},
 	);
 });
+
+test("Audit Fix 1: canReuseSessionTail skips error and aborted assistant turns and reuses Turn-1 fallbackAnchor", () => {
+	const fp = "fp-retry";
+	const anchor = formatAnchor("pi-gw-retry-1", 1, fp);
+
+	// After Turn 1 succeeded, Turn 2 failed with unstamped stopReason: "error" (and an aborted attempt)
+	const plan = planTasksTurn({
+		messages: [
+			{ role: "user", content: "turn 1" },
+			{ role: "assistant", provider: PROVIDER, responseId: anchor, stopReason: "stop", content: "ok 1" },
+			{ role: "user", content: "turn 2" },
+			{ role: "assistant", provider: PROVIDER, stopReason: "error", content: "partial" },
+			{ role: "user", content: "turn 2 retry" },
+			{ role: "assistant", provider: PROVIDER, stopReason: "aborted", content: "cut" },
+			{ role: "user", content: "turn 2 final retry" },
+		],
+		configFingerprint: fp,
+		mintId: () => "should-not-mint",
+	});
+	assert.equal(plan.reused, true);
+	assert.equal(plan.sessionId, "pi-gw-retry-1");
+	assert.equal(plan.nextAnchor, formatAnchor("pi-gw-retry-1", 2, fp));
+
+	// Turn 1 failed mid-stream after persisting a gemini-web:run anchor with remote cid/sessionId
+	const retryTurn1 = planTasksTurn({
+		messages: [
+			{ role: "user", content: "initial prompt" },
+			{ role: "assistant", provider: PROVIDER, stopReason: "error", content: "half output" },
+			{ role: "user", content: "retry prompt" },
+		],
+		configFingerprint: fp,
+		fallbackAnchor: {
+			sessionId: "pi-gw-turn1-abc",
+			turn: 1,
+			configFingerprint: fp,
+			cid: "c_turn1",
+		},
+		mintId: () => "fresh-wrong-id",
+	});
+	assert.equal(retryTurn1.reused, true);
+	assert.equal(retryTurn1.sessionId, "pi-gw-turn1-abc");
+	assert.equal(retryTurn1.nextAnchor, formatAnchor("pi-gw-turn1-abc", 1, fp));
+});
+
+test("Thin Display Mode 1B: gemini-web models report contextWindow 0", () => {
+	assert.ok(FALLBACK_TASKS_MODELS.length > 0);
+	for (const model of FALLBACK_TASKS_MODELS) {
+		assert.equal(model.contextWindow, 0);
+	}
+	const parsed = parseTasksModelsResponse({ data: [{ id: "carbon:tasks", display_name: "Carbon" }] });
+	assert.equal(parsed[0].contextWindow, 0);
+});
+
+test("Dedicated Session Lock 2A: blocks crossing provider on non-empty branch but allows empty branch and same-provider switch", async () => {
+	const h = createRecoveryTestHarness("http://127.0.0.1:8787");
+	try {
+		const geminiCarbon = { provider: PROVIDER, id: "carbon:tasks", name: "Carbon (Tasks)" };
+		const geminiNeon = { provider: PROVIDER, id: "neon:tasks", name: "Neon (Tasks)" };
+		const normalModel = { provider: "antigravity", id: "claude-opus", name: "Claude Opus" };
+
+		const setModelCalls = [];
+		h.pi.setModel = async (m) => {
+			setModelCalls.push(m);
+		};
+
+		// Empty branch: crossing allowed freely
+		h.setBranch([]);
+		h.ctx.model = geminiCarbon;
+		await h.emitEvent("model_select", { source: "set", previousModel: normalModel, model: geminiCarbon });
+		assert.equal(setModelCalls.length, 0);
+
+		// Non-empty branch: crossing from gemini-web to normal reverts
+		h.setBranch([{ type: "message", message: { role: "user", content: "hello" } }]);
+		h.ctx.model = normalModel;
+		await h.emitEvent("model_select", { source: "set", previousModel: geminiCarbon, model: normalModel });
+		assert.equal(setModelCalls.length, 1);
+		assert.equal(setModelCalls[0], geminiCarbon);
+		assert.match(h.notifyCalls.at(-1)?.msg ?? "", /dedicated display chats/i);
+
+		// Non-empty branch: switching between gemini-web models allowed
+		h.ctx.model = geminiNeon;
+		await h.emitEvent("model_select", { source: "set", previousModel: geminiCarbon, model: geminiNeon });
+		assert.equal(setModelCalls.length, 1);
+
+		// Non-empty branch: restore event allowed
+		h.ctx.model = normalModel;
+		await h.emitEvent("model_select", { source: "restore", previousModel: geminiCarbon, model: normalModel });
+		assert.equal(setModelCalls.length, 1);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("/gw commands: status, chats, open, and save", async () => {
+	await withHttpServer(
+		(req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (url.pathname === "/v1/chats") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						chats: [
+							{ cid: "c_abc123", title: "Alpha research" },
+							{ cid: "c_def456", title: "Beta review" },
+						],
+					}),
+				);
+				return;
+			}
+			if (url.pathname === "/v1/chats/status") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ cid: "c_abc123", running: false, turns_count: 1, latest_rid: "r_1" }));
+				return;
+			}
+			res.writeHead(404);
+			res.end("not found");
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			const saveDir = mkdtempSync(join(tmpdir(), "gw-save-"));
+			try {
+				const gwCmd = h.commands.get("gw");
+				assert.equal(typeof gwCmd?.handler, "function");
+
+				h.ctx.cwd = saveDir;
+				h.setBranch([
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: { version: 1, sessionId: "gw-sess-1", cid: "c_abc123", updatedAt: Date.now() },
+					},
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							content: [{ type: "text", text: "Latest reply markdown body." }],
+						},
+					},
+				]);
+
+				// /gw open strips leading c_
+				await gwCmd.handler("open", h.ctx);
+				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /https:\/\/gemini\.google\.com\/app\/abc123/);
+
+				// /gw save writes latest reply to path resolved against ctx.cwd
+				await gwCmd.handler("save out/reply.md", h.ctx);
+				const savedPath = join(saveDir, "out/reply.md");
+				assert.equal(readFileSync(savedPath, "utf8"), "Latest reply markdown body.");
+				assert.ok((h.notifyCalls.at(-1)?.msg ?? "").includes(savedPath));
+
+				// /gw chats lists chats when no interactive select is available
+				await gwCmd.handler("chats", h.ctx);
+				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /Alpha research/);
+				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /c_abc123/);
+
+				// /gw chats opens selection when ctx.ui.select exists
+				let newSessionCalled = false;
+				h.ctx.ui.select = async (_title, items) => items[1];
+				h.ctx.newSession = async () => {
+					newSessionCalled = true;
+				};
+				await gwCmd.handler("chats", h.ctx);
+				assert.equal(newSessionCalled, true);
+				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /https:\/\/gemini\.google\.com\/app\/def456/);
+			} finally {
+				rmSync(saveDir, { recursive: true, force: true });
+				await h.cleanup();
+			}
+		},
+	);
+});
