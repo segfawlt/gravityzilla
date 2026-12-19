@@ -182,6 +182,7 @@ export interface RegisterGwCommandDeps {
 	getActiveCid: (ctx: ExtensionContext) => string;
 	readBranchEntries: (ctx: ExtensionContext) => unknown[];
 	notify: (ctx: ExtensionContext, msg: string, level: "info" | "warning" | "error") => void;
+	onSelectChat?: (chat: RemoteChatItem, ctx: ExtensionContext) => Promise<void> | void;
 }
 
 export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps): void {
@@ -255,6 +256,7 @@ export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps)
 				if (typeof maybeNewSession === "function") {
 					await maybeNewSession.call(ctx);
 				}
+				await deps.onSelectChat?.(chosen, ctx);
 				deps.notify(ctx, `Selected Gemini Web chat ${chosen.cid}: ${url}`, "info");
 				return;
 			}

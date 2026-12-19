@@ -22,6 +22,7 @@ Use the `geminiweb2api` CLI directly from bash to delegate research, second opin
 - Pass `-f <file>` to attach source files or notes directly rather than pasting large blocks inline.
 - Pass `--json` when a script or agent needs the response text, `cid`, or job identifiers.
 - Run `geminiweb2api jobs wait <id>` when a task starts background subagents that complete after the first stream ends.
+- Set the `GEMINI_SERVER_URL` environment variable when targeting a non-default server URL.
 
 ## Boundaries
 

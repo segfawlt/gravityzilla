@@ -1842,19 +1842,18 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			return;
 		}
 
-		if (
+		const keepNewerInMemoryAnchor =
 			reason === "session-start" &&
-			activeAnchor &&
+			activeAnchor !== null &&
 			activeAnchor.sessionId === restored.anchor.sessionId &&
-			activeAnchor.updatedAt > restored.anchor.updatedAt
-		) {
-			// Keep newer in-memory anchor state when a mock runtime did not append entries into getBranch()
-		} else {
+			activeAnchor.updatedAt > restored.anchor.updatedAt;
+		const resolvedAnchor = keepNewerInMemoryAnchor && activeAnchor ? activeAnchor : restored.anchor;
+		if (!keepNewerInMemoryAnchor) {
 			activeAnchor = restored.anchor;
 			lastPersistedAnchor = restored.persisted;
 		}
 
-		if (activeAnchor.aborted) {
+		if (resolvedAnchor.aborted) {
 			return;
 		}
 
@@ -1864,8 +1863,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 		uiState = {
 			...createIdleUiState(),
-			cid: activeAnchor.cid ?? "",
-			sessionId: activeAnchor.sessionId,
+			cid: resolvedAnchor.cid ?? "",
+			sessionId: resolvedAnchor.sessionId,
 			startedAtMs: Date.now(),
 		};
 		void reconcileRemoteRun(ctx, { reason });
@@ -2068,14 +2067,21 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		) {
 			const entries = readBranchEntries(ctx);
 			if (hasConversationTurns(entries) && typeof pi.setModel === "function") {
+				let reverted: boolean | undefined;
 				revertingModelSelect = true;
 				try {
-					await pi.setModel(event.previousModel);
+					reverted = await pi.setModel(event.previousModel);
 				} finally {
 					revertingModelSelect = false;
 				}
-				notifyUi(ctx, "Gemini Web runs in dedicated display chats. Use /new or /gw chats to open one.", "warning");
-				return;
+				if (reverted !== false) {
+					notifyUi(
+						ctx,
+						"Gemini Web runs in dedicated display chats. Use /new or /gw chats to open one.",
+						"warning",
+					);
+					return;
+				}
 			}
 		}
 		if (!selected(ctx) && !uiState.remoteRunning) {
@@ -2271,6 +2277,22 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		},
 		readBranchEntries: (ctx) => readBranchEntries(ctx),
 		notify: (ctx, msg, level) => notifyUi(ctx, msg, level),
+		onSelectChat: (chat, ctx) => {
+			const cid = chat.cid.trim();
+			if (!cid) return;
+			stopAllPolling();
+			postStreamBaseline = null;
+			lastUnfinishedStreamText = "";
+			uiState = { ...createIdleUiState(), cid, manualWatch: true };
+			persistRunAnchor({
+				version: 1,
+				sessionId: cid,
+				cid,
+				updatedAt: Date.now(),
+			});
+			renderLiveUi(ctx);
+			updateStatus(ctx);
+		},
 	});
 
 	pi.registerCommand("gemini-web-config", {

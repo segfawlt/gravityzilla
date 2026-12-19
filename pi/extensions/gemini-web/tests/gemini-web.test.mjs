@@ -2742,6 +2742,17 @@ test("Dedicated Session Lock 2A: blocks crossing provider on non-empty branch bu
 		h.ctx.model = normalModel;
 		await h.emitEvent("model_select", { source: "restore", previousModel: geminiCarbon, model: normalModel });
 		assert.equal(setModelCalls.length, 1);
+
+		// Non-empty branch: suppressed warning when setModel returns false
+		const notifyCountBeforeFail = h.notifyCalls.length;
+		h.pi.setModel = async (m) => {
+			setModelCalls.push(m);
+			return false;
+		};
+		h.ctx.model = normalModel;
+		await h.emitEvent("model_select", { source: "set", previousModel: geminiCarbon, model: normalModel });
+		assert.equal(setModelCalls.length, 2);
+		assert.equal(h.notifyCalls.length, notifyCountBeforeFail);
 	} finally {
 		await h.cleanup();
 	}
@@ -2816,9 +2827,15 @@ test("/gw commands: status, chats, open, and save", async () => {
 				h.ctx.ui.select = async (_title, items) => items[1];
 				h.ctx.newSession = async () => {
 					newSessionCalled = true;
+					h.setBranch([]);
+					await h.emitEvent("session_start", {});
 				};
 				await gwCmd.handler("chats", h.ctx);
 				assert.equal(newSessionCalled, true);
+				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /https:\/\/gemini\.google\.com\/app\/def456/);
+
+				// /gw open immediately resolves the selected chat ID
+				await gwCmd.handler("open", h.ctx);
 				assert.match(h.notifyCalls.at(-1)?.msg ?? "", /https:\/\/gemini\.google\.com\/app\/def456/);
 			} finally {
 				rmSync(saveDir, { recursive: true, force: true });

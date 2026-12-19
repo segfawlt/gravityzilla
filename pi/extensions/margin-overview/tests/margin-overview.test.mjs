@@ -1892,7 +1892,6 @@ test("Margin overview does not call Pi runtime action methods during extension l
 			assert.equal(ctxSlot.render({ snapshot: getFooterSnapshot(), theme: ctx.ui.theme }), "");
 		}
 
-		// Switching back to normal provider via model_select immediately recomputes context usage
 		handlers.get("model_select")({ source: "set", previousModel: geminiWebModel, model: normalModel }, ctx);
 		assert.equal(getContextUsageCalls, callsBeforeSwitch + 1);
 		assert.equal(getFooterSnapshot().tokens, 120_000);
