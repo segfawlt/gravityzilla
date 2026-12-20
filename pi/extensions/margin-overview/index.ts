@@ -47,6 +47,88 @@ function formatFooterModelFromSnapshot(snapshot: FooterSnapshot): string {
 	return clean;
 }
 
+export interface TmuxParkedPollerOptions {
+	getEnv?: () => NodeJS.ProcessEnv;
+	execTmux?: (args: string[]) => Promise<{ stdout: string }>;
+	onParkedChange: (parked: boolean) => void;
+}
+
+export function createTmuxParkedPoller(opts: TmuxParkedPollerOptions): {
+	check: () => void;
+	setParked: (nextParked: boolean) => void;
+	isParked: () => boolean;
+	reset: () => void;
+	dispose: () => void;
+} {
+	const getEnv = opts.getEnv ?? (() => process.env);
+	const execTmux =
+		opts.execTmux ?? ((args: string[]) => execFileAsync("tmux", args, { encoding: "utf8", timeout: 2000 }));
+	let parked = false;
+	let inFlight = false;
+	let queued = false;
+	let disposed = false;
+	let seq = 0;
+
+	const applyParked = (nextParked: boolean): void => {
+		if (nextParked !== parked) {
+			parked = nextParked;
+			opts.onParkedChange(parked);
+		}
+	};
+
+	const check = (): void => {
+		if (disposed) return;
+		const env = getEnv();
+		const paneId = env.TMUX_PANE;
+		if (!env.TMUX || !paneId) {
+			seq += 1;
+			queued = false;
+			applyParked(false);
+			return;
+		}
+		if (inFlight) {
+			queued = true;
+			return;
+		}
+		inFlight = true;
+		const reqSeq = ++seq;
+		const socket = env.PI_MUX_TMUX_SOCKET?.trim();
+		const args = [...(socket ? ["-L", socket] : []), "display-message", "-t", paneId, "-p", "#{session_name}"];
+		void execTmux(args)
+			.then(({ stdout }) => {
+				if (disposed || seq !== reqSeq) return;
+				applyParked(stdout.trim() === POOL_SESSION);
+			})
+			.catch(() => {})
+			.finally(() => {
+				inFlight = false;
+				if (queued && !disposed) {
+					queued = false;
+					check();
+				}
+			});
+	};
+
+	return {
+		check,
+		setParked(nextParked: boolean) {
+			seq += 1;
+			queued = false;
+			applyParked(nextParked);
+		},
+		isParked: () => parked,
+		reset() {
+			disposed = false;
+		},
+		dispose() {
+			disposed = true;
+			queued = false;
+			seq += 1;
+			parked = false;
+		},
+	};
+}
+
 export default function marginOverview(pi: ExtensionAPI) {
 	const cfg = readPiAgyConfig(getAgentDir());
 	const toggleKey = cfg.keymaps.toggleMarginSidebar;
@@ -55,7 +137,6 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const store = new MarginStore();
 	let mounted = false;
 	let btwOpen = false;
-	let parkedInMux = false;
 	let compactThreshold = cfg.autoCompact.thresholdTokens;
 	let handle: OverlayHandle | null = null;
 	let dockHandle: DockSlotHandle | null = null;
@@ -76,32 +157,18 @@ export default function marginOverview(pi: ExtensionAPI) {
 		return store.shouldShow();
 	};
 
+	const parkedPoller = createTmuxParkedPoller({
+		onParkedChange: () => syncPauseState(),
+	});
+
 	const syncPauseState = (tui?: TUI | null): void => {
-		const paused = parkedInMux || !isSidebarVisibleNow(tui);
+		const paused = parkedPoller.isParked() || !isSidebarVisibleNow(tui);
 		store.setTimersPaused(paused);
 	};
 
 	const checkTmuxParkedAsync = (): void => {
-		const paneId = process.env.TMUX_PANE;
-		if (!process.env.TMUX || !paneId) {
-			if (parkedInMux) {
-				parkedInMux = false;
-				syncPauseState();
-			}
-			return;
-		}
-		const socket = process.env.PI_MUX_TMUX_SOCKET?.trim();
-		const args = [...(socket ? ["-L", socket] : []), "display-message", "-t", paneId, "-p", "#{session_name}"];
-		void execFileAsync("tmux", args, { encoding: "utf8", timeout: 2000 })
-			.then(({ stdout }) => {
-				if (disposed) return;
-				const nextParked = stdout.trim() === POOL_SESSION;
-				if (nextParked !== parkedInMux) {
-					parkedInMux = nextParked;
-					syncPauseState();
-				}
-			})
-			.catch(() => {});
+		if (disposed) return;
+		parkedPoller.check();
 	};
 
 	const refreshFooterState = (ctx: ExtensionContext | null, branchOverride?: string | null): void => {
@@ -213,11 +280,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const unsubMuxParked = pi.events.on("mux:parked", (data) => {
 		const rec = data as { parked?: unknown } | undefined;
-		const nextParked = Boolean(rec?.parked);
-		if (nextParked !== parkedInMux) {
-			parkedInMux = nextParked;
-			syncPauseState();
-		}
+		parkedPoller.setParked(Boolean(rec?.parked));
 	});
 
 	const unsubSuspend = pi.events.on("margin:suspend", () => {
@@ -495,6 +558,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
+		parkedPoller.reset();
 		latestCtx = ctx;
 		const acp = getAcpBridgeState();
 		store.resetSession({
@@ -543,7 +607,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	pi.on("agent_start", (_event, ctx) => {
 		latestCtx = ctx;
-		parkedInMux = false;
+		parkedPoller.setParked(false);
 		syncPauseState();
 		store.onAgentStart(ctx.cwd);
 	});
@@ -587,7 +651,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 		unsubCompactDone();
 		unregisterSlots();
 		btwOpen = false;
-		parkedInMux = false;
+		parkedPoller.dispose();
 		activeGetGitBranch = null;
 		store.dispose();
 		const shuttingTui = tuiRef;

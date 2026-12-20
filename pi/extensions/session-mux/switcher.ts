@@ -176,6 +176,7 @@ export class SessionMuxPicker implements Component {
 	#notice: string | null = null;
 	#spinnerFrame = 0;
 	#disposed = false;
+	#disableTimers = false;
 	#refreshInFlight = false;
 	#refreshTimer: ReturnType<typeof setInterval> | undefined;
 	#spinnerTimer: ReturnType<typeof setInterval> | undefined;
@@ -233,21 +234,43 @@ export class SessionMuxPicker implements Component {
 		}
 		void this.#initializeAsync().catch(() => {});
 
-		if (!opts.disableTimers) {
+		this.#disableTimers = Boolean(opts.disableTimers);
+		if (!this.#disableTimers) {
 			this.#refreshTimer = setInterval(() => {
 				if (this.#disposed) return;
 				this.#refreshLiveOnly();
 			}, 1000);
 			if (typeof this.#refreshTimer.unref === "function") this.#refreshTimer.unref();
-
-			this.#spinnerTimer = setInterval(() => {
-				if (this.#disposed) return;
-				if (!this.#live.some((hb) => hb.busy)) return;
-				this.#spinnerFrame = (this.#spinnerFrame + 1) % SPINNER_FRAMES.length;
-				this.#tui.requestRender();
-			}, 110);
-			if (typeof this.#spinnerTimer.unref === "function") this.#spinnerTimer.unref();
 		}
+		this.#syncSpinnerTimer();
+	}
+
+	get hasSpinnerTimer(): boolean {
+		return Boolean(this.#spinnerTimer);
+	}
+
+	#stopSpinnerTimer(): void {
+		if (this.#spinnerTimer) {
+			clearInterval(this.#spinnerTimer);
+			this.#spinnerTimer = undefined;
+		}
+	}
+
+	#syncSpinnerTimer(): void {
+		if (this.#disableTimers || this.#disposed || !this.#live.some((hb) => hb.busy)) {
+			this.#stopSpinnerTimer();
+			return;
+		}
+		if (this.#spinnerTimer) return;
+		this.#spinnerTimer = setInterval(() => {
+			if (this.#disposed || !this.#live.some((hb) => hb.busy)) {
+				this.#stopSpinnerTimer();
+				return;
+			}
+			this.#spinnerFrame = (this.#spinnerFrame + 1) % SPINNER_FRAMES.length;
+			this.#tui.requestRender();
+		}, 110);
+		if (typeof this.#spinnerTimer.unref === "function") this.#spinnerTimer.unref();
 	}
 
 	#markDirtyAndRender(): void {
@@ -312,6 +335,7 @@ export class SessionMuxPicker implements Component {
 		this.#lastLiveSig = nextSig;
 		this.#live = snap.live;
 		this.#poolPanes = snap.poolPanes;
+		this.#syncSpinnerTimer();
 		if (liveChanged) {
 			this.#rebuildRows(this.selectedItem?.sessionFile);
 		}
@@ -1258,10 +1282,7 @@ export class SessionMuxPicker implements Component {
 			clearInterval(this.#refreshTimer);
 			this.#refreshTimer = undefined;
 		}
-		if (this.#spinnerTimer) {
-			clearInterval(this.#spinnerTimer);
-			this.#spinnerTimer = undefined;
-		}
+		this.#stopSpinnerTimer();
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

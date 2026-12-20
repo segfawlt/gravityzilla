@@ -300,3 +300,33 @@ test("rapid chunks coalesce into a single report after 60ms, and kill clears pen
 	await vi.advanceTimersByTimeAsync(100);
 	expect(updates().length, "kill cleared any pending reportTimer").toBe(beforeKill);
 });
+
+test("repeated kill and release deduplicates SIGKILL grace timers and skips child.kill after ESRCH", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	onTestFinished(() => {
+		vi.useRealTimers();
+	});
+	const { all } = terminals();
+	const { terminalId } = all.create(
+		{
+			sessionId: "s",
+			...node('process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'),
+		},
+		"/",
+	);
+	const killSpy = vi.spyOn(process, "kill");
+	onTestFinished(() => {
+		killSpy.mockRestore();
+	});
+
+	all.kill("s", terminalId);
+	all.kill("s", terminalId);
+	all.release("s", terminalId);
+
+	const beforeGrace = killSpy.mock.calls.filter(([, sig]) => sig === "SIGKILL").length;
+	expect(beforeGrace).toBe(0);
+
+	await vi.advanceTimersByTimeAsync(1100);
+	const sigkills = killSpy.mock.calls.filter(([, sig]) => sig === "SIGKILL");
+	expect(sigkills.length).toBe(1);
+});

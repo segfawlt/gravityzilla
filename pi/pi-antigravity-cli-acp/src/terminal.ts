@@ -93,13 +93,16 @@ function signal(child: ChildProcess, name: NodeJS.Signals) {
 		try {
 			process.kill(-child.pid, name);
 			return;
-		} catch {}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return;
+		}
 	}
 	child.kill(name);
 }
 
 export class Terminals {
 	#all = new Map<string, Running>();
+	#killTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	#count = 0;
 	#report: Report;
 
@@ -160,6 +163,14 @@ export class Terminals {
 		return this.#get(sessionId, terminalId).exited;
 	}
 
+	#clearKillTimer(terminalId: string) {
+		const timer = this.#killTimers.get(terminalId);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			this.#killTimers.delete(terminalId);
+		}
+	}
+
 	kill(sessionId: string, terminalId: string): Record<string, never> {
 		const running = this.#get(sessionId, terminalId);
 		if (running.reportTimer !== undefined) {
@@ -167,7 +178,14 @@ export class Terminals {
 			this.#all.set(terminalId, { ...running, reportTimer: undefined });
 		}
 		signal(running.child, "SIGTERM");
-		setTimeout(() => signal(running.child, "SIGKILL"), KILL_GRACE_MS).unref();
+		if (!this.#killTimers.has(terminalId)) {
+			const timer = setTimeout(() => {
+				this.#killTimers.delete(terminalId);
+				signal(running.child, "SIGKILL");
+			}, KILL_GRACE_MS);
+			timer.unref();
+			this.#killTimers.set(terminalId, timer);
+		}
 		return {};
 	}
 
@@ -204,6 +222,17 @@ export class Terminals {
 			};
 			const closed = new Promise<void>((done) => child.once("close", () => done()));
 			child.once("exit", (exitCode, signalName) => {
+				if (!GROUPS || child.pid === undefined) {
+					this.#clearKillTimer(terminalId);
+				} else {
+					try {
+						process.kill(-child.pid, 0);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException)?.code === "ESRCH") {
+							this.#clearKillTimer(terminalId);
+						}
+					}
+				}
 				const drained = new Promise((done) => setTimeout(done, DRAIN_MS).unref());
 				const finish = () => end({ exitCode, signal: signalName });
 				void Promise.race([closed, drained]).then(finish, finish);

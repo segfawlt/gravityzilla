@@ -18,6 +18,7 @@ import {
 	findLiveBySessionFile,
 	hasStaleHeartbeats,
 	heartbeatFilePath,
+	inspectHeartbeats,
 	listActiveHeartbeats,
 	type SessionHeartbeat,
 	SessionHeartbeatTracker,
@@ -150,6 +151,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 	let remoteBusy = false;
 	let runSeq = 0;
 	let visSeq = 0;
+	let visCheckInFlight = false;
+	let visCheckQueued = false;
+	let pendingSwitcherTimer: ReturnType<typeof setTimeout> | null = null;
 	let unreadFocusTimer: ReturnType<typeof setInterval> | null = null;
 	let unsubTerminalInput: (() => void) | null = null;
 	let unsubGwBusy: (() => void) | null = null;
@@ -280,6 +284,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 	const clearUnreadDone = (): void => {
 		runSeq += 1;
 		visSeq += 1;
+		visCheckInFlight = false;
+		visCheckQueued = false;
 		stopUnreadFocusTimer();
 		tracker.setUnreadDone(false);
 	};
@@ -299,6 +305,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 	const checkParkedInMuxAsync = (): void => {
 		const paneId = process.env.TMUX_PANE;
 		if (!inTmux() || !paneId) {
+			visCheckQueued = false;
 			if (parkedInMux) {
 				parkedInMux = false;
 				pi.events?.emit?.("mux:parked", { parked: false });
@@ -307,6 +314,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 			stopUnreadFocusTimer();
 			return;
 		}
+		if (visCheckInFlight) {
+			visCheckQueued = true;
+			return;
+		}
+		visCheckInFlight = true;
 		const reqVisSeq = ++visSeq;
 		void getTmuxPaneVisibilityAsync(paneId, tmuxSocket)
 			.then((vis) => {
@@ -325,13 +337,19 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 					stopUnreadFocusTimer();
 				}
 			})
-			.catch(() => {});
+			.catch(() => {})
+			.finally(() => {
+				visCheckInFlight = false;
+				if (visCheckQueued && !isShutDown) {
+					visCheckQueued = false;
+					checkParkedInMuxAsync();
+				}
+			});
 	};
 
-	const refreshLiveTmuxSnapshotAsync = (forcePoolQuery = false): void => {
+	const refreshLiveTmuxSnapshotAsync = (forcePoolQuery = false, knownStale?: boolean): void => {
 		if (isShutDown || !inTmux() || asyncTmuxRefreshInFlight) return;
-		const dir = getHeartbeatsDir();
-		const stale = hasStaleHeartbeats(dir);
+		const stale = knownStale ?? hasStaleHeartbeats(getHeartbeatsDir());
 		if (!stale && !forcePoolQuery) return;
 
 		asyncTmuxRefreshInFlight = true;
@@ -364,11 +382,15 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 		}
 		checkParkedInMuxAsync();
 		if (isSidebarPausedNow()) return;
-		if (triggerTmuxPoolQuery || hasStaleHeartbeats(getHeartbeatsDir())) {
-			refreshLiveTmuxSnapshotAsync(triggerTmuxPoolQuery);
+		if (triggerTmuxPoolQuery) {
+			refreshLiveTmuxSnapshotAsync(true);
 		}
-		if (sidebarComp?.refresh()) {
-			getActiveTui()?.requestRender();
+		if (sidebarComp) {
+			if (sidebarComp.refresh()) {
+				getActiveTui()?.requestRender();
+			}
+		} else if (!triggerTmuxPoolQuery && hasStaleHeartbeats(getHeartbeatsDir())) {
+			refreshLiveTmuxSnapshotAsync(false, true);
 		}
 	};
 
@@ -519,13 +541,13 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 		const currentFile = ctx.sessionManager.getSessionFile();
 		if (tmuxActive) {
 			const dir = getHeartbeatsDir();
-			if (hasStaleHeartbeats(dir)) {
-				refreshLiveTmuxSnapshotAsync(false);
-			}
-			const live = listActiveHeartbeats({
+			const { live, hadStale } = inspectHeartbeats({
 				dir,
 				isPaneAlive: cachedAllPanes.size > 0 ? (paneId) => cachedAllPanes.has(paneId) : undefined,
 			});
+			if (hadStale) {
+				refreshLiveTmuxSnapshotAsync(false, true);
+			}
 			return { live, poolPanes: new Set(cachedPoolPanes) };
 		}
 		const synth: SessionHeartbeat[] = currentFile
@@ -1146,6 +1168,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 			clearTimeout(sidebarMountTimer);
 			sidebarMountTimer = null;
 		}
+		if (pendingSwitcherTimer) {
+			clearTimeout(pendingSwitcherTimer);
+			pendingSwitcherTimer = null;
+		}
 		sidebarDockHandle?.dispose();
 		sidebarDockHandle = null;
 		sidebarComp?.dispose();
@@ -1238,9 +1264,12 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 		}
 		if (choice === PICK_FOLDER || choice === OPEN_SWITCHER) {
 			const mode = choice === PICK_FOLDER ? "pick-folder" : "sessions";
-			setTimeout(() => {
-				void openSwitcher(ctx, mode);
+			if (pendingSwitcherTimer) clearTimeout(pendingSwitcherTimer);
+			pendingSwitcherTimer = setTimeout(() => {
+				pendingSwitcherTimer = null;
+				if (!isShutDown) void openSwitcher(ctx, mode);
 			}, 0);
+			pendingSwitcherTimer.unref?.();
 			return { action: "handled" };
 		}
 		return { action: "handled" };

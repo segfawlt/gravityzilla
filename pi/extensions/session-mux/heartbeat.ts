@@ -224,18 +224,22 @@ export function hasStaleHeartbeats(dir = defaultHeartbeatDir(), nowMs = Date.now
 	return false;
 }
 
-/**
- * List active Pi slots with living PIDs and fresh (or tmux-pane-verified) heartbeats.
- * Passing `isPaneAlive` preserves living sessions across laptop sleep/wake stalls.
- */
-export function listActiveHeartbeats(opts?: {
+export interface HeartbeatInspectionOptions {
 	dir?: string;
 	nowMs?: number;
 	isPidAlive?: (pid: number) => boolean;
 	isPaneAlive?: (paneId: string) => boolean;
-}): SessionHeartbeat[] {
+}
+
+/**
+ * Inspect active Pi heartbeats and report whether any entry on disk was stale in one directory pass.
+ */
+export function inspectHeartbeats(opts?: HeartbeatInspectionOptions): {
+	live: SessionHeartbeat[];
+	hadStale: boolean;
+} {
 	const dir = opts?.dir ?? defaultHeartbeatDir();
-	if (!existsSync(dir)) return [];
+	if (!existsSync(dir)) return { live: [], hadStale: false };
 
 	const nowMs = opts?.nowMs ?? Date.now();
 	const cutoff = nowMs - HEARTBEAT_STALE_MS;
@@ -245,9 +249,10 @@ export function listActiveHeartbeats(opts?: {
 	try {
 		names = readdirSync(dir);
 	} catch {
-		return [];
+		return { live: [], hadStale: false };
 	}
 
+	let hadStale = false;
 	const bySession = new Map<string, { mtimeMs: number; hb: SessionHeartbeat }>();
 	for (const name of names) {
 		if (!name.endsWith(".json")) continue;
@@ -258,9 +263,10 @@ export function listActiveHeartbeats(opts?: {
 		} catch {
 			continue;
 		}
+		const stale = mtimeMs < cutoff;
+		if (stale) hadStale = true;
 		const hb = readHeartbeatFile(full);
 		const pidAlive = hb ? isAlive(hb.pid) : false;
-		const stale = mtimeMs < cutoff;
 		const keepStale = Boolean(hb && pidAlive && stale && opts?.isPaneAlive?.(hb.paneId));
 		if (!hb || !pidAlive || (stale && !keepStale)) {
 			try {
@@ -274,7 +280,18 @@ export function listActiveHeartbeats(opts?: {
 		}
 	}
 
-	return [...bySession.values()].map((entry) => entry.hb);
+	return {
+		live: [...bySession.values()].map((entry) => entry.hb),
+		hadStale,
+	};
+}
+
+/**
+ * List active Pi slots with living PIDs and fresh (or tmux-pane-verified) heartbeats.
+ * Passing `isPaneAlive` preserves living sessions across laptop sleep/wake stalls.
+ */
+export function listActiveHeartbeats(opts?: HeartbeatInspectionOptions): SessionHeartbeat[] {
+	return inspectHeartbeats(opts).live;
 }
 
 /** Match a live Pi session across all working directories by exact session file path. */

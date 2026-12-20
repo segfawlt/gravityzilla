@@ -39,6 +39,7 @@ import {
 import {
 	findLiveBySessionFile,
 	heartbeatFilePath,
+	inspectHeartbeats,
 	listActiveHeartbeats,
 	SessionHeartbeatTracker,
 } from "../heartbeat.ts";
@@ -5598,4 +5599,117 @@ test("sessionMuxExtension marks unreadDone on clean background settle and clears
 			else process.env.PATH = origPath;
 		}
 	});
+});
+
+test("OpenedSessionsSidebar and SessionMuxPicker stop spinner timers when all sessions are idle and start on busy", () => {
+	withHermeticEnv(({ root }) => {
+		let busy = false;
+		const loadLive = () => ({
+			live: [
+				{
+					paneId: "%1",
+					sessionFile: join(root, "s.jsonl"),
+					cwd: root,
+					pid: process.pid,
+					owner: "%1",
+					busy,
+				},
+			],
+			poolPanes: new Set(),
+		});
+
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive,
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+		});
+		assert.equal(sidebar.hasSpinnerTimer, false);
+
+		busy = true;
+		sidebar.refresh();
+		assert.equal(sidebar.hasSpinnerTimer, true);
+
+		busy = false;
+		sidebar.refresh();
+		assert.equal(sidebar.hasSpinnerTimer, false);
+		sidebar.dispose();
+
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(140, 28),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			inTmux: true,
+			initialSavedSessions: [],
+			progressCache: new SessionProgressCache(),
+			loadLive,
+			loadSavedSessions: async () => [],
+			onRename: () => {},
+			onArchiveChange: () => {},
+			onCloseSession: async () => ({ ok: true }),
+			onDeleteSession: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onDone: () => {},
+			homeDir: root,
+		});
+		assert.equal(picker.hasSpinnerTimer, false);
+		picker.dispose();
+	});
+});
+
+test("inspectHeartbeats reports stale status and prunes dead stale files in one pass", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-inspect-hb-"));
+	try {
+		const freshFile = heartbeatFilePath(root, "%1");
+		const staleFile = heartbeatFilePath(root, "%2");
+		const nowMs = Date.now();
+		writeFileSync(
+			freshFile,
+			JSON.stringify({
+				paneId: "%1",
+				sessionFile: join(root, "a.jsonl"),
+				cwd: root,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+			}),
+		);
+		writeFileSync(
+			staleFile,
+			JSON.stringify({
+				paneId: "%2",
+				sessionFile: join(root, "b.jsonl"),
+				cwd: root,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+			}),
+		);
+		const oldDate = new Date(nowMs - 60_000);
+		utimesSync(staleFile, oldDate, oldDate);
+
+		const res = inspectHeartbeats({ dir: root, nowMs });
+		assert.equal(res.hadStale, true);
+		assert.equal(res.live.length, 1);
+		assert.equal(res.live[0].paneId, "%1");
+		assert.equal(existsSync(staleFile), false);
+
+		const second = inspectHeartbeats({ dir: root, nowMs });
+		assert.equal(second.hadStale, false);
+		assert.equal(second.live.length, 1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
