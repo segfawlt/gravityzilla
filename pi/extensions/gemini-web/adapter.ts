@@ -166,6 +166,7 @@ export interface TasksTurnEndInfo {
 export interface TasksStreamAdapterDeps {
 	getConfig: () => GeminiWebConfig;
 	getFingerprint: () => string;
+	getSeedSessionId?: (piSessionId?: string) => string | undefined;
 	onTurnStart?: (info: TasksTurnStartInfo) => void;
 	onStatusComment?: (comment: StreamStatusComment) => void;
 	onThinkingDelta?: (delta: string) => void;
@@ -187,6 +188,7 @@ export function createTasksStreamHandler(deps: TasksStreamAdapterDeps) {
 		const plan = planTasksTurn({
 			messages: context.messages as readonly TranscriptMessageLike[],
 			piSessionId: options?.sessionId,
+			seedSessionId: deps.getSeedSessionId?.(options?.sessionId),
 			configFingerprint: deps.getFingerprint(),
 			systemPrompt,
 		});

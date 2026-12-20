@@ -29,6 +29,7 @@ export interface TranscriptMessageLike {
 export interface PlanTasksTurnInput {
 	messages: readonly TranscriptMessageLike[];
 	piSessionId?: string;
+	seedSessionId?: string;
 	configFingerprint: string;
 	systemPrompt?: string;
 	mintId?: () => string;
@@ -163,8 +164,15 @@ export function planTasksTurn(input: PlanTasksTurnInput): PlannedTasksTurn {
 	}
 
 	if (!reused) {
-		sessionId = mintId ? mintId() : defaultMintId(piSessionId);
-		nextTurn = 1;
+		const seed = !latest ? input.seedSessionId?.trim() : "";
+		if (seed) {
+			reused = true;
+			sessionId = seed;
+			nextTurn = 1;
+		} else {
+			sessionId = mintId ? mintId() : defaultMintId(piSessionId);
+			nextTurn = 1;
+		}
 	}
 
 	const requestMessages: OpenAIChatMessage[] = [];

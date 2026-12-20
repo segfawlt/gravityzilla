@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { registerFooterSlot } from "../_shared/footer.ts";
+import { registerGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
 import {
@@ -34,6 +35,12 @@ import {
 	type GeminiWebUiState,
 } from "./status.ts";
 import type { StreamStatusComment } from "./stream.ts";
+import {
+	advanceBindingAfterPiTurn,
+	createGeminiWebChatBridge,
+	WEB_CHAT_BINDING_CUSTOM_TYPE,
+	type WebChatBindingEntry,
+} from "./web-chats.ts";
 
 const STATUS_KEY = "gemini-web";
 const WIDGET_KEY = "gemini-web-status";
@@ -69,22 +76,49 @@ async function resolveProviderApiKey(ctx: ExtensionContext | undefined): Promise
 	return fromEnv || undefined;
 }
 
+function findWebBindingEntry(ctx: ExtensionContext | undefined): WebChatBindingEntry | null {
+	try {
+		const branch = ctx?.sessionManager?.getBranch?.();
+		if (!Array.isArray(branch)) return null;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
+			if (entry?.type !== "custom" || entry.customType !== WEB_CHAT_BINDING_CUSTOM_TYPE) continue;
+			const data = entry.data;
+			if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+			const rec = data as Record<string, unknown>;
+			const cid = typeof rec.cid === "string" ? rec.cid.trim() : "";
+			const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+			if (!cid || !sessionId) continue;
+			const account =
+				typeof rec.account === "number" && Number.isFinite(rec.account) ? Math.max(0, Math.floor(rec.account)) : 0;
+			return {
+				cid,
+				account,
+				sessionId,
+				inProgressOnOpen: Boolean(rec.inProgressOnOpen),
+			};
+		}
+	} catch {}
+	return null;
+}
+
 function findLatestSessionId(ctx: ExtensionContext | undefined): string {
 	try {
 		const branch = ctx?.sessionManager?.getBranch?.();
-		if (!Array.isArray(branch)) return "";
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i] as {
-				type?: string;
-				message?: { role?: string; provider?: string; responseId?: string };
-			};
-			if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
-			if (entry.message.provider !== PROVIDER) continue;
-			const parsed = parseAnchor(entry.message.responseId);
-			if (parsed?.sessionId) return parsed.sessionId;
+		if (Array.isArray(branch)) {
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i] as {
+					type?: string;
+					message?: { role?: string; provider?: string; responseId?: string };
+				};
+				if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+				if (entry.message.provider !== PROVIDER) continue;
+				const parsed = parseAnchor(entry.message.responseId);
+				if (parsed?.sessionId) return parsed.sessionId;
+			}
 		}
 	} catch {}
-	return "";
+	return findWebBindingEntry(ctx)?.sessionId ?? "";
 }
 
 export interface GeminiWebExtensionOptions {
@@ -120,6 +154,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let lastEmittedBusy: boolean | null = null;
 	let unsubFooterSlot: (() => void) | null = null;
 	let unsubMuxParked: (() => void) | null = null;
+	let unsubChatBridge: (() => void) | null = null;
 
 	const emitRemoteBusy = (busy: boolean, settled = false) => {
 		if (lastEmittedBusy === busy && !settled) return;
@@ -409,6 +444,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	const streamHandler = createTasksStreamHandler({
 		getConfig: () => config,
 		getFingerprint: () => configFingerprint(config, resetNonce),
+		getSeedSessionId: () => findWebBindingEntry(latestCtx)?.sessionId,
 		onTurnStart: ({ sessionId, baseUrl, apiKey }) => {
 			if (disposed) return;
 			stopAllPolling();
@@ -449,8 +485,13 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			};
 			renderLiveUi(latestCtx);
 		},
-		onTurnEnd: ({ outcome }) => {
+		onTurnEnd: ({ sessionId, outcome }) => {
 			if (disposed) return;
+			if (outcome === "done") {
+				try {
+					advanceBindingAfterPiTurn(getAgentDir(), sessionId, { latestRid: uiState.latestRid });
+				} catch {}
+			}
 			uiState = {
 				...uiState,
 				streamActive: false,
@@ -549,16 +590,34 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		return Boolean(config.serverUrl.trim() || process.env.GEMINI_SERVER_URL?.trim());
 	};
 
+	const ensureChatBridge = () => {
+		if (unsubChatBridge) return;
+		const bridge = createGeminiWebChatBridge({
+			getAgentDir: () => getAgentDir(),
+			getBaseUrl: () => safeResolveServerUrl(config),
+			getApiKey: () => resolveProviderApiKey(latestCtx),
+			getFingerprint: () => `${configFingerprint(config)}#${resetNonce}`,
+		});
+		unsubChatBridge = registerGeminiWebChatBridge(bridge);
+	};
+
 	const probeBranchSessionStatus = (ctx: ExtensionContext | undefined) => {
-		if (disposed || process.env.PI_OFFLINE === "1" || !selected(ctx)) return;
-		const anchorSessionId = findLatestSessionId(ctx);
-		if (!anchorSessionId) return;
+		if (disposed || process.env.PI_OFFLINE === "1") return;
+		const binding = findWebBindingEntry(ctx);
+		if (!selected(ctx) && !binding?.inProgressOnOpen) return;
+		const anchorSessionId = binding?.sessionId || findLatestSessionId(ctx);
+		const queryCid = binding?.inProgressOnOpen ? binding.cid : "";
+		if (!anchorSessionId && !queryCid) return;
 		uiState = {
 			...createIdleUiState(),
+			cid: queryCid,
 			sessionId: anchorSessionId,
 			startedAtMs: Date.now(),
 		};
-		void pollStatusOnce({ scheduleFollowUp: true, queryOverride: { sessionId: anchorSessionId } });
+		void pollStatusOnce({
+			scheduleFollowUp: true,
+			queryOverride: { cid: queryCid || undefined, sessionId: anchorSessionId || undefined },
+		});
 	};
 
 	const ensureMuxParkedSub = () => {
@@ -581,6 +640,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	};
 
 	ensureFooterSlot();
+	ensureChatBridge();
 	ensureMuxParkedSub();
 	publishProvider();
 
@@ -588,6 +648,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		disposed = false;
 		latestCtx = ctx;
 		ensureFooterSlot();
+		ensureChatBridge();
 		ensureMuxParkedSub();
 		stopAllPolling();
 		postStreamBaseline = null;
@@ -634,6 +695,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		}
 		unsubFooterSlot?.();
 		unsubFooterSlot = null;
+		unsubChatBridge?.();
+		unsubChatBridge = null;
 		unsubMuxParked?.();
 		unsubMuxParked = null;
 		latestCtx = undefined;
