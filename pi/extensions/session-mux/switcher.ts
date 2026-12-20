@@ -11,6 +11,12 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { stripTerminalAnsi } from "../_shared/details-parser.ts";
+import {
+	type GeminiWebChatBridge,
+	type GeminiWebChatSummary,
+	getGeminiWebChatBridge,
+} from "../_shared/gemini-web-bridge.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
 import { VisualRangeSelection } from "../_shared/visual-select.ts";
 import { type DeleteSessionResult, normalizeSessionPath } from "./archive.ts";
@@ -39,6 +45,36 @@ import {
 } from "./progress.ts";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+function sanitizeWebText(raw: string): string {
+	return stripTerminalAnsi(raw)
+		.replace(/[\r\n\t]+/g, " ")
+		.replace(/\p{Cc}/gu, "");
+}
+
+function sanitizeWebChatSummary(item: GeminiWebChatSummary): GeminiWebChatSummary {
+	return {
+		...item,
+		cid: sanitizeWebText(item.cid).trim(),
+		title: sanitizeWebText(item.title),
+		model: sanitizeWebText(item.model),
+		source: sanitizeWebText(item.source),
+	};
+}
+
+function sanitizeWebErrorsMap(raw: Record<string, string>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		const cleanKey = sanitizeWebText(k).trim();
+		const cleanVal = sanitizeWebText(v).trim();
+		if (cleanKey && cleanVal) out[cleanKey] = cleanVal;
+	}
+	return out;
+}
+
+function webChatTimestampMs(ts: number): number {
+	return ts > 1e12 ? ts : ts * 1000;
+}
 
 function padExact(content: string, targetWidth: number): string {
 	if (targetWidth <= 0) return "";
@@ -78,6 +114,17 @@ type ListRow =
 	| { kind: "header"; label: string; sectionIndex: number }
 	| { kind: "session"; item: CatalogSessionItem; sectionIndex: number };
 
+interface WebChatRestoreState {
+	query: string;
+	accountFilter: number | null;
+	selectedCid?: string;
+	items: GeminiWebChatSummary[];
+	accounts: number[];
+	errorsByAccount: Record<string, string>;
+	fromCache: boolean;
+	targetCwd: string;
+}
+
 type InputMode =
 	| null
 	| { kind: "rename"; target: CatalogSessionItem; draft: string }
@@ -90,11 +137,36 @@ type InputMode =
 			scrollOffset: number;
 			candidates: FolderCandidate[];
 			filtered: FolderCandidate[];
+			returnToWebChat?: WebChatRestoreState;
+	  }
+	| {
+			kind: "web-chats";
+			query: string;
+			searchMode: boolean;
+			selectedIndex: number;
+			scrollOffset: number;
+			accountFilter: number | null;
+			accounts: number[];
+			targetCwd: string;
+			loading: boolean;
+			error: string | null;
+			errorsByAccount: Record<string, string>;
+			fromCache: boolean;
+			items: GeminiWebChatSummary[];
+			filtered: GeminiWebChatSummary[];
 	  };
 
 export type SwitcherAction =
 	| { kind: "select"; item: CatalogSessionItem }
 	| { kind: "new-in-dir"; cwd: string }
+	| {
+			kind: "open-web-chat";
+			cid: string;
+			account: number;
+			targetCwd: string;
+			title?: string;
+			materializedSessionFile?: string;
+	  }
 	| { kind: "current-session-op"; op: "close" | "archive" | "delete"; item: OpenedSessionItem }
 	| { kind: "cancel" };
 
@@ -110,7 +182,8 @@ export interface SessionMuxPickerOptions {
 	loadSavedSessions: () => Promise<SessionInfo[]>;
 	initialSavedSessions?: SessionInfo[];
 	initialArchivedFiles?: ReadonlySet<string>;
-	initialMode?: "sessions" | "pick-folder";
+	initialMode?: "sessions" | "pick-folder" | "web-chats";
+	webChatBridge?: GeminiWebChatBridge | null;
 	projectRoots?: readonly string[];
 	onRename: (item: CatalogSessionItem, nextName: string) => Promise<void> | void;
 	onArchiveChange?: (archivedFiles: ReadonlySet<string>) => Promise<void> | void;
@@ -153,6 +226,10 @@ export class SessionMuxPicker implements Component {
 	#homeDir?: string;
 	#projectRoots?: readonly string[];
 	#startedInFolderMode = false;
+	#startedInWebChatsMode = false;
+	#webChatBridge: GeminiWebChatBridge | null;
+	#webChatsAbort: AbortController | null = null;
+	#webChatsReqSeq = 0;
 
 	#live: SessionHeartbeat[] = [];
 	#poolPanes = new Set<string>();
@@ -182,9 +259,11 @@ export class SessionMuxPicker implements Component {
 	#spinnerTimer: ReturnType<typeof setInterval> | undefined;
 	#rowHitMap = new Map<number, number>();
 	#folderRowHitMap = new Map<number, number>();
+	#webChatRowHitMap = new Map<number, number>();
 	#listPaneMaxX = Number.POSITIVE_INFINITY;
 	#lastClick: { rowIndex: number; at: number } | null = null;
 	#lastFolderClick: { idx: number; at: number } | null = null;
+	#lastWebChatClick: { idx: number; at: number } | null = null;
 	#openedAtMs = Date.now();
 	#stateVersion = 0;
 	#cachedKey = "";
@@ -218,6 +297,8 @@ export class SessionMuxPicker implements Component {
 		this.#homeDir = opts.homeDir;
 		this.#projectRoots = opts.projectRoots;
 		this.#startedInFolderMode = opts.initialMode === "pick-folder";
+		this.#startedInWebChatsMode = opts.initialMode === "web-chats";
+		this.#webChatBridge = opts.webChatBridge !== undefined ? opts.webChatBridge : getGeminiWebChatBridge();
 
 		const snap = this.#loadLive();
 		this.#live = snap.live;
@@ -231,6 +312,8 @@ export class SessionMuxPicker implements Component {
 		this.#rebuildRows();
 		if (this.#startedInFolderMode) {
 			this.#enterFolderPicker();
+		} else if (this.#startedInWebChatsMode) {
+			this.#enterWebChatsPicker();
 		}
 		void this.#initializeAsync().catch(() => {});
 
@@ -1093,7 +1176,12 @@ export class SessionMuxPicker implements Component {
 		})();
 	}
 
-	#enterFolderPicker(preserveQuery?: string, preserveCwd?: string, searchMode = false): void {
+	#enterFolderPicker(
+		preserveQuery?: string,
+		preserveCwd?: string,
+		searchMode = false,
+		returnToWebChat?: WebChatRestoreState,
+	): void {
 		const candidates = discoverProjectFolders({
 			currentCwd: this.#currentCwd,
 			live: this.#live,
@@ -1120,8 +1208,202 @@ export class SessionMuxPicker implements Component {
 			scrollOffset: 0,
 			candidates,
 			filtered,
+			returnToWebChat,
 		};
 		this.#stateVersion += 1;
+	}
+
+	#abortWebChatsFetch(): void {
+		this.#webChatsReqSeq += 1;
+		if (this.#webChatsAbort) {
+			this.#webChatsAbort.abort();
+			this.#webChatsAbort = null;
+		}
+	}
+
+	#filterWebChats(
+		items: readonly GeminiWebChatSummary[],
+		query: string,
+		accountFilter: number | null,
+	): GeminiWebChatSummary[] {
+		const needle = query.trim().toLowerCase();
+		return items.filter((item) => {
+			if (accountFilter !== null && item.account !== accountFilter) return false;
+			if (!needle) return true;
+			const acctTag = `/u/${item.account}`;
+			return (
+				item.title.toLowerCase().includes(needle) ||
+				item.cid.toLowerCase().includes(needle) ||
+				item.model.toLowerCase().includes(needle) ||
+				acctTag.includes(needle)
+			);
+		});
+	}
+
+	#refilterWebChatsMode(
+		mode: Extract<InputMode, { kind: "web-chats" }>,
+		nextQuery: string,
+		preserveCid?: string,
+	): void {
+		mode.query = nextQuery;
+		mode.filtered = this.#filterWebChats(mode.items, nextQuery, mode.accountFilter);
+		if (mode.filtered.length === 0) {
+			mode.selectedIndex = 0;
+			mode.scrollOffset = 0;
+		} else if (preserveCid) {
+			const idx = mode.filtered.findIndex((c) => c.cid === preserveCid);
+			mode.selectedIndex = idx >= 0 ? idx : Math.min(mode.selectedIndex, mode.filtered.length - 1);
+		} else {
+			mode.selectedIndex = 0;
+		}
+		this.#notice = null;
+		this.#stateVersion += 1;
+	}
+
+	#fetchWebChats(mode: Extract<InputMode, { kind: "web-chats" }>, refresh: boolean): void {
+		const bridge = this.#webChatBridge;
+		if (!bridge) {
+			mode.loading = false;
+			mode.error = "Gemini Web extension is not loaded";
+			this.#stateVersion += 1;
+			return;
+		}
+		this.#abortWebChatsFetch();
+		const reqSeq = this.#webChatsReqSeq;
+		const controller = new AbortController();
+		this.#webChatsAbort = controller;
+		mode.loading = true;
+		mode.error = null;
+		this.#stateVersion += 1;
+
+		const requestedAccount = mode.accountFilter;
+		const preserveCid = mode.filtered[mode.selectedIndex]?.cid;
+		void bridge
+			.listChats({
+				allAccounts: requestedAccount === null,
+				account: requestedAccount ?? undefined,
+				refresh,
+				limit: 80,
+				signal: controller.signal,
+			})
+			.then((res) => {
+				if (this.#disposed || reqSeq !== this.#webChatsReqSeq || this.#inputMode?.kind !== "web-chats") return;
+				this.#webChatsAbort = null;
+				const current = this.#inputMode;
+				const incomingItems = res.items.map(sanitizeWebChatSummary);
+				const incomingErrors = sanitizeWebErrorsMap(res.errorsByAccount);
+				let nextItems: GeminiWebChatSummary[];
+				let nextErrors: Record<string, string>;
+				if (requestedAccount === null) {
+					nextItems = incomingItems;
+					nextErrors = incomingErrors;
+				} else {
+					const incomingKeys = new Set(incomingItems.map((it) => `${it.account}:${it.cid}`));
+					const keptSiblings = current.items.filter(
+						(it) => it.account !== requestedAccount && !incomingKeys.has(`${it.account}:${it.cid}`),
+					);
+					nextItems = [...keptSiblings, ...incomingItems].sort((a, b) => {
+						if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+						return webChatTimestampMs(b.timestamp) - webChatTimestampMs(a.timestamp);
+					});
+					nextErrors = { ...current.errorsByAccount };
+					delete nextErrors[String(requestedAccount)];
+					Object.assign(nextErrors, incomingErrors);
+				}
+				const accountSet = new Set<number>(
+					requestedAccount === null ? res.accounts : [...current.accounts, ...res.accounts],
+				);
+				for (const item of nextItems) accountSet.add(item.account);
+				const nextAccounts = [...accountSet].sort((a, b) => a - b);
+				current.items = nextItems;
+				current.accounts = nextAccounts;
+				current.errorsByAccount = nextErrors;
+				current.fromCache = Boolean(res.fromCache);
+				current.loading = false;
+				current.error = null;
+				if (current.accountFilter !== null && !nextAccounts.includes(current.accountFilter)) {
+					current.accountFilter = null;
+				}
+				this.#refilterWebChatsMode(current, current.query, preserveCid);
+				this.#tui.requestRender();
+			})
+			.catch((err) => {
+				if (this.#disposed || reqSeq !== this.#webChatsReqSeq || this.#inputMode?.kind !== "web-chats") return;
+				this.#webChatsAbort = null;
+				if (err instanceof Error && err.name === "AbortError") return;
+				const current = this.#inputMode;
+				current.loading = false;
+				current.error = sanitizeWebText(err instanceof Error ? err.message : String(err));
+				this.#stateVersion += 1;
+				this.#tui.requestRender();
+			});
+	}
+
+	#enterWebChatsPicker(restore?: WebChatRestoreState): void {
+		if (restore) {
+			const sanitizedItems = restore.items.map(sanitizeWebChatSummary);
+			const filtered = this.#filterWebChats(sanitizedItems, restore.query, restore.accountFilter);
+			const matchIdx = restore.selectedCid ? filtered.findIndex((c) => c.cid === restore.selectedCid) : -1;
+			this.#inputMode = {
+				kind: "web-chats",
+				query: restore.query,
+				searchMode: false,
+				selectedIndex: Math.max(matchIdx, 0),
+				scrollOffset: 0,
+				accountFilter: restore.accountFilter,
+				accounts: [...restore.accounts],
+				targetCwd: restore.targetCwd,
+				loading: false,
+				error: null,
+				errorsByAccount: sanitizeWebErrorsMap(restore.errorsByAccount),
+				fromCache: restore.fromCache,
+				items: sanitizedItems,
+				filtered,
+			};
+			this.#notice = null;
+			this.#stateVersion += 1;
+			return;
+		}
+		if (!this.#webChatBridge && !this.#startedInWebChatsMode) {
+			this.#notice = "Gemini Web extension is not loaded";
+			this.#stateVersion += 1;
+			return;
+		}
+		const mode: Extract<InputMode, { kind: "web-chats" }> = {
+			kind: "web-chats",
+			query: "",
+			searchMode: false,
+			selectedIndex: 0,
+			scrollOffset: 0,
+			accountFilter: null,
+			accounts: [],
+			targetCwd: this.#currentCwd,
+			loading: Boolean(this.#webChatBridge),
+			error: this.#webChatBridge ? null : "Gemini Web extension is not loaded",
+			errorsByAccount: {},
+			fromCache: false,
+			items: [],
+			filtered: [],
+		};
+		this.#inputMode = mode;
+		this.#notice = null;
+		this.#stateVersion += 1;
+		if (this.#webChatBridge) {
+			this.#fetchWebChats(mode, false);
+		}
+	}
+
+	#emitOpenWebChat(mode: Extract<InputMode, { kind: "web-chats" }>, selected: GeminiWebChatSummary): void {
+		this.#abortWebChatsFetch();
+		const cleanTitle = sanitizeWebText(selected.title).trim();
+		this.#onDone({
+			kind: "open-web-chat",
+			cid: sanitizeWebText(selected.cid).trim(),
+			account: selected.account,
+			targetCwd: mode.targetCwd,
+			...(cleanTitle ? { title: cleanTitle } : {}),
+			materializedSessionFile: selected.materializedSessionFile,
+		});
 	}
 
 	#refilterFolderMode(
@@ -1276,6 +1558,7 @@ export class SessionMuxPicker implements Component {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#abortWebChatsFetch();
 		this.#cachedLines = null;
 		this.#cachedBusyRows = [];
 		if (this.#refreshTimer) {
@@ -1286,6 +1569,43 @@ export class SessionMuxPicker implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.#inputMode?.kind === "web-chats") {
+			const mode = this.#inputMode;
+			if (event.type === "wheel" && event.wheelDelta) {
+				if (mode.filtered.length > 0) {
+					const delta = event.wheelDelta > 0 ? 1 : -1;
+					mode.selectedIndex = Math.max(0, Math.min(mode.filtered.length - 1, mode.selectedIndex + delta));
+					this.#notice = null;
+					this.#stateVersion += 1;
+				}
+				return { handled: true, render: true };
+			}
+			if (event.type === "press" && event.button === "left") {
+				if (event.x >= this.#listPaneMaxX) {
+					return { handled: true, focus: true };
+				}
+				const hitIdx = this.#webChatRowHitMap.get(event.y);
+				const hitChat = hitIdx !== undefined ? mode.filtered[hitIdx] : undefined;
+				if (hitIdx !== undefined && hitChat) {
+					const now = Date.now();
+					const isDouble =
+						(event.clickCount ?? 1) >= 2 ||
+						(this.#lastWebChatClick !== null &&
+							this.#lastWebChatClick.idx === hitIdx &&
+							now - this.#lastWebChatClick.at < 450);
+					this.#lastWebChatClick = { idx: hitIdx, at: now };
+					mode.selectedIndex = hitIdx;
+					this.#notice = null;
+					this.#stateVersion += 1;
+					if (isDouble) {
+						this.#emitOpenWebChat(mode, hitChat);
+					}
+					return { handled: true, focus: true, render: true };
+				}
+				return { handled: true, focus: true };
+			}
+			return undefined;
+		}
 		if (this.#inputMode?.kind === "pick-folder") {
 			const mode = this.#inputMode;
 			if (event.type === "wheel" && event.wheelDelta) {
@@ -1315,7 +1635,11 @@ export class SessionMuxPicker implements Component {
 					this.#notice = null;
 					this.#stateVersion += 1;
 					if (isDouble) {
-						this.#onDone({ kind: "new-in-dir", cwd: hitFolder.cwd });
+						if (mode.returnToWebChat) {
+							this.#enterWebChatsPicker({ ...mode.returnToWebChat, targetCwd: hitFolder.cwd });
+						} else {
+							this.#onDone({ kind: "new-in-dir", cwd: hitFolder.cwd });
+						}
 					}
 					return { handled: true, focus: true, render: true };
 				}
@@ -1471,6 +1795,194 @@ export class SessionMuxPicker implements Component {
 			return;
 		}
 
+		if (this.#inputMode?.kind === "web-chats") {
+			const mode = this.#inputMode;
+			if (matchesKey(data, "escape")) {
+				if (mode.searchMode || mode.query.length > 0) {
+					mode.searchMode = false;
+					this.#refilterWebChatsMode(mode, "", mode.filtered[mode.selectedIndex]?.cid);
+					mode.scrollOffset = 0;
+					this.#tui.requestRender();
+					return;
+				}
+				this.#abortWebChatsFetch();
+				if (this.#startedInWebChatsMode) {
+					this.#onDone({ kind: "cancel" });
+					return;
+				}
+				this.#inputMode = null;
+				this.#notice = null;
+				this.#stateVersion += 1;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "ctrl+c")) {
+				this.#abortWebChatsFetch();
+				if (this.#startedInWebChatsMode) {
+					this.#onDone({ kind: "cancel" });
+					return;
+				}
+				this.#inputMode = null;
+				this.#notice = null;
+				this.#stateVersion += 1;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+				if (mode.searchMode) {
+					mode.searchMode = false;
+					this.#stateVersion += 1;
+					this.#tui.requestRender();
+					return;
+				}
+				const selected = mode.filtered[mode.selectedIndex];
+				if (selected) {
+					this.#emitOpenWebChat(mode, selected);
+				}
+				return;
+			}
+
+			const ch = decodedChar(data);
+
+			if (matchesKey(data, "up") || matchesKey(data, "ctrl+k") || (!mode.searchMode && ch === "k")) {
+				if (mode.filtered.length > 0) {
+					mode.selectedIndex = Math.max(0, mode.selectedIndex - 1);
+					this.#stateVersion += 1;
+				}
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "down") || matchesKey(data, "ctrl+j") || (!mode.searchMode && ch === "j")) {
+				if (mode.filtered.length > 0) {
+					mode.selectedIndex = Math.min(mode.filtered.length - 1, mode.selectedIndex + 1);
+					this.#stateVersion += 1;
+				}
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "pageUp")) {
+				if (mode.filtered.length > 0) {
+					mode.selectedIndex = Math.max(0, mode.selectedIndex - 6);
+					this.#stateVersion += 1;
+				}
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "pageDown")) {
+				if (mode.filtered.length > 0) {
+					mode.selectedIndex = Math.min(mode.filtered.length - 1, mode.selectedIndex + 6);
+					this.#stateVersion += 1;
+				}
+				this.#notice = null;
+				this.#tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+				const wasLoading = mode.loading;
+				this.#abortWebChatsFetch();
+				mode.loading = false;
+				const options: (number | null)[] = [null, ...mode.accounts];
+				if (options.length > 1) {
+					const curIdx = Math.max(0, options.indexOf(mode.accountFilter));
+					const step = matchesKey(data, "shift+tab") ? -1 : 1;
+					const nextIdx = (curIdx + step + options.length) % options.length;
+					mode.accountFilter = options[nextIdx] ?? null;
+					this.#refilterWebChatsMode(mode, mode.query, mode.filtered[mode.selectedIndex]?.cid);
+					this.#tui.requestRender();
+				} else if (wasLoading) {
+					this.#stateVersion += 1;
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (!mode.searchMode) {
+				if (ch === "/") {
+					mode.searchMode = true;
+					this.#notice = null;
+					this.#stateVersion += 1;
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "g") {
+					if (mode.filtered.length > 0) {
+						mode.selectedIndex = 0;
+						this.#stateVersion += 1;
+					}
+					this.#notice = null;
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "G") {
+					if (mode.filtered.length > 0) {
+						mode.selectedIndex = mode.filtered.length - 1;
+						this.#stateVersion += 1;
+					}
+					this.#notice = null;
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "r" || ch === "R") {
+					this.#fetchWebChats(mode, true);
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "o" || ch === "O") {
+					this.#abortWebChatsFetch();
+					const restore: WebChatRestoreState = {
+						query: mode.query,
+						accountFilter: mode.accountFilter,
+						selectedCid: mode.filtered[mode.selectedIndex]?.cid,
+						items: [...mode.items],
+						accounts: [...mode.accounts],
+						errorsByAccount: { ...mode.errorsByAccount },
+						fromCache: mode.fromCache,
+						targetCwd: mode.targetCwd,
+					};
+					this.#enterFolderPicker("", mode.targetCwd, false, restore);
+					this.#tui.requestRender();
+					return;
+				}
+				if (ch === "q") {
+					this.#abortWebChatsFetch();
+					if (this.#startedInWebChatsMode) {
+						this.#onDone({ kind: "cancel" });
+						return;
+					}
+					this.#inputMode = null;
+					this.#notice = null;
+					this.#stateVersion += 1;
+					this.#tui.requestRender();
+					return;
+				}
+				return;
+			}
+			if (matchesKey(data, "ctrl+u")) {
+				if (mode.query.length > 0) {
+					this.#refilterWebChatsMode(mode, "");
+					mode.scrollOffset = 0;
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (matchesKey(data, "backspace")) {
+				if (mode.query.length > 0) {
+					const chars = Array.from(mode.query);
+					chars.pop();
+					this.#refilterWebChatsMode(mode, chars.join(""), mode.filtered[mode.selectedIndex]?.cid);
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (ch) {
+				this.#refilterWebChatsMode(mode, mode.query + ch, mode.filtered[mode.selectedIndex]?.cid);
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
 		if (this.#inputMode?.kind === "pick-folder") {
 			const mode = this.#inputMode;
 			if (matchesKey(data, "escape")) {
@@ -1478,6 +1990,11 @@ export class SessionMuxPicker implements Component {
 					mode.searchMode = false;
 					this.#refilterFolderMode(mode, "");
 					mode.scrollOffset = 0;
+					this.#tui.requestRender();
+					return;
+				}
+				if (mode.returnToWebChat) {
+					this.#enterWebChatsPicker(mode.returnToWebChat);
 					this.#tui.requestRender();
 					return;
 				}
@@ -1491,6 +2008,11 @@ export class SessionMuxPicker implements Component {
 				return;
 			}
 			if (matchesKey(data, "ctrl+c")) {
+				if (mode.returnToWebChat) {
+					this.#enterWebChatsPicker(mode.returnToWebChat);
+					this.#tui.requestRender();
+					return;
+				}
 				if (this.#startedInFolderMode) {
 					this.#onDone({ kind: "cancel" });
 					return;
@@ -1509,6 +2031,11 @@ export class SessionMuxPicker implements Component {
 				}
 				const chosen = mode.filtered[mode.selectedIndex];
 				if (chosen) {
+					if (mode.returnToWebChat) {
+						this.#enterWebChatsPicker({ ...mode.returnToWebChat, targetCwd: chosen.cwd });
+						this.#tui.requestRender();
+						return;
+					}
 					this.#onDone({ kind: "new-in-dir", cwd: chosen.cwd });
 					return;
 				}
@@ -1516,6 +2043,11 @@ export class SessionMuxPicker implements Component {
 				if (trimmed) {
 					const expanded = expandUserPath(trimmed, this.#currentCwd, this.#homeDir);
 					if (isExistingDirectory(expanded)) {
+						if (mode.returnToWebChat) {
+							this.#enterWebChatsPicker({ ...mode.returnToWebChat, targetCwd: expanded });
+							this.#tui.requestRender();
+							return;
+						}
 						this.#onDone({ kind: "new-in-dir", cwd: expanded });
 						return;
 					}
@@ -1589,6 +2121,11 @@ export class SessionMuxPicker implements Component {
 					return;
 				}
 				if (ch === "o" || ch === "O") {
+					if (mode.returnToWebChat) {
+						this.#enterWebChatsPicker(mode.returnToWebChat);
+						this.#tui.requestRender();
+						return;
+					}
 					this.#inputMode = null;
 					this.#notice = null;
 					this.#tui.requestRender();
@@ -1744,6 +2281,13 @@ export class SessionMuxPicker implements Component {
 				this.#visual.clear();
 				this.#notice = null;
 				this.#enterFolderPicker();
+				this.#tui.requestRender();
+				return;
+			}
+			if (ch === "w" || ch === "W") {
+				this.#visual.clear();
+				this.#notice = null;
+				this.#enterWebChatsPicker();
 				this.#tui.requestRender();
 				return;
 			}
@@ -2191,6 +2735,115 @@ export class SessionMuxPicker implements Component {
 		return out.slice(0, budget);
 	}
 
+	#renderWebChatRow(
+		item: GeminiWebChatSummary,
+		isSelected: boolean,
+		showAccount: boolean,
+		width: number,
+		pt: PanelTheme,
+		spinnerChar: string,
+	): string {
+		const cursor = isSelected ? pt.fg("active", "›", { bold: true }) : " ";
+		const statusMark = item.inProgress ? pt.fg("warning", spinnerChar) : item.isPinned ? pt.fg("warning", "★") : " ";
+		const rightBadges: string[] = [];
+		const matFile = item.materializedSessionFile;
+		if (matFile) {
+			const norm = normalizeSessionPath(matFile);
+			const isLive = this.#live.some((hb) => this.#sameSessionFile(hb.sessionFile, matFile, norm));
+			rightBadges.push(isLive ? pt.fg("success", "[live]") : pt.fg("muted", "[saved]"));
+		}
+		if (showAccount) {
+			rightBadges.push(pt.fg("muted", `/u/${item.account}`));
+		}
+		if (item.timestamp > 0) {
+			const tsMs = item.timestamp > 1e12 ? item.timestamp : item.timestamp * 1000;
+			const age = formatRelativeAge(tsMs);
+			if (age) rightBadges.push(pt.fg("faint", age));
+		}
+		const rightStr = rightBadges.join(pt.fg("faint", " · "));
+		const rightW = visibleWidth(rightStr);
+		const leftBudget = Math.max(8, width - rightW - (rightW > 0 ? 2 : 0));
+		const title = sanitizeWebText(item.title).trim() || sanitizeWebText(item.cid);
+		const rawLeft = `${cursor}${statusMark} ${pt.fg("text", title, { bold: isSelected })}`;
+		const safeLeft = truncateToWidth(rawLeft, leftBudget, "…");
+		const gap = rightW > 0 ? Math.max(1, width - visibleWidth(safeLeft) - rightW) : 0;
+		const line = padExact(`${safeLeft}${" ".repeat(gap)}${rightStr}`, width);
+		return isSelected ? pt.bgSelected(line) : line;
+	}
+
+	#renderWebChatPreviewLines(
+		item: GeminiWebChatSummary | undefined,
+		mode: Extract<InputMode, { kind: "web-chats" }>,
+		width: number,
+		height: number,
+		pt: PanelTheme,
+	): string[] {
+		if (height <= 0 || width <= 0) return [];
+		if (!item) {
+			const msg = mode.loading
+				? "Loading Gemini Web chats…"
+				: mode.error
+					? sanitizeWebText(mode.error)
+					: "No matching web chats.";
+			const out = [padExact(pt.fg(mode.error ? "warning" : "muted", msg), width)];
+			while (out.length < height) out.push(" ".repeat(width));
+			return out;
+		}
+		const lines: string[] = [];
+		const titleLines = wrapTextWithAnsi(sanitizeWebText(item.title).trim() || sanitizeWebText(item.cid), width)
+			.slice(0, 2)
+			.map((line) => pt.fg("text", line, { bold: true }));
+		lines.push(...titleLines);
+
+		const stateParts: string[] = [`/u/${item.account}`];
+		if (item.inProgress) stateParts.push(pt.fg("warning", "in progress"));
+		if (item.isPinned) stateParts.push(pt.fg("warning", "pinned"));
+		const cleanModel = sanitizeWebText(item.model).trim();
+		if (cleanModel) stateParts.push(pt.fg("muted", cleanModel));
+		lines.push(truncateToWidth(stateParts.join(pt.fg("faint", " · ")), width, "…"));
+
+		if (lines.length < height) lines.push("");
+		if (lines.length < height) {
+			lines.push(truncateToWidth(pt.fg("muted", `CID: ${sanitizeWebText(item.cid)}`), width, "…"));
+		}
+		if (lines.length < height) {
+			const shortTarget = formatDisplayPath(mode.targetCwd, this.#homeDir);
+			lines.push(truncateToWidth(pt.fg("muted", `Target: ${shortTarget}`), width, "…"));
+		}
+		const matFile = item.materializedSessionFile;
+		if (matFile && lines.length < height) {
+			const norm = normalizeSessionPath(matFile);
+			const isLive = this.#live.some((hb) => this.#sameSessionFile(hb.sessionFile, matFile, norm));
+			lines.push(
+				truncateToWidth(
+					pt.fg(
+						isLive ? "success" : "muted",
+						isLive ? "Open in a live Pi pane" : "Saved locally (resumes on Enter)",
+					),
+					width,
+					"…",
+				),
+			);
+		}
+		const errKeys = Object.keys(mode.errorsByAccount);
+		if (errKeys.length > 0 && lines.length < height) {
+			lines.push("");
+			if (lines.length < height) {
+				lines.push(
+					truncateToWidth(
+						pt.fg("warning", `Account errors: ${errKeys.map((k) => `/u/${sanitizeWebText(k)}`).join(", ")}`),
+						width,
+						"…",
+					),
+				);
+			}
+		}
+
+		const padded = lines.slice(0, height).map((line) => padExact(line, width));
+		while (padded.length < height) padded.push(" ".repeat(width));
+		return padded;
+	}
+
 	#renderFolderRow(candidate: FolderCandidate, isSelected: boolean, width: number, pt: PanelTheme): string {
 		const marker = isSelected ? pt.fg("active", "› ", { bold: true }) : "  ";
 		let badge: string;
@@ -2291,10 +2944,140 @@ export class SessionMuxPicker implements Component {
 
 		this.#rowHitMap.clear();
 		this.#folderRowHitMap.clear();
+		this.#webChatRowHitMap.clear();
 		const busyRows: Array<{ lineIndex: number; renderLine: (s: string) => string }> = [];
 		const bodyBudget = Math.max(1, maxOverlayRows - 7);
 		const wide = renderWidth >= 96;
 		const listStartY = 4; // 0:top, 1:header, 2:search, 3:divider
+
+		if (this.#inputMode?.kind === "web-chats") {
+			const mode = this.#inputMode;
+			const acctLabel = mode.accountFilter === null ? "All" : `/u/${mode.accountFilter}`;
+			const statusLabel = mode.loading ? "syncing…" : mode.fromCache ? "cached" : "live";
+			const shortTarget = formatDisplayPath(mode.targetCwd, this.#homeDir);
+			const tailTarget = shortTarget.split("/").filter(Boolean).pop() || shortTarget;
+			const titleLeft = `${pt.fg("title", "Gemini Web Chats", { bold: true })} ${pt.fg("active", `[${acctLabel}]`)}`;
+			const titleRight = pt.fg("muted", `${statusLabel} · in ${tailTarget}`);
+			const headerGap = Math.max(1, innerW - visibleWidth(titleLeft) - visibleWidth(titleRight));
+			const headerLine = paintRow(`${titleLeft}${" ".repeat(headerGap)}${titleRight}`, renderWidth, pt);
+
+			const searchPrompt = mode.searchMode
+				? `${pt.fg("active", "/ ")}${pt.fg("text", mode.query)}${pt.fg("active", "_")}`
+				: mode.query
+					? `${pt.fg("muted", "Filter: ")}${pt.fg("text", mode.query)}${pt.fg("faint", "  (/ edit · Esc clear)")}`
+					: `${pt.fg("muted", "Search: ")}${pt.fg("faint", "press / to filter")}`;
+			const searchLine = paintRow(searchPrompt, renderWidth, pt);
+
+			const bodyLines: string[] = [];
+			const selectedChat = mode.filtered[mode.selectedIndex];
+			const showAccount = mode.accountFilter === null;
+			const emptyMsg = mode.loading
+				? "Loading Gemini Web chats…"
+				: mode.error
+					? mode.error
+					: "No matching web chats.";
+
+			if (wide) {
+				const leftW = Math.max(28, Math.floor((innerW - 3) * 0.54));
+				const rightW = Math.max(18, innerW - 3 - leftW);
+				this.#listPaneMaxX = 2 + leftW;
+				if (mode.filtered.length === 0 || bodyBudget <= 0) {
+					mode.scrollOffset = 0;
+				} else {
+					if (mode.selectedIndex < mode.scrollOffset) mode.scrollOffset = mode.selectedIndex;
+					else if (mode.selectedIndex >= mode.scrollOffset + bodyBudget)
+						mode.scrollOffset = mode.selectedIndex - bodyBudget + 1;
+					const maxScroll = Math.max(0, mode.filtered.length - bodyBudget);
+					mode.scrollOffset = Math.max(0, Math.min(maxScroll, mode.scrollOffset));
+				}
+				const previewLines = this.#renderWebChatPreviewLines(selectedChat, mode, rightW, bodyBudget, pt);
+				const sep = pt.fg("divider", " │ ");
+
+				for (let i = 0; i < bodyBudget; i++) {
+					const idx = mode.scrollOffset + i;
+					const chat = mode.filtered[idx];
+					let leftText: string;
+					if (chat) {
+						this.#webChatRowHitMap.set(listStartY + i, idx);
+						leftText = this.#renderWebChatRow(chat, idx === mode.selectedIndex, showAccount, leftW, pt, spinner);
+					} else if (i === 0 && mode.filtered.length === 0) {
+						leftText = padExact(pt.fg(mode.error ? "warning" : "muted", emptyMsg), leftW);
+					} else {
+						leftText = " ".repeat(leftW);
+					}
+					const rightText = previewLines[i] ?? " ".repeat(rightW);
+					bodyLines.push(paintRow(`${leftText}${sep}${rightText}`, renderWidth, pt));
+				}
+			} else {
+				this.#listPaneMaxX = renderWidth;
+				const showPreview = bodyBudget >= 3;
+				const listBudget = showPreview ? Math.max(1, Math.floor((bodyBudget - 1) * 0.54)) : bodyBudget;
+				const previewBudget = showPreview ? Math.max(1, bodyBudget - 1 - listBudget) : 0;
+				if (mode.filtered.length === 0 || listBudget <= 0) {
+					mode.scrollOffset = 0;
+				} else {
+					if (mode.selectedIndex < mode.scrollOffset) mode.scrollOffset = mode.selectedIndex;
+					else if (mode.selectedIndex >= mode.scrollOffset + listBudget)
+						mode.scrollOffset = mode.selectedIndex - listBudget + 1;
+					const maxScroll = Math.max(0, mode.filtered.length - listBudget);
+					mode.scrollOffset = Math.max(0, Math.min(maxScroll, mode.scrollOffset));
+				}
+				for (let i = 0; i < listBudget; i++) {
+					const idx = mode.scrollOffset + i;
+					const chat = mode.filtered[idx];
+					let lineText: string;
+					if (chat) {
+						this.#webChatRowHitMap.set(listStartY + i, idx);
+						lineText = this.#renderWebChatRow(chat, idx === mode.selectedIndex, showAccount, innerW, pt, spinner);
+					} else if (i === 0 && mode.filtered.length === 0) {
+						lineText = padExact(pt.fg(mode.error ? "warning" : "muted", emptyMsg), innerW);
+					} else {
+						lineText = " ".repeat(innerW);
+					}
+					bodyLines.push(paintRow(lineText, renderWidth, pt));
+				}
+				if (showPreview && previewBudget > 0) {
+					bodyLines.push(divider);
+					const previewLines = this.#renderWebChatPreviewLines(selectedChat, mode, innerW, previewBudget, pt);
+					for (const pl of previewLines) {
+						bodyLines.push(paintRow(pl, renderWidth, pt));
+					}
+				}
+			}
+
+			const exitHint = this.#startedInWebChatsMode ? "Esc/q close" : "Esc back";
+			const errKeys = Object.keys(mode.errorsByAccount);
+			const footerContent = this.#notice
+				? pt.fg("warning", this.#notice)
+				: mode.error
+					? pt.fg("warning", `${mode.error}  (r retry · ${exitHint})`)
+					: mode.searchMode
+						? pt.fg(
+								"muted",
+								renderWidth >= 78
+									? "Type to filter  ↑↓ move  Tab acct  Enter lock  Esc clear"
+									: "Type to filter  ↑↓ move  Enter lock  Esc clear",
+							)
+						: errKeys.length > 0 && renderWidth >= 78
+							? pt.fg(
+									"warning",
+									`Partial error: ${errKeys.map((k) => `/u/${k}`).join(", ")} · r refresh · ${exitHint}`,
+								)
+							: pt.fg(
+									"muted",
+									renderWidth >= 86
+										? `j/k move  / search  Tab acct  r refresh  o folder  Enter open  ${exitHint}`
+										: `j/k move  / search  r refresh  Enter open  ${exitHint}`,
+								);
+			const footerLine = paintRow(footerContent, renderWidth, pt);
+
+			const renderedWeb = [topBorder, headerLine, searchLine, divider, ...bodyLines, divider, footerLine, botBorder];
+			this.#cachedKey = cacheKey;
+			this.#cachedSpinnerFrame = this.#spinnerFrame;
+			this.#cachedBusyRows = [];
+			this.#cachedLines = renderedWeb;
+			return renderedWeb;
+		}
 
 		if (this.#inputMode?.kind === "pick-folder") {
 			const mode = this.#inputMode;
@@ -2580,11 +3363,15 @@ export class SessionMuxPicker implements Component {
 			);
 		} else {
 			const hint =
-				renderWidth >= 130
-					? "j/k move  Tab section  / search  v select  n new  o folder  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
-					: renderWidth >= 96
-						? "j/k move  / search  n new  o folder  x close  a archive  d delete  Esc/q close"
-						: "j/k move  / search  n new  o folder  x close  d delete  Esc/q close";
+				renderWidth >= 134
+					? "j/k move  Tab section  / search  v select  n new  o folder  w web  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
+					: renderWidth >= 130
+						? "j/k move  Tab section  / search  v select  n new  o folder  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
+						: renderWidth >= 110
+							? "j/k move  / search  n new  o folder  w web  x close  a archive  d delete  Esc/q close"
+							: renderWidth >= 96
+								? "j/k move  / search  n new  o folder  x close  a archive  d delete  Esc/q close"
+								: "j/k move  / search  n new  o folder  x close  d delete  Esc/q close";
 			footerContent = pt.fg("muted", hint);
 		}
 		const footerLine = paintRow(footerContent, renderWidth, pt);

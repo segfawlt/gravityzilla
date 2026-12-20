@@ -10,6 +10,7 @@ import {
 import type { KeyId, TUI } from "@earendil-works/pi-tui";
 import { muxRuntimePaths } from "../_shared/bins.ts";
 import { readPiAgyConfig } from "../_shared/config.ts";
+import { getGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import { type DockSlotHandle, getActiveTui, getOrCreateRightDock, setActiveTui } from "../_shared/right-dock.ts";
 import { deleteSessionAndConversation, readArchivedSessions, writeArchivedSessions } from "./archive.ts";
 import { expandUserPath, isExistingDirectory, isHomeDir } from "./folders.ts";
@@ -728,6 +729,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 						writeArchivedSessions(getAgentDir(), archived);
 					} catch {}
 				}
+				if (op === "delete" && targetFile) {
+					await getGeminiWebChatBridge()
+						?.onLocalSessionDeleted(targetFile)
+						.catch(() => {});
+				}
 
 				spawnDetachedCurrentCleanup({
 					oldPid: process.pid,
@@ -882,9 +888,23 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 		}
 	};
 
+	const unarchiveSessionFile = (filePath: string): void => {
+		if (!filePath) return;
+		try {
+			const agentDir = getAgentDir();
+			const archived = readArchivedSessions(agentDir);
+			const norm = normalizeSessionPath(filePath);
+			const removedDirect = archived.delete(filePath);
+			const removedNorm = norm ? archived.delete(norm) : false;
+			if (removedDirect || removedNorm) {
+				writeArchivedSessions(agentDir, archived);
+			}
+		} catch {}
+	};
+
 	const openSwitcher = async (
 		ctx: ExtensionContext,
-		initialMode: "sessions" | "pick-folder" = "sessions",
+		initialMode: "sessions" | "pick-folder" | "web-chats" = "sessions",
 	): Promise<void> => {
 		if (ctx.mode !== "tui") {
 			ctx.ui.notify("Session switcher requires interactive TUI mode.", "info");
@@ -971,6 +991,29 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 				await activateSelectedSession(action.item.sessionFile, action.item.cwd, ctx);
 			} else if (action.kind === "new-in-dir") {
 				await createNewSessionInDir(action.cwd, ctx);
+			} else if (action.kind === "open-web-chat") {
+				const bridge = getGeminiWebChatBridge();
+				if (!bridge) {
+					ctx.ui.notify("Gemini Web extension is not available.", "warning");
+					return;
+				}
+				const snap = loadLiveSnapshot(ctx);
+				const liveHit = action.materializedSessionFile
+					? findLiveBySessionFile(snap.live, action.materializedSessionFile)
+					: undefined;
+				if (liveHit) {
+					unarchiveSessionFile(liveHit.sessionFile);
+					await activateSelectedSession(liveHit.sessionFile, liveHit.cwd, ctx);
+					return;
+				}
+				const res = await bridge.openOrMaterializeChat({
+					cid: action.cid,
+					account: action.account,
+					targetCwd: action.targetCwd,
+					title: action.title,
+				});
+				unarchiveSessionFile(res.sessionFile);
+				await activateSelectedSession(res.sessionFile, res.cwd, ctx);
 			} else if (action.kind === "current-session-op") {
 				await runCurrentSessionOp(action.op, action.item, ctx);
 			}
@@ -1397,6 +1440,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI) {
 				else if (sub === "hide") await toggleLeftSidebar(ctx, false);
 				else if (sub === "focus") await toggleLeftSidebarFocus(ctx);
 				else await toggleLeftSidebar(ctx);
+				return;
+			}
+			if (target === "--web" || target === "web") {
+				await openSwitcher(ctx, "web-chats");
 				return;
 			}
 			if (target === "--new") {

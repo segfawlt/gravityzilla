@@ -5713,3 +5713,374 @@ test("inspectHeartbeats reports stale status and prunes dead stale files in one 
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+function createWebChatsTestFixture(root, opts = {}) {
+	const projA = join(root, "Projects", "alpha");
+	const projB = join(root, "Projects", "beta");
+	mkdirSync(projA, { recursive: true });
+	mkdirSync(projB, { recursive: true });
+	const liveFile = join(root, "sessions", "live.jsonl");
+	const savedFile = join(root, "sessions", "saved.jsonl");
+	mkdirSync(join(root, "sessions"), { recursive: true });
+	writeFileSync(liveFile, `${JSON.stringify({ type: "session", version: 3, id: "live-1", cwd: projA })}\n`);
+	writeFileSync(savedFile, `${JSON.stringify({ type: "session", version: 3, id: "saved-1", cwd: projA })}\n`);
+	const actions = [];
+	const listCalls = [];
+	const tui = {
+		terminal: { columns: 130, rows: 32 },
+		requestRender() {},
+	};
+	const nowSec = Math.floor(Date.now() / 1000) - 300;
+	const items = opts.items ?? [
+		{
+			cid: "c_alpha_0",
+			title: "Alpha Architecture",
+			account: 0,
+			model: "gemini-2.5-pro",
+			timestamp: nowSec,
+			isPinned: true,
+			inProgress: false,
+			source: "web",
+			webUrl: "https://gemini.google.com/u/0/app/alpha",
+			materializedSessionFile: liveFile,
+		},
+		{
+			cid: "c_beta_1",
+			title: "Beta Debugging",
+			account: 1,
+			model: "gemini-2.5-flash",
+			timestamp: nowSec - 3600,
+			isPinned: false,
+			inProgress: true,
+			source: "web",
+			webUrl: "https://gemini.google.com/u/1/app/beta",
+			materializedSessionFile: savedFile,
+		},
+		{
+			cid: "c_gamma_0",
+			title: "Gamma Notes",
+			account: 0,
+			model: "gemini-2.5-pro",
+			timestamp: (nowSec - 7200) * 1000,
+			isPinned: false,
+			inProgress: false,
+			source: "web",
+			webUrl: "https://gemini.google.com/u/0/app/gamma",
+		},
+	];
+	const bridge =
+		opts.bridge !== undefined
+			? opts.bridge
+			: {
+					async listChats(listOpts = {}) {
+						listCalls.push(listOpts);
+						if (opts.onListChats) return opts.onListChats(listOpts);
+						return {
+							items,
+							accounts: [0, 1],
+							errorsByAccount: {},
+							fromCache: !listOpts.refresh,
+						};
+					},
+					async openOrMaterializeChat() {
+						throw new Error("not used in picker unit test");
+					},
+					async onLocalSessionDeleted() {},
+				};
+	const picker = new SessionMuxPicker({
+		tui,
+		getTheme: () => undefined,
+		currentPaneId: "%1",
+		currentCwd: projA,
+		currentSessionFile: liveFile,
+		inTmux: true,
+		progressCache: new SessionProgressCache(),
+		loadLive: () => ({
+			live: [
+				{
+					paneId: "%1",
+					sessionFile: liveFile,
+					cwd: projA,
+					pid: process.pid,
+					owner: "%1",
+					busy: false,
+					label: "Live Session",
+				},
+			],
+			poolPanes: new Set(),
+		}),
+		loadSavedSessions: async () => [],
+		initialSavedSessions: [],
+		initialMode: opts.initialMode,
+		projectRoots: [join(root, "Projects")],
+		webChatBridge: bridge,
+		onRename: () => {},
+		onDone: (action) => actions.push(action),
+		homeDir: root,
+		disableTimers: true,
+	});
+	return { picker, actions, listCalls, projA, projB, liveFile, savedFile };
+}
+
+test("SessionMuxPicker web-chats mode handles missing bridge and renders exact widths at 52, 80, and 140 cols", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-web-width-"));
+	try {
+		const noBridge = createWebChatsTestFixture(root, { bridge: null });
+		noBridge.picker.handleInput("w");
+		const noticeOut = noBridge.picker.render(100).map(stripAnsi).join("\n");
+		assert.match(noticeOut, /Gemini Web extension is not loaded/);
+		noBridge.picker.dispose();
+
+		const noBridgeDirect = createWebChatsTestFixture(root, { bridge: null, initialMode: "web-chats" });
+		const directOut = noBridgeDirect.picker.render(80).map(stripAnsi).join("\n");
+		assert.match(directOut, /Gemini Web Chats/);
+		assert.match(directOut, /Gemini Web extension is not loaded/);
+		noBridgeDirect.picker.handleInput("\x1b");
+		assert.deepEqual(noBridgeDirect.actions, [{ kind: "cancel" }]);
+		noBridgeDirect.picker.dispose();
+
+		const fx = createWebChatsTestFixture(root);
+		fx.picker.handleInput("w");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(fx.listCalls.length, 1);
+		assert.equal(fx.listCalls[0].allAccounts, true);
+		assert.equal(fx.listCalls[0].refresh, false);
+		assert.equal(fx.listCalls[0].limit, 80);
+
+		for (const width of [52, 80, 140]) {
+			const lines = fx.picker.render(width);
+			for (const line of lines) {
+				assert.equal(visibleWidth(line), width, `width mismatch at ${width}`);
+			}
+			const plain = lines.map(stripAnsi).join("\n");
+			assert.match(plain, /Gemini Web Chats/);
+		}
+		const widePlain = fx.picker.render(140).map(stripAnsi).join("\n");
+		assert.match(widePlain, /\[live\]/);
+		assert.match(widePlain, /\[saved\]/);
+		assert.match(widePlain, /\/u\/0/);
+		assert.match(widePlain, /\/u\/1/);
+		assert.match(widePlain, /cached/);
+		fx.picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker web-chats supports navigation, search, account cycle, refresh, folder target, and open-web-chat", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-web-interact-"));
+	try {
+		const fx = createWebChatsTestFixture(root);
+		fx.picker.handleInput("w");
+		await new Promise((r) => setTimeout(r, 20));
+
+		fx.picker.handleInput("j");
+		fx.picker.handleInput("G");
+		fx.picker.handleInput("g");
+
+		fx.picker.handleInput("/");
+		for (const ch of "beta") fx.picker.handleInput(ch);
+		const afterSearch = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(afterSearch, /Beta Debugging/);
+		assert.doesNotMatch(afterSearch, /Alpha Architecture/);
+		assert.equal(fx.listCalls.length, 1);
+		fx.picker.handleInput("\x1b");
+		const afterClear = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(afterClear, /Alpha Architecture/);
+
+		fx.picker.handleInput("\t");
+		const acct0 = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(acct0, /\/u\/0/);
+		assert.doesNotMatch(acct0, /Beta Debugging/);
+		fx.picker.handleInput("\t");
+		const acct1 = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(acct1, /Beta Debugging/);
+		assert.doesNotMatch(acct1, /Alpha Architecture/);
+
+		fx.picker.handleInput("r");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(fx.listCalls.length, 2);
+		assert.equal(fx.listCalls[1].refresh, true);
+		assert.equal(fx.listCalls[1].allAccounts, false);
+		assert.equal(fx.listCalls[1].account, 1);
+
+		fx.picker.handleInput("o");
+		const folderScreen = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(folderScreen, /Project Folder/);
+		fx.picker.handleInput("/");
+		for (const ch of "beta") fx.picker.handleInput(ch);
+		fx.picker.handleInput("\r");
+		fx.picker.handleInput("\r");
+		const backToWeb = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(backToWeb, /Gemini Web Chats/);
+		assert.match(backToWeb, /beta/);
+
+		fx.picker.handleInput("\r");
+		assert.equal(fx.actions.length, 1);
+		assert.deepEqual(fx.actions[0], {
+			kind: "open-web-chat",
+			cid: "c_beta_1",
+			account: 1,
+			targetCwd: fx.projB,
+			title: "Beta Debugging",
+			materializedSessionFile: fx.savedFile,
+		});
+		fx.picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker web-chats aborts in-flight listChats on Esc and dispose", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-web-abort-"));
+	try {
+		const signals = [];
+		const fx = createWebChatsTestFixture(root, {
+			onListChats: ({ signal }) => {
+				signals.push(signal);
+				return new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => {
+						const err = new Error("aborted");
+						err.name = "AbortError";
+						reject(err);
+					});
+				});
+			},
+		});
+		fx.picker.handleInput("w");
+		assert.equal(signals.length, 1);
+		assert.equal(signals[0].aborted, false);
+		fx.picker.handleInput("\x1b");
+		assert.equal(signals[0].aborted, true);
+		const normalOut = fx.picker.render(100).map(stripAnsi).join("\n");
+		assert.match(normalOut, /Sessions/);
+
+		fx.picker.handleInput("w");
+		assert.equal(signals.length, 2);
+		assert.equal(signals[1].aborted, false);
+		fx.picker.dispose();
+		assert.equal(signals[1].aborted, true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker web-chats strips raw ANSI sequences and prevents Tab + account refresh from clobbering sibling accounts", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-web-ansi-race-"));
+	try {
+		let pendingRefreshResolve = null;
+		let pendingRefreshSignal = null;
+		const fx = createWebChatsTestFixture(root, {
+			onListChats: (opts) => {
+				if (!opts.refresh) {
+					return Promise.resolve({
+						items: [
+							{
+								cid: "c_u0",
+								title: "\u001b[31mINJECTED_RED\u001b[0m\u0007 Plan",
+								account: 0,
+								model: "\u001b[35mneon\u001b[0m",
+								timestamp: 1700000500,
+								isPinned: false,
+								inProgress: false,
+								source: "web",
+								webUrl: "",
+							},
+							{
+								cid: "c_u1",
+								title: "Account One Keep",
+								account: 1,
+								model: "carbon",
+								timestamp: 1700000400,
+								isPinned: false,
+								inProgress: false,
+								source: "web",
+								webUrl: "",
+							},
+						],
+						accounts: [0, 1],
+						errorsByAccount: {},
+						fromCache: true,
+					});
+				}
+				pendingRefreshSignal = opts.signal;
+				return new Promise((resolve) => {
+					pendingRefreshResolve = resolve;
+				});
+			},
+		});
+
+		fx.picker.handleInput("w");
+		await new Promise((r) => setTimeout(r, 20));
+
+		for (const width of [52, 140]) {
+			const rawLines = fx.picker.render(width);
+			for (const line of rawLines) {
+				assert.equal(line.includes("\u001b[31m"), false);
+				assert.equal(line.includes("\u001b[35m"), false);
+				assert.equal(line.includes("\u0007"), false);
+				assert.equal(visibleWidth(line), width);
+			}
+		}
+
+		fx.picker.handleInput("\t");
+		fx.picker.handleInput("r");
+		assert.equal(pendingRefreshSignal?.aborted, false);
+
+		fx.picker.handleInput("\t");
+		assert.equal(pendingRefreshSignal?.aborted, true);
+		pendingRefreshResolve({
+			items: [
+				{
+					cid: "c_u0_stale",
+					title: "Stale U0",
+					account: 0,
+					model: "neon",
+					timestamp: 1700000600,
+					isPinned: false,
+					inProgress: false,
+					source: "web",
+					webUrl: "",
+				},
+			],
+			accounts: [0],
+			errorsByAccount: {},
+			fromCache: false,
+		});
+		await new Promise((r) => setTimeout(r, 20));
+
+		const u1Plain = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(u1Plain, /Account One Keep/);
+		assert.doesNotMatch(u1Plain, /Stale U0/);
+
+		fx.picker.handleInput("\t");
+		fx.picker.handleInput("\t");
+		fx.picker.handleInput("r");
+		pendingRefreshResolve({
+			items: [
+				{
+					cid: "c_u0_fresh",
+					title: "Fresh U0",
+					account: 0,
+					model: "neon",
+					timestamp: 1700000700,
+					isPinned: false,
+					inProgress: false,
+					source: "web",
+					webUrl: "",
+				},
+			],
+			accounts: [0],
+			errorsByAccount: {},
+			fromCache: false,
+		});
+		await new Promise((r) => setTimeout(r, 20));
+
+		fx.picker.handleInput("\t");
+		const u1StillIntact = fx.picker.render(120).map(stripAnsi).join("\n");
+		assert.match(u1StillIntact, /Account One Keep/);
+		fx.picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
