@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveAgyBinary, trashOrUnlink } from "../_shared/bins.ts";
 import { getPiAgyConfigPath, readPiAgyConfig, updatePiAgySection, writeFileAtomicSecure } from "../_shared/config.ts";
+import { getGeminiWebChatBridge, isAgyUuidCid } from "../_shared/gemini-web-bridge.ts";
 import { extractSessionTailMeta, normalizeSessionPath } from "./progress.ts";
 
 export { normalizeSessionPath };
@@ -13,7 +14,7 @@ const execFileAsync = promisify(execFile);
 
 export const ARCHIVE_FILE_NAME = "session-mux-archive.json";
 
-const SAFE_CID_RE = /^[0-9a-f-]{8,64}$/i;
+const RAW_SAFE_CID_RE = /^[a-z0-9_-]{4,128}$/i;
 const CID_REF_TAIL_BYTES = 262_144;
 const CID_REF_CONCURRENCY = 8;
 
@@ -29,7 +30,7 @@ export interface DeleteSessionOptions {
 export interface DeleteSessionResult {
 	ok: boolean;
 	method?: "trash" | "unlink" | "missing";
-	agyStatus: "deleted" | "skipped-shared" | "skipped-no-cid" | "not-found" | "failed";
+	agyStatus: "deleted" | "skipped-shared" | "skipped-no-cid" | "skipped-non-agy-cid" | "not-found" | "failed";
 	agyError?: string;
 	error?: string;
 }
@@ -175,8 +176,11 @@ async function defaultCleanAgy(cid: string): Promise<{ ok: boolean; notFound?: b
 export async function deleteSessionAndConversation(opts: DeleteSessionOptions): Promise<DeleteSessionResult> {
 	// Resolve cid and shared-fork references before deleting the local file so realpath/tail metadata remain readable.
 	const rawCid = opts.cid !== undefined ? opts.cid : extractSessionTailMeta(opts.sessionFile).cid;
-	const safeCid = rawCid && SAFE_CID_RE.test(rawCid) && !rawCid.startsWith("-") ? rawCid : null;
-	const isShared = safeCid ? await isCidReferencedElsewhere(opts.sessionFile, safeCid, opts.otherSessionFiles) : false;
+	const safeCid = rawCid && RAW_SAFE_CID_RE.test(rawCid) && !rawCid.startsWith("-") ? rawCid : null;
+	const isAgyCid = safeCid !== null && isAgyUuidCid(safeCid);
+	const isShared = isAgyCid
+		? await isCidReferencedElsewhere(opts.sessionFile, safeCid, opts.otherSessionFiles)
+		: false;
 
 	let method: "trash" | "unlink" | "missing";
 	if (!existsSync(opts.sessionFile)) {
@@ -205,8 +209,16 @@ export async function deleteSessionAndConversation(opts: DeleteSessionOptions): 
 		}
 	}
 
+	try {
+		await getGeminiWebChatBridge()?.onLocalSessionDeleted(opts.sessionFile);
+	} catch {}
+
 	if (!safeCid) {
 		return { ok: true, method, agyStatus: "skipped-no-cid" };
+	}
+
+	if (!isAgyCid) {
+		return { ok: true, method, agyStatus: "skipped-non-agy-cid" };
 	}
 
 	if (isShared) {

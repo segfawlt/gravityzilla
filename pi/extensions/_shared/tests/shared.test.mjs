@@ -66,6 +66,13 @@ import {
 	updateFooterSnapshot,
 } from "../footer.ts";
 import {
+	GEMINI_WEB_CHAT_BRIDGE_SYMBOL,
+	getGeminiWebChatBridge,
+	isAgyUuidCid,
+	registerGeminiWebChatBridge,
+	resetGeminiWebChatBridge,
+} from "../gemini-web-bridge.ts";
+import {
 	CANONICAL_EFFORTS,
 	CLEAN_NAME_OVERRIDES,
 	cleanModelName,
@@ -1050,4 +1057,67 @@ test("parseDetailsBlocks scales linearly on many unclosed details tags and prese
 	const elapsedMs = performance.now() - t0;
 	assert.equal(emptyBlocks.length, 0);
 	assert.ok(elapsedMs < 250, `expected O(N) parse under 250ms for 3600 unclosed tags, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("gemini-web-bridge registers under Symbol.for, validates shape, unregisters idempotently, and guards agy UUIDs", async () => {
+	resetGeminiWebChatBridge();
+	try {
+		assert.equal(GEMINI_WEB_CHAT_BRIDGE_SYMBOL, Symbol.for("pi.extensions.geminiWebChatBridge.v1"));
+		assert.equal(getGeminiWebChatBridge(), null);
+
+		globalThis[GEMINI_WEB_CHAT_BRIDGE_SYMBOL] = { listChats: "nope" };
+		assert.equal(getGeminiWebChatBridge(), null);
+		resetGeminiWebChatBridge();
+
+		const deleted = [];
+		const bridgeA = {
+			async listChats() {
+				return { items: [], accounts: [0], errorsByAccount: {}, fromCache: true };
+			},
+			async openOrMaterializeChat(opts) {
+				return {
+					sessionFile: `/tmp/${opts.cid}.jsonl`,
+					cwd: opts.targetCwd,
+					sessionId: opts.cid,
+					title: "Test",
+					created: true,
+					appendedTurns: 1,
+					inProgress: false,
+				};
+			},
+			async onLocalSessionDeleted(sessionFile) {
+				deleted.push(sessionFile);
+			},
+		};
+		const bridgeB = { ...bridgeA };
+
+		const unregisterA = registerGeminiWebChatBridge(bridgeA);
+		assert.equal(getGeminiWebChatBridge(), bridgeA);
+		await getGeminiWebChatBridge()?.onLocalSessionDeleted("/tmp/a.jsonl");
+		assert.deepEqual(deleted, ["/tmp/a.jsonl"]);
+
+		const unregisterB = registerGeminiWebChatBridge(bridgeB);
+		assert.equal(getGeminiWebChatBridge(), bridgeB);
+		unregisterA();
+		assert.equal(getGeminiWebChatBridge(), bridgeB);
+		unregisterA();
+		assert.equal(getGeminiWebChatBridge(), bridgeB);
+
+		unregisterB();
+		assert.equal(getGeminiWebChatBridge(), null);
+		unregisterB();
+		assert.equal(getGeminiWebChatBridge(), null);
+
+		assert.equal(isAgyUuidCid("11111111-2222-4333-8444-555555555555"), true);
+		assert.equal(isAgyUuidCid("11111111-1111-1111-1111-111111111111"), true);
+		assert.equal(isAgyUuidCid("AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"), true);
+		assert.equal(isAgyUuidCid("c_9f8e7d6c5b4a3210"), false);
+		assert.equal(isAgyUuidCid("c_abcdef01"), false);
+		assert.equal(isAgyUuidCid("-rf-evil"), false);
+		assert.equal(isAgyUuidCid(""), false);
+		assert.equal(isAgyUuidCid(null), false);
+		assert.equal(isAgyUuidCid(undefined), false);
+	} finally {
+		resetGeminiWebChatBridge();
+	}
 });
