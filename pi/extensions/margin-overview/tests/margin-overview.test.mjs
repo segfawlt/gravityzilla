@@ -4,12 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, setKittyProtocolActive, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { resetAcpBridgeState, setAcpBridgeState } from "../../_shared/acp-bridge.ts";
 import { BrainWorkerClient } from "../../_shared/brain-worker-client.ts";
 import { readPiAgyConfig, updatePiAgySection } from "../../_shared/config.ts";
 import { clearFooterSlots, getFooterSlots, getFooterSnapshot, resetFooterSnapshot } from "../../_shared/footer.ts";
 import { RightDock } from "../../_shared/right-dock.ts";
+import {
+	ALT_LEADER_BINDINGS,
+	AltLeaderComponent,
+	encodeShortcutSequence,
+	parseBareAltKittyEvent,
+} from "../alt-leader.ts";
 import { parseAcpAnchor, resolveCidFromBranch, resolveCidTurn1Fallback } from "../cid.ts";
 import marginOverview, { createTmuxParkedPoller } from "../index.ts";
 import { createPanelTheme, paintLine } from "../palette.ts";
@@ -2764,4 +2770,199 @@ test("createTmuxParkedPoller coalesces concurrent tmux checks and ignores stale 
 	env = {};
 	poller.check();
 	assert.equal(poller.isParked(), false);
+});
+
+test("alt-leader encodes shortcuts for legacy and Kitty protocols and parses bare Alt Kitty events", () => {
+	assert.equal(encodeShortcutSequence("alt+s", false), "\x1bs");
+	assert.equal(encodeShortcutSequence("alt+[", false), "\x1b[");
+	assert.equal(encodeShortcutSequence("alt+s", true), `\x1b[${"s".codePointAt(0)};3u`);
+	assert.equal(encodeShortcutSequence("ctrl+s", false), null);
+
+	setKittyProtocolActive(true);
+	try {
+		assert.equal(encodeShortcutSequence("alt+n"), `\x1b[${"n".codePointAt(0)};3u`);
+	} finally {
+		setKittyProtocolActive(false);
+	}
+
+	assert.equal(parseBareAltKittyEvent("\x1b[57443u"), "press");
+	assert.equal(parseBareAltKittyEvent("\x1b[57443;1:1u"), "press");
+	assert.equal(parseBareAltKittyEvent("\x1b[57443;1:3u"), "release");
+	assert.equal(parseBareAltKittyEvent("\x1b[57449;1:3u"), "release");
+	assert.equal(parseBareAltKittyEvent("\x1b[57443;1:2u"), null);
+	assert.equal(parseBareAltKittyEvent("\x1b[97;3u"), null);
+
+	assert.equal(ALT_LEADER_BINDINGS["1"]?.kind, "acp-mode");
+	assert.equal(ALT_LEADER_BINDINGS["?"]?.kind, "pin");
+});
+
+test("AltLeaderComponent renders full dock layout and compact <=14-row narrow overlay with PANELS visible", () => {
+	const compFull = new AltLeaderComponent({
+		getTheme: () => ({ appearance: "dark" }),
+		getAcpMode: () => "auto",
+		isPinned: () => false,
+		getRows: () => 28,
+	});
+	const fullLines = compFull.render(31);
+	assert.equal(fullLines.length, 28);
+	for (const line of fullLines) {
+		assert.equal(visibleWidth(line), 31);
+	}
+	const fullPlain = fullLines.map(stripAnsi).join("\n");
+	assert.match(fullPlain, /SESSIONS/);
+	assert.match(fullPlain, /ACP & MODEL/);
+	assert.match(fullPlain, /PANELS/);
+	assert.match(fullPlain, /\[auto\]/);
+	assert.match(fullPlain, /Tab cycle · Esc to exit/);
+
+	const compCompact = new AltLeaderComponent({
+		getTheme: () => ({ appearance: "dark" }),
+		getAcpMode: () => "plan",
+		isPinned: () => true,
+		getRows: () => 14,
+	});
+	const compactLines = compCompact.render(34);
+	assert.ok(compactLines.length <= 14);
+	for (const line of compactLines) {
+		assert.equal(visibleWidth(line), 34);
+	}
+	const compactPlain = compactLines.map(stripAnsi).join("\n");
+	assert.match(compactPlain, /SESSIONS/);
+	assert.match(compactPlain, /ACP & MODEL/);
+	assert.match(compactPlain, /PANELS/);
+	assert.match(compactPlain, /\[plan\]/);
+	assert.match(compactPlain, /Tab · Esc/);
+});
+
+test("marginOverview Alt Leader Mode dispatches 1-shot shortcuts, preserves /btw focus, and guards <52x12", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "margin-leader-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const listeners = new Map();
+		const handlers = new Map();
+		const shortcuts = new Map();
+		const commands = new Map();
+		const notifications = [];
+		const dispatched = [];
+		const inputListeners = [];
+
+		const pi = {
+			events: {
+				on: (name, fn) => {
+					if (!listeners.has(name)) listeners.set(name, new Set());
+					listeners.get(name).add(fn);
+					return () => listeners.get(name)?.delete(fn);
+				},
+				emit: (name, payload) => {
+					for (const fn of listeners.get(name) ?? []) fn(payload);
+				},
+			},
+			on: (name, fn) => {
+				if (!handlers.has(name)) handlers.set(name, []);
+				handlers.get(name).push(fn);
+			},
+			getThinkingLevel: () => "high",
+			registerShortcut: (k, def) => shortcuts.set(k, def),
+			registerCommand: (k, def) => commands.set(k, def),
+		};
+
+		const terminal = {
+			columns: 120,
+			rows: 28,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const tui = new TuiAltScreen(terminal, false);
+		tui.addInputListener = (fn) => {
+			inputListeners.push(fn);
+			return () => {
+				const idx = inputListeners.indexOf(fn);
+				if (idx >= 0) inputListeners.splice(idx, 1);
+			};
+		};
+		const editor = {
+			render: () => ["EDITOR"],
+			invalidate() {},
+			onExtensionShortcut: (data) => {
+				dispatched.push(data);
+				return true;
+			},
+		};
+		tui.setLayoutRoot(editor);
+		tui.start();
+
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: dir,
+			model: { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true },
+			sessionManager: { getBranch: () => [] },
+			getContextUsage: () => ({ tokens: 1000 }),
+			ui: {
+				theme: { appearance: "dark" },
+				notify: (msg) => notifications.push(msg),
+				pasteToEditor: () => {},
+				setFooter: (factory) => {
+					factory(
+						tui,
+						{ appearance: "dark", fg: (_c, t) => t },
+						{
+							getGitBranch: () => "main",
+							onBranchChange: () => () => {},
+						},
+					);
+				},
+				custom: async () => undefined,
+			},
+		};
+
+		marginOverview(pi);
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+		assert.ok(shortcuts.has("alt+space"));
+		assert.ok(commands.has("keys"));
+		assert.equal(inputListeners.length, 1);
+
+		// Open 1-shot leader via Alt+Space and dispatch 's' -> alt+s
+		await commands.get("keys").handler("", ctx);
+		const res = inputListeners[0]("s");
+		assert.deepEqual(res, { consume: true });
+		assert.ok(dispatched.includes("\x1bs"));
+
+		// Verify /btw focus is NOT re-requested when leader is dismissed
+		let btwSelectEmits = 0;
+		const unsubWatch = pi.events.on("right-dock:select-tab", (p) => {
+			if (p?.id === "btw-chat") btwSelectEmits += 1;
+		});
+		pi.events.emit("margin:suspend", undefined);
+		await commands.get("keys").handler("", ctx);
+		inputListeners[0]("\x1b");
+		assert.equal(btwSelectEmits, 0);
+		unsubWatch();
+
+		// Guard < 52x12
+		terminal.columns = 48;
+		terminal.rows = 10;
+		await commands.get("keys").handler("", ctx);
+		assert.ok(notifications.some((m) => /52x12/.test(m)));
+
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+		tui.stop({ preserveScreen: true });
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

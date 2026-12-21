@@ -2,8 +2,8 @@ import { execFile } from "node:child_process";
 import { mkdirSync, watch } from "node:fs";
 import { promisify } from "node:util";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { KeyId, OverlayHandle, TUI } from "@earendil-works/pi-tui";
-import { getAcpBridgeState, subscribeAcpBridge } from "../_shared/acp-bridge.ts";
+import { isKeyRelease, type KeyId, matchesKey, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
+import { getAcpBridgeState, requestAcpMode, subscribeAcpBridge } from "../_shared/acp-bridge.ts";
 import { formatCompactedContext, isPostCompactStaleUsage } from "../_shared/compact-state.ts";
 import {
 	MAX_COMPACT_THRESHOLD_TOKENS,
@@ -13,7 +13,20 @@ import {
 } from "../_shared/config.ts";
 import { type FooterSnapshot, registerFooterSlot, renderFooterLine, updateFooterSnapshot } from "../_shared/footer.ts";
 import { cleanModelName, isAgyProvider } from "../_shared/models.ts";
-import { type DockSlotHandle, getActiveTui, getOrCreateRightDock, setActiveTui } from "../_shared/right-dock.ts";
+import {
+	type DockSlotHandle,
+	getActiveTui,
+	getExistingRightDock,
+	getOrCreateRightDock,
+	setActiveTui,
+} from "../_shared/right-dock.ts";
+import {
+	ALT_LEADER_BINDINGS,
+	AltLeaderComponent,
+	encodeShortcutSequence,
+	normalizeLeaderPrintableKey,
+	parseBareAltKittyEvent,
+} from "./alt-leader.ts";
 import { MarginOverviewComponent } from "./render.ts";
 import { MarginStore } from "./store.ts";
 
@@ -141,6 +154,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const cfg = readPiAgyConfig(getAgentDir());
 	const toggleKey = cfg.keymaps.toggleMarginSidebar;
 	const focusKey = cfg.keymaps.focusMarginSidebar;
+	const leaderModeKey = cfg.keymaps.leaderMode;
 
 	const store = new MarginStore();
 	store.setUserHidden(cfg.marginOverview.sidebarHidden);
@@ -159,6 +173,311 @@ export default function marginOverview(pi: ExtensionAPI) {
 	let watchedAgentDir = "";
 	let watchTimer: ReturnType<typeof setTimeout> | null = null;
 	let disposed = false;
+
+	// Alt Leader Mode state
+	let leaderActive = false;
+	let leaderPinned = false;
+	let leaderDockHandle: DockSlotHandle | null = null;
+	let leaderOverlayHandle: OverlayHandle | null = null;
+	let leaderOverlayClose: (() => void) | null = null;
+	let leaderComp: AltLeaderComponent | null = null;
+	let tabUnsubs: Array<() => void> = [];
+	let unsubTerminalInput: (() => void) | null = null;
+	let bareAltDownAt: number | null = null;
+	let bareAltDirty = false;
+	let inBracketedPaste = false;
+	let prevRightTab: "margin-overview" | "btw-chat" = "margin-overview";
+	const BARE_ALT_TAP_MS = 250;
+	const LEADER_MIN_DOCK_COLS = 80;
+	const LEADER_MIN_DOCK_ROWS = 14;
+	const LEADER_MIN_OVERLAY_COLS = 52;
+	const LEADER_MIN_OVERLAY_ROWS = 12;
+
+	const closeLeaderOverlay = (): void => {
+		const close = leaderOverlayClose;
+		leaderOverlayClose = null;
+		leaderOverlayHandle = null;
+		close?.();
+	};
+
+	const closeLeader = (opts?: { clearPinned?: boolean; restoreTab?: boolean }): void => {
+		const wasActive = leaderActive;
+		const wasPinned = leaderPinned;
+		leaderActive = false;
+		if (opts?.clearPinned) {
+			leaderPinned = false;
+		}
+		if (!leaderActive && !leaderPinned) {
+			closeLeaderOverlay();
+			if (leaderDockHandle?.isFocused()) {
+				leaderDockHandle.unfocus();
+			}
+		}
+		leaderComp?.invalidate();
+		leaderDockHandle?.sync();
+		if (opts?.restoreTab && (wasActive || (opts.clearPinned && wasPinned))) {
+			restorePreviousRightTab();
+		}
+		tuiRef?.requestRender();
+	};
+
+	const restorePreviousRightTab = (): void => {
+		if (prevRightTab === "btw-chat" && btwOpen) {
+			// Preserve editor focus instead of re-focusing /btw on leader dismissal
+			leaderDockHandle?.sync();
+			tuiRef?.requestRender();
+			return;
+		}
+		syncVisibility();
+	};
+
+	const openLeaderOverlay = (ctx: ExtensionContext): void => {
+		if (ctx.mode !== "tui" || leaderOverlayHandle || leaderOverlayClose) return;
+		const activeTui = tuiRef;
+		if (!activeTui) return;
+		void ctx.ui
+			.custom<void>(
+				(tui, theme, _kb, done) => {
+					tuiRef = tui;
+					leaderOverlayClose = () => done(undefined);
+					const comp = new AltLeaderComponent({
+						getTheme: () => ctx.ui.theme ?? theme,
+						getAcpMode: () => getAcpBridgeState().mode,
+						isPinned: () => leaderPinned,
+						isFocused: () => true,
+						getRows: () => Math.min(16, Math.max(12, tui.terminal?.rows ?? 16)),
+						onKey: (data: string) => handleLeaderKey(data),
+					});
+					return {
+						render: (w: number) => comp.render(w),
+						handleInput: (data: string) => comp.handleInput(data),
+						invalidate: () => comp.invalidate(),
+						dispose: () => {
+							leaderOverlayHandle = null;
+							leaderOverlayClose = null;
+						},
+					};
+				},
+				{
+					overlay: true,
+					overlayOptions: () => ({
+						anchor: "top-right",
+						width: 34,
+						minWidth: 28,
+						maxHeight: 16,
+						nonCapturing: false,
+						visible: (w: number, h: number) =>
+							(leaderActive || leaderPinned) &&
+							w >= LEADER_MIN_OVERLAY_COLS &&
+							w < LEADER_MIN_DOCK_COLS &&
+							h >= LEADER_MIN_OVERLAY_ROWS,
+					}),
+					onHandle: (h) => {
+						leaderOverlayHandle = h;
+						if (leaderActive || leaderPinned) {
+							h.focus();
+						}
+						tuiRef?.requestRender();
+					},
+				},
+			)
+			.catch(() => {
+				leaderOverlayHandle = null;
+				leaderOverlayClose = null;
+			});
+	};
+
+	const openLeader = (ctx: ExtensionContext, opts?: { pin?: boolean }): void => {
+		if (ctx.mode !== "tui") return;
+		const cols = tuiRef?.terminal?.columns ?? 0;
+		const rows = tuiRef?.terminal?.rows ?? 0;
+		if ((cols > 0 && cols < LEADER_MIN_OVERLAY_COLS) || (rows > 0 && rows < LEADER_MIN_OVERLAY_ROWS)) {
+			ctx.ui.notify("Terminal too small for Keys overlay (need >= 52x12).", "info");
+			closeLeader({ clearPinned: true });
+			return;
+		}
+		if (!leaderActive && !leaderPinned) {
+			prevRightTab = btwOpen ? "btw-chat" : "margin-overview";
+		}
+		leaderActive = true;
+		if (opts?.pin !== undefined) {
+			leaderPinned = opts.pin;
+		}
+		mountSidebar(ctx);
+		const dock = tuiRef ? getExistingRightDock(tuiRef) : null;
+		const useDock = Boolean(
+			dock && (cols <= 0 || cols >= LEADER_MIN_DOCK_COLS) && (rows <= 0 || rows >= LEADER_MIN_DOCK_ROWS),
+		);
+		if (useDock) {
+			closeLeaderOverlay();
+			leaderComp?.invalidate();
+			leaderDockHandle?.sync();
+		} else {
+			leaderDockHandle?.sync();
+			openLeaderOverlay(ctx);
+		}
+		tuiRef?.requestRender();
+	};
+
+	const toggleLeader = (ctx: ExtensionContext | null): void => {
+		if (ctx?.mode !== "tui") return;
+		if (leaderActive) {
+			closeLeader({ restoreTab: true });
+			return;
+		}
+		openLeader(ctx);
+	};
+
+	const selectRightTab = (id: "margin-overview" | "btw-chat" | "alt-leader"): void => {
+		const ctx = latestCtx;
+		if (id === "alt-leader") {
+			if (ctx) openLeader(ctx, { pin: true });
+			return;
+		}
+		closeLeader({ clearPinned: true });
+		if (id === "btw-chat") {
+			pi.events.emit("right-dock:select-tab", { id: "btw-chat", focus: true });
+			return;
+		}
+		if (btwOpen || store.state.externalHidden) {
+			btwOpen = false;
+			pi.events.emit("btw:close", undefined);
+			store.setExternalHidden(false);
+		}
+		setUserHiddenLocal(false);
+		if (ctx) mountSidebar(ctx);
+		syncVisibility();
+	};
+
+	const cycleRightTab = (delta: 1 | -1): void => {
+		const order: Array<"margin-overview" | "btw-chat" | "alt-leader"> = ["margin-overview", "btw-chat", "alt-leader"];
+		const current: "margin-overview" | "btw-chat" | "alt-leader" =
+			leaderActive || leaderPinned ? "alt-leader" : btwOpen ? "btw-chat" : "margin-overview";
+		const idx = order.indexOf(current);
+		const next = order[(idx + delta + order.length) % order.length] ?? "margin-overview";
+		selectRightTab(next);
+	};
+
+	const handleLeaderKey = (data: string): void => {
+		if (matchesKey(data, "escape") || (leaderModeKey && matchesKey(data, leaderModeKey as KeyId))) {
+			closeLeader({ restoreTab: true });
+			return;
+		}
+		if (matchesKey(data, "shift+tab")) {
+			cycleRightTab(-1);
+			return;
+		}
+		if (matchesKey(data, "tab")) {
+			cycleRightTab(1);
+			return;
+		}
+		const normalized = normalizeLeaderPrintableKey(data).toLowerCase();
+		const action = ALT_LEADER_BINDINGS[normalized];
+		if (!action) {
+			if (!leaderPinned) {
+				closeLeader({ restoreTab: true });
+			}
+			return;
+		}
+		if (action.kind === "pin") {
+			leaderPinned = !leaderPinned;
+			if (leaderPinned) {
+				leaderActive = false;
+				leaderComp?.invalidate();
+				leaderDockHandle?.sync();
+				tuiRef?.requestRender();
+			} else {
+				closeLeader({ clearPinned: true, restoreTab: true });
+			}
+			return;
+		}
+		if (action.kind === "acp-mode") {
+			if (!leaderPinned) {
+				closeLeader({ restoreTab: true });
+			}
+			requestAcpMode(pi, action.mode);
+			return;
+		}
+		if (!leaderPinned) {
+			closeLeader({ restoreTab: true });
+		}
+		const seq = encodeShortcutSequence(action.keyId);
+		const dock = tuiRef ? getExistingRightDock(tuiRef) : null;
+		if (seq && dock) {
+			dock.dispatchExtensionShortcut(seq);
+		}
+	};
+
+	const installTerminalInput = (tui: TUI): void => {
+		const candidate = tui as TUI & {
+			addInputListener?: (fn: (data: string) => { consume?: boolean; data?: string } | undefined) => () => void;
+		};
+		if (typeof candidate.addInputListener !== "function") return;
+		unsubTerminalInput?.();
+		unsubTerminalInput = candidate.addInputListener((data: string) => {
+			if (data.includes("\x1b[200~")) {
+				inBracketedPaste = true;
+			}
+			if (inBracketedPaste) {
+				if (data.includes("\x1b[201~")) {
+					inBracketedPaste = false;
+				}
+				return undefined;
+			}
+
+			// Check passive bare-Alt press/release BEFORE filtering key-release events
+			const bareAlt = parseBareAltKittyEvent(data);
+			if (bareAlt === "press") {
+				bareAltDownAt = Date.now();
+				bareAltDirty = false;
+				return undefined;
+			}
+			if (bareAlt === "release") {
+				const downAt = bareAltDownAt;
+				const dirty = bareAltDirty;
+				bareAltDownAt = null;
+				bareAltDirty = false;
+				if (downAt !== null && !dirty && Date.now() - downAt <= BARE_ALT_TAP_MS) {
+					toggleLeader(latestCtx);
+					return { consume: true };
+				}
+				return undefined;
+			}
+
+			if (isKeyRelease(data)) return undefined;
+			if (data === "\x1b[I" || data === "\x1b[O" || data.startsWith("\x1b[<")) return undefined;
+
+			if (bareAltDownAt !== null) {
+				bareAltDirty = true;
+			}
+
+			// Narrow overlay owns its own input capture
+			if (leaderOverlayHandle !== null) {
+				return undefined;
+			}
+
+			// Auto-close leader if viewport shrank below minimum overlay dimensions
+			if (leaderActive || leaderPinned) {
+				const cols = tui.terminal?.columns ?? 0;
+				const rows = tui.terminal?.rows ?? 0;
+				if ((cols > 0 && cols < LEADER_MIN_OVERLAY_COLS) || (rows > 0 && rows < LEADER_MIN_OVERLAY_ROWS)) {
+					closeLeader({ clearPinned: true });
+					return undefined;
+				}
+			}
+
+			if (leaderActive && !leaderPinned) {
+				handleLeaderKey(data);
+				return { consume: true };
+			}
+
+			if (leaderModeKey && matchesKey(data, leaderModeKey as KeyId)) {
+				toggleLeader(latestCtx);
+				return { consume: true };
+			}
+			return undefined;
+		});
+	};
 
 	const persistUserHidden = (hidden: boolean): void => {
 		try {
@@ -410,8 +729,16 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const unsubSuspend = pi.events.on("margin:suspend", () => {
 		btwOpen = true;
+		closeLeader({ clearPinned: true });
 		store.setExternalHidden(true);
 		syncVisibility();
+	});
+
+	const unsubSelectTab = pi.events.on("right-dock:select-tab", (data) => {
+		const payload = data as { id?: unknown } | undefined;
+		const id = typeof payload?.id === "string" ? payload.id : "";
+		if (!id || id === "alt-leader") return;
+		closeLeader({ clearPinned: true });
 	});
 
 	const unsubResume = pi.events.on("margin:resume", () => {
@@ -547,6 +874,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 					fullHeight: true,
 					toggleKey,
 					focusKey,
+					getRows: () => Math.max(1, (activeTui.terminal?.rows ?? 24) - dock.getHeaderRows("right")),
 					onHide: () => {
 						store.setModal(null);
 						setUserHiddenLocal(true);
@@ -559,6 +887,9 @@ export default function marginOverview(pi: ExtensionAPI) {
 			dockHandle = dock.register({
 				id: "margin-overview",
 				priority: 10,
+				tabLabel: "Overview",
+				tabOrder: 10,
+				getTheme: () => ctx.ui.theme,
 				component: comp,
 				isVisible: (w, h) => w >= MIN_COLS && h >= MIN_ROWS && store.shouldShow(),
 				preferredWidth: (cols, _rows, both) =>
@@ -570,7 +901,55 @@ export default function marginOverview(pi: ExtensionAPI) {
 					component?.invalidate();
 				},
 			});
+			leaderComp = new AltLeaderComponent({
+				getTheme: () => ctx.ui.theme,
+				getAcpMode: () => getAcpBridgeState().mode,
+				isPinned: () => leaderPinned,
+				isFocused: () => leaderDockHandle?.isFocused() ?? false,
+				getRows: () => Math.max(1, (activeTui.terminal?.rows ?? 24) - dock.getHeaderRows("right")),
+				onKey: (data: string) => handleLeaderKey(data),
+			});
+			leaderDockHandle = dock.register({
+				id: "alt-leader",
+				priority: 30,
+				tabLabel: "Keys",
+				tabOrder: 30,
+				getTheme: () => ctx.ui.theme,
+				component: leaderComp,
+				isVisible: (w, h) =>
+					(leaderActive || leaderPinned) && w >= LEADER_MIN_DOCK_COLS && h >= LEADER_MIN_DOCK_ROWS,
+				onFocusChange: () => {
+					leaderComp?.invalidate();
+				},
+			});
+			for (const u of tabUnsubs) u();
+			tabUnsubs = [
+				dock.registerTab({
+					id: "margin-overview",
+					label: "Overview",
+					order: 10,
+					onSelect: () => selectRightTab("margin-overview"),
+				}),
+				dock.registerTab({
+					id: "btw-chat",
+					label: "/btw",
+					order: 20,
+					onSelect: () => selectRightTab("btw-chat"),
+				}),
+				dock.registerTab({
+					id: "alt-leader",
+					label: "Keys",
+					order: 30,
+					onSelect: () => selectRightTab("alt-leader"),
+				}),
+			];
+			installTerminalInput(activeTui);
 			closeOverlay = () => {
+				for (const u of tabUnsubs) u();
+				tabUnsubs = [];
+				leaderDockHandle?.dispose();
+				leaderDockHandle = null;
+				leaderComp = null;
 				dockHandle?.dispose();
 				dockHandle = null;
 				component = null;
@@ -644,6 +1023,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const toggleVisibility = (ctx: ExtensionContext) => {
 		if (ctx.mode !== "tui") return;
+		closeLeader({ clearPinned: true });
 		if (!store.state.isAgy) {
 			ctx.ui.notify("Margin Overview is active on Antigravity models.", "info");
 			return;
@@ -667,6 +1047,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const toggleFocus = (ctx: ExtensionContext) => {
 		if (ctx.mode !== "tui") return;
+		closeLeader({ clearPinned: true });
 		if (!store.state.isAgy) {
 			ctx.ui.notify("Margin Overview is active on Antigravity models.", "info");
 			return;
@@ -820,12 +1201,21 @@ export default function marginOverview(pi: ExtensionAPI) {
 		unsubMuxParked();
 		unsubMuxBlur();
 		unsubSuspend();
+		unsubSelectTab();
 		unsubResume();
 		unsubModelEffort();
 		unsubCompact();
 		unsubCompactDone();
+		unsubTerminalInput?.();
+		unsubTerminalInput = null;
+		closeLeader({ clearPinned: true });
+		for (const u of tabUnsubs) u();
+		tabUnsubs = [];
 		unregisterSlots();
 		btwOpen = false;
+		bareAltDownAt = null;
+		bareAltDirty = false;
+		inBracketedPaste = false;
 		parkedPoller.dispose();
 		activeGetGitBranch = null;
 		store.dispose();
@@ -834,6 +1224,8 @@ export default function marginOverview(pi: ExtensionAPI) {
 		if (shuttingTui && getActiveTui() === shuttingTui) {
 			setActiveTui(null);
 		}
+		leaderDockHandle = null;
+		leaderComp = null;
 		dockHandle = null;
 		handle = null;
 		component = null;
@@ -841,6 +1233,13 @@ export default function marginOverview(pi: ExtensionAPI) {
 		latestCtx = null;
 		mounted = false;
 	});
+
+	if (leaderModeKey) {
+		pi.registerShortcut(leaderModeKey as KeyId, {
+			description: "Toggle Alt Leader Mode (Keys cheat sheet)",
+			handler: (ctx) => toggleLeader(ctx),
+		});
+	}
 
 	if (toggleKey) {
 		pi.registerShortcut(toggleKey as KeyId, {
@@ -852,6 +1251,22 @@ export default function marginOverview(pi: ExtensionAPI) {
 	pi.registerShortcut(focusKey as KeyId, {
 		description: "Focus or unfocus Margin Overview sidebar",
 		handler: (ctx) => toggleFocus(ctx),
+	});
+
+	pi.registerCommand("keys", {
+		description: "Open or toggle the Alt Leader Mode Keys panel (/keys [pin | close])",
+		handler: async (args, ctx) => {
+			const sub = (args || "").trim().toLowerCase();
+			if (sub === "close") {
+				closeLeader({ clearPinned: true, restoreTab: true });
+				return;
+			}
+			if (sub === "pin") {
+				openLeader(ctx, { pin: true });
+				return;
+			}
+			toggleLeader(ctx);
+		},
 	});
 
 	pi.registerCommand("margin", {
