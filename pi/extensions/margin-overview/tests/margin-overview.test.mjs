@@ -2817,6 +2817,10 @@ test("alt-leader encodes shortcuts for legacy and Kitty protocols and parses bar
 	assert.equal(parseBareAltKittyEvent("\x1b[57443;1:2u"), null);
 	assert.equal(parseBareAltKittyEvent("\x1b[97;3u"), null);
 
+	assert.equal(ALT_LEADER_BINDINGS.x?.kind, "shortcut");
+	assert.equal(ALT_LEADER_BINDINGS.x?.keyId, "alt+x");
+	assert.equal(ALT_LEADER_BINDINGS.d?.kind, "shortcut");
+	assert.equal(ALT_LEADER_BINDINGS.d?.keyId, "alt+d");
 	assert.equal(ALT_LEADER_BINDINGS["1"]?.kind, "acp-mode");
 	assert.equal(ALT_LEADER_BINDINGS["?"]?.kind, "pin");
 });
@@ -2835,6 +2839,8 @@ test("AltLeaderComponent renders full dock layout and compact <=14-row narrow ov
 	}
 	const fullPlain = fullLines.map(stripAnsi).join("\n");
 	assert.match(fullPlain, /SESSIONS/);
+	assert.match(fullPlain, /Close/);
+	assert.match(fullPlain, /Delete/);
 	assert.match(fullPlain, /ACP & MODEL/);
 	assert.match(fullPlain, /PANELS/);
 	assert.match(fullPlain, /\[auto\]/);
@@ -2853,6 +2859,8 @@ test("AltLeaderComponent renders full dock layout and compact <=14-row narrow ov
 	}
 	const compactPlain = compactLines.map(stripAnsi).join("\n");
 	assert.match(compactPlain, /SESSIONS/);
+	assert.match(compactPlain, /Close/);
+	assert.match(compactPlain, /Delete/);
 	assert.match(compactPlain, /ACP & MODEL/);
 	assert.match(compactPlain, /PANELS/);
 	assert.match(compactPlain, /\[plan\]/);
@@ -2965,6 +2973,51 @@ test("marginOverview Alt Leader Mode dispatches 1-shot shortcuts, preserves /btw
 		const res = inputListeners[0]("s");
 		assert.deepEqual(res, { consume: true });
 		assert.ok(dispatched.includes("\x1bs"));
+
+		// Verify alt-leader preferredWidth matches margin-overview width (32 cols at 140x28 with both docks)
+		const dockSym = Symbol.for("pi.extensions.rightDock.v1");
+		const dock = tui[dockSym];
+		assert.ok(dock);
+		const leftPane = dock.register({
+			id: "test-left",
+			side: "left",
+			priority: 10,
+			component: { render: () => ["L"], invalidate() {} },
+			isVisible: () => true,
+		});
+		terminal.columns = 140;
+		const rightHost = dock.splitRoot.entries?.[2]?.component;
+		const overviewWidth = dock.splitRoot.entries?.[2]?.visible?.({ width: 140, height: 28 })
+			? dock.splitRoot.entries[2].basis
+			: -1;
+		await commands.get("keys").handler("pin", ctx);
+		const leaderVisible = dock.splitRoot.entries?.[2]?.visible?.({ width: 140, height: 28 });
+		const leaderWidth = leaderVisible ? dock.splitRoot.entries[2].basis : -1;
+		assert.equal(overviewWidth, 32);
+		assert.equal(leaderWidth, 32);
+		leftPane.dispose();
+		terminal.columns = 120;
+
+		// Pinned Keys leaves normal typing unconsumed, re-arms on Alt+Space, dispatches 's' while staying pinned, and unpins on Alt+Space -> '?'
+		assert.equal(inputListeners[0]("a"), undefined);
+		const pinnedHeader = stripAnsi(rightHost.render(32)[0] ?? "");
+		assert.match(pinnedHeader, /\[Keys\]/);
+		const pinnedBody = rightHost.render(32).map(stripAnsi).join("\n");
+		assert.match(pinnedBody, /KEYS · PINNED/);
+
+		dispatched.length = 0;
+		assert.deepEqual(inputListeners[0]("\x1b "), { consume: true });
+		const armedBody = rightHost.render(32).map(stripAnsi).join("\n");
+		assert.match(armedBody, /1-shot/);
+		assert.deepEqual(inputListeners[0]("s"), { consume: true });
+		assert.ok(dispatched.includes("\x1bs"));
+		assert.match(rightHost.render(32).map(stripAnsi).join("\n"), /KEYS · PINNED/);
+		assert.equal(inputListeners[0]("a"), undefined);
+
+		// Unpin via Alt+Space -> '?' restores Overview
+		assert.deepEqual(inputListeners[0]("\x1b "), { consume: true });
+		assert.deepEqual(inputListeners[0]("?"), { consume: true });
+		assert.match(stripAnsi(rightHost.render(32)[0] ?? ""), /\[Overview\]/);
 
 		// Verify /btw focus is NOT re-requested when leader is dismissed
 		let btwSelectEmits = 0;

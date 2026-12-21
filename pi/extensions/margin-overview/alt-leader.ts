@@ -2,9 +2,12 @@ import {
 	type Component,
 	decodePrintableKey,
 	isKittyProtocolActive,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { DEFAULT_KEYMAPS, type KeymapsConfig } from "../_shared/config.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, paintLine } from "../_shared/panel-theme.ts";
 
 export type AcpMode = "auto" | "plan" | "default";
@@ -14,25 +17,98 @@ export type AltLeaderAction =
 	| { kind: "acp-mode"; mode: AcpMode; label: string; group: "ACP & MODEL" }
 	| { kind: "pin"; label: string; group: "PANELS" };
 
-export const ALT_LEADER_BINDINGS: Readonly<Record<string, AltLeaderAction>> = {
-	s: { kind: "shortcut", keyId: "alt+s", label: "Switch", group: "SESSIONS" },
-	n: { kind: "shortcut", keyId: "alt+n", label: "New", group: "SESSIONS" },
-	j: { kind: "shortcut", keyId: "alt+j", label: "Next", group: "SESSIONS" },
-	k: { kind: "shortcut", keyId: "alt+k", label: "Prev", group: "SESSIONS" },
-	",": { kind: "shortcut", keyId: "alt+,", label: "Toggle L", group: "SESSIONS" },
-	h: { kind: "shortcut", keyId: "alt+h", label: "Focus L", group: "SESSIONS" },
-	p: { kind: "shortcut", keyId: "alt+p", label: "Model", group: "ACP & MODEL" },
-	"[": { kind: "shortcut", keyId: "alt+[", label: "Prev model", group: "ACP & MODEL" },
-	"]": { kind: "shortcut", keyId: "alt+]", label: "Next model", group: "ACP & MODEL" },
-	m: { kind: "shortcut", keyId: "alt+m", label: "Effort", group: "ACP & MODEL" },
-	"1": { kind: "acp-mode", mode: "auto", label: "auto", group: "ACP & MODEL" },
-	"2": { kind: "acp-mode", mode: "plan", label: "plan", group: "ACP & MODEL" },
-	"3": { kind: "acp-mode", mode: "default", label: "default", group: "ACP & MODEL" },
-	b: { kind: "shortcut", keyId: "alt+b", label: "/btw", group: "PANELS" },
-	".": { kind: "shortcut", keyId: "alt+.", label: "Hide R", group: "PANELS" },
-	l: { kind: "shortcut", keyId: "alt+l", label: "Overview", group: "PANELS" },
-	"?": { kind: "pin", label: "Pin", group: "PANELS" },
-};
+export function buildAltLeaderBindings(
+	keymaps: KeymapsConfig = DEFAULT_KEYMAPS,
+): Readonly<Record<string, AltLeaderAction>> {
+	return {
+		s: {
+			kind: "shortcut",
+			keyId: keymaps.switchSessions || DEFAULT_KEYMAPS.switchSessions,
+			label: "Switch",
+			group: "SESSIONS",
+		},
+		n: { kind: "shortcut", keyId: keymaps.newSession || DEFAULT_KEYMAPS.newSession, label: "New", group: "SESSIONS" },
+		x: {
+			kind: "shortcut",
+			keyId: keymaps.closeSession || DEFAULT_KEYMAPS.closeSession,
+			label: "Close",
+			group: "SESSIONS",
+		},
+		d: {
+			kind: "shortcut",
+			keyId: keymaps.deleteSession || DEFAULT_KEYMAPS.deleteSession,
+			label: "Delete",
+			group: "SESSIONS",
+		},
+		j: {
+			kind: "shortcut",
+			keyId: keymaps.nextSession || DEFAULT_KEYMAPS.nextSession,
+			label: "Next",
+			group: "SESSIONS",
+		},
+		k: {
+			kind: "shortcut",
+			keyId: keymaps.prevSession || DEFAULT_KEYMAPS.prevSession,
+			label: "Prev",
+			group: "SESSIONS",
+		},
+		",": {
+			kind: "shortcut",
+			keyId: keymaps.toggleSessionsSidebar || DEFAULT_KEYMAPS.toggleSessionsSidebar,
+			label: "Toggle L",
+			group: "SESSIONS",
+		},
+		h: {
+			kind: "shortcut",
+			keyId: keymaps.focusSessionsSidebar || DEFAULT_KEYMAPS.focusSessionsSidebar,
+			label: "Focus L",
+			group: "SESSIONS",
+		},
+		p: {
+			kind: "shortcut",
+			keyId: keymaps.modelPicker || DEFAULT_KEYMAPS.modelPicker,
+			label: "Model",
+			group: "ACP & MODEL",
+		},
+		"[": {
+			kind: "shortcut",
+			keyId: keymaps.prevModel || DEFAULT_KEYMAPS.prevModel,
+			label: "Prev model",
+			group: "ACP & MODEL",
+		},
+		"]": {
+			kind: "shortcut",
+			keyId: keymaps.nextModel || DEFAULT_KEYMAPS.nextModel,
+			label: "Next model",
+			group: "ACP & MODEL",
+		},
+		m: {
+			kind: "shortcut",
+			keyId: keymaps.cycleEffort || DEFAULT_KEYMAPS.cycleEffort,
+			label: "Effort",
+			group: "ACP & MODEL",
+		},
+		"1": { kind: "acp-mode", mode: "auto", label: "auto", group: "ACP & MODEL" },
+		"2": { kind: "acp-mode", mode: "plan", label: "plan", group: "ACP & MODEL" },
+		"3": { kind: "acp-mode", mode: "default", label: "default", group: "ACP & MODEL" },
+		b: { kind: "shortcut", keyId: keymaps.toggleBtw || DEFAULT_KEYMAPS.toggleBtw, label: "/btw", group: "PANELS" },
+		".": {
+			kind: "shortcut",
+			keyId: keymaps.toggleMarginSidebar || DEFAULT_KEYMAPS.toggleMarginSidebar,
+			label: "Hide R",
+			group: "PANELS",
+		},
+		l: {
+			kind: "shortcut",
+			keyId: keymaps.focusMarginSidebar || DEFAULT_KEYMAPS.focusMarginSidebar,
+			label: "Overview",
+			group: "PANELS",
+		},
+		"?": { kind: "pin", label: "Pin", group: "PANELS" },
+	};
+}
+
+export const ALT_LEADER_BINDINGS: Readonly<Record<string, AltLeaderAction>> = buildAltLeaderBindings();
 
 /**
  * Encode an `alt+<char>` shortcut keyId into the terminal byte sequence
@@ -76,6 +152,7 @@ export interface AltLeaderComponentOptions {
 	getTheme: () => unknown;
 	getAcpMode: () => string | null | undefined;
 	isPinned: () => boolean;
+	isArmed?: () => boolean;
 	isFocused?: () => boolean;
 	getRows?: () => number;
 	onKey?: (data: string) => void;
@@ -85,6 +162,7 @@ export class AltLeaderComponent implements Component {
 	#getTheme: () => unknown;
 	#getAcpMode: () => string | null | undefined;
 	#isPinned: () => boolean;
+	#isArmed: () => boolean;
 	#isFocused: () => boolean;
 	#getRows: () => number;
 	#onKey?: (data: string) => void;
@@ -93,6 +171,7 @@ export class AltLeaderComponent implements Component {
 		this.#getTheme = opts.getTheme;
 		this.#getAcpMode = opts.getAcpMode;
 		this.#isPinned = opts.isPinned;
+		this.#isArmed = opts.isArmed ?? (() => false);
 		this.#isFocused = opts.isFocused ?? (() => false);
 		this.#getRows = opts.getRows ?? (() => 24);
 		this.#onKey = opts.onKey;
@@ -104,6 +183,13 @@ export class AltLeaderComponent implements Component {
 		this.#onKey?.(data);
 	}
 
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+			return { handled: true, render: false, focus: true };
+		}
+		return undefined;
+	}
+
 	render(width: number): string[] {
 		const w = Math.max(12, Math.floor(width));
 		const innerW = Math.max(8, w - 2);
@@ -111,6 +197,7 @@ export class AltLeaderComponent implements Component {
 		const pt: PanelTheme = createPanelTheme(this.#getTheme() as Parameters<typeof createPanelTheme>[0]);
 		const borderRole: PanelColorRole = this.#isFocused() ? "focusBorder" : "border";
 		const pinned = this.#isPinned();
+		const armed = this.#isArmed();
 		const mode = (this.#getAcpMode() ?? "").toLowerCase();
 
 		const row = (text: string) => paintLine(text, w, pt, { borderRole });
@@ -126,7 +213,7 @@ export class AltLeaderComponent implements Component {
 		const titleLeft = pinned
 			? pt.fg("title", "KEYS · PINNED", { bold: true })
 			: pt.fg("title", "KEYS", { bold: true });
-		const titleRight = pt.fg("faint", pinned ? "[?]" : "1-shot");
+		const titleRight = pt.fg("faint", pinned ? (armed ? "[?] · 1-shot" : "[?]") : "1-shot");
 		const gap = Math.max(1, innerW - visibleWidth(titleLeft) - visibleWidth(titleRight));
 		const header = `${titleLeft}${" ".repeat(gap)}${titleRight}`;
 
@@ -136,8 +223,8 @@ export class AltLeaderComponent implements Component {
 				row(header),
 				row(pt.fg("label", "SESSIONS", { bold: true })),
 				row(pair("s", "Switch", "n", "New")),
-				row(pair("j/k", "Next/Prev", ",", "Left")),
-				row(single("h", "Focus L")),
+				row(pair("x", "Close", "d", "Delete")),
+				row(pair("j/k", "Next/Prev", "h/,", "Left")),
 				row(pt.fg("label", "ACP & MODEL", { bold: true })),
 				row(pair("p", "Model", "m", "Effort")),
 				row(
@@ -161,8 +248,8 @@ export class AltLeaderComponent implements Component {
 			row(header),
 			row(rule),
 			row(pt.fg("label", "SESSIONS", { bold: true })),
-			row(single("s", "Switch sessions")),
-			row(single("n", "New session")),
+			row(pair("s", "Switch", "n", "New")),
+			row(pair("x", "Close", "d", "Delete")),
 			row(pair("j", "Next", "k", "Prev")),
 			row(single(",", "Toggle left sidebar")),
 			row(single("h", "Focus left sidebar")),
