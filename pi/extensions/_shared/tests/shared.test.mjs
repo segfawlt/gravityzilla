@@ -673,6 +673,9 @@ test("bins.ts resolves binaries, rejects registry path traversal, secures 0700/0
 		assert.equal(statSync(mux.envDir).mode & 0o777, 0o700);
 		assert.equal(statSync(mux.readyDir).mode & 0o777, 0o700);
 		assert.equal(statSync(mux.heartbeatsDir).mode & 0o777, 0o700);
+		assert.equal(statSync(mux.draftsDir).mode & 0o777, 0o700);
+		assert.equal(typeof mux.workspacePath, "string");
+		assert.equal(typeof mux.dormantSessionsPath, "string");
 
 		const sampleEnv = {
 			PATH: "/usr/bin",

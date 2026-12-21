@@ -8,8 +8,8 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, type KeyId, type TUI } from "@earendil-works/pi-tui";
-import { muxRuntimePaths } from "../_shared/bins.ts";
-import { readPiAgyConfig } from "../_shared/config.ts";
+import { muxRuntimePaths, resolvePiLaunch } from "../_shared/bins.ts";
+import { readPiAgyConfig, resolveDefaultAgentDir } from "../_shared/config.ts";
 import { getGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import {
 	type DockSlotHandle,
@@ -19,6 +19,7 @@ import {
 	setActiveTui,
 } from "../_shared/right-dock.ts";
 import { deleteSessionAndConversation, readArchivedSessions, writeArchivedSessions } from "./archive.ts";
+import { clearEditorDraft, consumeRestoredEditorDraft, writeEditorDraft } from "./drafts.ts";
 import { expandUserPath, isExistingDirectory, isHomeDir } from "./folders.ts";
 import {
 	defaultHeartbeatDir,
@@ -67,6 +68,19 @@ import {
 	spawnInPoolAndSwap,
 	willPromptForProjectTrust,
 } from "./tmux-pool.ts";
+import {
+	clearTmuxWorkspaceSnapshot,
+	getTmuxWorkspaceStatus,
+	installLiveTmuxHooks,
+	installTmuxConfBlock,
+	readDormantSessions,
+	removeDormantSession,
+	removeSessionFromWorkspaceSnapshot,
+	restoreTmuxWorkspaceSnapshot,
+	saveTmuxWorkspaceSnapshot,
+	scheduleTmuxWorkspaceSave,
+	updateDormantSessionLabel,
+} from "./workspace.ts";
 import {
 	createAutoWorktreeFromDefaultBranch,
 	inspectGitCheckout,
@@ -207,6 +221,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let visCheckQueued = false;
 	let pendingSwitcherTimer: ReturnType<typeof setTimeout> | null = null;
 	let unreadFocusTimer: ReturnType<typeof setInterval> | null = null;
+	let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+	let workspaceSaveInterval: ReturnType<typeof setInterval> | null = null;
+	let liveHooksEnsured = false;
 	let unsubTerminalInput: (() => void) | null = null;
 	let unsubRawFocus: (() => void) | null = null;
 	let unsubGwBusy: (() => void) | null = null;
@@ -313,6 +330,122 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	};
 
 	const getHeartbeatsDir = (): string => defaultHeartbeatDir(getAgentDir());
+
+	const stopDraftSaveTimer = (): void => {
+		if (draftSaveTimer) {
+			clearTimeout(draftSaveTimer);
+			draftSaveTimer = null;
+		}
+	};
+
+	const stopWorkspaceSaveInterval = (): void => {
+		if (workspaceSaveInterval) {
+			clearInterval(workspaceSaveInterval);
+			workspaceSaveInterval = null;
+		}
+	};
+
+	const scheduleWorkspaceSaveIfTmux = (): void => {
+		if (!inTmux() || isShutDown) return;
+		try {
+			scheduleTmuxWorkspaceSave({
+				agentDir: getAgentDir(),
+				tmuxSocket,
+				piLaunch: resolvePiLaunch(),
+			});
+		} catch {}
+	};
+
+	const ensureWorkspaceSaveInterval = (): void => {
+		if (!inTmux() || workspaceSaveInterval || isShutDown) return;
+		workspaceSaveInterval = setInterval(() => {
+			if (isShutDown || !inTmux() || parkedInMux || !terminalFocused) return;
+			scheduleWorkspaceSaveIfTmux();
+		}, 15_000);
+		workspaceSaveInterval.unref?.();
+	};
+
+	const persistCurrentDraftNow = (ctx: ExtensionContext | null, opts?: { shutdownSafe?: boolean }): void => {
+		if (!ctx?.hasUI || typeof ctx.ui?.getEditorText !== "function") return;
+		let text = "";
+		try {
+			text = ctx.ui.getEditorText();
+		} catch {
+			return;
+		}
+		if (opts?.shutdownSafe && text.length === 0) return;
+		try {
+			writeEditorDraft({
+				agentDir: getAgentDir(),
+				paneId: process.env.TMUX_PANE,
+				sessionFile: ctx.sessionManager.getSessionFile(),
+				cwd: ctx.cwd,
+				text,
+			});
+		} catch {}
+	};
+
+	const scheduleDraftSave = (ctx: ExtensionContext | null): void => {
+		if (!ctx?.hasUI || typeof ctx.ui?.getEditorText !== "function") return;
+		stopDraftSaveTimer();
+		draftSaveTimer = setTimeout(() => {
+			draftSaveTimer = null;
+			if (!isShutDown) persistCurrentDraftNow(latestCtx ?? ctx);
+		}, 180);
+		draftSaveTimer.unref?.();
+	};
+
+	const clearDraftOnInteractiveSubmit = (ctx: ExtensionContext): void => {
+		stopDraftSaveTimer();
+		try {
+			clearEditorDraft({
+				agentDir: getAgentDir(),
+				paneId: process.env.TMUX_PANE,
+				sessionFile: ctx.sessionManager.getSessionFile(),
+			});
+		} catch {}
+	};
+
+	const mergeDormantIntoLiveSnapshot = (
+		live: SessionHeartbeat[],
+		poolPanes: Set<string>,
+		agentDir: string,
+	): { live: SessionHeartbeat[]; poolPanes: Set<string> } => {
+		const dormant = readDormantSessions(agentDir);
+		if (dormant.length === 0) return { live, poolPanes };
+		let archived = new Set<string>();
+		try {
+			archived = readArchivedSessions(agentDir);
+		} catch {}
+		const liveNorms = new Set(live.map((hb) => normalizeSessionPath(hb.sessionFile)).filter(Boolean));
+		const nextPool = new Set(poolPanes);
+		const synthetic: SessionHeartbeat[] = [];
+		for (let i = 0; i < dormant.length; i++) {
+			const entry = dormant[i];
+			if (!entry) continue;
+			const norm = normalizeSessionPath(entry.sessionFile);
+			const isAlreadyLive = Boolean(norm && liveNorms.has(norm));
+			const isArch = archived.has(entry.sessionFile) || (Boolean(norm) && archived.has(norm));
+			if (isAlreadyLive || isArch) {
+				continue;
+			}
+			const paneId = `dormant:${String(i).padStart(4, "0")}`;
+			nextPool.add(paneId);
+			synthetic.push({
+				paneId,
+				sessionFile: entry.sessionFile,
+				cwd: entry.cwd,
+				pid: 0,
+				owner: "dormant",
+				busy: false,
+				label: entry.label,
+				parentSessionFile: entry.parentSessionFile,
+				unreadDone: entry.unreadDone,
+			});
+		}
+		if (synthetic.length === 0) return { live, poolPanes };
+		return { live: [...live, ...synthetic], poolPanes: nextPool };
+	};
 
 	const readTmuxLiveHeartbeatsAsync = async (): Promise<{
 		live: SessionHeartbeat[];
@@ -662,8 +795,17 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		try {
 			rootWatcher = watch(runtime.root, (_eventType, filename) => {
 				const name = filename ? String(filename) : "";
-				if (!name || name === "ui-state.json" || name === "swap-seq" || name === "reload-seq") {
+				if (
+					!name ||
+					name === "ui-state.json" ||
+					name === "swap-seq" ||
+					name === "reload-seq" ||
+					name === "dormant-sessions.json"
+				) {
 					scheduleMuxRefresh(name === "swap-seq");
+					if (name === "swap-seq") {
+						scheduleWorkspaceSaveIfTmux();
+					}
 				}
 			});
 			(rootWatcher as { unref?: () => void }).unref?.();
@@ -714,6 +856,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			const match = findLiveBySessionFile(live, targetFile, selfPane);
 			if (match) {
 				activateLivePane(match.paneId, selfPane, poolPanes, tmuxSocket, getAgentDir());
+				scheduleWorkspaceSaveIfTmux();
 				return;
 			}
 			const storedCwd = targetCwd || readSessionHeaderCwd(targetFile) || ctx.cwd;
@@ -725,6 +868,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				tmuxSocket,
 				agentDir: getAgentDir(),
 			});
+			removeDormantSession(getAgentDir(), targetFile);
+			scheduleWorkspaceSaveIfTmux();
 			return;
 		}
 
@@ -798,6 +943,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				tmuxSocket,
 				agentDir: getAgentDir(),
 			});
+			scheduleWorkspaceSaveIfTmux();
 			return true;
 		}
 
@@ -860,7 +1006,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					}
 				}
 			}
-			return { live, poolPanes: effectivePoolPanes };
+			return mergeDormantIntoLiveSnapshot(live, effectivePoolPanes, getAgentDir());
 		}
 		const synth: SessionHeartbeat[] = currentFile
 			? [
@@ -883,7 +1029,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (isShutDown || cycleInFlight || activeSpawnController) return;
 		cycleInFlight = true;
 		try {
-			const snap = inTmux() ? await readTmuxLiveHeartbeatsAsync() : loadLiveSnapshot(ctx);
+			const rawSnap = inTmux() ? await readTmuxLiveHeartbeatsAsync() : loadLiveSnapshot(ctx);
+			const snap = inTmux() ? mergeDormantIntoLiveSnapshot(rawSnap.live, rawSnap.poolPanes, getAgentDir()) : rawSnap;
 			if (isShutDown) return;
 			const catalog = buildSessionCatalog({
 				live: snap.live,
@@ -911,29 +1058,48 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	const closeBackgroundSession = async (
 		item: OpenedSessionItem,
 		cleanupEmptySessionFile = true,
+		opts?: { clearDraft?: boolean },
 	): Promise<{ ok: boolean; error?: string }> => {
 		if (!inTmux()) {
 			return { ok: false, error: "Cannot close background session outside tmux." };
+		}
+		const agentDir = getAgentDir();
+		if (item.heartbeat.pid === 0) {
+			removeDormantSession(agentDir, item.sessionFile);
+			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
+			if (opts?.clearDraft !== false) {
+				clearEditorDraft({ agentDir, sessionFile: item.sessionFile });
+			}
+			sidebarComp?.refresh();
+			return { ok: true };
 		}
 		const res = await closeBackgroundLiveSession({
 			sessionFile: item.sessionFile,
 			paneId: item.paneId,
 			heartbeatDir: getHeartbeatsDir(),
-			agentDir: getAgentDir(),
+			agentDir,
 			tmuxSocket,
 			cleanupEmptySessionFile,
 		});
+		if (res.ok) {
+			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
+			if (opts?.clearDraft !== false) {
+				clearEditorDraft({ agentDir, paneId: item.paneId, sessionFile: item.sessionFile });
+			}
+		}
 		sidebarComp?.refresh();
 		return res.ok ? { ok: true } : { ok: false, error: res.error };
 	};
 
 	const deleteAnySession = async (item: CatalogSessionItem, otherSessionFiles: readonly string[]) => {
-		if (item.kind === "opened") {
+		const agentDir = getAgentDir();
+		const isLiveOpened = item.kind === "opened" && item.heartbeat.pid > 0;
+		if (isLiveOpened) {
 			const closed = await closeBackgroundLiveSession({
 				sessionFile: item.sessionFile,
 				paneId: item.paneId,
 				heartbeatDir: getHeartbeatsDir(),
-				agentDir: getAgentDir(),
+				agentDir,
 				tmuxSocket,
 				cleanupEmptySessionFile: false,
 			});
@@ -950,12 +1116,20 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			otherSessionFiles,
 			cid: item.progress?.cid ?? undefined,
 		});
-		if (res.ok && item.cwd) {
-			const activeCwds = listActiveHeartbeats({ dir: getHeartbeatsDir() })
-				.filter((hb) => item.kind !== "opened" || hb.paneId !== item.paneId)
-				.map((hb) => hb.cwd);
-			if (!inTmux() && latestCtx?.cwd) activeCwds.push(latestCtx.cwd);
-			tryCleanupUntouchedAutoWorktree(item.cwd, activeCwds);
+		if (res.ok) {
+			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
+			clearEditorDraft({
+				agentDir,
+				paneId: isLiveOpened ? item.paneId : undefined,
+				sessionFile: item.sessionFile,
+			});
+			if (item.cwd) {
+				const activeCwds = listActiveHeartbeats({ dir: getHeartbeatsDir() })
+					.filter((hb) => !isLiveOpened || hb.paneId !== item.paneId)
+					.map((hb) => hb.cwd);
+				if (!inTmux() && latestCtx?.cwd) activeCwds.push(latestCtx.cwd);
+				tryCleanupUntouchedAutoWorktree(item.cwd, activeCwds);
+			}
 		}
 		sidebarComp?.refresh();
 		return res;
@@ -978,7 +1152,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return { ok: false, error: err instanceof Error ? err.message : String(err) };
 		}
 
-		const closed = await closeBackgroundSession(item, false);
+		const closed = await closeBackgroundSession(item, false, { clearDraft: false });
 		if (!closed.ok) {
 			if (!wasArchived) {
 				try {
@@ -1020,11 +1194,15 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			}
 			return;
 		}
-		if (op === "close" && wasUntouched && targetCwd) {
-			tryCleanupUntouchedAutoWorktree(targetCwd, [ctx.cwd]);
+		if (op === "close") {
+			clearEditorDraft({ agentDir: getAgentDir(), sessionFile: targetFile || undefined });
+			if (wasUntouched && targetCwd) {
+				tryCleanupUntouchedAutoWorktree(targetCwd, [ctx.cwd]);
+			}
 			return;
 		}
 		if (op === "delete" && targetFile) {
+			clearEditorDraft({ agentDir: getAgentDir(), sessionFile: targetFile });
 			const delRes = await deleteSessionAndConversation({
 				sessionFile: targetFile,
 				otherSessionFiles: [...otherFiles, ...(activeAfter ? [activeAfter] : [])],
@@ -1060,6 +1238,17 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			}
 
 			const selfPane = process.env.TMUX_PANE;
+			const agentDir = getAgentDir();
+			if (targetFile) {
+				removeSessionFromWorkspaceSnapshot(agentDir, targetFile);
+			}
+			if (op === "close" || op === "delete") {
+				clearEditorDraft({
+					agentDir,
+					paneId: selfPane,
+					sessionFile: targetFile || undefined,
+				});
+			}
 			if (inTmux() && selfPane) {
 				const { live, poolPanes } = await readTmuxLiveHeartbeatsAsync();
 				const otherLive = live.filter((hb) => hb.paneId !== selfPane);
@@ -1070,11 +1259,33 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					...rankFallbackLiveSessions(visibleCandidates, ctx.cwd),
 				];
 
+				let activatedFallback = false;
 				for (const candidate of rankedFallbacks) {
 					try {
-						activateLivePane(candidate.paneId, selfPane, poolPanes, tmuxSocket, getAgentDir());
+						activateLivePane(candidate.paneId, selfPane, poolPanes, tmuxSocket, agentDir);
+						activatedFallback = true;
 						break;
 					} catch {}
+				}
+
+				if (!activatedFallback) {
+					const merged = mergeDormantIntoLiveSnapshot([], new Set(), agentDir);
+					const dormantRanked = rankFallbackLiveSessions(merged.live, ctx.cwd);
+					for (const candidate of dormantRanked) {
+						try {
+							await runTmuxSpawnAndSwap({
+								sessionFile: candidate.sessionFile,
+								targetCwd: candidate.cwd,
+								fallbackCwd: ctx.cwd,
+								currentPaneId: selfPane,
+								tmuxSocket,
+								agentDir,
+							});
+							removeDormantSession(agentDir, candidate.sessionFile);
+							activatedFallback = true;
+							break;
+						} catch {}
+					}
 				}
 
 				currentOpHandledExit = true;
@@ -1339,6 +1550,17 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 						loadArchivedFiles: () => readArchivedSessions(getAgentDir()),
 						onRename: (item: CatalogSessionItem, nextName: string) => {
 							if (item.kind === "opened") {
+								if (!item.isCurrent && item.heartbeat.pid === 0) {
+									if (!existsSync(item.sessionFile)) {
+										throw new Error("Session file is not saved yet.");
+									}
+									const safeCwd = resolveSafeCwd(item.cwd, ctx.cwd);
+									const mgr = SessionManager.open(item.sessionFile, undefined, safeCwd);
+									mgr.appendSessionInfo(nextName);
+									updateDormantSessionLabel(getAgentDir(), item.sessionFile, nextName);
+									sidebarComp?.refresh();
+									return;
+								}
 								if (!item.isCurrent) {
 									throw new Error("Switch to this session before renaming it.");
 								}
@@ -1365,7 +1587,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 								throw err;
 							}
 						},
-						onCloseSession: (item, opts) => closeBackgroundSession(item, !opts?.forArchive),
+						onCloseSession: (item, opts) =>
+							closeBackgroundSession(item, !opts?.forArchive, { clearDraft: !opts?.forArchive }),
 						onDeleteSession: (item, otherSessionFiles) => deleteAnySession(item, otherSessionFiles),
 						onDone: (res) => done(res),
 					});
@@ -1555,10 +1778,25 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				if (tracker.isUnreadDone) {
 					clearUnreadDone();
 				}
+				scheduleDraftSave(ctx);
 				return undefined;
 			});
 		}
 		latestCtx = ctx;
+		if (ctx.hasUI) {
+			const existingDraft = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
+			if (existingDraft.length === 0 && typeof ctx.ui.setEditorText === "function") {
+				const restored = consumeRestoredEditorDraft({
+					agentDir,
+					paneId: process.env.TMUX_PANE,
+					sessionFile: ctx.sessionManager.getSessionFile(),
+					cwd: ctx.cwd,
+				});
+				if (restored) {
+					ctx.ui.setEditorText(restored);
+				}
+			}
+		}
 		homePromptApproved = hasUserMessages(ctx.sessionManager);
 		syncHomeStatus(ctx);
 		signalPaneReady();
@@ -1567,6 +1805,25 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			guard.preservedUnreadDone = false;
 		}
 		syncHeartbeat(ctx, agentBusy || remoteBusy, restoreUnread && !(agentBusy || remoteBusy));
+		if (inTmux()) {
+			if (
+				!tmuxSocket &&
+				!liveHooksEnsured &&
+				agentDir === resolveDefaultAgentDir({}) &&
+				getTmuxWorkspaceStatus({ agentDir }).tmuxConfInstalled
+			) {
+				liveHooksEnsured = true;
+				const hookTimer = setTimeout(() => {
+					if (isShutDown) return;
+					try {
+						installLiveTmuxHooks({ agentDir, tmuxSocket });
+					} catch {}
+				}, 0);
+				hookTimer.unref?.();
+			}
+			scheduleWorkspaceSaveIfTmux();
+			ensureWorkspaceSaveInterval();
+		}
 		if (ctx.mode === "tui" || ctx.hasUI) {
 			startMuxWatchers();
 			checkDiskReloadSeq();
@@ -1622,6 +1879,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		latestCtx = ctx;
 		const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
 		syncBusyState(ctx, { settled: true, aborted });
+		scheduleWorkspaceSaveIfTmux();
 	});
 
 	pi.on("session_compact", () => {
@@ -1634,13 +1892,20 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	pi.on("message_end", (_event, ctx) => {
 		tracker.setLabel(computeSessionLabel(ctx.sessionManager));
+		scheduleWorkspaceSaveIfTmux();
 	});
 
 	pi.on("session_info_changed", (_event, ctx) => {
 		tracker.setLabel(computeSessionLabel(ctx.sessionManager));
+		scheduleWorkspaceSaveIfTmux();
 	});
 
 	pi.on("session_shutdown", (event, ctx) => {
+		stopDraftSaveTimer();
+		stopWorkspaceSaveInterval();
+		if (!currentOpHandledExit) {
+			persistCurrentDraftNow(ctx ?? latestCtx, { shutdownSafe: event?.reason !== "reload" });
+		}
 		if (event?.reason === "reload") {
 			const agentDir = getAgentDir();
 			const guard = getReloadGuard(agentDir);
@@ -1773,12 +2038,22 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		checkParkedInMuxAsync();
 		if (event.source !== "interactive") return { action: "continue" };
-		if (homePromptApproved || !ctx.hasUI || ctx.mode !== "tui") return { action: "continue" };
-		if (!isHomeDir(ctx.cwd)) return { action: "continue" };
+		if (homePromptApproved || !ctx.hasUI || ctx.mode !== "tui") {
+			clearDraftOnInteractiveSubmit(ctx);
+			return { action: "continue" };
+		}
+		if (!isHomeDir(ctx.cwd)) {
+			clearDraftOnInteractiveSubmit(ctx);
+			return { action: "continue" };
+		}
 		const trimmed = event.text.trimStart();
-		if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("!")) return { action: "continue" };
+		if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("!")) {
+			clearDraftOnInteractiveSubmit(ctx);
+			return { action: "continue" };
+		}
 		if (hasUserMessages(ctx.sessionManager)) {
 			homePromptApproved = true;
+			clearDraftOnInteractiveSubmit(ctx);
 			return { action: "continue" };
 		}
 
@@ -1792,6 +2067,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		]);
 		if (choice === CONTINUE_HOME) {
 			homePromptApproved = true;
+			clearDraftOnInteractiveSubmit(ctx);
 			return { action: "continue" };
 		}
 		if (typeof ctx.ui.setEditorText === "function") {
@@ -1861,6 +2137,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				tmuxSocket,
 				agentDir: getAgentDir(),
 			});
+			removeDormantSession(getAgentDir(), target);
+			scheduleWorkspaceSaveIfTmux();
 			return { cancel: true };
 		}
 		return undefined;
@@ -1954,6 +2232,56 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				if (pending) {
 					await applyOutsideTmuxCleanup(pending.op, pending.targetFile, pending.cid, pending.title, ctx);
 				}
+				return;
+			}
+			if (target === "workspace" || target.startsWith("workspace ")) {
+				const sub = target.slice("workspace".length).trim().toLowerCase() || "status";
+				const agentDir = getAgentDir();
+				const piLaunch = resolvePiLaunch();
+				if (sub === "setup") {
+					const confRes = installTmuxConfBlock({ agentDir, tmuxSocket });
+					const hookRes = installLiveTmuxHooks({ agentDir, tmuxSocket });
+					const saveRes = saveTmuxWorkspaceSnapshot({ agentDir, tmuxSocket, force: true, piLaunch });
+					ctx.ui.notify(
+						`Workspace configured (${confRes.path}${confRes.updated ? " updated" : ""}; hooks: ${hookRes.installed ? "ok" : (hookRes.reason ?? "skipped")}; snapshot: ${saveRes.saved ? "saved" : (saveRes.reason ?? "skipped")}).`,
+						"info",
+					);
+					return;
+				}
+				if (sub === "save") {
+					const saveRes = saveTmuxWorkspaceSnapshot({ agentDir, tmuxSocket, force: true, piLaunch });
+					ctx.ui.notify(
+						saveRes.saved
+							? `Saved tmux workspace (${saveRes.snapshot?.sessions.length ?? 0} sessions).`
+							: `Workspace save skipped (${saveRes.reason ?? "unknown"}).`,
+						saveRes.saved ? "info" : "warning",
+					);
+					return;
+				}
+				if (sub === "restore") {
+					const res = restoreTmuxWorkspaceSnapshot({ agentDir, tmuxSocket, piLaunch });
+					ctx.ui.notify(
+						res.restored
+							? `Restored workspace (${res.sessionsRestored ?? 0} sessions, ${res.windowsRestored ?? 0} windows, ${res.panesRestored ?? 0} panes, ${res.dormantCount ?? 0} dormant).`
+							: `Workspace restore skipped (${res.reason ?? "unknown"}).`,
+						res.restored ? "info" : "warning",
+					);
+					return;
+				}
+				if (sub === "clear") {
+					clearTmuxWorkspaceSnapshot(agentDir);
+					ctx.ui.notify("Cleared saved tmux workspace snapshot.", "info");
+					return;
+				}
+				if (sub === "status") {
+					const status = getTmuxWorkspaceStatus({ agentDir });
+					ctx.ui.notify(
+						`tmux.conf: ${status.tmuxConfInstalled ? "installed" : "not installed"} | snapshot: ${status.hasSnapshot ? `${status.sessionCount}s/${status.windowCount}w/${status.paneCount}p/${status.parkedCount} parked` : "none"} | dormant: ${status.dormantCount}`,
+						"info",
+					);
+					return;
+				}
+				ctx.ui.notify("Usage: /sessions workspace [setup|save|restore|clear|status]", "warning");
 				return;
 			}
 			if (target === "sidebar" || target.startsWith("sidebar ")) {

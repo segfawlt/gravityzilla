@@ -544,7 +544,7 @@ export class SessionMuxPicker implements Component {
 				cwd: item.cwd,
 				label: item.title,
 				modifiedMs: item.modifiedMs,
-				isLive: item.kind === "opened",
+				isLive: item.kind === "opened" && item.heartbeat.pid > 0,
 				isBusy: item.kind === "opened" ? item.isBusy : false,
 			})),
 			{
@@ -1630,7 +1630,7 @@ export class SessionMuxPicker implements Component {
 				cwd: item.cwd,
 				label: item.title,
 				modifiedMs: item.modifiedMs,
-				isLive: item.kind === "opened",
+				isLive: item.kind === "opened" && item.heartbeat.pid > 0,
 				isBusy: item.kind === "opened" ? item.isBusy : false,
 				appDataDirs: this.#appDataDirs,
 				home: this.#homeDir,
@@ -2393,7 +2393,7 @@ export class SessionMuxPicker implements Component {
 					this.#tui.requestRender();
 					return;
 				}
-				if (item.kind === "opened" && !item.isCurrent) {
+				if (item.kind === "opened" && !item.isCurrent && item.heartbeat.pid > 0) {
 					this.#notice = "Switch to this session to rename it";
 					this.#tui.requestRender();
 					return;

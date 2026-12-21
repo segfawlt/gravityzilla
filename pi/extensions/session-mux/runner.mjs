@@ -251,6 +251,8 @@ const child = spawn(cmd, args, {
 });
 delete process.env.PI_MUX_READY_FILE;
 delete process.env.PI_MUX_RUNNER;
+delete process.env.PI_MUX_RESTORE_PANE_DRAFT;
+delete process.env.PI_MUX_WORKSPACE_ALLOW_CUSTOM_SOCKET;
 
 const onTermSignal = (sig) => {
 	if (child.pid && child.exitCode === null && child.signalCode === null) {

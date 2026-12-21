@@ -32,6 +32,14 @@ import {
 	writeArchivedSessions,
 } from "../archive.ts";
 import {
+	clearEditorDraft,
+	consumeRestoredEditorDraft,
+	paneDraftPath,
+	readSessionEditorDraft,
+	sessionDraftPath,
+	writeEditorDraft,
+} from "../drafts.ts";
+import {
 	detectProjectMarkers,
 	discoverProjectFolders,
 	expandUserPath,
@@ -70,6 +78,16 @@ import {
 	waitForReadyOrPromptAsync,
 	willPromptForProjectTrust,
 } from "../tmux-pool.ts";
+import {
+	clearTmuxWorkspaceSnapshot,
+	installTmuxConfBlock,
+	readDormantSessions,
+	readTmuxWorkspaceSnapshot,
+	removeSessionFromWorkspaceSnapshot,
+	saveTmuxWorkspaceSnapshot,
+	uninstallTmuxConfBlock,
+	writeDormantSessions,
+} from "../workspace.ts";
 import {
 	AUTO_WORKTREE_MARKER,
 	createAutoWorktreeFromDefaultBranch,
@@ -9097,6 +9115,815 @@ test("SessionMuxPicker web-chats strips raw ANSI sequences and prevents Tab + ac
 		assert.match(u1StillIntact, /Account One Keep/);
 		fx.picker.dispose();
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+function writeNonEmptySessionJsonl(filePath, id, cwd, text = "hello world") {
+	mkdirSync(join(filePath, ".."), { recursive: true });
+	const lines = [
+		JSON.stringify({ type: "session", version: 3, id, cwd }),
+		JSON.stringify({
+			type: "message",
+			id: `m-${id}`,
+			parentId: null,
+			message: { role: "user", content: text },
+		}),
+	];
+	writeFileSync(filePath, `${lines.join("\n")}\n`, { mode: 0o600 });
+}
+
+async function killAndWaitTmuxSocket(socket, tmuxTmpDir) {
+	const env = tmuxTmpDir ? { ...process.env, TMUX_TMPDIR: tmuxTmpDir } : process.env;
+	try {
+		execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore", env });
+	} catch {}
+	const deadline = Date.now() + 2500;
+	while (Date.now() < deadline) {
+		try {
+			execFileSync("tmux", ["-L", socket, "list-sessions"], { stdio: "ignore", env });
+		} catch {
+			await new Promise((r) => setTimeout(r, 150));
+			return;
+		}
+		await new Promise((r) => setTimeout(r, 40));
+	}
+}
+
+test("drafts module persists multi-line drafts, migrates blank handoff drafts, and clears canonical paths", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-drafts-"));
+	try {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "proj");
+		const realSessDir = join(root, "real-sessions");
+		const linkSessDir = join(root, "link-sessions");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(realSessDir, { recursive: true });
+		symlinkSync(realSessDir, linkSessDir);
+		const realFile = join(realSessDir, "chat-a.jsonl");
+		const linkFile = join(linkSessDir, "chat-a.jsonl");
+		writeNonEmptySessionJsonl(realFile, "chat-a", cwd);
+
+		const multiLine = "First line\nSecond line with pasted snippet:\n  const x = 1;";
+		writeEditorDraft({ agentDir, paneId: "%12", sessionFile: realFile, cwd, text: multiLine });
+		assert.equal(readSessionEditorDraft({ agentDir, sessionFile: linkFile }), multiLine);
+
+		const draftsDir = muxRuntimePaths(agentDir).draftsDir;
+		assert.equal(existsSync(sessionDraftPath(draftsDir, realFile)), true);
+		assert.equal(existsSync(paneDraftPath(draftsDir, "%12")), true);
+
+		// Blank pane draft matches only blank session in same cwd.
+		writeEditorDraft({ agentDir, paneId: "%19", cwd, text: "unsent blank prompt" });
+		assert.equal(consumeRestoredEditorDraft({ agentDir, paneId: "%19", cwd: join(root, "other"), env: {} }), null);
+		assert.equal(consumeRestoredEditorDraft({ agentDir, paneId: "%19", cwd, env: {} }), "unsent blank prompt");
+
+		// Handoff draft migrates to new pane/session and deletes handoff file.
+		const handoffPath = join(draftsDir, "handoff_test.json");
+		writeFileSync(handoffPath, JSON.stringify({ text: "migrated draft\nline 2" }));
+		const env = { PI_MUX_RESTORE_PANE_DRAFT: handoffPath };
+		assert.equal(
+			consumeRestoredEditorDraft({ agentDir, paneId: "%44", sessionFile: "", cwd, env }),
+			"migrated draft\nline 2",
+		);
+		assert.equal(env.PI_MUX_RESTORE_PANE_DRAFT, undefined);
+		assert.equal(existsSync(handoffPath), false);
+		assert.equal(
+			consumeRestoredEditorDraft({ agentDir, paneId: "%44", sessionFile: "", cwd, env: {} }),
+			"migrated draft\nline 2",
+		);
+
+		// Clearing via symlink clears both pane and canonical session draft.
+		clearEditorDraft({ agentDir, paneId: "%12", sessionFile: linkFile });
+		assert.equal(readSessionEditorDraft({ agentDir, sessionFile: realFile }), null);
+		assert.equal(existsSync(paneDraftPath(draftsDir, "%12")), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("session-mux extension saves drafts on input, preserves drafts on quit/SIGHUP and home-guard cancel, and clears on submit", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-draft-ext-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevTmux = process.env.TMUX;
+	const prevPane = process.env.TMUX_PANE;
+	const prevHome = process.env.HOME;
+	try {
+		const agentDir = join(root, "agent");
+		const fakeHome = join(root, "home");
+		const projDir = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(fakeHome, { recursive: true });
+		mkdirSync(projDir, { recursive: true });
+		const sessionFile = join(root, "sessions", "draft-s1.jsonl");
+		writeNonEmptySessionJsonl(sessionFile, "draft-s1", projDir);
+
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.TMUX;
+		process.env.TMUX_PANE = "%71";
+		process.env.HOME = fakeHome;
+		clearSessionMuxReloadGuards();
+
+		const handlers = new Map();
+		const pi = {
+			on(ev, fn) {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			registerCommand() {},
+			registerShortcut() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit() {} },
+			sendUserMessage() {},
+		};
+
+		let editorText = "";
+		let onTermInput = null;
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: projDir,
+			isIdle: () => true,
+			abort() {},
+			shutdown() {},
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getSessionDir: () => join(root, "sessions"),
+				getSessionName: () => "Draft Test",
+				getBranch: () => [],
+				getHeader: () => undefined,
+			},
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify() {},
+				setStatus() {},
+				getEditorText: () => editorText,
+				setEditorText: (val) => {
+					editorText = val;
+				},
+				onTerminalInput: (fn) => {
+					onTermInput = fn;
+					return () => {
+						onTermInput = null;
+					};
+				},
+				select: async () => undefined,
+			},
+		};
+
+		sessionMuxExtension(pi, { reloadInstanceId: "draft-ext-1" });
+		for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+		assert.equal(typeof onTermInput, "function");
+
+		// Typing triggers debounced save.
+		editorText = "half typed\nmulti line prompt";
+		onTermInput("t");
+		await waitForCondition(
+			() => readSessionEditorDraft({ agentDir, sessionFile }) === "half typed\nmulti line prompt",
+			1500,
+			"debounced draft save did not persist editor text",
+		);
+
+		// Simulate SIGHUP/quit where getEditorText() returns empty string during teardown.
+		editorText = "";
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+		assert.equal(readSessionEditorDraft({ agentDir, sessionFile }), "half typed\nmulti line prompt");
+
+		// Re-starting restores saved draft into empty editor.
+		for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+		assert.equal(editorText, "half typed\nmulti line prompt");
+
+		// Interactive submit clears draft.
+		const inputRes = await handlers.get("input")[0]({ source: "interactive", text: "send now" }, ctx);
+		assert.deepEqual(inputRes, { action: "continue" });
+		assert.equal(readSessionEditorDraft({ agentDir, sessionFile }), null);
+
+		// Home-directory guard cancelling keeps draft intact.
+		const homeSession = join(root, "sessions", "home-s1.jsonl");
+		writeNonEmptySessionJsonl(homeSession, "home-s1", fakeHome);
+		const homeCtx = {
+			...ctx,
+			cwd: fakeHome,
+			sessionManager: { ...ctx.sessionManager, getSessionFile: () => homeSession },
+		};
+		editorText = "keep in home";
+		writeEditorDraft({ agentDir, paneId: "%71", sessionFile: homeSession, cwd: fakeHome, text: editorText });
+		const homeRes = await handlers.get("input")[0]({ source: "interactive", text: "keep in home" }, homeCtx);
+		assert.deepEqual(homeRes, { action: "handled" });
+		assert.equal(readSessionEditorDraft({ agentDir, sessionFile: homeSession }), "keep in home");
+
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, homeCtx);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = prevTmux;
+		if (prevPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = prevPane;
+		if (prevHome === undefined) delete process.env.HOME;
+		else process.env.HOME = prevHome;
+		clearSessionMuxReloadGuards();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("dormant sessions appear in workspace snapshot, merge lazily into sidebar/Alt+J, and rename/close/archive/delete cleanly", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-dormant-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevTmux = process.env.TMUX;
+	const prevPane = process.env.TMUX_PANE;
+	try {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const sessCur = join(root, "sessions", "cur.jsonl");
+		const sessD1 = join(root, "sessions", "d1.jsonl");
+		const sessD2 = join(root, "sessions", "d2.jsonl");
+		const sessArch = join(root, "sessions", "arch.jsonl");
+		writeNonEmptySessionJsonl(sessCur, "cur", cwd, "Current chat");
+		writeNonEmptySessionJsonl(sessD1, "d1", cwd, "Dormant one");
+		writeNonEmptySessionJsonl(sessD2, "d2", cwd, "Dormant two");
+		writeNonEmptySessionJsonl(sessArch, "arch", cwd, "Archived one");
+		writeArchivedSessions(agentDir, new Set([sessArch]));
+		writeDormantSessions(agentDir, [
+			{ sessionFile: sessD1, cwd, label: "Dormant One", unreadDone: true },
+			{ sessionFile: sessD2, cwd, label: "Dormant Two" },
+			{ sessionFile: sessArch, cwd, label: "Archived" },
+		]);
+		// Archived entry is pruned on read.
+		const loadedDormant = readDormantSessions(agentDir);
+		assert.equal(loadedDormant.length, 2);
+		assert.equal(loadedDormant[0].unreadDone, true);
+
+		// Snapshot removal clears dormant + parked entry synchronously.
+		writeFileSync(
+			muxRuntimePaths(agentDir).workspacePath,
+			JSON.stringify({
+				version: 1,
+				savedAt: Date.now(),
+				activeSessionName: "0",
+				piLaunch: { command: "pi", args: [] },
+				safeEnv: {},
+				sessions: [
+					{
+						name: "0",
+						activeWindowIndex: 0,
+						windows: [
+							{
+								index: 0,
+								name: "node",
+								automaticRename: true,
+								active: true,
+								activePaneIndex: 0,
+								width: 120,
+								height: 30,
+								layout: "",
+								panes: [{ index: 0, kind: "pi", cwd, oldPaneId: "%1", sessionFile: sessCur }],
+							},
+						],
+					},
+				],
+				parkedSessions: [
+					{ sessionFile: sessD1, cwd, label: "Dormant One", unreadDone: true },
+					{ sessionFile: sessD2, cwd, label: "Dormant Two" },
+				],
+			}),
+		);
+		removeSessionFromWorkspaceSnapshot(agentDir, sessD1);
+		assert.deepEqual(
+			readDormantSessions(agentDir).map((d) => d.sessionFile),
+			[sessD2],
+		);
+		assert.deepEqual(
+			readTmuxWorkspaceSnapshot(agentDir)?.parkedSessions.map((p) => p.sessionFile),
+			[sessD2],
+		);
+		clearTmuxWorkspaceSnapshot(agentDir);
+		assert.equal(readTmuxWorkspaceSnapshot(agentDir), null);
+		assert.deepEqual(readDormantSessions(agentDir), []);
+
+		// Verify OpenedSessionsSidebar renders dormant pid:0 card and closes it, and SessionMuxPicker allows rename only on pid:0.
+		const closedDormant = [];
+		const liveOther = join(root, "sessions", "live-other.jsonl");
+		writeNonEmptySessionJsonl(liveOther, "live-other", cwd, "Live Other");
+		const dormantHb = [
+			{
+				paneId: "%1",
+				sessionFile: sessCur,
+				cwd,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "Current Chat",
+			},
+			{
+				paneId: "%2",
+				sessionFile: liveOther,
+				cwd,
+				pid: process.pid,
+				owner: "%2",
+				busy: false,
+				label: "Live Other",
+			},
+			{
+				paneId: "dormant:0000",
+				sessionFile: sessD2,
+				cwd,
+				pid: 0,
+				owner: "dormant",
+				busy: false,
+				label: "Dormant Two",
+			},
+		];
+		const poolSet = new Set(["%2", "dormant:0000"]);
+		const mockTui = { terminal: { columns: 120, rows: 32 }, requestRender() {} };
+		const sidebar = new OpenedSessionsSidebar({
+			tui: mockTui,
+			getTheme: () => undefined,
+			currentPaneId: "%1",
+			currentCwd: cwd,
+			currentSessionFile: sessCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: dormantHb, poolPanes: poolSet }),
+			onSwitch: () => {},
+			onClose: (item) => {
+				closedDormant.push(item.sessionFile);
+				return { ok: true };
+			},
+			onArchive: () => ({ ok: true }),
+			onDelete: () => ({ ok: true, agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		const sidebarText = sidebar.render(34).map(stripAnsi).join("\n");
+		assert.match(sidebarText, /Dormant Two/);
+		sidebar.setFocused(true);
+		// Move down to Dormant Two (current=0, live-other=1, dormant=2).
+		sidebar.handleInput("j");
+		sidebar.handleInput("j");
+		assert.equal(sidebar.selectedItem?.sessionFile, sessD2);
+		sidebar.handleInput("x");
+		await waitForCondition(() => closedDormant.includes(sessD2), 1000, "sidebar x did not close dormant item");
+		sidebar.dispose();
+
+		const picker = new SessionMuxPicker({
+			tui: mockTui,
+			getTheme: () => undefined,
+			currentPaneId: "%1",
+			currentCwd: cwd,
+			currentSessionFile: sessCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: dormantHb, poolPanes: poolSet }),
+			loadSavedSessions: async () => [],
+			initialSavedSessions: [],
+			onRename: () => {},
+			onDone: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		// Non-current live session (pid > 0) blocks rename.
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, liveOther);
+		picker.handleInput("r");
+		assert.match(picker.render(100).map(stripAnsi).join("\n"), /Switch to this session to rename it/);
+		// Dormant session (pid === 0) opens rename input.
+		picker.handleInput("j");
+		assert.equal(picker.selectedItem?.sessionFile, sessD2);
+		picker.handleInput("r");
+		assert.match(picker.render(100).map(stripAnsi).join("\n"), /Rename/i);
+		picker.dispose();
+
+		// Dormant session appears inside /sessions command status and does not crash sidebar.
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.TMUX;
+		process.env.TMUX_PANE = "%81";
+		const notices = [];
+		const commands = new Map();
+		const pi = {
+			on() {},
+			registerCommand(name, spec) {
+				commands.set(name, spec);
+			},
+			registerShortcut() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit() {} },
+			sendUserMessage() {},
+		};
+		sessionMuxExtension(pi, { reloadInstanceId: "dormant-cmd-1" });
+		await commands.get("sessions").handler("workspace status", {
+			mode: "tui",
+			hasUI: true,
+			cwd,
+			ui: { notify: (msg) => notices.push(msg) },
+		});
+		assert.equal(notices.length, 1);
+		assert.match(notices[0], /snapshot: none \| dormant: 0/);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = prevTmux;
+		if (prevPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = prevPane;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("live tmux workspace E2E: multi-session layouts, blank draft handoff, lazy dormant pool, kill-server safety, and hook guards", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-ws-e2e-"));
+	const tmuxTmpDir = join(root, "tmux-tmp");
+	const prevTmuxTmpDir = process.env.TMUX_TMPDIR;
+	mkdirSync(tmuxTmpDir, { recursive: true, mode: 0o700 });
+	process.env.TMUX_TMPDIR = tmuxTmpDir;
+	const socket = `smux-ws-${process.pid}-${Date.now()}`;
+	const homeDir = join(root, "home");
+	const agentDir = join(root, "agent");
+	const cwdA = join(root, "proj-a");
+	const cwdB = join(root, "proj-b");
+	const cwdC = join(root, "proj-c");
+	const spawnLog = join(root, "spawns.jsonl");
+	mkdirSync(homeDir, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwdA, { recursive: true });
+	mkdirSync(cwdB, { recursive: true });
+	mkdirSync(cwdC, { recursive: true });
+	const sessVis1 = join(root, "sessions", "vis1.jsonl");
+	const sessVis2 = join(root, "sessions", "vis2.jsonl");
+	const sessParked1 = join(root, "sessions", "parked1.jsonl");
+	const sessParked2 = join(root, "sessions", "parked2.jsonl");
+	writeNonEmptySessionJsonl(sessVis1, "vis1", cwdA, "Visible One");
+	writeNonEmptySessionJsonl(sessVis2, "vis2", cwdB, "Visible Two");
+	writeNonEmptySessionJsonl(sessParked1, "parked1", cwdA, "Parked One");
+	writeNonEmptySessionJsonl(sessParked2, "parked2", cwdB, "Parked Two");
+
+	const fakePi = join(root, "fake-pi.mjs");
+	writeFileSync(
+		fakePi,
+		[
+			'import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";',
+			'import { join } from "node:path";',
+			"const argv = process.argv.slice(2);",
+			"const sessIdx = argv.indexOf('--session');",
+			"const sessionFile = sessIdx >= 0 ? argv[sessIdx + 1] : null;",
+			"const handoffPath = process.env.PI_MUX_RESTORE_PANE_DRAFT || '';",
+			"let handoffText = null;",
+			"if (handoffPath && existsSync(handoffPath)) {",
+			"  try { handoffText = JSON.parse(readFileSync(handoffPath, 'utf8')).text; } catch {}",
+			"}",
+			`appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ pane: process.env.TMUX_PANE, cwd: process.cwd(), argv, sessionFile, handoffText }) + '\\n');`,
+			"const agentDir = process.env.PI_CODING_AGENT_DIR || '';",
+			"if (agentDir && process.env.TMUX_PANE && sessionFile) {",
+			"  const hbDir = join(agentDir, 'mux', 'heartbeats');",
+			"  mkdirSync(hbDir, { recursive: true });",
+			"  const safePane = process.env.TMUX_PANE.replace(/[^a-zA-Z0-9_-]/g, '_');",
+			"  writeFileSync(join(hbDir, safePane + '.json'), JSON.stringify({ paneId: process.env.TMUX_PANE, sessionFile, cwd: process.cwd(), pid: process.pid, owner: process.env.TMUX_PANE, busy: false }));",
+			"}",
+			"setInterval(() => {}, 10_000);",
+		].join("\n"),
+		{ mode: 0o755 },
+	);
+
+	const confPath = join(homeDir, ".tmux.conf");
+	writeFileSync(confPath, "set -g base-index 0\nset -g focus-events on\n");
+	const installed = installTmuxConfBlock({
+		homeDir,
+		agentDir,
+		tmuxSocket: socket,
+		allowCustomSocket: true,
+	});
+	assert.equal(installed.path, confPath);
+	assert.equal(installed.updated, true);
+	// Idempotent re-install reports updated: false.
+	assert.equal(
+		installTmuxConfBlock({ homeDir, agentDir, tmuxSocket: socket, allowCustomSocket: true }).updated,
+		false,
+	);
+
+	const tmuxEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir, PI_CODING_AGENT_DIR: agentDir };
+	const scriptEnv = { ...tmuxEnv, TERM: "xterm-256color" };
+	const runS = (args) =>
+		execFileSync("tmux", ["-L", socket, ...args], {
+			encoding: "utf8",
+			env: tmuxEnv,
+		}).trim();
+	const runnerPath = join(process.cwd(), "pi/extensions/session-mux/runner.mjs");
+	const piLaunch = { command: process.execPath, args: [fakePi] };
+
+	try {
+		// Create session 0 with window 0 (3 panes: Pi vis1, blank Pi with draft, shell in cwdC) and custom window 2 ("logs").
+		const pVis1 = runS([
+			"-f",
+			confPath,
+			"new-session",
+			"-d",
+			"-s",
+			"0",
+			"-x",
+			"160",
+			"-y",
+			"40",
+			"-c",
+			cwdA,
+			"-P",
+			"-F",
+			"#{pane_id}",
+			"-e",
+			`PI_CODING_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_TMUX_SOCKET=${socket}`,
+			"--",
+			process.execPath,
+			runnerPath,
+			process.execPath,
+			fakePi,
+			"--session",
+			sessVis1,
+		]);
+		const pBlank = runS([
+			"split-window",
+			"-d",
+			"-t",
+			"0:0",
+			"-h",
+			"-l",
+			"40%",
+			"-c",
+			cwdA,
+			"-P",
+			"-F",
+			"#{pane_id}",
+			"-e",
+			`PI_CODING_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_TMUX_SOCKET=${socket}`,
+			"--",
+			process.execPath,
+			runnerPath,
+			process.execPath,
+			fakePi,
+		]);
+		runS(["split-window", "-d", "-t", pBlank, "-v", "-l", "50%", "-c", cwdC]);
+		runS(["new-window", "-d", "-t", "0:2", "-n", "logs", "-c", cwdB]);
+		runS(["set-window-option", "-t", "0:2", "automatic-rename", "off"]);
+
+		// Create session 2 with visible Pi vis2.
+		const pVis2 = runS([
+			"new-session",
+			"-d",
+			"-s",
+			"2",
+			"-x",
+			"160",
+			"-y",
+			"40",
+			"-c",
+			cwdB,
+			"-P",
+			"-F",
+			"#{pane_id}",
+			"-e",
+			`PI_CODING_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_TMUX_SOCKET=${socket}`,
+			"--",
+			process.execPath,
+			runnerPath,
+			process.execPath,
+			fakePi,
+			"--session",
+			sessVis2,
+		]);
+
+		// Create _pi-mux pool with two parked chats.
+		const pPark1 = runS([
+			"new-session",
+			"-d",
+			"-s",
+			"_pi-mux",
+			"-c",
+			cwdA,
+			"-P",
+			"-F",
+			"#{pane_id}",
+			"-e",
+			`PI_CODING_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_TMUX_SOCKET=${socket}`,
+			"--",
+			process.execPath,
+			runnerPath,
+			process.execPath,
+			fakePi,
+			"--session",
+			sessParked1,
+		]);
+		const pPark2 = runS([
+			"new-window",
+			"-d",
+			"-t",
+			"_pi-mux:",
+			"-c",
+			cwdB,
+			"-P",
+			"-F",
+			"#{pane_id}",
+			"-e",
+			`PI_CODING_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_AGENT_DIR=${agentDir}`,
+			"-e",
+			`PI_MUX_TMUX_SOCKET=${socket}`,
+			"--",
+			process.execPath,
+			runnerPath,
+			process.execPath,
+			fakePi,
+			"--session",
+			sessParked2,
+		]);
+
+		const hbDir = muxRuntimePaths(agentDir).heartbeatsDir;
+		await waitForCondition(
+			() =>
+				existsSync(heartbeatFilePath(hbDir, pVis1)) &&
+				existsSync(heartbeatFilePath(hbDir, pVis2)) &&
+				existsSync(heartbeatFilePath(hbDir, pPark1)) &&
+				existsSync(heartbeatFilePath(hbDir, pPark2)),
+			4000,
+			"fake Pi panes did not publish heartbeats",
+		);
+		// Mark parked1 unreadDone: true and write drafts for blank pane and parked1.
+		const park1HbPath = heartbeatFilePath(hbDir, pPark1);
+		const park1Hb = JSON.parse(readFileSync(park1HbPath, "utf8"));
+		writeFileSync(park1HbPath, JSON.stringify({ ...park1Hb, unreadDone: true }));
+		writeEditorDraft({ agentDir, paneId: pBlank, cwd: cwdA, text: "blank pane unsent\nline two" });
+		writeEditorDraft({ agentDir, paneId: pPark1, sessionFile: sessParked1, cwd: cwdA, text: "parked draft" });
+
+		// Swap pPark2 with pVis1 to prove post-swap pane mapping is captured.
+		runS(["swap-pane", "-s", pPark2, "-t", pVis1]);
+		const savedBeforeKill = saveTmuxWorkspaceSnapshot({
+			agentDir,
+			tmuxSocket: socket,
+			force: true,
+			piLaunch,
+		});
+		assert.equal(savedBeforeKill.saved, true);
+		assert.equal(savedBeforeKill.snapshot.sessions.length, 2);
+		assert.equal(savedBeforeKill.snapshot.parkedSessions.length, 2);
+		const win0Snap = savedBeforeKill.snapshot.sessions.find((s) => s.name === "0").windows.find((w) => w.index === 0);
+		assert.equal(win0Snap.panes[0].sessionFile, sessParked2);
+		assert.equal(win0Snap.panes[1].kind, "pi");
+		assert.equal(win0Snap.panes[1].sessionFile, null);
+		assert.equal(win0Snap.panes[2].kind, "shell");
+		assert.equal(win0Snap.panes[2].cwd, cwdC);
+
+		// Kill tmux server and wait > 900ms so teardown hooks cannot clobber workspace.json.
+		await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+		await new Promise((r) => setTimeout(r, 950));
+		const afterKillSnap = readTmuxWorkspaceSnapshot(agentDir);
+		assert.equal(afterKillSnap.sessions.length, 2);
+		assert.equal(afterKillSnap.parkedSessions.length, 2);
+
+		// Guard check 1: detached new-session -d skips auto-restore.
+		execFileSync("tmux", ["-L", socket, "-f", confPath, "new-session", "-d", "-s", "0"], {
+			env: tmuxEnv,
+		});
+		await new Promise((r) => setTimeout(r, 400));
+		assert.equal(runS(["list-sessions", "-F", "#{session_name}"]), "0");
+		await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+
+		// Guard check 2: named session -s custom skips auto-restore.
+		const customProc = spawn(
+			"script",
+			["-qec", `tmux -L ${socket} -f ${confPath} new-session -s custom`, "/dev/null"],
+			{
+				env: scriptEnv,
+				stdio: "ignore",
+			},
+		);
+		await new Promise((r) => setTimeout(r, 500));
+		try {
+			assert.equal(runS(["list-sessions", "-F", "#{session_name}"]), "custom");
+		} finally {
+			await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+			customProc.kill("SIGTERM");
+		}
+
+		// Guard check 3: explicit command skips auto-restore.
+		const cmdProc = spawn("script", ["-qec", `tmux -L ${socket} -f ${confPath} new-session 'sleep 3'`, "/dev/null"], {
+			env: scriptEnv,
+			stdio: "ignore",
+		});
+		await new Promise((r) => setTimeout(r, 500));
+		try {
+			assert.equal(runS(["list-sessions", "-F", "#{session_name}"]), "0");
+		} finally {
+			await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+			cmdProc.kill("SIGTERM");
+		}
+
+		// Guard check 4: custom socket without allow_socket skips auto-restore.
+		const deniedConf = join(homeDir, "denied.conf");
+		writeFileSync(
+			deniedConf,
+			readFileSync(confPath, "utf8").replace("set-option -g @pi_mux_workspace_allow_socket 1\n", ""),
+		);
+		const deniedProc = spawn("script", ["-qec", `tmux -L ${socket} -f ${deniedConf}`, "/dev/null"], {
+			env: scriptEnv,
+			stdio: "ignore",
+		});
+		await new Promise((r) => setTimeout(r, 500));
+		try {
+			assert.equal(runS(["list-sessions", "-F", "#{session_name}"]), "0");
+		} finally {
+			await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+			deniedProc.kill("SIGTERM");
+		}
+
+		// Guard checks must not overwrite the saved 2-session workspace snapshot.
+		assert.equal(readTmuxWorkspaceSnapshot(agentDir).sessions.length, 2);
+
+		// Clear spawn log right before real auto-restore boot.
+		writeFileSync(spawnLog, "");
+		const restoreProc = spawn("script", ["-qec", `tmux -L ${socket} -f ${confPath}`, "/dev/null"], {
+			env: scriptEnv,
+			stdio: "ignore",
+		});
+		try {
+			await waitForCondition(
+				() => {
+					try {
+						const sessions = runS(["list-sessions", "-F", "#{session_name}"]).split("\n");
+						return sessions.includes("0") && sessions.includes("2");
+					} catch {
+						return false;
+					}
+				},
+				5000,
+				"auto-restore did not recreate sessions 0 and 2",
+			);
+			await waitForCondition(
+				() => existsSync(spawnLog) && readFileSync(spawnLog, "utf8").trim().split("\n").filter(Boolean).length >= 3,
+				5000,
+				"visible Pi panes did not spawn after restore",
+			);
+
+			const winList = runS([
+				"list-windows",
+				"-a",
+				"-F",
+				"#{session_name}:#{window_index}:#{window_name}:#{automatic-rename}:#{window_panes}",
+			]);
+			assert.match(winList, /0:0:[^:]+:\d+:3/);
+			assert.match(winList, /0:2:logs:0:1/);
+			assert.match(winList, /2:0:[^:]+:\d+:1/);
+
+			const paneList = runS(["list-panes", "-t", "0:0", "-F", "#{pane_index}:#{pane_current_path}"]);
+			assert.match(paneList, new RegExp(`2:${cwdC.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+			// _pi-mux must stay empty (lazy restore).
+			assert.doesNotMatch(runS(["list-sessions", "-F", "#{session_name}"]), /^_pi-mux$/m);
+			const dormant = readDormantSessions(agentDir);
+			assert.deepEqual(dormant.map((d) => d.sessionFile).sort(), [sessParked1, sessVis1].sort());
+			assert.equal(dormant.find((d) => d.sessionFile === sessParked1)?.unreadDone, true);
+			assert.equal(readSessionEditorDraft({ agentDir, sessionFile: sessParked1 }), "parked draft");
+
+			const spawns = readFileSync(spawnLog, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line));
+			assert.equal(spawns.filter((s) => s.sessionFile === sessParked2).length, 1);
+			assert.equal(spawns.filter((s) => s.sessionFile === sessVis2).length, 1);
+			const blankSpawn = spawns.find((s) => s.sessionFile === null);
+			assert.ok(blankSpawn, "expected blank Pi pane spawn");
+			assert.equal(blankSpawn.handoffText, "blank pane unsent\nline two");
+		} finally {
+			await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+			restoreProc.kill("SIGTERM");
+		}
+
+		assert.equal(uninstallTmuxConfBlock({ homeDir }).removed, true);
+		assert.equal(uninstallTmuxConfBlock({ homeDir }).removed, false);
+	} finally {
+		await killAndWaitTmuxSocket(socket, tmuxTmpDir);
+		if (prevTmuxTmpDir === undefined) delete process.env.TMUX_TMPDIR;
+		else process.env.TMUX_TMPDIR = prevTmuxTmpDir;
 		rmSync(root, { recursive: true, force: true });
 	}
 });

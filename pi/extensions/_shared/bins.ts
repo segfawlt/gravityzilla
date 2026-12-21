@@ -416,7 +416,10 @@ export interface MuxRuntimePaths {
 	heartbeatsDir: string;
 	readyDir: string;
 	envDir: string;
+	draftsDir: string;
 	uiStatePath: string;
+	workspacePath: string;
+	dormantSessionsPath: string;
 }
 
 function ensurePrivateDir(dirPath: string): void {
@@ -436,14 +439,18 @@ export function muxRuntimePaths(
 	const heartbeatsDir = join(root, "heartbeats");
 	const readyDir = join(root, "ready");
 	const envDir = join(root, "env");
+	const draftsDir = join(root, "drafts");
 	const uiStatePath = join(root, "ui-state.json");
+	const workspacePath = join(root, "workspace.json");
+	const dormantSessionsPath = join(root, "dormant-sessions.json");
 
 	ensurePrivateDir(root);
 	ensurePrivateDir(heartbeatsDir);
 	ensurePrivateDir(readyDir);
 	ensurePrivateDir(envDir);
+	ensurePrivateDir(draftsDir);
 
-	return { root, heartbeatsDir, readyDir, envDir, uiStatePath };
+	return { root, heartbeatsDir, readyDir, envDir, draftsDir, uiStatePath, workspacePath, dormantSessionsPath };
 }
 
 export function isSensitiveEnvKey(key: string): boolean {

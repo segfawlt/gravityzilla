@@ -782,7 +782,7 @@ export class OpenedSessionsSidebar implements Component {
 				cwd: item.cwd,
 				label: item.title,
 				modifiedMs: item.modifiedMs,
-				isLive: true,
+				isLive: item.heartbeat.pid > 0,
 				isBusy: item.isBusy,
 			}));
 			const results = await this.#progressCache.getBatch(batchInputs, {

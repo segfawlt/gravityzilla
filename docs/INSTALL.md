@@ -72,6 +72,8 @@ pi install ~/Projects/gravityzilla   # or: pi install git:github.com/segfawlt/gr
 
 If you use `session-mux` inside `tmux`, add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `~/.tmux.conf` so `Alt+*` shortcuts work cleanly.
 
+To restore multi-window/multi-split `tmux` layouts, open sidebar chats (lazy-waking background tabs on first switch), and unsent chat prompt drafts after `tmux kill-server`, run `/sessions workspace setup` inside Pi (or `node pi/extensions/session-mux/tmux-workspace.mjs setup`). Manage snapshots with `/sessions workspace [save|restore|clear|status]`.
+
 ---
 
 ## RTK Auto-Detection & Latest Download
