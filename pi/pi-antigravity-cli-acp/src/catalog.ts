@@ -126,13 +126,17 @@ const catalogSchema = z.object({
 	contextWindow: z.number().positive().catch(DEFAULT_CONTEXT_WINDOW),
 });
 
-export function readCatalog(file: string): Catalog {
+export function readCatalogStrict(file: string): Catalog | undefined {
 	try {
 		const saved = catalogSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
-		return saved.success ? saved.data : emptyCatalog;
+		return saved.success ? saved.data : undefined;
 	} catch {
-		return emptyCatalog;
+		return undefined;
 	}
+}
+
+export function readCatalog(file: string): Catalog {
+	return readCatalogStrict(file) ?? emptyCatalog;
 }
 
 export function writeCatalog(file: string, catalog: Catalog) {

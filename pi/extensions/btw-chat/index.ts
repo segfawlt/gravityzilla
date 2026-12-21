@@ -12,7 +12,7 @@ import {
 	getActiveBtwThread,
 } from "./render.ts";
 
-const MIN_COLS = 80;
+const MIN_COLS = 60;
 const MIN_ROWS = 12;
 
 export default function btwChatExtension(pi: ExtensionAPI) {
@@ -419,6 +419,17 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		closeBtw();
 	});
 
+	const unsubMuxBlur = pi.events.on("mux:blur", () => {
+		if (!state.focused) return;
+		state.focused = false;
+		if (dockHandle?.isDocked()) {
+			dockHandle.unfocus();
+		} else {
+			handle?.unfocus();
+		}
+		renderNow();
+	});
+
 	pi.on("session_start", (_event, ctx) => {
 		latestCtx = ctx;
 		resetAllThreads();
@@ -443,6 +454,7 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		abortAllThreads();
 		shutdownActiveBtwProcesses();
 		unsubClose();
+		unsubMuxBlur();
 		closeOverlay?.();
 		dockHandle = null;
 		handle = null;

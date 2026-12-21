@@ -25,9 +25,14 @@ import {
 	normalizeVisibilityConfig,
 	type ProviderMeta,
 	type ProviderSourceKind,
+	reorderModelsInProvider,
+	reorderProviders,
+	resetModelOrder,
+	resetProviderOrder,
 	setModelsVisibility,
 	setProvidersVisibility,
 	snapEffort,
+	sortModelsForDisplay,
 	stepEffort,
 	type ThinkingLevel,
 	toggleProviderVisibility,
@@ -89,6 +94,7 @@ export interface ModelEffortPickerOptions {
 	allModels?: Model<Api>[];
 	providerMeta?: ReadonlyMap<string, ProviderMeta>;
 	visibilityConfig?: ModelVisibilityConfig;
+	savedModelEfforts?: ReadonlyMap<string, ThinkingLevel>;
 	initialConfigMode?: boolean;
 	initialModel?: Model<Api>;
 	initialEffort: ThinkingLevel;
@@ -98,6 +104,16 @@ export interface ModelEffortPickerOptions {
 	onApply: (model: Model<Api>, effort: ThinkingLevel | undefined) => void | Promise<void>;
 	onVisibilityChange?: (config: ModelVisibilityConfig) => void | Promise<void>;
 	onCancel: () => void;
+}
+
+export interface ModelEffortExternalReload {
+	models: Model<Api>[];
+	allModels?: Model<Api>[];
+	providerMeta?: ReadonlyMap<string, ProviderMeta>;
+	visibilityConfig?: ModelVisibilityConfig;
+	activeModel?: Model<Api>;
+	activeEffort?: ThinkingLevel;
+	savedModelEfforts?: ReadonlyMap<string, ThinkingLevel>;
 }
 
 export class ModelEffortPicker implements Component {
@@ -115,6 +131,8 @@ export class ModelEffortPicker implements Component {
 	#displayRows: ModelDisplayRow[] = [];
 	#activeModelKey: string;
 	#initialEffort: ThinkingLevel;
+	#lastActiveModelKey: string;
+	#lastActiveEffort: ThinkingLevel;
 	#query: string;
 	#searchMode: boolean;
 	#selectedIndex = 0;
@@ -123,6 +141,7 @@ export class ModelEffortPicker implements Component {
 	#providerScrollOffset = 0;
 	#visual = new VisualRangeSelection();
 	#effortByModel = new Map<string, ThinkingLevel>();
+	#diskModelEfforts = new Map<string, ThinkingLevel>();
 	#tui: TUI;
 	#getTheme: () => Theme | undefined;
 	#onApply: (model: Model<Api>, effort: ThinkingLevel | undefined) => void | Promise<void>;
@@ -139,6 +158,8 @@ export class ModelEffortPicker implements Component {
 		this.#allModels = this.#resolveActiveModels();
 		this.#initialEffort = opts.initialEffort;
 		this.#activeModelKey = opts.initialModel ? modelKey(opts.initialModel) : "";
+		this.#lastActiveModelKey = this.#activeModelKey;
+		this.#lastActiveEffort = opts.initialEffort;
 		this.#query = opts.initialQuery ?? "";
 		this.#searchMode = Boolean(opts.initialQuery);
 		this.#tui = opts.tui;
@@ -146,6 +167,17 @@ export class ModelEffortPicker implements Component {
 		this.#onApply = opts.onApply;
 		this.#onVisibilityChange = opts.onVisibilityChange;
 		this.#onCancel = opts.onCancel;
+
+		if (opts.savedModelEfforts) {
+			for (const [key, level] of opts.savedModelEfforts) {
+				this.#diskModelEfforts.set(key, level);
+				const model = this.#catalogModels.find((m) => modelKey(m) === key);
+				const snapped = model ? snapEffort(level, getSupportedEfforts(model)) : level;
+				if (snapped) {
+					this.#effortByModel.set(key, snapped);
+				}
+			}
+		}
 
 		if (opts.initialModel) {
 			const initEffort = snapEffort(opts.initialEffort, getSupportedEfforts(opts.initialModel));
@@ -155,6 +187,74 @@ export class ModelEffortPicker implements Component {
 		}
 
 		this.#refreshFilter(this.#activeModelKey);
+	}
+
+	reloadExternal(update: ModelEffortExternalReload): void {
+		const prevSelectedModelKey = this.selectedModel ? modelKey(this.selectedModel) : undefined;
+		const prevSelectedProvider = this.selectedProvider;
+
+		this.#hasExplicitAllModels = Boolean(update.allModels);
+		this.#unfilteredInitialModels = [...update.models];
+		this.#catalogModels = update.allModels ? [...update.allModels] : [...update.models];
+		if (update.providerMeta !== undefined) {
+			this.#providerMeta = update.providerMeta;
+		}
+		if (update.visibilityConfig !== undefined) {
+			this.#visibilityConfig = normalizeVisibilityConfig(update.visibilityConfig);
+			this.#visibilityDirty = true;
+		}
+		const nextActiveKey =
+			update.activeModel !== undefined
+				? update.activeModel
+					? modelKey(update.activeModel)
+					: ""
+				: this.#activeModelKey;
+		const nextActiveEffort = update.activeEffort !== undefined ? update.activeEffort : this.#initialEffort;
+		const activeChanged = nextActiveKey !== this.#lastActiveModelKey || nextActiveEffort !== this.#lastActiveEffort;
+		this.#activeModelKey = nextActiveKey;
+		this.#initialEffort = nextActiveEffort;
+		this.#lastActiveModelKey = nextActiveKey;
+		this.#lastActiveEffort = nextActiveEffort;
+
+		if (activeChanged && update.activeModel) {
+			const snapped = snapEffort(nextActiveEffort, getSupportedEfforts(update.activeModel));
+			if (snapped) {
+				this.#effortByModel.set(modelKey(update.activeModel), snapped);
+			}
+		}
+		if (update.savedModelEfforts) {
+			for (const existingKey of [...this.#diskModelEfforts.keys()]) {
+				if (!update.savedModelEfforts.has(existingKey)) {
+					this.#diskModelEfforts.delete(existingKey);
+				}
+			}
+			for (const [key, level] of update.savedModelEfforts) {
+				if (this.#diskModelEfforts.get(key) === level) continue;
+				this.#diskModelEfforts.set(key, level);
+				if (activeChanged && key === this.#activeModelKey) continue;
+				const model = this.#catalogModels.find((m) => modelKey(m) === key);
+				const snapped = model ? snapEffort(level, getSupportedEfforts(model)) : level;
+				if (snapped) {
+					this.#effortByModel.set(key, snapped);
+				}
+			}
+		}
+
+		this.#syncActiveList(prevSelectedModelKey, this.#activeModelKey);
+		this.#refreshProviderSelection(prevSelectedProvider);
+
+		if (this.#visual.active) {
+			const anchor = this.#visual.anchorKey;
+			const keys =
+				this.#configMode && this.#configTab === "providers"
+					? this.#filteredProviders().map((p) => p.id)
+					: this.#filtered.map(modelKey);
+			if (!anchor || keys.length === 0 || !keys.includes(anchor)) {
+				this.#visual.clear();
+			}
+		}
+
+		this.#tui.requestRender();
 	}
 
 	get query(): string {
@@ -196,30 +296,43 @@ export class ModelEffortPicker implements Component {
 	#resolveActiveModels(): Model<Api>[] {
 		if (!this.#configMode) {
 			if (!this.#hasExplicitAllModels && !this.#visibilityDirty) {
-				return this.#unfilteredInitialModels;
+				const hasCustomOrder =
+					Boolean(this.#visibilityConfig.modelOrder?.length) ||
+					Boolean(this.#visibilityConfig.providerOrder?.length);
+				if (!hasCustomOrder) return this.#unfilteredInitialModels;
+				return groupModelsByProvider(
+					this.#unfilteredInitialModels,
+					this.#providerMeta,
+					this.#visibilityConfig,
+				).flatMap((g) => sortModelsForDisplay(g.models, this.#visibilityConfig));
 			}
-			return getVisibleModels(this.#catalogModels, this.#visibilityConfig);
+			return getVisibleModels(this.#catalogModels, this.#visibilityConfig, this.#providerMeta);
 		}
 		if (this.#showHiddenProviders) {
-			return this.#catalogModels;
+			return sortModelsForDisplay(this.#catalogModels, this.#visibilityConfig);
 		}
 		const pinned = new Set(this.#visibilityConfig.shownModels ?? []);
-		return this.#catalogModels.filter(
-			(m) => !isProviderHidden(m.provider, this.#visibilityConfig) || pinned.has(modelKey(m)),
+		return sortModelsForDisplay(
+			this.#catalogModels.filter(
+				(m) => !isProviderHidden(m.provider, this.#visibilityConfig) || pinned.has(modelKey(m)),
+			),
+			this.#visibilityConfig,
 		);
 	}
 
 	#allKnownProviders(): ProviderEntry[] {
-		return groupModelsByProvider(this.#catalogModels, this.#providerMeta).map(({ provider, models }) => {
-			const meta = this.#providerMeta?.get(provider);
-			return {
-				id: provider,
-				displayName: meta?.displayName ?? provider,
-				source: meta?.source ?? "built-in",
-				...(meta?.sourceDetail ? { sourceDetail: meta.sourceDetail } : {}),
-				models,
-			};
-		});
+		return groupModelsByProvider(this.#catalogModels, this.#providerMeta, this.#visibilityConfig).map(
+			({ provider, models }) => {
+				const meta = this.#providerMeta?.get(provider);
+				return {
+					id: provider,
+					displayName: meta?.displayName ?? provider,
+					source: meta?.source ?? "built-in",
+					...(meta?.sourceDetail ? { sourceDetail: meta.sourceDetail } : {}),
+					models,
+				};
+			},
+		);
 	}
 
 	#filteredProviders(): ProviderEntry[] {
@@ -255,7 +368,7 @@ export class ModelEffortPicker implements Component {
 
 	#refreshFilter(preferredKey?: string, fallbackKey?: string): void {
 		const rawFiltered = filterModels(this.#allModels, this.#query);
-		const groups = groupModelsByProvider(rawFiltered, this.#providerMeta);
+		const groups = groupModelsByProvider(rawFiltered, this.#providerMeta, this.#visibilityConfig);
 		const nextFiltered: Model<Api>[] = [];
 		const nextRows: ModelDisplayRow[] = [];
 
@@ -454,6 +567,79 @@ export class ModelEffortPicker implements Component {
 		this.#tui.requestRender();
 	}
 
+	#moveOrder(delta: -1 | 1): void {
+		if (this.#configMode && this.#configTab === "providers") {
+			const displayed = this.#filteredProviders();
+			const cur = displayed[this.#providerSelectedIndex];
+			if (!cur) return;
+			const targets = this.#visual.active
+				? this.#visual.resolveItems(displayed, (p) => p.id, this.#providerSelectedIndex)
+				: [cur];
+			const allOrdered = this.#allKnownProviders().map((p) => p.id);
+			const res = reorderProviders(
+				this.#visibilityConfig,
+				allOrdered,
+				displayed.map((p) => p.id),
+				targets.map((p) => p.id),
+				delta,
+			);
+			if (!res.changed) return;
+			this.#visibilityDirty = true;
+			this.#visibilityConfig = res.config;
+			this.#refreshProviderSelection(cur.id);
+			void this.#onVisibilityChange?.(this.#visibilityConfig);
+			this.#tui.requestRender();
+			return;
+		}
+
+		const cur = this.selectedModel;
+		if (!cur) return;
+		const targets =
+			this.#configMode && this.#visual.active
+				? this.#visual.resolveItems(this.#filtered, modelKey, this.#selectedIndex)
+				: [cur];
+		const displayedProviderModels = this.#filtered.filter((m) => m.provider === cur.provider);
+		const res = reorderModelsInProvider(
+			this.#visibilityConfig,
+			this.#catalogModels,
+			displayedProviderModels,
+			targets,
+			delta,
+		);
+		if (!res.changed) return;
+		this.#visibilityDirty = true;
+		this.#visibilityConfig = res.config;
+		this.#syncActiveList(modelKey(cur), this.#activeModelKey);
+		void this.#onVisibilityChange?.(this.#visibilityConfig);
+		this.#tui.requestRender();
+	}
+
+	#resetOrder(): void {
+		if (!this.#configMode) return;
+		if (this.#configTab === "providers") {
+			const curId = this.selectedProvider;
+			const res = resetProviderOrder(this.#visibilityConfig);
+			if (!res.changed) return;
+			this.#visual.clear();
+			this.#visibilityDirty = true;
+			this.#visibilityConfig = res.config;
+			this.#refreshProviderSelection(curId);
+			void this.#onVisibilityChange?.(this.#visibilityConfig);
+			this.#tui.requestRender();
+			return;
+		}
+		const cur = this.selectedModel;
+		if (!cur) return;
+		const res = resetModelOrder(this.#visibilityConfig, cur.provider);
+		if (!res.changed) return;
+		this.#visual.clear();
+		this.#visibilityDirty = true;
+		this.#visibilityConfig = res.config;
+		this.#syncActiveList(cur ? modelKey(cur) : undefined, this.#activeModelKey);
+		void this.#onVisibilityChange?.(this.#visibilityConfig);
+		this.#tui.requestRender();
+	}
+
 	#updateSearchQuery(nextQuery: string): void {
 		if (this.#configMode && this.#configTab === "providers") {
 			const curId = this.selectedProvider;
@@ -516,6 +702,16 @@ export class ModelEffortPicker implements Component {
 		}
 
 		const ch = decodedChar(data);
+
+		if (!this.#searchMode && (matchesKey(data, "shift+up") || matchesKey(data, "alt+up") || ch === "K")) {
+			this.#moveOrder(-1);
+			return;
+		}
+
+		if (!this.#searchMode && (matchesKey(data, "shift+down") || matchesKey(data, "alt+down") || ch === "J")) {
+			this.#moveOrder(1);
+			return;
+		}
 
 		if (matchesKey(data, "up") || matchesKey(data, "ctrl+k") || (!this.#searchMode && ch === "k")) {
 			this.#moveIndex(-1, true);
@@ -585,6 +781,10 @@ export class ModelEffortPicker implements Component {
 				}
 				if (ch === " ") {
 					this.#applySpaceToggle();
+					return;
+				}
+				if (ch === "R") {
+					this.#resetOrder();
 					return;
 				}
 				if (this.#configTab === "models" && ch === "H") {
@@ -916,16 +1116,16 @@ export class ModelEffortPicker implements Component {
 			if (this.#searchMode) {
 				hintStr = "Type to filter  ↑↓ move  Enter lock  Esc clear";
 			} else if (this.#visual.active) {
-				hintStr = `-- VISUAL (${visualCount}) --  j/k extend  Space toggle  Esc/v cancel`;
+				hintStr = `-- VISUAL (${visualCount}) --  j/k ext  J/K ord  Space tog  Esc/v`;
 			} else if (this.#configTab === "providers") {
-				hintStr = "Space toggle  v select  Tab models  / search  Enter/Esc done";
+				hintStr = "Space tog  J/K ord  R rst  v sel  Tab models  / find  Esc";
 			} else {
-				hintStr = "Space toggle  v select  Tab providers  H hidden  / search  Enter/Esc done";
+				hintStr = "Space tog  J/K ord  R rst  v sel  Tab prov  H hid  / find";
 			}
 		} else {
 			hintStr = this.#searchMode
 				? "Type to filter  ↑↓ model  ←→/Tab effort  Enter lock  Esc clear"
-				: "j/k model  h/l effort  / search  c config  Enter apply  Esc/q close";
+				: "j/k nav  J/K order  h/l effort  / find  c cfg  Enter  q";
 		}
 		const hintLine = paintRow(pt.fg("muted", hintStr), width, pt);
 

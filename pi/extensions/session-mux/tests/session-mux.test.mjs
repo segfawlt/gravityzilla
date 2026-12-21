@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import {
 	chmodSync,
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -18,9 +19,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { muxRuntimePaths, writeMuxEnvFile } from "../../_shared/bins.ts";
 import { getSharedBrainWorkerClient } from "../../_shared/brain-worker-client.ts";
+import { setActiveTui } from "../../_shared/right-dock.ts";
 import {
 	ARCHIVE_FILE_NAME,
 	deleteSessionAndConversation,
@@ -42,11 +44,12 @@ import {
 	listActiveHeartbeats,
 	SessionHeartbeatTracker,
 } from "../heartbeat.ts";
-import sessionMuxExtension, { didLastTurnFinishCleanly } from "../index.ts";
+import sessionMuxExtension, { clearSessionMuxReloadGuards, didLastTurnFinishCleanly } from "../index.ts";
 import {
 	closeBackgroundLiveSession,
 	isEmptyUnnamedSessionFile,
 	pickFallbackLiveSession,
+	readReloadSeq,
 	readSidebarUiState,
 	writeSidebarUiState,
 } from "../lifecycle.ts";
@@ -56,7 +59,7 @@ import {
 	resolveProgressPillRole,
 	SessionProgressCache,
 } from "../progress.ts";
-import { OpenedSessionsSidebar } from "../sidebar.ts";
+import { buildGroupedOrder, clearSidebarGitCache, OpenedSessionsSidebar } from "../sidebar.ts";
 import { SessionMuxPicker } from "../switcher.ts";
 import {
 	collectSafeMuxEnvArgs,
@@ -66,6 +69,13 @@ import {
 	waitForReadyOrPromptAsync,
 	willPromptForProjectTrust,
 } from "../tmux-pool.ts";
+import {
+	AUTO_WORKTREE_MARKER,
+	createAutoWorktreeFromDefaultBranch,
+	inspectGitCheckout,
+	resolvePrimaryCheckoutCwd,
+	tryCleanupUntouchedAutoWorktree,
+} from "../worktree.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -853,10 +863,14 @@ test("/sessions --new calls ctx.newSession and alt+s new-in-dir outside tmux dis
 
 		const sessionsCmd = commands.get("sessions");
 		const altS = shortcuts.get("alt+s");
+		const altN = shortcuts.get("alt+n");
 		assert.ok(sessionsCmd);
 		assert.ok(altS);
+		assert.ok(altN);
 		assert.ok(shortcuts.has("alt+h"));
+		assert.ok(shortcuts.has("alt+,"));
 		assert.ok(shortcuts.has("alt+j"));
+		assert.ok(shortcuts.has("alt+k"));
 		assert.equal(shortcuts.has("alt+l"), false);
 
 		let newSessionCalled = 0;
@@ -887,6 +901,20 @@ test("/sessions --new calls ctx.newSession and alt+s new-in-dir outside tmux dis
 			},
 		});
 		assert.deepEqual(sent, [["/sessions --new", { expandPromptTemplates: true }]]);
+		await altN({
+			mode: "tui",
+			cwd: "/tmp",
+			isIdle: () => true,
+			sessionManager: {
+				getSessionFile: () => undefined,
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: { notify() {} },
+		});
+		assert.equal(sent.length, 2);
+		assert.deepEqual(sent.at(-1), ["/sessions --new", { expandPromptTemplates: true }]);
 	});
 });
 
@@ -2285,21 +2313,34 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.match(fullPlain, /proj-alpha/);
 		assert.match(fullPlain, /proj-beta/);
 		assert.equal(fullPlain.includes("●"), false);
-		assert.doesNotMatch(fullPlain, /\b(current|idle|working|pane)\b/);
-		assert.match(fullPlain, /alt\+h focus · alt\+j hide/);
+		assert.doesNotMatch(fullPlain, /\b(current|idle|pane)\b/);
+		assert.match(fullPlain, /alt\+h focus · alt\+, hide/);
+		assert.match(sidebar.render(25).map(stripAnsi).join("\n"), /alt\+h · alt\+, hide/);
+		assert.equal(fullPlain.includes("alt+j"), false);
 		assert.equal(fullPlain.includes("alt+l"), false);
 
-		// Row 3 = item 1 (current, highlighted), Row 4 = item 2 (idle pool), Row 6 = proj-beta, Row 7 = item 3 (split ◫), Row 8 = item 4 (busy ⠋)
+		// Flush-left spaced cards:
+		// Row 2 = proj-alpha, Row 3 = item 1 (current, 1-line idle), Row 4 = spacer,
+		// Row 5 = item 2 (idle pool, 1-line), Row 6 = spacer,
+		// Row 7 = proj-beta, Rows 8-9 = item 3 (split ◫), Row 10 = spacer,
+		// Rows 11-12 = item 4 (busy ⠋ working)
 		assert.equal(fullPlain.includes("○"), false);
+		assert.match(plain34[2], /^proj-alpha\s+│$/);
 		assert.equal(lines34[3].includes("\x1b[48;2;"), true);
-		assert.match(plain34[3], /^\s+1\s+Current Task\s+×\s+│$/);
 		assert.equal(lines34[4].includes("\x1b[48;2;"), false);
-		assert.match(plain34[4], /^\s+2\s+Background Idle\s+×\s+│$/);
-		assert.match(plain34[6], /^ proj-beta\s+│$/);
-		assert.equal(lines34[7].includes("\x1b[48;2;"), false);
-		assert.match(plain34[7], /^\s+3\s+Split Visible.*◫\s+×\s+│$/);
+		assert.match(plain34[3], /^1\s+Current Task\s{2,}× │$/);
+		assert.match(plain34[4], /^\s+│$/);
+		assert.equal(lines34[5].includes("\x1b[48;2;"), false);
+		assert.equal(lines34[6].includes("\x1b[48;2;"), false);
+		assert.match(plain34[5], /^2\s+Background Idle\s{2,}× │$/);
+		assert.match(plain34[7], /^proj-beta\s+│$/);
 		assert.equal(lines34[8].includes("\x1b[48;2;"), false);
-		assert.match(plain34[8], /^\s+4\s+Running Worker.*⠋\s+×\s+│$/);
+		assert.match(plain34[8], /^3\s+Split Visible\s{2,}× │$/);
+		assert.match(plain34[9], /◫ │$/);
+		assert.match(plain34[10], /^\s+│$/);
+		assert.equal(lines34[11].includes("\x1b[48;2;"), false);
+		assert.match(plain34[11], /^4\s+Running Worker\s{2,}× │$/);
+		assert.match(plain34[12], /⠋ working │$/);
 
 		// Switching current pane preserves stable folder/session numbering while shifting highlight
 		const sidebarSwitched = new OpenedSessionsSidebar({
@@ -2329,19 +2370,25 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		);
 		const altLines = sidebarSwitched.render(34);
 		assert.equal(altLines[3].includes("\x1b[48;2;"), false);
-		assert.equal(altLines[8].includes("\x1b[48;2;"), true);
+		assert.equal(altLines[4].includes("\x1b[48;2;"), false);
+		assert.equal(altLines[11].includes("\x1b[48;2;"), true);
+		assert.equal(altLines[12].includes("\x1b[48;2;"), true);
 		sidebarSwitched.dispose();
 
-		// Focused cursor moves highlight; unfocus returns highlight to current session
+		// Focused cursor moves highlight to selected card; spacer row stays unhighlighted; unfocus returns highlight to current session
 		sidebar.setFocused(true);
 		sidebar.handleInput("j");
 		const focusedLines = sidebar.render(34);
 		assert.equal(focusedLines[3].includes("\x1b[48;2;"), false);
-		assert.equal(focusedLines[4].includes("\x1b[48;2;"), true);
+		assert.equal(focusedLines[4].includes("\x1b[48;2;"), false);
+		assert.equal(focusedLines[5].includes("\x1b[48;2;"), true);
+		assert.equal(focusedLines[6].includes("\x1b[48;2;"), false);
 		sidebar.setFocused(false);
 		const unfocusedLines = sidebar.render(34);
 		assert.equal(unfocusedLines[3].includes("\x1b[48;2;"), true);
 		assert.equal(unfocusedLines[4].includes("\x1b[48;2;"), false);
+		assert.equal(unfocusedLines[5].includes("\x1b[48;2;"), false);
+		assert.equal(unfocusedLines[6].includes("\x1b[48;2;"), false);
 
 		// Pressing 1-9 while focused jumps straight to that numbered session and unfocuses
 		sidebar.setFocused(true);
@@ -2350,17 +2397,41 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.equal(unfocused, 1);
 		sidebar.setFocused(false);
 
-		// Mouse click on background row body (y=4 at width 25) switches
+		// Mouse click on blank area, spacer row (y=4), or current row does NOT steal focus
 		sidebar.render(25);
-		const switchRes = sidebar.handleMouse({ type: "press", button: "left", x: 5, y: 4 });
+		assert.deepEqual(sidebar.handleMouse({ type: "press", button: "left", x: 5, y: 20 }), {
+			handled: true,
+			render: false,
+		});
+		assert.deepEqual(sidebar.handleMouse({ type: "press", button: "left", x: 5, y: 4 }), {
+			handled: true,
+			render: false,
+		});
+		assert.deepEqual(sidebar.handleMouse({ type: "press", button: "left", x: 5, y: 3 }), {
+			handled: true,
+			render: true,
+		});
+
+		// Mouse click on background row body (y=5 at width 25) unfocuses before switching
+		const unfocusBeforeSwitch = unfocused;
+		const switchRes = sidebar.handleMouse({ type: "press", button: "left", x: 5, y: 5 });
 		assert.deepEqual(switchRes, { handled: true, render: true });
+		assert.equal(unfocused, unfocusBeforeSwitch + 1);
 		assert.deepEqual(switched, [fSplit, fBg]);
 
-		// Click [x] on idle background row (y=4, x=22 at width 25) closes immediately without focus steal
-		const closeRes = sidebar.handleMouse({ type: "press", button: "left", x: 22, y: 4 });
+		// Click [x] on idle background row Line 1 (y=5, x=22 at width 25) closes immediately without focus steal
+		const closeRes = sidebar.handleMouse({ type: "press", button: "left", x: 22, y: 5 });
 		assert.deepEqual(closeRes, { handled: true, render: true });
 		await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(closed, [fBg]);
+
+		// Click [x] on busy row triggers inline confirmation and DOES focus
+		const afterClosePlain = sidebar.render(25).map(stripAnsi);
+		const busyRowY = afterClosePlain.findIndex((l) => l.includes("Running"));
+		assert.ok(busyRowY >= 0);
+		const busyCloseRes = sidebar.handleMouse({ type: "press", button: "left", x: 22, y: busyRowY });
+		assert.deepEqual(busyCloseRes, { handled: true, focus: true, render: true });
+		sidebar.handleInput("n");
 
 		// Keyboard delete on busy item requires confirmation and then runs onDelete
 		sidebar.setFocused(true);
@@ -2372,22 +2443,62 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(deleted, [fBusy]);
 
+		const unfocusBeforeEsc = unfocused;
 		sidebar.handleInput("\x1b");
-		assert.equal(unfocused, 2);
+		assert.equal(unfocused, unfocusBeforeEsc + 1);
 
-		// Alt+H cancels any active confirmation and unfocuses; Alt+J hides
+		// Alt+H cancels any active confirmation and unfocuses; Alt+J does not hide, while Alt+, cancels and hides
 		sidebar.setFocused(true);
 		sidebar.handleInput("d");
 		assert.match(sidebar.render(25).map(stripAnsi).join("\n"), /Delete "/);
 		sidebar.handleInput("\x1bh");
-		assert.equal(unfocused, 3);
+		assert.equal(unfocused, unfocusBeforeEsc + 2);
 		sidebar.setFocused(false);
 		assert.doesNotMatch(sidebar.render(25).map(stripAnsi).join("\n"), /Delete "/);
 		sidebar.setFocused(true);
 		sidebar.handleInput("\x1bj");
+		assert.equal(hiddenCalls, 0);
+		sidebar.handleInput("d");
+		assert.match(sidebar.render(25).map(stripAnsi).join("\n"), /Delete "/);
+		sidebar.handleInput("\x1b,");
 		assert.equal(hiddenCalls, 1);
+		assert.doesNotMatch(sidebar.render(25).map(stripAnsi).join("\n"), /Delete "/);
 
 		sidebar.dispose();
+
+		// Custom hideKey shows in footer hint and hides while focused
+		let customHidden = 0;
+		const customSidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(143, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dirAlpha,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live: [...live], poolPanes: new Set(poolPanes) }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			onHide: () => {
+				customHidden += 1;
+			},
+			focusKey: "alt+e",
+			hideKey: "alt+w",
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		assert.match(customSidebar.render(34).map(stripAnsi).join("\n"), /alt\+e focus · alt\+w hide/);
+		customSidebar.setFocused(true);
+		customSidebar.handleInput("\x1bw");
+		assert.equal(customHidden, 1);
+		customSidebar.dispose();
 
 		// Duplicate folder basenames disambiguate with parent/name, falling back to full display path when needed
 		const dirAApp = join(root, "team-a", "app");
@@ -2749,6 +2860,7 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 			JSON.stringify({
 				keymaps: {
 					switchSessions: "alt+q",
+					newSession: "alt+o",
 					toggleSessionsSidebar: "alt+w",
 					focusSessionsSidebar: "alt+e",
 				},
@@ -2766,10 +2878,13 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 			events: { on: () => () => {}, emit: () => {} },
 		});
 		assert.ok(shortcuts.has("alt+q"));
+		assert.ok(shortcuts.has("alt+o"));
 		assert.ok(shortcuts.has("alt+w"));
 		assert.ok(shortcuts.has("alt+e"));
 		assert.equal(shortcuts.has("alt+s"), false);
+		assert.equal(shortcuts.has("alt+n"), false);
 
+		const sidebarNewDirs = [];
 		const sidebar = new OpenedSessionsSidebar({
 			tui: makeFakeTui(140, 24),
 			getTheme: () => ({ appearance: "dark" }),
@@ -2795,9 +2910,12 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 			onArchive: async () => ({ ok: true }),
 			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
 			onCurrentOp: () => {},
-			onNewInDir: () => {},
+			onNewInDir: (cwd) => {
+				sidebarNewDirs.push(cwd);
+			},
 			onOpenSwitcher: () => {},
 			onUnfocus: () => {},
+			newSessionKey: "alt+o",
 			homeDir: root,
 		});
 		assert.equal(sidebar.hasSpinnerTimer, true);
@@ -2805,8 +2923,84 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 		assert.equal(sidebar.hasSpinnerTimer, false);
 		sidebar.setPaused(false);
 		assert.equal(sidebar.hasSpinnerTimer, true);
+		sidebar.handleInput("\x1bo");
+		assert.deepEqual(sidebarNewDirs, [root]);
 		sidebar.dispose();
 	});
+});
+
+test("OpenedSessionsSidebar Alt+N starts a new session in the highlighted folder", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sidebar-altn-"));
+	try {
+		const dirAlpha = join(root, "proj-alpha");
+		const dirBeta = join(root, "proj-beta");
+		mkdirSync(dirAlpha, { recursive: true });
+		mkdirSync(dirBeta, { recursive: true });
+		const fCur = join(dirAlpha, "cur.jsonl");
+		const fOther = join(dirBeta, "other.jsonl");
+		for (const [p, d] of [
+			[fCur, dirAlpha],
+			[fOther, dirBeta],
+		]) {
+			writeFileSync(
+				p,
+				`${JSON.stringify({ type: "session", version: 3, id: p, timestamp: "2026-12-12T00:00:00Z", cwd: d })}\n`,
+			);
+		}
+		const newDirs = [];
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(140, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dirAlpha,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: fCur,
+						cwd: dirAlpha,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Current",
+					},
+					{
+						paneId: "%2",
+						sessionFile: fOther,
+						cwd: dirBeta,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Other",
+					},
+				],
+				poolPanes: new Set(["%2"]),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: (cwd) => {
+				newDirs.push(cwd);
+			},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		sidebar.setFocused(true);
+		sidebar.handleInput("j");
+		assert.equal(sidebar.selectedItem?.sessionFile, fOther);
+		sidebar.handleInput("\x1bn");
+		assert.deepEqual(newDirs, [dirBeta]);
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("SessionHeartbeatTracker.setDir and session_start honor PI_CODING_AGENT_DIR changes after load", () => {
@@ -4978,6 +5172,7 @@ test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pi
 	const appData = join(home, ".gemini", "antigravity-cli");
 	const cidAllDone = "dddddddd-1111-4111-8111-dddddddddddd";
 	const cidPartial = "eeeeeeee-2222-4222-8222-eeeeeeeeeeee";
+	const cidAutoDone = "cccccccc-5555-4555-8555-cccccccccccc";
 	const cidFollowUp = "ffffffff-3333-4333-8333-ffffffffffff";
 	const cidAborted = "99999999-4444-4444-8444-999999999999";
 	try {
@@ -5028,7 +5223,23 @@ test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pi
 				status: "DONE",
 				tool_calls: makeSteps(["done", "done", "done", "pending"]),
 			},
-			{ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] },
+			{
+				step_index: 3,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [],
+				content: "Should I proceed with step 4?",
+			},
+		]);
+		writeBrain(cidAutoDone, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Do 3 tasks" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: makeSteps(["done", "done", "in_progress"]),
+			},
+			{ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [], content: "All done." },
 		]);
 		writeBrain(cidFollowUp, [
 			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Turn 1" },
@@ -5054,6 +5265,7 @@ test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pi
 
 		const fAllDone = writeSession("all.jsonl", cidAllDone, "stop");
 		const fPartial = writeSession("partial.jsonl", cidPartial, "stop");
+		const fAutoDone = writeSession("autodone.jsonl", cidAutoDone, "stop");
 		const fFollowUp = writeSession("followup.jsonl", cidFollowUp, "stop");
 		const fAborted = writeSession("aborted.jsonl", cidAborted, "aborted");
 
@@ -5063,6 +5275,7 @@ test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pi
 				[
 					{ sessionFile: fAllDone, cwd: "/work", isLive: true, isBusy: false },
 					{ sessionFile: fPartial, cwd: "/work", isLive: true, isBusy: false },
+					{ sessionFile: fAutoDone, cwd: "/work", isLive: true, isBusy: false },
 					{ sessionFile: fFollowUp, cwd: "/work", isLive: true, isBusy: false },
 					{ sessionFile: fAborted, cwd: "/work", isLive: false, isBusy: false },
 				],
@@ -5072,6 +5285,9 @@ test("brain-worker omits ✓ prefix from pills and suppresses stale prev-turn pi
 			assert.equal(res[fAllDone]?.doneCount, 4);
 			assert.equal(res[fAllDone]?.totalCount, 4);
 			assert.equal(res[fPartial]?.pill, "3/4");
+			assert.equal(res[fAutoDone]?.pill, "3/3");
+			assert.equal(res[fAutoDone]?.doneCount, 3);
+			assert.equal(res[fAutoDone]?.totalCount, 3);
 			assert.equal(res[fFollowUp]?.pill, "");
 			assert.equal(res[fFollowUp]?.stepsFromPrevTurn, true);
 			assert.equal(res[fFollowUp]?.steps.length, 4);
@@ -5162,7 +5378,7 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 			part3: "22222222-2222-4222-8222-222222222222",
 			abort4: "33333333-3333-4333-8333-333333333333",
 		};
-		const setupBrain = (cid, statuses) => {
+		const setupBrain = (cid, statuses, finalContent = "") => {
 			const b = join(appData, "brain", cid);
 			mkdirSync(join(b, ".system_generated", "logs"), { recursive: true });
 			writeFileSync(
@@ -5180,12 +5396,18 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 							},
 						],
 					}),
-					JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [] }),
+					JSON.stringify({
+						step_index: 3,
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						tool_calls: [],
+						...(finalContent ? { content: finalContent } : {}),
+					}),
 				].join("\n")}\n`,
 			);
 		};
 		setupBrain(cids.done4, ["done", "done", "done", "done"]);
-		setupBrain(cids.part3, ["done", "done", "done", "pending"]);
+		setupBrain(cids.part3, ["done", "done", "done", "pending"], "Should I proceed with step 4?");
 		setupBrain(cids.abort4, ["done", "done", "done", "done"]);
 
 		const makeSession = (name, cid, stopReason = "stop") => {
@@ -5310,40 +5532,52 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 		}
 
 		const lines34 = sidebar.render(34);
-		const findRow = (label) => lines34.find((l) => stripAnsi(l).includes(label)) ?? "";
-		const rowCur = findRow("CurChat");
-		const rowPlain = findRow("PlainDone");
-		const rowDone4 = findRow("AllFour");
-		const rowPart3 = findRow("PartialThree");
-		const rowSplit = findRow("SplitUnread");
-		const rowIdle = findRow("IdleQuiet");
-		const rowAbort4 = findRow("AbortFour");
+		const findCardPair = (label) => {
+			const idx = lines34.findIndex((l) => stripAnsi(l).includes(label));
+			return idx >= 0 ? [lines34[idx] ?? "", lines34[idx + 1] ?? ""] : ["", ""];
+		};
+		const [curTop, curSub] = findCardPair("CurChat");
+		const [plainTop, plainSub] = findCardPair("PlainDone");
+		const [done4Top, done4Sub] = findCardPair("AllFour");
+		const [part3Top, part3Sub] = findCardPair("PartialThree");
+		const [splitTop, splitSub] = findCardPair("SplitUnread");
+		const [idleTop, idleSub] = findCardPair("IdleQuiet");
+		const [abort4Top, abort4Sub] = findCardPair("AbortFour");
 
 		assert.equal(lines34.map(stripAnsi).join("\n").includes("○"), false);
-		assert.match(stripAnsi(rowCur), /^\s+1\s+CurChat\s+×\s+│$/);
-		assert.match(stripAnsi(rowPlain), /^\s+2\s+PlainDone\s+✓\s+×\s+│$/);
-		assert.equal(rowPlain.includes("130;253;109"), true);
-		assert.match(stripAnsi(rowDone4), /^\s+3\s+AllFour\s+4\/4\s+✓\s+×\s+│$/);
-		assert.equal(stripAnsi(rowDone4).includes("✓ 4/4"), false);
-		assert.match(stripAnsi(rowPart3), /^\s+4\s+PartialThree\s+3\/4\s+✓\s+×\s+│$/);
-		assert.match(stripAnsi(rowSplit), /^\s+5\s+SplitUnread\s+✓\s+◫\s+×\s+│$/);
-		assert.match(stripAnsi(rowIdle), /^\s+6\s+IdleQuiet\s+×\s+│$/);
-		assert.match(stripAnsi(rowAbort4), /^\s+7\s+AbortFour\s+4\/4\s+×\s+│$/);
-		assert.equal(rowAbort4.includes("130;253;109"), false);
+		assert.match(stripAnsi(curTop), /^1\s+CurChat\s{2,}× │$/);
+		assert.doesNotMatch(stripAnsi(curSub), /✓|○/);
+		assert.equal(curSub.includes("130;253;109"), false);
+		assert.match(stripAnsi(plainTop), /^2\s+PlainDone\s{2,}× │$/);
+		assert.match(stripAnsi(plainSub), /✓ finished │$/);
+		assert.equal(plainSub.includes("130;253;109"), true);
+		assert.match(stripAnsi(done4Top), /^3\s+AllFour\s{2,}× │$/);
+		assert.match(stripAnsi(done4Sub), /4\/4 ✓ finished │$/);
+		assert.equal(stripAnsi(done4Sub).includes("✓ 4/4"), false);
+		assert.equal(done4Sub.includes("130;253;109"), true);
+		assert.match(stripAnsi(part3Top), /^4\s+PartialThree\s{2,}× │$/);
+		assert.match(stripAnsi(part3Sub), /3\/4 \? need input │$/);
+		assert.match(stripAnsi(splitTop), /^5\s+SplitUnread\s{2,}× │$/);
+		assert.match(stripAnsi(splitSub), /✓ finished ◫ │$/);
+		assert.match(stripAnsi(idleTop), /^6\s+IdleQuiet\s{2,}× │$/);
+		assert.doesNotMatch(stripAnsi(idleSub), /✓|○/);
+		assert.equal(idleSub.includes("130;253;109"), false);
+		assert.match(stripAnsi(abort4Top), /^7\s+AbortFour\s{2,}× │$/);
+		assert.match(stripAnsi(abort4Sub), /4\/4 ✗ aborted │$/);
+		assert.equal(abort4Sub.includes("130;253;109"), false);
 
-		// Toggling unreadDone invalidates structure signature and updates row immediately.
+		// Toggling unreadDone invalidates structure signature and updates Line 2 status immediately.
+		const plainSubAfter = () => {
+			const rendered = sidebar.render(34);
+			const idx = rendered.findIndex((l) => stripAnsi(l).includes("PlainDone"));
+			return stripAnsi(rendered[idx + 1] ?? "");
+		};
 		tasklessUnread = false;
 		assert.equal(sidebar.refresh(), true);
-		assert.match(
-			stripAnsi(sidebar.render(34).find((l) => stripAnsi(l).includes("PlainDone")) ?? ""),
-			/^\s+2\s+PlainDone\s+×\s+│$/,
-		);
+		assert.doesNotMatch(plainSubAfter(), /✓ finished/);
 		tasklessUnread = true;
 		assert.equal(sidebar.refresh(), true);
-		assert.match(
-			stripAnsi(sidebar.render(34).find((l) => stripAnsi(l).includes("PlainDone")) ?? ""),
-			/^\s+2\s+PlainDone\s+✓\s+×\s+│$/,
-		);
+		assert.match(plainSubAfter(), /✓ finished\s+│$/);
 
 		// Switcher list rendering checks.
 		const picker = new SessionMuxPicker({
@@ -5596,6 +5830,2788 @@ test("sessionMuxExtension marks unreadDone on clean background settle and clears
 			assert.equal(termUnsubCalls, 1);
 			if (origPath === undefined) delete process.env.PATH;
 			else process.env.PATH = origPath;
+		}
+	});
+});
+
+test("sessionMuxExtension keeps opened-sessions sidebar usable at 90 cols with no width nag and unfocuses on alt+n using selected item cwd", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const binDir = join(root, "bin");
+		const logPath = join(root, "tmux-args.log");
+		const projDir = join(root, "zzz-other-project");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(projDir, { recursive: true });
+		writeFileSync(logPath, "");
+
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			[
+				`#!${process.execPath}`,
+				`import { appendFileSync } from "node:fs";`,
+				`const args = process.argv.slice(2);`,
+				`appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+				`const clean = args[0] === "-L" ? args.slice(2) : args;`,
+				`const cmd = clean[0];`,
+				`if (cmd === "has-session") process.exit(1);`,
+				`if (cmd === "new-session" || cmd === "new-window") { process.stdout.write("%77\\n"); process.exit(0); }`,
+				`if (cmd === "list-panes") { process.stdout.write("%1\\n%2\\n%77\\n"); process.exit(0); }`,
+				`if (cmd === "display-message") { process.stdout.write("work\\t1\\t1\\t1\\n"); process.exit(0); }`,
+				`if (cmd === "capture-pane") { process.stdout.write("Press any key to continue\\n"); process.exit(0); }`,
+				`process.exit(0);`,
+			].join("\n"),
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-test/default,1,0";
+		process.env.TMUX_PANE = "%1";
+		process.env.PI_MUX_TMUX_SOCKET = "smux-narrow-test";
+
+		const curSessFile = join(root, "cur.jsonl");
+		writeFileSync(curSessFile, `${JSON.stringify({ type: "session", version: 3, id: "cur", cwd: root })}\n`);
+		const sessFile = join(root, "other.jsonl");
+		writeFileSync(sessFile, `${JSON.stringify({ type: "session", version: 3, id: "other", cwd: projDir })}\n`);
+		const runtime = muxRuntimePaths(agentDir);
+		mkdirSync(runtime.heartbeatsDir, { recursive: true });
+		writeFileSync(
+			join(runtime.heartbeatsDir, "2.json"),
+			JSON.stringify({
+				paneId: "%2",
+				sessionFile: sessFile,
+				cwd: projDir,
+				pid: process.pid,
+				owner: "%2",
+				busy: false,
+				label: "Other Proj",
+				updatedAt: Date.now(),
+			}),
+		);
+
+		const tui = new TuiAltScreen(
+			{
+				columns: 90,
+				rows: 24,
+				kittyProtocolActive: false,
+				start() {},
+				stop() {},
+				async drainInput() {},
+				write() {},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const centerDoc = new Container();
+		centerDoc.addChild(new Text("CENTER", 0, 0));
+		tui.setLayoutRoot(centerDoc);
+		tui.start();
+		setActiveTui(tui);
+
+		const handlers = new Map();
+		const commands = new Map();
+		const shortcuts = new Map();
+		const notices = [];
+		sessionMuxExtension({
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand(name, opts) {
+				commands.set(name, opts.handler);
+			},
+			registerShortcut(key, opts) {
+				shortcuts.set(key, opts.handler);
+			},
+			sendUserMessage() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: root,
+			isIdle: () => true,
+			shutdown() {},
+			sessionManager: {
+				getSessionDir: () => root,
+				getSessionFile: () => curSessFile,
+				getSessionName: () => "Current Proj",
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify(msg) {
+					notices.push(String(msg));
+				},
+				setStatus() {},
+			},
+		};
+
+		try {
+			handlers.get("session_start")({}, ctx);
+			await shortcuts.get("alt+,")(ctx);
+			tui.renderNow();
+			assert.doesNotMatch(tui.getScreenLines().map(stripAnsi).join("\n"), /Opened/);
+
+			// Narrow/short pane refuses Alt+H without clearing persisted hidden state
+			tui.terminal.rows = 10;
+			await shortcuts.get("alt+h")(ctx);
+			assert.notEqual(tui.getFocusedComponent()?.capturesViewportInput, true);
+			tui.terminal.rows = 24;
+			tui.renderNow();
+			assert.doesNotMatch(tui.getScreenLines().map(stripAnsi).join("\n"), /Opened/);
+
+			// Alt+H auto-opens and focuses directly without needing Alt+, or "sidebar show"
+			await shortcuts.get("alt+h")(ctx);
+
+			assert.equal(
+				notices.some((n) => n.includes("120 columns")),
+				false,
+			);
+			tui.renderNow();
+			const frame = tui.getScreenLines().map(stripAnsi);
+			assert.equal(frame.length, 24);
+			for (const row of frame) {
+				assert.equal(visibleWidth(row), 90);
+			}
+			assert.match(frame.join("\n"), /Opened/);
+			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
+
+			// Move selection to %2 (zzz-other-project) without switching, then trigger alt+n while focused
+			tui.getFocusedComponent()?.handleInput?.("j");
+			writeFileSync(logPath, "");
+			await shortcuts.get("alt+n")(ctx);
+			assert.notEqual(tui.getFocusedComponent()?.capturesViewportInput, true);
+			const calls = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l));
+			const spawnCall = calls.find((a) => a.includes("new-session") || a.includes("new-window"));
+			assert.ok(spawnCall);
+			const cIdx = spawnCall.indexOf("-c");
+			assert.ok(cIdx >= 0);
+			assert.equal(spawnCall[cIdx + 1], projDir);
+
+			// Pressing Alt+, while focused hides Opened and releases focus back to the prompt area
+			await shortcuts.get("alt+h")(ctx);
+			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
+			await shortcuts.get("alt+,")(ctx);
+			assert.notEqual(tui.getFocusedComponent()?.capturesViewportInput, true);
+			tui.renderNow();
+			assert.doesNotMatch(tui.getScreenLines().map(stripAnsi).join("\n"), /Opened/);
+		} finally {
+			handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+			setActiveTui(null);
+			tui.stop({ preserveScreen: true });
+			if (origPath === undefined) delete process.env.PATH;
+			else process.env.PATH = origPath;
+		}
+	});
+});
+
+test("OpenedSessionsSidebar runs bounded settle progress polling on busy-to-idle and clears on pause/dispose", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-settle-poll-"));
+	try {
+		const sessFile = join(root, "s.jsonl");
+		let busy = true;
+		let callCount = 0;
+		const fakeProgressCache = {
+			getBatch: async () => {
+				callCount += 1;
+				const doneCount = callCount >= 3 ? 3 : 2;
+				return {
+					[sessFile]: {
+						cid: "77777777-8888-4999-aaaa-bbbbbbbbbbbb",
+						status: busy ? "working" : "done",
+						goal: "Fix dock reload",
+						steps: [],
+						stepsFromPrevTurn: false,
+						doneCount,
+						totalCount: 3,
+						activeStepText: doneCount < 3 ? "Run checks" : "",
+						pill: `${doneCount}/3`,
+					},
+				};
+			},
+			clear() {},
+			dispose() {},
+		};
+		const tui = makeFakeTui(90, 24);
+		const sidebar = new OpenedSessionsSidebar({
+			tui,
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			inTmux: true,
+			progressCache: fakeProgressCache,
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: sessFile,
+						cwd: root,
+						pid: process.pid,
+						owner: "%1",
+						busy,
+					},
+				],
+				poolPanes: new Set(),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			activeProgressPollMs: 40,
+			settlePollMs: 25,
+			settleWindowMs: 120,
+		});
+
+		try {
+			assert.equal(sidebar.hasProgressPollTimer, true);
+			await new Promise((r) => setTimeout(r, 15));
+			assert.match(stripAnsi(sidebar.render(28).join("\n")), /2\/3/);
+
+			// Transition busy -> idle: starts bounded settle poll and picks up delayed 2/3 -> 3/3 update
+			busy = false;
+			sidebar.refresh();
+			assert.equal(sidebar.hasProgressPollTimer, true);
+			await new Promise((r) => setTimeout(r, 65));
+			assert.ok(callCount >= 3, `expected >= 3 getBatch calls, got ${callCount}`);
+			assert.match(stripAnsi(sidebar.render(28).join("\n")), /3\/3/);
+
+			// Settle window expires cleanly
+			await new Promise((r) => setTimeout(r, 100));
+			assert.equal(sidebar.hasProgressPollTimer, false);
+
+			// Pause and dispose clear active polling immediately
+			busy = true;
+			sidebar.refresh();
+			assert.equal(sidebar.hasProgressPollTimer, true);
+			sidebar.setPaused(true);
+			assert.equal(sidebar.hasProgressPollTimer, false);
+			sidebar.setPaused(false);
+			assert.equal(sidebar.hasProgressPollTimer, true);
+			sidebar.dispose();
+			assert.equal(sidebar.hasProgressPollTimer, false);
+		} finally {
+			sidebar.dispose();
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Alt+J and Alt+K wrap around opened sessions in grouped folder order even when sidebar is hidden", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const origTmux = process.env.TMUX;
+		const origPane = process.env.TMUX_PANE;
+		const binDir = join(root, "bin");
+		const logPath = join(root, "tmux.log");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(logPath, "");
+		const tmuxMock = join(binDir, "tmux");
+		writeFileSync(
+			tmuxMock,
+			[
+				"#!/usr/bin/env bash",
+				`node -e 'const fs=require("fs");fs.appendFileSync(process.argv[1],JSON.stringify(process.argv.slice(2))+"\\n");' ${JSON.stringify(logPath)} "$@"`,
+				'if [[ "$*" == *"list-panes -a"* ]]; then printf "%%1\\n%%2\\n%%3\\n"; exit 0; fi',
+				'if [[ "$*" == *"list-panes -s -t _pi-mux"* ]]; then printf "%%2\\n%%3\\n"; exit 0; fi',
+				'if [[ "$*" == *"display-message"* ]]; then printf "work\\t1\\t1\\t1\\n"; exit 0; fi',
+				"exit 0",
+			].join("\n"),
+		);
+		chmodSync(tmuxMock, 0o755);
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-mock,1,0";
+		process.env.TMUX_PANE = "%1";
+
+		const dirA = join(root, "proj-a");
+		const dirB = join(root, "proj-b");
+		mkdirSync(dirA, { recursive: true });
+		mkdirSync(dirB, { recursive: true });
+		const f1 = join(dirA, "s1.jsonl");
+		const f2 = join(dirA, "s2.jsonl");
+		const f3 = join(dirB, "s3.jsonl");
+		for (const [f, cwd] of [
+			[f1, dirA],
+			[f2, dirA],
+			[f3, dirB],
+		]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd })}\n`);
+		}
+		const hbDir = muxRuntimePaths(agentDir).heartbeatsDir;
+		mkdirSync(hbDir, { recursive: true });
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%1"),
+			JSON.stringify({ paneId: "%1", sessionFile: f1, cwd: dirA, pid: process.pid, owner: "%1", busy: false }),
+		);
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%2"),
+			JSON.stringify({ paneId: "%2", sessionFile: f2, cwd: dirA, pid: process.pid, owner: "%1", busy: false }),
+		);
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%3"),
+			JSON.stringify({ paneId: "%3", sessionFile: f3, cwd: dirB, pid: process.pid, owner: "%1", busy: false }),
+		);
+
+		const handlers = new Map();
+		const commands = new Map();
+		const shortcuts = new Map();
+		sessionMuxExtension({
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: (name, opts) => commands.set(name, opts.handler),
+			registerShortcut: (key, opts) => shortcuts.set(key, opts.handler),
+			sendUserMessage() {},
+			setSessionName() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+		const ctx = {
+			mode: "rpc",
+			hasUI: true,
+			cwd: dirA,
+			isIdle: () => true,
+			shutdown() {},
+			sessionManager: {
+				getSessionDir: () => dirA,
+				getSessionFile: () => f1,
+				getSessionName: () => "S1",
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: { theme: { appearance: "dark" }, notify() {}, setStatus() {} },
+		};
+
+		try {
+			handlers.get("session_start")({}, ctx);
+			await commands.get("sessions")("sidebar hide", ctx);
+			writeFileSync(logPath, "");
+			await shortcuts.get("alt+j")(ctx);
+			let calls = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l));
+			assert.ok(calls.some((a) => a.includes("swap-pane") && a.includes("%2") && a.includes("%1")));
+
+			// Alt+K wraps around from first item (%1) to last item (%3)
+			writeFileSync(logPath, "");
+			await shortcuts.get("alt+k")(ctx);
+			calls = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l));
+			assert.ok(calls.some((a) => a.includes("swap-pane") && a.includes("%3") && a.includes("%1")));
+		} finally {
+			handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+			if (origPath === undefined) delete process.env.PATH;
+			else process.env.PATH = origPath;
+			if (origTmux === undefined) delete process.env.TMUX;
+			else process.env.TMUX = origTmux;
+			if (origPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = origPane;
+		}
+	});
+});
+
+test("Unfocused second terminal records unreadDone without blurring active pane, while inactive blur emits mux:blur", async () => {
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const origTmux = process.env.TMUX;
+		const origPane = process.env.TMUX_PANE;
+		const binDir = join(root, "bin");
+		const visFile = join(root, "tmux-vis");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(visFile, "work\t1\t1\t1\n");
+		const tmuxMock = join(binDir, "tmux");
+		writeFileSync(
+			tmuxMock,
+			[
+				"#!/usr/bin/env bash",
+				'if [[ "$*" == *"display-message"* ]]; then',
+				`  cat ${JSON.stringify(visFile)}`,
+				"  exit 0",
+				"fi",
+				"exit 0",
+			].join("\n"),
+		);
+		chmodSync(tmuxMock, 0o755);
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-mock,1,0";
+		process.env.TMUX_PANE = "%55";
+
+		const handlers = new Map();
+		let blurCount = 0;
+		sessionMuxExtension({
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand() {},
+			registerShortcut() {},
+			sendUserMessage() {},
+			setSessionName() {},
+			events: {
+				on: () => () => {},
+				emit: (name) => {
+					if (name === "mux:blur") blurCount += 1;
+				},
+			},
+		});
+
+		const sessFile = join(root, "s55.jsonl");
+		writeFileSync(sessFile, `${JSON.stringify({ type: "session", version: 3, id: "s55", cwd: root })}\n`);
+		let termHandler = null;
+		const ctx = {
+			mode: "rpc",
+			hasUI: true,
+			cwd: root,
+			isIdle: () => true,
+			shutdown() {},
+			sessionManager: {
+				getSessionDir: () => root,
+				getSessionFile: () => sessFile,
+				getSessionName: () => "Second Terminal",
+				getBranch: () => [{ type: "message", message: { role: "assistant", stopReason: "stop" } }],
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				setStatus() {},
+				onTerminalInput(fn) {
+					termHandler = fn;
+					return () => {
+						termHandler = null;
+					};
+				},
+			},
+		};
+		const hbPath = heartbeatFilePath(muxRuntimePaths(agentDir).heartbeatsDir, "%55");
+		const readHb = () => JSON.parse(readFileSync(hbPath, "utf8"));
+
+		try {
+			handlers.get("session_start")({}, ctx);
+			// OS Alt-Tab: \x1b[O while pane is still actively viewed does NOT emit mux:blur
+			termHandler("\x1b[O");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.equal(blurCount, 0);
+
+			// Background finish while second terminal is unfocused records unreadDone: true
+			handlers.get("agent_start")({}, ctx);
+			handlers.get("agent_settled")({ type: "agent_settled", aborted: false }, ctx);
+			await new Promise((r) => setTimeout(r, 80));
+			assert.equal(readHb().unreadDone, true);
+
+			// Key-release and SGR mouse-release noise do not clear unreadDone or restore focus
+			termHandler("\x1b[97;1:3u");
+			termHandler("\x1b[<0;10;5m");
+			assert.equal(readHb().unreadDone, true);
+
+			// Refocusing terminal clears unreadDone
+			termHandler("\x1b[I");
+			assert.equal(readHb().unreadDone, undefined);
+
+			// \x1b[O while pane is NOT actively viewed (tmux switch away) DOES emit mux:blur
+			writeFileSync(visFile, "work\t0\t1\t1\n");
+			termHandler("\x1b[O");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.equal(blurCount, 1);
+		} finally {
+			handlers.get("session_shutdown")({ reason: "quit" }, ctx);
+			if (origPath === undefined) delete process.env.PATH;
+			else process.env.PATH = origPath;
+			if (origTmux === undefined) delete process.env.TMUX;
+			else process.env.TMUX = origTmux;
+			if (origPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = origPane;
+		}
+	});
+});
+
+test("OpenedSessionsSidebar keeps paused state without timers and redraws on unpause", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-unpause-redraw-"));
+	try {
+		let renderRequests = 0;
+		const f1 = join(root, "s1.jsonl");
+		const f2 = join(root, "s2.jsonl");
+		writeFileSync(f1, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: root })}\n`);
+		writeFileSync(f2, `${JSON.stringify({ type: "session", version: 3, id: "s2", cwd: root })}\n`);
+		let live = [
+			{ paneId: "%1", sessionFile: f1, cwd: root, pid: process.pid, owner: "%1", busy: true, label: "One" },
+		];
+		const tui = {
+			terminal: { columns: 90, rows: 24 },
+			requestRender() {
+				renderRequests += 1;
+			},
+		};
+		const sidebar = new OpenedSessionsSidebar({
+			tui,
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live, poolPanes: new Set(["%2"]) }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+		});
+		sidebar.setPaused(true);
+		assert.equal(sidebar.hasSpinnerTimer, false);
+		assert.equal(sidebar.hasProgressPollTimer, false);
+		live = [
+			...live,
+			{ paneId: "%2", sessionFile: f2, cwd: root, pid: process.pid, owner: "%1", busy: false, label: "Two" },
+		];
+		assert.equal(sidebar.refresh(), true);
+		assert.match(stripAnsi(sidebar.render(30).join("\n")), /Two/);
+		assert.equal(sidebar.hasSpinnerTimer, false);
+		assert.equal(sidebar.hasProgressPollTimer, false);
+		const beforeUnpause = renderRequests;
+		sidebar.setPaused(false);
+		assert.ok(renderRequests > beforeUnpause);
+		assert.equal(sidebar.hasSpinnerTimer, true);
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker re-renders on doneCount/totalCount/steps changes even when pill is empty", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-picker-count-diff-"));
+	try {
+		const f1 = join(root, "s1.jsonl");
+		writeFileSync(f1, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: root })}\n`);
+		let doneCount = 1;
+		const cache = {
+			getBatch: async () => ({
+				[f1]: {
+					cid: "11111111-2222-4333-8444-555555555555",
+					status: "done",
+					goal: "Sync counts",
+					steps: [{ index: 0, text: "Step A", status: doneCount === 2 ? "completed" : "in_progress" }],
+					stepsFromPrevTurn: true,
+					doneCount,
+					totalCount: 2,
+					activeStepText: "",
+					pill: "",
+				},
+			}),
+			clear() {},
+			dispose() {},
+		};
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({
+				live: [
+					{ paneId: "%1", sessionFile: f1, cwd: root, pid: process.pid, owner: "%1", busy: false, label: "Sync" },
+				],
+				poolPanes: new Set(),
+			}),
+			loadSavedSessions: async () => [],
+			initialSavedSessions: [],
+			onRename: () => {},
+			onDone: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await picker.refreshProgressForTesting();
+		const first = stripAnsi(picker.render(130).join("\n"));
+		assert.match(first, /1\/2|Step A/);
+		doneCount = 2;
+		await picker.refreshProgressForTesting();
+		const second = stripAnsi(picker.render(130).join("\n"));
+		assert.notEqual(second, first);
+		picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("cleanup-worker writes swapSeqPath even when heartbeatPath was already unlinked", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-swap-seq-unlinked-"));
+	try {
+		const swapSeqPath = join(root, "swap-seq");
+		const workerPath = new URL("../cleanup-worker.mjs", import.meta.url).pathname;
+		await execFileAsync(
+			process.execPath,
+			[
+				workerPath,
+				JSON.stringify({
+					oldPid: 999999,
+					oldPaneId: "%999",
+					heartbeatPath: join(root, "already-unlinked.json"),
+					swapSeqPath,
+					op: "close",
+					skipIdentityCheck: true,
+				}),
+			],
+			{ timeout: 5000 },
+		);
+		assert.equal(existsSync(swapSeqPath), true);
+		assert.match(readFileSync(swapSeqPath, "utf8").trim(), /^\d+$/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+function gitRun(cwd, ...args) {
+	return execFileSync("git", ["-C", cwd, ...args], {
+		encoding: "utf8",
+		env: {
+			...process.env,
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.com",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.com",
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	}).trim();
+}
+
+function initTempGitRepo(root, name = "repo", initialBranch = "main") {
+	const repoDir = join(root, name);
+	mkdirSync(repoDir, { recursive: true });
+	gitRun(repoDir, "init", "-b", initialBranch);
+	writeFileSync(join(repoDir, "README.md"), "# temp\n");
+	mkdirSync(join(repoDir, "packages", "sub"), { recursive: true });
+	writeFileSync(join(repoDir, "packages", "sub", "index.txt"), "sub\n");
+	gitRun(repoDir, "add", ".");
+	gitRun(repoDir, "commit", "-m", "initial");
+	return repoDir;
+}
+
+test("worktree.ts inspects primary, linked worktrees, relative subdirs, submodules, and deleted paths without git", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-wt-inspect-"));
+	try {
+		const repo = initTempGitRepo(root, "alpha", "main");
+		const linkedWt = join(repo, ".worktrees", "feat-auth");
+		gitRun(repo, "worktree", "add", "-b", "feat/auth/oauth", linkedWt, "main");
+		mkdirSync(join(linkedWt, "only-in-wt"), { recursive: true });
+
+		const primaryInfo = inspectGitCheckout(repo);
+		assert.ok(primaryInfo);
+		assert.equal(primaryInfo.isLinkedWorktree, false);
+		assert.equal(primaryInfo.primaryRoot, repo);
+		assert.equal(primaryInfo.branch, "main");
+		assert.equal(primaryInfo.primaryBranch, "main");
+		assert.equal(primaryInfo.defaultBranch, "main");
+		assert.equal(primaryInfo.hasDefaultBranchRef, true);
+
+		const wtInfo = inspectGitCheckout(linkedWt);
+		assert.ok(wtInfo);
+		assert.equal(wtInfo.isLinkedWorktree, true);
+		assert.equal(wtInfo.primaryRoot, repo);
+		assert.equal(wtInfo.worktreeName, "feat-auth");
+		assert.equal(wtInfo.branch, "feat/auth/oauth");
+		assert.equal(wtInfo.primaryBranch, "main");
+		assert.equal(wtInfo.defaultBranch, "main");
+
+		assert.equal(resolvePrimaryCheckoutCwd(linkedWt), repo);
+		assert.equal(resolvePrimaryCheckoutCwd(join(linkedWt, "packages", "sub")), join(repo, "packages", "sub"));
+		assert.equal(resolvePrimaryCheckoutCwd(join(linkedWt, "only-in-wt")), repo);
+
+		// Deleted worktree path must not walk upward into parent repo.
+		const deletedWt = join(repo, ".worktrees", "gone");
+		assert.equal(inspectGitCheckout(deletedWt), null);
+		assert.equal(resolvePrimaryCheckoutCwd(deletedWt), deletedWt);
+
+		// Submodule `.git` file pointing under `.git/modules/` is not treated as a linked worktree.
+		const submodDir = join(repo, "deps", "submod");
+		const submodGitDir = join(repo, ".git", "modules", "submod");
+		mkdirSync(submodDir, { recursive: true });
+		mkdirSync(submodGitDir, { recursive: true });
+		writeFileSync(join(submodGitDir, "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(submodGitDir, "commondir"), "../..\n");
+		writeFileSync(join(submodDir, ".git"), `gitdir: ${submodGitDir}\n`);
+		const submodInfo = inspectGitCheckout(submodDir);
+		assert.ok(submodInfo);
+		assert.equal(submodInfo.isLinkedWorktree, false);
+		assert.equal(submodInfo.primaryRoot, submodDir);
+		assert.equal(resolvePrimaryCheckoutCwd(submodDir), submodDir);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Alt+N routes clean linked worktrees to main, prompts on drifted main, and handles unborn repos", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-altn-clean-"));
+	const agentDir = join(root, "agent");
+	const binDir = join(root, "bin");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+
+	const logPath = join(root, "tmux-calls.log");
+	const fakeTmux = join(binDir, "tmux");
+	writeFileSync(
+		fakeTmux,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+if (args.includes("new-session") || args.includes("new-window")) {
+	for (const a of args) {
+		if (a.startsWith("PI_MUX_READY_FILE=")) {
+			fs.writeFileSync(a.slice("PI_MUX_READY_FILE=".length), "");
+		}
+	}
+	process.stdout.write("%77\\n");
+} else if (args.includes("display-message") && args.includes("#{session_name}")) {
+	process.stdout.write("main\\n");
+} else if (args.includes("list-panes")) {
+	process.stdout.write("%1\\n%77\\n");
+}
+`,
+	);
+	chmodSync(fakeTmux, 0o755);
+
+	const origAgent = process.env.PI_CODING_AGENT_DIR;
+	const origTmux = process.env.TMUX;
+	const origPane = process.env.TMUX_PANE;
+	const origPath = process.env.PATH;
+	const origReady = process.env.PI_MUX_READY_FILE;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.TMUX = "/tmp/fake-tmux,1,0";
+	process.env.TMUX_PANE = "%1";
+	process.env.PATH = `${binDir}:${origPath ?? ""}`;
+	delete process.env.PI_MUX_READY_FILE;
+
+	const makeApi = () => {
+		const shortcuts = new Map();
+		const commands = new Map();
+		const handlers = new Map();
+		const pi = {
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand(name, opts) {
+				commands.set(name, opts.handler);
+			},
+			registerShortcut(key, opts) {
+				shortcuts.set(key, opts.handler);
+			},
+			setSessionName() {},
+			sendUserMessage() {},
+			events: { on: () => () => {}, emit: () => {} },
+		};
+		sessionMuxExtension(pi);
+		return { shortcuts, commands, handlers };
+	};
+
+	const readSpawnCwd = () => {
+		const calls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((ln) => JSON.parse(ln));
+		const spawnCall = calls.find((a) => a.includes("new-session") || a.includes("new-window"));
+		if (!spawnCall) return null;
+		const cIdx = spawnCall.indexOf("-c");
+		return cIdx >= 0 ? spawnCall[cIdx + 1] : null;
+	};
+
+	try {
+		const repo = initTempGitRepo(root, "proj", "main");
+		const linkedWt = join(repo, ".worktrees", "feat-a");
+		gitRun(repo, "worktree", "add", "-b", "feat/a", linkedWt, "main");
+		const { shortcuts } = makeApi();
+		const altN = shortcuts.get("alt+n");
+		assert.ok(altN);
+
+		const makeCtx = (cwd, selectFn) => ({
+			mode: "tui",
+			hasUI: true,
+			cwd,
+			isIdle: () => true,
+			sessionManager: {
+				getSessionFile: () => undefined,
+				getSessionDir: () => join(agentDir, "sessions", "default"),
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				select: selectFn,
+			},
+		});
+
+		// 1. Primary repo on main -> Alt+N inside linked worktree opens straight in primary repo with zero prompts.
+		writeFileSync(logPath, "");
+		let selectCalls = 0;
+		const ctxClean = makeCtx(linkedWt, async () => {
+			selectCalls += 1;
+			return undefined;
+		});
+		const pClean = altN(ctxClean);
+		// Wait briefly for fake tmux ready-file timeout or spawn call (fake tmux doesn't touch ready file, so catch timeout).
+		await pClean.catch(() => {});
+		assert.equal(selectCalls, 0);
+		assert.equal(readSpawnCwd(), repo);
+
+		// 2. Drifted primary repo -> Cancel spawns nothing.
+		gitRun(repo, "checkout", "-b", "feat/wip");
+		writeFileSync(logPath, "");
+		await altN(makeCtx(repo, async () => undefined));
+		assert.equal(readSpawnCwd(), null);
+
+		// 3. Drifted primary repo -> Continue in main folder spawns in repo.
+		writeFileSync(logPath, "");
+		await altN(makeCtx(repo, async (_title, opts) => opts[1])).catch(() => {});
+		assert.equal(readSpawnCwd(), repo);
+
+		// 4. Drifted primary repo -> Start fresh worktree from main creates marked auto-worktree with clean status.
+		writeFileSync(logPath, "");
+		await altN(makeCtx(repo, async (_title, opts) => opts[0])).catch(() => {});
+		const createdWt = readSpawnCwd();
+		assert.ok(createdWt);
+		assert.match(createdWt, /\/\.worktrees\/chat-[0-9a-f]{6}$/);
+		const createdInfo = inspectGitCheckout(createdWt);
+		assert.ok(createdInfo?.isLinkedWorktree);
+		assert.match(createdInfo.branch ?? "", /^wt\/chat-[0-9a-f]{6}$/);
+		assert.equal(existsSync(join(createdInfo.gitDir, AUTO_WORKTREE_MARKER)), true);
+		assert.equal(gitRun(repo, "status", "--porcelain"), "");
+		assert.equal(gitRun(createdWt, "rev-parse", "HEAD"), gitRun(repo, "rev-parse", "main"));
+
+		// 5. Unborn 0-commit repo opens straight in repo without prompt.
+		const unborn = join(root, "unborn");
+		mkdirSync(unborn, { recursive: true });
+		gitRun(unborn, "init", "-b", "main");
+		writeFileSync(logPath, "");
+		let unbornSelects = 0;
+		await altN(
+			makeCtx(unborn, async () => {
+				unbornSelects += 1;
+				return undefined;
+			}),
+		).catch(() => {});
+		assert.equal(unbornSelects, 0);
+		assert.equal(readSpawnCwd(), unborn);
+	} finally {
+		if (origAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = origAgent;
+		if (origTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = origTmux;
+		if (origPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = origPane;
+		if (origPath === undefined) delete process.env.PATH;
+		else process.env.PATH = origPath;
+		if (origReady === undefined) delete process.env.PI_MUX_READY_FILE;
+		else process.env.PI_MUX_READY_FILE = origReady;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("untouched auto-worktree cleanup removes clean empty sessions and protects dirty, committed, occupied, and manual worktrees", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-wt-cleanup-"));
+	try {
+		const repo = initTempGitRepo(root, "repo", "main");
+		const workerPath = new URL("../cleanup-worker.mjs", import.meta.url).pathname;
+
+		// 1. closeBackgroundLiveSession removes untouched unflushed auto-worktree and wt/* branch.
+		const auto1 = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		assert.equal(existsSync(auto1.worktreePath), true);
+		const closeRes = await closeBackgroundLiveSession({
+			sessionFile: join(root, "never-flushed.jsonl"),
+			paneId: "%10",
+			readLiveHeartbeats: () => [
+				{
+					paneId: "%10",
+					sessionFile: join(root, "never-flushed.jsonl"),
+					cwd: auto1.worktreePath,
+					pid: 424242,
+					owner: "%10",
+					busy: false,
+				},
+			],
+			listPoolPanes: () => new Set(),
+			killPoolPane: () => true,
+			isPidAlive: () => false,
+			verifyPidIdentity: () => true,
+			signalPid: () => {},
+			unlinkHeartbeat: () => {},
+		});
+		assert.equal(closeRes.ok, true);
+		assert.equal(existsSync(auto1.worktreePath), false);
+		assert.equal(gitRun(repo, "branch", "--list", auto1.branchName), "");
+
+		// 2. cleanup-worker removes untouched setup-only auto-worktree.
+		const auto2 = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		const setupOnlyFile = join(root, "setup-only.jsonl");
+		writeFileSync(
+			setupOnlyFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "s2", cwd: auto2.worktreePath })}\n${JSON.stringify({ type: "model_change", id: "m2", model: "x" })}\n`,
+		);
+		await execFileAsync(
+			process.execPath,
+			[
+				workerPath,
+				JSON.stringify({
+					oldPid: 999999,
+					oldPaneId: "%11",
+					heartbeatPath: join(root, "hb-11.json"),
+					op: "close",
+					sessionFile: setupOnlyFile,
+					cwd: auto2.worktreePath,
+					heartbeatsDir: join(root, "hbs-empty"),
+					sessionUntouched: true,
+					skipIdentityCheck: true,
+				}),
+			],
+			{ timeout: 10_000 },
+		);
+		assert.equal(existsSync(setupOnlyFile), false);
+		assert.equal(existsSync(auto2.worktreePath), false);
+		assert.equal(gitRun(repo, "branch", "--list", auto2.branchName), "");
+
+		// 3. Guards preserve untracked, modified, committed, occupied, and manual worktrees.
+		const autoUntracked = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		writeFileSync(join(autoUntracked.worktreePath, "scratch.txt"), "keep\n");
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoUntracked.worktreePath), false);
+		assert.equal(existsSync(autoUntracked.worktreePath), true);
+
+		const autoDirty = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		writeFileSync(join(autoDirty.worktreePath, "README.md"), "# edited\n");
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoDirty.worktreePath), false);
+		assert.equal(existsSync(autoDirty.worktreePath), true);
+
+		const autoCommitted = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		writeFileSync(join(autoCommitted.worktreePath, "feat.txt"), "commit me\n");
+		gitRun(autoCommitted.worktreePath, "add", ".");
+		gitRun(autoCommitted.worktreePath, "commit", "-m", "feat");
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoCommitted.worktreePath), false);
+		assert.equal(existsSync(autoCommitted.worktreePath), true);
+
+		const autoOccupied = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		assert.equal(
+			tryCleanupUntouchedAutoWorktree(autoOccupied.worktreePath, [join(autoOccupied.worktreePath, "packages")]),
+			false,
+		);
+		assert.equal(existsSync(autoOccupied.worktreePath), true);
+		// Verify cleanup succeeds once no pane remains.
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoOccupied.worktreePath, []), true);
+		assert.equal(existsSync(autoOccupied.worktreePath), false);
+
+		const manualWt = join(repo, ".worktrees", "manual");
+		gitRun(repo, "worktree", "add", "-b", "feat/manual", manualWt, "main");
+		assert.equal(tryCleanupUntouchedAutoWorktree(manualWt, []), false);
+		assert.equal(existsSync(manualWt), true);
+
+		// Switched branch inside auto-worktree with identical HEAD must be preserved.
+		const autoSwitched = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		gitRun(autoSwitched.worktreePath, "checkout", "-b", "feat/renamed");
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoSwitched.worktreePath, []), false);
+		assert.equal(existsSync(autoSwitched.worktreePath), true);
+
+		// Symlinked root with active pane sitting in a deleted subdir must preserve worktree, and empty .worktrees removes cleanly once free.
+		const linkBase = join(root, "sym-root");
+		symlinkSync(repo, linkBase);
+		const autoSym = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		const wtName = autoSym.worktreePath.split("/").pop();
+		const occupiedDeletedSub = join(linkBase, ".worktrees", wtName, "deleted-sub");
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoSym.worktreePath, [occupiedDeletedSub]), false);
+		assert.equal(existsSync(autoSym.worktreePath), true);
+		assert.equal(tryCleanupUntouchedAutoWorktree(autoSym.worktreePath, []), true);
+		assert.equal(existsSync(autoSym.worktreePath), false);
+
+		// Packaged node_modules worker test proves cleanup-worker.mjs avoids ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING.
+		const pkgDir = join(root, "node_modules", "pkg");
+		mkdirSync(pkgDir, { recursive: true });
+		copyFileSync(workerPath, join(pkgDir, "cleanup-worker.mjs"));
+		copyFileSync(new URL("../worktree-core.mjs", import.meta.url).pathname, join(pkgDir, "worktree-core.mjs"));
+		const autoPackaged = await createAutoWorktreeFromDefaultBranch(repo, "main");
+		await execFileAsync(
+			process.execPath,
+			[
+				join(pkgDir, "cleanup-worker.mjs"),
+				JSON.stringify({
+					oldPid: 999999,
+					oldPaneId: "%88",
+					heartbeatPath: join(root, "hb-88.json"),
+					op: "close",
+					cwd: autoPackaged.worktreePath,
+					heartbeatsDir: join(root, "hbs-empty"),
+					sessionUntouched: true,
+					skipIdentityCheck: true,
+				}),
+			],
+			{ timeout: 10_000 },
+		);
+		assert.equal(existsSync(autoPackaged.worktreePath), false);
+		assert.equal(gitRun(repo, "branch", "--list", autoPackaged.branchName), "");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Alt+N rolls back a newly created auto-worktree when spawn fails or cancels", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-altn-rollback-"));
+	const agentDir = join(root, "agent");
+	const binDir = join(root, "bin");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+	const fakeTmux = join(binDir, "tmux");
+	writeFileSync(
+		fakeTmux,
+		`#!/usr/bin/env node
+process.stderr.write("tmux boom\\n");
+process.exit(1);
+`,
+	);
+	chmodSync(fakeTmux, 0o755);
+
+	const origAgent = process.env.PI_CODING_AGENT_DIR;
+	const origTmux = process.env.TMUX;
+	const origPane = process.env.TMUX_PANE;
+	const origPath = process.env.PATH;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.TMUX = "/tmp/fake-tmux,1,0";
+	process.env.TMUX_PANE = "%1";
+	process.env.PATH = `${binDir}:${origPath ?? ""}`;
+
+	try {
+		const repo = initTempGitRepo(root, "proj", "main");
+		gitRun(repo, "checkout", "-b", "feat/drifted");
+
+		const shortcuts = new Map();
+		const notifications = [];
+		sessionMuxExtension({
+			on() {},
+			registerCommand() {},
+			registerShortcut(key, opts) {
+				shortcuts.set(key, opts.handler);
+			},
+			setSessionName() {},
+			sendUserMessage() {},
+			events: { on: () => () => {}, emit: () => {} },
+		});
+		const altN = shortcuts.get("alt+n");
+		assert.ok(altN);
+		await altN({
+			mode: "tui",
+			hasUI: true,
+			cwd: repo,
+			isIdle: () => true,
+			sessionManager: {
+				getSessionFile: () => undefined,
+				getSessionDir: () => join(agentDir, "sessions", "default"),
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => null,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify(msg, level) {
+					notifications.push({ msg, level });
+				},
+				select: async (_title, opts) => opts[0],
+			},
+		});
+		assert.equal(existsSync(join(repo, ".worktrees")), false);
+		assert.equal(gitRun(repo, "branch", "--list", "wt/*"), "");
+		assert.ok(notifications.some((n) => n.level === "error"));
+	} finally {
+		if (origAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = origAgent;
+		if (origTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = origTmux;
+		if (origPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = origPane;
+		if (origPath === undefined) delete process.env.PATH;
+		else process.env.PATH = origPath;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("buildGroupedOrder labels linked worktrees under parent repo without false disambiguation", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-wt-sidebar-"));
+	try {
+		const repoA = initTempGitRepo(join(root, "work"), "app", "main");
+		const repoAWt = join(repoA, ".worktrees", "feat-auth");
+		gitRun(repoA, "worktree", "add", "-b", "feat/auth", repoAWt, "main");
+
+		const singleRepo = buildGroupedOrder(
+			[
+				{
+					paneId: "%1",
+					sessionFile: "/s1.jsonl",
+					cwd: repoA,
+					title: "Main",
+					isCurrent: true,
+					isBusy: false,
+					inPool: false,
+				},
+				{
+					paneId: "%2",
+					sessionFile: "/s2.jsonl",
+					cwd: repoAWt,
+					title: "Auth",
+					isCurrent: false,
+					isBusy: false,
+					inPool: true,
+				},
+			],
+			root,
+		);
+		assert.deepEqual(
+			singleRepo.groups.map((g) => g.label),
+			["app", "app ⎇ feat-auth"],
+		);
+
+		const repoB = initTempGitRepo(join(root, "personal"), "app", "main");
+		const multiRepo = buildGroupedOrder(
+			[
+				{
+					paneId: "%1",
+					sessionFile: "/s1.jsonl",
+					cwd: repoA,
+					title: "Work",
+					isCurrent: true,
+					isBusy: false,
+					inPool: false,
+				},
+				{
+					paneId: "%2",
+					sessionFile: "/s2.jsonl",
+					cwd: repoAWt,
+					title: "Auth",
+					isCurrent: false,
+					isBusy: false,
+					inPool: true,
+				},
+				{
+					paneId: "%3",
+					sessionFile: "/s3.jsonl",
+					cwd: repoB,
+					title: "Personal",
+					isCurrent: false,
+					isBusy: false,
+					inPool: true,
+				},
+			],
+			root,
+		);
+		assert.deepEqual(
+			multiRepo.groups.map((g) => g.label),
+			["work/app", "work/app ⎇ feat-auth", "personal/app"],
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar idle livePollMs drops dead PID rows without polling progress on unchanged ticks, and clears on pause/dispose", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-live-poll-"));
+	try {
+		const f1 = join(root, "s1.jsonl");
+		const f2 = join(root, "s2.jsonl");
+		writeFileSync(f1, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: root })}\n`);
+		writeFileSync(f2, `${JSON.stringify({ type: "session", version: 3, id: "s2", cwd: root })}\n`);
+		let secondAlive = true;
+		let batchCalls = 0;
+		const cache = {
+			getBatch: async () => {
+				batchCalls += 1;
+				return {};
+			},
+			clear() {},
+			dispose() {},
+		};
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(90, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({
+				live: secondAlive
+					? [
+							{
+								paneId: "%1",
+								sessionFile: f1,
+								cwd: root,
+								pid: process.pid,
+								owner: "%1",
+								busy: false,
+								label: "One",
+							},
+							{ paneId: "%2", sessionFile: f2, cwd: root, pid: 999999, owner: "%2", busy: false, label: "Two" },
+						]
+					: [
+							{
+								paneId: "%1",
+								sessionFile: f1,
+								cwd: root,
+								pid: process.pid,
+								owner: "%1",
+								busy: false,
+								label: "One",
+							},
+						],
+				poolPanes: new Set(["%2"]),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			livePollMs: 35,
+		});
+		assert.equal(sidebar.hasLivePollTimer, true);
+		assert.equal(sidebar.items.length, 2);
+
+		// Allow initial progress call to settle, then verify unchanged live polls stay quiet.
+		await new Promise((r) => setTimeout(r, 120));
+		const stableBatchCalls = batchCalls;
+		await new Promise((r) => setTimeout(r, 120));
+		assert.equal(batchCalls, stableBatchCalls);
+
+		// External dead-PID removal happens automatically without user input.
+		secondAlive = false;
+		await new Promise((r) => setTimeout(r, 120));
+		assert.equal(sidebar.items.length, 1);
+		assert.equal(sidebar.items[0]?.sessionFile, f1);
+
+		sidebar.setPaused(true);
+		assert.equal(sidebar.hasLivePollTimer, false);
+		sidebar.setPaused(false);
+		assert.equal(sidebar.hasLivePollTimer, true);
+		sidebar.dispose();
+		assert.equal(sidebar.hasLivePollTimer, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar prunes closed targets from pending confirm and SessionMuxPicker syncs external archives", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-confirm-prune-"));
+	try {
+		const f1 = join(root, "s1.jsonl");
+		const f2 = join(root, "s2.jsonl");
+		writeFileSync(f1, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: root })}\n`);
+		writeFileSync(f2, `${JSON.stringify({ type: "session", version: 3, id: "s2", cwd: root })}\n`);
+		let live = [
+			{ paneId: "%1", sessionFile: f1, cwd: root, pid: process.pid, owner: "%1", busy: false, label: "One" },
+			{ paneId: "%2", sessionFile: f2, cwd: root, pid: process.pid, owner: "%2", busy: true, label: "Two" },
+		];
+		const closedFiles = [];
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(90, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live, poolPanes: new Set(["%2"]) }),
+			onSwitch: () => {},
+			onClose: async (it) => {
+				closedFiles.push(it.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		sidebar.setFocused(true);
+		sidebar.handleInput("j"); // select Two
+		sidebar.handleInput("x"); // open confirm dialog for busy Two
+		assert.match(stripAnsi(sidebar.render(30).join("\n")), /Stop "Two"\?/);
+
+		// Two closes externally before user presses y.
+		live = [live[0]];
+		assert.equal(sidebar.refresh(), true);
+		assert.doesNotMatch(stripAnsi(sidebar.render(30).join("\n")), /Stop "Two"\?/);
+		sidebar.handleInput("y");
+		assert.deepEqual(closedFiles, []);
+		sidebar.dispose();
+
+		const archived = new Set();
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(120, 30),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({ live, poolPanes: new Set() }),
+			loadSavedSessions: async () => [
+				{
+					path: f2,
+					id: "s2",
+					cwd: root,
+					name: "Two",
+					created: new Date(),
+					modified: new Date(),
+					messageCount: 1,
+					firstMessage: "Two",
+				},
+			],
+			loadArchivedFiles: () => archived,
+			onRename: () => {},
+			onDone: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await new Promise((r) => setTimeout(r, 40));
+		assert.match(stripAnsi(picker.render(120).join("\n")), /Two/);
+		archived.add(f2);
+		picker.refreshFromExternal();
+		await new Promise((r) => setTimeout(r, 40));
+		assert.doesNotMatch(stripAnsi(picker.render(120).join("\n")), /\bTwo\b/);
+		picker.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("runner.mjs unlinks own heartbeat and writes swap-seq on SIGHUP and _pi-mux pool exit", async () => {
+	const runnerPath = new URL("../runner.mjs", import.meta.url).pathname;
+
+	const runCase = async (mode) => {
+		const root = mkdtempSync(join(tmpdir(), `smux-runner-${mode}-`));
+		try {
+			const binDir = join(root, "bin");
+			const hbDir = join(root, "mux", "heartbeats");
+			mkdirSync(binDir, { recursive: true });
+			mkdirSync(hbDir, { recursive: true });
+			const fakeTmux = join(binDir, "tmux");
+			writeFileSync(
+				fakeTmux,
+				`#!/usr/bin/env bash
+if [[ "$*" == *"display-message"* ]]; then
+  echo "_pi-mux"
+  exit 0
+fi
+exit 0
+`,
+			);
+			chmodSync(fakeTmux, 0o755);
+			const readyFile = join(root, "child-ready");
+			const hbFile = heartbeatFilePath(hbDir, "%42");
+			const childScript =
+				mode === "sighup"
+					? `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(hbFile)}, JSON.stringify({ paneId: "%42", sessionFile: "/tmp/a.jsonl", cwd: ${JSON.stringify(root)}, pid: process.pid, owner: "%42", busy: false })); writeFileSync(${JSON.stringify(readyFile)}, String(process.pid)); setInterval(() => {}, 1000);`
+					: `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(hbFile)}, JSON.stringify({ paneId: "%42", sessionFile: "/tmp/a.jsonl", cwd: ${JSON.stringify(root)}, pid: process.pid, owner: "%42", busy: false })); process.exit(0);`;
+
+			const proc = spawn(process.execPath, [runnerPath, process.execPath, "-e", childScript], {
+				env: {
+					...process.env,
+					PI_CODING_AGENT_DIR: root,
+					PI_MUX_AGENT_DIR: root,
+					TMUX_PANE: "%42",
+					PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				},
+				stdio: "ignore",
+			});
+
+			if (mode === "sighup") {
+				const deadline = Date.now() + 3000;
+				while (!existsSync(readyFile) && Date.now() < deadline) {
+					await new Promise((r) => setTimeout(r, 20));
+				}
+				assert.equal(existsSync(readyFile), true);
+				proc.kill("SIGHUP");
+			}
+
+			await new Promise((resolve) => proc.on("exit", resolve));
+			assert.equal(existsSync(hbFile), false);
+			const swapSeqPath = join(root, "mux", "swap-seq");
+			assert.equal(existsSync(swapSeqPath), true);
+			assert.match(readFileSync(swapSeqPath, "utf8").trim(), /^\d+$/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	};
+
+	await runCase("sighup");
+	await runCase("pool-exit");
+});
+
+test("session-mux trailing tmux refresh latch reruns overlapping refresh to pick up latest pane", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-refresh-latch-"));
+	const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const origTmux = process.env.TMUX;
+	const origPane = process.env.TMUX_PANE;
+	const origPath = process.env.PATH;
+	try {
+		const binDir = join(root, "bin");
+		const hbDir = join(root, "mux", "heartbeats");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(hbDir, { recursive: true });
+		const f1 = join(root, "s1.jsonl");
+		const f2 = join(root, "s2.jsonl");
+		const f3 = join(root, "s3.jsonl");
+		for (const f of [f1, f2, f3]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd: root })}\n`);
+		}
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%1"),
+			JSON.stringify({
+				paneId: "%1",
+				sessionFile: f1,
+				cwd: root,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "One",
+			}),
+		);
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%2"),
+			JSON.stringify({
+				paneId: "%2",
+				sessionFile: f2,
+				cwd: root,
+				pid: process.pid,
+				owner: "%2",
+				busy: false,
+				label: "Two",
+			}),
+		);
+		const counterFile = join(root, "list-all-count");
+		const logFile = join(root, "tmux.log");
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(
+			fakeTmux,
+			`#!/usr/bin/env bash
+echo "$*" >> ${JSON.stringify(logFile)}
+if [[ "$*" == *"display-message"* ]]; then
+  printf "main\\t1\\t1\\t1\\n"
+  exit 0
+fi
+if [[ "$*" == *"list-panes -a"* ]]; then
+  c=0
+  [[ -f ${JSON.stringify(counterFile)} ]] && c=$(cat ${JSON.stringify(counterFile)})
+  c=$((c + 1))
+  echo "$c" > ${JSON.stringify(counterFile)}
+  sleep 0.12
+  if [[ "$c" -eq 1 ]]; then
+    printf "%%1\\n%%2\\n"
+  else
+    printf "%%1\\n%%2\\n%%3\\n"
+  fi
+  exit 0
+fi
+if [[ "$*" == *"list-panes -s"* ]]; then
+  sleep 0.12
+  printf "%%2\\n"
+  exit 0
+fi
+exit 0
+`,
+		);
+		chmodSync(fakeTmux, 0o755);
+
+		process.env.PI_CODING_AGENT_DIR = root;
+		process.env.TMUX = "/tmp/fake,1,0";
+		process.env.TMUX_PANE = "%1";
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+
+		const handlers = new Map();
+		const mockTui = new TuiAltScreen(
+			{
+				columns: 100,
+				rows: 24,
+				kittyProtocolActive: false,
+				start() {},
+				stop() {},
+				async drainInput() {},
+				write() {},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const centerDoc = new Container();
+		centerDoc.addChild(new Text("CENTER", 0, 0));
+		mockTui.setLayoutRoot(centerDoc);
+		mockTui.start();
+		setActiveTui(mockTui);
+		let termHandler = null;
+		const pi = {
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand() {},
+			registerShortcut() {},
+			events: { on: () => () => {}, emit: () => {} },
+			sendUserMessage() {},
+			setSessionName() {},
+		};
+		sessionMuxExtension(pi);
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: root,
+			isIdle: () => true,
+			sessionManager: {
+				getSessionFile: () => f1,
+				getSessionName: () => "One",
+				getBranch: () => [],
+				getHeader: () => ({ type: "session", id: "s1", cwd: root }),
+				getSessionDir: () => root,
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				setStatus() {},
+				notify() {},
+				onTerminalInput(fn) {
+					termHandler = fn;
+					return () => {
+						termHandler = null;
+					};
+				},
+			},
+		};
+		handlers.get("session_start")(undefined, ctx);
+		await new Promise((r) => setTimeout(r, 40));
+
+		// Trigger first refresh via focus-in while fake tmux sleeps 120 ms, then add %3 and trigger second overlapping refresh.
+		assert.equal(typeof termHandler, "function");
+		termHandler("\x1b[I");
+		await new Promise((r) => setTimeout(r, 30));
+		writeFileSync(
+			heartbeatFilePath(hbDir, "%3"),
+			JSON.stringify({
+				paneId: "%3",
+				sessionFile: f3,
+				cwd: root,
+				pid: process.pid,
+				owner: "%3",
+				busy: false,
+				label: "Three",
+			}),
+		);
+		termHandler("\x1b[I");
+
+		const deadline = Date.now() + 2000;
+		while (Date.now() < deadline) {
+			const count = existsSync(counterFile) ? Number.parseInt(readFileSync(counterFile, "utf8").trim(), 10) : 0;
+			if (count >= 2) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		const finalCount = existsSync(counterFile) ? Number.parseInt(readFileSync(counterFile, "utf8").trim(), 10) : 0;
+		assert.ok(finalCount >= 2, `expected trailing tmux refresh to run >= 2 times, got ${finalCount}`);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.match(stripAnsi(mockTui.render(100).join("\n")), /Three/);
+		handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
+		mockTui.stop();
+	} finally {
+		setActiveTui(null);
+		if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+		if (origTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = origTmux;
+		if (origPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = origPane;
+		if (origPath === undefined) delete process.env.PATH;
+		else process.env.PATH = origPath;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar renders flush-left spaced cards with wrapped titles, dedicated info rows, and card gaps", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-density-"));
+	try {
+		const repo = initTempGitRepo(root, "demo", "main");
+		const f1 = join(repo, "s1.jsonl");
+		const f2 = join(repo, "s2.jsonl");
+		const f3 = join(repo, "s3.jsonl");
+		for (const f of [f1, f2, f3]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd: repo })}\n`);
+		}
+		const cache = {
+			getBatch: async () => ({
+				[f1]: {
+					cid: "11111111-1111-4111-8111-111111111111",
+					status: "done",
+					goal: "Hidden goal",
+					steps: [],
+					stepsFromPrevTurn: false,
+					doneCount: 0,
+					totalCount: 0,
+					activeStepText: "",
+					pill: "",
+					outcomeKind: "needs_input",
+					outcomeLabel: "needs input",
+					outcomeSummary: "Hidden question snippet",
+					topicsSummary: "",
+					editedCount: 1,
+					diagErrors: 0,
+				},
+				[f2]: {
+					cid: "22222222-2222-4222-8222-222222222222",
+					status: "done",
+					goal: "Hidden idle goal",
+					steps: [],
+					stepsFromPrevTurn: false,
+					doneCount: 0,
+					totalCount: 0,
+					activeStepText: "",
+					pill: "",
+					outcomeKind: "clear",
+					outcomeLabel: "clear",
+					outcomeSummary: "Hidden done summary",
+					topicsSummary: "",
+					editedCount: 3,
+					diagErrors: 0,
+				},
+				[f3]: {
+					cid: "33333333-3333-4333-8333-333333333333",
+					status: "working",
+					goal: "Fix heartbeat timer",
+					steps: [],
+					stepsFromPrevTurn: false,
+					doneCount: 1,
+					totalCount: 3,
+					activeStepText: "Add debounce guard",
+					pill: "1/3",
+					outcomeKind: "",
+					outcomeLabel: "",
+					outcomeSummary: "",
+					topicsSummary: "",
+					editedCount: 2,
+					diagErrors: 1,
+				},
+			}),
+			clear() {},
+			dispose() {},
+		};
+		const liveRows = [
+			{
+				paneId: "%1",
+				sessionFile: f1,
+				cwd: repo,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "Refactor opened sessions sidebar to clean spaced cards",
+			},
+			{
+				paneId: "%2",
+				sessionFile: f2,
+				cwd: repo,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "Audit OAuth refresh token rotation across mobile clients",
+			},
+			{
+				paneId: "%3",
+				sessionFile: f3,
+				cwd: repo,
+				pid: process.pid,
+				owner: "%1",
+				busy: true,
+				label: "Heartbeat settle timer fix across panes",
+			},
+		];
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 36),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live: liveRows, poolPanes: new Set(["%2", "%3"]) }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await new Promise((r) => setTimeout(r, 30));
+
+		// At 36 rows: folder + numbers sit flush at column 0, wrapped titles occupy up to 2 lines, info row sits below, and blank spacers separate cards.
+		const lines36 = sidebar.render(34);
+		assert.equal(lines36.length, 36);
+		for (const l of lines36) assert.equal(visibleWidth(l), 34);
+		const plain36 = lines36.map(stripAnsi);
+		assert.match(plain36[2], /^demo\s+│$/);
+
+		const idx1 = plain36.findIndex((l) => l.includes("Refactor opened sessions"));
+		assert.equal(idx1, 3);
+		assert.match(plain36[idx1], /^1\s+Refactor opened sessions\s{2,}× │$/);
+		assert.doesNotMatch(plain36[idx1], /…/);
+		assert.match(plain36[idx1 + 1], /^ {2}sidebar to clean spaced cards\s+│$/);
+		assert.match(plain36[idx1 + 2], /^\s+\? need input │$/);
+		assert.doesNotMatch(plain36[idx1 + 2], /Hidden/);
+		assert.match(plain36[idx1 + 3], /^\s+│$/);
+
+		const idx2 = plain36.findIndex((l) => l.includes("Audit OAuth refresh token"));
+		assert.equal(idx2, idx1 + 4);
+		assert.match(plain36[idx2], /^2\s+Audit OAuth refresh token\s{2,}× │$/);
+		assert.match(plain36[idx2 + 1], /^ {2}rotation across mobile/);
+		assert.doesNotMatch(plain36.slice(idx2, idx2 + 2).join("\n"), /Ready|Active session|finished|—|⎇|Hidden/);
+		assert.match(plain36[idx2 + 2], /^\s+│$/);
+
+		const idx3 = plain36.findIndex((l) => l.includes("Heartbeat settle timer"));
+		assert.equal(idx3, idx2 + 3);
+		assert.match(plain36[idx3], /^3\s+Heartbeat settle timer fix\s{2,}× │$/);
+		assert.match(plain36[idx3 + 1], /^ {2}across panes\s+│$/);
+		assert.match(plain36[idx3 + 2], /^ {2}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
+
+		// Pressing z while focused leaves layout unchanged.
+		sidebar.setFocused(true);
+		const focusedBeforeZ = sidebar.render(34).map(stripAnsi);
+		sidebar.handleInput("z");
+		assert.deepEqual(sidebar.render(34).map(stripAnsi), focusedBeforeZ);
+
+		// Shorter 24-row terminal uses the same flush-left spaced layout.
+		const shortSidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 24),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live: liveRows, poolPanes: new Set(["%2", "%3"]) }),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await new Promise((r) => setTimeout(r, 30));
+		const lines24 = shortSidebar.render(34);
+		assert.equal(lines24.length, 24);
+		for (const l of lines24) assert.equal(visibleWidth(l), 34);
+		const plain24 = lines24.map(stripAnsi);
+		const sIdx3 = plain24.findIndex((l) => l.includes("Heartbeat settle timer"));
+		assert.ok(sIdx3 >= 0);
+		assert.match(plain24[sIdx3 + 1], /^ {2}across panes\s+│$/);
+		assert.match(plain24[sIdx3 + 2], /^ {2}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
+
+		shortSidebar.dispose();
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar collapses linked worktrees under one repo header and omits worktree and branch labels", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-wt-collapse-"));
+	try {
+		const repo = initTempGitRepo(root, "app", "main");
+		const wtAuth = join(repo, ".worktrees", "feat-auth");
+		const wtPoll = join(repo, ".worktrees", "fix-poll");
+		gitRun(repo, "worktree", "add", "-b", "feat/auth", wtAuth, "main");
+		gitRun(repo, "worktree", "add", "-b", "fix/poll", wtPoll, "main");
+
+		const fMain = join(repo, "m.jsonl");
+		const fAuth = join(wtAuth, "a.jsonl");
+		const fPoll = join(wtPoll, "p.jsonl");
+		for (const [f, cwd] of [
+			[fMain, repo],
+			[fAuth, wtAuth],
+			[fPoll, wtPoll],
+		]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd })}\n`);
+		}
+
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 36),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: fMain,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: fMain,
+						cwd: repo,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Primary",
+					},
+					{
+						paneId: "%2",
+						sessionFile: fAuth,
+						cwd: wtAuth,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Auth",
+					},
+					{
+						paneId: "%3",
+						sessionFile: fPoll,
+						cwd: wtPoll,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Poll",
+					},
+				],
+				poolPanes: new Set(["%2", "%3"]),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		const plain = sidebar.render(34).map(stripAnsi);
+		const joined = plain.join("\n");
+		const headerMatches = plain.filter((l) => /^app\s+│$/.test(l));
+		assert.equal(headerMatches.length, 1);
+		assert.equal(joined.includes("⎇"), false);
+		assert.doesNotMatch(joined, /feat-auth|fix-poll|feat\/auth|fix\/poll|\bmain\b/);
+
+		// buildGroupedOrder preserves exported per-worktree labels for Alt+J/Alt+K callers
+		const grouped = buildGroupedOrder(sidebar.items, root);
+		assert.deepEqual(
+			grouped.groups.map((g) => g.label),
+			["app", "app ⎇ feat-auth", "app ⎇ fix-poll"],
+		);
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, active step, finished states, and diag errors via brain-worker without ctx/model/mode badges", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-outcomes-"));
+	const home = join(root, "home");
+	const appData = join(home, ".gemini", "antigravity-cli");
+	const diagPending = join(home, ".agents", "diagnostics", "pending");
+	const dir = join(home, "proj");
+	mkdirSync(diagPending, { recursive: true });
+	mkdirSync(dir, { recursive: true });
+	try {
+		const cids = {
+			ask0: "a1111111-1111-4111-8111-111111111111",
+			blocked: "b2222222-2222-4222-8222-222222222222",
+			unverified: "c3333333-3333-4333-8333-333333333333",
+			working: "d4444444-4444-4444-8444-444444444444",
+			unread: "e5555555-5555-4555-8555-555555555555",
+			viewed: "f6666666-6666-4666-8666-666666666666",
+		};
+		const writeBrain = (cid, rows, outcome = null) => {
+			const b = join(appData, "brain", cid);
+			mkdirSync(join(b, ".system_generated", "logs"), { recursive: true });
+			mkdirSync(join(b, ".system_generated", "margin"), { recursive: true });
+			writeFileSync(
+				join(b, ".system_generated", "logs", "transcript.jsonl"),
+				`${rows.map((r) => JSON.stringify(r)).join("\n")}\n`,
+			);
+			if (outcome) {
+				writeFileSync(join(b, ".system_generated", "margin", "outcome.json"), JSON.stringify(outcome));
+			}
+		};
+
+		// 0-step completed turn ending with a question -> ? need input
+		writeBrain(cids.ask0, [
+			{
+				step_index: 1,
+				type: "USER_INPUT",
+				source: "USER_EXPLICIT",
+				content:
+					"Audit token expiry\n`Model Selection` changed setting `Model Selection` from None to Gemini 4 Carbon (High).",
+			},
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				input_tokens: 42000,
+				output_tokens: 100,
+				tool_calls: [],
+				content: "Should expired refresh tokens force sign-out?",
+			},
+		]);
+
+		// Blocked turn with failing check + diagnostic error
+		writeBrain(
+			cids.blocked,
+			[
+				{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Run tests" },
+				{
+					step_index: 2,
+					type: "PLANNER_RESPONSE",
+					status: "ERROR",
+					tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }],
+				},
+				{
+					step_index: 3,
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					tool_calls: [],
+					content: "Tests failed on assertion mismatch.",
+				},
+			],
+			{ userStep: 1, finalStep: 3, kind: "blocked", label: "blocked", summary: "Fix failing unit test" },
+		);
+		writeFileSync(
+			join(diagPending, `${cids.blocked}.json`),
+			JSON.stringify({ active_unfixed: [{ file: "auth.ts", checker: "tsc", summary: "Type error" }] }),
+		);
+
+		// Unverified edit turn
+		writeBrain(cids.unverified, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Patch config" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [{ name: "edit_file", args: { Path: "/tmp/cfg.ts" } }],
+			},
+			{
+				step_index: 3,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [],
+				content: "Updated config file.",
+			},
+		]);
+
+		// Active working turn with 3/4 steps and live step
+		writeBrain(cids.working, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Refactor sidebar" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [
+					{
+						name: "update_steps",
+						args: {
+							steps: [
+								{ title: "Scout files", status: "done" },
+								{ title: "Update worker", status: "done" },
+								{ title: "Build cards", status: "done" },
+								{ title: "Write sidebar tests", status: "in_progress" },
+							],
+						},
+					},
+				],
+			},
+		]);
+
+		// Unread finished & already viewed finished turns
+		for (const cid of [cids.unread, cids.viewed]) {
+			writeBrain(cid, [
+				{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Ship fix" },
+				{
+					step_index: 2,
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					tool_calls: [],
+					content: "All checks passed.",
+				},
+			]);
+		}
+
+		const makeSess = (name, cid) => {
+			const p = join(root, name);
+			writeFileSync(
+				p,
+				`${[
+					JSON.stringify({ type: "session", version: 3, id: name, cwd: dir }),
+					JSON.stringify({
+						type: "message",
+						message: { role: "assistant", provider: "antigravity", responseId: `${cid}/1.1`, stopReason: "stop" },
+					}),
+				].join("\n")}\n`,
+			);
+			return p;
+		};
+		const fAsk0 = makeSess("ask0.jsonl", cids.ask0);
+		const fBlocked = makeSess("blocked.jsonl", cids.blocked);
+		const fUnv = makeSess("unverified.jsonl", cids.unverified);
+		const fWork = makeSess("working.jsonl", cids.working);
+		const fUnread = makeSess("unread.jsonl", cids.unread);
+		const fViewed = makeSess("viewed.jsonl", cids.viewed);
+
+		const cache = new SessionProgressCache();
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 36),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fAsk0,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: fAsk0,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Token Audit",
+					},
+					{
+						paneId: "%2",
+						sessionFile: fBlocked,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Test Run",
+					},
+					{
+						paneId: "%3",
+						sessionFile: fUnv,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Config Patch",
+					},
+					{
+						paneId: "%4",
+						sessionFile: fWork,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: true,
+						label: "Sidebar Card",
+					},
+					{
+						paneId: "%5",
+						sessionFile: fUnread,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						unreadDone: true,
+						label: "Unread Fix",
+					},
+					{
+						paneId: "%6",
+						sessionFile: fViewed,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Viewed Fix",
+					},
+				],
+				poolPanes: new Set(["%2", "%3", "%4", "%5", "%6"]),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [appData],
+			homeDir: home,
+			disableTimers: true,
+		});
+
+		await new Promise((r) => setTimeout(r, 120));
+		sidebar.refresh();
+		await new Promise((r) => setTimeout(r, 80));
+
+		const plain = sidebar.render(38).map(stripAnsi);
+		const joined = plain.join("\n");
+		const card = (label) => {
+			const i = plain.findIndex((l) => l.includes(label));
+			assert.ok(i >= 0, `missing card ${label}`);
+			return plain.slice(i, i + 2).join("\n");
+		};
+
+		assert.match(card("Token Audit"), /\? need input/);
+		assert.doesNotMatch(card("Token Audit"), /Should expired/);
+		assert.match(card("Test Run"), /diag ✗1/);
+		assert.match(card("Test Run"), /✗ blocked/);
+		assert.doesNotMatch(card("Test Run"), /Fix failing unit test/);
+		assert.match(card("Config Patch"), /! unverified/);
+		assert.match(card("Sidebar Card"), /▸ Write sidebar tests/);
+		assert.match(card("Sidebar Card"), /3\/4 ⠋/);
+		assert.match(card("Unread Fix"), /✓ finished/);
+		assert.doesNotMatch(card("Viewed Fix"), /finished|Ready|Active session|—/);
+
+		// Ensure forbidden metadata never renders on sidebar cards
+		assert.doesNotMatch(joined, /\bctx\b|%|\[plan\]|Carbon|Neon|Hydrogen|⎇/i);
+
+		sidebar.dispose();
+		cache.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar keeps selected multi-line card unclipped while scrolling and restricts close clicks to Line 1", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-scroll-mouse-"));
+	try {
+		const dir = join(root, "proj");
+		mkdirSync(dir, { recursive: true });
+		const files = [1, 2, 3, 4].map((n) => {
+			const p = join(dir, `s${n}.jsonl`);
+			writeFileSync(p, `${JSON.stringify({ type: "session", version: 3, id: `s${n}`, cwd: dir })}\n`);
+			return p;
+		});
+		const switched = [];
+		const closed = [];
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 11), // listBudget = 7; total = 1 dir + (1+1) + (3+1) + (1+1) + 1 = 10
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: files[0],
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: files.map((f, i) => ({
+					paneId: `%${i + 1}`,
+					sessionFile: f,
+					cwd: dir,
+					pid: process.pid,
+					owner: "%1",
+					busy: false,
+					unreadDone: i === 1,
+					label: i === 1 ? "Chat 2 wrapped long title here" : `Chat ${i + 1}`,
+				})),
+				poolPanes: new Set(["%2", "%3", "%4"]),
+			}),
+			onSwitch: (it) => switched.push(it.sessionFile),
+			onClose: async (it) => {
+				closed.push(it.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		// Width 30 -> innerW = 28 -> × sits at col 27 (closeColStart=26, closeColEnd=27).
+		const rendered = sidebar.render(30);
+		const chat2Idx = rendered.findIndex((l) => stripAnsi(l).includes("Chat 2"));
+		assert.ok(chat2Idx >= 3);
+
+		// Clicking spacer row above Chat 2 is ignored
+		assert.deepEqual(sidebar.handleMouse({ type: "press", button: "left", x: 5, y: chat2Idx - 1 }), {
+			handled: true,
+			render: false,
+		});
+		assert.deepEqual(closed, []);
+		assert.deepEqual(switched, []);
+
+		// Clicking far-right × column (x=27) on Line 2 (wrapped title) and Line 3 (status row) switches instead of closing
+		sidebar.handleMouse({ type: "press", button: "left", x: 27, y: chat2Idx + 1 });
+		await new Promise((r) => setTimeout(r, 15));
+		assert.deepEqual(closed, []);
+		assert.deepEqual(switched, [files[1]]);
+
+		sidebar.handleMouse({ type: "press", button: "left", x: 27, y: chat2Idx + 2 });
+		await new Promise((r) => setTimeout(r, 15));
+		assert.deepEqual(closed, []);
+		assert.deepEqual(switched, [files[1], files[1]]);
+
+		// Clicking far-right × on Line 1 closes Chat 2
+		sidebar.handleMouse({ type: "press", button: "left", x: 27, y: chat2Idx });
+		await new Promise((r) => setTimeout(r, 15));
+		assert.deepEqual(closed, [files[1]]);
+
+		// Scrolling G / g keeps the selected card unclipped
+		sidebar.setFocused(true);
+		sidebar.handleInput("G");
+		const bottomLines = sidebar.render(30).map(stripAnsi);
+		const lastIdx = bottomLines.findIndex((l) => l.includes("Chat 4"));
+		assert.ok(lastIdx >= 2 && lastIdx <= bottomLines.length - 3);
+		sidebar.handleInput("g");
+		const topLines = sidebar.render(30).map(stripAnsi);
+		const firstIdx = topLines.findIndex((l) => l.includes("Chat 1"));
+		assert.ok(firstIdx >= 2 && firstIdx <= topLines.length - 3);
+
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("OpenedSessionsSidebar sanitizes multiline titles and active steps, skips stale prev-turn active step, and keeps tight 3-line cards unclipped", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sb-review-fixes-"));
+	try {
+		const repo = initTempGitRepo(root, "proj", "main");
+		const f1 = join(repo, "s1.jsonl");
+		const f2 = join(repo, "s2.jsonl");
+		writeFileSync(f1, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: repo })}\n`);
+		writeFileSync(f2, `${JSON.stringify({ type: "session", version: 3, id: "s2", cwd: repo })}\n`);
+		const cache = {
+			getBatch: async () => ({
+				[f1]: {
+					cid: "11111111-1111-4111-8111-111111111111",
+					status: "done",
+					goal: "Line one\nLine two\twith control",
+					steps: [],
+					stepsFromPrevTurn: true,
+					doneCount: 0,
+					totalCount: 1,
+					activeStepText: "Old interrupted step",
+					pill: "",
+					outcomeKind: "needs_input",
+					outcomeLabel: "needs input",
+					outcomeSummary: "Finished cleanly",
+					topicsSummary: "",
+					editedCount: 0,
+					diagErrors: 0,
+				},
+				[f2]: {
+					cid: "22222222-2222-4222-8222-222222222222",
+					status: "working",
+					goal: "",
+					steps: [],
+					stepsFromPrevTurn: false,
+					doneCount: 1,
+					totalCount: 2,
+					activeStepText: "Step one\nStep two\tnow",
+					pill: "1/2",
+					outcomeKind: "",
+					outcomeLabel: "",
+					outcomeSummary: "",
+					topicsSummary: "",
+					editedCount: 0,
+					diagErrors: 0,
+				},
+			}),
+			clear() {},
+			dispose() {},
+		};
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 8), // render() clamps totalHeight to >= 8; listBudget = 4 (normal), 3 (confirm)
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: f1,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: f1,
+						cwd: repo,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "Title line one\nTitle line two\twith control",
+					},
+					{
+						paneId: "%2",
+						sessionFile: f2,
+						cwd: repo,
+						pid: process.pid,
+						owner: "%1",
+						busy: true,
+						label: "Active job",
+					},
+				],
+				poolPanes: new Set(["%2"]),
+			}),
+			onSwitch: () => {},
+			onClose: async () => ({ ok: true }),
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		await new Promise((r) => setTimeout(r, 30));
+
+		const lines = sidebar.render(36);
+		assert.equal(lines.length, 8);
+		for (const l of lines) assert.equal(visibleWidth(l), 36);
+		const plain = lines.map(stripAnsi);
+		const cardIdx = plain.findIndex((l) => l.includes("Title line one"));
+		assert.ok(cardIdx >= 0);
+		assert.match(plain[cardIdx], /Title line one Title line two/);
+		assert.match(plain[cardIdx + 1], /^ {2}with control\s+│$/);
+		assert.match(plain[cardIdx + 2], /\? need input │$/);
+		assert.doesNotMatch(plain.join("\n"), /Old interrupted step|Finished cleanly|Line one/);
+
+		// Tight viewport (confirm takes 2 footer lines at rows=8 -> listBudget=3) keeps all 3 card lines unclipped
+		sidebar.setFocused(true);
+		sidebar.handleInput("d");
+		const confirmLines = sidebar.render(36).map(stripAnsi);
+		assert.equal(confirmLines.length, 8);
+		const confirmCardIdx = confirmLines.findIndex((l) => l.includes("Title line one"));
+		assert.equal(confirmCardIdx, 2);
+		assert.match(confirmLines[confirmCardIdx + 1], /^ {2}with control\s+│$/);
+		assert.match(confirmLines[confirmCardIdx + 2], /\? need input │$/);
+		sidebar.handleInput("n");
+
+		// Busy active step sanitizes embedded newlines and tabs into single spaces with >= 2 spaces before badge
+		sidebar.handleInput("j");
+		const busyLines = sidebar.render(36).map(stripAnsi);
+		assert.equal(busyLines.length, 8);
+		const busyIdx = busyLines.findIndex((l) => l.includes("Active job"));
+		assert.ok(busyIdx >= 2);
+		assert.match(busyLines[busyIdx + 1], /▸ Step one Step two now\s{2,}1\/2 ⠋ │$/);
+
+		// clearSidebarGitCache refreshes buildGroupedOrder metadata without leaking branches onto sidebar cards
+		gitRun(repo, "checkout", "-b", "feat/renamed");
+		clearSidebarGitCache();
+		assert.equal(buildGroupedOrder(sidebar.items, root).groups[0]?.branch, "feat/renamed");
+		assert.doesNotMatch(sidebar.render(36).map(stripAnsi).join("\n"), /feat\/renamed|⎇/);
+
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+function createReloadMuxInstance({ reloadInstanceId, cwd, sessionFile, hasUI = true, mode = "tui" }) {
+	let handlers = new Map();
+	let commands = new Map();
+	let shortcuts = new Map();
+	const busListeners = new Map();
+	const sentCommands = [];
+	let reloadCount = 0;
+	let skipNextReload = false;
+	let idle = true;
+	let branch = [
+		{ type: "message", message: { role: "user", content: "hi" } },
+		{ type: "message", message: { role: "assistant", stopReason: "stop", content: [] } },
+	];
+
+	const emit = (channel, data) => {
+		for (const fn of busListeners.get(channel) ?? []) fn(data);
+	};
+
+	const pi = {
+		events: {
+			on(channel, fn) {
+				if (!busListeners.has(channel)) busListeners.set(channel, new Set());
+				busListeners.get(channel).add(fn);
+				return () => busListeners.get(channel)?.delete(fn);
+			},
+			emit,
+		},
+		on(name, fn) {
+			if (!handlers.has(name)) handlers.set(name, []);
+			handlers.get(name).push(fn);
+		},
+		registerCommand(name, def) {
+			commands.set(name, def);
+		},
+		registerShortcut(key, def) {
+			shortcuts.set(key, def.handler);
+		},
+		setSessionName() {},
+		sendUserMessage(content, options) {
+			const text = typeof content === "string" ? content : "";
+			sentCommands.push({ text, options });
+			if (options?.expandPromptTemplates && text.startsWith("/")) {
+				const space = text.indexOf(" ");
+				const cmdName = space === -1 ? text.slice(1) : text.slice(1, space);
+				const cmdArgs = space === -1 ? "" : text.slice(space + 1);
+				const cmd = commands.get(cmdName);
+				if (cmd) {
+					void cmd.handler(cmdArgs, ctx);
+				}
+			}
+		},
+	};
+
+	const mount = () => {
+		handlers = new Map();
+		commands = new Map();
+		shortcuts = new Map();
+		sessionMuxExtension(pi, { reloadInstanceId });
+	};
+
+	const trigger = async (eventName, payload = {}) => {
+		for (const fn of handlers.get(eventName) ?? []) {
+			await fn(payload, ctx);
+		}
+	};
+
+	const ctx = {
+		mode,
+		hasUI,
+		cwd,
+		isIdle: () => idle,
+		abort() {},
+		shutdown() {},
+		sessionManager: {
+			getSessionFile: () => sessionFile,
+			getSessionDir: () => join(cwd, "sessions"),
+			getSessionName: () => undefined,
+			getBranch: () => branch,
+			getHeader: () => undefined,
+		},
+		ui: {
+			theme: { appearance: "dark", fg: (_c, t) => t },
+			notify() {},
+			setStatus() {},
+			setEditorText() {},
+			onTerminalInput: () => () => {},
+		},
+		async reload() {
+			if (skipNextReload) {
+				skipNextReload = false;
+				return;
+			}
+			reloadCount += 1;
+			await trigger("session_shutdown", { reason: "reload" });
+			mount();
+			await trigger("session_start", { reason: "reload" });
+		},
+	};
+
+	mount();
+	return {
+		ctx,
+		emit,
+		sentCommands,
+		getReloadCount: () => reloadCount,
+		setIdle(next) {
+			idle = next;
+		},
+		setSkipNextReload(next) {
+			skipNextReload = next;
+		},
+		setBranch(next) {
+			branch = next;
+		},
+		trigger,
+		async start(reason = "startup") {
+			await trigger("session_start", { reason });
+		},
+		async shutdown(reason = "quit") {
+			await trigger("session_shutdown", { reason });
+		},
+		async reloadLocally() {
+			await ctx.reload();
+		},
+	};
+}
+
+test("global /reload broadcasts once without ping-pong, ignores stale token on fresh boot, defers while busy or gemini-web:busy, and preserves unreadDone", async () => {
+	clearSessionMuxReloadGuards();
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const cwd = join(root, "repo");
+		mkdirSync(cwd, { recursive: true });
+		const fA = join(root, "a.jsonl");
+		const fB = join(root, "b.jsonl");
+		const fC = join(root, "c.jsonl");
+		for (const f of [fA, fB, fC]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd })}\n`);
+		}
+
+		// 1. Two live panes share agentDir: reloading A reloads B exactly once without ping-pong.
+		const a = createReloadMuxInstance({ reloadInstanceId: "pane-a", cwd, sessionFile: fA });
+		const b = createReloadMuxInstance({ reloadInstanceId: "pane-b", cwd, sessionFile: fB });
+		let c;
+		try {
+			await a.start();
+			await b.start();
+
+			await a.reloadLocally();
+			const tokenAfterA = readReloadSeq(agentDir);
+			assert.ok(tokenAfterA);
+			assert.equal(a.getReloadCount(), 1);
+
+			await waitForCondition(() => b.getReloadCount() === 1, 2500, "pane B did not reload once after pane A reload");
+			await new Promise((resolve) => setTimeout(resolve, 260));
+			assert.equal(readReloadSeq(agentDir), tokenAfterA);
+			assert.equal(a.getReloadCount(), 1);
+			assert.equal(b.getReloadCount(), 1);
+			assert.equal(b.sentCommands.filter((m) => m.text === "/sessions --reload-local").length, 1);
+
+			// 2. Newly spawned pane records existing reload-seq as baseline and does not reload.
+			c = createReloadMuxInstance({ reloadInstanceId: "pane-c", cwd, sessionFile: fC });
+			await c.start();
+			await new Promise((resolve) => setTimeout(resolve, 220));
+			assert.equal(c.getReloadCount(), 0);
+			assert.equal(c.sentCommands.length, 0);
+
+			// 3. Streaming turn deferral: agent_start -> A reloads -> agent_end stays deferred -> agent_settled reloads once.
+			b.setIdle(false);
+			await b.trigger("agent_start", {});
+			await a.reloadLocally();
+			await new Promise((resolve) => setTimeout(resolve, 220));
+			assert.equal(b.getReloadCount(), 1);
+			await b.trigger("agent_end", {});
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			assert.equal(b.getReloadCount(), 1);
+			b.setIdle(true);
+			await b.trigger("agent_settled", { aborted: false });
+			await waitForCondition(() => b.getReloadCount() === 2, 2500, "pane B did not reload after agent_settled");
+			assert.equal(a.getReloadCount(), 2);
+
+			// 4. gemini-web:busy deferral outlives agent_settled until { busy: false, settled: true }.
+			b.emit("gemini-web:busy", { busy: true });
+			await a.reloadLocally();
+			await new Promise((resolve) => setTimeout(resolve, 220));
+			assert.equal(b.getReloadCount(), 2);
+			await b.trigger("agent_settled", { aborted: false });
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			assert.equal(b.getReloadCount(), 2);
+			b.emit("gemini-web:busy", { busy: false, settled: true });
+			await waitForCondition(
+				() => b.getReloadCount() === 3,
+				2500,
+				"pane B did not reload after gemini-web:busy settled",
+			);
+
+			// 4b. Early no-op ctx.reload() (e.g., racing isStreaming/isCompacting) restores token & clears suppress flag;
+			//     subsequent session_compact triggers the deferred reload cleanly.
+			b.setSkipNextReload(true);
+			await a.reloadLocally();
+			await waitForCondition(
+				() => b.sentCommands.filter((m) => m.text === "/sessions --reload-local").length === 4,
+				2500,
+				"pane B did not attempt reload after early no-op setup",
+			);
+			assert.equal(b.getReloadCount(), 3);
+			b.setIdle(false);
+			await b.trigger("session_compact", {});
+			assert.equal(b.getReloadCount(), 3);
+			b.setIdle(true);
+			await b.trigger("session_compact", {});
+			await waitForCondition(() => b.getReloadCount() === 4, 2500, "pane B did not retry reload on session_compact");
+
+			// 4c. session_compact_failed also flushes a deferred reload once idle.
+			b.setIdle(false);
+			await a.reloadLocally();
+			await new Promise((resolve) => setTimeout(resolve, 220));
+			assert.equal(b.getReloadCount(), 4);
+			b.setIdle(true);
+			await b.trigger("session_compact_failed", {});
+			await waitForCondition(
+				() => b.getReloadCount() === 5,
+				2500,
+				"pane B did not reload on session_compact_failed",
+			);
+		} finally {
+			await a.shutdown();
+			await b.shutdown();
+			await c?.shutdown();
+		}
+
+		// 5. Unread background pane preserves unreadDone across reload.
+		const binDir = join(root, "fake-bin");
+		mkdirSync(binDir, { recursive: true });
+		const fakeTmux = join(binDir, "tmux");
+		writeFileSync(fakeTmux, "#!/usr/bin/env bash\necho '_pi-mux\t0\t0\t0'\n", "utf8");
+		chmodSync(fakeTmux, 0o755);
+		const origPath = process.env.PATH;
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/fake-tmux,1,0";
+		process.env.TMUX_PANE = "%77";
+		const paneD = createReloadMuxInstance({ reloadInstanceId: "%77", cwd, sessionFile: fC });
+		try {
+			await paneD.start();
+			await paneD.trigger("agent_settled", { aborted: false });
+			const hbPath = heartbeatFilePath(join(agentDir, "mux", "heartbeats"), "%77");
+			await waitForCondition(
+				() => {
+					if (!existsSync(hbPath)) return false;
+					const hb = JSON.parse(readFileSync(hbPath, "utf8"));
+					return hb.unreadDone === true;
+				},
+				2500,
+				"pane D heartbeat did not set unreadDone=true",
+			);
+			await paneD.reloadLocally();
+			const hbAfter = JSON.parse(readFileSync(hbPath, "utf8"));
+			assert.equal(hbAfter.unreadDone, true);
+		} finally {
+			await paneD.shutdown();
+			process.env.PATH = origPath;
+			delete process.env.TMUX;
+			delete process.env.TMUX_PANE;
+			clearSessionMuxReloadGuards();
+		}
+	});
+});
+
+test("external ui-state sidebarHidden=true unfocuses left dock back to editor and pauses sidebar", async () => {
+	clearSessionMuxReloadGuards();
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const cwd = join(root, "proj");
+		mkdirSync(cwd, { recursive: true });
+		const sessionFile = join(cwd, "s1.jsonl");
+		writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd })}\n`);
+
+		const tui = new TuiAltScreen(
+			{
+				columns: 100,
+				rows: 24,
+				kittyProtocolActive: false,
+				start() {},
+				stop() {},
+				async drainInput() {},
+				write() {},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const editor = {
+			focused: false,
+			render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+			invalidate() {},
+			handleInput() {},
+			onExtensionShortcut: () => false,
+		};
+		const centerDoc = new Container();
+		centerDoc.addChild(editor);
+		tui.setLayoutRoot(centerDoc);
+		tui.start();
+		tui.setFocus(editor);
+		setActiveTui(tui);
+
+		const handlers = new Map();
+		const shortcuts = new Map();
+		const pi = {
+			events: { on: () => () => {}, emit() {} },
+			on(name, fn) {
+				if (!handlers.has(name)) handlers.set(name, []);
+				handlers.get(name).push(fn);
+			},
+			registerCommand() {},
+			registerShortcut(key, def) {
+				shortcuts.set(key, def.handler);
+			},
+			setSessionName() {},
+			sendUserMessage() {},
+		};
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd,
+			isIdle: () => true,
+			abort() {},
+			shutdown() {},
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getSessionDir: () => cwd,
+				getSessionName: () => undefined,
+				getBranch: () => [],
+				getHeader: () => undefined,
+			},
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify() {},
+				setStatus() {},
+				setEditorText() {},
+				onTerminalInput: () => () => {},
+			},
+		};
+
+		sessionMuxExtension(pi, { reloadInstanceId: "left-hide-test" });
+		try {
+			for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			tui.renderNow();
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /SESSIONS|alt\+h/i);
+
+			await shortcuts.get("alt+h")(ctx);
+			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
+
+			// External pane hides left sidebar -> target pane unfocuses back to editor and hides dock.
+			writeSidebarUiState({ sidebarHidden: true }, undefined, agentDir);
+			await waitForCondition(
+				() => tui.getFocusedComponent() === editor,
+				2500,
+				"left sidebar did not unfocus back to editor when hidden externally",
+			);
+			tui.renderNow();
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+h"), false);
+		} finally {
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+			setActiveTui(null);
+			tui.stop({ preserveScreen: true });
+			clearSessionMuxReloadGuards();
 		}
 	});
 });

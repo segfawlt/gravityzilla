@@ -99,8 +99,8 @@ function frameModalBox(
 	maxHeight: number,
 	pt: PanelTheme,
 ): string[] {
-	const boxW = Math.max(20, innerWidth - 2);
-	const contentW = Math.max(10, boxW - 4);
+	const boxW = Math.max(8, innerWidth);
+	const contentW = Math.max(4, boxW - 4);
 	const maxBody = Math.max(2, maxHeight - 3);
 
 	const border = (ch: string) => pt.fg("border", ch);
@@ -131,8 +131,8 @@ export function renderTopicsModal(
 	maxHeight: number,
 	pt: PanelTheme,
 ): { lines: string[]; maxScroll: number } {
-	const boxW = Math.max(20, innerWidth - 2);
-	const contentW = Math.max(10, boxW - 4);
+	const boxW = Math.max(8, innerWidth);
+	const contentW = Math.max(4, boxW - 4);
 	const allRows: string[] = [];
 
 	if (topics.length === 0) {
@@ -173,8 +173,8 @@ export function renderUsedModal(
 	pt: PanelTheme,
 ): { lines: string[]; entries: UsedFlatEntry[]; selectedIndex: number; scroll: number } {
 	const entries = buildUsedEntries(category, detail, cwd);
-	const boxW = Math.max(20, innerWidth - 2);
-	const contentW = Math.max(10, boxW - 4);
+	const boxW = Math.max(8, innerWidth);
+	const contentW = Math.max(4, boxW - 4);
 
 	const selectableIndices = entries.map((e, idx) => (e.kind === "item" ? idx : -1)).filter((idx) => idx >= 0);
 

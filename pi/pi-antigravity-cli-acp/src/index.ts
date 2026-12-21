@@ -6,6 +6,7 @@ import { Type } from "typebox";
 
 import { Antigravity, selected } from "./antigravity.ts";
 import { registerAgyCommand } from "./command.ts";
+import { createCompactForwarder } from "./compact.ts";
 import { registerFlags } from "./flags.ts";
 import { isRecord } from "./guards.ts";
 import { callLine, resultLines } from "./render.ts";
@@ -66,8 +67,15 @@ function registerMirrorTool(pi: ExtensionAPI, link: Antigravity) {
 }
 
 function registerEvents(pi: ExtensionAPI, link: Antigravity) {
-	pi.on("session_start", (_event, ctx) => link.sessionStarted(ctx));
-	pi.on("model_select", (_event, ctx) => link.modelSelected(ctx));
+	const compact = createCompactForwarder(pi, link);
+	pi.on("session_start", (_event, ctx) => {
+		link.sessionStarted(ctx);
+		compact.sync(ctx);
+	});
+	pi.on("model_select", (_event, ctx) => {
+		link.modelSelected(ctx);
+		compact.sync(ctx);
+	});
 	pi.on("agent_start", (_event, ctx) => link.runStarted(ctx));
 	pi.on("agent_end", (_event, ctx) => link.runEnded(ctx));
 	pi.on("session_before_compact", (event, ctx) => {
@@ -76,7 +84,10 @@ function registerEvents(pi: ExtensionAPI, link: Antigravity) {
 			ctx.ui.notify("Antigravity manages its own context, so Pi's compaction is skipped for this model.", "info");
 		return { cancel: true };
 	});
-	pi.on("session_shutdown", () => link.shutdown());
+	pi.on("session_shutdown", () => {
+		compact.reset();
+		link.shutdown();
+	});
 	pi.events.on(ACP_EVENT_SET_MODE, (data) => {
 		if (!isRecord(data)) return;
 		const { mode } = data;

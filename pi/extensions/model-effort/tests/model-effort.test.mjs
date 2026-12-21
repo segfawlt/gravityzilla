@@ -17,10 +17,15 @@ import {
 	persistLastModel,
 	readSavedDefaultModel,
 	readVisibilityConfig,
+	reorderModelsInProvider,
+	reorderProviders,
+	resetModelOrder,
+	resetProviderOrder,
 	resolveProviderMetaMap,
 	setModelsVisibility,
 	setProvidersVisibility,
 	shouldPersistModel,
+	shouldRestoreSavedDefaultModel,
 	snapEffort,
 	sortModelsForDisplay,
 	stepEffort,
@@ -273,6 +278,86 @@ test("shouldPersistModel skips restore and antigravity/default while accepting r
 	assert.equal(shouldPersistModel({ provider: "antigravity", id: "gemini-4-hydrogen" }, "restore"), false);
 	assert.equal(shouldPersistModel({ provider: "antigravity", id: "gemini-4-hydrogen" }, "set"), true);
 	assert.equal(shouldPersistModel({ provider: "antigravity", id: "gemini-pro-orchestrator-neon" }), true);
+});
+
+test("shouldRestoreSavedDefaultModel restores fallback startup models without clobbering active chats or CLI flags", () => {
+	const saved = { provider: "antigravity", modelId: "gemini-pro-orchestrator-neon" };
+	const kimiFallback = { provider: "openrouter", id: "moonshotai/kimi-k2.7-code" };
+	const emptyBranch = [
+		{ type: "model_change", provider: "openrouter", modelId: "moonshotai/kimi-k2.7-code" },
+		{ type: "thinking_level_change", thinkingLevel: "minimal" },
+	];
+
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "startup",
+			currentModel: kimiFallback,
+			saved,
+			branch: emptyBranch,
+			argv: ["node", "pi"],
+		}),
+		true,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "new",
+			currentModel: { provider: "antigravity", id: "default" },
+			saved,
+			branch: [],
+			argv: ["node", "pi"],
+		}),
+		true,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "startup",
+			currentModel: { provider: "antigravity", id: "gemini-pro-orchestrator-neon" },
+			saved,
+			branch: emptyBranch,
+			argv: ["node", "pi"],
+		}),
+		false,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "startup",
+			currentModel: kimiFallback,
+			saved,
+			branch: [{ type: "message", message: { role: "user", content: "hi" } }],
+			argv: ["node", "pi"],
+		}),
+		false,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "startup",
+			currentModel: kimiFallback,
+			saved,
+			branch: emptyBranch,
+			argv: ["node", "pi", "--model", "openrouter/moonshotai/kimi-k2.7-code"],
+		}),
+		false,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "resume",
+			currentModel: kimiFallback,
+			saved,
+			branch: emptyBranch,
+			argv: ["node", "pi"],
+		}),
+		false,
+	);
+	assert.equal(
+		shouldRestoreSavedDefaultModel({
+			reason: "startup",
+			currentModel: kimiFallback,
+			saved: { provider: "antigravity", modelId: "default" },
+			branch: emptyBranch,
+			argv: ["node", "pi"],
+		}),
+		false,
+	);
 });
 
 test("persistLastModel, persistLastEffort, and readSavedDefaultModel preserve unrelated settings keys", async () => {
@@ -724,6 +809,7 @@ test("modelEffortExtension honors configurable keymaps from pi-agy.json hermetic
 		assert.equal(shortcuts.has("alt+,"), true);
 		assert.equal(shortcuts.has("alt+r"), true);
 		assert.equal(shortcuts.has("alt+p"), false);
+		assert.equal(shortcuts.has("alt+n"), false);
 		assert.equal(commands.has("models"), true);
 		assert.equal(commands.has("effort"), true);
 	} finally {
@@ -972,4 +1058,605 @@ test("ModelEffortPicker supports provider headers, Providers tab search, Vim v v
 	picker.handleInput("\t");
 	const emptyModelsPlain = picker.render(84).map(stripAnsi).join("\n");
 	assert.match(emptyModelsPlain, /All providers disabled — press Tab for Providers or H to show all\./);
+});
+
+test("custom modelOrder and providerOrder govern sorting, grouping, cycling, visibility persistence, and reorder edge cases", () => {
+	const mH = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+	const mHe = { provider: "antigravity", id: "gemini-helium", name: "Gemini Helium", reasoning: true };
+	const mN = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true };
+	const mO1 = { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true };
+	const mO2 = { provider: "openai", id: "o3", name: "O3", reasoning: true };
+	const catalog = [mH, mHe, mN, mO1, mO2];
+
+	// Custom modelOrder on openai does NOT promote openai above antigravity or openrouter without providerOrder
+	const openRouterModel = { provider: "openrouter", id: "r1", name: "Router One", reasoning: true };
+	const openaiOrdered = {
+		hiddenProviders: [],
+		hiddenModels: [],
+		shownModels: [],
+		modelOrder: ["openai/o3", "openai/gpt-5"],
+	};
+	const visibleDefaultProviders = getVisibleModels([mH, mHe, mN, openRouterModel, mO1, mO2], openaiOrdered);
+	assert.deepEqual(
+		visibleDefaultProviders.map((m) => `${m.provider}/${m.id}`),
+		[
+			"antigravity/gemini-4-hydrogen",
+			"antigravity/gemini-helium",
+			"antigravity/gemini-4-neon",
+			"openrouter/r1",
+			"openai/o3",
+			"openai/gpt-5",
+		],
+	);
+
+	// Custom providerOrder flips provider blocks and cycleModel follows exact order
+	const withBoth = {
+		...openaiOrdered,
+		providerOrder: ["openai", "antigravity"],
+	};
+	const visibleCustom = getVisibleModels(catalog, withBoth);
+	assert.deepEqual(
+		visibleCustom.map((m) => `${m.provider}/${m.id}`),
+		[
+			"openai/o3",
+			"openai/gpt-5",
+			"antigravity/gemini-4-hydrogen",
+			"antigravity/gemini-helium",
+			"antigravity/gemini-4-neon",
+		],
+	);
+	assert.equal(cycleModel(visibleCustom, mO2, 1)?.model.id, "gpt-5");
+	assert.equal(cycleModel(visibleCustom, mO1, 1)?.model.id, "gemini-4-hydrogen");
+
+	// Visibility toggles preserve modelOrder and providerOrder
+	const dir = mkdtempSync(join(tmpdir(), "model-effort-order-"));
+	try {
+		writeVisibilityConfig(dir, withBoth);
+		assert.deepEqual(readVisibilityConfig(dir).modelOrder, ["openai/o3", "openai/gpt-5"]);
+		assert.deepEqual(readVisibilityConfig(dir).providerOrder, ["openai", "antigravity"]);
+
+		const afterModelToggle = setModelsVisibility(withBoth, [mHe], false);
+		assert.deepEqual(afterModelToggle.modelOrder, ["openai/o3", "openai/gpt-5"]);
+		assert.deepEqual(afterModelToggle.providerOrder, ["openai", "antigravity"]);
+
+		const afterProviderAllow = setProvidersVisibility(afterModelToggle, ["openai"], false, ["antigravity", "openai"]);
+		assert.deepEqual(afterProviderAllow.modelOrder, ["openai/o3", "openai/gpt-5"]);
+		assert.deepEqual(afterProviderAllow.providerOrder, ["openai", "antigravity"]);
+
+		const afterLegacyToggle = toggleProviderVisibility(withBoth, "openai");
+		assert.deepEqual(afterLegacyToggle.modelOrder, ["openai/o3", "openai/gpt-5"]);
+		assert.deepEqual(afterLegacyToggle.providerOrder, ["openai", "antigravity"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	// Reorder across a hidden model in normal mode and preserve offline saved keys
+	const hiddenHeConfig = {
+		hiddenProviders: [],
+		hiddenModels: ["antigravity/gemini-helium"],
+		shownModels: [],
+		modelOrder: [
+			"antigravity/gemini-4-hydrogen",
+			"antigravity/gemini-helium",
+			"antigravity/gemini-4-neon",
+			"antigravity/offline-model",
+		],
+	};
+	const movedUp = reorderModelsInProvider(hiddenHeConfig, [mH, mHe, mN], [mH, mN], [mN], -1);
+	assert.equal(movedUp.changed, true);
+	assert.deepEqual(movedUp.config.modelOrder, [
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-helium",
+		"antigravity/offline-model",
+	]);
+
+	// Boundary clamping & cross-provider visual selection rejection
+	assert.equal(reorderModelsInProvider(movedUp.config, [mH, mHe, mN], [mN, mH], [mN], -1).changed, false);
+	assert.equal(reorderModelsInProvider(movedUp.config, [mH, mHe, mN], [mN, mH], [mH], 1).changed, false);
+	assert.equal(reorderModelsInProvider(withBoth, catalog, [mH, mHe], [mH, mO1], -1).changed, false);
+
+	// Provider reorder preserves offline providers and clamps
+	const provOffline = {
+		hiddenProviders: [],
+		hiddenModels: [],
+		shownModels: [],
+		providerOrder: ["antigravity", "openai", "legacy-offline"],
+	};
+	const movedProv = reorderProviders(
+		provOffline,
+		["antigravity", "openai"],
+		["antigravity", "openai"],
+		["openai"],
+		-1,
+	);
+	assert.equal(movedProv.changed, true);
+	assert.deepEqual(movedProv.config.providerOrder, ["openai", "antigravity", "legacy-offline"]);
+	assert.equal(
+		reorderProviders(movedProv.config, ["openai", "antigravity"], ["openai", "antigravity"], ["openai"], -1).changed,
+		false,
+	);
+
+	// Reset helpers clear only targeted provider or all providerOrder
+	const resetOne = resetModelOrder(
+		{
+			hiddenProviders: [],
+			hiddenModels: [],
+			shownModels: [],
+			modelOrder: ["openai/o3", "antigravity/gemini-4-neon"],
+		},
+		"openai",
+	);
+	assert.equal(resetOne.changed, true);
+	assert.deepEqual(resetOne.config.modelOrder, ["antigravity/gemini-4-neon"]);
+	const resetProv = resetProviderOrder(movedProv.config);
+	assert.equal(resetProv.changed, true);
+	assert.equal("providerOrder" in resetProv.config, false);
+});
+
+test("ModelEffortPicker interactively reorders models and providers via J/K, Shift+Arrows, visual blocks, R reset, and preserves search typing", () => {
+	const mH = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+	const mHe = { provider: "antigravity", id: "gemini-helium", name: "Gemini Helium", reasoning: true };
+	const mN = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true };
+	const mO = { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true };
+	const allModels = sortModelsForDisplay([mO, mH, mHe, mN]);
+	const saved = [];
+
+	const picker = new ModelEffortPicker({
+		models: allModels,
+		allModels,
+		visibilityConfig: { hiddenProviders: [], hiddenModels: [], shownModels: [] },
+		initialModel: mN,
+		initialEffort: "medium",
+		tui: { terminal: { rows: 30, columns: 100 }, requestRender() {} },
+		getTheme: () => ({ appearance: "dark" }),
+		onVisibilityChange: (next) => {
+			saved.push(next);
+		},
+		onApply: () => {},
+		onCancel: () => {},
+	});
+
+	// Normal mode: move Neon up with K, then up again with Shift+Up (\x1b[1;2A)
+	assert.equal(picker.selectedModel?.id, "gemini-4-neon");
+	picker.handleInput("K");
+	assert.equal(picker.selectedModel?.id, "gemini-4-neon");
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-helium",
+	]);
+	picker.handleInput("\x1b[1;2A"); // Shift+Up
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-helium",
+	]);
+	// Move back down with Shift+Down (\x1b[1;2B), then Alt+Up (\x1b[1;3A) / Alt+Down (\x1b[1;3B)
+	picker.handleInput("\x1b[1;2B"); // Shift+Down
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-helium",
+	]);
+	picker.handleInput("\x1b[1;3A"); // Alt+Up
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-helium",
+	]);
+	picker.handleInput("\x1b[1;3B"); // Alt+Down
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-hydrogen",
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-helium",
+	]);
+
+	// Normal mode hint advertises J/K order; width safety at 52 and 84 columns
+	assert.match(picker.render(84).map(stripAnsi).join("\n"), /J\/K order/);
+	for (const w of [52, 84]) {
+		for (const line of picker.render(w)) {
+			assert.equal(visibleWidth(line), w);
+		}
+	}
+
+	// Search mode still accepts uppercase J, K, R as query text without reordering
+	const countBeforeSearch = saved.length;
+	picker.handleInput("/");
+	picker.handleInput("J");
+	picker.handleInput("K");
+	picker.handleInput("R");
+	assert.equal(picker.query, "JKR");
+	assert.equal(saved.length, countBeforeSearch);
+	picker.handleInput("\x1b"); // clear search & exit search mode
+
+	// Config mode -> Models tab -> visual block move keeping range anchored -> R reset
+	picker.handleInput("c");
+	assert.equal(picker.configMode, true);
+	picker.handleInput("v"); // anchor on gemini-4-neon (middle row of antigravity)
+	picker.handleInput("j"); // extend to gemini-helium
+	picker.handleInput("K"); // move [neon, helium] above hydrogen
+	assert.equal(picker.visualActive, true);
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-helium",
+		"antigravity/gemini-4-hydrogen",
+	]);
+	picker.handleInput("\x1b"); // clear visual
+	const cfgPlain = picker.render(84).map(stripAnsi).join("\n");
+	assert.match(cfgPlain, /J\/K ord/);
+	assert.match(cfgPlain, /R rst/);
+	for (const w of [52, 84]) {
+		for (const line of picker.render(w)) {
+			assert.equal(visibleWidth(line), w);
+		}
+	}
+	// Empty filter with no selected model must NOT wipe modelOrder when R is pressed
+	picker.handleInput("/");
+	for (const ch of "zzz-no-match") picker.handleInput(ch);
+	picker.handleInput("\r");
+	assert.equal(picker.selectedModel, undefined);
+	picker.handleInput("R");
+	assert.deepEqual(picker.visibilityConfig.modelOrder, [
+		"antigravity/gemini-4-neon",
+		"antigravity/gemini-helium",
+		"antigravity/gemini-4-hydrogen",
+	]);
+	picker.handleInput("\x1b"); // clear filter
+	picker.handleInput("R"); // reset antigravity modelOrder
+	assert.equal("modelOrder" in picker.visibilityConfig, false);
+
+	// Config mode -> Providers tab -> move openai above antigravity with K -> J back -> R reset
+	picker.handleInput("\t");
+	assert.equal(picker.configTab, "providers");
+	picker.handleInput("j"); // select openai
+	assert.equal(picker.selectedProvider, "openai");
+	picker.handleInput("K");
+	assert.deepEqual(picker.visibilityConfig.providerOrder, ["openai", "antigravity"]);
+	picker.handleInput("J");
+	assert.deepEqual(picker.visibilityConfig.providerOrder, ["antigravity", "openai"]);
+	for (const w of [52, 84]) {
+		for (const line of picker.render(w)) {
+			assert.equal(visibleWidth(line), w);
+		}
+	}
+	picker.handleInput("R");
+	assert.equal("providerOrder" in picker.visibilityConfig, false);
+});
+
+test("ModelEffortPicker.reloadExternal updates visibility, order, models, and saved efforts while preserving query/tab/selection and clearing vanished visual anchor", () => {
+	const mA = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true };
+	const mB = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+	const mC = { provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true };
+	let renderCount = 0;
+
+	const picker = new ModelEffortPicker({
+		models: [mA, mB, mC],
+		allModels: [mA, mB, mC],
+		visibilityConfig: { hiddenProviders: [], hiddenModels: [], shownModels: [] },
+		savedModelEfforts: new Map([["antigravity/gemini-4-hydrogen", "low"]]),
+		initialModel: mA,
+		initialEffort: "medium",
+		tui: {
+			terminal: { rows: 30, columns: 100 },
+			requestRender() {
+				renderCount += 1;
+			},
+		},
+		getTheme: () => ({ appearance: "dark" }),
+		onApply: () => {},
+		onCancel: () => {},
+	});
+
+	assert.equal(picker.getSelectedEffort(mB), "low");
+	// Stage a local effort change on active model mA; unrelated reloadExternal must NOT clobber it.
+	picker.handleInput("l");
+	assert.equal(picker.getSelectedEffort(mA), "high");
+	picker.reloadExternal({
+		models: [mA, mB, mC],
+		allModels: [mA, mB, mC],
+		activeModel: mA,
+		activeEffort: "medium",
+	});
+	assert.equal(picker.getSelectedEffort(mA), "high");
+
+	picker.handleInput("/");
+	for (const ch of "gemini") picker.handleInput(ch);
+	assert.equal(picker.query, "gemini");
+	picker.handleInput("\x1b[B"); // Down arrow keeps search mode active while moving selection
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+
+	// Reload with reversed order and updated saved effort for hydrogen.
+	picker.reloadExternal({
+		models: [mB, mA],
+		allModels: [mB, mA, mC],
+		visibilityConfig: {
+			enabledProviders: ["antigravity"],
+			hiddenProviders: [],
+			hiddenModels: [],
+			shownModels: [],
+			modelOrder: ["antigravity/gemini-4-hydrogen", "antigravity/gemini-4-neon"],
+		},
+		savedModelEfforts: new Map([["antigravity/gemini-4-hydrogen", "high"]]),
+	});
+	assert.equal(picker.query, "gemini");
+	assert.equal(picker.selectedModel?.id, "gemini-4-hydrogen");
+	assert.equal(picker.getSelectedEffort(mB), "high");
+	assert.ok(renderCount > 0);
+
+	// Enter config mode on models tab, anchor visual selection on hydrogen, then hide hydrogen via external reload.
+	picker.handleInput("\x1b"); // clear search
+	picker.handleInput("c");
+	picker.handleInput("v");
+	assert.equal(picker.visualActive, true);
+	picker.reloadExternal({
+		models: [mA],
+		allModels: [mA],
+		visibilityConfig: {
+			enabledProviders: ["antigravity"],
+			hiddenProviders: [],
+			hiddenModels: [],
+			shownModels: [],
+		},
+	});
+	assert.equal(picker.configMode, true);
+	assert.equal(picker.configTab, "models");
+	assert.equal(picker.visualActive, false);
+	assert.equal(picker.selectedModel?.id, "gemini-4-neon");
+});
+
+test("model-effort syncs idle blank windows on settings.json change without looping, preserves non-empty windows, and refreshes models.json in open picker", async () => {
+	const root = mkdtempSync(join(tmpdir(), "me-cross-window-"));
+	const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = root;
+		const m1 = { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true };
+		const m2 = { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true };
+		const m3 = { provider: "custom", id: "new-model", name: "New Model", reasoning: true };
+
+		const makeWin = ({ hasMessages }) => {
+			let curModel = m1;
+			let curEffort = "medium";
+			let modelsList = [m1, m2];
+			let refreshCalls = 0;
+			let setModelCalls = 0;
+			const handlers = new Map();
+			const eventListeners = new Map();
+			const events = {
+				on(name, fn) {
+					const list = eventListeners.get(name) ?? [];
+					list.push(fn);
+					eventListeners.set(name, list);
+					return () => {
+						const cur = eventListeners.get(name) ?? [];
+						eventListeners.set(
+							name,
+							cur.filter((f) => f !== fn),
+						);
+					};
+				},
+				emit(name, payload) {
+					for (const fn of eventListeners.get(name) ?? []) fn(payload);
+				},
+			};
+			let activeComp = null;
+			let closePicker = null;
+			const pi = {
+				on(name, fn) {
+					handlers.set(name, fn);
+				},
+				registerShortcut() {},
+				registerCommand() {},
+				events,
+				getThinkingLevel: () => curEffort,
+				setThinkingLevel(level) {
+					curEffort = level;
+					handlers.get("thinking_level_select")?.({ level }, ctx);
+				},
+				async setModel(model) {
+					setModelCalls += 1;
+					curModel = model;
+					handlers.get("model_select")?.({ model, source: "set" }, ctx);
+					return true;
+				},
+			};
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: root,
+				isIdle: () => true,
+				get model() {
+					return curModel;
+				},
+				modelRegistry: {
+					getAvailable: () => modelsList,
+					getAll: () => modelsList,
+					async refresh(opts) {
+						refreshCalls += 1;
+						assert.equal(opts?.allowNetwork, false);
+						modelsList = [m1, m2, m3];
+					},
+				},
+				sessionManager: {
+					getBranch: () =>
+						hasMessages ? [{ type: "message", message: { role: "user", content: "existing chat" } }] : [],
+				},
+				ui: {
+					theme: { appearance: "dark" },
+					notify() {},
+					custom(factory) {
+						return new Promise((resolve) => {
+							const done = () => {
+								activeComp = null;
+								closePicker = null;
+								resolve(undefined);
+							};
+							closePicker = done;
+							activeComp = factory(
+								{ terminal: { rows: 30, columns: 100 }, requestRender() {} },
+								{ appearance: "dark" },
+								undefined,
+								done,
+							);
+						});
+					},
+				},
+			};
+			modelEffortExtension(pi);
+			return {
+				handlers,
+				ctx,
+				start: () => handlers.get("session_start")({ reason: "startup" }, ctx),
+				shutdown: () => handlers.get("session_shutdown")(),
+				getModel: () => curModel,
+				getEffort: () => curEffort,
+				getRefreshCalls: () => refreshCalls,
+				getSetModelCalls: () => setModelCalls,
+				getPicker: () => activeComp,
+				closePicker: () => closePicker?.(),
+				openModels: () => {
+					const cmds = handlers;
+					void cmds;
+				},
+				pi,
+			};
+		};
+
+		// Capture /models command on blank window B so we can open picker live.
+		const registeredCmds = new Map();
+		const winB = makeWin({ hasMessages: false });
+		const origRegisterCommand = winB.pi.registerCommand;
+		winB.pi.registerCommand = (name, def) => {
+			registeredCmds.set(name, def);
+			return origRegisterCommand(name, def);
+		};
+		// Re-register cleanly on a fresh winB instance with captured command map.
+		const winB2 = (() => {
+			let curModel = m1;
+			let curEffort = "medium";
+			let modelsList = [m1, m2];
+			let refreshCalls = 0;
+			let setModelCalls = 0;
+			const handlers = new Map();
+			const commands = new Map();
+			const pi = {
+				on: (name, fn) => handlers.set(name, fn),
+				registerShortcut() {},
+				registerCommand: (name, def) => commands.set(name, def),
+				events: { on: () => () => {}, emit() {} },
+				getThinkingLevel: () => curEffort,
+				setThinkingLevel(level) {
+					curEffort = level;
+					handlers.get("thinking_level_select")?.({ level }, ctx);
+				},
+				async setModel(model) {
+					setModelCalls += 1;
+					curModel = model;
+					handlers.get("model_select")?.({ model, source: "set" }, ctx);
+					return true;
+				},
+			};
+			let activeComp = null;
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: root,
+				isIdle: () => true,
+				get model() {
+					return curModel;
+				},
+				modelRegistry: {
+					getAvailable: () => modelsList,
+					getAll: () => modelsList,
+					async refresh(opts) {
+						refreshCalls += 1;
+						assert.equal(opts?.allowNetwork, false);
+						modelsList = [m1, m2, m3];
+					},
+				},
+				sessionManager: { getBranch: () => [] },
+				ui: {
+					theme: { appearance: "dark" },
+					notify() {},
+					custom(factory) {
+						return new Promise((resolve) => {
+							const done = () => {
+								activeComp = null;
+								resolve(undefined);
+							};
+							activeComp = factory(
+								{ terminal: { rows: 30, columns: 100 }, requestRender() {} },
+								{ appearance: "dark" },
+								undefined,
+								done,
+							);
+						});
+					},
+				},
+			};
+			modelEffortExtension(pi);
+			return {
+				ctx,
+				start: () => handlers.get("session_start")({ reason: "startup" }, ctx),
+				shutdown: () => handlers.get("session_shutdown")(),
+				openPicker: () => commands.get("models").handler("", ctx),
+				getModel: () => curModel,
+				getEffort: () => curEffort,
+				getRefreshCalls: () => refreshCalls,
+				getSetModelCalls: () => setModelCalls,
+				getPicker: () => activeComp,
+			};
+		})();
+		const winC = makeWin({ hasMessages: true });
+
+		await winB2.start();
+		await winC.start();
+		const pickerPromise = winB2.openPicker();
+		await new Promise((r) => setTimeout(r, 40));
+		assert.ok(winB2.getPicker());
+
+		// Window A writes new default model/effort to settings.json and adds a custom model to models.json.
+		await persistLastModel(root, root, m2, "high");
+		const settingsMtimeAfterWrite = statSync(join(root, "settings.json")).mtimeMs;
+		writeFileSync(join(root, "models.json"), JSON.stringify({ providers: {} }));
+
+		const deadline = Date.now() + 2000;
+		while (Date.now() < deadline) {
+			if (winB2.getModel().id === "gemini-4-hydrogen" && winB2.getRefreshCalls() >= 1) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+
+		assert.equal(winB2.getModel().id, "gemini-4-hydrogen");
+		assert.equal(winB2.getEffort(), "high");
+		assert.equal(winB2.getSetModelCalls(), 1);
+		assert.equal(winB2.getRefreshCalls(), 1);
+		assert.match(stripAnsi(winB2.getPicker().render(84).join("\n")), /New Model/);
+		// Non-empty Window C keeps its active model untouched.
+		assert.equal(winC.getModel().id, "gemini-4-neon");
+		// Guard prevented write-back echo loop to settings.json.
+		await new Promise((r) => setTimeout(r, 150));
+		assert.equal(statSync(join(root, "settings.json")).mtimeMs, settingsMtimeAfterWrite);
+
+		winB2.getPicker().handleInput("q");
+		await pickerPromise;
+
+		// Simultaneous models.json + settings.json change while picker is closed refreshes registry and switches blank window to m3.
+		await persistLastModel(root, root, m3, "medium");
+		writeFileSync(join(root, "models.json"), JSON.stringify({ providers: { custom: {} } }));
+		const closedDeadline = Date.now() + 2000;
+		while (Date.now() < closedDeadline) {
+			if (winB2.getModel().id === "new-model") break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		assert.equal(winB2.getModel().id, "new-model");
+		assert.equal(winB2.getRefreshCalls(), 2);
+		assert.equal(winC.getModel().id, "gemini-4-neon");
+
+		winB2.shutdown();
+		winC.shutdown();
+	} finally {
+		if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	}
 });

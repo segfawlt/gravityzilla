@@ -11,6 +11,7 @@ import {
 	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { DEFAULT_KEYMAPS } from "../_shared/config.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
@@ -27,8 +28,151 @@ import {
 	type SessionProgress,
 	type SessionProgressCache,
 } from "./progress.ts";
+import { canonicalizePath, inspectGitCheckout } from "./worktree.ts";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ACTIVE_PROGRESS_POLL_MS = 2000;
+const SETTLE_PROGRESS_POLL_MS = 3000;
+const SETTLE_PROGRESS_WINDOW_MS = 20_000;
+const LIVE_HEARTBEAT_POLL_MS = 2000;
+const GIT_INFO_CACHE_MAX = 200;
+const GIT_INFO_CACHE_TTL_MS = 5_000;
+const MIN_CLOSE_GAP = 2;
+const MIN_INFO_GAP = 2;
+
+const gitInfoCache = new Map<string, { at: number; value: ReturnType<typeof inspectGitCheckout> }>();
+
+function inspectGitCheckoutCached(cwd: string): ReturnType<typeof inspectGitCheckout> {
+	const now = Date.now();
+	const cached = gitInfoCache.get(cwd);
+	if (cached && now - cached.at < GIT_INFO_CACHE_TTL_MS) {
+		return cached.value;
+	}
+	const value = inspectGitCheckout(cwd);
+	if (gitInfoCache.has(cwd)) gitInfoCache.delete(cwd);
+	else if (gitInfoCache.size >= GIT_INFO_CACHE_MAX) {
+		const oldest = gitInfoCache.keys().next().value;
+		if (oldest !== undefined) gitInfoCache.delete(oldest);
+	}
+	gitInfoCache.set(cwd, { at: now, value });
+	return value;
+}
+
+export function clearSidebarGitCache(): void {
+	gitInfoCache.clear();
+}
+
+function toSingleLineText(raw: string): string {
+	let out = "";
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		out += code < 32 || code === 127 ? " " : raw[i];
+	}
+	return out.replace(/\s+/g, " ").trim();
+}
+
+function resolveBusyStepText(item: OpenedSessionItem): string {
+	if (!item.isBusy) return "";
+	const prog = item.progress;
+	if (!prog?.activeStepText || prog.stepsFromPrevTurn) return "";
+	return toSingleLineText(prog.activeStepText);
+}
+
+function splitCardTitle(rawTitle: string, line1MaxW: number, line2MaxW: number): { line1: string; line2: string } {
+	const clean = toSingleLineText(rawTitle) || "(untitled)";
+	const max1 = Math.max(1, line1MaxW);
+	const max2 = Math.max(1, line2MaxW);
+	if (visibleWidth(clean) <= max1) {
+		return { line1: clean, line2: "" };
+	}
+	const wrapped = wrapTextWithAnsi(clean, max1);
+	const rawFirst = wrapped[0] ?? "";
+	const line1 = rawFirst.trimEnd();
+	if (!line1) {
+		return { line1: truncateToWidth(clean, max1, "…"), line2: "" };
+	}
+	const rest = clean.startsWith(rawFirst)
+		? clean.slice(rawFirst.length).trimStart()
+		: wrapped.slice(1).join(" ").trim();
+	if (!rest) {
+		return { line1, line2: "" };
+	}
+	const line2 = visibleWidth(rest) <= max2 ? rest : truncateToWidth(rest, max2, "…");
+	return { line1, line2 };
+}
+
+function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: boolean, pt: PanelTheme): string {
+	const prog = item.progress;
+	const pill = prog?.pill ?? "";
+	const pillRole: PanelColorRole =
+		prog &&
+		prog.totalCount > 0 &&
+		prog.doneCount === prog.totalCount &&
+		prog.status !== "working" &&
+		prog.status !== "planning" &&
+		prog.status !== "aborted" &&
+		prog.status !== "stopped" &&
+		(!item.unreadDone ||
+			prog.outcomeKind === "needs_input" ||
+			prog.outcomeKind === "blocked" ||
+			prog.outcomeKind === "caveats")
+			? "muted"
+			: prog
+				? resolveProgressPillRole(prog)
+				: "muted";
+	const pillPart = pill && prog ? pt.fg(pillRole, pill) : "";
+	const diagErrors = prog?.diagErrors ?? 0;
+	const diagPart = !item.isBusy && diagErrors > 0 ? pt.fg("error", `diag ✗${diagErrors}`) : "";
+	const isSplitVisible = !item.inPool && inTmux && !item.isCurrent;
+	const splitPart = isSplitVisible && !item.isBusy ? pt.fg("muted", "◫") : "";
+
+	if (item.isBusy) {
+		if (pillPart) return `${pillPart} ${pt.fg("warning", spinGlyph)}`;
+		return pt.fg("warning", prog?.status === "planning" ? `${spinGlyph} planning` : `${spinGlyph} working`);
+	}
+	if (prog?.status === "aborted") {
+		return [diagPart, pillPart, pt.fg("error", "✗ aborted"), splitPart].filter(Boolean).join(" ");
+	}
+	if (prog?.outcomeKind === "needs_input") {
+		return [diagPart, pillPart, pt.fg("warning", "? need input"), splitPart].filter(Boolean).join(" ");
+	}
+	if (prog?.outcomeKind === "blocked") {
+		return [diagPart, pillPart, pt.fg("error", "✗ blocked"), splitPart].filter(Boolean).join(" ");
+	}
+	if (item.unreadDone) {
+		return [diagPart, pillPart, pt.fg("success", "✓ finished"), splitPart].filter(Boolean).join(" ");
+	}
+	if (prog?.outcomeKind === "caveats") {
+		const caveatLabel = prog.outcomeLabel === "unverified" ? "! unverified" : "! caveats";
+		return [diagPart, pillPart, pt.fg("warning", caveatLabel), splitPart].filter(Boolean).join(" ");
+	}
+	if (prog?.status === "stopped") {
+		return [diagPart, pillPart, pt.fg("warning", "stopped"), splitPart].filter(Boolean).join(" ");
+	}
+	return [diagPart, pillPart, splitPart].filter(Boolean).join(" ");
+}
+
+function formatSplitSubRow(
+	subIndent: string,
+	subIndentW: number,
+	leftStr: string,
+	rightStr: string,
+	innerW: number,
+): string {
+	if (!rightStr) {
+		const leftMaxW = Math.max(0, innerW - subIndentW);
+		const safeLeft = leftMaxW > 0 ? truncateToWidth(leftStr, leftMaxW, "…") : "";
+		return padExact(`${subIndent}${safeLeft}`, innerW);
+	}
+	const maxRightW = Math.max(0, innerW - subIndentW);
+	const safeRight = visibleWidth(rightStr) > maxRightW ? truncateToWidth(rightStr, maxRightW, "…") : rightStr;
+	const rightW = visibleWidth(safeRight);
+	const minGap = innerW - subIndentW - rightW >= MIN_INFO_GAP + 1 ? MIN_INFO_GAP : 1;
+	const leftMaxW = Math.max(0, innerW - subIndentW - rightW - minGap);
+	const safeLeft = leftMaxW > 0 ? truncateToWidth(leftStr, leftMaxW, "…") : "";
+	const gap = Math.max(0, innerW - subIndentW - visibleWidth(safeLeft) - rightW);
+	return padExact(`${subIndent}${safeLeft}${" ".repeat(gap)}${safeRight}`, innerW);
+}
 
 function padExact(content: string, targetWidth: number): string {
 	if (targetWidth <= 0) return "";
@@ -39,9 +183,9 @@ function padExact(content: string, targetWidth: number): string {
 
 function paintSidebarLine(content: string, width: number, pt: PanelTheme, borderRole: PanelColorRole): string {
 	const w = Math.max(3, Math.floor(width));
-	const innerW = w - 3;
+	const innerW = w - 2;
 	const border = pt.fg(borderRole, "│");
-	return ` ${padExact(content, innerW)} ${border}\x1b[0m`;
+	return `${padExact(content, innerW)} ${border}\x1b[0m`;
 }
 
 function decodedChar(data: string): string | undefined {
@@ -50,17 +194,35 @@ function decodedChar(data: string): string | undefined {
 
 type ConfirmOp = "delete" | "close" | "archive";
 
-interface DirectoryGroup {
+export interface DirectoryGroup {
 	key: string;
 	cwd: string;
 	label: string;
+	repoKey: string;
+	repoLabel: string;
+	worktreeName: string | null;
+	branch: string | null;
 	items: OpenedSessionItem[];
 }
 
-type SidebarDisplayRow =
-	| { kind: "spacer" }
-	| { kind: "dir"; label: string; cwd: string }
-	| { kind: "item"; itemIndex: number; displayNumber: number; item: OpenedSessionItem };
+interface RepoRenderBlock {
+	repoKey: string;
+	repoLabel: string;
+	cwd: string;
+	entries: Array<{
+		itemIndex: number;
+		displayNumber: number;
+		item: OpenedSessionItem;
+	}>;
+}
+
+interface VisualRow {
+	kind: "spacer" | "dir" | "card-line";
+	itemIndex?: number;
+	isCloseLine?: boolean;
+	isBusyLine?: boolean;
+	render: (spinGlyph: string) => string;
+}
 
 function paneSortOrder(paneId: string): number {
 	const match = /^%(\d+)$/.exec(paneId.trim());
@@ -83,7 +245,7 @@ function normalizeDirKey(cwd: string): string {
 	return resolved === trimmed ? resolve(trimmed) : resolved;
 }
 
-function buildGroupedOrder(
+export function buildGroupedOrder(
 	opened: readonly OpenedSessionItem[],
 	homeDir?: string,
 ): { orderedItems: OpenedSessionItem[]; groups: DirectoryGroup[] } {
@@ -113,21 +275,43 @@ function buildGroupedOrder(
 		return a.key.localeCompare(b.key);
 	});
 
+	const effectiveHomeDir = homeDir ? canonicalizePath(homeDir) : undefined;
 	const baseInfos = rawGroups.map((g) => {
-		const displayCwd = formatDisplayPath(g.cwd, homeDir);
+		const gitInfo = g.cwd ? inspectGitCheckoutCached(g.cwd) : null;
+		const isLinkedWt = Boolean(
+			gitInfo?.isLinkedWorktree && gitInfo.primaryRoot !== gitInfo.worktreeRoot && gitInfo.worktreeName,
+		);
+		const labelSourceCwd = isLinkedWt && gitInfo ? gitInfo.primaryRoot : g.cwd;
+		const repoKey = normalizeDirKey(labelSourceCwd);
+		const displayCwd = formatDisplayPath(labelSourceCwd, isLinkedWt ? effectiveHomeDir : homeDir);
 		const special = displayCwd === "~" || displayCwd === "(unknown folder)";
 		const parts = special ? [] : displayCwd.split("/").filter(Boolean);
 		const base = special ? displayCwd : parts[parts.length - 1] || displayCwd;
-		return { ...g, displayCwd, special, parts, base };
+		return {
+			...g,
+			repoKey,
+			displayCwd,
+			special,
+			parts,
+			base,
+			worktreeName: isLinkedWt && gitInfo?.worktreeName ? gitInfo.worktreeName : null,
+			branch: gitInfo?.branch ?? null,
+		};
 	});
 
-	const baseCounts = new Map<string, number>();
+	// Count unique primary repo paths per basename so a repo and its linked worktree do not disambiguate each other.
+	const seenRepoKeysByBase = new Map<string, Set<string>>();
 	for (const info of baseInfos) {
-		baseCounts.set(info.base, (baseCounts.get(info.base) ?? 0) + 1);
+		let seen = seenRepoKeysByBase.get(info.base);
+		if (!seen) {
+			seen = new Set();
+			seenRepoKeysByBase.set(info.base, seen);
+		}
+		seen.add(info.repoKey);
 	}
 
 	const twoSegCandidates = baseInfos.map((info) => {
-		if (!info.special && (baseCounts.get(info.base) ?? 0) > 1) {
+		if (!info.special && (seenRepoKeysByBase.get(info.base)?.size ?? 0) > 1) {
 			if (info.parts.length >= 2) {
 				return `${info.parts[info.parts.length - 2]}/${info.parts[info.parts.length - 1]}`;
 			}
@@ -136,15 +320,32 @@ function buildGroupedOrder(
 		return info.base;
 	});
 
-	const twoSegCounts = new Map<string, number>();
-	for (const label of twoSegCandidates) {
-		twoSegCounts.set(label, (twoSegCounts.get(label) ?? 0) + 1);
-	}
+	const seenRepoKeysByTwoSeg = new Map<string, Set<string>>();
+	baseInfos.forEach((info, idx) => {
+		const candidate = twoSegCandidates[idx] ?? info.base;
+		let seen = seenRepoKeysByTwoSeg.get(candidate);
+		if (!seen) {
+			seen = new Set();
+			seenRepoKeysByTwoSeg.set(candidate, seen);
+		}
+		seen.add(info.repoKey);
+	});
 
 	const groups: DirectoryGroup[] = baseInfos.map((info, idx) => {
 		const candidate = twoSegCandidates[idx] ?? info.base;
-		const label = !info.special && (twoSegCounts.get(candidate) ?? 0) > 1 ? info.displayCwd : candidate;
-		return { key: info.key, cwd: info.cwd, label, items: info.items };
+		const repoLabel =
+			!info.special && (seenRepoKeysByTwoSeg.get(candidate)?.size ?? 0) > 1 ? info.displayCwd : candidate;
+		const label = info.worktreeName ? `${repoLabel} ⎇ ${info.worktreeName}` : repoLabel;
+		return {
+			key: info.key,
+			cwd: info.cwd,
+			label,
+			repoKey: info.repoKey,
+			repoLabel,
+			worktreeName: info.worktreeName,
+			branch: info.branch,
+			items: info.items,
+		};
 	});
 
 	const orderedItems = groups.flatMap((g) => g.items);
@@ -171,9 +372,14 @@ export interface OpenedSessionsSidebarOptions {
 	onHide?: () => void;
 	hideKey?: string;
 	focusKey?: string;
+	newSessionKey?: string;
 	appDataDirs?: string[];
 	homeDir?: string;
 	disableTimers?: boolean;
+	livePollMs?: number;
+	activeProgressPollMs?: number;
+	settlePollMs?: number;
+	settleWindowMs?: number;
 }
 
 interface RowHitEntry {
@@ -207,9 +413,14 @@ export class OpenedSessionsSidebar implements Component {
 	#onHide?: () => void;
 	#hideKey: string;
 	#focusKey: string;
+	#newSessionKey: string;
 	#appDataDirs?: string[];
 	#homeDir?: string;
 	#disableTimers: boolean;
+	#livePollMs: number;
+	#activeProgressPollMs: number;
+	#settlePollMs: number;
+	#settleWindowMs: number;
 
 	#live: SessionHeartbeat[] = [];
 	#poolPanes = new Set<string>();
@@ -227,6 +438,11 @@ export class OpenedSessionsSidebar implements Component {
 	#busyFiles = new Set<string>();
 	#spinnerFrame = 0;
 	#spinnerTimer: ReturnType<typeof setInterval> | undefined;
+	#livePollTimer: ReturnType<typeof setInterval> | undefined;
+	#hadBusyItems = false;
+	#progressPollMode: "none" | "active" | "settle" = "none";
+	#progressPollTimer: ReturnType<typeof setInterval> | undefined;
+	#settleStopTimer: ReturnType<typeof setTimeout> | undefined;
 	#rowHitMap = new Map<number, RowHitEntry>();
 	#disposed = false;
 	#progressInFlight = false;
@@ -256,14 +472,20 @@ export class OpenedSessionsSidebar implements Component {
 		this.#onOpenSwitcher = opts.onOpenSwitcher;
 		this.#onUnfocus = opts.onUnfocus;
 		this.#onHide = opts.onHide;
-		this.#hideKey = opts.hideKey?.trim() || DEFAULT_KEYMAPS.toggleSessionsSidebar;
+		this.#hideKey = opts.hideKey !== undefined ? opts.hideKey.trim() : DEFAULT_KEYMAPS.toggleSessionsSidebar;
 		this.#focusKey = opts.focusKey?.trim() || DEFAULT_KEYMAPS.focusSessionsSidebar;
+		this.#newSessionKey = opts.newSessionKey?.trim() || DEFAULT_KEYMAPS.newSession;
 		this.#appDataDirs = opts.appDataDirs;
 		this.#homeDir = opts.homeDir;
 		this.#disableTimers = Boolean(opts.disableTimers);
+		this.#livePollMs = opts.livePollMs ?? LIVE_HEARTBEAT_POLL_MS;
+		this.#activeProgressPollMs = opts.activeProgressPollMs ?? ACTIVE_PROGRESS_POLL_MS;
+		this.#settlePollMs = opts.settlePollMs ?? SETTLE_PROGRESS_POLL_MS;
+		this.#settleWindowMs = opts.settleWindowMs ?? SETTLE_PROGRESS_WINDOW_MS;
 
 		this.refresh();
 		this.#ensureSpinnerTimer();
+		this.#ensureLivePollTimer();
 	}
 
 	get items(): readonly OpenedSessionItem[] {
@@ -286,6 +508,60 @@ export class OpenedSessionsSidebar implements Component {
 		return Boolean(this.#spinnerTimer);
 	}
 
+	get hasLivePollTimer(): boolean {
+		return Boolean(this.#livePollTimer);
+	}
+
+	get hasProgressPollTimer(): boolean {
+		return Boolean(this.#progressPollTimer);
+	}
+
+	#stopProgressTimers(): void {
+		if (this.#progressPollTimer) {
+			clearInterval(this.#progressPollTimer);
+			this.#progressPollTimer = undefined;
+		}
+		if (this.#settleStopTimer) {
+			clearTimeout(this.#settleStopTimer);
+			this.#settleStopTimer = undefined;
+		}
+		this.#progressPollMode = "none";
+	}
+
+	#syncProgressTimers(anyBusy: boolean, settledFromBusy: boolean): void {
+		if (this.#disableTimers || this.#disposed || this.#paused) {
+			this.#stopProgressTimers();
+			return;
+		}
+		if (anyBusy) {
+			if (this.#progressPollMode !== "active") {
+				this.#stopProgressTimers();
+				this.#progressPollTimer = setInterval(() => {
+					if (!this.#disposed && !this.#paused) {
+						void this.#refreshProgress();
+					}
+				}, this.#activeProgressPollMs);
+				this.#progressPollTimer.unref?.();
+				this.#progressPollMode = "active";
+			}
+		} else if (settledFromBusy) {
+			this.#stopProgressTimers();
+			this.#progressPollTimer = setInterval(() => {
+				if (!this.#disposed && !this.#paused) {
+					void this.#refreshProgress();
+				}
+			}, this.#settlePollMs);
+			this.#progressPollTimer.unref?.();
+			this.#settleStopTimer = setTimeout(() => {
+				this.#stopProgressTimers();
+			}, this.#settleWindowMs);
+			this.#settleStopTimer.unref?.();
+			this.#progressPollMode = "settle";
+		} else if (this.#progressPollMode === "active") {
+			this.#stopProgressTimers();
+		}
+	}
+
 	#ensureSpinnerTimer(): void {
 		if (this.#disableTimers || this.#disposed || this.#paused || this.#spinnerTimer) return;
 		this.#spinnerTimer = setInterval(() => {
@@ -303,14 +579,37 @@ export class OpenedSessionsSidebar implements Component {
 		}
 	}
 
+	#ensureLivePollTimer(): void {
+		if (this.#disableTimers || this.#disposed || this.#paused || this.#livePollTimer) return;
+		this.#livePollTimer = setInterval(() => {
+			if (this.#disposed || this.#paused) return;
+			if (this.refresh({ skipProgressIfUnchanged: true })) {
+				this.#tui.requestRender();
+			}
+		}, this.#livePollMs);
+		this.#livePollTimer.unref?.();
+	}
+
+	#stopLivePollTimer(): void {
+		if (this.#livePollTimer) {
+			clearInterval(this.#livePollTimer);
+			this.#livePollTimer = undefined;
+		}
+	}
+
 	setPaused(paused: boolean): void {
 		if (this.#paused === paused) return;
 		this.#paused = paused;
 		if (paused) {
 			this.#stopSpinnerTimer();
+			this.#stopLivePollTimer();
+			this.#stopProgressTimers();
 		} else {
 			this.#ensureSpinnerTimer();
+			this.#ensureLivePollTimer();
 			this.refresh();
+			this.invalidate();
+			this.#tui.requestRender();
 		}
 	}
 
@@ -335,26 +634,48 @@ export class OpenedSessionsSidebar implements Component {
 		this.refresh();
 	}
 
-	refresh(): boolean {
+	refresh(opts?: { skipProgressIfUnchanged?: boolean }): boolean {
 		if (this.#disposed) return false;
 		const prevFile = this.selectedItem?.sessionFile;
 		const snap = this.#loadLive();
 		this.#live = snap.live;
 		this.#poolPanes = snap.poolPanes;
 		const changed = this.#rebuildItems(prevFile);
-		if (!this.#paused) {
+		const anyBusy = this.#items.some((it) => it.isBusy);
+		const settledFromBusy = this.#hadBusyItems && !anyBusy;
+		this.#hadBusyItems = anyBusy;
+		this.#syncProgressTimers(anyBusy, settledFromBusy);
+		if (!this.#paused && (!opts?.skipProgressIfUnchanged || changed)) {
 			void this.#refreshProgress();
 		}
 		return changed;
 	}
 
-	#computeStructureSig(items: readonly OpenedSessionItem[]): string {
-		return items
-			.map(
-				(it) =>
-					`${it.paneId}:${it.sessionFile}:${it.cwd}:${it.title}:${it.isCurrent ? 1 : 0}:${it.isBusy ? 1 : 0}:${it.inPool ? 1 : 0}:${it.unreadDone ? 1 : 0}:${it.progress?.pill ?? ""}:${it.progress?.status ?? ""}`,
-			)
+	#computeStructureSig(items: readonly OpenedSessionItem[], groups: readonly DirectoryGroup[]): string {
+		const itemSig = items
+			.map((it) => {
+				const p = it.progress;
+				return [
+					it.paneId,
+					it.sessionFile,
+					it.cwd,
+					it.title,
+					it.isCurrent ? 1 : 0,
+					it.isBusy ? 1 : 0,
+					it.inPool ? 1 : 0,
+					it.unreadDone ? 1 : 0,
+					p?.pill ?? "",
+					p?.status ?? "",
+					p?.stepsFromPrevTurn ? 1 : 0,
+					p?.activeStepText ?? "",
+					p?.outcomeKind ?? "",
+					p?.outcomeLabel ?? "",
+					p?.diagErrors ?? 0,
+				].join(":");
+			})
 			.join("|");
+		const groupSig = groups.map((g) => `${g.repoKey}:${g.repoLabel}`).join("|");
+		return `${groupSig}||${itemSig}`;
 	}
 
 	#rebuildItems(preferredFile?: string): boolean {
@@ -375,6 +696,7 @@ export class OpenedSessionsSidebar implements Component {
 		if (this.#items.length === 0) {
 			this.#selectedIndex = 0;
 			this.#scrollRow = 0;
+			if (this.#visual.active) this.#visual.clear();
 		} else if (preferredFile) {
 			const normPref = normalizeSessionPath(preferredFile);
 			const idx = this.#items.findIndex(
@@ -395,8 +717,49 @@ export class OpenedSessionsSidebar implements Component {
 				curIdx >= 0 ? curIdx : Math.max(0, Math.min(this.#items.length - 1, this.#selectedIndex));
 		}
 
-		const nextSig = this.#computeStructureSig(this.#items);
-		const changed = nextSig !== this.#lastStructureSig || this.#selectedIndex !== prevSelected;
+		if (this.#visual.active) {
+			const anchor = this.#visual.anchorKey;
+			if (!anchor || !this.#items.some((it) => this.#sessionKey(it.sessionFile) === anchor)) {
+				this.#visual.clear();
+			}
+		}
+
+		let confirmChanged = false;
+		if (this.#confirm) {
+			const prevItems = this.#confirm.items;
+			const nextConfirmItems: OpenedSessionItem[] = [];
+			for (const target of prevItems) {
+				const normTarget = normalizeSessionPath(target.sessionFile);
+				const liveMatch = this.#items.find(
+					(it) =>
+						it.sessionFile === target.sessionFile ||
+						(Boolean(normTarget) && normalizeSessionPath(it.sessionFile) === normTarget),
+				);
+				if (liveMatch) nextConfirmItems.push(liveMatch);
+			}
+			if (nextConfirmItems.length === 0) {
+				this.#confirm = null;
+				confirmChanged = true;
+			} else if (
+				nextConfirmItems.length !== prevItems.length ||
+				nextConfirmItems.some((it, idx) => {
+					const prev = prevItems[idx];
+					return (
+						!prev ||
+						it.sessionFile !== prev.sessionFile ||
+						it.title !== prev.title ||
+						it.paneId !== prev.paneId ||
+						it.isCurrent !== prev.isCurrent
+					);
+				})
+			) {
+				this.#confirm = { op: this.#confirm.op, items: nextConfirmItems };
+				confirmChanged = true;
+			}
+		}
+
+		const nextSig = this.#computeStructureSig(this.#items, this.#groups);
+		const changed = nextSig !== this.#lastStructureSig || this.#selectedIndex !== prevSelected || confirmChanged;
 		if (changed) {
 			this.#lastStructureSig = nextSig;
 			this.#stateVersion += 1;
@@ -425,7 +788,18 @@ export class OpenedSessionsSidebar implements Component {
 				const prog = results[item.sessionFile];
 				if (!prog) continue;
 				const prev = this.#progressByFile.get(item.sessionFile);
-				if (!prev || prev.pill !== prog.pill || prev.status !== prog.status) {
+				if (
+					!prev ||
+					prev.pill !== prog.pill ||
+					prev.status !== prog.status ||
+					prev.doneCount !== prog.doneCount ||
+					prev.totalCount !== prog.totalCount ||
+					prev.activeStepText !== prog.activeStepText ||
+					prev.outcomeKind !== prog.outcomeKind ||
+					prev.outcomeLabel !== prog.outcomeLabel ||
+					prev.stepsFromPrevTurn !== prog.stepsFromPrevTurn ||
+					prev.diagErrors !== prog.diagErrors
+				) {
 					changed = true;
 				}
 				this.#progressByFile.set(item.sessionFile, prog);
@@ -446,6 +820,8 @@ export class OpenedSessionsSidebar implements Component {
 	dispose(): void {
 		this.#disposed = true;
 		this.#stopSpinnerTimer();
+		this.#stopLivePollTimer();
+		this.#stopProgressTimers();
 		this.#cachedLines = null;
 		this.#cachedBusyRows = [];
 	}
@@ -463,6 +839,14 @@ export class OpenedSessionsSidebar implements Component {
 			return this.selectedItem ? [this.selectedItem] : [];
 		}
 		return this.#visual.resolveItems(this.#items, (it) => this.#sessionKey(it.sessionFile), this.#selectedIndex);
+	}
+
+	#startNewSession(): void {
+		const targetCwd = this.selectedItem?.cwd || this.#currentCwd;
+		this.#clearVisualAndUnfocus();
+		void Promise.resolve(this.#onNewInDir(targetCwd)).catch((err) => {
+			this.#reportActionError("New session failed", err);
+		});
 	}
 
 	#reportActionError(prefix: string, err: unknown): void {
@@ -694,7 +1078,7 @@ export class OpenedSessionsSidebar implements Component {
 			const hit = this.#rowHitMap.get(event.y);
 			const item = hit ? this.#items[hit.index] : undefined;
 			if (!hit || !item) {
-				return { handled: true, focus: true, render: true };
+				return { handled: true, render: false };
 			}
 			this.#selectedIndex = hit.index;
 			this.#visual.clear();
@@ -706,12 +1090,13 @@ export class OpenedSessionsSidebar implements Component {
 			this.#notice = null;
 			this.invalidate();
 			if (!item.isCurrent) {
+				this.#clearVisualAndUnfocus();
 				void Promise.resolve(this.#onSwitch(item)).catch((err) => {
 					this.#reportActionError("Switch failed", err);
 				});
 				return { handled: true, render: true };
 			}
-			return { handled: true, focus: true, render: true };
+			return { handled: true, render: true };
 		}
 		return undefined;
 	}
@@ -719,7 +1104,7 @@ export class OpenedSessionsSidebar implements Component {
 	handleInput(data: string): void {
 		if (isKeyRelease(data)) return;
 
-		if (matchesKey(data, this.#hideKey as KeyId)) {
+		if (this.#hideKey && matchesKey(data, this.#hideKey as KeyId)) {
 			this.#confirm = null;
 			this.#visual.clear();
 			this.invalidate();
@@ -747,12 +1132,22 @@ export class OpenedSessionsSidebar implements Component {
 				this.#confirm = null;
 				this.#visual.clear();
 				this.refresh();
-				const liveItems = items.map(
-					(it) =>
-						this.#items.find(
-							(cur) => normalizeSessionPath(cur.sessionFile) === normalizeSessionPath(it.sessionFile),
-						) ?? it,
-				);
+				const liveItems: OpenedSessionItem[] = [];
+				for (const it of items) {
+					const normIt = normalizeSessionPath(it.sessionFile);
+					const match = this.#items.find(
+						(cur) =>
+							cur.sessionFile === it.sessionFile ||
+							(Boolean(normIt) && normalizeSessionPath(cur.sessionFile) === normIt),
+					);
+					if (match) liveItems.push(match);
+				}
+				if (liveItems.length === 0) {
+					this.#notice = "Session already closed";
+					this.invalidate();
+					this.#tui.requestRender();
+					return;
+				}
 				if (liveItems.length === 1 && liveItems[0]) {
 					this.#executeOp(op, liveItems[0]);
 				} else if (liveItems.length > 1) {
@@ -763,6 +1158,10 @@ export class OpenedSessionsSidebar implements Component {
 			return;
 		}
 
+		if (matchesKey(data, this.#newSessionKey as KeyId)) {
+			this.#startNewSession();
+			return;
+		}
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
 			if (this.#visual.active && matchesKey(data, "escape")) {
 				this.#visual.clear();
@@ -876,11 +1275,7 @@ export class OpenedSessionsSidebar implements Component {
 			return;
 		}
 		if (ch === "n" || ch === "N") {
-			const targetCwd = this.selectedItem?.cwd || this.#currentCwd;
-			this.#clearVisualAndUnfocus();
-			void Promise.resolve(this.#onNewInDir(targetCwd)).catch((err) => {
-				this.#reportActionError("New session failed", err);
-			});
+			this.#startNewSession();
 			return;
 		}
 		if (ch === "s" || ch === "S") {
@@ -897,7 +1292,7 @@ export class OpenedSessionsSidebar implements Component {
 
 	render(width: number): string[] {
 		const w = Math.max(12, Math.floor(width));
-		const innerW = Math.max(1, w - 3);
+		const innerW = Math.max(1, w - 2);
 		const totalHeight = Math.max(8, this.#tui?.terminal?.rows ?? 24);
 		const pt = createPanelTheme(this.#getTheme());
 		const cacheKey = `${w}|${totalHeight}|${pt.signature}|${this.#stateVersion}`;
@@ -950,9 +1345,13 @@ export class OpenedSessionsSidebar implements Component {
 			footerLines.push(paintSidebarLine(pt.fg("muted", focusHint), w, pt, borderRole));
 		} else if (!this.#inTmux) {
 			footerLines.push(paintSidebarLine(pt.fg("faint", "single pane (no tmux)"), w, pt, borderRole));
-		} else {
+		} else if (this.#hideKey) {
 			const fullHint = `${this.#focusKey} focus · ${this.#hideKey} hide`;
 			const navHint = innerW >= fullHint.length ? fullHint : `${this.#focusKey} · ${this.#hideKey} hide`;
+			footerLines.push(paintSidebarLine(pt.fg("faint", navHint), w, pt, borderRole));
+		} else {
+			const fullHint = `${this.#focusKey} focus`;
+			const navHint = innerW >= fullHint.length ? fullHint : this.#focusKey;
 			footerLines.push(paintSidebarLine(pt.fg("faint", navHint), w, pt, borderRole));
 		}
 
@@ -963,111 +1362,187 @@ export class OpenedSessionsSidebar implements Component {
 		if (this.#items.length === 0) {
 			bodyLines.push(paintSidebarLine(pt.fg("muted", "No opened sessions."), w, pt, borderRole));
 		} else {
-			const totalWithoutSpacers = this.#groups.length + this.#items.length;
-			const includeSpacers =
-				this.#groups.length > 1 && listBudget >= totalWithoutSpacers + (this.#groups.length - 1);
-
-			const displayRows: SidebarDisplayRow[] = [];
+			const repoBlocks: RepoRenderBlock[] = [];
 			let runningIndex = 0;
-			let selectedRowIdx = 0;
-			this.#groups.forEach((group, groupIdx) => {
-				if (includeSpacers && groupIdx > 0) {
-					displayRows.push({ kind: "spacer" });
-				}
-				displayRows.push({ kind: "dir", label: group.label, cwd: group.cwd });
+			for (const group of this.#groups) {
+				const prevBlock = repoBlocks[repoBlocks.length - 1];
+				const targetBlock =
+					prevBlock && group.repoKey && prevBlock.repoKey === group.repoKey
+						? prevBlock
+						: (() => {
+								const block: RepoRenderBlock = {
+									repoKey: group.repoKey,
+									repoLabel: group.repoLabel,
+									cwd: group.cwd,
+									entries: [],
+								};
+								repoBlocks.push(block);
+								return block;
+							})();
 				for (const item of group.items) {
 					const itemIndex = runningIndex++;
-					if (itemIndex === this.#selectedIndex) {
-						selectedRowIdx = displayRows.length;
-					}
-					displayRows.push({
-						kind: "item",
+					targetBlock.entries.push({
 						itemIndex,
 						displayNumber: itemIndex + 1,
 						item,
 					});
 				}
-			});
-
-			const minTop =
-				selectedRowIdx > 0 && displayRows[selectedRowIdx - 1]?.kind === "dir" ? selectedRowIdx - 1 : selectedRowIdx;
-			if (minTop < this.#scrollRow) {
-				this.#scrollRow = minTop;
-			} else if (selectedRowIdx >= this.#scrollRow + listBudget) {
-				this.#scrollRow = selectedRowIdx - listBudget + 1;
 			}
-			const maxScroll = Math.max(0, displayRows.length - listBudget);
-			this.#scrollRow = Math.max(0, Math.min(maxScroll, this.#scrollRow));
 
 			const numWidth = String(this.#items.length).length;
-			const visibleRows = displayRows.slice(this.#scrollRow, this.#scrollRow + listBudget);
-			const visualIndices =
-				(this.#focused || this.#confirm !== null) && this.#visual.active
-					? this.#visual.resolveIndices(
-							this.#items.map((it) => this.#sessionKey(it.sessionFile)),
-							this.#selectedIndex,
-						)
-					: new Set<number>();
+			const focusActive = this.#focused || this.#confirm !== null;
+			const visualModeActive = focusActive && this.#visual.active;
+			const visualIndices = visualModeActive
+				? this.#visual.resolveIndices(
+						this.#items.map((it) => this.#sessionKey(it.sessionFile)),
+						this.#selectedIndex,
+					)
+				: new Set<number>();
 
-			for (const row of visibleRows) {
-				if (row.kind === "spacer") {
-					bodyLines.push(paintSidebarLine("", w, pt, borderRole));
-					continue;
+			const visualRows: VisualRow[] = [];
+			const cardRangeByItem: Array<{ minTop: number; start: number; end: number }> = [];
+
+			repoBlocks.forEach((block, blockIdx) => {
+				if (blockIdx > 0) {
+					visualRows.push({
+						kind: "spacer",
+						render: () => paintSidebarLine("", w, pt, borderRole),
+					});
 				}
-				if (row.kind === "dir") {
-					bodyLines.push(paintSidebarLine(pt.fg("label", row.label), w, pt, borderRole));
-					continue;
-				}
+				const dirLine = paintSidebarLine(pt.fg("label", block.repoLabel), w, pt, borderRole);
+				visualRows.push({
+					kind: "dir",
+					render: () => dirLine,
+				});
 
-				const { item, itemIndex, displayNumber } = row;
-				const isSelected = itemIndex === this.#selectedIndex;
-				const inVisual = visualIndices.has(itemIndex);
-				const focusActive = this.#focused || this.#confirm !== null;
-				const highlightRow = focusActive ? isSelected || inVisual : item.isCurrent;
-
-				const numStr = String(displayNumber).padStart(numWidth, " ");
-				const numRole: PanelColorRole = item.isCurrent || highlightRow ? "active" : "muted";
-				const numPart = pt.fg(numRole, numStr, { bold: item.isCurrent || highlightRow });
-
-				const prefixParts: string[] = [];
-				if (item.progress?.pill) {
-					prefixParts.push(pt.fg(resolveProgressPillRole(item.progress), item.progress.pill));
-				}
-
-				const closeGlyph = pt.fg(highlightRow || isSelected ? "muted" : "faint", "×");
-				const titleRole: PanelColorRole = item.isCurrent ? "active" : "text";
-				const leadGlyph = inVisual && !isSelected ? pt.fg("active", "▌") : " ";
-				const rawLeft = `${leadGlyph}${numPart} ${pt.fg(titleRole, item.title, { bold: item.isCurrent || highlightRow })}`;
-
-				const buildRow = (spinGlyph: string): string => {
-					const isSplitVisible = !item.inPool && this.#inTmux && !item.isCurrent;
-					const stateIcons: string[] = [];
-					if (item.isBusy) {
-						stateIcons.push(pt.fg("warning", spinGlyph));
-					} else if (item.unreadDone) {
-						stateIcons.push(pt.fg("success", "✓"));
+				block.entries.forEach((entry, entryIdx) => {
+					if (entryIdx > 0) {
+						visualRows.push({
+							kind: "spacer",
+							render: () => paintSidebarLine("", w, pt, borderRole),
+						});
 					}
-					if (isSplitVisible && !item.isBusy) {
-						stateIcons.push(pt.fg("muted", "◫"));
-					}
-					const rightStr = [...prefixParts, ...stateIcons, closeGlyph].join(" ");
-					const rightW = visibleWidth(rightStr);
-					const leftBudget = Math.max(5, innerW - rightW - 1);
-					const safeLeft = truncateToWidth(rawLeft, leftBudget, "…");
-					const gap = Math.max(1, innerW - visibleWidth(safeLeft) - rightW);
-					const rowInner = padExact(`${safeLeft}${" ".repeat(gap)}${rightStr}`, innerW);
-					const rowStyled = highlightRow ? pt.bgSelected(rowInner) : rowInner;
-					return paintSidebarLine(rowStyled, w, pt, borderRole);
-				};
+					const { item, itemIndex, displayNumber } = entry;
+					const isSelected = itemIndex === this.#selectedIndex;
+					const inVisual = visualIndices.has(itemIndex);
+					const highlightRow = focusActive ? isSelected || inVisual : item.isCurrent;
 
+					const numStr = String(displayNumber).padStart(numWidth, " ");
+					const numRole: PanelColorRole = item.isCurrent || highlightRow ? "active" : "muted";
+					const numPart = pt.fg(numRole, numStr, { bold: item.isCurrent || highlightRow });
+					const closeGlyph = pt.fg(highlightRow || isSelected ? "muted" : "faint", "×");
+					const closeW = visibleWidth(closeGlyph);
+					const titleRole: PanelColorRole = item.isCurrent ? "active" : "text";
+					const titleBold = item.isCurrent || highlightRow;
+					const leadGlyph = visualModeActive ? (inVisual && !isSelected ? pt.fg("active", "▌") : " ") : "";
+					const subIndent = `${leadGlyph}${" ".repeat(numWidth + 1)}`;
+					const subIndentW = visibleWidth(subIndent);
+
+					const closeGap = innerW - subIndentW - closeW >= MIN_CLOSE_GAP + 1 ? MIN_CLOSE_GAP : 1;
+					const line1TitleMaxW = Math.max(1, innerW - subIndentW - closeW - closeGap);
+					const line2TitleMaxW = Math.max(1, innerW - subIndentW);
+					const titleParts = splitCardTitle(item.title, line1TitleMaxW, line2TitleMaxW);
+
+					const line1RawLeft = `${leadGlyph}${numPart} ${pt.fg(titleRole, titleParts.line1, { bold: titleBold })}`;
+					const line1SafeLeft = truncateToWidth(line1RawLeft, Math.max(1, innerW - closeW - closeGap), "…");
+					const line1Gap = Math.max(1, innerW - visibleWidth(line1SafeLeft) - closeW);
+					const line1Inner = padExact(`${line1SafeLeft}${" ".repeat(line1Gap)}${closeGlyph}`, innerW);
+					const line1Rendered = paintSidebarLine(
+						highlightRow ? pt.bgSelected(line1Inner) : line1Inner,
+						w,
+						pt,
+						borderRole,
+					);
+
+					const start = visualRows.length;
+					const minTop = start > 0 && visualRows[start - 1]?.kind === "dir" ? start - 1 : start;
+
+					visualRows.push({
+						kind: "card-line",
+						itemIndex,
+						isCloseLine: true,
+						isBusyLine: false,
+						render: () => line1Rendered,
+					});
+
+					if (titleParts.line2) {
+						const line2Inner = padExact(
+							`${subIndent}${pt.fg(titleRole, titleParts.line2, { bold: titleBold })}`,
+							innerW,
+						);
+						const line2Rendered = paintSidebarLine(
+							highlightRow ? pt.bgSelected(line2Inner) : line2Inner,
+							w,
+							pt,
+							borderRole,
+						);
+						visualRows.push({
+							kind: "card-line",
+							itemIndex,
+							isCloseLine: false,
+							isBusyLine: false,
+							render: () => line2Rendered,
+						});
+					}
+
+					const busyStep = resolveBusyStepText(item);
+					const infoLeft = busyStep ? `${pt.fg("warning", "▸ ")}${pt.fg("text", busyStep)}` : "";
+					const idleStatusPreview = item.isBusy ? "" : buildStatusBadge(item, spinner, this.#inTmux, pt);
+					const hasInfoRow = item.isBusy || Boolean(infoLeft) || Boolean(idleStatusPreview);
+
+					if (hasInfoRow) {
+						const renderInfoRow = (spinGlyph: string): string => {
+							const statusRight = item.isBusy
+								? buildStatusBadge(item, spinGlyph, this.#inTmux, pt)
+								: idleStatusPreview;
+							const infoInner = formatSplitSubRow(subIndent, subIndentW, infoLeft, statusRight, innerW);
+							return paintSidebarLine(highlightRow ? pt.bgSelected(infoInner) : infoInner, w, pt, borderRole);
+						};
+						visualRows.push({
+							kind: "card-line",
+							itemIndex,
+							isCloseLine: false,
+							isBusyLine: item.isBusy,
+							render: renderInfoRow,
+						});
+					}
+
+					cardRangeByItem[itemIndex] = { minTop, start, end: visualRows.length };
+				});
+			});
+
+			const selectedRange = cardRangeByItem[this.#selectedIndex];
+			if (selectedRange) {
+				const cardHeight = selectedRange.end - selectedRange.start;
+				if (listBudget >= cardHeight) {
+					const wantTop =
+						selectedRange.end - selectedRange.minTop <= listBudget ? selectedRange.minTop : selectedRange.start;
+					if (wantTop < this.#scrollRow) {
+						this.#scrollRow = wantTop;
+					} else if (selectedRange.end > this.#scrollRow + listBudget) {
+						this.#scrollRow = selectedRange.end - listBudget;
+					}
+				} else {
+					this.#scrollRow = selectedRange.start;
+				}
+			}
+			const maxScroll = Math.max(0, visualRows.length - listBudget);
+			this.#scrollRow = Math.max(0, Math.min(maxScroll, this.#scrollRow));
+
+			const visibleSlice = visualRows.slice(this.#scrollRow, this.#scrollRow + listBudget);
+			for (const vRow of visibleSlice) {
 				const y = listStartY + bodyLines.length;
-				const closeColEnd = innerW;
-				const closeColStart = Math.max(1, innerW - 1);
-				this.#rowHitMap.set(y, { index: itemIndex, closeColStart, closeColEnd });
-				if (item.isBusy) {
-					busyRows.push({ lineIndex: y, renderLine: buildRow });
+				if (vRow.kind === "card-line" && vRow.itemIndex !== undefined) {
+					this.#rowHitMap.set(y, {
+						index: vRow.itemIndex,
+						closeColStart: vRow.isCloseLine ? Math.max(1, innerW - 2) : Number.POSITIVE_INFINITY,
+						closeColEnd: vRow.isCloseLine ? Math.max(1, innerW - 1) : -1,
+					});
+					if (vRow.isBusyLine) {
+						busyRows.push({ lineIndex: y, renderLine: vRow.render });
+					}
 				}
-				bodyLines.push(buildRow(spinner));
+				bodyLines.push(vRow.render(spinner));
 			}
 		}
 

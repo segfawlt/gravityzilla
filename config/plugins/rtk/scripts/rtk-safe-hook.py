@@ -469,6 +469,103 @@ def resolve_primary_repo_root(git_cwd: Path) -> Path | None:
     return None
 
 
+def inspect_primary_checkout_default_branch(git_cwd: Path) -> tuple[bool, str, str]:
+    """Return `(is_primary_checkout, default_branch, current_branch)` for `git_cwd`."""
+    rev_out = run_git_out(
+        git_cwd,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--is-bare-repository",
+        "--show-superproject-working-tree",
+    )
+    if not rev_out:
+        return (False, "", "")
+    lines = rev_out.splitlines()
+    if len(lines) < 3:
+        return (False, "", "")
+    git_dir = lines[0].strip()
+    common_dir = lines[1].strip()
+    is_bare = lines[2].strip() == "true"
+    superproject = lines[3].strip() if len(lines) >= 4 else ""
+    if (
+        is_bare
+        or bool(superproject)
+        or "/.git/modules/" in git_dir.replace("\\", "/")
+        or Path(git_dir).resolve(strict=False) != Path(common_dir).resolve(strict=False)
+    ):
+        return (False, "", "")
+
+    orig_head = (run_git_out(git_cwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or "").strip()
+    if orig_head.startswith("origin/"):
+        default_br = orig_head.removeprefix("origin/")
+    elif run_git_ok(git_cwd, "show-ref", "--verify", "--quiet", "refs/heads/main") or run_git_ok(
+        git_cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/main"
+    ):
+        default_br = "main"
+    elif run_git_ok(git_cwd, "show-ref", "--verify", "--quiet", "refs/heads/master") or run_git_ok(
+        git_cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/master"
+    ):
+        default_br = "master"
+    else:
+        default_br = ""
+
+    cur_br = (run_git_out(git_cwd, "symbolic-ref", "--quiet", "--short", "HEAD") or "").strip()
+    return (True, default_br, cur_br)
+
+
+def _check_primary_branch_target(
+    git_cwd: Path,
+    target_branch: str | None,
+    *,
+    is_detach: bool,
+    is_create: bool,
+    is_force_reset: bool = False,
+    has_start_point: bool = False,
+) -> tuple[str, str] | None:
+    is_primary, default_br, cur_br = inspect_primary_checkout_default_branch(git_cwd)
+    if not is_primary or not default_br:
+        return None
+    if is_detach:
+        return (
+            "ask",
+            f"Safety gate (primary checkout detach): keep main folder parked on `{default_br}` and use a `.worktrees/<slug>` worktree instead. Confirm only if detaching the primary checkout is intentional.",
+        )
+    if not target_branch:
+        return None
+    if is_force_reset and target_branch == default_br and (has_start_point or cur_br != default_br):
+        return (
+            "ask",
+            f"Safety gate (primary checkout branch reset): confirm before force-resetting `{default_br}` in the primary checkout.",
+        )
+    if target_branch == "-":
+        prev_ref = (run_git_out(git_cwd, "rev-parse", "--symbolic-full-name", "@{-1}") or "").strip()
+        if prev_ref == f"refs/heads/{default_br}":
+            return None
+        if cur_br != default_br and not prev_ref:
+            return None
+        return (
+            "ask",
+            f"Safety gate (primary checkout branch switch): keep main folder parked on `{default_br}` and create a linked worktree in `.worktrees/<slug>` instead. Confirm only if switching the primary checkout is intentional.",
+        )
+    if target_branch == default_br:
+        return None
+    if is_create:
+        return (
+            "ask",
+            f"Safety gate (primary checkout branch switch): keep main folder parked on `{default_br}` and create a linked worktree via `git worktree add -b {target_branch} .worktrees/<slug> {default_br}` instead. Confirm only if switching the primary checkout is intentional.",
+        )
+    if run_git_ok(git_cwd, "rev-parse", "--verify", "-q", f"{target_branch}^{{commit}}") or run_git_ok(
+        git_cwd, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{target_branch}"
+    ):
+        return (
+            "ask",
+            f"Safety gate (primary checkout branch switch): keep main folder parked on `{default_br}` and open `{target_branch}` in `.worktrees/<slug>` via `git worktree add .worktrees/<slug> {target_branch}` instead. Confirm only if switching the primary checkout is intentional.",
+        )
+    return None
+
+
 def preview_git_discard(git_cwd: Path, sub: str, args: list[str]) -> str:
     if sub == "stash":
         sub_op = args[0] if args else ""
@@ -509,9 +606,8 @@ def preview_git_discard(git_cwd: Path, sub: str, args: list[str]) -> str:
             if not a.startswith("-") and (idx == 0 or args[idx - 1] not in {"-s", "--source"})
         ]
     elif sub == "checkout":
-        paths = [
-            a for a in args if not a.startswith("-") and (git_cwd / a).exists()
-        ]
+        non_flags = [a for a in args if not a.startswith("-")]
+        paths = non_flags[1:] if len(non_flags) >= 2 else [a for a in non_flags if (git_cwd / a).exists()]
     else:
         paths = []
 
@@ -693,22 +789,191 @@ def check_git_command(git_cwd: Path, sub: str, args: list[str]) -> tuple[str, st
         return None
 
     if sub == "checkout":
-        has_branch_create = any(a in {"-b", "-B", "--orphan", "-d", "--detach"} for a in args)
-        if not has_branch_create:
-            has_dd = "--" in args
-            dd_idx = args.index("--") if has_dd else -1
-            dd_paths = args[dd_idx + 1 :] if has_dd else []
-            non_flags = [a for a in args if not a.startswith("-")]
-            is_dot = "." in non_flags
-            # `git checkout <file>` where <file> is dirty on disk and not a valid rev/branch
-            existing_file_discard = (
-                len(non_flags) == 1
-                and (git_cwd / non_flags[0]).is_file()
-                and not run_git_ok(git_cwd, "rev-parse", "--verify", "-q", f"refs/heads/{non_flags[0]}")
+        if any(a in {"--help", "-h"} for a in args):
+            return None
+        has_dd = "--" in args
+        dd_idx = args.index("--") if has_dd else -1
+        opt_args = args[:dd_idx] if has_dd else args
+        dd_paths = args[dd_idx + 1 :] if has_dd else []
+
+        create_branch: str | None = None
+        is_create = False
+        is_force_create = False
+        is_detach = False
+        has_force = False
+        positional: list[str] = []
+        val_flags = {"--conflict", "--pathspec-from-file", "-U", "--unified", "--inter-hunk-context"}
+        i = 0
+        while i < len(opt_args):
+            a = opt_args[i]
+            if a == "--orphan":
+                is_create = True
+                if i + 1 < len(opt_args):
+                    create_branch = opt_args[i + 1]
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if a.startswith("--orphan="):
+                is_create = True
+                create_branch = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "--force":
+                has_force = True
+                i += 1
+                continue
+            if a == "--detach":
+                is_detach = True
+                i += 1
+                continue
+            if a in val_flags:
+                i += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and a != "-":
+                cluster = a[1:]
+                skip_next = False
+                for k, ch in enumerate(cluster):
+                    if ch == "f":
+                        has_force = True
+                    elif ch == "d":
+                        is_detach = True
+                    elif ch in {"b", "B"}:
+                        is_create = True
+                        if ch == "B":
+                            is_force_create = True
+                        if k + 1 < len(cluster):
+                            create_branch = cluster[k + 1 :]
+                        elif i + 1 < len(opt_args):
+                            create_branch = opt_args[i + 1]
+                            skip_next = True
+                        break
+                    elif ch == "U":
+                        if k + 1 >= len(cluster):
+                            skip_next = True
+                        break
+                i += 2 if skip_next else 1
+                continue
+            if a == "-" or not a.startswith("-"):
+                positional.append(a)
+            i += 1
+
+        if has_force:
+            preview = preview_git_discard(git_cwd, "checkout", args)
+            return ("ask", f"Safety gate (git checkout --force): confirm before discarding working-tree edits:{preview}")
+        if is_create:
+            return _check_primary_branch_target(
+                git_cwd,
+                create_branch or "<branch>",
+                is_detach=False,
+                is_create=True,
+                is_force_reset=is_force_create,
+                has_start_point=(len(positional) >= 1),
             )
-            if (has_dd and dd_paths) or is_dot or existing_file_discard:
-                preview = preview_git_discard(git_cwd, "checkout", args)
-                return ("ask", f"Safety gate (git checkout discard): confirm before discarding working-tree edits:{preview}")
+        if is_detach:
+            return _check_primary_branch_target(git_cwd, None, is_detach=True, is_create=False)
+
+        is_dot = "." in positional
+        has_treeish_paths = not has_dd and len(positional) >= 2
+        # `git checkout <file>` where <file> is dirty on disk and not a valid rev/branch
+        existing_file_discard = (
+            len(positional) == 1
+            and positional[0] != "-"
+            and (git_cwd / positional[0]).is_file()
+            and not run_git_ok(git_cwd, "rev-parse", "--verify", "-q", f"refs/heads/{positional[0]}")
+        )
+        if (has_dd and dd_paths) or is_dot or existing_file_discard or has_treeish_paths:
+            preview = preview_git_discard(git_cwd, "checkout", args)
+            return ("ask", f"Safety gate (git checkout discard): confirm before discarding working-tree edits:{preview}")
+        if not has_dd and len(positional) == 1:
+            return _check_primary_branch_target(git_cwd, positional[0], is_detach=False, is_create=False)
+        return None
+
+    if sub == "switch":
+        if any(a in {"--help", "-h"} for a in args):
+            return None
+
+        create_branch = None
+        is_create = False
+        is_force_create = False
+        is_detach = False
+        has_discard = False
+        positional = []
+        val_flags = {"--conflict"}
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                positional.extend(args[i + 1 :])
+                break
+            if a in {"--create", "--force-create", "--orphan"}:
+                is_create = True
+                if a == "--force-create":
+                    is_force_create = True
+                if i + 1 < len(args):
+                    create_branch = args[i + 1]
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if a.startswith(("--create=", "--force-create=", "--orphan=")):
+                is_create = True
+                if a.startswith("--force-create="):
+                    is_force_create = True
+                create_branch = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a in {"--force", "--discard-changes"}:
+                has_discard = True
+                i += 1
+                continue
+            if a == "--detach":
+                is_detach = True
+                i += 1
+                continue
+            if a in val_flags:
+                i += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and a != "-":
+                cluster = a[1:]
+                skip_next = False
+                for k, ch in enumerate(cluster):
+                    if ch == "f":
+                        has_discard = True
+                    elif ch == "d":
+                        is_detach = True
+                    elif ch in {"c", "C"}:
+                        is_create = True
+                        if ch == "C":
+                            is_force_create = True
+                        if k + 1 < len(cluster):
+                            create_branch = cluster[k + 1 :]
+                        elif i + 1 < len(args):
+                            create_branch = args[i + 1]
+                            skip_next = True
+                        break
+                i += 2 if skip_next else 1
+                continue
+            if a == "-" or not a.startswith("-"):
+                positional.append(a)
+            i += 1
+
+        if has_discard:
+            preview = preview_git_discard(git_cwd, "checkout", [])
+            return ("ask", f"Safety gate (git switch --discard-changes): confirm before discarding working-tree edits:{preview}")
+        if is_detach:
+            return _check_primary_branch_target(git_cwd, None, is_detach=True, is_create=False)
+        if is_create:
+            return _check_primary_branch_target(
+                git_cwd,
+                create_branch or "<branch>",
+                is_detach=False,
+                is_create=True,
+                is_force_reset=is_force_create,
+                has_start_point=(len(positional) >= 1),
+            )
+        if len(positional) == 1:
+            return _check_primary_branch_target(git_cwd, positional[0], is_detach=False, is_create=False)
         return None
 
     if sub == "clean":

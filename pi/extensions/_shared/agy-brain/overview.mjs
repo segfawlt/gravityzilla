@@ -248,6 +248,7 @@ export function buildHeuristicOutcome(turnRows, { take = null } = {}) {
 		summary: clamp(prose.split("\n").find((l) => l.trim() && !/^#|^---/.test(l.trim())) || "", 95),
 		items: [],
 		evidence: editedFiles.length ? `${editedFiles.length} file${editedFiles.length === 1 ? "" : "s"} edited` : "",
+		editedCount: editedFiles.length,
 		verifyState,
 		source: "heuristic",
 		running: false,
@@ -316,6 +317,34 @@ export function readDiagnostics(cid, home = homedir()) {
 	}
 }
 
+export function resolveTurnOutcome(turnRows, { userStep = -1, storedOutcome = null, take = null } = {}) {
+	const heuristic = buildHeuristicOutcome(turnRows, { take });
+	const same = Boolean(
+		storedOutcome?.kind &&
+			storedOutcome.finalStep === heuristic.finalStep &&
+			(userStep >= 0 ? storedOutcome.userStep === userStep : heuristic.finalStep >= 0),
+	);
+	return same
+		? {
+				...heuristic,
+				kind: storedOutcome.kind,
+				mark: OUTCOME_MARKS[storedOutcome.kind] || heuristic.mark,
+				label: storedOutcome.label || OUTCOME_LABELS[storedOutcome.kind],
+				summary: storedOutcome.summary || heuristic.summary,
+				items: storedOutcome.items,
+				source: "worker",
+			}
+		: heuristic;
+}
+
+export function finalizeTurnSteps(steps, { turnDone = false, outcome = null } = {}) {
+	const list = Array.isArray(steps) ? steps : [];
+	if (!turnDone || !list.length || outcome?.kind === "needs_input" || outcome?.kind === "blocked") {
+		return list;
+	}
+	return list.map((s) => (s.status === "skipped" || s.status === "failed" ? s : { ...s, status: "completed" }));
+}
+
 export function buildOverview(brain, now = Date.now()) {
 	const conv = basename(brain);
 	const geminiDir = dirname(dirname(dirname(brain)));
@@ -340,30 +369,13 @@ export function buildOverview(brain, now = Date.now()) {
 
 	let outcome = null;
 	if (facts.status === "done") {
-		const heuristic = buildHeuristicOutcome(facts.turnRows, { take: fresh?.take ? enrichTake(fresh.take) : null });
-		const storedOut = readOutcomeState(outcomePath(brain));
-		const same = Boolean(
-			storedOut &&
-				storedOut.userStep === facts.userStep &&
-				storedOut.finalStep === heuristic.finalStep &&
-				storedOut.kind,
-		);
-		outcome = same
-			? {
-					...heuristic,
-					kind: storedOut.kind,
-					mark: OUTCOME_MARKS[storedOut.kind] || heuristic.mark,
-					label: storedOut.label || OUTCOME_LABELS[storedOut.kind],
-					summary: storedOut.summary || heuristic.summary,
-					items: storedOut.items,
-					source: "worker",
-				}
-			: heuristic;
+		outcome = resolveTurnOutcome(facts.turnRows, {
+			userStep: facts.userStep,
+			storedOutcome: readOutcomeState(outcomePath(brain)),
+			take: fresh?.take ? enrichTake(fresh.take) : null,
+		});
 	}
-	const steps =
-		facts.status === "done" && outcome?.kind !== "needs_input" && outcome?.kind !== "blocked" && hungSteps.length
-			? hungSteps.map((s) => (s.status === "skipped" || s.status === "failed" ? s : { ...s, status: "completed" }))
-			: hungSteps;
+	const steps = finalizeTurnSteps(hungSteps, { turnDone: facts.status === "done", outcome });
 	const stepProgress = computeStepProgress(steps);
 
 	const wdDir = join(home, ".agents", "watchdog");
@@ -390,14 +402,26 @@ export function buildOverview(brain, now = Date.now()) {
 	});
 	const { used, usedDetails } = collectUsed(facts.turnRows);
 	const prevNative = extractNativeSteps(facts.prevTurnRows);
-	const previous =
-		active && !fresh?.take && (stored?.wants || prevNative.length)
-			? {
-					wants: stored?.wants || "",
-					take: stored?.take ? enrichTake(stored.take) : null,
-					steps: hang(prevNative.length ? prevNative : stored?.steps || []),
-				}
-			: null;
+	let previous = null;
+	if (active && !fresh?.take && (stored?.wants || prevNative.length)) {
+		const prevUserStep = typeof facts.prevUserStep === "number" ? facts.prevUserStep : -1;
+		const prevRawSteps = prevNative.length ? prevNative : stored?.steps || [];
+		const prevStepsMatchPrevTurn = prevNative.length > 0 || (prevUserStep >= 0 && stored?.userStep === prevUserStep);
+		const prevDone = Boolean(facts.prevTurnDone && prevStepsMatchPrevTurn);
+		const prevOutcome =
+			prevDone && prevRawSteps.length > 0
+				? resolveTurnOutcome(facts.prevTurnRows, {
+						userStep: prevUserStep,
+						storedOutcome: readOutcomeState(outcomePath(brain)),
+						take: stored && stored.userStep === prevUserStep && stored.take ? enrichTake(stored.take) : null,
+					})
+				: null;
+		previous = {
+			wants: stored?.wants || "",
+			take: stored?.take ? enrichTake(stored.take) : null,
+			steps: finalizeTurnSteps(hang(prevRawSteps), { turnDone: prevDone, outcome: prevOutcome }),
+		};
+	}
 
 	return {
 		about,

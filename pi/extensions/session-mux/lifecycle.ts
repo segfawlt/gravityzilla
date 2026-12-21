@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -12,7 +13,8 @@ import {
 } from "../_shared/config.ts";
 import { defaultHeartbeatDir, heartbeatFilePath, listActiveHeartbeats, type SessionHeartbeat } from "./heartbeat.ts";
 import { normalizeSessionPath, normDir } from "./progress.ts";
-import { killPoolPane, listAllTmuxPanes, listPoolPanes, POOL_SESSION } from "./tmux-pool.ts";
+import { killPoolPane, listAllTmuxPanes, listPoolPanes, notifyMuxSwap, POOL_SESSION } from "./tmux-pool.ts";
+import { tryCleanupUntouchedAutoWorktree } from "./worktree.ts";
 
 export interface SidebarUiState {
 	sidebarHidden: boolean;
@@ -20,6 +22,24 @@ export interface SidebarUiState {
 
 export function defaultUiStatePath(agentDir = resolveDefaultAgentDir()): string {
 	return join(agentDir, "mux", "ui-state.json");
+}
+
+export function defaultReloadSeqPath(agentDir = resolveDefaultAgentDir()): string {
+	return join(agentDir, "mux", "reload-seq");
+}
+
+export function readReloadSeq(agentDir = resolveDefaultAgentDir()): string {
+	try {
+		return readFileSync(defaultReloadSeqPath(agentDir), "utf8").trim();
+	} catch {
+		return "";
+	}
+}
+
+export function writeReloadSeq(agentDir = resolveDefaultAgentDir()): string {
+	const token = `${Date.now()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+	writeFileAtomicSecure(defaultReloadSeqPath(agentDir), `${token}\n`);
+	return token;
 }
 
 export const DEFAULT_UI_STATE_PATH = defaultUiStatePath();
@@ -205,6 +225,7 @@ export interface CloseBackgroundOptions {
 	sessionFile: string;
 	paneId?: string;
 	heartbeatDir?: string;
+	agentDir?: string;
 	tmuxSocket?: string;
 	termTimeoutMs?: number;
 	killTimeoutMs?: number;
@@ -264,6 +285,10 @@ export async function closeBackgroundLiveSession(opts: CloseBackgroundOptions): 
 	if (!liveMatch) {
 		return { ok: true, alreadyClosed: true };
 	}
+	const closedCwd = liveMatch.cwd;
+	const hadSessionFile = Boolean(opts.sessionFile && existsSync(opts.sessionFile));
+	const isEmptyFile = hadSessionFile && isEmptyUnnamedSessionFile(opts.sessionFile);
+	const wasEmptyOrUnflushed = !hadSessionFile || isEmptyFile;
 
 	if (!verifyPid(liveMatch.pid)) {
 		unlinkHb(liveMatch.paneId);
@@ -287,15 +312,27 @@ export async function closeBackgroundLiveSession(opts: CloseBackgroundOptions): 
 	unlinkHb(liveMatch.paneId);
 
 	const poolPanes = getPoolPanes();
-	const stillRegistered = readHeartbeats().some((hb) => hb.paneId === liveMatch.paneId);
+	const postCloseHeartbeats = readHeartbeats();
+	const remainingHeartbeats = postCloseHeartbeats.filter((hb) => hb.paneId !== liveMatch.paneId);
+	const stillRegistered = postCloseHeartbeats.some((hb) => hb.paneId === liveMatch.paneId);
 	if (poolPanes.has(liveMatch.paneId) && !stillRegistered) {
 		killPool(liveMatch.paneId);
 	}
 
-	if (opts.cleanupEmptySessionFile !== false && isEmptyUnnamedSessionFile(opts.sessionFile)) {
+	if (opts.cleanupEmptySessionFile !== false && isEmptyFile && opts.sessionFile) {
 		try {
 			unlinkSync(opts.sessionFile);
 		} catch {}
+	}
+	if (opts.cleanupEmptySessionFile !== false && wasEmptyOrUnflushed && closedCwd) {
+		tryCleanupUntouchedAutoWorktree(
+			closedCwd,
+			remainingHeartbeats.map((hb) => hb.cwd),
+		);
+	}
+
+	if (opts.agentDir) {
+		notifyMuxSwap(opts.agentDir);
 	}
 
 	return { ok: true, alreadyClosed: false };
@@ -305,10 +342,14 @@ export interface CurrentCleanupPayload {
 	oldPid: number;
 	oldPaneId: string;
 	heartbeatPath: string;
+	swapSeqPath?: string;
 	poolSession?: string;
 	tmuxSocket?: string;
 	op: "close" | "archive" | "delete";
 	sessionFile?: string;
+	cwd?: string;
+	heartbeatsDir?: string;
+	sessionUntouched?: boolean;
 	cid?: string | null;
 	sessionsRootDir?: string;
 	agyBin?: string;

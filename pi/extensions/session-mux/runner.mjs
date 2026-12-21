@@ -83,6 +83,24 @@ function notifyMuxSwap(agentDir) {
 	} catch {}
 }
 
+function heartbeatFilePath(agentDir, paneId) {
+	return join(agentDir, "mux", "heartbeats", `${paneId.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
+}
+
+function cleanupOwnHeartbeat(agentDir, paneId, childPid) {
+	if (!paneId) return false;
+	const hbPath = heartbeatFilePath(agentDir, paneId);
+	if (!existsSync(hbPath)) return false;
+	try {
+		const parsed = JSON.parse(readFileSync(hbPath, "utf8"));
+		if (typeof parsed?.pid === "number" && (parsed.pid === childPid || !isPidAlive(parsed.pid))) {
+			unlinkSync(hbPath);
+			return true;
+		}
+	} catch {}
+	return false;
+}
+
 function isPidAlive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
@@ -215,6 +233,18 @@ if (!cmd) {
 const ignoreSigint = () => {};
 process.on("SIGINT", ignoreSigint);
 
+let broadcastedExit = false;
+let sighupExitTimer = null;
+
+function broadcastPaneExit(agentDir, paneId, childPid) {
+	if (!paneId) return;
+	cleanupOwnHeartbeat(agentDir, paneId, childPid);
+	if (!broadcastedExit) {
+		broadcastedExit = true;
+		notifyMuxSwap(agentDir);
+	}
+}
+
 const child = spawn(cmd, args, {
 	stdio: "inherit",
 	env: { ...process.env, PI_MUX_RUNNER: "1" },
@@ -222,13 +252,46 @@ const child = spawn(cmd, args, {
 delete process.env.PI_MUX_READY_FILE;
 delete process.env.PI_MUX_RUNNER;
 
+const onTermSignal = (sig) => {
+	if (child.pid && child.exitCode === null && child.signalCode === null) {
+		try {
+			process.kill(child.pid, sig);
+		} catch {}
+	}
+	if (sig === "SIGHUP" && !sighupExitTimer) {
+		sighupExitTimer = setTimeout(() => {
+			sighupExitTimer = null;
+			if (process.env.TMUX_PANE) {
+				broadcastPaneExit(muxAgentDir, process.env.TMUX_PANE, child.pid);
+			}
+			process.exit(129);
+		}, 1500);
+		sighupExitTimer.unref?.();
+	}
+};
+const onSighup = () => onTermSignal("SIGHUP");
+const onSigterm = () => onTermSignal("SIGTERM");
+process.on("SIGHUP", onSighup);
+process.on("SIGTERM", onSigterm);
+
+const cleanupSignalListeners = () => {
+	if (sighupExitTimer) {
+		clearTimeout(sighupExitTimer);
+		sighupExitTimer = null;
+	}
+	process.off("SIGHUP", onSighup);
+	process.off("SIGTERM", onSigterm);
+};
+
 child.on("error", (err) => {
+	cleanupSignalListeners();
 	process.off("SIGINT", ignoreSigint);
 	process.stderr.write(`session-mux runner failed to start ${cmd}: ${err.message}\n`);
 	process.exit(1);
 });
 
 child.on("exit", (code, signal) => {
+	cleanupSignalListeners();
 	const exitCode = typeof code === "number" ? code : signal ? 1 : 0;
 	const paneId = process.env.TMUX_PANE;
 	if (!paneId) {
@@ -240,6 +303,7 @@ child.on("exit", (code, signal) => {
 
 	// If this pane is already parked in the hidden pool, just close cleanly.
 	if (!currentSession || currentSession === POOL_SESSION) {
+		broadcastPaneExit(muxAgentDir, paneId, child.pid);
 		process.off("SIGINT", ignoreSigint);
 		process.exit(exitCode);
 	}
@@ -256,7 +320,7 @@ child.on("exit", (code, signal) => {
 		const poolOrder = [...new Set([...rankedPool, ...[...poolPanes].reverse()])];
 		for (const targetPane of poolOrder) {
 			if (runTmuxQuiet(["swap-pane", "-s", targetPane, "-t", paneId])) {
-				notifyMuxSwap(muxAgentDir);
+				broadcastPaneExit(muxAgentDir, paneId, child.pid);
 				process.off("SIGINT", ignoreSigint);
 				process.exit(0);
 			}
@@ -270,7 +334,7 @@ child.on("exit", (code, signal) => {
 	for (const visibleTarget of visibleTargets) {
 		runTmuxQuiet(["switch-client", "-t", visibleTarget]);
 		if (runTmuxQuiet(["select-window", "-t", visibleTarget]) && runTmuxQuiet(["select-pane", "-t", visibleTarget])) {
-			notifyMuxSwap(muxAgentDir);
+			broadcastPaneExit(muxAgentDir, paneId, child.pid);
 			process.off("SIGINT", ignoreSigint);
 			process.exit(exitCode);
 		}
@@ -278,9 +342,12 @@ child.on("exit", (code, signal) => {
 
 	const otherSessionPanes = readTmuxPaneIds(["list-panes", "-s", "-t", currentSession, "-F", "#{pane_id}"], paneId);
 	if (otherSessionPanes.length > 0) {
+		broadcastPaneExit(muxAgentDir, paneId, child.pid);
 		process.off("SIGINT", ignoreSigint);
 		process.exit(exitCode);
 	}
+
+	broadcastPaneExit(muxAgentDir, paneId, child.pid);
 
 	// Keep ignoreSigint registered so Ctrl+C inside the fallback shell doesn't kill the runner.
 	const shell = process.env.SHELL || "/bin/sh";

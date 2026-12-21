@@ -1,10 +1,16 @@
 import { execFile } from "node:child_process";
+import { mkdirSync, watch } from "node:fs";
 import { promisify } from "node:util";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { KeyId, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { getAcpBridgeState, subscribeAcpBridge } from "../_shared/acp-bridge.ts";
 import { formatCompactedContext, isPostCompactStaleUsage } from "../_shared/compact-state.ts";
-import { MAX_COMPACT_THRESHOLD_TOKENS, MIN_COMPACT_THRESHOLD_TOKENS, readPiAgyConfig } from "../_shared/config.ts";
+import {
+	MAX_COMPACT_THRESHOLD_TOKENS,
+	MIN_COMPACT_THRESHOLD_TOKENS,
+	readPiAgyConfig,
+	updatePiAgySection,
+} from "../_shared/config.ts";
 import { type FooterSnapshot, registerFooterSlot, renderFooterLine, updateFooterSnapshot } from "../_shared/footer.ts";
 import { cleanModelName, isAgyProvider } from "../_shared/models.ts";
 import { type DockSlotHandle, getActiveTui, getOrCreateRightDock, setActiveTui } from "../_shared/right-dock.ts";
@@ -13,9 +19,11 @@ import { MarginStore } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
 
-const MIN_COLS = 110;
+const MIN_COLS = 60;
 const MIN_ROWS = 14;
 const POOL_SESSION = "_pi-mux";
+const WATCH_DEBOUNCE_MS = 120;
+const WATCHED_AGENT_FILES = new Set(["pi-agy.json", "agy-autocompact.json"]);
 
 function formatCompactTokens(n: number): string {
 	if (!n || n <= 0) return "0";
@@ -53,9 +61,11 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const focusKey = cfg.keymaps.focusMarginSidebar;
 
 	const store = new MarginStore();
+	store.setUserHidden(cfg.marginOverview.sidebarHidden);
 	let mounted = false;
 	let btwOpen = false;
 	let parkedInMux = false;
+	let parkedCheckSeq = 0;
 	let compactThreshold = cfg.autoCompact.thresholdTokens;
 	let handle: OverlayHandle | null = null;
 	let dockHandle: DockSlotHandle | null = null;
@@ -65,7 +75,25 @@ export default function marginOverview(pi: ExtensionAPI) {
 	let latestCtx: ExtensionContext | null = null;
 	let activeGetGitBranch: (() => string | null) | null = null;
 	let lastOverviewCtxTokens: number | null = null;
+	let agentWatcher: ReturnType<typeof watch> | null = null;
+	let watchedAgentDir = "";
+	let watchTimer: ReturnType<typeof setTimeout> | null = null;
 	let disposed = false;
+
+	const persistUserHidden = (hidden: boolean): void => {
+		try {
+			const agentDir = getAgentDir();
+			const cur = readPiAgyConfig(agentDir);
+			if (cur.marginOverview.sidebarHidden !== hidden) {
+				updatePiAgySection(agentDir, "marginOverview", { sidebarHidden: hidden });
+			}
+		} catch {}
+	};
+
+	const setUserHiddenLocal = (hidden: boolean): void => {
+		store.setUserHidden(hidden);
+		persistUserHidden(hidden);
+	};
 
 	const isSidebarVisibleNow = (tui?: TUI | null): boolean => {
 		const t = tui ?? tuiRef;
@@ -81,6 +109,21 @@ export default function marginOverview(pi: ExtensionAPI) {
 		store.setTimersPaused(paused);
 	};
 
+	const blurOverviewUi = (): void => {
+		const hadModal = store.state.modal !== null;
+		const hadFocus = store.state.focused || Boolean(handle?.isFocused());
+		if (!hadModal && !hadFocus) return;
+		store.setModal(null);
+		store.setFocused(false);
+		if (dockHandle?.isDocked()) {
+			dockHandle.unfocus();
+		} else {
+			handle?.unfocus();
+		}
+		component?.invalidate();
+		tuiRef?.requestRender();
+	};
+
 	const checkTmuxParkedAsync = (): void => {
 		const paneId = process.env.TMUX_PANE;
 		if (!process.env.TMUX || !paneId) {
@@ -90,14 +133,16 @@ export default function marginOverview(pi: ExtensionAPI) {
 			}
 			return;
 		}
+		const seq = ++parkedCheckSeq;
 		const socket = process.env.PI_MUX_TMUX_SOCKET?.trim();
 		const args = [...(socket ? ["-L", socket] : []), "display-message", "-t", paneId, "-p", "#{session_name}"];
 		void execFileAsync("tmux", args, { encoding: "utf8", timeout: 2000 })
 			.then(({ stdout }) => {
-				if (disposed) return;
+				if (disposed || seq !== parkedCheckSeq) return;
 				const nextParked = stdout.trim() === POOL_SESSION;
 				if (nextParked !== parkedInMux) {
 					parkedInMux = nextParked;
+					if (nextParked) blurOverviewUi();
 					syncPauseState();
 				}
 			})
@@ -187,9 +232,15 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const syncVisibility = () => {
 		const show = store.shouldShow();
-		if (!show && handle?.isFocused()) {
-			store.setFocused(false);
-			handle.unfocus();
+		if (!show) {
+			if (store.state.modal !== null) {
+				store.setModal(null);
+			}
+			if (store.state.focused || dockHandle?.isFocused() || handle?.isFocused()) {
+				store.setFocused(false);
+				dockHandle?.unfocus();
+				handle?.unfocus();
+			}
 		}
 		if (dockHandle?.isDocked()) {
 			dockHandle.sync();
@@ -199,6 +250,67 @@ export default function marginOverview(pi: ExtensionAPI) {
 		syncPauseState();
 		component?.invalidate();
 		tuiRef?.requestRender();
+	};
+
+	const applyExternalConfigSync = (): void => {
+		if (disposed) return;
+		let nextCfg: ReturnType<typeof readPiAgyConfig>;
+		try {
+			nextCfg = readPiAgyConfig(getAgentDir(), { strict: true });
+		} catch {
+			return;
+		}
+		if (nextCfg.marginOverview.sidebarHidden !== store.state.userHidden) {
+			store.setUserHidden(nextCfg.marginOverview.sidebarHidden);
+			if (!nextCfg.marginOverview.sidebarHidden && latestCtx) {
+				mountSidebar(latestCtx);
+			}
+			syncVisibility();
+		}
+		if (nextCfg.autoCompact.thresholdTokens !== compactThreshold) {
+			compactThreshold = nextCfg.autoCompact.thresholdTokens;
+			refreshFooterState(latestCtx);
+			component?.invalidate();
+			tuiRef?.requestRender();
+		}
+	};
+
+	const stopAgentWatcher = (): void => {
+		if (watchTimer) {
+			clearTimeout(watchTimer);
+			watchTimer = null;
+		}
+		try {
+			agentWatcher?.close();
+		} catch {}
+		agentWatcher = null;
+		watchedAgentDir = "";
+	};
+
+	const ensureAgentWatcher = (): void => {
+		if (disposed) return;
+		const agentDir = getAgentDir();
+		if (agentWatcher && watchedAgentDir === agentDir) return;
+		stopAgentWatcher();
+		try {
+			mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+		} catch {}
+		try {
+			const watcher = watch(agentDir, (_eventType, filename) => {
+				const name = filename ? String(filename) : "";
+				if (name && !WATCHED_AGENT_FILES.has(name)) return;
+				if (watchTimer) clearTimeout(watchTimer);
+				watchTimer = setTimeout(() => {
+					watchTimer = null;
+					applyExternalConfigSync();
+				}, WATCH_DEBOUNCE_MS);
+				watchTimer.unref?.();
+			});
+			(watcher as { unref?: () => void }).unref?.();
+			watcher.on("error", () => {});
+			agentWatcher = watcher;
+			watchedAgentDir = agentDir;
+		} catch {}
 	};
 
 	const unsubscribe = store.subscribe(() => {
@@ -223,10 +335,16 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const unsubMuxParked = pi.events.on("mux:parked", (data) => {
 		const rec = data as { parked?: unknown } | undefined;
 		const nextParked = Boolean(rec?.parked);
+		parkedCheckSeq += 1;
 		if (nextParked !== parkedInMux) {
 			parkedInMux = nextParked;
+			if (nextParked) blurOverviewUi();
 			syncPauseState();
 		}
+	});
+
+	const unsubMuxBlur = pi.events.on("mux:blur", () => {
+		blurOverviewUi();
 	});
 
 	const unsubSuspend = pi.events.on("margin:suspend", () => {
@@ -319,8 +437,14 @@ export default function marginOverview(pi: ExtensionAPI) {
 					const docked = Boolean(dockHandle?.isDocked());
 					const cols = tui.terminal?.columns ?? width;
 					const rows = tui.terminal?.rows ?? 0;
-					const sidebarActive = !docked && (isSidebarVisibleNow(tui) || (btwOpen && cols >= 80 && rows >= 12));
-					const sidebarW = sidebarActive ? Math.max(34, Math.floor(cols * 0.34)) : 0;
+					const marginVisible = isSidebarVisibleNow(tui);
+					const btwFallback = !marginVisible && btwOpen && cols >= MIN_COLS && rows >= 12;
+					const sidebarActive = !docked && (marginVisible || btwFallback);
+					const sidebarW = !sidebarActive
+						? 0
+						: marginVisible
+							? Math.min(44, Math.max(28, Math.floor(cols * 0.26)))
+							: Math.max(34, Math.floor(cols * 0.34));
 					const barWidth = sidebarActive ? Math.max(16, Math.min(width, cols - sidebarW - 1)) : width;
 
 					return [renderFooterLine({ width: barWidth, theme })];
@@ -337,20 +461,14 @@ export default function marginOverview(pi: ExtensionAPI) {
 			const activeTui = tuiRef;
 			const compatHandle: OverlayHandle = {
 				hide: () => {
-					store.setUserHidden(true);
-					store.setFocused(false);
-					dockHandle?.unfocus();
-					dockHandle?.sync();
-					syncPauseState(activeTui);
+					store.setModal(null);
+					setUserHiddenLocal(true);
+					syncVisibility();
 				},
 				setHidden: (hidden: boolean) => {
-					store.setUserHidden(hidden);
-					if (hidden) {
-						store.setFocused(false);
-						dockHandle?.unfocus();
-					}
-					dockHandle?.sync();
-					syncPauseState(activeTui);
+					if (hidden) store.setModal(null);
+					setUserHiddenLocal(hidden);
+					syncVisibility();
 				},
 				isHidden: () => !store.shouldShow(),
 				focus: () => dockHandle?.focus(),
@@ -364,7 +482,16 @@ export default function marginOverview(pi: ExtensionAPI) {
 				() => ctx.ui.theme,
 				() => compatHandle,
 				(text) => ctx.ui.pasteToEditor(text),
-				{ fullHeight: true, toggleKey, focusKey },
+				{
+					fullHeight: true,
+					toggleKey,
+					focusKey,
+					onHide: () => {
+						store.setModal(null);
+						setUserHiddenLocal(true);
+						syncVisibility();
+					},
+				},
 			);
 			component = comp;
 			handle = compatHandle;
@@ -373,6 +500,10 @@ export default function marginOverview(pi: ExtensionAPI) {
 				priority: 10,
 				component: comp,
 				isVisible: (w, h) => w >= MIN_COLS && h >= MIN_ROWS && store.shouldShow(),
+				preferredWidth: (cols, _rows, both) =>
+					both
+						? Math.min(36, Math.max(26, Math.floor(cols * 0.23)))
+						: Math.min(44, Math.max(28, Math.floor(cols * 0.26))),
 				onFocusChange: (focused) => {
 					store.setFocused(focused);
 					component?.invalidate();
@@ -401,7 +532,15 @@ export default function marginOverview(pi: ExtensionAPI) {
 						() => ctx.ui.theme ?? theme,
 						() => handle,
 						(text) => ctx.ui.pasteToEditor(text),
-						{ toggleKey, focusKey },
+						{
+							toggleKey,
+							focusKey,
+							onHide: () => {
+								store.setModal(null);
+								setUserHiddenLocal(true);
+								syncVisibility();
+							},
+						},
 					);
 					component = comp;
 					return {
@@ -421,8 +560,8 @@ export default function marginOverview(pi: ExtensionAPI) {
 					overlay: true,
 					overlayOptions: () => ({
 						anchor: "top-right",
-						width: "34%",
-						minWidth: 34,
+						width: "26%",
+						minWidth: 28,
 						maxHeight: "100%",
 						nonCapturing: true,
 						visible: (w: number, h: number) => w >= MIN_COLS && h >= MIN_ROWS && store.shouldShow(),
@@ -452,19 +591,15 @@ export default function marginOverview(pi: ExtensionAPI) {
 			btwOpen = false;
 			pi.events.emit("btw:close", undefined);
 			store.setExternalHidden(false);
-			store.setUserHidden(false);
+			setUserHiddenLocal(false);
 			mountSidebar(ctx);
 			syncVisibility();
 			return;
 		}
 		const nextHidden = !store.state.userHidden;
-		store.setUserHidden(nextHidden);
+		setUserHiddenLocal(nextHidden);
 		if (!nextHidden) {
 			mountSidebar(ctx);
-			const cols = tuiRef?.terminal?.columns ?? 0;
-			if (cols > 0 && cols < MIN_COLS) {
-				ctx.ui.notify(`Margin sidebar needs at least ${MIN_COLS} columns (currently ${cols}).`, "info");
-			}
 		}
 		syncVisibility();
 	};
@@ -475,14 +610,39 @@ export default function marginOverview(pi: ExtensionAPI) {
 			ctx.ui.notify("Margin Overview is active on Antigravity models.", "info");
 			return;
 		}
+		const cols = tuiRef?.terminal?.columns ?? 0;
+		const rows = tuiRef?.terminal?.rows ?? 0;
+		if ((cols > 0 && cols < MIN_COLS) || (rows > 0 && rows < MIN_ROWS)) {
+			return;
+		}
+		let unhid = false;
+		if (store.state.externalHidden) {
+			btwOpen = false;
+			pi.events.emit("btw:close", undefined);
+			store.setExternalHidden(false);
+			unhid = true;
+		}
 		if (store.state.userHidden) {
-			store.setUserHidden(false);
-			syncVisibility();
+			setUserHiddenLocal(false);
+			unhid = true;
 		}
 		mountSidebar(ctx);
+		if (unhid) {
+			syncVisibility();
+		}
+		if (!store.shouldShow()) {
+			return;
+		}
 		if (!handle) {
 			queueMicrotask(() => {
-				if (handle) {
+				const nextCols = tuiRef?.terminal?.columns ?? 0;
+				const nextRows = tuiRef?.terminal?.rows ?? 0;
+				if (
+					handle &&
+					store.shouldShow() &&
+					(nextCols <= 0 || nextCols >= MIN_COLS) &&
+					(nextRows <= 0 || nextRows >= MIN_ROWS)
+				) {
 					store.setFocused(true);
 					handle.focus();
 					component?.invalidate();
@@ -505,6 +665,9 @@ export default function marginOverview(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
 		latestCtx = ctx;
+		const latestCfg = readPiAgyConfig(getAgentDir());
+		compactThreshold = latestCfg.autoCompact.thresholdTokens;
+		store.setUserHidden(latestCfg.marginOverview.sidebarHidden);
 		const acp = getAcpBridgeState();
 		store.resetSession({
 			cwd: ctx.cwd,
@@ -518,6 +681,9 @@ export default function marginOverview(pi: ExtensionAPI) {
 		refreshFooterState(ctx);
 		if (ctx.mode === "tui") {
 			store.startQuotaPolling();
+		}
+		if (ctx.mode === "tui" || ctx.hasUI) {
+			ensureAgentWatcher();
 		}
 		syncVisibility();
 		checkTmuxParkedAsync();
@@ -586,9 +752,11 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		disposed = true;
+		stopAgentWatcher();
 		unsubscribe();
 		unsubAcp();
 		unsubMuxParked();
+		unsubMuxBlur();
 		unsubSuspend();
 		unsubResume();
 		unsubModelEffort();
@@ -612,10 +780,12 @@ export default function marginOverview(pi: ExtensionAPI) {
 		mounted = false;
 	});
 
-	pi.registerShortcut(toggleKey as KeyId, {
-		description: "Toggle Margin Overview sidebar",
-		handler: (ctx) => toggleVisibility(ctx),
-	});
+	if (toggleKey) {
+		pi.registerShortcut(toggleKey as KeyId, {
+			description: "Toggle Margin Overview sidebar",
+			handler: (ctx) => toggleVisibility(ctx),
+		});
+	}
 
 	pi.registerShortcut(focusKey as KeyId, {
 		description: "Focus or unfocus Margin Overview sidebar",
@@ -637,11 +807,11 @@ export default function marginOverview(pi: ExtensionAPI) {
 					pi.events.emit("btw:close", undefined);
 					store.setExternalHidden(false);
 				}
-				store.setUserHidden(false);
+				setUserHiddenLocal(false);
 				mountSidebar(ctx);
 				syncVisibility();
 			} else if (sub === "hide") {
-				store.setUserHidden(true);
+				setUserHiddenLocal(true);
 				syncVisibility();
 			} else if (sub === "refresh") {
 				store.poll({ force: true, triggerTopics: false });

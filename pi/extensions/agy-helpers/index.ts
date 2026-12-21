@@ -1,3 +1,4 @@
+import { mkdirSync, watch } from "node:fs";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	type AcpBridgeState,
@@ -25,6 +26,9 @@ import {
 	parseThreshold,
 	wasLastUserMessageCompact,
 } from "./helpers.ts";
+
+const WATCH_DEBOUNCE_MS = 120;
+const WATCHED_AGENT_FILES = new Set(["pi-agy.json", "agy-autocompact.json"]);
 
 interface DeferredPrompt {
 	text: string;
@@ -57,6 +61,73 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 	let modeRequestedForSession = false;
 	let pendingDeferredPrompt: DeferredPrompt | null = null;
 	let inFlightCompactDeferred: DeferredPrompt | null = null;
+	let isShutDown = false;
+	let agentWatcher: ReturnType<typeof watch> | null = null;
+	let watchedAgentDir = "";
+	let watchTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const applyExternalConfigSync = (): void => {
+		if (isShutDown) return;
+		let nextCfg: PiAgyConfig;
+		try {
+			nextCfg = readPiAgyConfig(getAgentDir(), { strict: true });
+		} catch {
+			return;
+		}
+		const enabledChanged = !configLoaded || nextCfg.autoCompact.enabled !== config.autoCompact.enabled;
+		const thresholdChanged =
+			!configLoaded || nextCfg.autoCompact.thresholdTokens !== config.autoCompact.thresholdTokens;
+		const lockEnabledNow = nextCfg.autoMode.lock && (!configLoaded || !config.autoMode.lock);
+		config = nextCfg;
+		configLoaded = true;
+		if (enabledChanged || thresholdChanged) {
+			pi.events.emit("autocompact:changed", { ...config.autoCompact });
+		}
+		if (thresholdChanged) {
+			emitAcpCompact(pi, { thresholdTokens: config.autoCompact.thresholdTokens });
+		}
+		if (lockEnabledNow) {
+			maybeEnforceLockedAuto(latestBridgeState.mode);
+		}
+	};
+
+	const stopAgentWatcher = (): void => {
+		if (watchTimer) {
+			clearTimeout(watchTimer);
+			watchTimer = null;
+		}
+		try {
+			agentWatcher?.close();
+		} catch {}
+		agentWatcher = null;
+		watchedAgentDir = "";
+	};
+
+	const ensureAgentWatcher = (): void => {
+		if (isShutDown) return;
+		const agentDir = getAgentDir();
+		if (agentWatcher && watchedAgentDir === agentDir) return;
+		stopAgentWatcher();
+		try {
+			mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+		} catch {}
+		try {
+			const watcher = watch(agentDir, (_eventType, filename) => {
+				const name = filename ? String(filename) : "";
+				if (name && !WATCHED_AGENT_FILES.has(name)) return;
+				if (watchTimer) clearTimeout(watchTimer);
+				watchTimer = setTimeout(() => {
+					watchTimer = null;
+					applyExternalConfigSync();
+				}, WATCH_DEBOUNCE_MS);
+				watchTimer.unref?.();
+			});
+			(watcher as { unref?: () => void }).unref?.();
+			watcher.on("error", () => {});
+			agentWatcher = watcher;
+			watchedAgentDir = agentDir;
+		} catch {}
+	};
 
 	const readExplicitAgyModeFlag = (): string | undefined => {
 		try {
@@ -288,6 +359,7 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		isShutDown = false;
 		latestCtx = ctx;
 		reloadConfig();
 		tracker.reset();
@@ -295,6 +367,9 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 		modeRequestedForSession = false;
 		pendingDeferredPrompt = null;
 		inFlightCompactDeferred = null;
+		if (ctx.mode === "tui" || ctx.hasUI) {
+			ensureAgentWatcher();
+		}
 		emitAcpCompact(pi, { thresholdTokens: config.autoCompact.thresholdTokens });
 		maybeRequestDefaultModeLazily(ctx);
 	});
@@ -423,6 +498,8 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		isShutDown = true;
+		stopAgentWatcher();
 		unsubBridge();
 		unsubEnforceAuto();
 		latestCtx = null;

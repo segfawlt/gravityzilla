@@ -13,12 +13,13 @@ const MAX_OUTPUT_TOKENS = 65_536;
 const DEFAULT_FALLBACK_SPECS: ReadonlyArray<{ id: string; name: string }> = [
 	{ id: "carbon:tasks", name: "Gemini 4 Carbon (Tasks)" },
 	{ id: "neon:tasks", name: "Gemini 4 Neon (Tasks)" },
-	{ id: "4-hydrogen:tasks", name: "Gemini 4 Hydrogen (Tasks)" },
+	{ id: "helium:tasks", name: "Gemini Helium (Tasks)" },
 ];
 
 const SLUG_LABELS: Record<string, string> = {
 	carbon: "Gemini 4 Carbon",
 	neon: "Gemini 4 Neon",
+	helium: "Gemini Helium",
 	"4-hydrogen": "Gemini 4 Hydrogen",
 	auto: "Gemini Auto",
 };
@@ -50,6 +51,9 @@ function formatTasksDisplayName(id: string, rawDisplayName: unknown): string {
 	const raw = typeof rawDisplayName === "string" ? rawDisplayName.trim() : "";
 	let base = raw || SLUG_LABELS[slug] || slug;
 	base = base.replace(/\s*\(tasks\)\s*$/i, "").trim();
+	if (/^h[eê]-?li$/i.test(base)) {
+		base = "Helium";
+	}
 	return `${base} (Tasks)`;
 }
 

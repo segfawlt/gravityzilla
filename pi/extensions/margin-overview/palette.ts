@@ -23,9 +23,12 @@ export function paintLine(
 	const w = Math.max(1, Math.floor(width));
 	const leftChar = opts?.leftChar ?? "│";
 	const border = leftChar ? pt.fg(opts?.borderRole ?? "border", leftChar) : "";
-	const prefix = leftChar ? `${border}  ` : "";
-	const prefixWidth = leftChar ? 3 : 0;
-	const rightPad = Math.max(0, opts?.rightPad ?? 2);
+	if (w <= 1 && leftChar) {
+		return `${border}${FULL_RESET}`;
+	}
+	const prefix = leftChar ? `${border} ` : "";
+	const prefixWidth = leftChar ? 2 : 0;
+	const rightPad = Math.max(0, opts?.rightPad ?? 0);
 	const innerWidth = Math.max(0, w - prefixWidth - rightPad);
 
 	const truncated =

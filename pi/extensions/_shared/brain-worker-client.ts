@@ -49,6 +49,8 @@ export interface PollSessionsProgressRequest {
 	nowMs?: number;
 }
 
+export type SessionOutcomeKind = "" | "clear" | "needs_input" | "caveats" | "blocked";
+
 export interface SessionProgressItem {
 	cid: string | null;
 	status: "working" | "planning" | "done" | "idle" | "aborted" | "stopped";
@@ -63,6 +65,12 @@ export interface SessionProgressItem {
 	totalCount: number;
 	activeStepText: string;
 	pill: string;
+	outcomeKind?: SessionOutcomeKind;
+	outcomeLabel?: string;
+	outcomeSummary?: string;
+	topicsSummary?: string;
+	editedCount?: number;
+	diagErrors?: number;
 }
 
 interface PendingRequest {

@@ -512,6 +512,7 @@ export function summarize(rows, now = Date.now()) {
 			prevTurnDone = true;
 	}
 	const user = lastUser >= 0 ? rows[lastUser] : null;
+	const prevUserStep = prevUser >= 0 ? Number(rows[prevUser].step_index) : -1;
 	const lastWork = [...turn].reverse().find((r) => r.type !== "CHECKPOINT" && r.type !== "SYSTEM_MESSAGE") ?? null;
 	const lastAt = (lastWork ?? user)?.created_at ?? rows[rows.length - 1]?.created_at ?? null;
 	const age = lastAt ? now - Date.parse(lastAt) : 0;
@@ -527,6 +528,7 @@ export function summarize(rows, now = Date.now()) {
 		status,
 		ask: user ? stripUserText(user.content) : "",
 		userStep: user ? Number(user.step_index) : -1,
+		prevUserStep,
 		turnStartedAt: user?.created_at ?? null,
 		lastStepAt: lastAt,
 		used,

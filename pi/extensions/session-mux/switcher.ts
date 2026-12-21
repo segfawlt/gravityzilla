@@ -108,6 +108,7 @@ export interface SessionMuxPickerOptions {
 	progressCache: SessionProgressCache;
 	loadLive: () => { live: SessionHeartbeat[]; poolPanes: Set<string> };
 	loadSavedSessions: () => Promise<SessionInfo[]>;
+	loadArchivedFiles?: () => ReadonlySet<string>;
 	initialSavedSessions?: SessionInfo[];
 	initialArchivedFiles?: ReadonlySet<string>;
 	initialMode?: "sessions" | "pick-folder";
@@ -138,6 +139,7 @@ export class SessionMuxPicker implements Component {
 	#progressCache: SessionProgressCache;
 	#loadLive: () => { live: SessionHeartbeat[]; poolPanes: Set<string> };
 	#loadSavedSessions: () => Promise<SessionInfo[]>;
+	#loadArchivedFiles?: () => ReadonlySet<string>;
 	#onRename: (item: CatalogSessionItem, nextName: string) => Promise<void> | void;
 	#onArchiveChange?: (archivedFiles: ReadonlySet<string>) => Promise<void> | void;
 	#onCloseSession?: (
@@ -161,6 +163,11 @@ export class SessionMuxPicker implements Component {
 	#showArchived = false;
 	#loadingSaved = true;
 	#savedLoadPromise: Promise<void> | null = null;
+	#savedReloadInFlight = false;
+	#pendingSavedReload = false;
+	#renameSeq = 0;
+	#archiveWriteCount = 0;
+	#cancelled = false;
 	#deletedSessionKeys = new Set<string>();
 	#deleteInFlight = false;
 	#deletingFiles = new Set<string>();
@@ -202,6 +209,7 @@ export class SessionMuxPicker implements Component {
 		this.#progressCache = opts.progressCache;
 		this.#loadLive = opts.loadLive;
 		this.#loadSavedSessions = opts.loadSavedSessions;
+		this.#loadArchivedFiles = opts.loadArchivedFiles;
 		this.#onRename = opts.onRename;
 		this.#onArchiveChange = opts.onArchiveChange;
 		this.#onCloseSession = opts.onCloseSession;
@@ -299,10 +307,78 @@ export class SessionMuxPicker implements Component {
 		await this.#refreshOpenedAndVisibleProgress();
 	}
 
+	cancel(): void {
+		if (!this.#disposed && !this.#cancelled) {
+			this.#cancelled = true;
+			this.#onDone({ kind: "cancel" });
+		}
+	}
+
+	refreshFromExternal(): void {
+		if (this.#disposed) return;
+		this.#refreshLiveOnly();
+	}
+
 	#computeLiveSig(live: readonly SessionHeartbeat[], poolPanes: ReadonlySet<string>): string {
 		return `${[...poolPanes].sort().join(",")}::${live
 			.map((hb) => `${hb.paneId}:${hb.sessionFile}:${hb.busy ? 1 : 0}:${hb.unreadDone ? 1 : 0}:${hb.label ?? ""}`)
 			.join("|")}`;
+	}
+
+	#syncExternalArchivedFiles(): boolean {
+		if (!this.#loadArchivedFiles || this.#deleteInFlight || this.#archiveWriteCount > 0) return false;
+		let loaded: ReadonlySet<string>;
+		try {
+			loaded = this.#loadArchivedFiles();
+		} catch {
+			return false;
+		}
+		const nextArchived = new Set<string>();
+		for (const filePath of loaded) {
+			const normalized = normalizeSessionPath(filePath);
+			if (normalized) nextArchived.add(normalized);
+		}
+		if (nextArchived.size === this.#archivedFiles.size) {
+			let same = true;
+			for (const entry of nextArchived) {
+				if (!this.#archivedFiles.has(entry)) {
+					same = false;
+					break;
+				}
+			}
+			if (same) return false;
+		}
+		this.#archivedFiles = nextArchived;
+		return true;
+	}
+
+	#reloadSavedSessionsAsync(): void {
+		if (this.#loadingSaved || this.#deleteInFlight || this.#disposed) return;
+		if (this.#savedReloadInFlight) {
+			this.#pendingSavedReload = true;
+			return;
+		}
+		const seq = this.#renameSeq;
+		this.#savedReloadInFlight = true;
+		void this.#loadSavedSessions()
+			.then((loaded) => {
+				if (this.#disposed || this.#deleteInFlight) return;
+				if (seq !== this.#renameSeq) {
+					this.#pendingSavedReload = true;
+					return;
+				}
+				this.#savedSessions = loaded.filter((s) => !this.#deletedSessionKeys.has(this.#sessionKey(s.path)));
+				this.#rebuildRows(this.selectedItem?.sessionFile);
+				this.#markDirtyAndRender();
+			})
+			.catch(() => {})
+			.finally(() => {
+				this.#savedReloadInFlight = false;
+				if (!this.#disposed && !this.#deleteInFlight && this.#pendingSavedReload) {
+					this.#pendingSavedReload = false;
+					this.#reloadSavedSessionsAsync();
+				}
+			});
 	}
 
 	#refreshLiveOnly(): void {
@@ -312,17 +388,21 @@ export class SessionMuxPicker implements Component {
 		this.#lastLiveSig = nextSig;
 		this.#live = snap.live;
 		this.#poolPanes = snap.poolPanes;
-		if (liveChanged) {
+		const archiveChanged = this.#syncExternalArchivedFiles();
+		if (liveChanged || archiveChanged) {
 			this.#rebuildRows(this.selectedItem?.sessionFile);
 		}
+		if (liveChanged) {
+			this.#reloadSavedSessionsAsync();
+		}
 		if (this.#refreshInFlight) {
-			if (liveChanged) this.#tui.requestRender();
+			if (liveChanged || archiveChanged) this.#markDirtyAndRender();
 			return;
 		}
 		this.#refreshInFlight = true;
 		void this.#refreshOpenedAndVisibleProgress()
 			.then((progressChanged) => {
-				if (!this.#disposed && (liveChanged || progressChanged)) this.#tui.requestRender();
+				if (!this.#disposed && (liveChanged || archiveChanged || progressChanged)) this.#markDirtyAndRender();
 			})
 			.catch(() => {})
 			.finally(() => {
@@ -374,7 +454,12 @@ export class SessionMuxPicker implements Component {
 				prev.pill !== prog.pill ||
 				prev.status !== prog.status ||
 				prev.goal !== prog.goal ||
-				prev.activeStepText !== prog.activeStepText
+				prev.activeStepText !== prog.activeStepText ||
+				prev.doneCount !== prog.doneCount ||
+				prev.totalCount !== prog.totalCount ||
+				prev.stepsFromPrevTurn !== prog.stepsFromPrevTurn ||
+				prev.steps.length !== prog.steps.length ||
+				prev.steps.some((s, idx) => s.status !== prog.steps[idx]?.status || s.text !== prog.steps[idx]?.text)
 			) {
 				changed = true;
 			}
@@ -440,13 +525,18 @@ export class SessionMuxPicker implements Component {
 		try {
 			const maybePromise = this.#onArchiveChange?.(new Set(this.#archivedFiles));
 			if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
-				const promise = Promise.resolve(maybePromise).then(
-					() => true,
-					(err) => {
-						this.#rollbackArchiveError(prevSnapshot, err);
-						return false;
-					},
-				);
+				this.#archiveWriteCount += 1;
+				const promise = Promise.resolve(maybePromise)
+					.then(
+						() => true,
+						(err) => {
+							this.#rollbackArchiveError(prevSnapshot, err);
+							return false;
+						},
+					)
+					.finally(() => {
+						this.#archiveWriteCount = Math.max(0, this.#archiveWriteCount - 1);
+					});
 				return { ok: true, promise };
 			}
 			return { ok: true };
@@ -1351,9 +1441,11 @@ export class SessionMuxPicker implements Component {
 				const next = mode.draft.trim();
 				this.#inputMode = null;
 				if (next) {
+					this.#renameSeq += 1;
 					void Promise.resolve(this.#onRename(mode.target, next))
 						.then(() => {
 							if (this.#disposed) return;
+							this.#renameSeq += 1;
 							mode.target.title = next;
 							if (mode.target.kind === "closed") mode.target.info.name = next;
 							else mode.target.heartbeat.label = next;

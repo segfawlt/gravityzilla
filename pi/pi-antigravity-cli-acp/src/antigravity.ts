@@ -1,7 +1,9 @@
+import { existsSync, watch } from "node:fs";
+import { basename, dirname } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, VERSION } from "@earendil-works/pi-coding-agent";
 
 import { launch, type RunningAgent, resolveAgent } from "./agent.ts";
-import { type Catalog, learn, PROVIDER, piModels, readCatalog, writeCatalog } from "./catalog.ts";
+import { type Catalog, learn, PROVIDER, piModels, readCatalog, readCatalogStrict, writeCatalog } from "./catalog.ts";
 import { AcpClient, SignInRequired, type Workspace } from "./client.ts";
 import { Conversation, parseAnchor } from "./conversation.ts";
 import { answerElicitation } from "./elicit.ts";
@@ -20,6 +22,8 @@ const STATUS = "antigravity";
 const PLAN = "antigravity-plan";
 const ACP_BRIDGE_SYMBOL = Symbol.for("pi.extensions.acpBridge.v1");
 const ACP_EVENT_STATE = "acp:state";
+export const ACP_EVENT_MODELS_CHANGED = "models:catalog-changed";
+const CATALOG_WATCH_DEBOUNCE_MS = 120;
 const DEFAULT_COMPACT_THRESHOLD_TOKENS = 300_000;
 
 export const selected = (ctx: ExtensionContext | undefined) => ctx?.model?.provider === PROVIDER;
@@ -99,6 +103,9 @@ export class Antigravity {
 	#catalog: Catalog;
 	#savedCatalog: string;
 	#published = "";
+	#hasPublishedOnce = false;
+	#catalogWatcher: ReturnType<typeof watch> | undefined;
+	#catalogWatchTimer: ReturnType<typeof setTimeout> | undefined;
 	#pane: ExtensionContext | undefined;
 	#running = false;
 	#wantedMode: string | undefined;
@@ -181,6 +188,55 @@ export class Antigravity {
 			stream: this.#stream,
 			streamSimple: this.#stream,
 		});
+		if (this.#hasPublishedOnce) {
+			this.#pi.events?.emit?.(ACP_EVENT_MODELS_CHANGED, { provider: PROVIDER });
+		}
+		this.#hasPublishedOnce = true;
+	}
+
+	reloadCatalogFromDisk(): boolean {
+		if (!existsSync(this.#catalogFile)) return false;
+		const next = readCatalogStrict(this.#catalogFile);
+		if (!next) return false;
+		const serialized = JSON.stringify(next);
+		if (serialized === this.#savedCatalog) return false;
+		this.#catalog = next;
+		this.#savedCatalog = serialized;
+		if (!this.#running) this.publish();
+		return true;
+	}
+
+	#ensureCatalogWatcher() {
+		if (this.#catalogWatcher) return;
+		const dir = dirname(this.#catalogFile);
+		if (!existsSync(dir)) return;
+		const targetName = basename(this.#catalogFile);
+		try {
+			const watcher = watch(dir, (_eventType, filename) => {
+				const name = filename ? String(filename) : "";
+				if (name && name !== targetName) return;
+				if (this.#catalogWatchTimer) clearTimeout(this.#catalogWatchTimer);
+				this.#catalogWatchTimer = setTimeout(() => {
+					this.#catalogWatchTimer = undefined;
+					this.reloadCatalogFromDisk();
+				}, CATALOG_WATCH_DEBOUNCE_MS);
+				this.#catalogWatchTimer.unref?.();
+			});
+			(watcher as { unref?: () => void }).unref?.();
+			watcher.on("error", () => {});
+			this.#catalogWatcher = watcher;
+		} catch {}
+	}
+
+	#stopCatalogWatcher() {
+		if (this.#catalogWatchTimer) {
+			clearTimeout(this.#catalogWatchTimer);
+			this.#catalogWatchTimer = undefined;
+		}
+		try {
+			this.#catalogWatcher?.close();
+		} catch {}
+		this.#catalogWatcher = undefined;
 	}
 
 	sessionStarted(ctx: ExtensionContext) {
@@ -208,6 +264,7 @@ export class Antigravity {
 		this.#syncTool();
 		this.#showStatus();
 		this.#publishBridgeState();
+		this.#ensureCatalogWatcher();
 	}
 
 	modelSelected(ctx: ExtensionContext) {
@@ -242,6 +299,7 @@ export class Antigravity {
 	}
 
 	shutdown() {
+		this.#stopCatalogWatcher();
 		this.#lastKnownMode = undefined;
 		this.#wantedMode = undefined;
 		this.#forget();
@@ -388,6 +446,7 @@ export class Antigravity {
 		try {
 			writeCatalog(this.#catalogFile, next);
 			this.#savedCatalog = serialized;
+			this.#ensureCatalogWatcher();
 		} catch {}
 		if (!this.#running) this.publish();
 	}

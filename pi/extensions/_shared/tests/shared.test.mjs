@@ -15,7 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Text, TuiAltScreen } from "@earendil-works/pi-tui";
+import { Container, HStack, Text, TuiAltScreen } from "@earendil-works/pi-tui";
 
 import {
 	ACP_BRIDGE_SYMBOL,
@@ -53,6 +53,8 @@ import {
 	DEFAULT_KEYMAPS,
 	DEFAULT_PI_AGY_CONFIG,
 	getPiAgyConfigPath,
+	normalizeKeymapsSection,
+	normalizeModelEffortSection,
 	readPiAgyConfig,
 	updatePiAgySection,
 	writePiAgyConfig,
@@ -85,7 +87,7 @@ import {
 	readChildLines,
 	setLayoutRoot,
 } from "../pi-tui-adapter.ts";
-import { getOrCreateRightDock } from "../right-dock.ts";
+import { getExistingRightDock, getOrCreateRightDock } from "../right-dock.ts";
 import { VisualRangeSelection } from "../visual-select.ts";
 
 function makeDummyBus() {
@@ -199,6 +201,181 @@ test("pi-tui-adapter & right-dock degrade cleanly on non-viewport TUIs and attac
 	}
 });
 
+test("RightDock clears and replaces stale instances across createInteractiveTuiReference Proxy without deleteProperty", () => {
+	const DOCK_SYM = Symbol.for("pi.extensions.rightDock.v1");
+	const renderer = new TuiAltScreen(makeFakeTerminal(120, 24), false);
+	const uiProxy = new Proxy(
+		{},
+		{
+			get(_target, prop) {
+				const value = Reflect.get(renderer, prop, renderer);
+				return typeof value === "function" ? value.bind(renderer) : value;
+			},
+			set(_target, prop, value) {
+				return Reflect.set(renderer, prop, value, renderer);
+			},
+			has(_target, prop) {
+				return Reflect.has(renderer, prop);
+			},
+			getPrototypeOf() {
+				return Reflect.getPrototypeOf(renderer);
+			},
+		},
+	);
+
+	let shortcutCalls = 0;
+	const editor = {
+		focused: false,
+		render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+		invalidate() {},
+		handleInput() {},
+		onExtensionShortcut(data) {
+			if (data === "\x1bp") {
+				shortcutCalls += 1;
+				return true;
+			}
+			return false;
+		},
+	};
+	const root = new Container();
+	root.addChild(editor);
+	uiProxy.setLayoutRoot(root);
+	uiProxy.setFocus(editor);
+	uiProxy.start();
+
+	try {
+		// 1. Disposing the last slot must clear the dock on the underlying renderer through Proxy.set.
+		const dock1 = getOrCreateRightDock(uiProxy);
+		assert.ok(dock1);
+		const slot1 = dock1.register({
+			id: "left-1",
+			side: "left",
+			priority: 10,
+			component: new Text("LEFT", 0, 0),
+			isVisible: () => true,
+		});
+		slot1.dispose();
+		assert.equal(renderer[DOCK_SYM], undefined);
+		const dock2 = getOrCreateRightDock(uiProxy);
+		assert.ok(dock2);
+		assert.notEqual(dock2, dock1);
+		const slot2 = dock2.register({
+			id: "left-2",
+			side: "left",
+			priority: 10,
+			component: new Text("LEFT2", 0, 0),
+			isVisible: () => true,
+		});
+		slot2.dispose();
+		assert.equal(renderer[DOCK_SYM], undefined);
+
+		// 2. Evict an un-disposed stale v2 dock (version !== 3) whose splitRoot is still mounted.
+		const staleLeft = new Text("STALE_LEFT", 0, 0);
+		const staleRight = new Text("STALE_RIGHT", 0, 0);
+		const staleSplitRoot = new HStack([
+			{ component: staleLeft, basis: 20, grow: 0, shrink: 1, minSize: 0 },
+			{ component: root, basis: 0, grow: 1, shrink: 1, minSize: 0 },
+			{ component: staleRight, basis: 20, grow: 0, shrink: 1, minSize: 0 },
+		]);
+		const staleDock = { version: 2, splitRoot: staleSplitRoot };
+		renderer[DOCK_SYM] = staleDock;
+		uiProxy.setLayoutRoot(staleSplitRoot);
+
+		const dock3 = getOrCreateRightDock(uiProxy);
+		assert.ok(dock3);
+		assert.equal(dock3.version, 3);
+		assert.notEqual(dock3, staleDock);
+		assert.equal(renderer[DOCK_SYM], dock3);
+
+		const leftInputs = [];
+		const slot3 = dock3.register({
+			id: "left-3",
+			side: "left",
+			priority: 10,
+			component: {
+				render: () => ["FRESH_LEFT"],
+				invalidate() {},
+				handleInput(data) {
+					leftInputs.push(data);
+				},
+				handleMouse: () => ({ handled: true, render: false }),
+			},
+			isVisible: () => true,
+			preferredWidth: () => 22,
+		});
+		const rightSlot = dock3.register({
+			id: "right-3",
+			side: "right",
+			priority: 10,
+			component: {
+				render: () => ["FRESH_RIGHT"],
+				invalidate() {},
+				handleInput() {},
+			},
+			isVisible: () => true,
+			preferredWidth: () => 28,
+		});
+		slot3.focus();
+		uiProxy.getFocusedComponent()?.handleInput?.("\x1bp");
+		assert.equal(shortcutCalls, 1);
+		assert.deepEqual(leftInputs, []);
+
+		// Center-column left-click releases sidebar focus and returns undefined so selection still works.
+		const mouseRes = dock3.splitRoot.handleMouse({
+			type: "press",
+			button: "left",
+			x: 50,
+			y: 5,
+			screenX: 50,
+			screenY: 5,
+			width: 120,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(mouseRes, undefined);
+		assert.equal(slot3.isFocused(), false);
+		assert.equal(uiProxy.getFocusedComponent(), editor);
+
+		// dock.unfocus() falls back to defaultEditor cleanly.
+		rightSlot.focus();
+		assert.equal(rightSlot.isFocused(), true);
+		dock3.unfocus();
+		assert.equal(rightSlot.isFocused(), false);
+		assert.equal(uiProxy.getFocusedComponent(), editor);
+
+		// Clicking an unfocused opposite dock side releases the currently focused sidebar.
+		rightSlot.focus();
+		assert.equal(rightSlot.isFocused(), true);
+		assert.equal(getExistingRightDock(uiProxy), dock3);
+		const leftHost = dock3.splitRoot.children?.[0];
+		leftHost?.handleMouse?.({
+			type: "press",
+			button: "left",
+			x: 4,
+			y: 4,
+			screenX: 4,
+			screenY: 4,
+			width: 22,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(rightSlot.isFocused(), false);
+		assert.equal(uiProxy.getFocusedComponent(), editor);
+
+		rightSlot.dispose();
+		slot3.dispose();
+		assert.equal(renderer[DOCK_SYM], undefined);
+		assert.equal(getExistingRightDock(uiProxy), null);
+		assert.equal(getLayoutRoot(uiProxy), root);
+	} finally {
+		uiProxy.stop({ preserveScreen: true });
+	}
+});
+
 test("footer.ts composable slots render purely from cached snapshot ordered by priority", () => {
 	clearFooterSlots();
 	resetFooterSnapshot();
@@ -253,6 +430,7 @@ test("config.ts falls back section-by-section to legacy files and writes 0700/06
 		// Defaults when nothing exists
 		const emptyCfg = readPiAgyConfig(agentDir, { homeDir });
 		assert.deepEqual(emptyCfg, DEFAULT_PI_AGY_CONFIG);
+		assert.deepEqual(emptyCfg.marginOverview, { sidebarHidden: false });
 		assert.equal(emptyCfg.autoMode.lock, false);
 		assert.deepEqual(emptyCfg.modelEffort, { hiddenProviders: [], hiddenModels: [], shownModels: [] });
 		assert.deepEqual(emptyCfg.keymaps, DEFAULT_KEYMAPS);
@@ -289,17 +467,82 @@ test("config.ts falls back section-by-section to legacy files and writes 0700/06
 		assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
 		assert.equal(JSON.parse(readFileSync(legacyCompact, "utf8")).thresholdTokens, 250_000);
 
+		const updatedMargin = updatePiAgySection(agentDir, "marginOverview", { sidebarHidden: true }, { homeDir });
+		assert.deepEqual(updatedMargin.marginOverview, { sidebarHidden: true });
+		assert.equal(updatedMargin.autoMode.lock, true);
+		assert.deepEqual(readPiAgyConfig(agentDir, { homeDir }).marginOverview, { sidebarHidden: true });
+
 		writePiAgyConfig(agentDir, DEFAULT_PI_AGY_CONFIG);
 		assert.equal(readPiAgyConfig(agentDir, { homeDir }).autoMode.lock, false);
+		assert.equal(readPiAgyConfig(agentDir, { homeDir }).marginOverview.sidebarHidden, false);
+
+		// Strict mode throws on corrupt/non-object pi-agy.json or corrupt legacy autoCompact, while ENOENT falls back.
+		writeFileSync(cfgPath, "{corrupt");
+		assert.throws(() => readPiAgyConfig(agentDir, { homeDir, strict: true }));
+		writeFileSync(cfgPath, "[]");
+		assert.throws(() => readPiAgyConfig(agentDir, { homeDir, strict: true }));
+		rmSync(cfgPath);
+		writeFileSync(legacyCompact, "{corrupt");
+		assert.throws(() => readPiAgyConfig(agentDir, { homeDir, strict: true }));
+		writeFileSync(legacyCompact, JSON.stringify({ enabled: true, thresholdTokens: 200_000 }));
+		assert.equal(readPiAgyConfig(agentDir, { homeDir, strict: true }).autoCompact.thresholdTokens, 200_000);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
+test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+K, toggles to Alt+,/Alt+., and migrates legacy configs", () => {
+	const defaults = normalizeKeymapsSection(undefined);
+	assert.equal(defaults.newSession, "alt+n");
+	assert.equal(defaults.cycleEffort, "alt+m");
+	assert.equal(defaults.nextSession, "alt+j");
+	assert.equal(defaults.prevSession, "alt+k");
+	assert.equal(defaults.toggleSessionsSidebar, "alt+,");
+	assert.equal(defaults.toggleMarginSidebar, "alt+.");
+
+	const blankFallback = normalizeKeymapsSection({
+		toggleSessionsSidebar: "",
+		toggleMarginSidebar: "   ",
+	});
+	assert.equal(blankFallback.toggleSessionsSidebar, "alt+,");
+	assert.equal(blankFallback.toggleMarginSidebar, "alt+.");
+
+	const migrated = normalizeKeymapsSection({
+		cycleEffort: "Alt+N",
+		toggleSessionsSidebar: "alt+j",
+		toggleMarginSidebar: "alt+k",
+	});
+	assert.equal(migrated.newSession, "alt+n");
+	assert.equal(migrated.cycleEffort, "alt+m");
+	assert.equal(migrated.nextSession, "alt+j");
+	assert.equal(migrated.prevSession, "alt+k");
+	assert.equal(migrated.toggleSessionsSidebar, "alt+,");
+	assert.equal(migrated.toggleMarginSidebar, "alt+.");
+
+	const custom = normalizeKeymapsSection({
+		newSession: "alt+o",
+		cycleEffort: "alt+n",
+		toggleMarginSidebar: "alt+x",
+	});
+	assert.equal(custom.newSession, "alt+o");
+	assert.equal(custom.cycleEffort, "alt+n");
+	assert.equal(custom.toggleMarginSidebar, "alt+x");
+	assert.equal(custom.toggleSessionsSidebar, "alt+,");
+
+	const customRemap = normalizeKeymapsSection({
+		nextSession: "alt+down",
+		toggleSessionsSidebar: "alt+j",
+	});
+	assert.equal(customRemap.nextSession, "alt+down");
+	assert.equal(customRemap.toggleSessionsSidebar, "alt+j");
+});
+
 test("models.ts exports consolidated metadata and helpers", () => {
 	assert.ok(CANONICAL_EFFORTS.includes("high"));
 	assert.ok(PREFERRED_ANTIGRAVITY_ORDER.includes("gemini-4-hydrogen"));
+	assert.ok(PREFERRED_ANTIGRAVITY_ORDER.includes("gemini-helium"));
 	assert.equal(CLEAN_NAME_OVERRIDES["gemini-4-hydrogen"], "Gemini 4 Hydrogen");
+	assert.equal(CLEAN_NAME_OVERRIDES["gemini-helium"], "Gemini Helium");
 	assert.equal(isAgyProvider("antigravity"), true);
 	assert.equal(isAgyProvider({ provider: "openai" }), false);
 	assert.equal(cleanModelName({ provider: "antigravity", id: "gemini-4-hydrogen", name: "raw" }), "Gemini 4 Hydrogen");
@@ -1008,6 +1251,311 @@ test("config.ts preserves enabledProviders allowlist (including []) and omits wh
 			{ homeDir: root },
 		);
 		assert.deepEqual(setAllow.modelEffort.enabledProviders, ["antigravity", "gemini-web"]);
+
+		// modelOrder and providerOrder preserve insertion order, dedupe first-seen, and omit when empty/unset
+		assert.equal("modelOrder" in initial.modelEffort, false);
+		assert.equal("providerOrder" in initial.modelEffort, false);
+		const emptyOrder = normalizeModelEffortSection({ modelOrder: ["  ", ""], providerOrder: [] });
+		assert.equal("modelOrder" in emptyOrder, false);
+		assert.equal("providerOrder" in emptyOrder, false);
+
+		const ordered = updatePiAgySection(
+			agentDir,
+			"modelEffort",
+			{
+				hiddenProviders: [],
+				hiddenModels: [],
+				shownModels: [],
+				modelOrder: ["antigravity/z-model", " antigravity/a-model ", "antigravity/z-model", ""],
+				providerOrder: ["openai", "gemini-web", "openai", "antigravity"],
+			},
+			{ homeDir: root },
+		);
+		assert.deepEqual(ordered.modelEffort.modelOrder, ["antigravity/z-model", "antigravity/a-model"]);
+		assert.deepEqual(ordered.modelEffort.providerOrder, ["openai", "gemini-web", "antigravity"]);
+		assert.deepEqual(readPiAgyConfig(agentDir, { homeDir: root }).modelEffort.modelOrder, [
+			"antigravity/z-model",
+			"antigravity/a-model",
+		]);
+		assert.deepEqual(readPiAgyConfig(agentDir, { homeDir: root }).modelEffort.providerOrder, [
+			"openai",
+			"gemini-web",
+			"antigravity",
+		]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("buildOverview and pollSessionsProgress share done-turn step finalization, outcome cache busting, and previous.steps rules", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-step-sync-"));
+	try {
+		const home = join(root, "home");
+		const appData = join(home, ".gemini", "antigravity-cli");
+		const cid = "77777777-8888-4999-aaaa-bbbbbbbbbbbb";
+		const brain = join(appData, "brain", cid);
+		mkdirSync(join(brain, ".system_generated", "logs"), { recursive: true });
+		mkdirSync(join(brain, ".system_generated", "margin"), { recursive: true });
+
+		const makeSession = (name, stopReason) => {
+			const p = join(root, name);
+			writeFileSync(
+				p,
+				`${[
+					JSON.stringify({ type: "session", version: 3, id: name, cwd: "/tmp/proj" }),
+					JSON.stringify({
+						type: "message",
+						message: { role: "assistant", provider: "antigravity", responseId: `${cid}/1.1`, stopReason },
+					}),
+				].join("\n")}\n`,
+			);
+			return p;
+		};
+
+		const nowIso = new Date().toISOString();
+		const turn1Rows = [
+			{
+				type: "USER_INPUT",
+				source: "USER_EXPLICIT",
+				step_index: 1,
+				created_at: nowIso,
+				content: "Fix dock reload",
+			},
+			{
+				type: "PLANNER_RESPONSE",
+				step_index: 2,
+				status: "DONE",
+				created_at: nowIso,
+				tool_calls: [
+					{
+						name: "update_steps",
+						args: {
+							steps: [
+								{ title: "Add test", status: "done" },
+								{ title: "Fix dock", status: "done" },
+								{ title: "Run checks", status: "in_progress" },
+							],
+						},
+					},
+				],
+			},
+			{
+				type: "PLANNER_RESPONSE",
+				step_index: 3,
+				status: "DONE",
+				created_at: nowIso,
+				tool_calls: [],
+				content: "Fixed.\n\n**Next:** Test live reload.",
+			},
+		];
+
+		const tp = transcriptPath(brain);
+		writeFileSync(tp, `${turn1Rows.map((r) => JSON.stringify(r)).join("\n")}\n`);
+		writeFileSync(
+			intentPath(brain),
+			JSON.stringify({ userStep: 1, wants: "Fix dock reload", take: { stance: "fine", label: "fix" } }),
+		);
+
+		const sessStop = makeSession("stop.jsonl", "stop");
+		const sessAborted = makeSession("aborted.jsonl", "aborted");
+
+		const client = new BrainWorkerClient();
+		const h = client.acquire();
+		try {
+			// Before outcome.json: **Next:** triggers needs_input guardrail -> stays 2/3 in both paths
+			const ovBefore = buildOverview(brain);
+			assert.equal(ovBefore.outcome?.kind, "needs_input");
+			assert.equal(ovBefore.stepProgress.done, 2);
+			assert.equal(ovBefore.stepProgress.total, 3);
+
+			const progBefore = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progBefore[sessStop]?.doneCount, 2);
+			assert.equal(progBefore[sessStop]?.totalCount, 3);
+			assert.equal(progBefore[sessStop]?.pill, "2/3");
+
+			// Write outcome.json (kind: "caveats") without touching transcript.jsonl or intent.json
+			writeFileSync(
+				outcomePath(brain),
+				JSON.stringify({
+					userStep: 1,
+					finalStep: 3,
+					kind: "caveats",
+					label: "caveats",
+					summary: "Live reload unverified",
+					items: [],
+				}),
+			);
+
+			const ovAfter = buildOverview(brain);
+			assert.equal(ovAfter.outcome?.kind, "caveats");
+			assert.equal(ovAfter.stepProgress.done, 3);
+			assert.equal(ovAfter.stepProgress.total, 3);
+
+			const progAfter = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progAfter[sessStop]?.doneCount, 3);
+			assert.equal(progAfter[sessStop]?.totalCount, 3);
+			assert.equal(progAfter[sessStop]?.pill, "3/3");
+
+			// Busy or aborted sessions must never auto-promote in_progress steps
+			const progBusy = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: true }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progBusy[sessStop]?.doneCount, 2);
+			assert.equal(progBusy[sessStop]?.pill, "2/3");
+
+			const progAborted = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessAborted, cwd: "/tmp/proj", isLive: false, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progAborted[sessAborted]?.status, "aborted");
+			assert.equal(progAborted[sessAborted]?.doneCount, 2);
+			assert.equal(progAborted[sessAborted]?.pill, "2/3");
+
+			// Append /compact (USER_INPUT + CHECKPOINT) -> planning turn with previous.steps = 3/3 completed
+			const compactRows = [
+				...turn1Rows,
+				{
+					type: "USER_INPUT",
+					source: "USER_EXPLICIT",
+					step_index: 4,
+					created_at: nowIso,
+					content: "/compact",
+				},
+				{
+					type: "CHECKPOINT",
+					step_index: 5,
+					created_at: nowIso,
+					content: "# Resuming",
+				},
+			];
+			writeFileSync(tp, `${compactRows.map((r) => JSON.stringify(r)).join("\n")}\n`);
+
+			const ovCompact = buildOverview(brain);
+			assert.equal(ovCompact.status, "planning");
+			assert.deepEqual(
+				ovCompact.previous?.steps.map((s) => s.status),
+				["completed", "completed", "completed"],
+			);
+
+			const progCompact = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progCompact[sessStop]?.stepsFromPrevTurn, true);
+			assert.equal(progCompact[sessStop]?.pill, "");
+			assert.equal(progCompact[sessStop]?.doneCount, 3);
+			assert.equal(progCompact[sessStop]?.totalCount, 3);
+
+			// Guardrail: when previous turn ended as needs_input (or blocked), previous.steps stays 2/3
+			writeFileSync(
+				outcomePath(brain),
+				JSON.stringify({
+					userStep: 1,
+					finalStep: 3,
+					kind: "needs_input",
+					label: "needs input",
+					summary: "Waiting on user",
+					items: [],
+				}),
+			);
+			const ovPrevNeedsInput = buildOverview(brain);
+			assert.deepEqual(
+				ovPrevNeedsInput.previous?.steps.map((s) => s.status),
+				["completed", "completed", "in_progress"],
+			);
+
+			const progPrevNeedsInput = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progPrevNeedsInput[sessStop]?.stepsFromPrevTurn, true);
+			assert.equal(progPrevNeedsInput[sessStop]?.pill, "");
+			assert.equal(progPrevNeedsInput[sessStop]?.doneCount, 2);
+			assert.equal(progPrevNeedsInput[sessStop]?.totalCount, 3);
+		} finally {
+			h.release();
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resolveTurn1CidFallback ignores subagents in Watchdog sessions and brain directory fallback", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agy-turn1-sub-"));
+	const home = join(root, "home");
+	const appData = join(home, ".gemini", "antigravity-cli");
+	const wdDir = join(home, ".agents", "watchdog", "sessions");
+	const cwd = join(root, "proj");
+	mkdirSync(wdDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	const nowSec = Math.floor(Date.now() / 1000);
+	const nowMs = nowSec * 1000;
+
+	try {
+		const mainCid = "11111111-1111-4111-8111-111111111111";
+		const subFlagCid = "22222222-2222-4222-8222-222222222222";
+		const subParentCid = "33333333-3333-4333-8333-333333333333";
+		const subRoleCid = "44444444-4444-4444-8444-444444444444";
+		const subWorkerCid = "55555555-5555-4555-8555-555555555555";
+		const subBrainCid = "66666666-6666-4666-8666-666666666666";
+
+		const subMetaDir = join(appData, "brain", mainCid, ".system_generated", "subagents");
+		mkdirSync(subMetaDir, { recursive: true });
+		writeFileSync(join(subMetaDir, `${subBrainCid}.json`), "{}");
+
+		// Watchdog session JSONs: newer subagents must be skipped in favor of mainCid.
+		writeFileSync(join(wdDir, `${mainCid}.json`), JSON.stringify({ cwd, turn_started_epoch: nowSec }));
+		writeFileSync(
+			join(wdDir, `${subFlagCid}.json`),
+			JSON.stringify({ cwd, turn_started_epoch: nowSec + 10, is_subagent: true }),
+		);
+		writeFileSync(
+			join(wdDir, `${subParentCid}.json`),
+			JSON.stringify({ cwd, turn_started_epoch: nowSec + 20, parent_cid: mainCid }),
+		);
+		writeFileSync(
+			join(wdDir, `${subRoleCid}.json`),
+			JSON.stringify({ cwd, turn_started_epoch: nowSec + 30, role: "Scout" }),
+		);
+		writeFileSync(
+			join(wdDir, `${subWorkerCid}.json`),
+			JSON.stringify({
+				cwd,
+				turn_started_epoch: nowSec + 40,
+				last_user_input: "[AGY_INTERNAL_WORKER] classify",
+			}),
+		);
+		writeFileSync(join(wdDir, `${subBrainCid}.json`), JSON.stringify({ cwd, turn_started_epoch: nowSec + 50 }));
+
+		assert.equal(resolveTurn1CidFallback(cwd, nowMs - 2000, { home, appDataDirs: [appData] }), mainCid);
+
+		// Brain dir fallback: remove watchdog files and ensure subagents/internal workers are skipped.
+		rmSync(wdDir, { recursive: true, force: true });
+		const writeBrainTp = (cid, text, mtimeSec) => {
+			const dir = join(appData, "brain", cid, ".system_generated", "logs");
+			mkdirSync(dir, { recursive: true });
+			const tp = join(dir, "transcript.jsonl");
+			writeFileSync(tp, `${JSON.stringify({ type: "USER_INPUT", content: text })}\n`);
+			utimesSync(tp, mtimeSec, mtimeSec);
+		};
+		writeBrainTp(mainCid, "normal prompt", nowSec + 1);
+		writeBrainTp(subBrainCid, "subagent prompt", nowSec + 20);
+		writeBrainTp(subWorkerCid, "[AGY_INTERNAL_WORKER] task", nowSec + 30);
+
+		assert.equal(resolveTurn1CidFallback(cwd, nowMs - 2000, { home, appDataDirs: [appData] }), mainCid);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

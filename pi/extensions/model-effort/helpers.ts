@@ -19,6 +19,8 @@ export interface ModelVisibilityConfig {
 	hiddenProviders: string[];
 	hiddenModels: string[];
 	shownModels?: string[];
+	modelOrder?: string[];
+	providerOrder?: string[];
 }
 
 export type ProviderSourceKind = "extension" | "models.json" | "auth" | "env" | "runtime" | "built-in";
@@ -77,6 +79,54 @@ export function readVisibilityConfig(agentDir: string): ModelVisibilityConfig {
 	return readPiAgyConfig(agentDir).modelEffort;
 }
 
+function withOrderFields(
+	config: Pick<ModelVisibilityConfig, "modelOrder" | "providerOrder">,
+): Pick<ModelVisibilityConfig, "modelOrder" | "providerOrder"> {
+	return {
+		...(config.modelOrder && config.modelOrder.length > 0 ? { modelOrder: [...config.modelOrder] } : {}),
+		...(config.providerOrder && config.providerOrder.length > 0 ? { providerOrder: [...config.providerOrder] } : {}),
+	};
+}
+
+function providerFromModelKey(key: string): string {
+	const slashIdx = key.indexOf("/");
+	return slashIdx >= 0 ? key.slice(0, slashIdx) : "";
+}
+
+function moveBlockRelative(
+	fullOrder: readonly string[],
+	displayedOrder: readonly string[],
+	selectedKeys: readonly string[],
+	delta: -1 | 1,
+): string[] | null {
+	if (fullOrder.length < 2 || displayedOrder.length < 2 || selectedKeys.length === 0) return null;
+	const selectedSet = new Set(selectedKeys);
+	let firstDisp = -1;
+	let lastDisp = -1;
+	for (let i = 0; i < displayedOrder.length; i++) {
+		const key = displayedOrder[i];
+		if (key !== undefined && selectedSet.has(key)) {
+			if (firstDisp < 0) firstDisp = i;
+			lastDisp = i;
+		}
+	}
+	if (firstDisp < 0) return null;
+	const neighborIdx = delta < 0 ? firstDisp - 1 : lastDisp + 1;
+	if (neighborIdx < 0 || neighborIdx >= displayedOrder.length) return null;
+	const neighborKey = displayedOrder[neighborIdx];
+	if (neighborKey === undefined || selectedSet.has(neighborKey)) return null;
+
+	const moving = fullOrder.filter((k) => selectedSet.has(k));
+	const remaining = fullOrder.filter((k) => !selectedSet.has(k));
+	if (moving.length === 0) return null;
+	const targetIdx = remaining.indexOf(neighborKey);
+	if (targetIdx < 0) return null;
+	const insertAt = delta < 0 ? targetIdx : targetIdx + 1;
+	const next = [...remaining.slice(0, insertAt), ...moving, ...remaining.slice(insertAt)];
+	if (next.length === fullOrder.length && next.every((k, i) => k === fullOrder[i])) return null;
+	return next;
+}
+
 export function writeVisibilityConfig(agentDir: string, config: ModelVisibilityConfig): void {
 	const normalized = normalizeVisibilityConfig(config);
 	updatePiAgySection(agentDir, "modelEffort", {
@@ -84,6 +134,7 @@ export function writeVisibilityConfig(agentDir: string, config: ModelVisibilityC
 		hiddenProviders: normalized.hiddenProviders,
 		hiddenModels: normalized.hiddenModels,
 		shownModels: normalized.shownModels ?? [],
+		...withOrderFields(normalized),
 	});
 }
 
@@ -160,8 +211,25 @@ export function isHiddenModel(
 	return isProviderHidden(model.provider, config);
 }
 
-export function sortModelsForDisplay(models: readonly Model<Api>[]): Model<Api>[] {
+export function sortModelsForDisplay(
+	models: readonly Model<Api>[],
+	config?: Pick<ModelVisibilityConfig, "modelOrder">,
+): Model<Api>[] {
+	const customOrder = new Map<string, number>();
+	if (config?.modelOrder) {
+		for (let i = 0; i < config.modelOrder.length; i++) {
+			const key = config.modelOrder[i];
+			if (key !== undefined && !customOrder.has(key)) customOrder.set(key, i);
+		}
+	}
 	return [...models].sort((a, b) => {
+		if (customOrder.size > 0) {
+			const aCustom = customOrder.get(modelKey(a));
+			const bCustom = customOrder.get(modelKey(b));
+			if (aCustom !== undefined && bCustom !== undefined) return aCustom - bCustom;
+			if (aCustom !== undefined) return -1;
+			if (bCustom !== undefined) return 1;
+		}
 		const aOrder = a.provider === "antigravity" ? PREFERRED_ANTIGRAVITY_ORDER.indexOf(a.id) : -1;
 		const bOrder = b.provider === "antigravity" ? PREFERRED_ANTIGRAVITY_ORDER.indexOf(b.id) : -1;
 		if (aOrder >= 0 && bOrder >= 0) return aOrder - bOrder;
@@ -174,6 +242,7 @@ export function sortModelsForDisplay(models: readonly Model<Api>[]): Model<Api>[
 export function groupModelsByProvider(
 	models: readonly Model<Api>[],
 	providerMeta?: ReadonlyMap<string, ProviderMeta>,
+	config?: Pick<ModelVisibilityConfig, "providerOrder">,
 ): Array<{ provider: string; models: Model<Api>[] }> {
 	const buckets = new Map<string, Model<Api>[]>();
 	const firstSeen: string[] = [];
@@ -186,7 +255,21 @@ export function groupModelsByProvider(
 		}
 		list.push(model);
 	}
+	const customOrder = new Map<string, number>();
+	if (config?.providerOrder) {
+		for (let i = 0; i < config.providerOrder.length; i++) {
+			const provider = config.providerOrder[i];
+			if (provider !== undefined && !customOrder.has(provider)) customOrder.set(provider, i);
+		}
+	}
 	const orderedProviders = [...firstSeen].sort((a, b) => {
+		if (customOrder.size > 0) {
+			const aCustom = customOrder.get(a);
+			const bCustom = customOrder.get(b);
+			if (aCustom !== undefined && bCustom !== undefined) return aCustom - bCustom;
+			if (aCustom !== undefined) return -1;
+			if (bCustom !== undefined) return 1;
+		}
 		if (a === "antigravity" && b !== "antigravity") return -1;
 		if (b === "antigravity" && a !== "antigravity") return 1;
 		if (providerMeta) {
@@ -206,10 +289,11 @@ export function groupModelsByProvider(
 export function getVisibleModels(
 	models: readonly Model<Api>[],
 	config: ModelVisibilityConfig = DEFAULT_VISIBILITY_CONFIG,
+	providerMeta?: ReadonlyMap<string, ProviderMeta>,
 ): Model<Api>[] {
 	const visible = models.filter((m) => !isHiddenModel(m, config));
 	const base = visible.length > 0 ? visible : [...models];
-	return sortModelsForDisplay(base);
+	return groupModelsByProvider(base, providerMeta, config).flatMap((g) => sortModelsForDisplay(g.models, config));
 }
 
 export function setModelsVisibility(
@@ -239,6 +323,7 @@ export function setModelsVisibility(
 		hiddenProviders: [...config.hiddenProviders],
 		hiddenModels: [...hiddenModels],
 		shownModels: [...shownModels],
+		...withOrderFields(config),
 	});
 }
 
@@ -276,6 +361,7 @@ export function setProvidersVisibility(
 		hiddenProviders: [],
 		hiddenModels: [...config.hiddenModels],
 		shownModels,
+		...withOrderFields(config),
 	});
 }
 
@@ -299,7 +385,99 @@ export function toggleProviderVisibility(
 		hiddenProviders: [...hiddenProviders],
 		hiddenModels: [...config.hiddenModels],
 		shownModels,
+		...withOrderFields(config),
 	});
+}
+
+export interface ReorderResult {
+	config: ModelVisibilityConfig;
+	changed: boolean;
+}
+
+export function reorderModelsInProvider(
+	config: ModelVisibilityConfig,
+	catalogModels: readonly Model<Api>[],
+	displayedProviderModels: readonly Pick<Model<Api>, "provider" | "id">[],
+	targetModels: readonly Pick<Model<Api>, "provider" | "id">[],
+	delta: -1 | 1,
+): ReorderResult {
+	if (targetModels.length === 0) return { config, changed: false };
+	const firstTarget = targetModels[0];
+	if (!firstTarget) return { config, changed: false };
+	const provider = firstTarget.provider;
+	if (!targetModels.every((m) => m.provider === provider)) return { config, changed: false };
+
+	const currentProviderKeys = sortModelsForDisplay(
+		catalogModels.filter((m) => m.provider === provider),
+		config,
+	).map(modelKey);
+	const currentSet = new Set(currentProviderKeys);
+	const savedOfflineKeys = (config.modelOrder ?? []).filter(
+		(k) => providerFromModelKey(k) === provider && !currentSet.has(k),
+	);
+	const fullProviderKeys = [...currentProviderKeys, ...savedOfflineKeys];
+	const displayedKeys = displayedProviderModels.filter((m) => m.provider === provider).map(modelKey);
+	const selectedKeys = targetModels.map(modelKey);
+
+	const nextProviderKeys = moveBlockRelative(fullProviderKeys, displayedKeys, selectedKeys, delta);
+	if (!nextProviderKeys) return { config, changed: false };
+
+	const otherKeys = (config.modelOrder ?? []).filter((k) => providerFromModelKey(k) !== provider);
+	return {
+		config: normalizeVisibilityConfig({
+			...config,
+			modelOrder: [...otherKeys, ...nextProviderKeys],
+		}),
+		changed: true,
+	};
+}
+
+export function reorderProviders(
+	config: ModelVisibilityConfig,
+	allOrderedProviders: readonly string[],
+	displayedProviders: readonly string[],
+	targetProviders: readonly string[],
+	delta: -1 | 1,
+): ReorderResult {
+	if (targetProviders.length === 0) return { config, changed: false };
+	const knownSet = new Set(allOrderedProviders);
+	const savedOffline = (config.providerOrder ?? []).filter((p) => !knownSet.has(p));
+	const fullProviders = [...allOrderedProviders, ...savedOffline];
+
+	const nextProviderOrder = moveBlockRelative(fullProviders, displayedProviders, targetProviders, delta);
+	if (!nextProviderOrder) return { config, changed: false };
+
+	return {
+		config: normalizeVisibilityConfig({
+			...config,
+			providerOrder: nextProviderOrder,
+		}),
+		changed: true,
+	};
+}
+
+export function resetModelOrder(config: ModelVisibilityConfig, provider?: string): ReorderResult {
+	const existing = config.modelOrder;
+	if (!existing || existing.length === 0) return { config, changed: false };
+	const next = provider ? existing.filter((k) => providerFromModelKey(k) !== provider) : [];
+	if (next.length === existing.length) return { config, changed: false };
+	const { modelOrder: _dropped, ...rest } = config;
+	return {
+		config: normalizeVisibilityConfig({
+			...rest,
+			...(next.length > 0 ? { modelOrder: next } : {}),
+		}),
+		changed: true,
+	};
+}
+
+export function resetProviderOrder(config: ModelVisibilityConfig): ReorderResult {
+	if (!config.providerOrder || config.providerOrder.length === 0) return { config, changed: false };
+	const { providerOrder: _dropped, ...rest } = config;
+	return {
+		config: normalizeVisibilityConfig(rest),
+		changed: true,
+	};
 }
 
 export function cleanModelName(model: Pick<Model<Api>, "provider" | "id" | "name">): string {
@@ -387,6 +565,52 @@ export function filterModels(models: readonly Model<Api>[], query: string): Mode
 	});
 }
 
+export function hasExplicitCliModel(argv: readonly string[] = process.argv): boolean {
+	for (const arg of argv) {
+		if (
+			arg === "--model" ||
+			arg === "--models" ||
+			arg === "--provider" ||
+			arg.startsWith("--model=") ||
+			arg.startsWith("--models=") ||
+			arg.startsWith("--provider=")
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function hasConversationMessages(branch: readonly unknown[]): boolean {
+	for (const entry of branch) {
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as { type?: unknown; message?: { role?: unknown } };
+		if (rec.type === "message" && (rec.message?.role === "user" || rec.message?.role === "assistant")) {
+			return true;
+		}
+		if (rec.type === "compaction" || rec.type === "branch_summary") {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function shouldRestoreSavedDefaultModel(opts: {
+	reason: string | undefined;
+	currentModel: Pick<Model<Api>, "provider" | "id"> | null | undefined;
+	saved: { provider?: string; modelId?: string };
+	branch?: readonly unknown[];
+	argv?: readonly string[];
+}): boolean {
+	if (opts.reason !== "new" && opts.reason !== "startup") return false;
+	const { provider, modelId } = opts.saved;
+	if (!provider || !modelId || (provider === "antigravity" && modelId === "default")) return false;
+	if (opts.currentModel?.provider === provider && opts.currentModel.id === modelId) return false;
+	if (hasExplicitCliModel(opts.argv)) return false;
+	if (opts.branch && hasConversationMessages(opts.branch)) return false;
+	return true;
+}
+
 export function shouldPersistModel(
 	model: Pick<Model<Api>, "provider" | "id"> | null | undefined,
 	source?: string,
@@ -443,4 +667,18 @@ export function readSavedDefaultModel(
 	} catch {
 		return {};
 	}
+}
+
+export function readSavedModelThinkingLevels(cwd: string, agentDir: string): Map<string, ThinkingLevel> {
+	const out = new Map<string, ThinkingLevel>();
+	try {
+		const sm = SettingsManager.create(cwd, agentDir);
+		const all = sm.getAllModelThinkingLevels?.() ?? {};
+		for (const [key, level] of Object.entries(all)) {
+			if (CANONICAL_EFFORTS.includes(level as ThinkingLevel)) {
+				out.set(key, level as ThinkingLevel);
+			}
+		}
+	} catch {}
+	return out;
 }

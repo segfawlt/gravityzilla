@@ -249,6 +249,8 @@ test("parseTasksModelsResponse filters :tasks, avoids double suffix, and falls b
 	assert.ok(
 		FALLBACK_TASKS_MODELS.every((m) => m.provider === PROVIDER && m.id.endsWith(":tasks") && m.reasoning === false),
 	);
+	assert.ok(FALLBACK_TASKS_MODELS.some((m) => m.id === "helium:tasks"));
+	assert.ok(!FALLBACK_TASKS_MODELS.some((m) => m.id === "4-hydrogen:tasks"));
 
 	const parsed = parseTasksModelsResponse(
 		{
@@ -257,6 +259,7 @@ test("parseTasksModelsResponse filters :tasks, avoids double suffix, and falls b
 				{ id: "carbon:tasks", display_name: "Gemini 4 Carbon" },
 				{ id: "carbon:tasks", display_name: "Duplicate" },
 				{ id: "neon:tasks", display_name: "Gemini 4 Neon (Tasks)" },
+				{ id: "helium:tasks", display_name: "Heli" },
 				{ id: "u2/auto:tasks" },
 			],
 		},
@@ -267,8 +270,17 @@ test("parseTasksModelsResponse filters :tasks, avoids double suffix, and falls b
 		[
 			{ id: "carbon:tasks", name: "Gemini 4 Carbon (Tasks)", baseUrl: "http://127.0.0.1:8788", reasoning: false },
 			{ id: "neon:tasks", name: "Gemini 4 Neon (Tasks)", baseUrl: "http://127.0.0.1:8788", reasoning: false },
+			{ id: "helium:tasks", name: "Helium (Tasks)", baseUrl: "http://127.0.0.1:8788", reasoning: false },
 			{ id: "u2/auto:tasks", name: "u2/auto (Tasks)", baseUrl: "http://127.0.0.1:8788", reasoning: false },
 		],
+	);
+
+	assert.deepEqual(
+		parseTasksModelsResponse({ data: [{ id: "helium:tasks" }] }, "http://127.0.0.1:8788/v1").map((m) => ({
+			id: m.id,
+			name: m.name,
+		})),
+		[{ id: "helium:tasks", name: "Gemini Helium (Tasks)" }],
 	);
 
 	assert.deepEqual(

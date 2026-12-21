@@ -3,7 +3,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parentPort } from "node:worker_threads";
-import { readDiagnostics as readBuiltinDiagnostics } from "./agy-brain/overview.mjs";
+import {
+	finalizeTurnSteps as builtinFinalizeTurnSteps,
+	readOutcomeState as builtinReadOutcomeState,
+	readTopicsState as builtinReadTopicsState,
+	resolveTurnOutcome as builtinResolveTurnOutcome,
+	readDiagnostics as readBuiltinDiagnostics,
+} from "./agy-brain/overview.mjs";
 import { parseAcpAnchor, resolveTurn1CidFallback } from "./cid.ts";
 
 const HEADER_READ_BYTES = 4096;
@@ -204,6 +210,24 @@ function resolveSessionStatus({ isLive, isBusy, lastStopReason, transcriptStatus
 	return "idle";
 }
 
+const EDIT_TOOL_RE = /^(write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file)$/;
+
+function countEditedFiles(rows, transcriptMod) {
+	if (!Array.isArray(rows) || rows.length === 0) return 0;
+	const files = new Set();
+	for (const r of rows) {
+		if (r?.type !== "PLANNER_RESPONSE") continue;
+		const calls = typeof transcriptMod.toolCalls === "function" ? transcriptMod.toolCalls(r) : [];
+		for (const c of calls) {
+			if (!EDIT_TOOL_RE.test(String(c?.name ?? ""))) continue;
+			const raw = c?.args?.Path ?? c?.args?.AbsolutePath ?? c?.args?.TargetFile ?? c?.args?.path;
+			const p = typeof transcriptMod.unquote === "function" ? transcriptMod.unquote(raw) : raw;
+			if (typeof p === "string" && p.trim()) files.add(p.trim());
+		}
+	}
+	return files.size;
+}
+
 function readTranscriptRowsCached(transcriptMod, tp) {
 	if (typeof transcriptMod.readRowsIncremental === "function") {
 		const prev = brainRowsCache.get(tp) ?? null;
@@ -319,6 +343,10 @@ async function handlePollSessionsProgress(msg) {
 	const home = msgHome || homedir();
 	const dirs = Array.isArray(customDirs) && customDirs.length ? customDirs : pathsMod.appDataDirs({ home });
 
+	const diagStateKey = statKey(join(home, ".agents", "diagnostics", "state.json"));
+	const diagFn =
+		typeof overviewMod.readDiagnostics === "function" ? overviewMod.readDiagnostics : readBuiltinDiagnostics;
+
 	const results = {};
 	for (const item of Array.isArray(items) ? items : []) {
 		if (!item || typeof item.sessionFile !== "string" || !item.sessionFile) continue;
@@ -345,11 +373,17 @@ async function handlePollSessionsProgress(msg) {
 				: null);
 
 		const brainDir = cid ? pathsMod.brainDirOf(cid, dirs) : null;
+		const outcomeFile = brainDir && typeof pathsMod.outcomePath === "function" ? pathsMod.outcomePath(brainDir) : "";
+		const topicsFile = brainDir && typeof pathsMod.topicsPath === "function" ? pathsMod.topicsPath(brainDir) : "";
+		const diagPendFile = cid ? join(home, ".agents", "diagnostics", "pending", `${cid}.json`) : "";
 		const fingerprint = brainDir
 			? [
 					cid,
 					statKey(pathsMod.transcriptPath(brainDir)),
 					statKey(pathsMod.intentPath(brainDir)),
+					outcomeFile ? statKey(outcomeFile) : "",
+					topicsFile ? statKey(topicsFile) : "",
+					diagPendFile ? `${diagStateKey}:${statKey(diagPendFile)}` : "",
 					isLive ? "1" : "0",
 					isBusy ? "1" : "0",
 					tail.lastStopReason ?? "",
@@ -389,6 +423,12 @@ async function handlePollSessionsProgress(msg) {
 				totalCount: 0,
 				activeStepText: "",
 				pill: "",
+				outcomeKind: "",
+				outcomeLabel: "",
+				outcomeSummary: "",
+				topicsSummary: "",
+				editedCount: 0,
+				diagErrors: 0,
 			};
 		} else {
 			const intentData = intentMod.readIntent(pathsMod.intentPath(brainDir));
@@ -406,13 +446,49 @@ async function handlePollSessionsProgress(msg) {
 				}
 			}
 
-			const steps = Array.isArray(rawSteps)
+			const normalizedSteps = Array.isArray(rawSteps)
 				? rawSteps.map((s, idx) => ({
 						index: idx + 1,
 						text: String(s?.text ?? "").trim(),
 						status: normalizeStepStatus(s?.status),
 					}))
 				: [];
+			const readOutcomeFn =
+				typeof overviewMod.readOutcomeState === "function" ? overviewMod.readOutcomeState : builtinReadOutcomeState;
+			const resolveOutcomeFn =
+				typeof overviewMod.resolveTurnOutcome === "function"
+					? overviewMod.resolveTurnOutcome
+					: builtinResolveTurnOutcome;
+			const finalizeStepsFn =
+				typeof overviewMod.finalizeTurnSteps === "function"
+					? overviewMod.finalizeTurnSteps
+					: builtinFinalizeTurnSteps;
+			const storedOutcome = outcomeFile ? readOutcomeFn(outcomeFile) : null;
+			const latestTurnDone = !isBusy && tail.lastStopReason !== "aborted" && summary?.status === "done";
+			const latestTurnOutcome = latestTurnDone
+				? resolveOutcomeFn(summary.turnRows, {
+						userStep: summary?.userStep ?? -1,
+						storedOutcome,
+						take: freshIntent?.take ? intentMod.enrichTake(freshIntent.take) : null,
+					})
+				: null;
+			const currentTurnDone = !stepsFromPrevTurn && latestTurnDone;
+			const prevTurnDone = stepsFromPrevTurn && !isBusy && Boolean(summary?.prevTurnDone);
+			let steps = normalizedSteps;
+			if (normalizedSteps.length > 0 && currentTurnDone) {
+				steps = finalizeStepsFn(normalizedSteps, { turnDone: true, outcome: latestTurnOutcome });
+			} else if (normalizedSteps.length > 0 && prevTurnDone) {
+				const prevUserStep = typeof summary?.prevUserStep === "number" ? summary.prevUserStep : -1;
+				const prevOutcome = resolveOutcomeFn(summary.prevTurnRows, {
+					userStep: prevUserStep,
+					storedOutcome,
+					take:
+						intentData && intentData.userStep === prevUserStep && intentData.take
+							? intentMod.enrichTake(intentData.take)
+							: null,
+				});
+				steps = finalizeStepsFn(normalizedSteps, { turnDone: true, outcome: prevOutcome });
+			}
 			const stats = overviewMod.computeStepProgress(steps);
 			const status = resolveSessionStatus({
 				isLive,
@@ -422,6 +498,16 @@ async function handlePollSessionsProgress(msg) {
 				hasCid: Boolean(cid),
 			});
 			const goal = String(freshIntent?.wants || summary?.ask || item.label || "").trim();
+			const readTopicsFn =
+				typeof overviewMod.readTopicsState === "function" ? overviewMod.readTopicsState : builtinReadTopicsState;
+			const topicsState = topicsFile ? readTopicsFn(topicsFile) : null;
+			const topicsSummary = String(topicsState?.summary ?? "").trim();
+			const editedCount =
+				latestTurnOutcome && typeof latestTurnOutcome.editedCount === "number"
+					? latestTurnOutcome.editedCount
+					: countEditedFiles(summary?.turnRows, transcriptMod);
+			const diagRes = cid ? diagFn(cid, home) : null;
+			const diagErrors = diagRes?.enabled ? Number(diagRes.count || 0) : 0;
 
 			value = {
 				cid,
@@ -433,6 +519,12 @@ async function handlePollSessionsProgress(msg) {
 				totalCount: stats.total,
 				activeStepText: stats.activeText,
 				pill: formatPill(stats.done, stats.total, stepsFromPrevTurn),
+				outcomeKind: latestTurnOutcome?.kind ?? "",
+				outcomeLabel: latestTurnOutcome?.label ?? "",
+				outcomeSummary: latestTurnOutcome?.summary ?? "",
+				topicsSummary,
+				editedCount,
+				diagErrors,
 			};
 		}
 

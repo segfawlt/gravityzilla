@@ -39,6 +39,8 @@ In `config/plugins/margin/tests/margin.test.mjs`:
 - Assert `mergeOutcome()` overrides a `worker` `clear` response when `verifyState` is `'unverified'` or `'failed'`, or when `askedQuestion` is true.
 - Assert `buildOverview()` leaves `in_progress` and `pending` `Plan` steps incomplete (both live and in `previous` during the next turn) whenever `outcome.kind` is `'needs_input'` or `'blocked'`.
 
+See also: [Pi Step Progress Parity and `outcome.json` Cache Invalidation](./pi-step-progress-parity-and-outcome-cache.md).
+
 ## References
 
 0

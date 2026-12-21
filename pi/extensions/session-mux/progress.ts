@@ -5,6 +5,7 @@ import type { SessionInfo } from "@earendil-works/pi-coding-agent";
 import {
 	acquireBrainWorker,
 	type BrainWorkerHandle,
+	type SessionOutcomeKind,
 	type SessionProgressInput,
 	type SessionProgressItem,
 } from "../_shared/brain-worker-client.ts";
@@ -12,7 +13,7 @@ import { parseAcpAnchor } from "../_shared/cid.ts";
 import type { PanelColorRole } from "../_shared/panel-theme.ts";
 import type { SessionHeartbeat } from "./heartbeat.ts";
 
-export { parseAcpAnchor };
+export { parseAcpAnchor, type SessionOutcomeKind };
 
 const HEADER_READ_BYTES = 4096;
 const TAIL_READ_BYTES = 262_144;
@@ -355,6 +356,12 @@ export class SessionProgressCache {
 			totalCount: 0,
 			activeStepText: "",
 			pill: "",
+			outcomeKind: "",
+			outcomeLabel: "",
+			outcomeSummary: "",
+			topicsSummary: "",
+			editedCount: 0,
+			diagErrors: 0,
 		};
 	}
 }

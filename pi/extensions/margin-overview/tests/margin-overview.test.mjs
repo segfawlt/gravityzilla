@@ -7,10 +7,12 @@ import { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { resetAcpBridgeState, setAcpBridgeState } from "../../_shared/acp-bridge.ts";
 import { BrainWorkerClient } from "../../_shared/brain-worker-client.ts";
+import { readPiAgyConfig, updatePiAgySection } from "../../_shared/config.ts";
 import { clearFooterSlots, getFooterSlots, getFooterSnapshot, resetFooterSnapshot } from "../../_shared/footer.ts";
 import { RightDock } from "../../_shared/right-dock.ts";
 import { parseAcpAnchor, resolveCidFromBranch, resolveCidTurn1Fallback } from "../cid.ts";
 import marginOverview from "../index.ts";
+import { createPanelTheme, paintLine } from "../palette.ts";
 import { execAgyUsage, formatQuotaReset, isActiveQuotaGroup, parseAgyUsageJson } from "../quota.ts";
 import { MarginOverviewComponent } from "../render.ts";
 import { MarginStore } from "../store.ts";
@@ -232,6 +234,7 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 	};
 
 	const sizes = [
+		[22, 16],
 		[34, 16],
 		[44, 28],
 		[60, 42],
@@ -265,6 +268,7 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 		};
 		store.state.modelId = "antigravity/gemini-4-hydrogen";
 		store.state.agyMode = "default";
+		store.state.gitBranch = "feature/no-sidebar-branch";
 		store.state.focused = true;
 		comp.invalidate();
 		lines = comp.render(width);
@@ -272,14 +276,17 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 		for (const line of lines) assert.equal(visibleWidth(line), width);
 		for (const line of lines) assert.doesNotMatch(line, BG_TRUECOLOR_RE);
 		const plain = lines.map(stripAnsi).join("\n");
-		assert.match(plain, /SESSION/);
+		assert.match(plain, /\bSESS\b/);
+		assert.doesNotMatch(plain, /\bSESSION\b/);
 		assert.match(plain, /TOPIC/);
+		assert.doesNotMatch(plain, /main\*/);
+		assert.doesNotMatch(plain, /feature\/no-sidebar-branch/);
 		if (rows >= 24) {
 			assert.match(plain, /PLAN/);
 			assert.match(plain, /(?:diag ✓|d✓)/);
 			assert.match(plain, /(?:watch ✓|w✓)/);
-			assert.match(plain, /RESULT/);
-			assert.ok(plain.indexOf("RESULT") > plain.indexOf("PLAN"), "RESULT should render after PLAN");
+			assert.match(plain, /\bRES\b/);
+			assert.ok(plain.indexOf("RES") > plain.indexOf("PLAN"), "RES should render after PLAN");
 		}
 
 		// Topics modal
@@ -836,9 +843,9 @@ test("RightDock splits TuiAltScreen horizontally so right sidebar never covers l
 		for (const row of splitScreen) {
 			const barIdx = row.indexOf("│");
 			assert.equal(barIdx, 80, `expected sidebar separator at col 80, got ${barIdx} in row: ${row}`);
-			assert.equal(row.slice(0, barIdx).includes("SESSION"), false);
+			assert.equal(row.slice(0, barIdx).includes("SESS"), false);
 		}
-		assert.match(joined, /SESSION\s+Build a pure-Pi/);
+		assert.match(joined, /SESS\s+Build a pure-Pi/);
 
 		// Hiding right pane restores full 120-column left pane with zero '│' separator
 		store.setUserHidden(true);
@@ -1512,20 +1519,31 @@ test("MarginOverviewComponent uses live Pi Theme colors and busts render cache o
 	store.dispose();
 });
 
-test("Margin overview registers Alt+L/Alt+K shortcuts, displays vim hint, ignores legacy Alt+M/Alt+O, and honors custom keymaps", () => {
+test("Margin overview registers Alt+L and Alt+. (no legacy Alt+K hide), ignores clicks for focus, handles mux:blur, and honors custom keymaps", () => {
 	withHermeticEnv(({ agentDir }) => {
 		const shortcuts = new Map();
+		const busListeners = new Map();
 		const fakePi = {
 			on() {},
 			registerCommand() {},
 			registerShortcut(key, opts) {
 				shortcuts.set(key, opts);
 			},
-			events: { on: () => () => {}, emit: () => {} },
+			events: {
+				on(name, fn) {
+					if (!busListeners.has(name)) busListeners.set(name, new Set());
+					busListeners.get(name).add(fn);
+					return () => busListeners.get(name)?.delete(fn);
+				},
+				emit(name, payload) {
+					for (const fn of busListeners.get(name) ?? []) fn(payload);
+				},
+			},
 		};
 		marginOverview(fakePi);
 
-		assert.ok(shortcuts.has("alt+k"));
+		assert.equal(shortcuts.has("alt+k"), false);
+		assert.ok(shortcuts.has("alt+."));
 		assert.ok(shortcuts.has("alt+l"));
 		assert.equal(shortcuts.has("alt+m"), false);
 		assert.equal(shortcuts.has("alt+o"), false);
@@ -1580,16 +1598,26 @@ test("Margin overview registers Alt+L/Alt+K shortcuts, displays vim hint, ignore
 		);
 
 		const unfocusedPlain = comp.render(34).map(stripAnsi).join("\n");
-		assert.match(unfocusedPlain, /alt\+l focus · alt\+k hide/);
+		assert.match(unfocusedPlain, /alt\+l focus · alt\+\. hide/);
+		assert.equal(unfocusedPlain.includes("alt+k"), false);
 		assert.equal(unfocusedPlain.includes("alt+m"), false);
 		assert.equal(unfocusedPlain.includes("alt+o"), false);
 
-		// Legacy keys are ignored while focused
+		// Left-click does not steal focus from the prompt.
+		assert.deepEqual(comp.handleMouse({ type: "press", button: "left", x: 5, y: 5 }), {
+			handled: true,
+			render: false,
+		});
+
+		// Legacy keys and removed Alt+K are ignored while focused
 		store.setFocused(true);
 		comp.handleInput("\x1bm");
 		assert.equal(store.state.focused, true);
 		assert.equal(unfocusedCalls, 0);
 		comp.handleInput("\x1bo");
+		assert.equal(store.state.userHidden, false);
+		assert.equal(hiddenCalls, 0);
+		comp.handleInput("\x1bk");
 		assert.equal(store.state.userHidden, false);
 		assert.equal(hiddenCalls, 0);
 
@@ -1598,13 +1626,36 @@ test("Margin overview registers Alt+L/Alt+K shortcuts, displays vim hint, ignore
 		assert.equal(store.state.focused, false);
 		assert.equal(unfocusedCalls, 1);
 
-		// Alt+K hides and unfocuses while focused
+		// Default Alt+. clears an open modal, hides, and unfocuses while focused
 		store.setFocused(true);
-		comp.handleInput("\x1bk");
+		store.setModal({ kind: "topics", scroll: 0 });
+		comp.handleInput("\x1b.");
+		assert.equal(store.state.modal, null);
 		assert.equal(store.state.userHidden, true);
 		assert.equal(store.state.focused, false);
 		assert.equal(hiddenCalls, 1);
 		assert.equal(unfocusedCalls, 2);
+		store.setUserHidden(false);
+
+		// Custom toggle key hides and unfocuses while focused and shows in footer hint
+		const customComp = new MarginOverviewComponent(
+			store,
+			{ terminal: { rows: 26, columns: 130 }, requestRender() {} },
+			() => ({ appearance: "dark" }),
+			() => handle,
+			() => {},
+			{ fullHeight: true, toggleKey: "alt+x", focusKey: "alt+y" },
+		);
+		assert.match(customComp.render(34).map(stripAnsi).join("\n"), /alt\+y focus · alt\+x hide/);
+		store.setFocused(true);
+		customComp.handleInput("\x1bx");
+		assert.equal(store.state.userHidden, true);
+		assert.equal(store.state.focused, false);
+		assert.equal(hiddenCalls, 2);
+		assert.equal(unfocusedCalls, 3);
+
+		// mux:blur emits cleanly without throwing when unmounted
+		for (const fn of busListeners.get("mux:blur") ?? []) fn();
 
 		store.dispose();
 	});
@@ -1901,5 +1952,764 @@ test("Margin overview does not call Pi runtime action methods during extension l
 		clearFooterSlots();
 		resetFooterSnapshot();
 		resetAcpBridgeState();
+	});
+});
+
+test("RightDock forwards global extension shortcuts across focused sidebars and renders both sidebars cleanly at 80 and 100 columns", () => {
+	const makeTerminal = (columns, rows = 24) => ({
+		columns,
+		rows,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	});
+
+	const tui = new TuiAltScreen(makeTerminal(100, 24), false);
+	const shortcutCalls = [];
+	const leftInputs = [];
+	const rightInputs = [];
+	let leftSlot;
+	let rightSlot;
+
+	const editor = {
+		focused: false,
+		render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+		invalidate() {},
+		handleInput() {},
+		onExtensionShortcut(data) {
+			shortcutCalls.push(data);
+			if (data === "alt+h") {
+				leftSlot.focus();
+				return true;
+			}
+			if (data === "alt+l") {
+				rightSlot.focus();
+				return true;
+			}
+			if (data === "alt+p") {
+				return true;
+			}
+			return false;
+		},
+	};
+	const centerDoc = new Container();
+	centerDoc.addChild(editor);
+	tui.setLayoutRoot(centerDoc);
+	tui.start();
+
+	try {
+		const dock = new RightDock(tui, centerDoc);
+		const store = new MarginStore();
+		store.state.isAgy = true;
+		store.state.overview = {
+			...makeFakeOverview(),
+			outcome: { kind: "clear", mark: "✓", label: "clear", summary: "ok" },
+			context: { tokens: 12000, maxTokens: 300000, pct: 4 },
+		};
+		const marginComp = new MarginOverviewComponent(
+			store,
+			tui,
+			() => ({ appearance: "dark" }),
+			() => null,
+			() => {},
+			{ fullHeight: true },
+		);
+		const leftComp = {
+			render: (w) => Array.from({ length: 24 }, () => `${"L".repeat(Math.max(1, w - 1))}│`),
+			invalidate() {},
+			handleInput(data) {
+				leftInputs.push(data);
+			},
+		};
+		const rightComp = {
+			render: (w) => marginComp.render(w),
+			invalidate: () => marginComp.invalidate(),
+			handleInput(data) {
+				rightInputs.push(data);
+			},
+		};
+
+		leftSlot = dock.register({
+			id: "left-rail",
+			side: "left",
+			priority: 10,
+			component: leftComp,
+			isVisible: (w) => w >= 60,
+		});
+		rightSlot = dock.register({
+			id: "right-margin",
+			side: "right",
+			priority: 10,
+			component: rightComp,
+			isVisible: (w) => w >= 60,
+			onFocusChange: (f) => store.setFocused(f),
+		});
+
+		tui.setFocus(editor);
+		leftSlot.focus();
+		assert.equal(leftSlot.isFocused(), true);
+		assert.equal(rightSlot.isFocused(), false);
+
+		// Press Alt+L while left sidebar is focused -> switches directly to right sidebar
+		tui.getFocusedComponent()?.handleInput?.("alt+l");
+		assert.equal(leftSlot.isFocused(), false);
+		assert.equal(rightSlot.isFocused(), true);
+		assert.deepEqual(leftInputs, []);
+		assert.deepEqual(shortcutCalls, ["alt+l"]);
+
+		// Esc unfocuses right sidebar back to editor, never back to left sidebar
+		rightSlot.unfocus();
+		assert.equal(rightSlot.isFocused(), false);
+		assert.equal(tui.getFocusedComponent(), editor);
+
+		// Press Alt+P while left sidebar is focused -> handled by editor shortcut, not sidebar
+		leftSlot.focus();
+		tui.getFocusedComponent()?.handleInput?.("alt+p");
+		assert.deepEqual(leftInputs, []);
+		assert.deepEqual(shortcutCalls, ["alt+l", "alt+p"]);
+
+		// Regular navigation key still reaches focused sidebar
+		tui.getFocusedComponent()?.handleInput?.("j");
+		assert.deepEqual(leftInputs, ["j"]);
+		assert.deepEqual(rightInputs, []);
+
+		// BFS fallback over #originalRoot still finds onExtensionShortcut when #previousFocus is null
+		leftSlot.unfocus();
+		tui.setFocus(null);
+		leftSlot.focus();
+		shortcutCalls.length = 0;
+		tui.getFocusedComponent()?.handleInput?.("alt+l");
+		assert.equal(leftSlot.isFocused(), false);
+		assert.equal(rightSlot.isFocused(), true);
+		assert.deepEqual(shortcutCalls, ["alt+l"]);
+		assert.deepEqual(leftInputs, ["j"]);
+
+		// Verify exact rendered widths with both sidebars visible at 80 and 100 columns
+		for (const cols of [80, 100]) {
+			tui.terminal.columns = cols;
+			marginComp.invalidate();
+			tui.invalidate();
+			tui.renderNow();
+			const frame = tui.getScreenLines().map(stripAnsi);
+			assert.equal(frame.length, 24);
+			for (const row of frame) {
+				assert.equal(visibleWidth(row), cols);
+			}
+			assert.ok(frame[0].includes("│"));
+			assert.match(frame.join("\n"), /\bSESS\b|TOPIC/);
+		}
+
+		leftSlot.dispose();
+		rightSlot.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("Alt+L auto-opens and focuses Margin Overview from Alt+. hidden and /btw-suspended states", () => {
+	withHermeticEnv(() => {
+		const tui = new TuiAltScreen(
+			{
+				columns: 100,
+				rows: 24,
+				kittyProtocolActive: false,
+				start() {},
+				stop() {},
+				async drainInput() {},
+				write() {},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const editor = {
+			focused: false,
+			render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+			invalidate() {},
+			handleInput() {},
+			onExtensionShortcut: () => false,
+		};
+		const centerDoc = new Container();
+		centerDoc.addChild(editor);
+		tui.setLayoutRoot(centerDoc);
+		tui.start();
+		tui.setFocus(editor);
+
+		const handlers = new Map();
+		const shortcuts = new Map();
+		const busListeners = new Map();
+		let btwCloseCalls = 0;
+		const emit = (name, payload) => {
+			if (name === "btw:close") btwCloseCalls += 1;
+			for (const fn of busListeners.get(name) ?? []) fn(payload);
+		};
+		marginOverview({
+			on(name, fn) {
+				handlers.set(name, fn);
+			},
+			registerCommand() {},
+			registerShortcut(key, opts) {
+				shortcuts.set(key, opts.handler);
+			},
+			getThinkingLevel: () => "high",
+			events: {
+				on(name, fn) {
+					if (!busListeners.has(name)) busListeners.set(name, new Set());
+					busListeners.get(name).add(fn);
+					return () => busListeners.get(name)?.delete(fn);
+				},
+				emit,
+			},
+		});
+
+		const ctx = {
+			mode: "tui",
+			cwd: "/tmp/proj",
+			model: { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true },
+			getContextUsage: () => ({ tokens: 12_000 }),
+			sessionManager: { getBranch: () => [] },
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify() {},
+				pasteToEditor() {},
+				setFooter(factory) {
+					factory(tui, ctx.ui.theme, {
+						getGitBranch: () => "main",
+						onBranchChange: () => () => {},
+					});
+				},
+			},
+		};
+
+		try {
+			handlers.get("session_start")({}, ctx);
+			tui.renderNow();
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /alt\+l focus · alt\+\. hide/);
+
+			// Hide via Alt+., then auto-open and focus directly via Alt+L
+			shortcuts.get("alt+.")(ctx);
+			tui.renderNow();
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+l focus"), false);
+			assert.equal(tui.getFocusedComponent(), editor);
+
+			shortcuts.get("alt+l")(ctx);
+			tui.renderNow();
+			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /j\/k scroll/);
+
+			// Pressing Alt+L again unfocuses while leaving Margin Overview open
+			shortcuts.get("alt+l")(ctx);
+			tui.renderNow();
+			assert.equal(tui.getFocusedComponent(), editor);
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /alt\+l focus · alt\+\. hide/);
+
+			// Suspend via margin:suspend (/btw open), then verify short pane (12 rows) does not close /btw on Alt+L
+			emit("margin:suspend");
+			tui.renderNow();
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+l focus"), false);
+			assert.equal(btwCloseCalls, 0);
+
+			tui.terminal.rows = 12;
+			shortcuts.get("alt+l")(ctx);
+			assert.equal(btwCloseCalls, 0);
+			tui.terminal.rows = 24;
+
+			shortcuts.get("alt+l")(ctx);
+			tui.renderNow();
+			assert.equal(btwCloseCalls, 1);
+			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /j\/k scroll/);
+		} finally {
+			handlers.get("session_shutdown")({}, ctx);
+			tui.stop({ preserveScreen: true });
+		}
+	});
+});
+
+test("MarginOverviewComponent hugs right edge, shortens labels, adapts vertical density, and rebalances dual dock at 140 cols", () => {
+	const store = new MarginStore();
+	store.state.isAgy = true;
+	store.state.cwd = "/tmp/project";
+	store.state.diagEnabled = true;
+	store.state.diagErrors = 0;
+	store.state.modelId = "antigravity/gemini-4-hydrogen";
+	store.state.quota = {
+		fetchedAtMs: Date.parse("2026-12-21T02:48:00Z"),
+		groups: [
+			{
+				key: "gemini",
+				name: "Gemini Models",
+				shortName: "Gemini",
+				buckets: [
+					{ id: "gemini-weekly", window: "weekly", pct: 84, resetAtMs: Date.parse("2026-12-25T02:48:00Z") },
+				],
+			},
+		],
+	};
+	store.state.quotaFetchedAt = Date.parse("2026-12-21T02:48:00Z");
+
+	const width = 32;
+	const rows = 26;
+	const tui = { terminal: { rows, columns: 140 }, requestRender() {} };
+	const comp = new MarginOverviewComponent(
+		store,
+		tui,
+		() => ({ appearance: "dark" }),
+		() => null,
+		() => {},
+		{ fullHeight: true },
+	);
+
+	// 1. Short/light turn stays spanned without 3-line canyons and hugs right edge (rightPad = 0)
+	store.state.overview = {
+		about: { summary: "Short summary", topics: ["Compact layout"], running: false, failed: false },
+		status: "working",
+		waitingAgents: 0,
+		ask: "Short ask",
+		wants: "Short ask",
+		wantsSource: "agent",
+		take: { stance: "fine", label: "clear", why: "" },
+		steps: [{ index: 1, text: "Single step", status: "in_progress", agents: [] }],
+		stepProgress: { done: 0, total: 1, active: 1, activeText: "Single step", label: "0/1" },
+		outcome: { kind: "clear", mark: "✓", label: "clear", summary: "ok" },
+		reported: true,
+		previous: null,
+		watchdog: { enabled: true, status: "ok", turnSteps: 1, turnTools: 1, elapsedMs: 12_000, alert: null },
+		used: { files: 0, memory: 0, learnings: 0, skills: 0, shell: 0, web: 0, agents: 0 },
+		usedDetails: {},
+		lastStepAt: "2026-12-21T02:48:00Z",
+	};
+	comp.invalidate();
+	const lightLines = comp.render(width);
+	assert.equal(lightLines.length, rows);
+	for (const l of lightLines) assert.equal(visibleWidth(l), width);
+	const lightPlain = lightLines.map(stripAnsi);
+	assert.match(lightPlain[0], /^│ SESS {2}Short summary\s+$/);
+	assert.equal(lightPlain[1], `│${" ".repeat(width - 1)}`);
+	assert.match(lightPlain[2], /^│ TOPIC Compact layout\s+$/);
+	assert.match(lightPlain[3], /^│ {7}─+$/);
+	assert.equal(lightPlain[3].endsWith("─"), true);
+	assert.equal(lightPlain[4], `│${" ".repeat(width - 1)}`);
+	assert.match(lightPlain[5], /^│ ASK {3}Short ask\s+$/);
+	assert.equal(lightPlain[6], `│${" ".repeat(width - 1)}`);
+	assert.match(lightPlain[7], /^│ TAKE {2}✓ clear\s+$/);
+	assert.doesNotMatch(lightPlain.join("\n"), /│ {31}\n│ {7}─+\n│ {31}/);
+	const statusLine = lightPlain.find((l) => l.includes("working"));
+	assert.ok(statusLine);
+	assert.match(statusLine, /d✓.*w✓.*0\/1$/);
+	const ruleFull = lightPlain.find((l) => l === `│ ${"─".repeat(width - 2)}`);
+	assert.ok(ruleFull, "expected full rule hugging right edge with zero trailing spaces");
+
+	// 2. Long/crowded turn compacts blanks, single-lines USED previews, keeps all 7 steps un-scrolled, and maps '3' -> learnings modal
+	store.state.overview = {
+		...store.state.overview,
+		steps: Array.from({ length: 7 }, (_, i) => ({
+			index: i + 1,
+			text: `Step ${i + 1}`,
+			status: i < 2 ? "completed" : i === 2 ? "in_progress" : "pending",
+			agents: [],
+		})),
+		stepProgress: { done: 2, total: 7, active: 3, activeText: "Step 3", label: "2/7" },
+		outcome: { kind: "clear", mark: "✓", label: "clear", summary: "ok" },
+		used: { files: 3, memory: 1, learnings: 2, skills: 1, shell: 0, web: 0, agents: 0 },
+		usedDetails: {
+			files: {
+				main: 3,
+				agents: 0,
+				items: [
+					{
+						reader: "main",
+						name: "/tmp/very-long-render-file.ts",
+						short: "very-long-render-file.ts",
+						count: 2,
+						source: "edit",
+					},
+					{
+						reader: "main",
+						name: "/tmp/another-long-file.ts",
+						short: "another-long-file.ts",
+						count: 1,
+						source: "read",
+					},
+				],
+			},
+			memory: {
+				main: 1,
+				agents: 0,
+				items: [{ reader: "main", name: "memory-note.md", short: "memory-note.md", count: 1, source: "memory" }],
+			},
+			learnings: {
+				main: 2,
+				agents: 0,
+				items: [{ reader: "main", name: "docs/learnings/foo.md", short: "foo.md", count: 2, source: "read" }],
+			},
+			skills: {
+				main: 1,
+				agents: 0,
+				items: [{ reader: "main", name: "review", short: "review", count: 1, source: "skill" }],
+			},
+		},
+	};
+	comp.invalidate();
+	const denseLines = comp.render(width);
+	assert.equal(denseLines.length, rows);
+	for (const l of denseLines) assert.equal(visibleWidth(l), width);
+	const densePlain = denseLines.map(stripAnsi).join("\n");
+	for (let i = 1; i <= 7; i++) assert.match(densePlain, new RegExp(`Step ${i}`));
+	assert.doesNotMatch(densePlain, /↑|↓ \d+ more/);
+	assert.match(densePlain, /USED\s+files\s+3\s+/);
+	assert.match(densePlain, /learn\s+2\s+/);
+	assert.doesNotMatch(densePlain, /learnings\s+2/);
+	const denseStatus = denseLines.map(stripAnsi).find((l) => l.includes("working"));
+	assert.ok(denseStatus);
+	assert.match(denseStatus, /d✓.*w✓.*2\/7$/);
+
+	// Pressing '3' still opens the raw 'learnings' modal
+	store.state.focused = true;
+	comp.handleInput("3");
+	assert.equal(store.state.modal?.kind, "used");
+	assert.equal(store.state.modal?.category, "learnings");
+	const modalLines = comp.render(width);
+	for (const l of modalLines) assert.equal(visibleWidth(l), width);
+	assert.match(modalLines.map(stripAnsi).join("\n"), /Used: learnings/);
+
+	// paintLine w=1 guard returns exact 1-column border
+	const narrowPt = createPanelTheme({ appearance: "dark" });
+	assert.equal(visibleWidth(paintLine("hello", 1, narrowPt)), 1);
+
+	// Tight height (14 rows, 2-row PLAN): USED hides cleanly when it would crowd out PLAN rows
+	const tightTui = { terminal: { rows: 14, columns: 100 }, requestRender() {} };
+	const tightComp = new MarginOverviewComponent(
+		store,
+		tightTui,
+		() => ({ appearance: "dark" }),
+		() => null,
+		() => {},
+		{ fullHeight: true },
+	);
+	store.state.modal = null;
+	store.state.focused = false;
+	store.state.overview = {
+		...store.state.overview,
+		about: { summary: "Short summary", topics: ["T1"], running: false, failed: false },
+		ask: "Short ask",
+		steps: [
+			{ index: 1, text: "First step", status: "completed", agents: [] },
+			{ index: 2, text: "Second step", status: "in_progress", agents: [] },
+		],
+		stepProgress: { done: 1, total: 2, active: 2, activeText: "Second step", label: "1/2" },
+		outcome: { kind: "clear", mark: "✓", label: "clear", summary: "ok" },
+		used: { files: 2, memory: 1, learnings: 1, skills: 1, shell: 0, web: 0, agents: 0 },
+		usedDetails: {
+			files: {
+				main: 2,
+				agents: 0,
+				items: [{ reader: "main", name: "/tmp/a.ts", short: "a.ts", count: 2, source: "read" }],
+			},
+			memory: {
+				main: 1,
+				agents: 0,
+				items: [{ reader: "main", name: "m.md", short: "m.md", count: 1, source: "memory" }],
+			},
+			learnings: {
+				main: 1,
+				agents: 0,
+				items: [{ reader: "main", name: "l.md", short: "l.md", count: 1, source: "read" }],
+			},
+			skills: {
+				main: 1,
+				agents: 0,
+				items: [{ reader: "main", name: "s", short: "s", count: 1, source: "skill" }],
+			},
+		},
+	};
+	const tightLines = tightComp.render(22);
+	assert.equal(tightLines.length, 14);
+	for (const l of tightLines) assert.equal(visibleWidth(l), 22);
+	const tightPlain = tightLines.map(stripAnsi).join("\n");
+	assert.match(tightPlain, /First step/);
+	assert.match(tightPlain, /Second step/);
+	assert.doesNotMatch(tightPlain, /\bUSED\b/);
+
+	// 3. Real margin-overview dock registration + left sidebar rebalances to 32 / 76 / 32 at 140 cols
+	const dockTui = new TuiAltScreen(
+		{
+			columns: 140,
+			rows: 24,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		},
+		false,
+	);
+	const centerDoc = new Container();
+	centerDoc.addChild(new Text("CENTER_140", 0, 0));
+	dockTui.setLayoutRoot(centerDoc);
+	dockTui.start();
+	const handlers = new Map();
+	marginOverview({
+		on(name, fn) {
+			handlers.set(name, fn);
+		},
+		registerCommand() {},
+		registerShortcut() {},
+		getThinkingLevel: () => "high",
+		events: { on: () => () => {}, emit() {} },
+	});
+	const ctx = {
+		mode: "tui",
+		cwd: "/tmp/proj",
+		model: { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true },
+		getContextUsage: () => ({ tokens: 12_000 }),
+		sessionManager: { getBranch: () => [] },
+		ui: {
+			theme: { appearance: "dark", fg: (_c, t) => t },
+			notify() {},
+			pasteToEditor() {},
+			setFooter(factory) {
+				factory(dockTui, ctx.ui.theme, {
+					getGitBranch: () => "main",
+					onBranchChange: () => () => {},
+				});
+			},
+		},
+	};
+	let leftSlot = null;
+	try {
+		handlers.get("session_start")({}, ctx);
+		const dock = dockTui[Symbol.for("pi.extensions.rightDock.v1")];
+		assert.ok(dock, "margin-overview should register on shared RightDock");
+		leftSlot = dock.register({
+			id: "left-check",
+			side: "left",
+			priority: 10,
+			component: { render: (w) => Array.from({ length: 24 }, () => `${"L".repeat(w - 1)}│`), invalidate() {} },
+			isVisible: () => true,
+			preferredWidth: (cols, _rows, both) =>
+				both
+					? Math.min(34, Math.max(26, Math.floor(cols * 0.23)))
+					: Math.min(36, Math.max(26, Math.floor(cols * 0.24))),
+		});
+		dockTui.renderNow();
+		const frame = dockTui.getScreenLines().map(stripAnsi);
+		assert.equal(frame[0].indexOf("│"), 31, "left sidebar should be 32 cols");
+		assert.equal(frame[0].lastIndexOf("│"), 140 - 32, "margin-overview should be 32 cols at 140 cols");
+		leftSlot.dispose();
+		leftSlot = null;
+
+		// Solo margin-overview at 140 cols uses 26% (36 cols)
+		dockTui.renderNow();
+		const soloFrame = dockTui.getScreenLines().map(stripAnsi);
+		assert.equal(soloFrame[0].lastIndexOf("│"), 140 - 36, "solo margin-overview should be 36 cols at 140 cols");
+	} finally {
+		leftSlot?.dispose();
+		handlers.get("session_shutdown")({}, ctx);
+		dockTui.stop({ preserveScreen: true });
+		store.dispose();
+	}
+});
+
+async function waitForMargin(predicate, timeoutMs = 2500) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(predicate(), true, `Timed out waiting after ${timeoutMs}ms`);
+}
+
+function createMarginSyncHarness(cwd = "/tmp/proj", tokens = 12_000) {
+	const tui = new TuiAltScreen(
+		{
+			columns: 100,
+			rows: 24,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		},
+		false,
+	);
+	const editor = {
+		focused: false,
+		render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+		invalidate() {},
+		handleInput() {},
+		onExtensionShortcut: () => false,
+	};
+	const centerDoc = new Container();
+	centerDoc.addChild(editor);
+	tui.setLayoutRoot(centerDoc);
+	tui.start();
+	tui.setFocus(editor);
+
+	const handlers = new Map();
+	const shortcuts = new Map();
+	const busListeners = new Map();
+	let btwCloseCalls = 0;
+	let footer = null;
+	const emit = (name, payload) => {
+		if (name === "btw:close") btwCloseCalls += 1;
+		for (const fn of busListeners.get(name) ?? []) fn(payload);
+	};
+
+	marginOverview({
+		on(name, fn) {
+			handlers.set(name, fn);
+		},
+		registerCommand() {},
+		registerShortcut(key, opts) {
+			shortcuts.set(key, opts.handler);
+		},
+		getThinkingLevel: () => "high",
+		events: {
+			on(name, fn) {
+				if (!busListeners.has(name)) busListeners.set(name, new Set());
+				busListeners.get(name).add(fn);
+				return () => busListeners.get(name)?.delete(fn);
+			},
+			emit,
+		},
+	});
+
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		cwd,
+		model: { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true },
+		getContextUsage: () => ({ tokens }),
+		sessionManager: { getBranch: () => [] },
+		ui: {
+			theme: { appearance: "dark", fg: (_c, t) => t },
+			notify() {},
+			pasteToEditor() {},
+			setFooter(factory) {
+				footer = factory(tui, ctx.ui.theme, {
+					getGitBranch: () => "main",
+					onBranchChange: () => () => {},
+				});
+			},
+		},
+	};
+
+	return {
+		tui,
+		editor,
+		ctx,
+		shortcuts,
+		emit,
+		getBtwCloseCalls: () => btwCloseCalls,
+		start() {
+			handlers.get("session_start")({}, ctx);
+		},
+		renderScreen() {
+			tui.renderNow();
+			return tui.getScreenLines().map(stripAnsi).join("\n");
+		},
+		renderFooter(width = 100) {
+			return stripAnsi((footer?.render(width) ?? [""])[0] ?? "");
+		},
+		shutdown() {
+			footer?.dispose?.();
+			handlers.get("session_shutdown")({}, ctx);
+			tui.stop({ preserveScreen: true });
+		},
+	};
+}
+
+test("cross-session Margin sync persists sidebarHidden, unfocuses dock, boots hidden, preserves local /btw, and updates footer threshold", async () => {
+	await withHermeticEnv(async ({ agentDir }) => {
+		const a = createMarginSyncHarness();
+		const b = createMarginSyncHarness();
+		let c;
+		try {
+			a.start();
+			b.start();
+
+			assert.match(b.renderFooter(), /12k\/300k \(4%\)/);
+
+			// Focus Margin in B, then hide from A -> persists, hides B, and unfocuses B back to editor.
+			b.shortcuts.get("alt+l")(b.ctx);
+			assert.equal(b.tui.getFocusedComponent()?.capturesViewportInput, true);
+
+			a.shortcuts.get("alt+.")(a.ctx);
+			assert.equal(readPiAgyConfig(agentDir).marginOverview.sidebarHidden, true);
+
+			await waitForMargin(() => {
+				const screen = b.renderScreen();
+				return !screen.includes("alt+l focus") && b.tui.getFocusedComponent() === b.editor;
+			});
+
+			// Fresh instance C boots hidden while sidebarHidden is persisted true.
+			c = createMarginSyncHarness();
+			c.start();
+			assert.equal(c.renderScreen().includes("alt+l focus"), false);
+
+			// Open /btw in B, then unhide from A -> C shows while B keeps /btw open until margin:resume.
+			b.emit("margin:suspend");
+			a.shortcuts.get("alt+.")(a.ctx);
+			assert.equal(readPiAgyConfig(agentDir).marginOverview.sidebarHidden, false);
+
+			await waitForMargin(() => c.renderScreen().includes("alt+l focus"));
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.equal(b.getBtwCloseCalls(), 0);
+			assert.equal(b.renderScreen().includes("alt+l focus"), false);
+
+			b.emit("margin:resume");
+			assert.equal(b.renderScreen().includes("alt+l focus"), true);
+
+			// External autoCompact.thresholdTokens update refreshes B's bottom footer live.
+			updatePiAgySection(agentDir, "autoCompact", { enabled: true, thresholdTokens: 200_000 });
+			await waitForMargin(() => b.renderFooter().includes("12k/200k (6%)"));
+
+			// Corrupt/mid-write pi-agy.json preserves current footer threshold and visibility.
+			writeFileSync(join(agentDir, "pi-agy.json"), "{broken", "utf8");
+			await new Promise((resolve) => setTimeout(resolve, 240));
+			assert.match(b.renderFooter(), /12k\/200k \(6%\)/);
+			assert.equal(b.renderScreen().includes("alt+l focus"), true);
+		} finally {
+			a.shutdown();
+			b.shutdown();
+			c?.shutdown();
+		}
 	});
 });

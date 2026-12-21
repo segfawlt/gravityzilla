@@ -566,3 +566,72 @@ test("/autocompact reports Gemini Web manages memory on gemini-web provider", as
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+async function waitFor(predicate, timeoutMs = 2000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(predicate(), true, `Timed out waiting after ${timeoutMs}ms`);
+}
+
+test("cross-session watcher syncs /autocompact and /mode lock without self-echo", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-helpers-sync-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const a = createHarness({ tokens: 220_000 });
+	const b = createHarness({ tokens: 220_000 });
+	try {
+		await a.trigger("session_start");
+		await b.trigger("session_start");
+		a.emitted.length = 0;
+		b.emitted.length = 0;
+
+		// Lower threshold in A -> B emits autocompact:changed + acp:compact once and triggers pre-prompt compact at 220k.
+		await a.commands.get("autocompact").handler("200k", a.ctx);
+		await waitFor(
+			() =>
+				b.emitted.some((e) => e.channel === "autocompact:changed" && e.data?.thresholdTokens === 200_000) &&
+				b.emitted.some((e) => e.channel === "acp:compact" && e.data?.thresholdTokens === 200_000),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 220));
+		assert.equal(a.emitted.filter((e) => e.channel === "autocompact:changed").length, 1);
+		assert.equal(a.emitted.filter((e) => e.channel === "acp:compact").length, 1);
+		assert.equal(b.emitted.filter((e) => e.channel === "autocompact:changed").length, 1);
+		assert.equal(b.emitted.filter((e) => e.channel === "acp:compact").length, 1);
+
+		const compactRes = await b.trigger("input", { source: "interactive", text: "run checks" });
+		assert.deepEqual(compactRes, { action: "transform", text: "/compact", images: [] });
+
+		// Disable auto-compact in A -> B emits autocompact:changed with enabled=false and skips transform.
+		a.emitted.length = 0;
+		b.emitted.length = 0;
+		await a.commands.get("autocompact").handler("off", a.ctx);
+		await waitFor(() => b.emitted.some((e) => e.channel === "autocompact:changed" && e.data?.enabled === false));
+		await new Promise((resolve) => setTimeout(resolve, 220));
+		assert.equal(a.emitted.filter((e) => e.channel === "autocompact:changed").length, 1);
+		assert.equal(b.emitted.filter((e) => e.channel === "autocompact:changed").length, 1);
+		const skipRes = await b.trigger("input", { source: "interactive", text: "still works" });
+		assert.deepEqual(skipRes, { action: "continue" });
+
+		// Lock auto mode in A -> B enforces auto mode when currently drifting on default.
+		b.pi.events.emit("acp:state", { connected: true, cid: "cid-1", mode: "default" });
+		b.emitted.length = 0;
+		await a.commands.get("mode").handler("lock", a.ctx);
+		await waitFor(() => b.emitted.some((e) => e.channel === "acp:set-mode" && e.data?.mode === "auto"));
+
+		// Corrupt/mid-write pi-agy.json must preserve current in-memory settings instead of resetting to defaults.
+		b.emitted.length = 0;
+		writeFileSync(join(dir, "pi-agy.json"), "{broken", "utf8");
+		await new Promise((resolve) => setTimeout(resolve, 240));
+		assert.equal(b.emitted.filter((e) => e.channel === "autocompact:changed").length, 0);
+		assert.deepEqual(await b.trigger("input", { source: "interactive", text: "still off" }), { action: "continue" });
+	} finally {
+		await a.trigger("session_shutdown");
+		await b.trigger("session_shutdown");
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

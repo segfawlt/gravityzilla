@@ -106,10 +106,10 @@ gravityzilla/
 | :--- | :--- | :--- |
 | `pi-antigravity-cli-acp` | Bridges Pi to `agy acp` with lazy startup, idle disconnect, and compact tool rendering | `/agy`, `--agy-mode`, `--agy-agent` |
 | `_shared/` | Typed ACP state bridge, left/right split dock, composable footer, `pi-agy.json` config/keymap, deterministic `agy-brain` reader, shared worker | — |
-| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive | `Alt+S` switcher, `Alt+J` sidebar, `Alt+H` hide, `/sessions` |
-| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) | `Alt+K` toggle, `Alt+L` focus, `/margin` |
+| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive | `Alt+S` switcher, `Alt+N` new chat, `Alt+J`/`Alt+K` next/prev chat, `Alt+H` focus/open sidebar, `Alt+,` hide/show sidebar, `/sessions` |
+| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) | `Alt+L` focus/open, `Alt+.` hide/show, `/margin` |
 | `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
-| `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+N`, `/models`, `/effort` |
+| `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+M`, `/models`, `/effort` |
 | `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
 | `details-dropdown` | Collapsible `<details>` blocks in chat output | `/details` |
 | `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty into `~/.pi/agent/themes/dms-matugen.json` | — |

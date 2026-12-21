@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -5,7 +7,8 @@ import { initTheme, type ToolDefinition } from "@earendil-works/pi-coding-agent"
 import type { Component } from "@earendil-works/pi-tui";
 import { expect, test, vi } from "vitest";
 
-import { PROVIDER, readCatalog } from "../src/catalog.ts";
+import { ACP_EVENT_MODELS_CHANGED, Antigravity } from "../src/antigravity.ts";
+import { PROVIDER, readCatalog, writeCatalog } from "../src/catalog.ts";
 import { TOOL_NAME } from "../src/tool.ts";
 import { fakeUi, said, start, texts } from "./support/pi.ts";
 import { recorder } from "./support/record.ts";
@@ -551,4 +554,79 @@ test("acp:set-mode pushes mode selection immediately when an ACP session is alre
 	unsub();
 	const log = await stop();
 	expect(log.config).toStrictEqual([["mode", "auto"]]);
+});
+
+test("Antigravity watches catalog.json for sibling writes, emits models:catalog-changed, suppresses self-writes, and closes on shutdown", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-catalog-watch-"));
+	try {
+		const catalogFile = join(dir, "catalog.json");
+		writeCatalog(catalogFile, {
+			models: [{ id: "gemini-a", name: "Gemini A", efforts: ["low", "high"] }],
+			modes: [],
+			commands: [],
+			contextWindow: 1_048_576,
+		});
+		const registrations: { ids: string[] }[] = [];
+		const emitted: string[] = [];
+		const link = new Antigravity(
+			{
+				getFlag: () => undefined,
+				getActiveTools: () => [],
+				setActiveTools: () => {},
+				setSessionName: () => {},
+				registerProvider(provider: unknown) {
+					const models = (provider as { getModels: () => readonly { id: string }[] }).getModels();
+					registrations.push({ ids: models.map((m) => m.id) });
+				},
+				events: {
+					emit(channel) {
+						emitted.push(channel);
+					},
+				},
+			},
+			catalogFile,
+		);
+		link.publish();
+		expect(registrations).toHaveLength(1);
+		expect(emitted).toStrictEqual([]);
+
+		// Same content on disk does not re-publish or emit.
+		expect(link.reloadCatalogFromDisk()).toBe(false);
+		expect(registrations).toHaveLength(1);
+
+		link.sessionStarted({
+			cwd: dir,
+			hasUI: false,
+			sessionManager: { getSessionId: () => "s1", getSessionName: () => undefined },
+		} as Parameters<Antigravity["sessionStarted"]>[0]);
+
+		// External sibling write updates provider registration and emits models:catalog-changed.
+		writeCatalog(catalogFile, {
+			models: [
+				{ id: "gemini-a", name: "Gemini A", efforts: ["low", "high"] },
+				{ id: "gemini-c", name: "Gemini C", efforts: ["medium"] },
+			],
+			modes: [],
+			commands: [],
+			contextWindow: 1_048_576,
+		});
+		await vi.waitFor(() => {
+			expect(registrations).toHaveLength(2);
+		});
+		expect(registrations[1]?.ids).toStrictEqual(["default", "gemini-a", "gemini-c"]);
+		expect(emitted.filter((c) => c === ACP_EVENT_MODELS_CHANGED)).toStrictEqual([ACP_EVENT_MODELS_CHANGED]);
+
+		// After shutdown, watcher is closed so further disk writes do not trigger publish.
+		link.shutdown();
+		writeCatalog(catalogFile, {
+			models: [{ id: "gemini-d", name: "Gemini D", efforts: ["high"] }],
+			modes: [],
+			commands: [],
+			contextWindow: 1_048_576,
+		});
+		await new Promise((r) => setTimeout(r, 250));
+		expect(registrations).toHaveLength(2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

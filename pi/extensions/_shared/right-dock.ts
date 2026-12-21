@@ -10,6 +10,7 @@ import {
 	getFocusedComponent,
 	getLayoutRoot,
 	hasViewportLayout,
+	readLayoutNode,
 	setLayoutRoot,
 	setStackEntryBasis,
 	type TuiInternals,
@@ -17,6 +18,7 @@ import {
 
 const ACTIVE_TUI_SYM = Symbol.for("pi.extensions.activeTui.v1");
 const DOCK_SYM = Symbol.for("pi.extensions.rightDock.v1");
+export const DOCK_VERSION = 3;
 
 export function setActiveTui(tui: TUI | null): void {
 	(globalThis as Record<symbol, unknown>)[ACTIVE_TUI_SYM] = tui ?? undefined;
@@ -54,6 +56,7 @@ type HostComponent = Component &
 	};
 
 export class RightDock {
+	readonly version = DOCK_VERSION;
 	#tui: TuiInternals;
 	#originalRoot: Component;
 	#splitRoot: HStack;
@@ -78,6 +81,58 @@ export class RightDock {
 
 	#isOwnHost(comp: Component | null): boolean {
 		return comp === this.#leftHost || comp === this.#rightHost;
+	}
+
+	#findDefaultEditor(): Component | null {
+		const isEditor = (candidate: unknown): candidate is Component => {
+			if (!candidate || typeof candidate !== "object") return false;
+			return typeof (candidate as { onExtensionShortcut?: unknown }).onExtensionShortcut === "function";
+		};
+
+		if (this.#previousFocus && !this.#isOwnHost(this.#previousFocus) && isEditor(this.#previousFocus)) {
+			return this.#previousFocus;
+		}
+
+		const visited = new Set<unknown>();
+		const queue: unknown[] = [this.#originalRoot];
+		while (queue.length > 0) {
+			const cur = queue.shift();
+			if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+			visited.add(cur);
+
+			if (isEditor(cur)) return cur;
+
+			const children = (cur as { children?: unknown }).children;
+			if (Array.isArray(children)) {
+				for (const child of children) {
+					if (child && typeof child === "object" && !visited.has(child)) {
+						queue.push(child);
+					}
+				}
+			}
+
+			const node = readLayoutNode(cur);
+			if (node?.component && typeof node.component === "object" && !visited.has(node.component)) {
+				queue.push(node.component);
+			}
+			if (Array.isArray(node?.entries)) {
+				for (const entry of node.entries) {
+					if (entry?.component && typeof entry.component === "object" && !visited.has(entry.component)) {
+						queue.push(entry.component);
+					}
+				}
+			}
+		}
+
+		return null;
+	}
+
+	#findExtensionShortcutHandler(): ((data: string) => boolean) | null {
+		const editor = this.#findDefaultEditor();
+		if (!editor) return null;
+		const handler = (editor as { onExtensionShortcut?: unknown }).onExtensionShortcut;
+		if (typeof handler !== "function") return null;
+		return (data: string) => Boolean((handler as (data: string) => unknown).call(editor, data));
 	}
 
 	#createHost(side: DockSide): HostComponent {
@@ -116,6 +171,10 @@ export class RightDock {
 				}
 			},
 			handleInput(data: string): void {
+				const onShortcut = dock.#findExtensionShortcutHandler();
+				if (onShortcut?.(data)) {
+					return;
+				}
 				const pane =
 					(dock.#focusedSide === side && dock.#focusedPaneId ? dock.#panes.get(dock.#focusedPaneId) : undefined) ??
 					dock.#getActivePane(side);
@@ -132,6 +191,13 @@ export class RightDock {
 						dock.#previousFocus = currentFocus;
 					}
 					dock.#setFocusedPane(side, active.id);
+				} else if (
+					event.type === "press" &&
+					event.button === "left" &&
+					dock.#focusedSide !== null &&
+					dock.#focusedSide !== side
+				) {
+					dock.#releaseHostFocus();
 				}
 				return result;
 			},
@@ -166,10 +232,10 @@ export class RightDock {
 			const minCenter = Math.min(56, Math.floor(width * 0.45));
 			const maxSideBudget = Math.max(0, width - minCenter);
 			if (leftBasis + rightBasis > maxSideBudget) {
-				const trimRight = Math.min(Math.max(0, rightBasis - 27), leftBasis + rightBasis - maxSideBudget);
+				const trimRight = Math.min(Math.max(0, rightBasis - 22), leftBasis + rightBasis - maxSideBudget);
 				rightBasis -= trimRight;
 				if (leftBasis + rightBasis > maxSideBudget) {
-					const trimLeft = Math.min(Math.max(0, leftBasis - 20), leftBasis + rightBasis - maxSideBudget);
+					const trimLeft = Math.min(Math.max(0, leftBasis - 16), leftBasis + rightBasis - maxSideBudget);
 					leftBasis -= trimLeft;
 				}
 			}
@@ -229,6 +295,17 @@ export class RightDock {
 				},
 			},
 		]);
+		stack.handleMouse = (event: TuiMouseEvent): undefined => {
+			if (event.type === "press" && event.button === "left" && this.#focusedSide !== null) {
+				const dims = this.#computeSideWidths(event.width, event.height);
+				const leftEnd = dims.leftVisible ? dims.leftBasis : 0;
+				const rightStart = dims.rightVisible ? Math.max(leftEnd, event.width - dims.rightBasis) : event.width;
+				if (event.x >= leftEnd && event.x < rightStart) {
+					this.#releaseHostFocus();
+				}
+			}
+			return undefined;
+		};
 		return stack;
 	}
 
@@ -236,6 +313,10 @@ export class RightDock {
 		setLayoutRoot(this.#tui, this.#splitRoot);
 		this.#tui.invalidate();
 		this.#tui.requestRender();
+	}
+
+	get disposed(): boolean {
+		return this.#disposed;
 	}
 
 	get splitRoot(): HStack {
@@ -292,19 +373,29 @@ export class RightDock {
 		const isOwnFocused = this.#isOwnHost(currentFocus);
 		if (!prevId && !this.#focusedSide && !isOwnFocused) return;
 
+		const fallbackEditor = this.#findDefaultEditor();
+		const target =
+			(this.#previousFocus && !this.#isOwnHost(this.#previousFocus) ? this.#previousFocus : null) ?? fallbackEditor;
 		this.#focusedSide = null;
 		this.#focusedPaneId = null;
+		this.#previousFocus = null;
 		if (prevId) {
 			const prevPane = this.#panes.get(prevId);
 			prevPane?.onFocusChange?.(false);
 			prevPane?.component.invalidate();
 		}
 		if (isOwnFocused) {
-			const target = this.#previousFocus && !this.#isOwnHost(this.#previousFocus) ? this.#previousFocus : null;
-			this.#previousFocus = null;
 			this.#tui.setFocus(target);
 		}
 		this.#tui.requestRender();
+	}
+
+	unfocus(): void {
+		this.#releaseHostFocus();
+		if (this.#isOwnHost(getFocusedComponent(this.#tui))) {
+			this.#tui.setFocus(this.#findDefaultEditor());
+			this.#tui.requestRender();
+		}
 	}
 
 	register(pane: DockPane): DockSlotHandle {
@@ -396,7 +487,10 @@ export class RightDock {
 				if (getLayoutRoot(this.#tui) === this.#splitRoot) {
 					setLayoutRoot(this.#tui, this.#originalRoot);
 				}
-				delete (this.#tui as unknown as Record<symbol, unknown>)[DOCK_SYM];
+				const store = this.#tui as unknown as Record<symbol, unknown>;
+				if (store[DOCK_SYM] === this) {
+					store[DOCK_SYM] = undefined;
+				}
 				this.#originalRoot.invalidate();
 				this.#tui.invalidate();
 				this.#tui.requestRender();
@@ -410,11 +504,24 @@ export class RightDock {
 	}
 }
 
+export function getExistingRightDock(tui: TUI | null | undefined): RightDock | null {
+	if (!hasViewportLayout(tui)) return null;
+	const store = tui as unknown as Record<symbol, unknown>;
+	const existing = store[DOCK_SYM] as (RightDock & { version?: unknown; disposed?: unknown }) | undefined;
+	if (existing && existing.version === DOCK_VERSION && existing.disposed !== true) {
+		return existing;
+	}
+	return null;
+}
+
 export function getOrCreateRightDock(tui: TUI | null | undefined): RightDock | null {
 	if (!hasViewportLayout(tui)) return null;
 
-	const existing = (tui as unknown as Record<symbol, unknown>)[DOCK_SYM] as RightDock | undefined;
-	if (existing) {
+	const store = tui as unknown as Record<symbol, unknown>;
+	const existing = store[DOCK_SYM] as
+		| (RightDock & { version?: unknown; disposed?: unknown; splitRoot?: unknown })
+		| undefined;
+	if (existing && existing.version === DOCK_VERSION && existing.disposed !== true) {
 		const currentRoot = getLayoutRoot(tui);
 		if (currentRoot && currentRoot !== existing.splitRoot) {
 			existing.reattach(currentRoot);
@@ -422,10 +529,17 @@ export function getOrCreateRightDock(tui: TUI | null | undefined): RightDock | n
 		return existing;
 	}
 
-	const originalRoot = getLayoutRoot(tui);
+	let originalRoot = getLayoutRoot(tui);
+	if (existing && originalRoot && originalRoot === existing.splitRoot) {
+		const center = readLayoutNode(existing.splitRoot)?.entries?.[1]?.component;
+		if (center && typeof center === "object" && typeof (center as Partial<Component>).render === "function") {
+			originalRoot = center as Component;
+			setLayoutRoot(tui, originalRoot);
+		}
+	}
 	if (!originalRoot) return null;
 
 	const dock = new RightDock(tui, originalRoot);
-	(tui as unknown as Record<symbol, unknown>)[DOCK_SYM] = dock;
+	store[DOCK_SYM] = dock;
 	return dock;
 }

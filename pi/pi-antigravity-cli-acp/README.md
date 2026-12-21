@@ -129,7 +129,7 @@ Do you want Antigravity to change files while nobody watches, as in `pi -p`? The
 
 ## Antigravity's own commands
 
-Antigravity has its own slash commands and skills. To keep them apart from Pi's commands, you type `/agy` in front of them. For example, `/agy compact` shrinks Antigravity's memory of the chat, and `/compact` is Pi's own command.
+Antigravity has its own slash commands and skills. Plain `/compact` (and `/compact <focus>`) forwards directly to Antigravity when an Antigravity model is active. For other commands, type `/agy` in front of them to keep them apart from Pi's commands (for example, `/agy goal`).
 
 A few names are taken by `/agy` itself. These are `status`, `mode`, `sessions`, `login` and `logout`. To run Antigravity's command with one of those names, type it without `/agy`, for example `/status`.
 
@@ -216,7 +216,7 @@ If you signed in to an HTTP server with `/mcp`, Antigravity gets that server wit
 ## What it cannot do
 
 - **Pi's tools do not run.** Antigravity uses its own tools. Pi's tools, skills, context files and tool hooks do nothing for these models.
-- **Pi does not shrink the chat.** Antigravity keeps its own memory. Use `/agy compact` to shrink it.
+- **Pi does not shrink the chat.** Antigravity keeps its own memory. Use `/compact` (or `/agy compact`) to delegate compaction to Antigravity.
 - **This is not a sandbox.** ACP file writes through Pi check the project folder and the folders you gave with `--agy-dir`. This does not restrict file reads, commands, or the agent process itself. The process inherits Pi's environment. Run Pi and Antigravity in an OS-level isolation boundary if you need to protect other files or credentials.
 - **Helpers of the helper show up as normal steps.** `agy` 1.5.17 shows the work of its smaller helpers, called subagents, as ordinary tool rows.
 - **Old chats come back as text.** `/agy sessions` brings back the words of an old chat, not its tool steps.

@@ -7,6 +7,7 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -16,7 +17,7 @@ import { createPanelTheme, type PanelColorRole, type PanelTheme, paintLine, reso
 import { formatQuotaReset, isActiveQuotaGroup, type QuotaSnapshot } from "./quota.ts";
 import type { MarginStore, OverviewData, OverviewStep } from "./store.ts";
 
-const LABEL_COL = 9;
+const LABEL_COL = 6;
 
 interface PlanRow {
 	body: string;
@@ -27,6 +28,7 @@ export interface MarginOverviewRenderOptions {
 	fullHeight?: boolean;
 	toggleKey?: string;
 	focusKey?: string;
+	onHide?: () => void;
 }
 
 function formatDuration(ms: number): string {
@@ -234,6 +236,7 @@ export class MarginOverviewComponent implements Component {
 	#fullHeight: boolean;
 	#toggleKey: string;
 	#focusKey: string;
+	#onHide?: () => void;
 	#cachedWidth = -1;
 	#cachedRows = -1;
 	#cachedThemeSig = "";
@@ -254,8 +257,9 @@ export class MarginOverviewComponent implements Component {
 		this.#getHandle = getHandle;
 		this.#pasteToEditor = pasteToEditor;
 		this.#fullHeight = Boolean(opts?.fullHeight);
-		this.#toggleKey = opts?.toggleKey?.trim() || DEFAULT_KEYMAPS.toggleMarginSidebar;
+		this.#toggleKey = opts?.toggleKey !== undefined ? opts.toggleKey.trim() : DEFAULT_KEYMAPS.toggleMarginSidebar;
 		this.#focusKey = opts?.focusKey?.trim() || DEFAULT_KEYMAPS.focusMarginSidebar;
+		this.#onHide = opts?.onHide;
 	}
 
 	invalidate() {
@@ -272,7 +276,7 @@ export class MarginOverviewComponent implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type === "press" && event.button === "left") {
-			return { handled: true, focus: true };
+			return { handled: true, render: false };
 		}
 		if (event.type === "wheel" && event.wheelDelta) {
 			const { modal } = this.#store.state;
@@ -294,7 +298,12 @@ export class MarginOverviewComponent implements Component {
 		const { modal } = this.#store.state;
 		const ov = this.#store.state.overview;
 
-		if (matchesKey(data, this.#toggleKey as KeyId)) {
+		if (this.#toggleKey && matchesKey(data, this.#toggleKey as KeyId)) {
+			if (this.#onHide) {
+				this.#onHide();
+				return;
+			}
+			this.#store.setModal(null);
 			this.#store.setUserHidden(true);
 			this.#store.setFocused(false);
 			this.#getHandle()?.setHidden(true);
@@ -415,23 +424,18 @@ export class MarginOverviewComponent implements Component {
 			return this.#cachedLines;
 		}
 
-		const innerWidth = Math.max(8, width - 5);
+		const innerWidth = Math.max(8, width - 2);
 		const borderRole: PanelColorRole = this.#store.state.focused ? "focusBorder" : "border";
-		const ruleStr = `${" ".repeat(LABEL_COL - 1)}${pt.fg("border", "─".repeat(Math.max(4, innerWidth - LABEL_COL + 1)))}`;
+		const ruleStr = `${" ".repeat(LABEL_COL)}${pt.fg("border", "─".repeat(Math.max(4, innerWidth - LABEL_COL)))}`;
 		const fullRule = pt.fg("border", "─".repeat(Math.max(4, innerWidth)));
 		const ov = this.#store.state.overview;
 		const dimmedAll = Boolean(this.#store.state.modal);
 		const tone = (c: PanelColorRole): PanelColorRole => (dimmedAll ? "faint" : c);
-		const roomy = totalHeight >= 22;
 
-		const pushRule = (arr: string[]) => {
-			if (roomy) arr.push("");
-			arr.push(ruleStr);
-			if (roomy) arr.push("");
-		};
-
-		const topLines: string[] = [];
-		if (roomy) topLines.push("");
+		const sessRows: string[] = [];
+		const topicRows: string[] = [];
+		const askRows: string[] = [];
+		const takeRows: string[] = [];
 
 		if (!ov) {
 			const msg = !this.#store.state.isAgy
@@ -441,18 +445,16 @@ export class MarginOverviewComponent implements Component {
 					: this.#store.state.running
 						? "Waiting for Antigravity transcript…"
 						: "Waiting for Antigravity turn…";
-			topLines.push(...labelledRows("SESSION", msg, tone("faint"), innerWidth, pt));
-			pushRule(topLines);
-			topLines.push(...labelledRows("ASK", "—", tone("faint"), innerWidth, pt));
-			topLines.push(...labelledRows("TAKE", "—", tone("faint"), innerWidth, pt));
-			pushRule(topLines);
+			sessRows.push(...labelledRows("SESS", msg, tone("faint"), innerWidth, pt));
+			askRows.push(...labelledRows("ASK", "—", tone("faint"), innerWidth, pt));
+			takeRows.push(...labelledRows("TAKE", "—", tone("faint"), innerWidth, pt));
 		} else {
 			const about = ov.about ?? {};
 			const topics: string[] = Array.isArray(about.topics) ? about.topics : [];
 			const sessionText =
 				about.summary || (about.running ? "skimming the story so far…" : "New Antigravity session");
 			const sessionRole = about.summary ? tone("text") : tone("faint");
-			topLines.push(...labelledRows("SESSION", sessionText, sessionRole, innerWidth, pt));
+			sessRows.push(...labelledRows("SESS", sessionText, sessionRole, innerWidth, pt));
 
 			const topicText = topics[0] || (about.running ? "skimming…" : about.failed ? "update failed" : "—");
 			const topicRole = topics[0] ? tone("muted") : tone("faint");
@@ -460,8 +462,7 @@ export class MarginOverviewComponent implements Component {
 				topics.length >= 2
 					? { text: this.#store.state.focused ? "[t] all" : "show all", role: tone("label") }
 					: undefined;
-			topLines.push(...labelledRows("TOPIC", topicText, topicRole, innerWidth, pt, rightTag));
-			pushRule(topLines);
+			topicRows.push(...labelledRows("TOPIC", topicText, topicRole, innerWidth, pt, rightTag));
 
 			const usingPrev = Boolean(!ov.reported && ov.previous);
 			const askText =
@@ -469,7 +470,7 @@ export class MarginOverviewComponent implements Component {
 				(usingPrev ? ov.previous?.wants : "") ||
 				(ov.status === "planning" ? "parsing the ask…" : ov.ask || "—");
 			const askRole = ov.wants && !usingPrev ? tone("text") : tone("faint");
-			topLines.push(...labelledRows("ASK", askText, askRole, innerWidth, pt));
+			askRows.push(...labelledRows("ASK", askText, askRole, innerWidth, pt));
 
 			const takeObj = ov.take || (usingPrev ? ov.previous?.take : null);
 			if (takeObj) {
@@ -490,17 +491,16 @@ export class MarginOverviewComponent implements Component {
 						idx === 0
 							? `${pt.fg("label", "TAKE".padEnd(LABEL_COL))}${pt.fg(tRole, tMark)} `
 							: " ".repeat(LABEL_COL + 2);
-					topLines.push(`${prefix}${pt.fg(takeTextRole, chunk)}`);
+					takeRows.push(`${prefix}${pt.fg(takeTextRole, chunk)}`);
 				});
 			} else {
 				const placeholder = ov.status === "planning" ? "weighing the ask…" : "—";
-				topLines.push(...labelledRows("TAKE", placeholder, tone("faint"), innerWidth, pt));
+				takeRows.push(...labelledRows("TAKE", placeholder, tone("faint"), innerWidth, pt));
 			}
-			pushRule(topLines);
 		}
 
-		// RESULT placed AFTER PLAN
-		const postPlanResult: string[] = [];
+		// RES placed AFTER PLAN
+		const resultRows: string[] = [];
 		if (ov) {
 			const usingPrev = Boolean(!ov.reported && ov.previous);
 			const outcomeObj = ov.outcome || (usingPrev ? ov.previous?.outcome : null);
@@ -519,26 +519,31 @@ export class MarginOverviewComponent implements Component {
 				const styled = `${pt.fg(oRole, outcomeObj.label || outcomeObj.kind)}${pt.fg(summaryRole, summary)}`;
 				const resWrapW = Math.max(6, innerWidth - LABEL_COL - 2);
 				const wrappedResult = wrapTextWithAnsi(styled, resWrapW);
-				if (roomy) postPlanResult.push("");
 				wrappedResult.forEach((chunk, idx) => {
 					const prefix =
 						idx === 0
-							? `${pt.fg("label", "RESULT".padEnd(LABEL_COL))}${pt.fg(oRole, outcomeObj.mark || "✓")} `
+							? `${pt.fg("label", "RES".padEnd(LABEL_COL))}${pt.fg(oRole, outcomeObj.mark || "✓")} `
 							: " ".repeat(LABEL_COL + 2);
-					postPlanResult.push(`${prefix}${chunk}`);
+					resultRows.push(`${prefix}${chunk}`);
 				});
 			}
 		}
 
-		// USED placed after RESULT
-		const usedLines: string[] = [];
+		// USED placed after RES
 		const activeCats: string[] = [];
 		const usedTextW = Math.max(8, innerWidth - LABEL_COL);
 		if (ov?.used) {
 			for (const cat of USED_CATEGORIES) {
-				const count = Number(ov.used[cat] || 0);
-				if (count <= 0) continue;
-				activeCats.push(cat);
+				if (Number(ov.used[cat] || 0) > 0) activeCats.push(cat);
+			}
+		}
+		this.#lastUsedCategories = activeCats;
+
+		const buildUsedLines = (compactPreview: boolean): string[] => {
+			const lines: string[] = [];
+			if (!ov?.used) return lines;
+			activeCats.forEach((cat, idx) => {
+				const count = Number(ov.used?.[cat] || 0);
 				const detail = ov.usedDetails?.[cat];
 				const agentsCount = Number(detail?.agents || 0);
 				const items = Array.isArray(detail?.items) ? detail.items : [];
@@ -546,28 +551,38 @@ export class MarginOverviewComponent implements Component {
 					.slice(0, 3)
 					.map((it) => shortUsedName(cat, it))
 					.filter(Boolean);
-				const numHint = this.#store.state.focused ? pt.fg("label", `[${activeCats.length}]`) : "";
-				const lead = usedLines.length === 0 ? pt.fg("label", "USED".padEnd(LABEL_COL)) : " ".repeat(LABEL_COL);
-				const catStr = `${numHint}${numHint ? " " : ""}${pt.fg(tone("text"), cat.padEnd(6))} ${pt.fg(tone("muted"), String(count))}${agentsCount > 0 ? pt.fg("faint", `+${agentsCount}`) : ""}`;
+				const numHint = this.#store.state.focused ? pt.fg("label", `[${idx + 1}]`) : "";
+				const lead = lines.length === 0 ? pt.fg("label", "USED".padEnd(LABEL_COL)) : " ".repeat(LABEL_COL);
+				const catLabel = (cat === "learnings" ? "learn" : cat).padEnd(6);
+				const catStr = `${numHint}${numHint ? " " : ""}${pt.fg(tone("text"), catLabel)} ${pt.fg(tone("muted"), String(count))}${agentsCount > 0 ? pt.fg("faint", `+${agentsCount}`) : ""}`;
 				if (names.length === 0) {
-					usedLines.push(`${lead}${catStr}`);
+					lines.push(`${lead}${catStr}`);
 				} else {
 					const previewText = names.join(", ");
 					if (visibleWidth(catStr) + 2 + visibleWidth(previewText) <= usedTextW) {
-						usedLines.push(`${lead}${catStr}  ${pt.fg(tone("faint"), previewText)}`);
+						lines.push(`${lead}${catStr}  ${pt.fg(tone("faint"), previewText)}`);
+					} else if (compactPreview) {
+						const availW = Math.max(0, usedTextW - visibleWidth(catStr) - 2);
+						lines.push(
+							availW >= 4
+								? `${lead}${catStr}  ${pt.fg(tone("faint"), truncateToWidth(previewText, availW, "…"))}`
+								: `${lead}${catStr}`,
+						);
 					} else {
-						usedLines.push(`${lead}${catStr}`);
+						lines.push(`${lead}${catStr}`);
 						const wrappedPreview = wrapTextWithAnsi(previewText, Math.max(6, usedTextW - 2));
 						for (const chunk of wrappedPreview) {
-							usedLines.push(`${" ".repeat(LABEL_COL + 2)}${pt.fg(tone("faint"), chunk)}`);
+							lines.push(`${" ".repeat(LABEL_COL + 2)}${pt.fg(tone("faint"), chunk)}`);
 						}
 					}
 				}
-			}
-		}
-		this.#lastUsedCategories = activeCats;
+			});
+			return lines;
+		};
+		const usedCompactLines = buildUsedLines(true);
+		const usedWrappedLines = buildUsedLines(false);
 
-		// Bottom Bar (status + steps + git/diag/watch + quota + hint)
+		// Bottom Bar (status + steps + diag/watch + quota + hint)
 		const statusRoles: Record<string, PanelColorRole> = {
 			planning: "active",
 			working: "active",
@@ -583,16 +598,12 @@ export class MarginOverviewComponent implements Component {
 		const leftFoot = pt.fg(statusRole, `${statusWord}${rawStatus === "done" ? doneAt : elapsed}`);
 		const totalSteps = Number(ov?.stepProgress?.total ?? ov?.steps?.length ?? 0);
 		const doneSteps = Number(ov?.stepProgress?.done ?? 0);
-		const rightFoot = pt.fg(
-			tone("muted"),
-			totalSteps > 0 ? `${doneSteps}/${totalSteps} steps` : rawStatus === "planning" ? "… steps" : "",
-		);
-		const footGap = Math.max(1, innerWidth - visibleWidth(leftFoot) - visibleWidth(rightFoot));
-		const stepStatusRow = `${leftFoot}${" ".repeat(footGap)}${rightFoot}`;
+		const fullRightText =
+			totalSteps > 0 ? `${doneSteps}/${totalSteps} steps` : rawStatus === "planning" ? "… steps" : "";
+		const shortRightText = totalSteps > 0 ? `${doneSteps}/${totalSteps}` : rawStatus === "planning" ? "…" : "";
+		const rightFootFull = fullRightText ? pt.fg(tone("muted"), fullRightText) : "";
+		const rightFootShort = shortRightText ? pt.fg(tone("muted"), shortRightText) : "";
 
-		const branch = ov?.git?.branch || this.#store.state.gitBranch;
-		const dirty = Boolean(ov?.git?.dirty);
-		const gitPart = branch ? pt.fg(tone("muted"), `${branch}${dirty ? "*" : ""}`) : "";
 		const diagEnabled = this.#store.state.diagEnabled;
 		const diagErr = this.#store.state.diagErrors;
 		const diagItems = this.#store.state.diagItems ?? [];
@@ -611,9 +622,29 @@ export class MarginOverviewComponent implements Component {
 					? pt.fg(tone("warning"), innerWidth >= 46 ? "watch ↻" : "w↻")
 					: pt.fg(tone("success"), innerWidth >= 46 ? "watch ✓" : "w✓");
 
-		const leftBarParts = [gitPart, diagPart, watchPart].filter(Boolean);
+		const leftBarParts = [diagPart, watchPart].filter(Boolean);
 		const leftBar = leftBarParts.join(pt.fg("faint", " · "));
-		const hudBarRow = leftBar;
+		const compactHud = leftBarParts.join(" ");
+		const mergedFullLeft = leftBar ? `${leftFoot}${pt.fg("faint", " · ")}${leftBar}` : leftFoot;
+		const mergedCompactLeft = compactHud ? `${leftFoot}${pt.fg("faint", " · ")}${compactHud}` : leftFoot;
+
+		let statusHudRows: string[];
+		if (visibleWidth(mergedFullLeft) + (rightFootFull ? 2 + visibleWidth(rightFootFull) : 0) <= innerWidth) {
+			const gap = Math.max(0, innerWidth - visibleWidth(mergedFullLeft) - visibleWidth(rightFootFull));
+			statusHudRows = [`${mergedFullLeft}${" ".repeat(gap)}${rightFootFull}`];
+		} else if (
+			visibleWidth(mergedCompactLeft) + (rightFootShort ? 2 + visibleWidth(rightFootShort) : 0) <=
+			innerWidth
+		) {
+			const gap = Math.max(0, innerWidth - visibleWidth(mergedCompactLeft) - visibleWidth(rightFootShort));
+			statusHudRows = [`${mergedCompactLeft}${" ".repeat(gap)}${rightFootShort}`];
+		} else {
+			const rightFootFallback =
+				visibleWidth(leftFoot) + 1 + visibleWidth(rightFootFull) <= innerWidth ? rightFootFull : rightFootShort;
+			const footGap = Math.max(1, innerWidth - visibleWidth(leftFoot) - visibleWidth(rightFootFallback));
+			const stepStatusRow = `${leftFoot}${" ".repeat(footGap)}${rightFootFallback}`;
+			statusHudRows = [stepStatusRow, leftBar];
+		}
 
 		const alertRows: string[] = [];
 		const alertWrapW = Math.max(8, innerWidth - 2);
@@ -651,16 +682,28 @@ export class MarginOverviewComponent implements Component {
 			pt,
 			dimmedAll,
 		);
-		const quotaSection = quotaRows.length > 0 ? (roomy ? [fullRule, ...quotaRows] : quotaRows) : [];
 
-		const hintText = this.#store.state.focused
-			? "j/k scroll · 1-7 used · t topics · Esc back"
-			: innerWidth >= 28
-				? `${this.#focusKey} focus · ${this.#toggleKey} hide`
-				: "";
-		const hintLines = hintText ? wrapTextWithAnsi(hintText, innerWidth).map((l) => pt.fg("faint", l)) : [];
+		let hintText = "";
+		if (this.#store.state.focused) {
+			hintText =
+				innerWidth >= 43
+					? "j/k scroll · 1-7 used · t topics · Esc back"
+					: innerWidth >= 26
+						? "j/k scroll · 1-7 · t · Esc"
+						: innerWidth >= 22
+							? "j/k scroll · 1-7 · Esc"
+							: "j/k · 1-7 · Esc";
+		} else if (this.#toggleKey) {
+			const full = `${this.#focusKey} focus · ${this.#toggleKey} hide`;
+			const short = `${this.#focusKey} · ${this.#toggleKey} hide`;
+			hintText = innerWidth >= full.length ? full : innerWidth >= short.length ? short : "";
+		} else {
+			const full = `${this.#focusKey} focus`;
+			hintText = innerWidth >= full.length ? full : innerWidth >= this.#focusKey.length ? this.#focusKey : "";
+		}
+		const hintLines = hintText ? [pt.fg("faint", truncateToWidth(hintText, innerWidth, "…"))] : [];
 
-		const bottomRows = [fullRule, ...alertRows, stepStatusRow, hudBarRow, ...quotaSection, ...hintLines];
+		const bottomRows = [fullRule, ...alertRows, ...statusHudRows, ...quotaRows, ...hintLines];
 
 		// PLAN rows
 		const steps = ov?.steps?.length ? ov.steps : (ov?.previous?.steps ?? []);
@@ -670,9 +713,51 @@ export class MarginOverviewComponent implements Component {
 				? buildPlanRows(steps, innerWidth, pt, dimmedAll || usingPrevSteps)
 				: [{ body: pt.fg("faint", ov?.status === "planning" ? "… steps" : "—"), isActive: false }];
 
-		const usedBlock = usedLines.length > 0 ? (roomy ? ["", ruleStr, "", ...usedLines] : [ruleStr, ...usedLines]) : [];
+		// Allocate optional vertical spacing strictly from leftover slack so PLAN never scrolls before blanks collapse.
+		const bodyCapTotal = Math.max(1, totalHeight - bottomRows.length);
+		const topBaseRows = sessRows.length + topicRows.length + 1 + askRows.length + takeRows.length + 1;
+		const hasUsed = usedCompactLines.length > 0;
+		const usedCompactBlockLen = hasUsed ? 1 + usedCompactLines.length : 0;
+		const minFullBody = topBaseRows + allPlanRows.length + resultRows.length + usedCompactBlockLen;
+		let rem = Math.max(0, bodyCapTotal - minFullBody);
+
+		const usedWrapExtra = hasUsed ? usedWrappedLines.length - usedCompactLines.length : 0;
+		let chosenUsedLines = usedCompactLines;
+		if (hasUsed && usedWrapExtra > 0 && rem >= usedWrapExtra) {
+			rem -= usedWrapExtra;
+			chosenUsedLines = usedWrappedLines;
+		}
+		const gapBeforeRes = resultRows.length > 0 && rem >= 1;
+		if (gapBeforeRes) rem -= 1;
+		const ruleCount = 2 + (hasUsed ? 1 : 0);
+		const blankAfterRule = rem >= ruleCount;
+		if (blankAfterRule) rem -= ruleCount;
+		const pairCost = (topicRows.length > 0 ? 1 : 0) + 1;
+		const blankBetweenPairs = rem >= pairCost;
+		if (blankBetweenPairs) rem -= pairCost;
+
+		const topLines: string[] = [...sessRows];
+		if (topicRows.length > 0) {
+			if (blankBetweenPairs) topLines.push("");
+			topLines.push(...topicRows);
+		}
+		topLines.push(ruleStr);
+		if (blankAfterRule) topLines.push("");
+		topLines.push(...askRows);
+		if (blankBetweenPairs) topLines.push("");
+		topLines.push(...takeRows);
+		topLines.push(ruleStr);
+		if (blankAfterRule) topLines.push("");
+
+		const postPlanResult: string[] = gapBeforeRes ? ["", ...resultRows] : [...resultRows];
+		const usedBlock: string[] = hasUsed
+			? blankAfterRule
+				? [ruleStr, "", ...chosenUsedLines]
+				: [ruleStr, ...chosenUsedLines]
+			: [];
+
 		const availAfterTop = Math.max(1, totalHeight - topLines.length - postPlanResult.length - bottomRows.length);
-		const showUsed = usedBlock.length > 0 && (availAfterTop - usedBlock.length >= 3 || allPlanRows.length <= 2);
+		const showUsed = usedBlock.length > 0 && availAfterTop - usedBlock.length >= Math.min(3, allPlanRows.length);
 		const planBudget = Math.max(
 			1,
 			totalHeight - topLines.length - postPlanResult.length - (showUsed ? usedBlock.length : 0) - bottomRows.length,

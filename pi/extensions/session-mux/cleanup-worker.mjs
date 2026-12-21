@@ -16,8 +16,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+
+// biome-ignore lint/correctness/useImportExtensions: Biome misresolves sibling .d.mts as .mjs.mts
+import { tryCleanupUntouchedAutoWorktree } from "./worktree-core.mjs";
 
 const execFileAsync = promisify(execFile);
 const SAFE_CID_RE = /^[0-9a-f-]{8,64}$/i;
@@ -247,6 +250,35 @@ async function trashOrUnlink(filePath) {
 	}
 }
 
+function readRemainingHeartbeatCwds(hbDir, deadPaneId) {
+	if (!hbDir || !existsSync(hbDir)) return [];
+	const cwds = [];
+	let entries = [];
+	try {
+		entries = readdirSync(hbDir, { withFileTypes: true });
+	} catch {
+		return cwds;
+	}
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+		try {
+			const parsed = JSON.parse(readFileSync(join(hbDir, entry.name), "utf8"));
+			if (
+				typeof parsed?.paneId === "string" &&
+				parsed.paneId !== deadPaneId &&
+				typeof parsed?.pid === "number" &&
+				isPiOrNodeProcess(parsed.pid) &&
+				isPidAlive(parsed.pid) &&
+				typeof parsed?.cwd === "string" &&
+				parsed.cwd
+			) {
+				cwds.push(parsed.cwd);
+			}
+		} catch {}
+	}
+	return cwds;
+}
+
 async function main() {
 	const raw = process.argv[2];
 	if (!raw) process.exit(0);
@@ -255,10 +287,14 @@ async function main() {
 		oldPid,
 		oldPaneId,
 		heartbeatPath,
+		swapSeqPath,
 		poolSession = "_pi-mux",
 		tmuxSocket,
 		op = "close",
 		sessionFile,
+		cwd,
+		heartbeatsDir,
+		sessionUntouched,
 		cid,
 		sessionsRootDir,
 		agyBin,
@@ -306,25 +342,45 @@ async function main() {
 		} catch {}
 	}
 
-	if (op === "close" && sessionFile && exited && isEmptyUnnamedSessionFile(sessionFile)) {
+	if (!claimedByOther && typeof swapSeqPath === "string" && swapSeqPath && existsSync(dirname(swapSeqPath))) {
 		try {
-			unlinkSync(sessionFile);
+			writeFileSync(swapSeqPath, String(Date.now()), { encoding: "utf8", mode: 0o600 });
 		} catch {}
 	}
 
-	if (op === "delete" && sessionFile && exited) {
-		const safeCid = cid && SAFE_CID_RE.test(cid) && !cid.startsWith("-") ? cid : null;
-		const shared = safeCid ? isCidShared(sessionFile, safeCid, sessionsRootDir) : false;
+	const hadFile = Boolean(sessionFile && existsSync(sessionFile));
+	const isEmptyFile = hadFile && isEmptyUnnamedSessionFile(sessionFile);
 
-		if (existsSync(sessionFile)) {
-			await trashOrUnlink(sessionFile);
-		}
-
-		if (safeCid && !shared) {
-			const cmd = typeof agyBin === "string" && agyBin.trim() ? agyBin.trim() : "agy";
+	if (op === "close" && exited) {
+		if (isEmptyFile) {
 			try {
-				await execFileAsync(cmd, ["conversations", "clean", "--yes", safeCid], { timeout: 10_000 });
+				unlinkSync(sessionFile);
 			} catch {}
+		}
+		const canCleanWorktree = !claimedByOther && cwd && (isEmptyFile || (!hadFile && sessionUntouched !== false));
+		if (canCleanWorktree) {
+			tryCleanupUntouchedAutoWorktree(cwd, readRemainingHeartbeatCwds(heartbeatsDir, oldPaneId));
+		}
+	}
+
+	if (op === "delete" && exited) {
+		if (sessionFile) {
+			const safeCid = cid && SAFE_CID_RE.test(cid) && !cid.startsWith("-") ? cid : null;
+			const shared = safeCid ? isCidShared(sessionFile, safeCid, sessionsRootDir) : false;
+
+			if (existsSync(sessionFile)) {
+				await trashOrUnlink(sessionFile);
+			}
+
+			if (safeCid && !shared) {
+				const cmd = typeof agyBin === "string" && agyBin.trim() ? agyBin.trim() : "agy";
+				try {
+					await execFileAsync(cmd, ["conversations", "clean", "--yes", safeCid], { timeout: 10_000 });
+				} catch {}
+			}
+		}
+		if (!claimedByOther && cwd) {
+			tryCleanupUntouchedAutoWorktree(cwd, readRemainingHeartbeatCwds(heartbeatsDir, oldPaneId));
 		}
 	}
 }

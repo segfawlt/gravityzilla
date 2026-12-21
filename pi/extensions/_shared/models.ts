@@ -4,6 +4,7 @@ export type CanonicalEffort = (typeof CANONICAL_EFFORTS)[number];
 
 export const PREFERRED_ANTIGRAVITY_ORDER: readonly string[] = [
 	"gemini-4-hydrogen",
+	"gemini-helium",
 	"gemini-pro-orchestrator-neon",
 	"gemini-pro-orchestrator",
 	"gemini-pro-orchestrator-argon",
@@ -14,6 +15,7 @@ export const PREFERRED_ANTIGRAVITY_ORDER: readonly string[] = [
 export const CLEAN_NAME_OVERRIDES: Readonly<Record<string, string>> = {
 	default: "Auto",
 	"gemini-4-hydrogen": "Gemini 4 Hydrogen",
+	"gemini-helium": "Gemini Helium",
 	"gemini-4-neon": "Gemini 4 Neon",
 	"gemini-4-carbon": "Gemini 4 Carbon",
 	"gemini-pro-orchestrator-neon": "Orchestrator (Neon)",

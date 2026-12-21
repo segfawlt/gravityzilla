@@ -28,6 +28,8 @@ export interface ModelEffortConfig {
 	hiddenProviders: string[];
 	hiddenModels: string[];
 	shownModels: string[];
+	modelOrder?: string[];
+	providerOrder?: string[];
 }
 
 export interface GeminiWebConfig {
@@ -43,8 +45,15 @@ export interface SessionMuxConfig {
 	archivedSessions: string[];
 }
 
+export interface MarginOverviewConfig {
+	sidebarHidden: boolean;
+}
+
 export interface KeymapsConfig {
 	switchSessions: string;
+	newSession: string;
+	nextSession: string;
+	prevSession: string;
 	toggleSessionsSidebar: string;
 	focusSessionsSidebar: string;
 	toggleMarginSidebar: string;
@@ -62,20 +71,24 @@ export interface PiAgyConfig {
 	modelEffort: ModelEffortConfig;
 	geminiWeb: GeminiWebConfig;
 	sessionMux: SessionMuxConfig;
+	marginOverview: MarginOverviewConfig;
 	keymaps: KeymapsConfig;
 }
 
 export const DEFAULT_KEYMAPS: Readonly<KeymapsConfig> = {
 	switchSessions: "alt+s",
-	toggleSessionsSidebar: "alt+j",
+	newSession: "alt+n",
+	nextSession: "alt+j",
+	prevSession: "alt+k",
+	toggleSessionsSidebar: "alt+,",
 	focusSessionsSidebar: "alt+h",
-	toggleMarginSidebar: "alt+k",
+	toggleMarginSidebar: "alt+.",
 	focusMarginSidebar: "alt+l",
 	toggleBtw: "alt+b",
 	modelPicker: "alt+p",
 	nextModel: "alt+]",
 	prevModel: "alt+[",
-	cycleEffort: "alt+n",
+	cycleEffort: "alt+m",
 };
 
 export const DEFAULT_PI_AGY_CONFIG: Readonly<PiAgyConfig> = {
@@ -102,6 +115,9 @@ export const DEFAULT_PI_AGY_CONFIG: Readonly<PiAgyConfig> = {
 		sidebarHidden: false,
 		archivedSessions: [],
 	},
+	marginOverview: {
+		sidebarHidden: false,
+	},
 	keymaps: { ...DEFAULT_KEYMAPS },
 };
 
@@ -120,10 +136,18 @@ function asObject(raw: unknown): Record<string, unknown> | null {
 	return raw as Record<string, unknown>;
 }
 
-function readJsonObject(filePath: string): Record<string, unknown> | null {
+function readJsonObject(filePath: string, strict = false): Record<string, unknown> | null {
 	try {
-		return asObject(JSON.parse(readFileSync(filePath, "utf8")));
-	} catch {
+		const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+		const obj = asObject(parsed);
+		if (strict && !obj) {
+			throw new Error(`Expected JSON object in ${filePath}`);
+		}
+		return obj;
+	} catch (err) {
+		if (strict && (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+			throw err;
+		}
 		return null;
 	}
 }
@@ -137,6 +161,17 @@ function normalizeStringList(raw: unknown, fallback: readonly string[]): string[
 		if (trimmed) unique.add(trimmed);
 	}
 	return [...unique].sort();
+}
+
+function normalizeOrderedStringList(raw: unknown): string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const unique = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const trimmed = item.trim();
+		if (trimmed) unique.add(trimmed);
+	}
+	return unique.size > 0 ? [...unique] : undefined;
 }
 
 export function normalizeAutoCompactSection(raw: unknown): AutoCompactConfig {
@@ -177,11 +212,15 @@ export function normalizeModelEffortSection(raw: unknown): ModelEffortConfig {
 	const enabledProviders = Array.isArray(obj.enabledProviders)
 		? normalizeStringList(obj.enabledProviders, [])
 		: undefined;
+	const modelOrder = normalizeOrderedStringList(obj.modelOrder);
+	const providerOrder = normalizeOrderedStringList(obj.providerOrder);
 	return {
 		...(enabledProviders !== undefined ? { enabledProviders } : {}),
 		hiddenProviders: normalizeStringList(obj.hiddenProviders, []),
 		hiddenModels: normalizeStringList(obj.hiddenModels, []),
 		shownModels: normalizeStringList(obj.shownModels, []),
+		...(modelOrder !== undefined ? { modelOrder } : {}),
+		...(providerOrder !== undefined ? { providerOrder } : {}),
 	};
 }
 
@@ -215,6 +254,14 @@ export function normalizeSessionMuxSection(raw: unknown): SessionMuxConfig {
 	};
 }
 
+export function normalizeMarginOverviewSection(raw: unknown): MarginOverviewConfig {
+	const obj = asObject(raw);
+	if (!obj) return { sidebarHidden: false };
+	return {
+		sidebarHidden: typeof obj.sidebarHidden === "boolean" ? obj.sidebarHidden : false,
+	};
+}
+
 export function normalizeKeymapsSection(raw: unknown): KeymapsConfig {
 	const obj = asObject(raw);
 	if (!obj) return { ...DEFAULT_KEYMAPS };
@@ -222,17 +269,35 @@ export function normalizeKeymapsSection(raw: unknown): KeymapsConfig {
 		const val = obj[key];
 		return typeof val === "string" && val.trim() ? val.trim() : DEFAULT_KEYMAPS[key];
 	};
+	// Legacy configs explicitly stored Alt+N for cycleEffort; move that default to Alt+M so Alt+N can start a new chat.
+	const hasExplicitNewSession = typeof obj.newSession === "string" && obj.newSession.trim().length > 0;
+	const migrateLegacyCycleEffort = !hasExplicitNewSession && pick("cycleEffort").toLowerCase() === "alt+n";
+	const nextSession = pick("nextSession");
+	const prevSession = pick("prevSession");
+	const rawToggleSessions = pick("toggleSessionsSidebar");
+	const rawToggleMargin = pick("toggleMarginSidebar");
+	const toggleSessionsSidebar =
+		rawToggleSessions.toLowerCase() === "alt+j" && nextSession.toLowerCase() === "alt+j"
+			? DEFAULT_KEYMAPS.toggleSessionsSidebar
+			: rawToggleSessions;
+	const toggleMarginSidebar =
+		rawToggleMargin.toLowerCase() === "alt+k" && prevSession.toLowerCase() === "alt+k"
+			? DEFAULT_KEYMAPS.toggleMarginSidebar
+			: rawToggleMargin;
 	return {
 		switchSessions: pick("switchSessions"),
-		toggleSessionsSidebar: pick("toggleSessionsSidebar"),
+		newSession: pick("newSession"),
+		nextSession,
+		prevSession,
+		toggleSessionsSidebar,
 		focusSessionsSidebar: pick("focusSessionsSidebar"),
-		toggleMarginSidebar: pick("toggleMarginSidebar"),
+		toggleMarginSidebar,
 		focusMarginSidebar: pick("focusMarginSidebar"),
 		toggleBtw: pick("toggleBtw"),
 		modelPicker: pick("modelPicker"),
 		nextModel: pick("nextModel"),
 		prevModel: pick("prevModel"),
-		cycleEffort: pick("cycleEffort"),
+		cycleEffort: migrateLegacyCycleEffort ? DEFAULT_KEYMAPS.cycleEffort : pick("cycleEffort"),
 	};
 }
 
@@ -245,6 +310,7 @@ export function normalizePiAgyConfig(raw: unknown): PiAgyConfig {
 			modelEffort: { hiddenProviders: [], hiddenModels: [], shownModels: [] },
 			geminiWeb: { ...DEFAULT_PI_AGY_CONFIG.geminiWeb },
 			sessionMux: { sidebarHidden: false, archivedSessions: [] },
+			marginOverview: { sidebarHidden: false },
 			keymaps: { ...DEFAULT_KEYMAPS },
 		};
 	}
@@ -254,6 +320,7 @@ export function normalizePiAgyConfig(raw: unknown): PiAgyConfig {
 		modelEffort: normalizeModelEffortSection(obj.modelEffort),
 		geminiWeb: normalizeGeminiWebSection(obj.geminiWeb),
 		sessionMux: normalizeSessionMuxSection(obj.sessionMux),
+		marginOverview: normalizeMarginOverviewSection(obj.marginOverview),
 		keymaps: normalizeKeymapsSection(obj.keymaps),
 	};
 }
@@ -271,6 +338,7 @@ function readLegacySessionMux(agentDir: string, homeDir: string): SessionMuxConf
 
 export interface ReadPiAgyConfigOptions {
 	homeDir?: string;
+	strict?: boolean;
 }
 
 /**
@@ -278,15 +346,17 @@ export interface ReadPiAgyConfigOptions {
  */
 export function readPiAgyConfig(agentDir = resolveDefaultAgentDir(), opts?: ReadPiAgyConfigOptions): PiAgyConfig {
 	const homeDir = opts?.homeDir ?? homedir();
-	const primary = readJsonObject(getPiAgyConfigPath(agentDir));
+	const strict = Boolean(opts?.strict);
+	const primary = readJsonObject(getPiAgyConfigPath(agentDir), strict);
 
-	const autoCompactRaw = primary?.autoCompact ?? readJsonObject(join(agentDir, "agy-autocompact.json"));
+	const autoCompactRaw = primary?.autoCompact ?? readJsonObject(join(agentDir, "agy-autocompact.json"), strict);
 	const autoModeRaw = primary?.autoMode;
 	const modelEffortRaw = primary?.modelEffort ?? readJsonObject(join(agentDir, "model-effort.json"));
 	const geminiWebRaw = primary?.geminiWeb ?? readJsonObject(join(agentDir, "gemini-web.json"));
 	const sessionMux = primary?.sessionMux
 		? normalizeSessionMuxSection(primary.sessionMux)
 		: readLegacySessionMux(agentDir, homeDir);
+	const marginOverview = normalizeMarginOverviewSection(primary?.marginOverview);
 	const keymapsRaw = primary?.keymaps;
 
 	return {
@@ -295,6 +365,7 @@ export function readPiAgyConfig(agentDir = resolveDefaultAgentDir(), opts?: Read
 		modelEffort: normalizeModelEffortSection(modelEffortRaw),
 		geminiWeb: normalizeGeminiWebSection(geminiWebRaw),
 		sessionMux,
+		marginOverview,
 		keymaps: normalizeKeymapsSection(keymapsRaw),
 	};
 }
