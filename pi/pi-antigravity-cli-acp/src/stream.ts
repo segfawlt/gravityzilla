@@ -15,9 +15,9 @@ import {
 } from "@earendil-works/pi-ai";
 
 import { AGENT_DEFAULT, effortFor, PROVIDER } from "./catalog.ts";
-import { AcpError, reasonOf } from "./client.ts";
 import type { Conversation } from "./conversation.ts";
 import { Draft } from "./draft.ts";
+import { AcpError, reasonOf } from "./errors.ts";
 import type { AcpSession, ToolView, Turn, TurnEvent } from "./session.ts";
 import { TOOL_NAME } from "./tool.ts";
 

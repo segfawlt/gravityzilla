@@ -1111,3 +1111,91 @@ test("BtwSidebarComponent handles word jump, ctrl/alt word delete, and keeps ctr
 	assert.equal(state.threads[0].input, "foo");
 	assert.equal(state.threads[0].cursor, 3);
 });
+
+test("btwChatExtension handles right-dock:select-tab focus:false vs default focus and unsubscribes on shutdown", async () => {
+	const listeners = new Map();
+	const handlers = new Map();
+	const pi = {
+		events: {
+			on: (name, fn) => {
+				if (!listeners.has(name)) listeners.set(name, new Set());
+				listeners.get(name).add(fn);
+				return () => listeners.get(name)?.delete(fn);
+			},
+			emit: (name, payload) => {
+				for (const fn of listeners.get(name) ?? []) fn(payload);
+			},
+		},
+		on: (name, fn) => {
+			if (!handlers.has(name)) handlers.set(name, []);
+			handlers.get(name).push(fn);
+		},
+		getThinkingLevel: () => "medium",
+		registerShortcut: () => {},
+		registerCommand: () => {},
+	};
+
+	let focusCalls = 0;
+	let hidden = true;
+	const fakeTui = { terminal: { rows: 24, columns: 120 }, requestRender() {} };
+	const ctx = {
+		mode: "tui",
+		cwd: process.cwd(),
+		model: { id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: false },
+		sessionManager: { getBranch: () => [] },
+		ui: {
+			theme: { appearance: "dark" },
+			notify: () => {},
+			custom: async (factory, opts) => {
+				if (opts?.overlayOptions?.visible?.() === false) {
+					let captured = null;
+					factory(fakeTui, { appearance: "dark" }, null, (v) => {
+						captured = v;
+					});
+					return captured;
+				}
+				factory(fakeTui, { appearance: "dark" }, null, () => {});
+				opts?.onHandle?.({
+					hide: () => {
+						hidden = true;
+					},
+					setHidden: (h) => {
+						hidden = h;
+					},
+					isHidden: () => hidden,
+					focus: () => {
+						focusCalls += 1;
+					},
+					unfocus: () => {},
+					isFocused: () => false,
+					getBounds: () => undefined,
+				});
+				return undefined;
+			},
+		},
+	};
+
+	btwChatExtension(pi);
+	for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+
+	// Select /btw with focus: false -> opens without calling focus()
+	pi.events.emit("right-dock:select-tab", { id: "btw-chat", focus: false });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(hidden, false);
+	assert.equal(focusCalls, 0);
+
+	// Switching away closes /btw
+	pi.events.emit("right-dock:select-tab", { id: "margin-overview" });
+	assert.equal(hidden, true);
+
+	// Default focus -> calls focus()
+	pi.events.emit("right-dock:select-tab", { id: "btw-chat" });
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(hidden, false);
+	assert.equal(focusCalls, 1);
+
+	// Shutdown unsubscribes right-dock:select-tab
+	assert.equal(listeners.get("right-dock:select-tab")?.size, 1);
+	for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+	assert.equal(listeners.get("right-dock:select-tab")?.size, 0);
+});

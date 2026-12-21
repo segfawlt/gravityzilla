@@ -5,7 +5,9 @@ import {
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { createPanelTheme, paintLine } from "./panel-theme.ts";
 import {
 	getFocusedComponent,
 	getLayoutRoot,
@@ -18,7 +20,7 @@ import {
 
 const ACTIVE_TUI_SYM = Symbol.for("pi.extensions.activeTui.v1");
 const DOCK_SYM = Symbol.for("pi.extensions.rightDock.v1");
-export const DOCK_VERSION = 3;
+export const DOCK_VERSION = 4;
 
 export function setActiveTui(tui: TUI | null): void {
 	(globalThis as Record<symbol, unknown>)[ACTIVE_TUI_SYM] = tui ?? undefined;
@@ -31,6 +33,13 @@ export function getActiveTui(): TUI | null {
 
 export type DockSide = "left" | "right";
 
+export interface DockTabItem {
+	id: string;
+	label: string;
+	order: number;
+	onSelect: () => void;
+}
+
 export interface DockPane {
 	id: string;
 	side?: DockSide;
@@ -39,6 +48,9 @@ export interface DockPane {
 	isVisible: (cols: number, rows: number) => boolean;
 	preferredWidth?: (cols: number, rows: number, bothSidesVisible: boolean) => number;
 	onFocusChange?: (focused: boolean) => void;
+	tabLabel?: string;
+	tabOrder?: number;
+	getTheme?: () => unknown;
 }
 
 export interface DockSlotHandle {
@@ -55,6 +67,12 @@ type HostComponent = Component &
 		capturesViewportInput: boolean;
 	};
 
+interface RightTabHitTarget {
+	startCol: number;
+	endCol: number;
+	onSelect: () => void;
+}
+
 export class RightDock {
 	readonly version = DOCK_VERSION;
 	#tui: TuiInternals;
@@ -63,11 +81,15 @@ export class RightDock {
 	#leftHost: HostComponent;
 	#rightHost: HostComponent;
 	#panes = new Map<string, DockPane>();
+	#tabs = new Map<string, DockTabItem>();
+	#rightTabHitTargets: RightTabHitTarget[] = [];
 	#focusedSide: DockSide | null = null;
 	#focusedPaneId: string | null = null;
 	#previousFocus: Component | null = null;
 	#lastActiveLeftId: string | null = null;
 	#lastActiveRightId: string | null = null;
+	#lastViewportCols = 0;
+	#lastViewportRows = 0;
 	#disposed = false;
 
 	constructor(tui: TuiInternals, originalRoot: Component) {
@@ -161,6 +183,9 @@ export class RightDock {
 			render(width: number): readonly string[] {
 				const active = dock.#getActivePane(side);
 				if (!active) return [];
+				if (side === "right" && dock.getHeaderRows("right") === 1) {
+					return [dock.#renderRightTabHeader(width, active), ...active.component.render(width)];
+				}
 				return active.component.render(width);
 			},
 			invalidate(): void {
@@ -182,8 +207,22 @@ export class RightDock {
 			},
 			handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 				const active = dock.#getActivePane(side);
+				const headerRows = side === "right" ? dock.getHeaderRows("right") : 0;
+				if (side === "right" && headerRows === 1 && event.y === 0) {
+					if (event.type !== "click" || event.button !== "left" || (event.clickCount ?? 1) !== 1) {
+						return undefined;
+					}
+					for (const target of dock.#rightTabHitTargets) {
+						if (event.x >= target.startCol && event.x < target.endCol) {
+							target.onSelect();
+							return { handled: true, render: true };
+						}
+					}
+					return { handled: true, render: false };
+				}
 				if (!active?.component.handleMouse) return undefined;
-				const result = active.component.handleMouse(event);
+				const bodyEvent = headerRows > 0 ? { ...event, y: event.y - headerRows } : event;
+				const result = active.component.handleMouse(bodyEvent);
 				if (!result) return undefined;
 				if (result.focus) {
 					const currentFocus = getFocusedComponent(dock.#tui);
@@ -204,10 +243,47 @@ export class RightDock {
 		};
 	}
 
+	#renderRightTabHeader(width: number, active: DockPane): string {
+		const w = Math.max(2, Math.floor(width));
+		const pt = createPanelTheme(active.getTheme?.() as Parameters<typeof createPanelTheme>[0]);
+		const borderRole = this.#focusedSide === "right" ? "focusBorder" : "border";
+		const tabs = Array.from(this.#tabs.values()).sort((a, b) => a.order - b.order);
+		this.#rightTabHitTargets = [];
+
+		const sep = " · ";
+		const sepW = visibleWidth(sep);
+		let col = 2; // "│ " prefix from paintLine
+		const maxCol = w;
+		const parts: string[] = [];
+
+		for (let i = 0; i < tabs.length; i++) {
+			const tab = tabs[i];
+			if (!tab) continue;
+			if (i > 0) {
+				parts.push(pt.fg("faint", sep));
+				col += sepW;
+			}
+			const isActive = tab.id === active.id;
+			const rawLabel = isActive ? `[${tab.label}]` : tab.label;
+			const labelW = visibleWidth(rawLabel);
+			parts.push(isActive ? pt.fg("active", rawLabel, { bold: true }) : pt.fg("muted", rawLabel));
+			const startCol = Math.min(col, maxCol);
+			const endCol = Math.min(col + labelW, maxCol);
+			if (endCol > startCol) {
+				this.#rightTabHitTargets.push({ startCol, endCol, onSelect: tab.onSelect });
+			}
+			col += labelW;
+		}
+
+		return paintLine(parts.join(""), w, pt, { borderRole });
+	}
+
 	#computeSideWidths(
 		width: number,
 		height: number,
 	): { leftVisible: boolean; rightVisible: boolean; leftBasis: number; rightBasis: number } {
+		if (width > 0) this.#lastViewportCols = width;
+		if (height > 0) this.#lastViewportRows = height;
 		const leftPane = this.#getActivePane("left", width, height);
 		const rightPane = this.#getActivePane("right", width, height);
 		const both = leftPane !== null && rightPane !== null;
@@ -333,9 +409,33 @@ export class RightDock {
 
 	#dims(cols?: number, rows?: number): { cols: number; rows: number } {
 		return {
-			cols: cols ?? this.#tui.terminal?.columns ?? 0,
-			rows: rows ?? this.#tui.terminal?.rows ?? 0,
+			cols: cols ?? (this.#tui.terminal?.columns || this.#lastViewportCols),
+			rows: rows ?? (this.#tui.terminal?.rows || this.#lastViewportRows),
 		};
+	}
+
+	registerTab(item: DockTabItem): () => void {
+		this.#tabs.set(item.id, item);
+		this.#rightHost.invalidate();
+		this.#tui.requestRender();
+		return () => {
+			if (this.#tabs.get(item.id) === item) {
+				this.#tabs.delete(item.id);
+				this.#rightHost.invalidate();
+				this.#tui.requestRender();
+			}
+		};
+	}
+
+	getHeaderRows(side: DockSide, cols?: number, rows?: number): number {
+		if (side !== "right" || this.#disposed) return 0;
+		if (this.#tabs.size === 0) return 0;
+		return this.#getActivePane("right", cols, rows) ? 1 : 0;
+	}
+
+	dispatchExtensionShortcut(data: string): boolean {
+		const onShortcut = this.#findExtensionShortcutHandler();
+		return onShortcut ? onShortcut(data) : false;
 	}
 
 	#getActivePane(side: DockSide, cols?: number, rows?: number): DockPane | null {

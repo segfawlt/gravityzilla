@@ -3,8 +3,8 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 
 import type { Api, Model, ThinkingLevel } from "@earendil-works/pi-ai";
-import { z } from "zod";
 
+import { isRecord } from "./guards.ts";
 import type { AcpSession, AgentCommand, Choice } from "./session.ts";
 
 export const PROVIDER = "antigravity";
@@ -99,37 +99,62 @@ export function effortFor(model: Model<string>, level: ThinkingLevel | undefined
 	return level === undefined ? undefined : (model.thinkingLevelMap?.[level] ?? undefined);
 }
 
-const optionalText = z.string().optional().catch(undefined);
+function optionalText(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
 
-const commandSchema = z
-	.object({ name: z.string().min(1), description: z.string(), hint: optionalText })
-	.transform(({ name, description, hint }): AgentCommand => ({ name, description, hint }));
+function parseModel(item: unknown): CatalogModel | undefined {
+	if (!isRecord(item)) return undefined;
+	const { id, name, efforts } = item;
+	if (typeof id !== "string" || typeof name !== "string" || !Array.isArray(efforts)) return undefined;
+	if (!efforts.every((entry): entry is string => typeof entry === "string")) return undefined;
+	return { id, name, efforts: [...efforts] };
+}
 
-const commandsSchema = z
-	.array(z.unknown())
-	.catch([])
-	.transform((listed) =>
-		listed.flatMap((item) => {
-			const command = commandSchema.safeParse(item);
-			return command.success ? [command.data] : [];
-		}),
-	);
+function parseMode(item: unknown): Choice | undefined {
+	if (!isRecord(item)) return undefined;
+	const { value, name, description } = item;
+	if (typeof value !== "string" || typeof name !== "string") return undefined;
+	return { value, name, description: optionalText(description) };
+}
 
-const catalogSchema = z.object({
-	models: z.array(z.object({ id: z.string(), name: z.string(), efforts: z.array(z.string()) })),
-	modes: z.array(
-		z
-			.object({ value: z.string(), name: z.string(), description: optionalText })
-			.transform(({ value, name, description }): Choice => ({ value, name, description })),
-	),
-	commands: commandsSchema,
-	contextWindow: z.number().positive().catch(DEFAULT_CONTEXT_WINDOW),
-});
+function parseCommand(item: unknown): AgentCommand | undefined {
+	if (!isRecord(item)) return undefined;
+	const { name, description, hint } = item;
+	if (typeof name !== "string" || name.length === 0 || typeof description !== "string") return undefined;
+	return { name, description, hint: optionalText(hint) };
+}
+
+function parseCatalog(raw: unknown): Catalog | undefined {
+	if (!isRecord(raw)) return undefined;
+	const { models: rawModels, modes: rawModes, commands: rawCommands, contextWindow: rawWindow } = raw;
+	if (!Array.isArray(rawModels) || !Array.isArray(rawModes)) return undefined;
+	const models: CatalogModel[] = [];
+	for (const item of rawModels) {
+		const model = parseModel(item);
+		if (!model) return undefined;
+		models.push(model);
+	}
+	const modes: Choice[] = [];
+	for (const item of rawModes) {
+		const mode = parseMode(item);
+		if (!mode) return undefined;
+		modes.push(mode);
+	}
+	const commands: AgentCommand[] = Array.isArray(rawCommands)
+		? rawCommands.flatMap((item) => {
+				const command = parseCommand(item);
+				return command ? [command] : [];
+			})
+		: [];
+	const contextWindow =
+		typeof rawWindow === "number" && Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : DEFAULT_CONTEXT_WINDOW;
+	return { models, modes, commands, contextWindow };
+}
 
 export function readCatalogStrict(file: string): Catalog | undefined {
 	try {
-		const saved = catalogSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
-		return saved.success ? saved.data : undefined;
+		return parseCatalog(JSON.parse(readFileSync(file, "utf8")));
 	} catch {
 		return undefined;
 	}

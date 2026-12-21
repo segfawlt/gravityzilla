@@ -3,17 +3,36 @@ import type { KeyId, OverlayHandle, TUI, TuiMouseEvent } from "@earendil-works/p
 import { readPiAgyConfig } from "../_shared/config.ts";
 import { cleanModelName } from "../_shared/models.ts";
 import { type DockSlotHandle, getActiveTui, getOrCreateRightDock } from "../_shared/right-dock.ts";
-import { buildBtwPrompt, buildMainContextSnapshot, runAgyBtwTurn, shutdownActiveBtwProcesses } from "./backend.ts";
-import {
-	BtwSidebarComponent,
-	type BtwSidebarState,
-	type BtwThreadState,
-	createBtwThread,
-	getActiveBtwThread,
-} from "./render.ts";
+import type { BtwSidebarComponent, BtwSidebarState, BtwThreadState } from "./render.ts";
 
 const MIN_COLS = 60;
 const MIN_ROWS = 12;
+
+type BackendModule = typeof import("./backend.ts");
+type RenderModule = typeof import("./render.ts");
+
+function createBtwThread(id: number): BtwThreadState {
+	return {
+		id,
+		conversationId: null,
+		messages: [],
+		busy: false,
+		input: "",
+		cursor: 0,
+		scrollOffset: 0,
+		follow: true,
+	};
+}
+
+function getActiveBtwThread(state: BtwSidebarState): BtwThreadState {
+	if (state.threads.length === 0) {
+		state.threads.push(createBtwThread(1));
+		state.activeThreadIndex = 0;
+	}
+	const clamped = Math.max(0, Math.min(state.threads.length - 1, state.activeThreadIndex));
+	state.activeThreadIndex = clamped;
+	return state.threads[clamped] ?? state.threads[0] ?? createBtwThread(1);
+}
 
 export default function btwChatExtension(pi: ExtensionAPI) {
 	let nextThreadId = 2;
@@ -25,7 +44,38 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		modelLabel: "",
 	};
 
+	let backendMod: BackendModule | null = null;
+	let backendPromise: Promise<BackendModule> | null = null;
+	let renderPromise: Promise<RenderModule> | null = null;
+
+	const loadBackend = (): Promise<BackendModule> => {
+		if (backendMod) return Promise.resolve(backendMod);
+		if (!backendPromise) {
+			backendPromise = import("./backend.ts")
+				.then((mod) => {
+					backendMod = mod;
+					return mod;
+				})
+				.catch((err) => {
+					backendPromise = null;
+					throw err;
+				});
+		}
+		return backendPromise;
+	};
+
+	const loadRender = (): Promise<RenderModule> => {
+		if (!renderPromise) {
+			renderPromise = import("./render.ts").catch((err) => {
+				renderPromise = null;
+				throw err;
+			});
+		}
+		return renderPromise;
+	};
+
 	let mounted = false;
+	let isShutDown = false;
 	let mountPromise: Promise<void> | null = null;
 	let handle: OverlayHandle | null = null;
 	let dockHandle: DockSlotHandle | null = null;
@@ -168,15 +218,16 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		thread.follow = true;
 		renderNow();
 
-		const isFirstTurn = !thread.conversationId;
-		const snapshot = isFirstTurn ? buildMainContextSnapshot(ctx.sessionManager.getBranch()) : "";
-		const prompt = buildBtwPrompt(clean, snapshot, isFirstTurn);
-
 		const controller = new AbortController();
 		abortControllers.set(thread.id, controller);
 
 		try {
-			const result = await runAgyBtwTurn({
+			const backend = await loadBackend();
+			if (abortControllers.get(thread.id) !== controller || !state.threads.includes(thread)) return;
+			const isFirstTurn = !thread.conversationId;
+			const snapshot = isFirstTurn ? backend.buildMainContextSnapshot(ctx.sessionManager.getBranch()) : "";
+			const prompt = backend.buildBtwPrompt(clean, snapshot, isFirstTurn);
+			const result = await backend.runAgyBtwTurn({
 				cwd: ctx.cwd,
 				prompt,
 				conversationId: thread.conversationId,
@@ -229,7 +280,7 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		onCloseThread: (index?: number) => closeThread(index),
 	});
 
-	const mountDocked = (ctx: ExtensionContext, tui: TUI): boolean => {
+	const mountDocked = (ctx: ExtensionContext, tui: TUI, renderMod: RenderModule): boolean => {
 		const dock = getOrCreateRightDock(tui);
 		if (!dock) return false;
 		tuiRef = tui;
@@ -249,19 +300,25 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 			isFocused: () => dockHandle?.isFocused() ?? false,
 			getBounds: () => undefined,
 		};
-		const comp = new BtwSidebarComponent(
+		const comp = new renderMod.BtwSidebarComponent(
 			state,
 			tui,
 			() => ctx.ui.theme,
 			() => compatHandle,
 			makeCallbacks(ctx),
-			{ fullHeight: true },
+			{
+				fullHeight: true,
+				getRows: () => Math.max(1, (tui.terminal?.rows ?? 24) - dock.getHeaderRows("right")),
+			},
 		);
 		component = comp;
 		handle = compatHandle;
 		dockHandle = dock.register({
 			id: "btw-chat",
 			priority: 20,
+			tabLabel: "/btw",
+			tabOrder: 20,
+			getTheme: () => ctx.ui.theme,
 			component: comp,
 			isVisible: (w, h) => state.open && w >= MIN_COLS && h >= MIN_ROWS,
 			onFocusChange: (focused) => {
@@ -280,27 +337,31 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 	};
 
 	const mountSidebar = async (ctx: ExtensionContext): Promise<void> => {
-		if (ctx.mode !== "tui" || mounted) return;
+		if (ctx.mode !== "tui" || mounted || isShutDown) return;
 		if (mountPromise) return mountPromise;
 
 		const run = async () => {
-			if (mounted) return;
-			let tui = tuiRef ?? getActiveTui();
-			if (!tui) {
-				try {
-					tui = await ctx.ui.custom<TUI>(
-						(t, _theme, _kb, done) => {
-							done(t);
-							return { render: () => [], invalidate() {} };
-						},
-						{ overlay: true, overlayOptions: { visible: () => false } },
-					);
-				} catch {
-					tui = null;
+			if (mounted || isShutDown) return;
+			const probeTui = async (): Promise<TUI | null> => {
+				let tui = tuiRef ?? getActiveTui();
+				if (!tui) {
+					try {
+						tui = await ctx.ui.custom<TUI>(
+							(t, _theme, _kb, done) => {
+								done(t);
+								return { render: () => [], invalidate() {} };
+							},
+							{ overlay: true, overlayOptions: { visible: () => false } },
+						);
+					} catch {
+						tui = null;
+					}
 				}
-			}
-			if (mounted) return;
-			if (tui && mountDocked(ctx, tui)) return;
+				return tui;
+			};
+			const [renderMod, tui] = await Promise.all([loadRender(), probeTui()]);
+			if (mounted || isShutDown) return;
+			if (tui && mountDocked(ctx, tui, renderMod)) return;
 
 			mounted = true;
 			void ctx.ui
@@ -308,7 +369,7 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 					(t, theme, _kb, done) => {
 						tuiRef = t;
 						closeOverlay = () => done(undefined);
-						const comp = new BtwSidebarComponent(
+						const comp = new renderMod.BtwSidebarComponent(
 							state,
 							t,
 							() => ctx.ui.theme ?? theme,
@@ -363,25 +424,34 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		return mountPromise;
 	};
 
-	const openBtw = (ctx: ExtensionContext, initialQuestion?: string, opts?: { newThread?: boolean }) => {
+	const openBtw = (
+		ctx: ExtensionContext,
+		initialQuestion?: string,
+		opts?: { newThread?: boolean; focus?: boolean },
+	) => {
 		if (ctx.mode !== "tui") {
 			ctx.ui.notify("/btw sidebar requires interactive TUI mode.", "info");
 			return;
 		}
+		const shouldFocus = opts?.focus !== false;
 		latestCtx = ctx;
 		syncModelLabel(ctx);
 		const targetThread = opts?.newThread ? createNewThread() : getActiveBtwThread(state);
 		pi.events.emit("margin:suspend", undefined);
 		state.open = true;
-		state.focused = true;
+		state.focused = shouldFocus;
 		const activate = () => {
-			if (!state.open) return;
+			if (!state.open || isShutDown) return;
 			if (dockHandle?.isDocked()) {
 				dockHandle.sync();
-				dockHandle.focus();
+				if (shouldFocus) {
+					dockHandle.focus();
+				}
 			} else {
 				handle?.setHidden(false);
-				handle?.focus();
+				if (shouldFocus) {
+					handle?.focus();
+				}
 				renderNow();
 			}
 		};
@@ -419,6 +489,19 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 		closeBtw();
 	});
 
+	const unsubSelectTab = pi.events.on("right-dock:select-tab", (data) => {
+		const payload = data as { id?: unknown; focus?: unknown } | undefined;
+		const id = typeof payload?.id === "string" ? payload.id : "";
+		if (!id) return;
+		if (id === "btw-chat") {
+			if (latestCtx) {
+				openBtw(latestCtx, undefined, { focus: payload?.focus !== false });
+			}
+		} else if (state.open) {
+			closeBtw();
+		}
+	});
+
 	const unsubMuxBlur = pi.events.on("mux:blur", () => {
 		if (!state.focused) return;
 		state.focused = false;
@@ -431,6 +514,7 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		isShutDown = false;
 		latestCtx = ctx;
 		resetAllThreads();
 		closeBtw();
@@ -451,9 +535,11 @@ export default function btwChatExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		isShutDown = true;
 		abortAllThreads();
-		shutdownActiveBtwProcesses();
+		backendMod?.shutdownActiveBtwProcesses();
 		unsubClose();
+		unsubSelectTab();
 		unsubMuxBlur();
 		closeOverlay?.();
 		dockHandle = null;

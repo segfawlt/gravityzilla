@@ -14,26 +14,19 @@ import {
 	type Stream,
 } from "@agentclientprotocol/sdk/unstable";
 
+import { AcpError, reasonOf, SignInRequired } from "./errors.ts";
 import { readTextFile, writeTextFile } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 import { type Exchange, Inbox } from "./inbox.ts";
 import { AcpSession, type AgentPort, type SessionHooks } from "./session.ts";
 import { Terminals } from "./terminal.ts";
 
-export class AcpError extends Error {}
-
-export class SignInRequired extends AcpError {}
+export { AcpError, reasonOf, SignInRequired };
 
 export interface SignInMethod {
 	id: string;
 	name: string;
 	description: string | undefined;
-}
-
-const REASON_LIMIT = 300;
-
-export function reasonOf(error: unknown, fallback: string): string {
-	return error instanceof Error ? error.message.slice(0, REASON_LIMIT) : fallback;
 }
 
 interface ClientIdentity {

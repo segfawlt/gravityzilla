@@ -34,6 +34,7 @@ export default function dmsThemeExtension(pi: ExtensionAPI) {
 				if (filename && filename !== targetFilename) return;
 				scheduleSync();
 			});
+			(watcher as { unref?: () => void }).unref?.();
 			watchedDirs.add(key);
 			watchers.push(watcher);
 			watcher.on("error", () => {

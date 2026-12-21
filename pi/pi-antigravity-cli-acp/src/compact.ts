@@ -14,7 +14,16 @@ export function parseCompactInput(rawText: string): string | undefined {
 	return focus ? `/compact ${focus}` : "/compact";
 }
 
+const installedInterceptors = new WeakMap<EditorComponent, Set<(text: string) => boolean>>();
+
 export function wrapEditorSubmit<T extends EditorComponent>(editor: T, intercept: (text: string) => boolean): T {
+	let seen = installedInterceptors.get(editor);
+	if (seen?.has(intercept)) return editor;
+	if (!seen) {
+		seen = new Set();
+		installedInterceptors.set(editor, seen);
+	}
+	seen.add(intercept);
 	const existing = Object.getOwnPropertyDescriptor(editor, "onSubmit");
 	const hasAccessor = existing !== undefined && (existing.get !== undefined || existing.set !== undefined);
 	let downstream: SubmitHandler = hasAccessor ? undefined : editor.onSubmit;
@@ -40,7 +49,7 @@ export function createCompactForwarder(
 	link: Antigravity,
 ): { sync(ctx: ExtensionContext): void; reset(): void } {
 	let activeCtx: ExtensionContext | undefined;
-	let installedFactory: EditorFactory | undefined;
+	const wrappedFactories = new WeakSet<EditorFactory>();
 
 	const tryForward = (editor: EditorComponent, rawText: string): boolean => {
 		const message = parseCompactInput(rawText);
@@ -62,7 +71,7 @@ export function createCompactForwarder(
 			activeCtx = ctx;
 			if (!ctx.hasUI) return;
 			const current = ctx.ui.getEditorComponent();
-			if (installedFactory !== undefined && current === installedFactory) return;
+			if (current !== undefined && wrappedFactories.has(current)) return;
 			const priorFactory = current;
 			const factory: EditorFactory = (tui, theme, keybindings) => {
 				const editor = priorFactory
@@ -70,12 +79,11 @@ export function createCompactForwarder(
 					: new CustomEditor(tui, theme, keybindings, { embedWorkingStatus: true });
 				return wrapEditorSubmit(editor, (text) => tryForward(editor, text));
 			};
-			installedFactory = factory;
+			wrappedFactories.add(factory);
 			ctx.ui.setEditorComponent(factory);
 		},
 		reset(): void {
 			activeCtx = undefined;
-			installedFactory = undefined;
 		},
 	};
 }

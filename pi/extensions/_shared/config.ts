@@ -50,6 +50,7 @@ export interface MarginOverviewConfig {
 }
 
 export interface KeymapsConfig {
+	leaderMode: string;
 	switchSessions: string;
 	newSession: string;
 	closeSession: string;
@@ -78,6 +79,7 @@ export interface PiAgyConfig {
 }
 
 export const DEFAULT_KEYMAPS: Readonly<KeymapsConfig> = {
+	leaderMode: "alt+space",
 	switchSessions: "alt+s",
 	newSession: "alt+n",
 	closeSession: "alt+x",
@@ -289,6 +291,7 @@ export function normalizeKeymapsSection(raw: unknown): KeymapsConfig {
 			? DEFAULT_KEYMAPS.toggleMarginSidebar
 			: rawToggleMargin;
 	return {
+		leaderMode: pick("leaderMode"),
 		switchSessions: pick("switchSessions"),
 		newSession: pick("newSession"),
 		closeSession: pick("closeSession"),

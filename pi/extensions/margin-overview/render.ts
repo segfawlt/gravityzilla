@@ -29,6 +29,7 @@ export interface MarginOverviewRenderOptions {
 	toggleKey?: string;
 	focusKey?: string;
 	onHide?: () => void;
+	getRows?: () => number;
 }
 
 function formatDuration(ms: number): string {
@@ -237,6 +238,7 @@ export class MarginOverviewComponent implements Component {
 	#toggleKey: string;
 	#focusKey: string;
 	#onHide?: () => void;
+	#getRows?: () => number;
 	#cachedWidth = -1;
 	#cachedRows = -1;
 	#cachedThemeSig = "";
@@ -260,6 +262,7 @@ export class MarginOverviewComponent implements Component {
 		this.#toggleKey = opts?.toggleKey !== undefined ? opts.toggleKey.trim() : DEFAULT_KEYMAPS.toggleMarginSidebar;
 		this.#focusKey = opts?.focusKey?.trim() || DEFAULT_KEYMAPS.focusMarginSidebar;
 		this.#onHide = opts?.onHide;
+		this.#getRows = opts?.getRows;
 	}
 
 	invalidate() {
@@ -270,7 +273,7 @@ export class MarginOverviewComponent implements Component {
 	}
 
 	#visibleHeight(): number {
-		const rows = this.#tui?.terminal?.rows ?? 32;
+		const rows = this.#getRows ? this.#getRows() : (this.#tui?.terminal?.rows ?? 32);
 		return this.#fullHeight ? Math.max(14, rows) : Math.max(14, rows - 1);
 	}
 

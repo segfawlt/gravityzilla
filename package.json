@@ -48,6 +48,10 @@
 	"files": [
 		"pi/pi-antigravity-cli-acp/src/",
 		"pi/extensions/",
+		"!pi/extensions/**/tests/**",
+		"!pi/extensions/**/*.test.mjs",
+		"!pi/pi-antigravity-cli-acp/tests/**",
+		"!pi/pi-antigravity-cli-acp/benchmarks/**",
 		"README.md"
 	],
 	"pi": {

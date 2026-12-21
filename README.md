@@ -107,7 +107,7 @@ gravityzilla/
 | `pi-antigravity-cli-acp` | Bridges Pi to `agy acp` with lazy startup, idle disconnect, and compact tool rendering | `/agy`, `--agy-mode`, `--agy-agent` |
 | `_shared/` | Typed ACP state bridge, left/right split dock, composable footer, `pi-agy.json` config/keymap, deterministic `agy-brain` reader, shared worker | — |
 | `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive, workspace & draft restore | `Alt+S` switcher, `Alt+N` new chat, `Alt+X` close chat, `Alt+D` delete chat, `Alt+J`/`Alt+K` next/prev chat, `Alt+H` focus/open sidebar, `Alt+,` hide/show sidebar, `/sessions` (`/sessions workspace [setup\|save\|restore\|clear\|status]`) |
-| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) | `Alt+L` focus/open, `Alt+.` hide/show, `/margin` |
+| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) + Alt Leader Mode | `Alt+L` focus/open, `Alt+.` hide/show, `Alt+Space` / bare `Alt` leader, `/margin`, `/keys` |
 | `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
 | `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+M`, `/models`, `/effort` |
 | `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
@@ -115,6 +115,10 @@ gravityzilla/
 | `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty into `~/.pi/agent/themes/dms-matugen.json` | — |
 | `gemini-web` | Provider integration for a local `geminiweb2api` server | `/gemini-web-config` |
 | `shared-memory.ts` | Async memory context + `/memory` for direct Pi providers (no-op on ACP where `agy` handles memory) | `/memory` |
+
+> **Alt Leader Mode in `tmux`:** Press `Alt+Space` (or run `/keys`) to open the one-shot leader overlay / `Keys` tab. Bare `Alt` taps work natively in Kitty-capable terminals; inside `tmux`, remap a tap-only Alt to `Alt+Space`:
+> - **keyd:** `leftalt = overload(alt, M-space)`
+> - **kanata:** `(tap-hold 180 180 M-spc lalt)`
 
 ---
 

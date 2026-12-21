@@ -429,6 +429,23 @@ test("S5: respects --agy-mode, avoids sending /agy mode auto on session_start, a
 			[{ mode: "default" }],
 		);
 
+		// When connected, /mode lock and /mode plan emit acp:set-mode without redundant sendUserMessage("/agy mode ...")
+		hDefault.pi.events.emit("acp:state", { connected: true, cid: "cid-connected", mode: "default" });
+		hDefault.emitted.length = 0;
+		await hDefault.commands.get("mode").handler("plan", hDefault.ctx);
+		assert.deepEqual(
+			hDefault.emitted.filter((e) => e.channel === "acp:set-mode").map((e) => e.data),
+			[{ mode: "plan" }],
+		);
+		assert.equal(hDefault.sentUserMessages.length, 0);
+		hDefault.emitted.length = 0;
+		await hDefault.commands.get("mode").handler("lock", hDefault.ctx);
+		assert.deepEqual(
+			hDefault.emitted.filter((e) => e.channel === "acp:set-mode").map((e) => e.data),
+			[{ mode: "auto" }],
+		);
+		assert.equal(hDefault.sentUserMessages.length, 0);
+
 		// 2. When autoMode.lock=true AND --agy-mode plan is passed: --agy-mode wins (no override emitted!)
 		writeFileSync(
 			join(dir, "pi-agy.json"),

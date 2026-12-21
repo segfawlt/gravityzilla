@@ -152,29 +152,31 @@ function isCidShared(targetFile, cid, sessionsRootDir) {
 	return false;
 }
 
-async function waitForOldProcessExit(oldPid, skipIdentityCheck = false) {
+async function waitForOldProcessExit(oldPid, skipIdentityCheck = false, signalOldPid = true) {
 	if (!isPidAlive(oldPid)) return true;
 	if (!skipIdentityCheck && !isPiOrNodeProcess(oldPid)) {
 		return true;
 	}
+	const allowSignal = signalOldPid !== false && oldPid !== process.pid;
+	const maxWaitMs = allowSignal ? 4500 : 250;
 	const started = Date.now();
 	let sentTerm = false;
 	let sentKill = false;
 	while (isPidAlive(oldPid)) {
 		const elapsed = Date.now() - started;
-		if (elapsed >= 4500) break;
-		if (!sentTerm && elapsed >= 1500) {
+		if (elapsed >= maxWaitMs) break;
+		if (allowSignal && !sentTerm && elapsed >= 1500) {
 			if (!skipIdentityCheck && !isPiOrNodeProcess(oldPid)) return true;
 			sentTerm = true;
 			try {
-				process.kill(oldPid, "SIGTERM");
+				if (oldPid !== process.pid) process.kill(oldPid, "SIGTERM");
 			} catch {}
 		}
-		if (!sentKill && elapsed >= 3500) {
+		if (allowSignal && !sentKill && elapsed >= 3500) {
 			if (!skipIdentityCheck && !isPiOrNodeProcess(oldPid)) return true;
 			sentKill = true;
 			try {
-				process.kill(oldPid, "SIGKILL");
+				if (oldPid !== process.pid) process.kill(oldPid, "SIGKILL");
 			} catch {}
 		}
 		await new Promise((r) => setTimeout(r, 40));
@@ -299,9 +301,10 @@ async function main() {
 		sessionsRootDir,
 		agyBin,
 		skipIdentityCheck = false,
+		signalOldPid = true,
 	} = payload;
 
-	const exited = await waitForOldProcessExit(oldPid, Boolean(skipIdentityCheck));
+	const exited = await waitForOldProcessExit(oldPid, Boolean(skipIdentityCheck), signalOldPid !== false);
 
 	let claimedByOther = false;
 	if (heartbeatPath && existsSync(heartbeatPath)) {
