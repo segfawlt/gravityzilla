@@ -118,7 +118,12 @@ export declare function saveTmuxWorkspaceSnapshot(opts?: SaveWorkspaceOptions): 
 	reason?: string;
 	snapshot?: TmuxWorkspaceSnapshot;
 };
-export declare function scheduleTmuxWorkspaceSave(opts?: ScheduleWorkspaceSaveOptions): { scheduled: boolean };
+export declare function isValidTmuxSocket(tmuxSocket?: string): boolean;
+export declare function tmuxDoubleQuote(str: string, escapeHash?: boolean): string;
+export declare function scheduleTmuxWorkspaceSave(opts?: ScheduleWorkspaceSaveOptions): {
+	scheduled: boolean;
+	reason?: string;
+};
 export declare function restoreTmuxWorkspaceSnapshot(opts?: RestoreWorkspaceOptions): {
 	restored: boolean;
 	reason?: string;

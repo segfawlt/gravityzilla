@@ -123,6 +123,7 @@ export function isPiOrNodePid(pid: number): boolean {
 }
 
 function defaultSignalPid(pid: number, signal: NodeJS.Signals): void {
+	if (pid === process.pid) return;
 	try {
 		process.kill(pid, signal);
 	} catch (err) {
@@ -295,12 +296,19 @@ export async function closeBackgroundLiveSession(opts: CloseBackgroundOptions): 
 		return { ok: true, alreadyClosed: true };
 	}
 
+	if (liveMatch.pid === process.pid) {
+		return { ok: false, error: "Refusing to signal current process." };
+	}
+
 	signalPid(liveMatch.pid, "SIGTERM");
 	let dead = await waitUntilDead(liveMatch.pid, isAlive, opts.termTimeoutMs ?? 2000);
 	if (!dead) {
 		if (!verifyPid(liveMatch.pid)) {
 			unlinkHb(liveMatch.paneId);
 			return { ok: true, alreadyClosed: true };
+		}
+		if (liveMatch.pid === process.pid) {
+			return { ok: false, error: "Refusing to signal current process." };
 		}
 		signalPid(liveMatch.pid, "SIGKILL");
 		dead = await waitUntilDead(liveMatch.pid, isAlive, opts.killTimeoutMs ?? 1000);
@@ -354,6 +362,7 @@ export interface CurrentCleanupPayload {
 	sessionsRootDir?: string;
 	agyBin?: string;
 	skipIdentityCheck?: boolean;
+	signalOldPid?: boolean;
 }
 
 export function spawnDetachedCurrentCleanup(payload: CurrentCleanupPayload): void {

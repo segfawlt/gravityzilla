@@ -78,6 +78,8 @@ import {
 	waitForReadyOrPromptAsync,
 	willPromptForProjectTrust,
 } from "../tmux-pool.ts";
+// biome-ignore lint/correctness/useImportExtensions: .mjs runtime module imported directly by Node test runner
+import { isValidTmuxSocket, tmuxDoubleQuote } from "../tmux-workspace.mjs";
 import {
 	clearTmuxWorkspaceSnapshot,
 	installTmuxConfBlock,
@@ -8723,9 +8725,15 @@ test("external ui-state sidebarHidden=true unfocuses left dock back to editor an
 		sessionMuxExtension(pi, { reloadInstanceId: "left-hide-test" });
 		try {
 			for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
-			await new Promise((resolve) => setTimeout(resolve, 40));
-			tui.renderNow();
-			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /SESSIONS|alt\+h/i);
+			await waitForCondition(
+				() => {
+					tui.renderNow();
+					return /Opened/.test(tui.getScreenLines().map(stripAnsi).join("\n"));
+				},
+				1500,
+				"left sidebar did not mount with Opened header",
+			);
+			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /Opened/);
 
 			await shortcuts.get("alt+h")(ctx);
 			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
@@ -8738,7 +8746,7 @@ test("external ui-state sidebarHidden=true unfocuses left dock back to editor an
 				"left sidebar did not unfocus back to editor when hidden externally",
 			);
 			tui.renderNow();
-			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+h"), false);
+			assert.doesNotMatch(tui.getScreenLines().map(stripAnsi).join("\n"), /Opened/);
 		} finally {
 			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
 			setActiveTui(null);
@@ -9606,7 +9614,7 @@ test("live tmux workspace E2E: multi-session layouts, blank draft handoff, lazy 
 		false,
 	);
 
-	const tmuxEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir, PI_CODING_AGENT_DIR: agentDir };
+	const tmuxEnv = { ...process.env, HOME: homeDir, TMUX_TMPDIR: tmuxTmpDir, PI_CODING_AGENT_DIR: agentDir };
 	const scriptEnv = { ...tmuxEnv, TERM: "xterm-256color" };
 	const runS = (args) =>
 		execFileSync("tmux", ["-L", socket, ...args], {
@@ -9924,6 +9932,232 @@ test("live tmux workspace E2E: multi-session layouts, blank draft handoff, lazy 
 		await killAndWaitTmuxSocket(socket, tmuxTmpDir);
 		if (prevTmuxTmpDir === undefined) delete process.env.TMUX_TMPDIR;
 		else process.env.TMUX_TMPDIR = prevTmuxTmpDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("slice B: overlapping markUnreadIfNotViewed + focus-in + focus-out keeps blur sequencing alive", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-vis-blur-seq-"));
+	const agentDir = join(root, "agent");
+	const fakeBinDir = join(root, "bin");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(fakeBinDir, { recursive: true });
+	const logPath = join(root, "tmux-calls.log");
+	const fakeTmux = join(fakeBinDir, "tmux");
+	writeFileSync(
+		fakeTmux,
+		`#!/bin/sh
+echo "$*" >> "${logPath}"
+case "$1" in
+  display-message)
+    sleep 0.08
+    printf 'main\\t1\\t0\\t1\\n'
+    ;;
+  list-panes)
+    printf '%%1\\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`,
+		"utf8",
+	);
+	chmodSync(fakeTmux, 0o755);
+
+	const prevPath = process.env.PATH;
+	const prevTmux = process.env.TMUX;
+	const prevPane = process.env.TMUX_PANE;
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PATH = `${fakeBinDir}:${prevPath ?? ""}`;
+	process.env.TMUX = "/tmp/fake-tmux,1,0";
+	process.env.TMUX_PANE = "%1";
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+
+	const handlers = new Map();
+	const events = new Map();
+	let terminalInputHandler = null;
+	let blurCount = 0;
+	const pi = {
+		on: (name, fn) => {
+			const list = handlers.get(name) ?? [];
+			list.push(fn);
+			handlers.set(name, list);
+		},
+		registerCommand: () => {},
+		registerShortcut: () => {},
+		events: {
+			on: (name, fn) => {
+				const list = events.get(name) ?? [];
+				list.push(fn);
+				events.set(name, list);
+				return () => {};
+			},
+			emit: (name, payload) => {
+				if (name === "mux:blur") blurCount += 1;
+				for (const fn of events.get(name) ?? []) fn(payload);
+			},
+		},
+	};
+	const ctx = {
+		hasUI: true,
+		mode: "print",
+		cwd: root,
+		isIdle: () => true,
+		sessionManager: {
+			getSessionFile: () => join(root, "sess.jsonl"),
+			getSessionName: () => "",
+			getBranch: () => [],
+			getEntries: () => [],
+			getHeader: () => null,
+		},
+		ui: {
+			theme: { fg: (_k, s) => s, bold: (s) => s, bg: (_k, s) => s },
+			notify: () => {},
+			setStatus: () => {},
+			getEditorText: () => "",
+			setEditorText: () => {},
+			onTerminalInput: (fn) => {
+				terminalInputHandler = fn;
+				return () => {
+					terminalInputHandler = null;
+				};
+			},
+		},
+	};
+
+	try {
+		sessionMuxExtension(pi, { reloadInstanceId: "slice-b-blur-seq" });
+		for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+		for (const fn of handlers.get("agent_settled") ?? []) await fn({ aborted: false }, ctx);
+		assert.ok(terminalInputHandler, "expected onTerminalInput handler");
+		terminalInputHandler("\x1b[I");
+		terminalInputHandler("\x1b[O");
+
+		await waitForCondition(
+			() => {
+				if (!existsSync(logPath)) return false;
+				const displayCalls = readFileSync(logPath, "utf8")
+					.split("\n")
+					.filter((line) => line.startsWith("display-message"));
+				return displayCalls.length >= 2 && blurCount >= 1;
+			},
+			1500,
+			"expected at least 2 tmux display-message probes and >= 1 blur emission",
+		);
+	} finally {
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+		clearSessionMuxReloadGuards();
+		if (prevPath === undefined) delete process.env.PATH;
+		else process.env.PATH = prevPath;
+		if (prevTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = prevTmux;
+		if (prevPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = prevPane;
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("slice B: tmuxDoubleQuote escapes #(…) and isValidTmuxSocket rejects traversal/flags/metachars", () => {
+	assert.equal(tmuxDoubleQuote("echo #(id)"), '"echo ##(id)"');
+	assert.equal(tmuxDoubleQuote("echo #(id)", false), '"echo #(id)"');
+	assert.equal(tmuxDoubleQuote('a\\b"c$d#e'), '"a\\\\b\\"c\\$d##e"');
+
+	assert.equal(isValidTmuxSocket("default"), true);
+	assert.equal(isValidTmuxSocket("pi_mux-1.2"), true);
+	assert.equal(isValidTmuxSocket("../evil"), false);
+	assert.equal(isValidTmuxSocket("a..b"), false);
+	assert.equal(isValidTmuxSocket("-L"), false);
+	assert.equal(isValidTmuxSocket("sock;id"), false);
+	assert.equal(isValidTmuxSocket("sock$(id)"), false);
+	assert.equal(isValidTmuxSocket(""), false);
+});
+
+test("slice B: draft deduplication skips disk writes for unchanged and empty text", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-draft-dedup-"));
+	const agentDir = join(root, "agent");
+	const sessFile = join(root, "sess.jsonl");
+	mkdirSync(agentDir, { recursive: true });
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevTmux = process.env.TMUX;
+	const prevPane = process.env.TMUX_PANE;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.TMUX;
+	delete process.env.TMUX_PANE;
+
+	const handlers = new Map();
+	let terminalInputHandler = null;
+	let editorText = "";
+	const pi = {
+		on: (name, fn) => {
+			const list = handlers.get(name) ?? [];
+			list.push(fn);
+			handlers.set(name, list);
+		},
+		registerCommand: () => {},
+		registerShortcut: () => {},
+		events: { on: () => () => {}, emit: () => {} },
+	};
+	const ctx = {
+		hasUI: true,
+		mode: "print",
+		cwd: root,
+		isIdle: () => true,
+		sessionManager: {
+			getSessionFile: () => sessFile,
+			getSessionName: () => "",
+			getEntries: () => [],
+		},
+		ui: {
+			theme: { fg: (_k, s) => s, bold: (s) => s, bg: (_k, s) => s },
+			notify: () => {},
+			setStatus: () => {},
+			getEditorText: () => editorText,
+			setEditorText: (next) => {
+				editorText = next;
+			},
+			onTerminalInput: (fn) => {
+				terminalInputHandler = fn;
+				return () => {
+					terminalInputHandler = null;
+				};
+			},
+		},
+	};
+
+	try {
+		sessionMuxExtension(pi, { reloadInstanceId: "slice-b-draft-dedup" });
+		for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+		assert.ok(terminalInputHandler);
+
+		const dPath = sessionDraftPath(join(agentDir, "mux", "drafts"), sessFile);
+		// Empty initial draft should not write to disk.
+		terminalInputHandler("a");
+		await new Promise((r) => setTimeout(r, 250));
+		assert.equal(existsSync(dPath), false);
+
+		// First non-empty edit persists once.
+		editorText = "hello draft";
+		terminalInputHandler("t");
+		await waitForCondition(() => existsSync(dPath), 1000, "draft file was not written");
+		const firstMtime = statSync(dPath).mtimeMs;
+
+		// Unchanged text should skip disk write.
+		await new Promise((r) => setTimeout(r, 50));
+		terminalInputHandler("x");
+		await new Promise((r) => setTimeout(r, 250));
+		assert.equal(statSync(dPath).mtimeMs, firstMtime);
+	} finally {
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+		clearSessionMuxReloadGuards();
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = prevTmux;
+		if (prevPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = prevPane;
 		rmSync(root, { recursive: true, force: true });
 	}
 });

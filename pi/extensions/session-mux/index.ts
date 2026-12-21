@@ -50,8 +50,8 @@ import {
 	readSessionHeaderCwd,
 	SessionProgressCache,
 } from "./progress.ts";
-import { buildGroupedOrder, OpenedSessionsSidebar } from "./sidebar.ts";
-import { SessionMuxPicker, type SwitcherAction } from "./switcher.ts";
+import type { OpenedSessionsSidebar } from "./sidebar.ts";
+import type { SessionMuxPicker, SwitcherAction } from "./switcher.ts";
 import {
 	activateLivePane,
 	getTmuxPaneSession,
@@ -206,7 +206,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let uiState = readSidebarUiState(undefined, getAgentDir());
 	let parkedInMux = false;
 	let terminalFocused = true;
-	let pendingBlurCheck = false;
+	let pendingBlurSeq = 0;
+	let blurRequestSeq = 0;
 	let pendingMuxPoolQuery = false;
 	let cycleInFlight = false;
 	let newSessionInFlight = false;
@@ -217,17 +218,42 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let localReloadCommandPending = false;
 	let runSeq = 0;
 	let visSeq = 0;
+	let unreadVisSeq = 0;
+	let activeVisProbeId = 0;
 	let visCheckInFlight = false;
 	let visCheckQueued = false;
 	let pendingSwitcherTimer: ReturnType<typeof setTimeout> | null = null;
 	let unreadFocusTimer: ReturnType<typeof setInterval> | null = null;
 	let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+	let lastPersistedDraft: { paneId: string; sessionFile: string; text: string } | null = null;
 	let workspaceSaveInterval: ReturnType<typeof setInterval> | null = null;
+	let workspaceSaveCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
+	let workspaceSaveDirty = false;
 	let liveHooksEnsured = false;
 	let unsubTerminalInput: (() => void) | null = null;
 	let unsubRawFocus: (() => void) | null = null;
 	let unsubGwBusy: (() => void) | null = null;
 	let activeSwitcherPicker: SessionMuxPicker | null = null;
+	let sidebarModulePromise: Promise<typeof import("./sidebar.ts")> | null = null;
+	let switcherModulePromise: Promise<typeof import("./switcher.ts")> | null = null;
+	const loadSidebarModule = (): Promise<typeof import("./sidebar.ts")> => {
+		if (!sidebarModulePromise) {
+			sidebarModulePromise = import("./sidebar.ts").catch((err) => {
+				sidebarModulePromise = null;
+				throw err;
+			});
+		}
+		return sidebarModulePromise;
+	};
+	const loadSwitcherModule = (): Promise<typeof import("./switcher.ts")> => {
+		if (!switcherModulePromise) {
+			switcherModulePromise = import("./switcher.ts").catch((err) => {
+				switcherModulePromise = null;
+				throw err;
+			});
+		}
+		return switcherModulePromise;
+	};
 	let cachedPoolPanes = new Set<string>();
 	let cachedAllPanes = new Set<string>();
 	let asyncTmuxRefreshInFlight = false;
@@ -343,10 +369,20 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			clearInterval(workspaceSaveInterval);
 			workspaceSaveInterval = null;
 		}
+		if (workspaceSaveCoalesceTimer) {
+			clearTimeout(workspaceSaveCoalesceTimer);
+			workspaceSaveCoalesceTimer = null;
+		}
+		workspaceSaveDirty = false;
 	};
 
-	const scheduleWorkspaceSaveIfTmux = (): void => {
+	const flushWorkspaceSaveNow = (): void => {
+		if (workspaceSaveCoalesceTimer) {
+			clearTimeout(workspaceSaveCoalesceTimer);
+			workspaceSaveCoalesceTimer = null;
+		}
 		if (!inTmux() || isShutDown) return;
+		workspaceSaveDirty = false;
 		try {
 			scheduleTmuxWorkspaceSave({
 				agentDir: getAgentDir(),
@@ -356,11 +392,24 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		} catch {}
 	};
 
+	const scheduleWorkspaceSaveIfTmux = (): void => {
+		if (!inTmux() || isShutDown) return;
+		workspaceSaveDirty = true;
+		if (workspaceSaveCoalesceTimer) return;
+		workspaceSaveCoalesceTimer = setTimeout(() => {
+			workspaceSaveCoalesceTimer = null;
+			if (!isShutDown && workspaceSaveDirty) {
+				flushWorkspaceSaveNow();
+			}
+		}, 400);
+		workspaceSaveCoalesceTimer.unref?.();
+	};
+
 	const ensureWorkspaceSaveInterval = (): void => {
 		if (!inTmux() || workspaceSaveInterval || isShutDown) return;
 		workspaceSaveInterval = setInterval(() => {
-			if (isShutDown || !inTmux() || parkedInMux || !terminalFocused) return;
-			scheduleWorkspaceSaveIfTmux();
+			if (isShutDown || !inTmux() || parkedInMux || !terminalFocused || !workspaceSaveDirty) return;
+			flushWorkspaceSaveNow();
 		}, 15_000);
 		workspaceSaveInterval.unref?.();
 	};
@@ -374,6 +423,17 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return;
 		}
 		if (opts?.shutdownSafe && text.length === 0) return;
+		const paneId = process.env.TMUX_PANE ?? "";
+		const sessionFile = ctx.sessionManager.getSessionFile() ?? "";
+		if (
+			lastPersistedDraft &&
+			lastPersistedDraft.paneId === paneId &&
+			lastPersistedDraft.sessionFile === sessionFile &&
+			lastPersistedDraft.text === text
+		) {
+			return;
+		}
+		if (!lastPersistedDraft && text.length === 0) return;
 		try {
 			writeEditorDraft({
 				agentDir: getAgentDir(),
@@ -382,11 +442,26 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				cwd: ctx.cwd,
 				text,
 			});
+			lastPersistedDraft = { paneId, sessionFile, text };
 		} catch {}
 	};
 
 	const scheduleDraftSave = (ctx: ExtensionContext | null): void => {
 		if (!ctx?.hasUI || typeof ctx.ui?.getEditorText !== "function") return;
+		try {
+			const text = ctx.ui.getEditorText();
+			const paneId = process.env.TMUX_PANE ?? "";
+			const sessionFile = ctx.sessionManager.getSessionFile() ?? "";
+			if (
+				lastPersistedDraft &&
+				lastPersistedDraft.paneId === paneId &&
+				lastPersistedDraft.sessionFile === sessionFile &&
+				lastPersistedDraft.text === text
+			) {
+				return;
+			}
+			if (!lastPersistedDraft && text.length === 0) return;
+		} catch {}
 		stopDraftSaveTimer();
 		draftSaveTimer = setTimeout(() => {
 			draftSaveTimer = null;
@@ -397,6 +472,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	const clearDraftOnInteractiveSubmit = (ctx: ExtensionContext): void => {
 		stopDraftSaveTimer();
+		lastPersistedDraft = null;
 		try {
 			clearEditorDraft({
 				agentDir: getAgentDir(),
@@ -555,6 +631,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	const clearUnreadDone = (): void => {
 		runSeq += 1;
 		visSeq += 1;
+		unreadVisSeq += 1;
+		activeVisProbeId += 1;
 		visCheckInFlight = false;
 		visCheckQueued = false;
 		stopUnreadFocusTimer();
@@ -575,11 +653,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	const checkParkedInMuxAsync = (opts?: { checkBlurOnInactive?: boolean }): void => {
 		if (opts?.checkBlurOnInactive) {
-			pendingBlurCheck = true;
+			pendingBlurSeq = ++blurRequestSeq;
 		}
 		const paneId = process.env.TMUX_PANE;
 		if (!inTmux() || !paneId) {
-			pendingBlurCheck = false;
+			pendingBlurSeq = 0;
 			visCheckQueued = false;
 			if (parkedInMux) {
 				parkedInMux = false;
@@ -594,14 +672,15 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return;
 		}
 		visCheckInFlight = true;
+		const probeId = ++activeVisProbeId;
 		const reqVisSeq = ++visSeq;
+		const startedBlurSeq = pendingBlurSeq;
 		void getTmuxPaneVisibilityAsync(paneId, tmuxSocket)
 			.then((vis) => {
-				if (isShutDown || !vis || visSeq !== reqVisSeq) return;
+				if (isShutDown || !vis) return;
+				const isLatestVis = visSeq === reqVisSeq;
 				const wasParked = parkedInMux;
-				const checkBlur = pendingBlurCheck;
-				pendingBlurCheck = false;
-				if (vis.parked !== parkedInMux) {
+				if (isLatestVis && vis.parked !== parkedInMux) {
 					parkedInMux = vis.parked;
 					pi.events?.emit?.("mux:parked", { parked: parkedInMux });
 					syncSidebarPauseState();
@@ -614,21 +693,28 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 						refreshLiveTmuxSnapshotAsync(true);
 					}
 				}
-				if (checkBlur && !vis.isActivelyViewed) {
-					blurSessionUi();
+				if (pendingBlurSeq > 0 && startedBlurSeq >= pendingBlurSeq) {
+					pendingBlurSeq = 0;
+					if (!vis.isActivelyViewed) {
+						blurSessionUi();
+					}
+				} else if (pendingBlurSeq > startedBlurSeq) {
+					visCheckQueued = true;
 				}
-				const activelyViewedNow = vis.isActivelyViewed && terminalFocused;
-				if (activelyViewedNow && (tracker.isUnreadDone || wasParked)) {
-					clearUnreadDone();
-				} else if (!vis.parked && tracker.isUnreadDone) {
-					ensureUnreadFocusTimer();
-				} else if (vis.parked) {
-					stopUnreadFocusTimer();
+				if (isLatestVis) {
+					const activelyViewedNow = vis.isActivelyViewed && terminalFocused;
+					if (activelyViewedNow && (tracker.isUnreadDone || wasParked)) {
+						clearUnreadDone();
+					} else if (!vis.parked && tracker.isUnreadDone) {
+						ensureUnreadFocusTimer();
+					} else if (vis.parked) {
+						stopUnreadFocusTimer();
+					}
 				}
 			})
 			.catch(() => {})
 			.finally(() => {
-				if (visSeq !== reqVisSeq) return;
+				if (activeVisProbeId !== probeId) return;
 				visCheckInFlight = false;
 				if (visCheckQueued && !isShutDown) {
 					visCheckQueued = false;
@@ -647,7 +733,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		if (data === "\x1b[I") {
 			terminalFocused = true;
-			pendingBlurCheck = false;
+			pendingBlurSeq = 0;
 			if (tracker.isUnreadDone) {
 				clearUnreadDone();
 			}
@@ -1040,6 +1126,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				currentSessionFile: ctx.sessionManager.getSessionFile(),
 				savedSessions: [],
 			});
+			const { buildGroupedOrder } = await loadSidebarModule();
+			if (isShutDown) return;
 			const { orderedItems } = buildGroupedOrder(catalog.opened);
 			if (orderedItems.length <= 1) return;
 			const curIdx = orderedItems.findIndex((it) => it.isCurrent);
@@ -1068,6 +1156,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			removeDormantSession(agentDir, item.sessionFile);
 			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
 			if (opts?.clearDraft !== false) {
+				lastPersistedDraft = null;
 				clearEditorDraft({ agentDir, sessionFile: item.sessionFile });
 			}
 			sidebarComp?.refresh();
@@ -1084,6 +1173,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (res.ok) {
 			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
 			if (opts?.clearDraft !== false) {
+				lastPersistedDraft = null;
 				clearEditorDraft({ agentDir, paneId: item.paneId, sessionFile: item.sessionFile });
 			}
 		}
@@ -1118,6 +1208,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		});
 		if (res.ok) {
 			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
+			lastPersistedDraft = null;
 			clearEditorDraft({
 				agentDir,
 				paneId: isLiveOpened ? item.paneId : undefined,
@@ -1195,6 +1286,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return;
 		}
 		if (op === "close") {
+			lastPersistedDraft = null;
 			clearEditorDraft({ agentDir: getAgentDir(), sessionFile: targetFile || undefined });
 			if (wasUntouched && targetCwd) {
 				tryCleanupUntouchedAutoWorktree(targetCwd, [ctx.cwd]);
@@ -1202,6 +1294,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return;
 		}
 		if (op === "delete" && targetFile) {
+			lastPersistedDraft = null;
 			clearEditorDraft({ agentDir: getAgentDir(), sessionFile: targetFile });
 			const delRes = await deleteSessionAndConversation({
 				sessionFile: targetFile,
@@ -1243,6 +1336,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				removeSessionFromWorkspaceSnapshot(agentDir, targetFile);
 			}
 			if (op === "close" || op === "delete") {
+				lastPersistedDraft = null;
 				clearEditorDraft({
 					agentDir,
 					paneId: selfPane,
@@ -1367,6 +1461,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 			const dock = getOrCreateRightDock(tui);
 			if (!dock) return;
+
+			const { OpenedSessionsSidebar } = await loadSidebarModule();
+			if (isShutDown || sidebarMounted) return;
 
 			sidebarMounted = true;
 			const comp = new OpenedSessionsSidebar({
@@ -1532,6 +1629,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				);
 			}
 
+			const { SessionMuxPicker } = await loadSwitcherModule();
+			if (isShutDown) return;
+
 			const action = await ctx.ui.custom<SwitcherAction>(
 				(tui, theme, _kb, done) => {
 					const picker = new SessionMuxPicker({
@@ -1659,10 +1759,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (isShutDown || !inTmux() || !paneId) return false;
 		if (!skipCleanCheck && !didLastTurnFinishCleanly(ctx.sessionManager, aborted)) return false;
 		const settleSeq = runSeq;
+		const settleUnreadSeq = unreadVisSeq;
 		const settleVisSeq = ++visSeq;
 		void getTmuxPaneVisibilityAsync(paneId, tmuxSocket)
 			.then((vis) => {
-				if (isShutDown || runSeq !== settleSeq || !ctx.isIdle()) return;
+				if (isShutDown || runSeq !== settleSeq || unreadVisSeq !== settleUnreadSeq || !ctx.isIdle()) return;
 				const visIsLatest = visSeq === settleVisSeq;
 				if (visIsLatest) visSeq += 1;
 				if (vis) {
@@ -1680,7 +1781,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				}
 			})
 			.catch(() => {
-				if (isShutDown || runSeq !== settleSeq || !ctx.isIdle()) return;
+				if (isShutDown || runSeq !== settleSeq || unreadVisSeq !== settleUnreadSeq || !ctx.isIdle()) return;
 				if (parkedInMux) {
 					tracker.setUnreadDone(true);
 				}
@@ -1721,6 +1822,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				if (remoteBusy) {
 					runSeq += 1;
 					visSeq += 1;
+					unreadVisSeq += 1;
 					stopUnreadFocusTimer();
 					tracker.setBusy(true);
 					return;
@@ -1741,7 +1843,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		currentOpHandledExit = false;
 		currentOpInFlight = false;
 		terminalFocused = true;
-		pendingBlurCheck = false;
+		pendingBlurSeq = 0;
 		agentRunActive = !ctx.isIdle();
 		agentBusy = !ctx.isIdle();
 		remoteBusy = false;
@@ -1753,6 +1855,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		attachGwBusyListener();
 		runSeq += 1;
 		visSeq += 1;
+		unreadVisSeq += 1;
 		stopUnreadFocusTimer();
 		unsubTerminalInput?.();
 		unsubTerminalInput = null;
@@ -1774,7 +1877,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					}
 				}
 				terminalFocused = true;
-				pendingBlurCheck = false;
+				pendingBlurSeq = 0;
 				if (tracker.isUnreadDone) {
 					clearUnreadDone();
 				}
@@ -1783,8 +1886,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			});
 		}
 		latestCtx = ctx;
+		lastPersistedDraft = null;
 		if (ctx.hasUI) {
 			const existingDraft = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
+			let activeDraft = existingDraft;
 			if (existingDraft.length === 0 && typeof ctx.ui.setEditorText === "function") {
 				const restored = consumeRestoredEditorDraft({
 					agentDir,
@@ -1794,8 +1899,14 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				});
 				if (restored) {
 					ctx.ui.setEditorText(restored);
+					activeDraft = restored;
 				}
 			}
+			lastPersistedDraft = {
+				paneId: process.env.TMUX_PANE ?? "",
+				sessionFile: ctx.sessionManager.getSessionFile() ?? "",
+				text: activeDraft,
+			};
 		}
 		homePromptApproved = hasUserMessages(ctx.sessionManager);
 		syncHomeStatus(ctx);
@@ -1849,6 +1960,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		agentBusy = true;
 		runSeq += 1;
 		visSeq += 1;
+		unreadVisSeq += 1;
 		stopUnreadFocusTimer();
 		if (parkedInMux) {
 			parkedInMux = false;
@@ -1863,6 +1975,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		agentBusy = true;
 		runSeq += 1;
 		visSeq += 1;
+		unreadVisSeq += 1;
 		stopUnreadFocusTimer();
 		tracker.setBusy(true);
 	});
@@ -1902,10 +2015,14 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	pi.on("session_shutdown", (event, ctx) => {
 		stopDraftSaveTimer();
+		if (workspaceSaveDirty) {
+			flushWorkspaceSaveNow();
+		}
 		stopWorkspaceSaveInterval();
 		if (!currentOpHandledExit) {
 			persistCurrentDraftNow(ctx ?? latestCtx, { shutdownSafe: event?.reason !== "reload" });
 		}
+		lastPersistedDraft = null;
 		if (event?.reason === "reload") {
 			const agentDir = getAgentDir();
 			const guard = getReloadGuard(agentDir);
@@ -1926,6 +2043,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		localReloadCommandPending = false;
 		runSeq += 1;
 		visSeq += 1;
+		unreadVisSeq += 1;
+		activeVisProbeId += 1;
+		visCheckInFlight = false;
+		visCheckQueued = false;
 		stopUnreadFocusTimer();
 		unsubGwBusy?.();
 		unsubGwBusy = null;
@@ -1933,7 +2054,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		unsubTerminalInput = null;
 		unsubRawFocus?.();
 		unsubRawFocus = null;
-		pendingBlurCheck = false;
+		pendingBlurSeq = 0;
 		pendingTmuxRefresh = false;
 		pendingTmuxRefreshForce = false;
 		activeSwitcherPicker?.cancel();
@@ -2012,6 +2133,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 									cwd: ctx?.cwd,
 									heartbeatsDir: getHeartbeatsDir(),
 									sessionUntouched: isArchived ? false : sessionUntouched,
+									signalOldPid: false,
 								});
 								spawnedDetached = true;
 								break;
@@ -2031,7 +2153,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "interactive") {
-			pendingBlurCheck = false;
+			pendingBlurSeq = 0;
 			if (tracker.isUnreadDone) {
 				clearUnreadDone();
 			}
@@ -2087,6 +2209,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	});
 
 	pi.on("session_before_switch", async (event, ctx) => {
+		lastPersistedDraft = null;
 		const selfPane = process.env.TMUX_PANE;
 		if (!inTmux() || !selfPane) {
 			if (!ctx.isIdle() && ctx.hasUI) {

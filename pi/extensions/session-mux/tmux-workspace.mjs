@@ -26,9 +26,12 @@ const POOL_SESSION = "_pi-mux";
 const DEFAULT_DEBOUNCE_MS = 750;
 const MAX_DEBOUNCE_WAIT_MS = 2500;
 const RESTORE_LOCK_STALE_MS = 30_000;
+const SAVE_PID_PENDING_STALE_MS = 10_000;
+const ORPHAN_ENV_TTL_MS = 10 * 60 * 1000;
 const RESTORE_GRACE_MS = 3000;
 const MAX_EMPTY_SESSION_BYTES = 65_536;
 const EMPTY_SESSION_SETUP_TYPES = new Set(["model_change", "thinking_level_change"]);
+const TMUX_SOCKET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = dirname(SCRIPT_PATH);
@@ -175,8 +178,74 @@ export function sanitizePaneId(paneId) {
 	return String(paneId ?? "").replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
+export function isValidTmuxSocket(tmuxSocket) {
+	if (typeof tmuxSocket !== "string") return false;
+	const socket = tmuxSocket.trim();
+	return Boolean(socket) && !socket.includes("..") && TMUX_SOCKET_RE.test(socket);
+}
+
+function normalizeValidatedSocket(tmuxSocket) {
+	if (typeof tmuxSocket !== "string") return undefined;
+	const socket = tmuxSocket.trim();
+	if (!socket) return undefined;
+	return isValidTmuxSocket(socket) ? socket : undefined;
+}
+
+function tryAcquireLockAtomic(lockPath, content, isStaleFn) {
+	ensurePrivateDir(dirname(lockPath));
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			const fd = openSync(lockPath, "wx", 0o600);
+			try {
+				writeSync(fd, content, undefined, "utf8");
+			} finally {
+				closeSync(fd);
+			}
+			return true;
+		} catch (err) {
+			if (err?.code !== "EEXIST") return false;
+			if (attempt === 1) return false;
+			let st;
+			try {
+				st = statSync(lockPath);
+			} catch {
+				continue;
+			}
+			if (!isStaleFn(st, lockPath)) return false;
+			try {
+				const st2 = statSync(lockPath);
+				if (st2.ino === st.ino && st2.mtimeMs === st.mtimeMs) {
+					unlinkSync(lockPath);
+				}
+			} catch {}
+		}
+	}
+	return false;
+}
+
+function pruneOrphanEnvFiles(envDir, ttlMs = ORPHAN_ENV_TTL_MS) {
+	if (!existsSync(envDir)) return;
+	const now = Date.now();
+	let entries = [];
+	try {
+		entries = readdirSync(envDir);
+	} catch {
+		return;
+	}
+	for (const name of entries) {
+		if (!name.endsWith(".json")) continue;
+		const fullPath = join(envDir, name);
+		try {
+			const st = statSync(fullPath);
+			if (st.isFile() && now - st.mtimeMs >= ttlMs) {
+				unlinkSync(fullPath);
+			}
+		} catch {}
+	}
+}
+
 function tmuxArgs(args, tmuxSocket) {
-	const socket = typeof tmuxSocket === "string" ? tmuxSocket.trim() : "";
+	const socket = normalizeValidatedSocket(tmuxSocket);
 	return socket ? ["-L", socket, ...args] : args;
 }
 
@@ -889,8 +958,13 @@ function readTmuxServerPid(tmuxSocket) {
 }
 
 export function saveTmuxWorkspaceSnapshot(opts = {}) {
-	const tmuxSocket = opts.tmuxSocket?.trim() || undefined;
+	const rawSocket = typeof opts.tmuxSocket === "string" ? opts.tmuxSocket.trim() : "";
+	if (rawSocket && !isValidTmuxSocket(rawSocket)) {
+		return { saved: false, reason: "invalid-socket" };
+	}
+	const tmuxSocket = rawSocket || undefined;
 	const paths = getPaths(opts.agentDir, tmuxSocket);
+	pruneOrphanEnvFiles(paths.envDir);
 
 	if (opts.force) {
 		runTmuxQuiet(["set-option", "-gu", "@pi_mux_workspace_skip_save"], tmuxSocket, 2000);
@@ -1090,7 +1164,11 @@ export function saveTmuxWorkspaceSnapshot(opts = {}) {
 }
 
 export function scheduleTmuxWorkspaceSave(opts = {}) {
-	const tmuxSocket = opts.tmuxSocket?.trim() || undefined;
+	const rawSocket = typeof opts.tmuxSocket === "string" ? opts.tmuxSocket.trim() : "";
+	if (rawSocket && !isValidTmuxSocket(rawSocket)) {
+		return { scheduled: false, reason: "invalid-socket" };
+	}
+	const tmuxSocket = rawSocket || undefined;
 	const paths = getPaths(opts.agentDir, tmuxSocket);
 	const debounceMs =
 		typeof opts.debounceMs === "number" && Number.isFinite(opts.debounceMs) && opts.debounceMs >= 0
@@ -1102,16 +1180,33 @@ export function scheduleTmuxWorkspaceSave(opts = {}) {
 		writeFileAtomic0600(paths.saveSeqPath, String(Date.now()));
 	} catch {}
 
-	if (existsSync(paths.savePidPath)) {
+	const pendingMarker = `${process.pid} pending`;
+	const acquired = tryAcquireLockAtomic(paths.savePidPath, pendingMarker, (st, lockPath) => {
 		try {
-			const pid = Number.parseInt(readFileSync(paths.savePidPath, "utf8").trim(), 10);
-			if (isPidAlive(pid) && isNodeProcess(pid)) {
-				return { scheduled: false };
+			const recorded = readFileSync(lockPath, "utf8").trim();
+			if (recorded.endsWith(" pending")) {
+				return Date.now() - st.mtimeMs >= SAVE_PID_PENDING_STALE_MS;
 			}
-		} catch {}
+			const pid = Number.parseInt(recorded, 10);
+			return !(isPidAlive(pid) && isNodeProcess(pid));
+		} catch {
+			return true;
+		}
+	});
+	if (!acquired) {
+		return { scheduled: false, reason: "already-scheduled" };
 	}
 
-	const args = [SCRIPT_PATH, "save-worker", "--agent-dir", paths.agentDir, "--debounce-ms", String(debounceMs)];
+	const args = [
+		SCRIPT_PATH,
+		"save-worker",
+		"--agent-dir",
+		paths.agentDir,
+		"--debounce-ms",
+		String(debounceMs),
+		"--launcher-pid",
+		String(process.pid),
+	];
 	if (tmuxSocket) {
 		args.push("--tmux-socket", tmuxSocket);
 	}
@@ -1122,15 +1217,27 @@ export function scheduleTmuxWorkspaceSave(opts = {}) {
 		}
 	}
 
-	const child = spawn(process.execPath, args, {
-		detached: true,
-		stdio: "ignore",
-	});
-	if (child.pid) {
+	let child;
+	try {
+		child = spawn(process.execPath, args, {
+			detached: true,
+			stdio: "ignore",
+		});
+	} catch {
 		try {
-			writeFileAtomic0600(paths.savePidPath, String(child.pid));
+			unlinkSync(paths.savePidPath);
 		} catch {}
+		return { scheduled: false, reason: "spawn-failed" };
 	}
+	if (!child.pid) {
+		try {
+			unlinkSync(paths.savePidPath);
+		} catch {}
+		return { scheduled: false, reason: "spawn-failed" };
+	}
+	try {
+		writeFileAtomic0600(paths.savePidPath, String(child.pid));
+	} catch {}
 	child.unref();
 	return { scheduled: true };
 }
@@ -1176,7 +1283,8 @@ async function runSaveWorker(opts) {
 	} finally {
 		try {
 			const recorded = readFileSync(paths.savePidPath, "utf8").trim();
-			if (recorded === String(process.pid)) {
+			const pendingOwner = opts.launcherPid ? `${opts.launcherPid} pending` : "";
+			if (recorded === String(process.pid) || (pendingOwner && recorded === pendingOwner)) {
 				unlinkSync(paths.savePidPath);
 			}
 		} catch {}
@@ -1350,18 +1458,22 @@ export function restoreTmuxWorkspaceSnapshot(opts = {}) {
 		return { restored: false, reason: "no-snapshot" };
 	}
 
-	if (existsSync(paths.restoreLockPath)) {
-		try {
-			if (Date.now() - statSync(paths.restoreLockPath).mtimeMs < RESTORE_LOCK_STALE_MS) {
-				return { restored: false, reason: "already-restoring" };
-			}
-		} catch {}
+	const acquiredRestoreLock = tryAcquireLockAtomic(
+		paths.restoreLockPath,
+		String(Date.now()),
+		(st) => Date.now() - st.mtimeMs >= RESTORE_LOCK_STALE_MS,
+	);
+	if (!acquiredRestoreLock) {
+		return { restored: false, reason: "already-restoring" };
 	}
 
 	let existingSessions = [];
 	try {
 		existingSessions = listTmuxSessionsRaw(tmuxSocket).filter((s) => s.name !== POOL_SESSION);
 	} catch {
+		try {
+			rmSync(paths.restoreLockPath, { force: true });
+		} catch {}
 		return { restored: false, reason: "no-tmux" };
 	}
 
@@ -1377,8 +1489,6 @@ export function restoreTmuxWorkspaceSnapshot(opts = {}) {
 		} catch {}
 	}
 
-	ensurePrivateDir(paths.root);
-	writeFileAtomic0600(paths.restoreLockPath, String(Date.now()));
 	runTmuxQuiet(["set-option", "-gu", "@pi_mux_workspace_skip_save"], tmuxSocket, 2000);
 	runTmuxQuiet(["set-option", "-g", "@pi_mux_workspace_restoring", "1"], tmuxSocket, 2000);
 	runTmuxQuiet(["set-option", "-g", "@pi_mux_workspace_restored", "1"], tmuxSocket, 2000);
@@ -1669,8 +1779,12 @@ function shSingleQuote(str) {
 	return `'${String(str).replaceAll("'", "'\\''")}'`;
 }
 
-function tmuxDoubleQuote(str) {
-	return `"${String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$")}"`;
+export function tmuxDoubleQuote(str, escapeHash = true) {
+	let escaped = String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
+	if (escapeHash) {
+		escaped = escaped.replace(/#/g, "##");
+	}
+	return `"${escaped}"`;
 }
 
 function buildHookAction(event, opts = {}) {
@@ -1680,9 +1794,9 @@ function buildHookAction(event, opts = {}) {
 	if (opts.agentDir) subArgs.push("--agent-dir", opts.agentDir);
 	if (opts.tmuxSocket) subArgs.push("--tmux-socket", opts.tmuxSocket);
 	const shCmd = [nodeExec, scriptPath, ...subArgs].map(shSingleQuote).join(" ");
-	const innerCmd = `run-shell -b ${tmuxDoubleQuote(shCmd)}`;
+	const innerCmd = `run-shell -b ${tmuxDoubleQuote(shCmd, true)}`;
 	const guardExpr = event === "after-new-session" ? NEW_SESSION_GUARD_EXPR : SAVE_HOOK_GUARD_EXPR;
-	return `if-shell -F ${tmuxDoubleQuote(guardExpr)} ${tmuxDoubleQuote(innerCmd)}`;
+	return `if-shell -F ${tmuxDoubleQuote(guardExpr, false)} ${tmuxDoubleQuote(innerCmd, false)}`;
 }
 
 function renderTmuxConfBlock(opts = {}) {
@@ -1692,7 +1806,7 @@ function renderTmuxConfBlock(opts = {}) {
 	}
 	for (const event of WORKSPACE_HOOK_EVENTS) {
 		const action = buildHookAction(event, opts);
-		lines.push(`set-hook -g ${event} ${tmuxDoubleQuote(action)}`);
+		lines.push(`set-hook -g ${event} ${tmuxDoubleQuote(action, false)}`);
 	}
 	lines.push(TMUX_CONF_END_MARKER);
 	return lines.join("\n");
@@ -1804,6 +1918,7 @@ function parseCliFlags(argv) {
 		tmuxSocket: undefined,
 		homeDir: undefined,
 		debounceMs: DEFAULT_DEBOUNCE_MS,
+		launcherPid: undefined,
 		piCmd: undefined,
 		piArgs: [],
 	};
@@ -1819,6 +1934,9 @@ function parseCliFlags(argv) {
 		else if (arg === "--debounce-ms" && argv[i + 1]) {
 			const parsed = Number.parseInt(argv[++i], 10);
 			if (Number.isFinite(parsed) && parsed >= 0) out.debounceMs = parsed;
+		} else if (arg === "--launcher-pid" && argv[i + 1]) {
+			const parsed = Number.parseInt(argv[++i], 10);
+			if (Number.isInteger(parsed) && parsed > 0) out.launcherPid = parsed;
 		} else if (arg === "--pi-cmd" && argv[i + 1]) out.piCmd = argv[++i];
 		else if (arg === "--pi-args-json" && argv[i + 1]) {
 			try {
@@ -1875,6 +1993,7 @@ async function runCli() {
 			agentDir: flags.agentDir,
 			tmuxSocket,
 			debounceMs: flags.debounceMs,
+			launcherPid: flags.launcherPid,
 			piLaunch,
 		});
 		return;
