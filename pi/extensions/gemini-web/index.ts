@@ -1729,7 +1729,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			if (outcome === "done" && (!nextAnchor || nextAnchor !== lastAdvancedAnchor)) {
 				lastAdvancedAnchor = nextAnchor || lastAdvancedAnchor;
 				try {
-					advanceBindingAfterPiTurn(getAgentDir(), sessionId, { latestRid: uiState.latestRid });
+					advanceBindingAfterPiTurn(getAgentDir(), sessionId, {
+						latestRid: uiState.latestRid,
+						latestRcid: uiState.latestRcid,
+					});
 				} catch {}
 			}
 			uiState = {

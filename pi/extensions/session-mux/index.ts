@@ -495,6 +495,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			})
 			.catch(() => {})
 			.finally(() => {
+				if (visSeq !== reqVisSeq) return;
 				visCheckInFlight = false;
 				if (visCheckQueued && !isShutDown) {
 					visCheckQueued = false;

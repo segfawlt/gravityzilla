@@ -378,7 +378,7 @@ function parseChatDetailTurns(
 			const rid = asTrimmedString(obj.rid);
 			const rcid = asTrimmedString(obj.rcid);
 			const isLast = idx === rawTurns.length - 1;
-			const hasAssistant = !(inProgress && isLast && !assistant.trim() && !thought.trim());
+			const hasAssistant = !(inProgress && isLast);
 			turns.push({
 				hasUser: true,
 				user,
@@ -412,7 +412,7 @@ function parseChatDetailTurns(
 				const assistantText = asString(nextObj.text);
 				const thoughtText = asString(nextObj.thoughts ?? nextObj.thought);
 				const isLastPair = i + 1 === rawTurns.length - 1;
-				const hasAssistant = !(inProgress && isLastPair && !assistantText.trim() && !thoughtText.trim());
+				const hasAssistant = !(inProgress && isLastPair);
 				turns.push({
 					hasUser: true,
 					user: userText,
@@ -441,6 +441,10 @@ function parseChatDetailTurns(
 		}
 
 		if (role === "assistant") {
+			if (inProgress && i === rawTurns.length - 1) {
+				i += 1;
+				continue;
+			}
 			turns.push({
 				hasUser: false,
 				user: "",
@@ -563,6 +567,11 @@ function findSyncPlan(
 			const turn = remoteTurns[i];
 			if (!turn) continue;
 			if (turn.rid === binding.lastRid && (!binding.lastRcid || !turn.rcid || turn.rcid === binding.lastRcid)) {
+				const nextTurn = remoteTurns[i + 1];
+				const lastLocalUser = lastLocal ? (lastLocal.user === "(attachment)" ? "" : lastLocal.user.trim()) : "";
+				if (hasPendingLocalUser && lastLocal && nextTurn && nextTurn.user.trim() === lastLocalUser) {
+					return { startIndex: i + 1, skipFirstUser: true };
+				}
 				return { startIndex: i + 1, skipFirstUser: false };
 			}
 		}
@@ -619,7 +628,7 @@ function findSyncPlan(
 function findLatestIds(turns: readonly ParsedRemoteTurn[]): { rid: string; rcid: string } {
 	for (let i = turns.length - 1; i >= 0; i--) {
 		const turn = turns[i];
-		if (!turn) continue;
+		if (!turn?.hasAssistant) continue;
 		if (turn.rid || turn.rcid) {
 			return { rid: turn.rid, rcid: turn.rcid };
 		}
@@ -758,7 +767,7 @@ export function createGeminiWebChatBridge(deps: GeminiWebChatBridgeDeps): Gemini
 		async listChats(opts?: GeminiWebChatListOptions): Promise<GeminiWebChatListResult> {
 			const initialCached = !opts?.refresh;
 			let page = await fetchChatsPage(opts, initialCached);
-			if (initialCached && page.items.length === 0) {
+			if (initialCached && page.items.length === 0 && !(opts?.allAccounts && page.accounts.length === 0)) {
 				page = await fetchChatsPage(opts, false);
 			}
 			const bindings = readWebChatBindings(deps.getAgentDir());
@@ -806,7 +815,7 @@ export function createGeminiWebChatBridge(deps: GeminiWebChatBridgeDeps): Gemini
 					rcid: latestRcid,
 					account: chat.account,
 					model: chat.model,
-					mode: "chat",
+					mode: "tasks",
 					temporary: false,
 					last_remote_ordinal: chat.remoteOrdinal,
 				}),

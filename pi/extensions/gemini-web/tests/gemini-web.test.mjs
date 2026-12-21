@@ -3375,7 +3375,7 @@ test("web-chats openOrMaterializeChat creates .jsonl with model_change, thinking
 					rcid: "rc_11",
 					account: 2,
 					model: "carbon",
-					mode: "chat",
+					mode: "tasks",
 					temporary: false,
 					last_remote_ordinal: 2,
 				});
@@ -3863,6 +3863,157 @@ test("web-chats hydrates real role-tagged turns[], title fallback, repeated text
 				const removed = removeBindingBySessionFile(dir, symlinkAlias);
 				assert.equal(removed.length, 1);
 				assert.equal(findBindingBySessionFile(dir, first.sessionFile), null);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats skips empty-account live retry, preserves partial inProgress reply on resync, and tracks latestRcid", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-audit-"));
+	const sessionDir = join(dir, "sessions");
+	const listCalls = [];
+	const putBodies = [];
+	let inProgress = true;
+	let remoteTurns = [
+		{
+			user: "Turn 1",
+			assistant: "Answer 1",
+			thought: "",
+			rid: "r_1",
+			rcid: "rc_1",
+			timestamp: 1700004000,
+		},
+		{
+			user: "Turn 2",
+			assistant: "Partial draft...",
+			thought: "Halfway thinking...",
+			rid: "r_partial",
+			rcid: "rc_partial",
+			timestamp: 1700004060,
+		},
+	];
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats") {
+					listCalls.push(url.searchParams.get("cached"));
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ account: null, accounts: [], cached: true, chats: [], errors_by_account: {} }));
+					return;
+				}
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_partial") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_partial",
+							account: 0,
+							title: "Partial Test",
+							model: "carbon",
+							is_pinned: false,
+							in_progress: inProgress,
+							web_url: "https://gemini.google.com/app/partial",
+							turns: remoteTurns,
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					let body = "";
+					req.on("data", (chunk) => {
+						body += chunk;
+					});
+					req.on("end", () => {
+						putBodies.push(JSON.parse(body));
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: true }));
+					});
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-audit",
+					sessionDirOverride: sessionDir,
+				});
+
+				const empty = await bridge.listChats({ allAccounts: true });
+				assert.deepEqual(empty.accounts, []);
+				assert.deepEqual(empty.items, []);
+				assert.deepEqual(listCalls, ["true"]);
+
+				const first = await bridge.openOrMaterializeChat({ cid: "c_partial", account: 0, targetCwd: dir });
+				assert.equal(first.inProgress, true);
+				assert.equal(putBodies[0].mode, "tasks");
+				assert.equal(putBodies[0].rid, "r_1");
+				assert.equal(putBodies[0].rcid, "rc_1");
+
+				const openedFirst = SessionManager.open(first.sessionFile, sessionDir, dir);
+				const firstMsgs = openedFirst.getEntries().filter((e) => e.type === "message");
+				assert.equal(firstMsgs.length, 3);
+				assert.deepEqual(
+					firstMsgs.map((e) => e.message.role),
+					["user", "assistant", "user"],
+				);
+
+				inProgress = false;
+				remoteTurns = [
+					remoteTurns[0],
+					{
+						user: "Turn 2",
+						assistant: "Complete final reply.",
+						thought: "Finished reasoning.",
+						rid: "r_2",
+						rcid: "rc_2",
+						timestamp: 1700004120,
+					},
+				];
+				const second = await bridge.openOrMaterializeChat({ cid: "c_partial", account: 0, targetCwd: dir });
+				assert.equal(second.created, false);
+				assert.equal(second.appendedTurns, 1);
+
+				const openedSecond = SessionManager.open(first.sessionFile, sessionDir, dir);
+				const secondMsgs = openedSecond.getEntries().filter((e) => e.type === "message");
+				assert.deepEqual(
+					secondMsgs.map((e) => e.message.role),
+					["user", "assistant", "user", "assistant"],
+				);
+				assert.deepEqual(secondMsgs[3].message.content, [
+					{ type: "thinking", thinking: "Finished reasoning." },
+					{ type: "text", text: "Complete final reply." },
+				]);
+
+				const remote = normalizeLiveStatus({
+					cid: "c_partial",
+					running: false,
+					phase: "idle",
+					turns_count: 2,
+					latest_rid: "r_2",
+					latest_rcid: "rc_2",
+				});
+				const updated = applyRemoteStatus(createIdleUiState("c_partial", "s1"), remote, 1000);
+				assert.equal(updated.latestRid, "r_2");
+				assert.equal(updated.latestRcid, "rc_2");
+
+				const nextRemote = normalizeLiveStatus({
+					cid: "c_partial",
+					running: true,
+					phase: "thinking",
+					turns_count: 3,
+					latest_rid: "r_3",
+					latest_rcid: "",
+				});
+				const resetRcidState = applyRemoteStatus(updated, nextRemote, 2000);
+				assert.equal(resetRcidState.latestRid, "r_3");
+				assert.equal(resetRcidState.latestRcid, "");
 			},
 		);
 	} finally {

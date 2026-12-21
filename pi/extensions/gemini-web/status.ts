@@ -64,6 +64,7 @@ export interface GeminiWebUiState {
 	plan: GeminiWebPlanStep[];
 	turnsCount: number;
 	latestRid: string;
+	latestRcid: string;
 	startedAtMs: number;
 	lastUpdatedAtMs: number;
 	consecutiveErrors: number;
@@ -164,6 +165,7 @@ export function createIdleUiState(): GeminiWebUiState {
 		plan: [],
 		turnsCount: 0,
 		latestRid: "",
+		latestRcid: "",
 		startedAtMs: 0,
 		lastUpdatedAtMs: 0,
 		consecutiveErrors: 0,
@@ -696,6 +698,12 @@ export function applyRemoteStatus(
 					? state.phase
 					: "idle";
 
+	const nextLatestRid = remote.latestRid || state.latestRid;
+	const nextLatestRcid =
+		remote.latestRid && remote.latestRid !== state.latestRid
+			? remote.latestRcid
+			: remote.latestRcid || state.latestRcid;
+
 	return {
 		...state,
 		remoteRunning: remote.running,
@@ -711,7 +719,8 @@ export function applyRemoteStatus(
 		subagents: remote.subagents.length > 0 ? remote.subagents : state.subagents,
 		plan: remote.plan.length > 0 ? remote.plan : state.plan,
 		turnsCount: remote.turnsCount > 0 ? remote.turnsCount : state.turnsCount,
-		latestRid: remote.latestRid || state.latestRid,
+		latestRid: nextLatestRid,
+		latestRcid: nextLatestRcid,
 		lastUpdatedAtMs: nowMs,
 		consecutiveErrors: 0,
 		pollError: remote.remoteError,
