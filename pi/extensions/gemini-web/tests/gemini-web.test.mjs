@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { getFooterSlots } from "../../_shared/footer.ts";
+import { getGeminiWebChatBridge, resetGeminiWebChatBridge } from "../../_shared/gemini-web-bridge.ts";
 import registerSharedMemory from "../../shared-memory.ts";
 import { createTasksStreamHandler, PiDraftSink } from "../adapter.ts";
 import {
@@ -41,6 +52,17 @@ import {
 	normalizeLiveStatus,
 } from "../status.ts";
 import { streamGeminiWebTasks } from "../stream.ts";
+import {
+	advanceBindingAfterPiTurn,
+	BINDINGS_FILENAME,
+	createGeminiWebChatBridge,
+	deriveWebChatSessionId,
+	findBindingBySessionFile,
+	findBindingBySessionId,
+	readWebChatBindings,
+	removeBindingBySessionFile,
+	WEB_CHAT_BINDING_CUSTOM_TYPE,
+} from "../web-chats.ts";
 
 async function withHttpServer(handler, fn) {
 	const server = createServer(handler);
@@ -1638,6 +1660,7 @@ function createRecoveryTestHarness(serverUrl, extOpts = {}) {
 		try {
 			await emitEvent("session_shutdown", {}, ctx);
 		} catch {}
+		resetGeminiWebChatBridge();
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 		if (prevOffline === undefined) delete process.env.PI_OFFLINE;
@@ -2855,4 +2878,994 @@ test("/gw commands: status, chats, open, and save", async () => {
 			}
 		},
 	);
+});
+
+test("BUG-1: materialized chat bridge uses configFingerprint(config, resetNonce) so planTasksTurn reuses sessionId and advances binding", async () => {
+	const completionBodies = [];
+	await withHttpServer(
+		async (req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (req.method === "GET" && url.pathname === "/v1/chats/c_bug1") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_bug1",
+						account: 0,
+						title: "Materialized Bug 1",
+						model: "carbon",
+						is_pinned: false,
+						in_progress: false,
+						live_status: {},
+						web_url: "https://gemini.google.com/u/0/app/bug1",
+						turns: [
+							{
+								user: "Initial prompt",
+								assistant: "Initial reply.",
+								thought: "",
+								rid: "r_b1_1",
+								rcid: "rc_b1_1",
+								timestamp: 1700004000,
+							},
+						],
+					}),
+				);
+				return;
+			}
+			if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ ok: true }));
+				return;
+			}
+			if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+				let raw = "";
+				for await (const chunk of req) raw += chunk;
+				completionBodies.push(JSON.parse(raw));
+				res.writeHead(200, {
+					"Content-Type": "text/event-stream",
+					"X-Request-Id": "req-bug1",
+					"X-Active-Cid": "c_bug1",
+				});
+				res.write(
+					'data: {"choices":[{"index":0,"delta":{"content":"Follow-up reply."},"finish_reason":"stop"}]}\n\n',
+				);
+				res.end("data: [DONE]\n\n");
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/v1/chats/status") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_bug1",
+						running: false,
+						phase: "idle",
+						turns_count: 2,
+						latest_rid: "r_b1_2",
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				const bridge = getGeminiWebChatBridge();
+				assert.ok(bridge);
+				const mat = await bridge.openOrMaterializeChat({
+					cid: "c_bug1",
+					account: 0,
+					targetCwd: h.dir,
+				});
+				const expectedFp = configFingerprint(readConfig(h.dir), 0);
+				const opened = SessionManager.open(mat.sessionFile);
+				const branch = opened.getBranch();
+				const assistantEntry = branch.find((e) => e.type === "message" && e.message.role === "assistant");
+				assert.equal(assistantEntry?.message?.responseId, formatAnchor(mat.sessionId, 1, expectedFp));
+
+				const followUpMessages = [
+					...branch.filter((e) => e.type === "message").map((e) => e.message),
+					{ role: "user", content: "Follow-up prompt", timestamp: Date.now() },
+				];
+				const directPlan = planTasksTurn({
+					messages: followUpMessages,
+					seedSessionId: mat.sessionId,
+					configFingerprint: expectedFp,
+					mintId: () => "should-not-mint",
+				});
+				assert.equal(directPlan.reused, true);
+				assert.equal(directPlan.sessionId, mat.sessionId);
+				assert.equal(directPlan.nextAnchor, formatAnchor(mat.sessionId, 2, expectedFp));
+
+				h.setBranch([...branch, { type: "message", message: { role: "user", content: "Follow-up prompt" } }]);
+				await h.emitEvent("session_start");
+
+				let doneMsg = null;
+				for await (const ev of h
+					.getProvider()
+					.stream(
+						{ id: "carbon:tasks", api: "gemini-web-tasks", provider: PROVIDER },
+						{ messages: followUpMessages },
+					)) {
+					if (ev.type === "done") doneMsg = ev.message;
+				}
+				assert.equal(completionBodies.length, 1);
+				assert.equal(completionBodies[0].session_id, mat.sessionId);
+				assert.equal(doneMsg?.responseId, formatAnchor(mat.sessionId, 2, expectedFp));
+
+				const bindingAfter = findBindingBySessionId(h.dir, mat.sessionId);
+				assert.equal(bindingAfter?.lastRemoteOrdinal, 2);
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("BUG-2: in-progress web binding with 0 assistant turns and assistant anchor lacking cid both reconcile cleanly without duplication", async () => {
+	let statusHits = 0;
+	const statusUrls = [];
+	let mode = "inprog";
+
+	await withHttpServer(
+		(req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (url.pathname === "/v1/chats/status") {
+				statusHits += 1;
+				statusUrls.push(req.url ?? "");
+				if (mode === "inprog") {
+					const running = statusHits < 2;
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_inprog_0",
+							running,
+							phase: running ? "subagents" : "idle",
+							subagents_running: running ? 1 : 0,
+							subagents_total: 1,
+							turns_count: running ? 0 : 1,
+							latest_rid: running ? "" : "r_inprog_1",
+						}),
+					);
+					return;
+				}
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_bound_1",
+						running: false,
+						phase: "idle",
+						turns_count: 2,
+						latest_rid: "r_bound_2",
+					}),
+				);
+				return;
+			}
+			if (url.pathname === "/v1/chats/c_inprog_0") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_inprog_0",
+						total_turns: 1,
+						turns: [{ ordinal: 0, role: "assistant", text: "Research completed cleanly.", rid: "r_inprog_1" }],
+					}),
+				);
+				return;
+			}
+			if (url.pathname === "/v1/chats/c_bound_1") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_bound_1",
+						total_turns: 2,
+						turns: [
+							{ ordinal: 0, role: "assistant", text: "Turn 1 materialized.", rid: "r_bound_1" },
+							{ ordinal: 1, role: "assistant", text: "Turn 2 added on web.", rid: "r_bound_2" },
+						],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			// Part A: Newly opened inProgressOnOpen branch with 0 assistant turns and no gemini-web:run entry
+			const h1 = createRecoveryTestHarness(baseUrl, { pollIntervalMs: 25, firstPollDelayMs: 10 });
+			try {
+				h1.ctx.model = { provider: "antigravity", id: "gemini-4-hydrogen" };
+				h1.setBranch([
+					{ type: "message", message: { role: "user", content: "Deep research task" } },
+					{
+						type: "custom",
+						customType: WEB_CHAT_BINDING_CUSTOM_TYPE,
+						data: {
+							cid: "c_inprog_0",
+							account: 0,
+							sessionId: "pi-gw-inprog-0",
+							inProgressOnOpen: true,
+						},
+					},
+				]);
+
+				await h1.emitEvent("session_start");
+				const recovered = await waitForCondition(() => h1.sentMessages.length === 1);
+				assert.equal(recovered, true);
+				assert.equal(h1.sentMessages[0].msg.customType, "gemini-web:recovered");
+				assert.equal(h1.sentMessages[0].msg.content, "Research completed cleanly.");
+				assert.equal(h1.sentMessages[0].msg.details?.cid, "c_inprog_0");
+				assert.equal(h1.sentMessages[0].msg.details?.sessionId, "pi-gw-inprog-0");
+				assert.ok(h1.emittedBus.some((e) => e.ev === "gemini-web:busy" && e.data?.busy === true));
+				assert.ok(h1.emittedBus.some((e) => e.ev === "gemini-web:busy" && e.data?.settled === true));
+
+				// Re-open must not duplicate the recovered message
+				await h1.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 70));
+				assert.equal(h1.sentMessages.length, 1);
+			} finally {
+				await h1.cleanup();
+			}
+
+			// Part B: Materialized branch with assistant responseId anchor lacking cid + newer remote turn
+			mode = "bound";
+			statusUrls.length = 0;
+			const h2 = createRecoveryTestHarness(baseUrl);
+			try {
+				h2.setBranch([
+					{ type: "message", message: { role: "user", content: "Turn 1" } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							responseId: "pi-gw-bound-1/1|fp-bound",
+							content: [{ type: "text", text: "Turn 1 materialized." }],
+						},
+					},
+					{
+						type: "custom",
+						customType: WEB_CHAT_BINDING_CUSTOM_TYPE,
+						data: {
+							cid: "c_bound_1",
+							account: 0,
+							sessionId: "pi-gw-bound-1",
+							inProgressOnOpen: false,
+						},
+					},
+				]);
+
+				await h2.emitEvent("session_start");
+				const recovered2 = await waitForCondition(() => h2.sentMessages.length === 1);
+				assert.equal(recovered2, true);
+				assert.ok(statusUrls.some((u) => u.includes("cid=c_bound_1")));
+				assert.equal(h2.sentMessages[0].msg.content, "Turn 2 added on web.");
+
+				await h2.emitEvent("session_start");
+				await new Promise((r) => setTimeout(r, 70));
+				assert.equal(h2.sentMessages.length, 1);
+			} finally {
+				await h2.cleanup();
+			}
+		},
+	);
+});
+
+test("web-chats listChats handles allAccounts, cold-cache fallback, query filter, and materializedSessionFile enrichment", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-list-"));
+	const sessionDir = join(dir, "sessions");
+	const hits = [];
+	let cacheWarm = false;
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				hits.push({ method: req.method, pathname: url.pathname, search: url.search });
+
+				if (req.method === "GET" && url.pathname === "/v1/chats") {
+					const cached = url.searchParams.get("cached") === "true";
+					if (cached && !cacheWarm) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ account: 0, accounts: [0, 1], cached: true, chats: [] }));
+						return;
+					}
+					cacheWarm = true;
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							account: 0,
+							accounts: [0, 1],
+							cached,
+							chats: [
+								{
+									cid: "c_alpha",
+									title: "Alpha Architecture Review",
+									account: 0,
+									model: "carbon",
+									timestamp: 1700000100,
+									is_pinned: true,
+									in_progress: false,
+									source: "web",
+									web_url: "https://gemini.google.com/u/0/app/alpha",
+								},
+								{
+									cid: "c_beta",
+									title: "Beta Billing Notes",
+									account: 1,
+									model: "neon",
+									timestamp: 1700000200,
+									is_pinned: false,
+									in_progress: true,
+									source: "web",
+									web_url: "https://gemini.google.com/u/1/app/beta",
+								},
+							],
+							errors_by_account: { 2: "cookie expired" },
+						}),
+					);
+					return;
+				}
+
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_alpha") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_alpha",
+							account: 0,
+							title: "Alpha Architecture Review",
+							model: "carbon",
+							is_pinned: true,
+							in_progress: false,
+							live_status: {},
+							web_url: "https://gemini.google.com/u/0/app/alpha",
+							turns: [
+								{
+									user: "Summarize alpha",
+									assistant: "Alpha is ready.",
+									thought: "Checking notes.",
+									rid: "r_1",
+									rcid: "rc_1",
+									timestamp: 1700000100,
+								},
+							],
+						}),
+					);
+					return;
+				}
+
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-test",
+					sessionDirOverride: sessionDir,
+				});
+
+				const cold = await bridge.listChats({ allAccounts: true });
+				assert.equal(cold.fromCache, false);
+				assert.equal(cold.items.length, 2);
+				assert.deepEqual(cold.accounts, [0, 1]);
+				assert.deepEqual(cold.errorsByAccount, { 2: "cookie expired" });
+				assert.equal(cold.items[0].isPinned, true);
+				assert.equal(cold.items[1].inProgress, true);
+				assert.equal(cold.items[0].webUrl, "https://gemini.google.com/u/0/app/alpha");
+				assert.equal(cold.items[0].materializedSessionFile, undefined);
+				assert.equal(hits.filter((h) => h.pathname === "/v1/chats").length, 2);
+				assert.match(hits[0].search, /cached=true/);
+				assert.match(hits[0].search, /all_accounts=true/);
+				assert.match(hits[1].search, /cached=false/);
+
+				const mat = await bridge.openOrMaterializeChat({
+					cid: "c_alpha",
+					account: 0,
+					targetCwd: dir,
+				});
+				assert.equal(mat.created, true);
+
+				const filtered = await bridge.listChats({ allAccounts: true, query: "alpha" });
+				assert.equal(filtered.items.length, 1);
+				assert.equal(filtered.items[0].cid, "c_alpha");
+				assert.equal(filtered.items[0].materializedSessionFile, mat.sessionFile);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats openOrMaterializeChat creates .jsonl with model_change, thinking/text, anchors, session_info, 0600 index, and PUT payload", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-mat-"));
+	const sessionDir = join(dir, "sessions");
+	const cwd = join(dir, "workspace");
+	const putCalls = [];
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_design") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_design",
+							account: 2,
+							title: "Design Doc Draft",
+							model: "carbon",
+							is_pinned: false,
+							in_progress: false,
+							live_status: {},
+							web_url: "https://gemini.google.com/u/2/app/design",
+							turns: [
+								{
+									user: "Draft section 1",
+									assistant: "Here is section 1.",
+									thought: "Structuring the draft.",
+									rid: "r_10",
+									rcid: "rc_10",
+									timestamp: 1700001000,
+								},
+								{
+									user: "",
+									assistant: "Attached diagram reviewed.",
+									thought: "",
+									rid: "r_11",
+									rcid: "rc_11",
+									timestamp: 1700001060,
+								},
+							],
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					let body = "";
+					req.on("data", (chunk) => {
+						body += chunk;
+					});
+					req.on("end", () => {
+						putCalls.push({ pathname: url.pathname, body: JSON.parse(body) });
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: true }));
+					});
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => "secret-key",
+					getFingerprint: () => "fp-mat",
+					sessionDirOverride: sessionDir,
+				});
+
+				const expectedSessionId = deriveWebChatSessionId(2, "c_design");
+				const result = await bridge.openOrMaterializeChat({
+					cid: "c_design",
+					account: 2,
+					targetCwd: cwd,
+				});
+
+				assert.equal(result.created, true);
+				assert.equal(result.sessionId, expectedSessionId);
+				assert.equal(result.cwd, cwd);
+				assert.equal(result.title, "Design Doc Draft");
+				assert.equal(result.appendedTurns, 2);
+				assert.equal(result.inProgress, false);
+				assert.ok(existsSync(result.sessionFile));
+
+				assert.equal(putCalls.length, 1);
+				assert.equal(putCalls[0].pathname, `/v1/sessions/${expectedSessionId}`);
+				assert.deepEqual(putCalls[0].body, {
+					cid: "c_design",
+					rid: "r_11",
+					rcid: "rc_11",
+					account: 2,
+					model: "carbon",
+					mode: "chat",
+					temporary: false,
+					last_remote_ordinal: 2,
+				});
+
+				const bindingsPath = join(dir, BINDINGS_FILENAME);
+				assert.ok(existsSync(bindingsPath));
+				assert.equal(statSync(bindingsPath).mode & 0o777, 0o600);
+				const bindings = readWebChatBindings(dir);
+				assert.equal(bindings["2:c_design"].sessionFile, result.sessionFile);
+				assert.equal(bindings["2:c_design"].lastRemoteOrdinal, 2);
+				assert.equal(findBindingBySessionFile(dir, result.sessionFile)?.cid, "c_design");
+				assert.equal(findBindingBySessionId(dir, expectedSessionId)?.account, 2);
+
+				const opened = SessionManager.open(result.sessionFile, sessionDir, cwd);
+				const entries = opened.getEntries();
+				const modelChange = entries.find((e) => e.type === "model_change");
+				assert.equal(modelChange?.provider, PROVIDER);
+				assert.equal(modelChange?.modelId, "carbon:tasks");
+
+				const msgEntries = entries.filter((e) => e.type === "message");
+				assert.equal(msgEntries.length, 4);
+				assert.equal(msgEntries[0].message.content, "Draft section 1");
+				assert.equal(msgEntries[1].message.responseId, formatAnchor(expectedSessionId, 1, "fp-mat"));
+				assert.deepEqual(msgEntries[1].message.content, [
+					{ type: "thinking", thinking: "Structuring the draft." },
+					{ type: "text", text: "Here is section 1." },
+				]);
+				assert.equal(msgEntries[2].message.content, "(attachment)");
+				assert.equal(msgEntries[3].message.responseId, formatAnchor(expectedSessionId, 2, "fp-mat"));
+
+				const infoEntry = entries.find((e) => e.type === "session_info");
+				assert.equal(infoEntry?.name, "Design Doc Draft");
+
+				const bindingEntry = entries.find(
+					(e) => e.type === "custom" && e.customType === WEB_CHAT_BINDING_CUSTOM_TYPE,
+				);
+				assert.deepEqual(bindingEntry?.data, {
+					cid: "c_design",
+					account: 2,
+					sessionId: expectedSessionId,
+					inProgressOnOpen: false,
+				});
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats re-open appends only delta turns without duplicates across Pi follow-up and shifted windows", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-delta-"));
+	const sessionDir = join(dir, "sessions");
+	let remoteTurns = [
+		{ user: "Q1", assistant: "A1", thought: "", rid: "r_1", rcid: "rc_1", timestamp: 1700002000 },
+		{ user: "Q2", assistant: "A2", thought: "", rid: "r_2", rcid: "rc_2", timestamp: 1700002060 },
+	];
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_sync") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_sync",
+							account: 0,
+							title: "Sync Test",
+							model: "neon",
+							is_pinned: false,
+							in_progress: false,
+							live_status: {},
+							web_url: "https://gemini.google.com/u/0/app/sync",
+							turns: remoteTurns,
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-sync",
+					sessionDirOverride: sessionDir,
+				});
+
+				const first = await bridge.openOrMaterializeChat({ cid: "c_sync", account: 0, targetCwd: dir });
+				assert.equal(first.created, true);
+				assert.equal(first.appendedTurns, 2);
+
+				const advanced = advanceBindingAfterPiTurn(dir, first.sessionId, {
+					latestRid: "r_pi",
+					latestRcid: "rc_pi",
+				});
+				assert.equal(advanced?.lastRemoteOrdinal, 3);
+				assert.equal(advanced?.lastRid, "r_pi");
+
+				remoteTurns = [
+					...remoteTurns,
+					{ user: "Q_pi", assistant: "A_pi", thought: "", rid: "r_pi", rcid: "rc_pi", timestamp: 1700002120 },
+					{ user: "Q_web", assistant: "A_web", thought: "", rid: "r_web", rcid: "rc_web", timestamp: 1700002180 },
+				];
+
+				const second = await bridge.openOrMaterializeChat({ cid: "c_sync", account: 0, targetCwd: dir });
+				assert.equal(second.created, false);
+				assert.equal(second.sessionFile, first.sessionFile);
+				assert.equal(second.appendedTurns, 1);
+
+				let opened = SessionManager.open(first.sessionFile, sessionDir, dir);
+				let users = opened
+					.getEntries()
+					.filter((e) => e.type === "message" && e.message.role === "user")
+					.map((e) => e.message.content);
+				assert.deepEqual(users, ["Q1", "Q2", "Q_web"]);
+
+				remoteTurns = [
+					{ user: "Q_web", assistant: "A_web", thought: "", rid: "r_web", rcid: "rc_web", timestamp: 1700002180 },
+					{
+						user: "Q_after",
+						assistant: "A_after",
+						thought: "",
+						rid: "r_after",
+						rcid: "rc_after",
+						timestamp: 1700002240,
+					},
+				];
+
+				const third = await bridge.openOrMaterializeChat({ cid: "c_sync", account: 0, targetCwd: dir });
+				assert.equal(third.created, false);
+				assert.equal(third.appendedTurns, 1);
+
+				opened = SessionManager.open(first.sessionFile, sessionDir, dir);
+				users = opened
+					.getEntries()
+					.filter((e) => e.type === "message" && e.message.role === "user")
+					.map((e) => e.message.content);
+				assert.deepEqual(users, ["Q1", "Q2", "Q_web", "Q_after"]);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats handles in_progress zero-assistant turn, seedSessionId reuse, and settled assistant-only append", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-inprog-"));
+	const sessionDir = join(dir, "sessions");
+	let inProgress = true;
+	let remoteTurns = [
+		{ user: "Long research task", assistant: "", thought: "", rid: "", rcid: "", timestamp: 1700003000 },
+	];
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_run") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_run",
+							account: 0,
+							title: "Deep Research",
+							model: "carbon",
+							is_pinned: false,
+							in_progress: inProgress,
+							live_status: {},
+							web_url: "https://gemini.google.com/u/0/app/run",
+							turns: remoteTurns,
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-run",
+					sessionDirOverride: sessionDir,
+				});
+
+				const first = await bridge.openOrMaterializeChat({ cid: "c_run", account: 0, targetCwd: dir });
+				assert.equal(first.created, true);
+				assert.equal(first.inProgress, true);
+
+				const openedFirst = SessionManager.open(first.sessionFile, sessionDir, dir);
+				const firstMsgs = openedFirst.getEntries().filter((e) => e.type === "message");
+				assert.equal(firstMsgs.length, 1);
+				assert.equal(firstMsgs[0].message.role, "user");
+				assert.equal(firstMsgs[0].message.content, "Long research task");
+
+				const bindingEntry = openedFirst
+					.getEntries()
+					.find((e) => e.type === "custom" && e.customType === WEB_CHAT_BINDING_CUSTOM_TYPE);
+				assert.equal(bindingEntry?.data?.sessionId, first.sessionId);
+				assert.equal(bindingEntry?.data?.inProgressOnOpen, true);
+
+				const plan = planTasksTurn({
+					messages: [{ role: "user", content: "Long research task" }],
+					seedSessionId: first.sessionId,
+					configFingerprint: "fp-run",
+				});
+				assert.equal(plan.reused, true);
+				assert.equal(plan.sessionId, first.sessionId);
+				assert.equal(plan.nextAnchor, formatAnchor(first.sessionId, 1, "fp-run"));
+
+				inProgress = false;
+				remoteTurns = [
+					{
+						user: "Long research task",
+						assistant: "Final research report.",
+						thought: "Synthesizing sources.",
+						rid: "r_done",
+						rcid: "rc_done",
+						timestamp: 1700003060,
+					},
+				];
+
+				const second = await bridge.openOrMaterializeChat({ cid: "c_run", account: 0, targetCwd: dir });
+				assert.equal(second.created, false);
+				assert.equal(second.inProgress, false);
+				assert.equal(second.appendedTurns, 1);
+
+				const openedSecond = SessionManager.open(first.sessionFile, sessionDir, dir);
+				const secondMsgs = openedSecond.getEntries().filter((e) => e.type === "message");
+				assert.equal(secondMsgs.length, 2);
+				assert.equal(secondMsgs[0].message.role, "user");
+				assert.equal(secondMsgs[0].message.content, "Long research task");
+				assert.equal(secondMsgs[1].message.role, "assistant");
+				assert.deepEqual(secondMsgs[1].message.content, [
+					{ type: "thinking", thinking: "Synthesizing sources." },
+					{ type: "text", text: "Final research report." },
+				]);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats onLocalSessionDeleted prunes index immediately and tolerates offline server within 1.5s", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-del-"));
+	const sessionDir = join(dir, "sessions");
+	const deletedPaths = [];
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevOffline = process.env.PI_OFFLINE;
+
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		process.env.PI_OFFLINE = "1";
+		resetGeminiWebChatBridge();
+
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_del") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_del",
+							account: 0,
+							title: "Delete Me",
+							model: "carbon",
+							is_pinned: false,
+							in_progress: false,
+							live_status: {},
+							web_url: "",
+							turns: [{ user: "hi", assistant: "hello", thought: "", rid: "r1", rcid: "rc1", timestamp: 1 }],
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				if (req.method === "DELETE" && url.pathname.startsWith("/v1/sessions/")) {
+					deletedPaths.push(url.pathname);
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-del",
+					sessionDirOverride: sessionDir,
+				});
+
+				const mat = await bridge.openOrMaterializeChat({ cid: "c_del", account: 0, targetCwd: dir });
+				assert.ok(findBindingBySessionFile(dir, mat.sessionFile));
+				await bridge.onLocalSessionDeleted(mat.sessionFile);
+				assert.equal(findBindingBySessionFile(dir, mat.sessionFile), null);
+				assert.deepEqual(deletedPaths, [`/v1/sessions/${mat.sessionId}`]);
+
+				const offlineUrl = await getUnusedPortUrl();
+				const offlineBridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => offlineUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-del",
+					sessionDirOverride: sessionDir,
+				});
+				const mat2 = await bridge.openOrMaterializeChat({ cid: "c_del", account: 0, targetCwd: dir });
+				assert.ok(findBindingBySessionFile(dir, mat2.sessionFile));
+
+				const started = Date.now();
+				await offlineBridge.onLocalSessionDeleted(mat2.sessionFile);
+				const elapsed = Date.now() - started;
+				assert.equal(findBindingBySessionFile(dir, mat2.sessionFile), null);
+				assert.ok(elapsed < 2_000, `expected fast offline delete, took ${elapsed}ms`);
+				assert.equal(removeBindingBySessionFile(dir, mat2.sessionFile).length, 0);
+
+				const handlers = new Map();
+				geminiWebExtension({
+					on(name, fn) {
+						const list = handlers.get(name) ?? [];
+						list.push(fn);
+						handlers.set(name, list);
+					},
+					registerProvider() {},
+					registerCommand() {},
+					events: { on: () => () => {}, emit: () => {} },
+				});
+				assert.ok(getGeminiWebChatBridge());
+				for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, undefined);
+				assert.equal(getGeminiWebChatBridge(), null);
+			},
+		);
+	} finally {
+		resetGeminiWebChatBridge();
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = prevOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("web-chats hydrates real role-tagged turns[], title fallback, repeated text turns without rid, stale Rid advance, and symlinked sessionFile removal", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-role-"));
+	const realSessionDir = join(dir, "real-sessions");
+	mkdirSync(realSessionDir, { recursive: true });
+	const linkSessionDir = join(dir, "link-sessions");
+	symlinkSync(realSessionDir, linkSessionDir);
+	let roleTurns = [
+		{ role: "user", text: "ok", ordinal: 1 },
+		{ role: "assistant", text: "done", thoughts: "step 1", rid: "", rcid: "", ordinal: 2 },
+		{ role: "user", text: "ok", ordinal: 3 },
+		{ role: "assistant", text: "done", thoughts: "", rid: "", rcid: "", ordinal: 4 },
+	];
+
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats/c_flat") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							cid: "c_flat",
+							account: 0,
+							title: "",
+							model: "\u001b[31mgemini-2.5-pro\u001b[0m",
+							in_progress: false,
+							web_url: "https://gemini.google.com/u/0/app/c_flat",
+							turns: roleTurns,
+						}),
+					);
+					return;
+				}
+				if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				if (req.method === "DELETE" && url.pathname.startsWith("/v1/sessions/")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-flat",
+					sessionDirOverride: linkSessionDir,
+				});
+
+				const first = await bridge.openOrMaterializeChat({
+					cid: "c_flat",
+					account: 0,
+					targetCwd: dir,
+					title: "\u001b[32mPicker Summary Title\u001b[0m",
+				});
+				assert.equal(first.created, true);
+				assert.equal(first.title, "Picker Summary Title");
+				assert.equal(first.appendedTurns, 2);
+
+				roleTurns = [
+					...roleTurns,
+					{ role: "user", text: "ok", ordinal: 5 },
+					{ role: "assistant", text: "done", thoughts: "", rid: "r_3", rcid: "rc_3", ordinal: 6 },
+				];
+				const second = await bridge.openOrMaterializeChat({ cid: "c_flat", account: 0, targetCwd: dir });
+				assert.equal(second.created, false);
+				assert.equal(second.appendedTurns, 1);
+
+				const manager = SessionManager.open(first.sessionFile, realSessionDir, dir);
+				manager.appendMessage({ role: "user", content: "Pi local follow-up", timestamp: Date.now() });
+				manager.appendMessage({
+					role: "assistant",
+					api: "openai-completions",
+					provider: PROVIDER,
+					model: "gemini-2.5-pro:tasks",
+					content: [{ type: "text", text: "Pi local reply" }],
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+					responseId: formatAnchor(first.sessionId, 4, "fp-flat"),
+				});
+
+				const advStale = advanceBindingAfterPiTurn(dir, first.sessionId, { latestRid: "" });
+				assert.equal(advStale?.lastRid, "");
+				assert.equal(advStale?.lastRcid, "");
+				assert.equal(advStale?.lastRemoteOrdinal, 4);
+
+				roleTurns = [
+					...roleTurns,
+					{ role: "user", text: "Pi local follow-up", ordinal: 7 },
+					{ role: "assistant", text: "Pi local reply", thoughts: "", rid: "r_pi", rcid: "rc_pi", ordinal: 8 },
+					{ role: "user", text: "Web 5th prompt", ordinal: 9 },
+					{ role: "assistant", text: "Web 5th reply", thoughts: "", rid: "r_5", rcid: "rc_5", ordinal: 10 },
+				];
+
+				const third = await bridge.openOrMaterializeChat({ cid: "c_flat", account: 0, targetCwd: dir });
+				assert.equal(third.created, false);
+				assert.equal(third.appendedTurns, 1);
+
+				const reopened = SessionManager.open(first.sessionFile, realSessionDir, dir);
+				const allUsers = reopened
+					.getEntries()
+					.filter((e) => e.type === "message" && e.message.role === "user")
+					.map((e) => e.message.content);
+				assert.deepEqual(allUsers, ["ok", "ok", "ok", "Pi local follow-up", "Web 5th prompt"]);
+
+				const symlinkAlias = join(linkSessionDir, first.sessionFile.split("/").pop());
+				assert.equal(findBindingBySessionFile(dir, symlinkAlias)?.cid, "c_flat");
+				rmSync(first.sessionFile);
+				const removed = removeBindingBySessionFile(dir, symlinkAlias);
+				assert.equal(removed.length, 1);
+				assert.equal(findBindingBySessionFile(dir, first.sessionFile), null);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

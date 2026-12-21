@@ -10,6 +10,7 @@ import {
 import { isKeyRelease, type KeyId, type TUI } from "@earendil-works/pi-tui";
 import { muxRuntimePaths } from "../_shared/bins.ts";
 import { readPiAgyConfig } from "../_shared/config.ts";
+import { getGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import {
 	type DockSlotHandle,
 	getActiveTui,
@@ -24,6 +25,7 @@ import {
 	findLiveBySessionFile,
 	hasStaleHeartbeats,
 	heartbeatFilePath,
+	inspectHeartbeats,
 	listActiveHeartbeats,
 	type SessionHeartbeat,
 	SessionHeartbeatTracker,
@@ -201,6 +203,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let localReloadCommandPending = false;
 	let runSeq = 0;
 	let visSeq = 0;
+	let visCheckInFlight = false;
+	let visCheckQueued = false;
+	let pendingSwitcherTimer: ReturnType<typeof setTimeout> | null = null;
 	let unreadFocusTimer: ReturnType<typeof setInterval> | null = null;
 	let unsubTerminalInput: (() => void) | null = null;
 	let unsubRawFocus: (() => void) | null = null;
@@ -417,6 +422,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	const clearUnreadDone = (): void => {
 		runSeq += 1;
 		visSeq += 1;
+		visCheckInFlight = false;
+		visCheckQueued = false;
 		stopUnreadFocusTimer();
 		tracker.setUnreadDone(false);
 	};
@@ -440,6 +447,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		const paneId = process.env.TMUX_PANE;
 		if (!inTmux() || !paneId) {
 			pendingBlurCheck = false;
+			visCheckQueued = false;
 			if (parkedInMux) {
 				parkedInMux = false;
 				pi.events?.emit?.("mux:parked", { parked: false });
@@ -448,6 +456,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			stopUnreadFocusTimer();
 			return;
 		}
+		if (visCheckInFlight) {
+			visCheckQueued = true;
+			return;
+		}
+		visCheckInFlight = true;
 		const reqVisSeq = ++visSeq;
 		void getTmuxPaneVisibilityAsync(paneId, tmuxSocket)
 			.then((vis) => {
@@ -480,7 +493,14 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					stopUnreadFocusTimer();
 				}
 			})
-			.catch(() => {});
+			.catch(() => {})
+			.finally(() => {
+				visCheckInFlight = false;
+				if (visCheckQueued && !isShutDown) {
+					visCheckQueued = false;
+					checkParkedInMuxAsync();
+				}
+			});
 	};
 
 	const handleRawFocusData = (data: string): void => {
@@ -552,10 +572,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 	};
 
-	const refreshLiveTmuxSnapshotAsync = (forcePoolQuery = false): void => {
+	const refreshLiveTmuxSnapshotAsync = (forcePoolQuery = false, knownStale?: boolean): void => {
 		if (isShutDown || !inTmux()) return;
-		const dir = getHeartbeatsDir();
-		const stale = hasStaleHeartbeats(dir);
+		const stale = knownStale ?? hasStaleHeartbeats(getHeartbeatsDir());
 		if (!stale && !forcePoolQuery) return;
 		if (asyncTmuxRefreshInFlight) {
 			pendingTmuxRefresh = true;
@@ -607,12 +626,16 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		checkParkedInMuxAsync();
 		activeSwitcherPicker?.refreshFromExternal();
-		if (!isSidebarRenderableNow()) return;
-		if (triggerTmuxPoolQuery || hasStaleHeartbeats(getHeartbeatsDir())) {
-			refreshLiveTmuxSnapshotAsync(triggerTmuxPoolQuery);
+		if (isSidebarPausedNow()) return;
+		if (triggerTmuxPoolQuery) {
+			refreshLiveTmuxSnapshotAsync(true);
 		}
-		if (sidebarComp?.refresh()) {
-			getActiveTui()?.requestRender();
+		if (sidebarComp) {
+			if (sidebarComp.refresh()) {
+				getActiveTui()?.requestRender();
+			}
+		} else if (!triggerTmuxPoolQuery && hasStaleHeartbeats(getHeartbeatsDir())) {
+			refreshLiveTmuxSnapshotAsync(false, true);
 		}
 	};
 
@@ -821,13 +844,13 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		const currentFile = ctx.sessionManager.getSessionFile();
 		if (tmuxActive) {
 			const dir = getHeartbeatsDir();
-			if (hasStaleHeartbeats(dir)) {
-				refreshLiveTmuxSnapshotAsync(false);
-			}
-			const live = listActiveHeartbeats({
+			const { live, hadStale } = inspectHeartbeats({
 				dir,
 				isPaneAlive: cachedAllPanes.size > 0 ? (paneId) => cachedAllPanes.has(paneId) : undefined,
 			});
+			if (hadStale) {
+				refreshLiveTmuxSnapshotAsync(false, true);
+			}
 			const effectivePoolPanes = new Set(cachedPoolPanes);
 			if (cachedAllPanes.size > 0) {
 				for (const hb of live) {
@@ -1063,6 +1086,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 						writeArchivedSessions(getAgentDir(), archived);
 					} catch {}
 				}
+				if (op === "delete" && targetFile) {
+					await getGeminiWebChatBridge()
+						?.onLocalSessionDeleted(targetFile)
+						.catch(() => {});
+				}
 
 				const sessionUntouched =
 					op === "delete" ||
@@ -1248,9 +1276,23 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 	};
 
+	const unarchiveSessionFile = (filePath: string): void => {
+		if (!filePath) return;
+		try {
+			const agentDir = getAgentDir();
+			const archived = readArchivedSessions(agentDir);
+			const norm = normalizeSessionPath(filePath);
+			const removedDirect = archived.delete(filePath);
+			const removedNorm = norm ? archived.delete(norm) : false;
+			if (removedDirect || removedNorm) {
+				writeArchivedSessions(agentDir, archived);
+			}
+		} catch {}
+	};
+
 	const openSwitcher = async (
 		ctx: ExtensionContext,
-		initialMode: "sessions" | "pick-folder" = "sessions",
+		initialMode: "sessions" | "pick-folder" | "web-chats" = "sessions",
 	): Promise<void> => {
 		if (ctx.mode !== "tui") {
 			ctx.ui.notify("Session switcher requires interactive TUI mode.", "info");
@@ -1289,6 +1331,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 						inTmux: tmuxActive,
 						initialMode,
 						initialArchivedFiles,
+						webChatBridge: getGeminiWebChatBridge(),
 						progressCache,
 						loadLive: () => loadLiveSnapshot(ctx),
 						loadSavedSessions: () => SessionManager.listAll(),
@@ -1344,6 +1387,29 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				await activateSelectedSession(action.item.sessionFile, action.item.cwd, ctx);
 			} else if (action.kind === "new-in-dir") {
 				await createNewSessionInDir(action.cwd, ctx);
+			} else if (action.kind === "open-web-chat") {
+				const bridge = getGeminiWebChatBridge();
+				if (!bridge) {
+					ctx.ui.notify("Gemini Web extension is not available.", "warning");
+					return;
+				}
+				const snap = loadLiveSnapshot(ctx);
+				const liveHit = action.materializedSessionFile
+					? findLiveBySessionFile(snap.live, action.materializedSessionFile)
+					: undefined;
+				if (liveHit) {
+					unarchiveSessionFile(liveHit.sessionFile);
+					await activateSelectedSession(liveHit.sessionFile, liveHit.cwd, ctx);
+					return;
+				}
+				const res = await bridge.openOrMaterializeChat({
+					cid: action.cid,
+					account: action.account,
+					targetCwd: action.targetCwd,
+					title: action.title,
+				});
+				unarchiveSessionFile(res.sessionFile);
+				await activateSelectedSession(res.sessionFile, res.cwd, ctx);
 			} else if (action.kind === "current-session-op") {
 				await runCurrentSessionOp(action.op, action.item, ctx);
 			}
@@ -1620,6 +1686,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			clearTimeout(sidebarMountTimer);
 			sidebarMountTimer = null;
 		}
+		if (pendingSwitcherTimer) {
+			clearTimeout(pendingSwitcherTimer);
+			pendingSwitcherTimer = null;
+		}
 		sidebarDockHandle?.dispose();
 		sidebarDockHandle = null;
 		sidebarComp?.dispose();
@@ -1728,9 +1798,12 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		if (choice === PICK_FOLDER || choice === OPEN_SWITCHER) {
 			const mode = choice === PICK_FOLDER ? "pick-folder" : "sessions";
-			setTimeout(() => {
-				void openSwitcher(ctx, mode);
+			if (pendingSwitcherTimer) clearTimeout(pendingSwitcherTimer);
+			pendingSwitcherTimer = setTimeout(() => {
+				pendingSwitcherTimer = null;
+				if (!isShutDown) void openSwitcher(ctx, mode);
 			}, 0);
+			pendingSwitcherTimer.unref?.();
 			return { action: "handled" };
 		}
 		return { action: "handled" };
@@ -1888,6 +1961,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				else if (sub === "hide") await toggleLeftSidebar(ctx, false);
 				else if (sub === "focus") await toggleLeftSidebarFocus(ctx);
 				else await toggleLeftSidebar(ctx);
+				return;
+			}
+			if (target === "--web" || target === "web") {
+				await openSwitcher(ctx, "web-chats");
 				return;
 			}
 			if (target === "--new") {

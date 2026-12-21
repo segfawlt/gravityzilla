@@ -2,6 +2,7 @@ import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Text } from "@earendil-works/pi-tui";
 import { registerFooterSlot } from "../_shared/footer.ts";
+import { registerGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
 import { registerGwCommand } from "./commands.ts";
@@ -65,6 +66,12 @@ import {
 	resolveBackendRequest,
 } from "./status.ts";
 import type { RequestMetaInfo, StreamStatusComment } from "./stream.ts";
+import {
+	advanceBindingAfterPiTurn,
+	createGeminiWebChatBridge,
+	WEB_CHAT_BINDING_CUSTOM_TYPE,
+	type WebChatBindingEntry,
+} from "./web-chats.ts";
 
 const STATUS_KEY = "gemini-web";
 const WIDGET_KEY = "gemini-web-status";
@@ -174,17 +181,50 @@ function extractContentText(content: unknown): string {
 	return parts.join("\n");
 }
 
+function findWebBindingEntry(ctx: ExtensionContext | undefined): WebChatBindingEntry | null {
+	try {
+		const branch = readBranchEntries(ctx);
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
+			if (entry?.type !== "custom" || entry.customType !== WEB_CHAT_BINDING_CUSTOM_TYPE) continue;
+			const data = entry.data;
+			if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+			const rec = data as Record<string, unknown>;
+			const cid = typeof rec.cid === "string" ? rec.cid.trim() : "";
+			const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+			if (!cid || !sessionId) continue;
+			const account =
+				typeof rec.account === "number" && Number.isFinite(rec.account) ? Math.max(0, Math.floor(rec.account)) : 0;
+			return {
+				cid,
+				account,
+				sessionId,
+				inProgressOnOpen: Boolean(rec.inProgressOnOpen),
+			};
+		}
+	} catch {}
+	return null;
+}
+
+function withBindingCid(anchor: GeminiWebRunAnchor, binding: WebChatBindingEntry | null): GeminiWebRunAnchor {
+	if (!anchor.cid && binding?.cid && (!anchor.sessionId || anchor.sessionId === binding.sessionId)) {
+		return { ...anchor, cid: binding.cid };
+	}
+	return anchor;
+}
+
 function restoreBranchAnchor(ctx: ExtensionContext | undefined): {
 	anchor: GeminiWebRunAnchor | null;
 	persisted: GeminiWebRunAnchor | null;
 } {
 	const entries = readBranchEntries(ctx);
+	const binding = findWebBindingEntry(ctx);
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i] as { type?: string; customType?: string; data?: unknown } | undefined;
 		if (entry?.type !== "custom" || entry.customType !== RUN_ANCHOR_CUSTOM_TYPE) continue;
 		const parsed = sanitizeRunAnchor(entry.data);
 		if (parsed) {
-			return { anchor: parsed, persisted: parsed };
+			return { anchor: withBindingCid(parsed, binding), persisted: parsed };
 		}
 	}
 
@@ -205,13 +245,16 @@ function restoreBranchAnchor(ctx: ExtensionContext | undefined): {
 			const parsed = parseAnchor(entry.message.responseId);
 			if (parsed?.sessionId) {
 				return {
-					anchor: {
-						version: 1,
-						sessionId: parsed.sessionId,
-						turn: parsed.turn,
-						configFingerprint: parsed.configFingerprint,
-						updatedAt: 0,
-					},
+					anchor: withBindingCid(
+						{
+							version: 1,
+							sessionId: parsed.sessionId,
+							turn: parsed.turn,
+							configFingerprint: parsed.configFingerprint,
+							updatedAt: 0,
+						},
+						binding,
+					),
 					persisted: null,
 				};
 			}
@@ -230,14 +273,17 @@ function restoreBranchAnchor(ctx: ExtensionContext | undefined): {
 			const sid = parsed?.sessionId || (typeof det.sessionId === "string" ? det.sessionId.trim() : "");
 			if (sid) {
 				return {
-					anchor: {
-						version: 1,
-						sessionId: sid,
-						...(parsed?.turn ? { turn: parsed.turn } : {}),
-						...(parsed?.configFingerprint ? { configFingerprint: parsed.configFingerprint } : {}),
-						...(typeof det.cid === "string" && det.cid.trim() ? { cid: det.cid.trim() } : {}),
-						updatedAt: 0,
-					},
+					anchor: withBindingCid(
+						{
+							version: 1,
+							sessionId: sid,
+							...(parsed?.turn ? { turn: parsed.turn } : {}),
+							...(parsed?.configFingerprint ? { configFingerprint: parsed.configFingerprint } : {}),
+							...(typeof det.cid === "string" && det.cid.trim() ? { cid: det.cid.trim() } : {}),
+							updatedAt: 0,
+						},
+						binding,
+					),
 					persisted: null,
 				};
 			}
@@ -248,7 +294,7 @@ function restoreBranchAnchor(ctx: ExtensionContext | undefined): {
 }
 
 function findLatestSessionId(ctx: ExtensionContext | undefined): string {
-	return restoreBranchAnchor(ctx).anchor?.sessionId ?? "";
+	return restoreBranchAnchor(ctx).anchor?.sessionId || findWebBindingEntry(ctx)?.sessionId || "";
 }
 
 function extractBranchLocalAssistantState(
@@ -429,6 +475,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let lastEmittedBusy: boolean | null = null;
 	let unsubFooterSlot: (() => void) | null = null;
 	let unsubMuxParked: (() => void) | null = null;
+	let unsubChatBridge: (() => void) | null = null;
+	let lastAdvancedAnchor = "";
 	let revertingModelSelect = false;
 
 	const notifyUi = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error") => {
@@ -705,10 +753,22 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 		const myBranchGen = branchGen;
 		const restored = restoreBranchAnchor(targetCtx);
-		const workingAnchor = activeAnchor ?? restored.anchor;
-		if (!activeAnchor && restored.anchor) {
-			activeAnchor = restored.anchor;
-			lastPersistedAnchor = restored.persisted;
+		const binding = findWebBindingEntry(targetCtx);
+		let workingAnchor = activeAnchor ?? restored.anchor;
+		if (!workingAnchor && binding && (selected(targetCtx) || binding.inProgressOnOpen)) {
+			workingAnchor = {
+				version: 1,
+				sessionId: binding.sessionId,
+				cid: binding.cid,
+				updatedAt: 0,
+			};
+		}
+		if (workingAnchor) {
+			workingAnchor = withBindingCid(workingAnchor, binding);
+		}
+		if (!activeAnchor && workingAnchor) {
+			activeAnchor = workingAnchor;
+			lastPersistedAnchor = restored.anchor ? restored.persisted : null;
 		}
 
 		if (workingAnchor?.aborted && req.reason !== "manual") {
@@ -1595,6 +1655,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	const streamHandler = createTasksStreamHandler({
 		getConfig: () => config,
 		getFingerprint: () => configFingerprint(config, resetNonce),
+		getSeedSessionId: () => findWebBindingEntry(latestCtx)?.sessionId,
 		getActiveAnchor: () => activeAnchor,
 		onTurnStart: ({ sessionId, turn, configFingerprint: turnFp, baseUrl, apiKey }) => {
 			if (disposed) return;
@@ -1663,8 +1724,14 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			};
 			renderLiveUi(latestCtx);
 		},
-		onTurnEnd: ({ sessionId, outcome, streamedText }) => {
+		onTurnEnd: ({ sessionId, nextAnchor, outcome, streamedText }) => {
 			if (disposed) return;
+			if (outcome === "done" && (!nextAnchor || nextAnchor !== lastAdvancedAnchor)) {
+				lastAdvancedAnchor = nextAnchor || lastAdvancedAnchor;
+				try {
+					advanceBindingAfterPiTurn(getAgentDir(), sessionId, { latestRid: uiState.latestRid });
+				} catch {}
+			}
 			uiState = {
 				...uiState,
 				streamActive: false,
@@ -1833,24 +1900,50 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		return Boolean(config.serverUrl.trim() || process.env.GEMINI_SERVER_URL?.trim());
 	};
 
+	const ensureChatBridge = () => {
+		if (unsubChatBridge) return;
+		const bridge = createGeminiWebChatBridge({
+			getAgentDir: () => getAgentDir(),
+			getBaseUrl: () => safeResolveServerUrl(config),
+			getApiKey: () => resolveProviderApiKey(latestCtx),
+			getFingerprint: () => configFingerprint(config, resetNonce),
+		});
+		unsubChatBridge = registerGeminiWebChatBridge(bridge);
+	};
+
 	const syncBranchAnchorAndReconcile = (ctx: ExtensionContext | undefined, reason: "session-start" | "tree") => {
 		if (disposed) return;
 		const restored = restoreBranchAnchor(ctx);
-		if (!restored.anchor) {
+		const binding = findWebBindingEntry(ctx);
+		const baseAnchor =
+			restored.anchor ??
+			(binding && (selected(ctx) || binding.inProgressOnOpen)
+				? {
+						version: 1 as const,
+						sessionId: binding.sessionId,
+						cid: binding.cid,
+						updatedAt: 0,
+					}
+				: null);
+		if (!baseAnchor) {
 			activeAnchor = null;
 			lastPersistedAnchor = null;
 			return;
 		}
 
+		const enrichedBaseAnchor = withBindingCid(baseAnchor, binding);
 		const keepNewerInMemoryAnchor =
 			reason === "session-start" &&
 			activeAnchor !== null &&
-			activeAnchor.sessionId === restored.anchor.sessionId &&
-			activeAnchor.updatedAt > restored.anchor.updatedAt;
-		const resolvedAnchor = keepNewerInMemoryAnchor && activeAnchor ? activeAnchor : restored.anchor;
+			activeAnchor.sessionId === enrichedBaseAnchor.sessionId &&
+			activeAnchor.updatedAt > enrichedBaseAnchor.updatedAt;
+		let resolvedAnchor = keepNewerInMemoryAnchor && activeAnchor ? activeAnchor : enrichedBaseAnchor;
+		resolvedAnchor = withBindingCid(resolvedAnchor, binding);
 		if (!keepNewerInMemoryAnchor) {
-			activeAnchor = restored.anchor;
-			lastPersistedAnchor = restored.persisted;
+			activeAnchor = resolvedAnchor;
+			lastPersistedAnchor = restored.anchor ? restored.persisted : null;
+		} else if (activeAnchor !== resolvedAnchor) {
+			activeAnchor = resolvedAnchor;
 		}
 
 		if (resolvedAnchor.aborted) {
@@ -1960,6 +2053,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	});
 
 	ensureFooterSlot();
+	ensureChatBridge();
 	ensureMuxParkedSub();
 	publishProvider();
 
@@ -2029,7 +2123,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		latestCtx = ctx;
 		branchGen += 1;
 		queuedReconcile = null;
+		lastAdvancedAnchor = "";
 		ensureFooterSlot();
+		ensureChatBridge();
 		ensureMuxParkedSub();
 		stopAllPolling();
 		postStreamBaseline = null;
@@ -2048,6 +2144,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		latestCtx = ctx;
 		branchGen += 1;
 		queuedReconcile = null;
+		lastAdvancedAnchor = "";
 		stopAllPolling();
 		postStreamBaseline = null;
 		lastUnfinishedStreamText = "";
@@ -2100,6 +2197,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		activeAnchor = null;
 		lastPersistedAnchor = null;
 		lastUnfinishedStreamText = "";
+		lastAdvancedAnchor = "";
 		uiState = createIdleUiState();
 		emitRemoteBusy(false);
 		const targetCtx = ctx ?? latestCtx;
@@ -2110,6 +2208,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		}
 		unsubFooterSlot?.();
 		unsubFooterSlot = null;
+		unsubChatBridge?.();
+		unsubChatBridge = null;
 		unsubMuxParked?.();
 		unsubMuxParked = null;
 		latestCtx = undefined;
@@ -2156,7 +2256,17 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 		if (!activeAnchor) {
 			const restored = restoreBranchAnchor(ctx);
-			activeAnchor = restored.anchor;
+			const binding = findWebBindingEntry(ctx);
+			activeAnchor =
+				restored.anchor ??
+				(binding
+					? {
+							version: 1,
+							sessionId: binding.sessionId,
+							cid: binding.cid,
+							updatedAt: 0,
+						}
+					: null);
 			lastPersistedAnchor = restored.persisted;
 		}
 
@@ -2273,7 +2383,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		},
 		getActiveCid: (ctx) => {
 			const restored = activeAnchor ?? restoreBranchAnchor(ctx).anchor;
-			return uiState.cid || restored?.cid || "";
+			return uiState.cid || restored?.cid || findWebBindingEntry(ctx)?.cid || "";
 		},
 		readBranchEntries: (ctx) => readBranchEntries(ctx),
 		notify: (ctx, msg, level) => notifyUi(ctx, msg, level),

@@ -484,7 +484,6 @@ export class OpenedSessionsSidebar implements Component {
 		this.#settleWindowMs = opts.settleWindowMs ?? SETTLE_PROGRESS_WINDOW_MS;
 
 		this.refresh();
-		this.#ensureSpinnerTimer();
 		this.#ensureLivePollTimer();
 	}
 
@@ -562,10 +561,17 @@ export class OpenedSessionsSidebar implements Component {
 		}
 	}
 
-	#ensureSpinnerTimer(): void {
-		if (this.#disableTimers || this.#disposed || this.#paused || this.#spinnerTimer) return;
+	#syncSpinnerTimer(): void {
+		if (this.#disableTimers || this.#disposed || this.#paused || !this.#live.some((hb) => hb.busy)) {
+			this.#stopSpinnerTimer();
+			return;
+		}
+		if (this.#spinnerTimer) return;
 		this.#spinnerTimer = setInterval(() => {
-			if (this.#disposed || this.#paused || !this.#live.some((hb) => hb.busy)) return;
+			if (this.#disposed || this.#paused || !this.#live.some((hb) => hb.busy)) {
+				this.#stopSpinnerTimer();
+				return;
+			}
 			this.#spinnerFrame = (this.#spinnerFrame + 1) % SPINNER_FRAMES.length;
 			this.#tui.requestRender();
 		}, 110);
@@ -605,7 +611,6 @@ export class OpenedSessionsSidebar implements Component {
 			this.#stopLivePollTimer();
 			this.#stopProgressTimers();
 		} else {
-			this.#ensureSpinnerTimer();
 			this.#ensureLivePollTimer();
 			this.refresh();
 			this.invalidate();
@@ -640,6 +645,7 @@ export class OpenedSessionsSidebar implements Component {
 		const snap = this.#loadLive();
 		this.#live = snap.live;
 		this.#poolPanes = snap.poolPanes;
+		this.#syncSpinnerTimer();
 		const changed = this.#rebuildItems(prevFile);
 		const anyBusy = this.#items.some((it) => it.isBusy);
 		const settledFromBusy = this.#hadBusyItems && !anyBusy;

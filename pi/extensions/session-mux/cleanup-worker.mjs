@@ -23,7 +23,7 @@ import { promisify } from "node:util";
 import { tryCleanupUntouchedAutoWorktree } from "./worktree-core.mjs";
 
 const execFileAsync = promisify(execFile);
-const SAFE_CID_RE = /^[0-9a-f-]{8,64}$/i;
+const AGY_UUID_CID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TAIL_BYTES = 262_144;
 const MAX_EMPTY_SESSION_BYTES = 65_536;
 const EMPTY_SESSION_SETUP_TYPES = new Set(["model_change", "thinking_level_change"]);
@@ -365,7 +365,7 @@ async function main() {
 
 	if (op === "delete" && exited) {
 		if (sessionFile) {
-			const safeCid = cid && SAFE_CID_RE.test(cid) && !cid.startsWith("-") ? cid : null;
+			const safeCid = cid && AGY_UUID_CID_RE.test(cid) ? cid : null;
 			const shared = safeCid ? isCidShared(sessionFile, safeCid, sessionsRootDir) : false;
 
 			if (existsSync(sessionFile)) {

@@ -152,6 +152,25 @@ function storeCachedClosedPrefix(markdown: string, prefixEnd: number, closedBloc
  * Parse top-level `<details>...</details>` blocks in Markdown while skipping fenced code blocks.
  * When `allowUnclosed` is true (streaming), an unclosed `<details>` running to EOF is included.
  */
+interface ClosedDetailsCandidate {
+	startLine: number;
+	endLine: number;
+	startOffset: number;
+	innerStart: number;
+	closeTagStart: number;
+	endOffset: number;
+	defaultOpen: boolean;
+}
+
+interface OpenDetailsFrame {
+	startLine: number;
+	canBeBlock: boolean;
+	startOffset: number;
+	innerStart: number;
+	defaultOpen: boolean;
+	candidates: ClosedDetailsCandidate[];
+}
+
 export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: boolean }): DetailsBlock[] {
 	if (!markdown || !/<details\b/i.test(markdown)) return [];
 
@@ -163,129 +182,17 @@ export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: bo
 
 	let fenceCode = 0;
 	let fenceLen = 0;
-	let lastClosedResumeOffset = cached ? cached.prefixEnd : 0;
-	let closedCount = blocks.length;
-	let i = 0;
+	let lastTopClosedResumeOffset = cached ? cached.prefixEnd : 0;
+	let topClosedCount = blocks.length;
+	const stack: OpenDetailsFrame[] = [];
 
-	while (i < lines.length) {
-		const line = lines[i];
-		if (!line) {
-			i++;
-			continue;
-		}
-		const trimmedLine = line.text;
-
-		if (fenceCode !== 0) {
-			if (isClosingFenceLine(trimmedLine, fenceCode, fenceLen)) {
-				fenceCode = 0;
-				fenceLen = 0;
-			}
-			i++;
-			continue;
-		}
-
-		const fenceMatch = FENCE_OPEN_RE.exec(trimmedLine);
-		const fenceMarker = fenceMatch?.[1];
-		if (fenceMatch && fenceMarker) {
-			const markerCode = fenceMarker.charCodeAt(0);
-			// Backtick info strings cannot contain backticks in CommonMark
-			if (markerCode !== 96 || !trimmedLine.includes("`", fenceMatch[0].length)) {
-				fenceCode = markerCode;
-				fenceLen = fenceMarker.length;
-				i++;
-				continue;
-			}
-		}
-
-		const openMatch = DETAILS_OPEN_LINE_RE.exec(trimmedLine);
-		const openTag = openMatch?.[1];
-		if (!openMatch || !openTag) {
-			i++;
-			continue;
-		}
-
-		const startOffset = line.start;
-		const defaultOpen = hasOpenAttribute(openTag);
-		const innerStart = line.start + openMatch[0].length;
-
-		let depth = 0;
-		let innerFenceCode = 0;
-		let innerFenceLen = 0;
-		let closeTagStart = -1;
-		let endOffset = -1;
-		let scanIdx = i;
-
-		outer: while (scanIdx < lines.length) {
-			const scanLine = lines[scanIdx];
-			if (!scanLine) {
-				scanIdx++;
-				continue;
-			}
-			const scanText = scanLine.text;
-
-			if (scanIdx > i) {
-				if (innerFenceCode !== 0) {
-					if (isClosingFenceLine(scanText, innerFenceCode, innerFenceLen)) {
-						innerFenceCode = 0;
-						innerFenceLen = 0;
-					}
-					scanIdx++;
-					continue;
-				}
-				const innerFence = FENCE_OPEN_RE.exec(scanText);
-				const innerMarker = innerFence?.[1];
-				if (innerFence && innerMarker) {
-					const markerCode = innerMarker.charCodeAt(0);
-					if (markerCode !== 96 || !scanText.includes("`", innerFence[0].length)) {
-						innerFenceCode = markerCode;
-						innerFenceLen = innerMarker.length;
-						scanIdx++;
-						continue;
-					}
-				}
-			}
-
-			DETAILS_TAG_RE.lastIndex = 0;
-			while (true) {
-				const tagMatch = DETAILS_TAG_RE.exec(scanText);
-				if (tagMatch === null) break;
-				const isClose = tagMatch[1] === "/";
-				if (isClose) {
-					depth--;
-					if (depth === 0) {
-						closeTagStart = scanLine.start + tagMatch.index;
-						endOffset = closeTagStart + tagMatch[0].length;
-						break outer;
-					}
-				} else {
-					depth++;
-				}
-			}
-			scanIdx++;
-		}
-
-		if (endOffset === -1) {
-			if (!allowUnclosed) {
-				i++;
-				continue;
-			}
-			const inner = markdown.slice(innerStart);
-			const { summary, body } = parseDetailsInner(inner);
-			const blockIndex = blocks.length;
-			const key = fnv1aHash(`${startOffset}\0${blockIndex}\0${summary}`);
-			blocks.push({
-				key,
-				index: blockIndex,
-				startOffset,
-				endOffset: markdown.length,
-				summary,
-				body,
-				defaultOpen,
-				unclosed: true,
-			});
-			break;
-		}
-
+	const pushClosedBlock = (
+		startOffset: number,
+		innerStart: number,
+		closeTagStart: number,
+		endOffset: number,
+		defaultOpen: boolean,
+	): void => {
 		const inner = markdown.slice(innerStart, closeTagStart);
 		const { summary, body } = parseDetailsInner(inner);
 		const blockIndex = blocks.length;
@@ -300,15 +207,123 @@ export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: bo
 			defaultOpen,
 			unclosed: false,
 		});
-		closedCount = blocks.length;
-		const nextLine = lines[scanIdx + 1];
-		lastClosedResumeOffset = nextLine ? nextLine.start : markdown.length;
+	};
 
-		i = scanIdx + 1;
+	for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+		const line = lines[lineIdx];
+		if (!line) continue;
+		const trimmedLine = line.text;
+
+		if (fenceCode !== 0) {
+			if (isClosingFenceLine(trimmedLine, fenceCode, fenceLen)) {
+				fenceCode = 0;
+				fenceLen = 0;
+			}
+			continue;
+		}
+
+		const fenceMatch = FENCE_OPEN_RE.exec(trimmedLine);
+		const fenceMarker = fenceMatch?.[1];
+		if (fenceMatch && fenceMarker) {
+			const markerCode = fenceMarker.charCodeAt(0);
+			// Backtick info strings cannot contain backticks in CommonMark
+			if (markerCode !== 96 || !trimmedLine.includes("`", fenceMatch[0].length)) {
+				fenceCode = markerCode;
+				fenceLen = fenceMarker.length;
+				continue;
+			}
+		}
+
+		const openMatch = DETAILS_OPEN_LINE_RE.exec(trimmedLine);
+		const openTag = openMatch?.[1];
+		if (stack.length === 0 && (!openMatch || !openTag)) {
+			continue;
+		}
+
+		const leadTagIndex = openMatch && openTag ? openMatch[0].length - openTag.length : -1;
+		DETAILS_TAG_RE.lastIndex = 0;
+		while (true) {
+			const tagMatch = DETAILS_TAG_RE.exec(trimmedLine);
+			if (tagMatch === null) break;
+			const isClose = tagMatch[1] === "/";
+			if (!isClose) {
+				const isLead = tagMatch.index === leadTagIndex && openMatch !== null && openTag !== undefined;
+				if (stack.length === 0 && !isLead) {
+					continue;
+				}
+				stack.push({
+					startLine: lineIdx,
+					canBeBlock: isLead,
+					startOffset: line.start + tagMatch.index,
+					innerStart: isLead ? line.start + openMatch[0].length : line.start + tagMatch.index + tagMatch[0].length,
+					defaultOpen: hasOpenAttribute(tagMatch[0]),
+					candidates: [],
+				});
+				continue;
+			}
+
+			const frame = stack.pop();
+			if (!frame) continue;
+			const closeTagStart = line.start + tagMatch.index;
+			const endOffset = closeTagStart + tagMatch[0].length;
+
+			if (stack.length === 0) {
+				pushClosedBlock(frame.startOffset, frame.innerStart, closeTagStart, endOffset, frame.defaultOpen);
+				topClosedCount = blocks.length;
+				const nextLine = lines[lineIdx + 1];
+				lastTopClosedResumeOffset = nextLine ? nextLine.start : markdown.length;
+				break;
+			}
+
+			const parent = stack[stack.length - 1];
+			if (!parent) continue;
+			if (frame.canBeBlock) {
+				parent.candidates.push({
+					startLine: frame.startLine,
+					endLine: lineIdx,
+					startOffset: frame.startOffset,
+					innerStart: frame.innerStart,
+					closeTagStart,
+					endOffset,
+					defaultOpen: frame.defaultOpen,
+				});
+			} else if (frame.candidates.length > 0) {
+				parent.candidates.push(...frame.candidates);
+			}
+		}
 	}
 
-	if (closedCount > 0 && lastClosedResumeOffset > (cached?.prefixEnd ?? 0)) {
-		storeCachedClosedPrefix(markdown, lastClosedResumeOffset, blocks.slice(0, closedCount));
+	if (stack.length > 0) {
+		const outer = stack[0];
+		if (allowUnclosed && outer) {
+			const inner = markdown.slice(outer.innerStart);
+			const { summary, body } = parseDetailsInner(inner);
+			const blockIndex = blocks.length;
+			const key = fnv1aHash(`${outer.startOffset}\0${blockIndex}\0${summary}`);
+			blocks.push({
+				key,
+				index: blockIndex,
+				startOffset: outer.startOffset,
+				endOffset: markdown.length,
+				summary,
+				body,
+				defaultOpen: outer.defaultOpen,
+				unclosed: true,
+			});
+		} else {
+			let lastEmittedEndLine = -1;
+			for (const frame of stack) {
+				for (const cand of frame.candidates) {
+					if (cand.startLine <= lastEmittedEndLine) continue;
+					pushClosedBlock(cand.startOffset, cand.innerStart, cand.closeTagStart, cand.endOffset, cand.defaultOpen);
+					lastEmittedEndLine = cand.endLine;
+				}
+			}
+		}
+	}
+
+	if (topClosedCount > 0 && lastTopClosedResumeOffset > (cached?.prefixEnd ?? 0)) {
+		storeCachedClosedPrefix(markdown, lastTopClosedResumeOffset, blocks.slice(0, topClosedCount));
 	}
 
 	return blocks;

@@ -11,7 +11,7 @@ import { readPiAgyConfig, updatePiAgySection } from "../../_shared/config.ts";
 import { clearFooterSlots, getFooterSlots, getFooterSnapshot, resetFooterSnapshot } from "../../_shared/footer.ts";
 import { RightDock } from "../../_shared/right-dock.ts";
 import { parseAcpAnchor, resolveCidFromBranch, resolveCidTurn1Fallback } from "../cid.ts";
-import marginOverview from "../index.ts";
+import marginOverview, { createTmuxParkedPoller } from "../index.ts";
 import { createPanelTheme, paintLine } from "../palette.ts";
 import { execAgyUsage, formatQuotaReset, isActiveQuotaGroup, parseAgyUsageJson } from "../quota.ts";
 import { MarginOverviewComponent } from "../render.ts";
@@ -1868,8 +1868,10 @@ test("Margin overview does not call Pi runtime action methods during extension l
 		resetFooterSnapshot();
 		resetAcpBridgeState();
 	});
+});
 
-	test("suppresses context meter on gemini-web and restores immediately on normal provider", () => {
+test("suppresses context meter on gemini-web and restores immediately on normal provider", () => {
+	withHermeticEnv(() => {
 		clearFooterSlots();
 		resetFooterSnapshot();
 		resetAcpBridgeState();
@@ -2712,4 +2714,54 @@ test("cross-session Margin sync persists sidebarHidden, unfocuses dock, boots hi
 			c?.shutdown();
 		}
 	});
+});
+
+test("createTmuxParkedPoller coalesces concurrent tmux checks and ignores stale responses after setParked or dispose", async () => {
+	const resolvers = [];
+	const transitions = [];
+	let env = { TMUX: "/tmp/tmux-1/default,1,0", TMUX_PANE: "%5", PI_MUX_TMUX_SOCKET: "sock-a" };
+
+	const poller = createTmuxParkedPoller({
+		getEnv: () => env,
+		execTmux: () =>
+			new Promise((resolve) => {
+				resolvers.push(resolve);
+			}),
+		onParkedChange: (parked) => {
+			transitions.push(parked);
+		},
+	});
+
+	poller.check();
+	poller.check();
+	poller.check();
+	assert.equal(resolvers.length, 1);
+
+	resolvers.shift()({ stdout: "_pi-mux\n" });
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(poller.isParked(), true);
+	assert.deepEqual(transitions, [true]);
+	assert.equal(resolvers.length, 1);
+
+	poller.setParked(false);
+	assert.equal(poller.isParked(), false);
+	assert.deepEqual(transitions, [true, false]);
+
+	resolvers.shift()({ stdout: "_pi-mux\n" });
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(poller.isParked(), false);
+	assert.deepEqual(transitions, [true, false]);
+
+	poller.check();
+	assert.equal(resolvers.length, 1);
+	poller.dispose();
+	resolvers.shift()({ stdout: "_pi-mux\n" });
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(poller.isParked(), false);
+
+	poller.reset();
+	poller.setParked(true);
+	env = {};
+	poller.check();
+	assert.equal(poller.isParked(), false);
 });
