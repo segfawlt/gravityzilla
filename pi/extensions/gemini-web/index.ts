@@ -5,7 +5,6 @@ import { registerFooterSlot } from "../_shared/footer.ts";
 import { registerGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import { getActiveTui } from "../_shared/right-dock.ts";
 import { createTasksStreamHandler } from "./adapter.ts";
-import { registerGwCommand } from "./commands.ts";
 import {
 	configFingerprint,
 	DEFAULT_SERVER_URL,
@@ -66,18 +65,36 @@ import {
 	resolveBackendRequest,
 } from "./status.ts";
 import type { RequestMetaInfo, StreamStatusComment } from "./stream.ts";
-import {
-	advanceBindingAfterPiTurn,
-	createGeminiWebChatBridge,
-	WEB_CHAT_BINDING_CUSTOM_TYPE,
-	type WebChatBindingEntry,
-} from "./web-chats.ts";
+import type { WebChatBindingEntry } from "./web-chats.ts";
 
+const WEB_CHAT_BINDING_CUSTOM_TYPE = "gemini-web:web-binding";
 const STATUS_KEY = "gemini-web";
 const WIDGET_KEY = "gemini-web-status";
 const RUN_ANCHOR_CUSTOM_TYPE = "gemini-web:run";
 const RECOVERY_WARNING_CUSTOM_TYPE = "gemini-web:recovery-warning";
 const STATUS_POLL_MS = 4_000;
+
+let commandsModulePromise: Promise<typeof import("./commands.ts")> | null = null;
+const loadCommandsModule = (): Promise<typeof import("./commands.ts")> => {
+	if (!commandsModulePromise) {
+		commandsModulePromise = import("./commands.ts").catch((err) => {
+			commandsModulePromise = null;
+			throw err;
+		});
+	}
+	return commandsModulePromise;
+};
+
+let webChatsModulePromise: Promise<typeof import("./web-chats.ts")> | null = null;
+const loadWebChatsModule = (): Promise<typeof import("./web-chats.ts")> => {
+	if (!webChatsModulePromise) {
+		webChatsModulePromise = import("./web-chats.ts").catch((err) => {
+			webChatsModulePromise = null;
+			throw err;
+		});
+	}
+	return webChatsModulePromise;
+};
 const PARKED_STATUS_POLL_MS = 15_000;
 const FIRST_POLL_DELAY_MS = 1_500;
 const MAX_POLL_BACKOFF_MS = 30_000;
@@ -1728,12 +1745,17 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			if (disposed) return;
 			if (outcome === "done" && (!nextAnchor || nextAnchor !== lastAdvancedAnchor)) {
 				lastAdvancedAnchor = nextAnchor || lastAdvancedAnchor;
-				try {
-					advanceBindingAfterPiTurn(getAgentDir(), sessionId, {
-						latestRid: uiState.latestRid,
-						latestRcid: uiState.latestRcid,
-					});
-				} catch {}
+				void loadWebChatsModule()
+					.then(({ advanceBindingAfterPiTurn }) => {
+						if (disposed) return;
+						try {
+							advanceBindingAfterPiTurn(getAgentDir(), sessionId, {
+								latestRid: uiState.latestRid,
+								latestRcid: uiState.latestRcid,
+							});
+						} catch {}
+					})
+					.catch(() => {});
 			}
 			uiState = {
 				...uiState,
@@ -1903,15 +1925,35 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		return Boolean(config.serverUrl.trim() || process.env.GEMINI_SERVER_URL?.trim());
 	};
 
+	let resolvedChatBridgePromise: Promise<
+		ReturnType<typeof import("./web-chats.ts").createGeminiWebChatBridge>
+	> | null = null;
+	const getOrCreateChatBridge = () => {
+		if (!resolvedChatBridgePromise) {
+			resolvedChatBridgePromise = loadWebChatsModule()
+				.then(({ createGeminiWebChatBridge }) =>
+					createGeminiWebChatBridge({
+						getAgentDir: () => getAgentDir(),
+						getBaseUrl: () => safeResolveServerUrl(config),
+						getApiKey: () => resolveProviderApiKey(latestCtx),
+						getFingerprint: () => configFingerprint(config, resetNonce),
+					}),
+				)
+				.catch((err) => {
+					resolvedChatBridgePromise = null;
+					throw err;
+				});
+		}
+		return resolvedChatBridgePromise;
+	};
 	const ensureChatBridge = () => {
 		if (unsubChatBridge) return;
-		const bridge = createGeminiWebChatBridge({
-			getAgentDir: () => getAgentDir(),
-			getBaseUrl: () => safeResolveServerUrl(config),
-			getApiKey: () => resolveProviderApiKey(latestCtx),
-			getFingerprint: () => configFingerprint(config, resetNonce),
+		unsubChatBridge = registerGeminiWebChatBridge({
+			listChats: async (opts) => (await getOrCreateChatBridge()).listChats(opts),
+			openOrMaterializeChat: async (opts) => (await getOrCreateChatBridge()).openOrMaterializeChat(opts),
+			onLocalSessionDeleted: async (sessionFile) =>
+				(await getOrCreateChatBridge()).onLocalSessionDeleted(sessionFile),
 		});
-		unsubChatBridge = registerGeminiWebChatBridge(bridge);
 	};
 
 	const syncBranchAnchorAndReconcile = (ctx: ExtensionContext | undefined, reason: "session-start" | "tree") => {
@@ -2368,43 +2410,61 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		},
 	});
 
-	registerGwCommand(pi, {
-		resolveAuth: async (ctx) => {
-			let baseUrl: string;
-			try {
-				baseUrl = resolveServerUrl(config);
-			} catch (err) {
-				return { error: err instanceof Error ? err.message : String(err) };
-			}
-			const apiKey = await resolveProviderApiKey(ctx);
-			activeBaseUrl = baseUrl;
-			activeApiKey = apiKey;
-			return { baseUrl, apiKey };
-		},
-		runStatus: async (ctx) => {
-			await runGeminiWebStatus("", ctx);
-		},
-		getActiveCid: (ctx) => {
-			const restored = activeAnchor ?? restoreBranchAnchor(ctx).anchor;
-			return uiState.cid || restored?.cid || findWebBindingEntry(ctx)?.cid || "";
-		},
-		readBranchEntries: (ctx) => readBranchEntries(ctx),
-		notify: (ctx, msg, level) => notifyUi(ctx, msg, level),
-		onSelectChat: (chat, ctx) => {
-			const cid = chat.cid.trim();
-			if (!cid) return;
-			stopAllPolling();
-			postStreamBaseline = null;
-			lastUnfinishedStreamText = "";
-			uiState = { ...createIdleUiState(), cid, manualWatch: true };
-			persistRunAnchor({
-				version: 1,
-				sessionId: cid,
-				cid,
-				updatedAt: Date.now(),
-			});
-			renderLiveUi(ctx);
-			updateStatus(ctx);
+	pi.registerCommand("gw", {
+		description: "Gemini Web viewer commands (/gw [status | chats | open | save [path]])",
+		handler: async (args, ctx) => {
+			const { registerGwCommand } = await loadCommandsModule();
+			if (disposed) return;
+			const holder: {
+				handler: ((args: string, ctx: Parameters<typeof runGeminiWebStatus>[1]) => Promise<void>) | null;
+			} = { handler: null };
+			registerGwCommand(
+				{
+					registerCommand: (_name, def) => {
+						holder.handler = def.handler as typeof holder.handler;
+					},
+				} as ExtensionAPI,
+				{
+					resolveAuth: async (authCtx) => {
+						let baseUrl: string;
+						try {
+							baseUrl = resolveServerUrl(config);
+						} catch (err) {
+							return { error: err instanceof Error ? err.message : String(err) };
+						}
+						const apiKey = await resolveProviderApiKey(authCtx);
+						activeBaseUrl = baseUrl;
+						activeApiKey = apiKey;
+						return { baseUrl, apiKey };
+					},
+					runStatus: async (statusCtx) => {
+						await runGeminiWebStatus("", statusCtx);
+					},
+					getActiveCid: (cidCtx) => {
+						const restored = activeAnchor ?? restoreBranchAnchor(cidCtx).anchor;
+						return uiState.cid || restored?.cid || findWebBindingEntry(cidCtx)?.cid || "";
+					},
+					readBranchEntries: (branchCtx) => readBranchEntries(branchCtx),
+					notify: (notifyCtx, msg, level) => notifyUi(notifyCtx, msg, level),
+					onSelectChat: (chat, selectCtx) => {
+						const cid = chat.cid.trim();
+						if (!cid) return;
+						stopAllPolling();
+						postStreamBaseline = null;
+						lastUnfinishedStreamText = "";
+						uiState = { ...createIdleUiState(), cid, manualWatch: true };
+						persistRunAnchor({
+							version: 1,
+							sessionId: cid,
+							cid,
+							updatedAt: Date.now(),
+						});
+						renderLiveUi(selectCtx);
+						updateStatus(selectCtx);
+					},
+				},
+			);
+			await holder.handler?.(args, ctx);
 		},
 	});
 

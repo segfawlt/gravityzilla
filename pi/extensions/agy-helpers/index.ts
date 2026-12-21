@@ -303,14 +303,6 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 			if (parsed.kind === "lock") {
 				config = updatePiAgySection(getAgentDir(), "autoMode", { ...cfg.autoMode, lock: true });
 				requestAcpMode(pi, "auto");
-				if (latestBridgeState.connected && latestBridgeState.cid) {
-					pi.sendUserMessage(
-						"/agy mode auto",
-						ctx.isIdle()
-							? { expandPromptTemplates: true }
-							: { deliverAs: "followUp", expandPromptTemplates: true },
-					);
-				}
 				ctx.ui.notify("Antigravity permission mode locked to auto.", "info");
 				return;
 			}
@@ -330,10 +322,6 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 
 			requestAcpMode(pi, parsed.kind);
 			if (latestBridgeState.connected && latestBridgeState.cid) {
-				pi.sendUserMessage(
-					`/agy mode ${parsed.kind}`,
-					ctx.isIdle() ? { expandPromptTemplates: true } : { deliverAs: "followUp", expandPromptTemplates: true },
-				);
 				ctx.ui.notify(`Antigravity permission mode: ${parsed.kind}.`, "info");
 			} else {
 				ctx.ui.notify(`Antigravity permission mode set to ${parsed.kind} (applied on next connect).`, "info");

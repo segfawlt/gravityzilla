@@ -28,7 +28,7 @@ import {
 	type ThinkingLevel,
 	writeVisibilityConfig,
 } from "./helpers.ts";
-import { ModelEffortPicker } from "./picker.ts";
+import type { ModelEffortPicker } from "./picker.ts";
 
 const WATCH_DEBOUNCE_MS = 120;
 const WATCHED_AGENT_FILES = new Set(["pi-agy.json", "model-effort.json", "models.json", "auth.json", "settings.json"]);
@@ -42,6 +42,16 @@ export default function modelEffortExtension(pi: ExtensionAPI) {
 	let pickerOpen = false;
 	let activePicker: ModelEffortPicker | null = null;
 	let closeActivePicker: (() => void) | null = null;
+	let pickerModulePromise: Promise<typeof import("./picker.ts")> | null = null;
+	const loadPickerModule = (): Promise<typeof import("./picker.ts")> => {
+		if (!pickerModulePromise) {
+			pickerModulePromise = import("./picker.ts").catch((err) => {
+				pickerModulePromise = null;
+				throw err;
+			});
+		}
+		return pickerModulePromise;
+	};
 	let latestCtx: ExtensionContext | null = null;
 	let agentWatcher: ReturnType<typeof watch> | null = null;
 	let watchedAgentDir = "";
@@ -309,6 +319,8 @@ export default function modelEffortExtension(pi: ExtensionAPI) {
 
 		pickerOpen = true;
 		try {
+			const { ModelEffortPicker } = await loadPickerModule();
+			if (isShutDown) return;
 			await ctx.ui.custom<void>(
 				(tui, theme, _kb, done) => {
 					closeActivePicker = () => done(undefined);
