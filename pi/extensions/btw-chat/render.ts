@@ -275,6 +275,7 @@ export class BtwSidebarComponent implements Component {
 	#getHandle: () => OverlayHandle | null;
 	#callbacks: BtwSidebarCallbacks;
 	#fullHeight: boolean;
+	#getRows?: () => number;
 	#expandedDetails = new Map<string, boolean>();
 	#detailsHeaderRows = new Map<number, { key: string; defaultOpen: boolean; msg: BtwMessage }>();
 	#mdCache = new WeakMap<BtwMessage, { themeSig: string; text: string; md: Markdown }>();
@@ -289,7 +290,7 @@ export class BtwSidebarComponent implements Component {
 		getTheme: () => Theme | undefined,
 		getHandle: () => OverlayHandle | null,
 		callbacks: BtwSidebarCallbacks,
-		opts?: { fullHeight?: boolean },
+		opts?: { fullHeight?: boolean; getRows?: () => number },
 	) {
 		this.#state = state;
 		this.#tui = tui as SelectableTui;
@@ -297,6 +298,7 @@ export class BtwSidebarComponent implements Component {
 		this.#getHandle = getHandle;
 		this.#callbacks = callbacks;
 		this.#fullHeight = Boolean(opts?.fullHeight);
+		this.#getRows = opts?.getRows;
 	}
 
 	get expandedDetailsCount(): number {
@@ -334,7 +336,7 @@ export class BtwSidebarComponent implements Component {
 	}
 
 	#visibleHeight(): number {
-		const rows = this.#tui?.terminal?.rows ?? 30;
+		const rows = this.#getRows ? this.#getRows() : (this.#tui?.terminal?.rows ?? 30);
 		return this.#fullHeight ? Math.max(10, rows) : Math.max(10, rows - 1);
 	}
 

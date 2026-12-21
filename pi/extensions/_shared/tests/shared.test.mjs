@@ -276,7 +276,7 @@ test("RightDock clears and replaces stale instances across createInteractiveTuiR
 		slot2.dispose();
 		assert.equal(renderer[DOCK_SYM], undefined);
 
-		// 2. Evict an un-disposed stale v2 dock (version !== 3) whose splitRoot is still mounted.
+		// 2. Evict an un-disposed stale v3 dock (version !== 4) whose splitRoot is still mounted.
 		const staleLeft = new Text("STALE_LEFT", 0, 0);
 		const staleRight = new Text("STALE_RIGHT", 0, 0);
 		const staleSplitRoot = new HStack([
@@ -284,13 +284,13 @@ test("RightDock clears and replaces stale instances across createInteractiveTuiR
 			{ component: root, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 			{ component: staleRight, basis: 20, grow: 0, shrink: 1, minSize: 0 },
 		]);
-		const staleDock = { version: 2, splitRoot: staleSplitRoot };
+		const staleDock = { version: 3, splitRoot: staleSplitRoot };
 		renderer[DOCK_SYM] = staleDock;
 		uiProxy.setLayoutRoot(staleSplitRoot);
 
 		const dock3 = getOrCreateRightDock(uiProxy);
 		assert.ok(dock3);
-		assert.equal(dock3.version, 3);
+		assert.equal(dock3.version, 4);
 		assert.notEqual(dock3, staleDock);
 		assert.equal(renderer[DOCK_SYM], dock3);
 
@@ -500,6 +500,7 @@ test("config.ts falls back section-by-section to legacy files and writes 0700/06
 
 test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+K, toggles to Alt+,/Alt+., and migrates legacy configs", () => {
 	const defaults = normalizeKeymapsSection(undefined);
+	assert.equal(defaults.leaderMode, "alt+space");
 	assert.equal(defaults.newSession, "alt+n");
 	assert.equal(defaults.cycleEffort, "alt+m");
 	assert.equal(defaults.nextSession, "alt+j");
@@ -1670,5 +1671,134 @@ test("gemini-web-bridge registers under Symbol.for, validates shape, unregisters
 		assert.equal(isAgyUuidCid(undefined), false);
 	} finally {
 		resetGeminiWebChatBridge();
+	}
+});
+
+test("RightDock v4 renders right tab strip at narrow slice width 32 when terminal columns is 120 and routes clicks", () => {
+	const terminal = {
+		columns: 120,
+		rows: 28,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+	const tui = new TuiAltScreen(terminal, false);
+	const center = new Text("CENTER", 0, 0);
+	tui.setLayoutRoot(center);
+	tui.start();
+
+	try {
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		assert.equal(dock.version, 4);
+
+		const selected = [];
+		const bodyClicks = [];
+		const pane = dock.register({
+			id: "margin-overview",
+			priority: 10,
+			tabLabel: "Overview",
+			tabOrder: 10,
+			isVisible: (cols, rows) => cols >= 80 && rows >= 14,
+			preferredWidth: () => 32,
+			component: {
+				render: (w) => [`BODY_${w}`],
+				invalidate() {},
+				handleMouse: (e) => {
+					bodyClicks.push({ x: e.x, y: e.y });
+					return { handled: true, render: false };
+				},
+			},
+		});
+		const unsubs = [
+			dock.registerTab({
+				id: "margin-overview",
+				label: "Overview",
+				order: 10,
+				onSelect: () => selected.push("overview"),
+			}),
+			dock.registerTab({ id: "btw-chat", label: "/btw", order: 20, onSelect: () => selected.push("btw") }),
+			dock.registerTab({ id: "alt-leader", label: "Keys", order: 30, onSelect: () => selected.push("keys") }),
+		];
+
+		// Even when sidebar slice width is 32 (< 80), header uses viewport cols (120)
+		assert.equal(dock.getHeaderRows("right"), 1);
+		const rightHost = dock.splitRoot.entries?.[2]?.component;
+		assert.ok(rightHost);
+		const rendered = rightHost.render(32);
+		assert.equal(rendered.length, 2);
+		const ansiRe = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
+		const headerPlain = rendered[0].replaceAll(ansiRe, "");
+		assert.match(headerPlain, /\[Overview\] · \/btw · Keys/);
+		assert.equal(rendered[1], "BODY_32");
+
+		// Click "/btw" tab at y=0
+		const btwCol = headerPlain.indexOf("/btw");
+		assert.ok(btwCol >= 2);
+		const tabRes = rightHost.handleMouse({
+			type: "click",
+			button: "left",
+			clickCount: 1,
+			x: btwCol,
+			y: 0,
+			width: 32,
+			height: 28,
+		});
+		assert.deepEqual(tabRes, { handled: true, render: true });
+		assert.deepEqual(selected, ["btw"]);
+
+		// Press/drag/multi-click on tab row stay unhandled
+		assert.equal(
+			rightHost.handleMouse({
+				type: "press",
+				button: "left",
+				clickCount: 1,
+				x: btwCol,
+				y: 0,
+				width: 32,
+				height: 28,
+			}),
+			undefined,
+		);
+		assert.equal(
+			rightHost.handleMouse({
+				type: "click",
+				button: "left",
+				clickCount: 2,
+				x: btwCol,
+				y: 0,
+				width: 32,
+				height: 28,
+			}),
+			undefined,
+		);
+
+		// Body click y=1 is offset to y=0
+		rightHost.handleMouse({
+			type: "click",
+			button: "left",
+			clickCount: 1,
+			x: 4,
+			y: 1,
+			width: 32,
+			height: 28,
+		});
+		assert.deepEqual(bodyClicks, [{ x: 4, y: 0 }]);
+
+		for (const u of unsubs) u();
+		pane.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
 	}
 });
