@@ -171,6 +171,53 @@ interface OpenDetailsFrame {
 	candidates: ClosedDetailsCandidate[];
 }
 
+/**
+ * Replace CommonMark inline backtick code spans on a single line with equal-length spaces so
+ * literal `<details>` / `</details>` mentions inside backticks never perturb tag offsets.
+ */
+function maskInlineCodeSpans(line: string): string {
+	if (!line.includes("`")) return line;
+	const len = line.length;
+	let out = "";
+	let pos = 0;
+	let i = 0;
+	while (i < len) {
+		if (line.charCodeAt(i) !== 96) {
+			i++;
+			continue;
+		}
+		const openStart = i;
+		while (i < len && line.charCodeAt(i) === 96) {
+			i++;
+		}
+		const runLen = i - openStart;
+		let j = i;
+		let closeStart = -1;
+		while (j < len) {
+			const next = line.indexOf("`", j);
+			if (next < 0) break;
+			let k = next;
+			while (k < len && line.charCodeAt(k) === 96) {
+				k++;
+			}
+			if (k - next === runLen) {
+				closeStart = next;
+				break;
+			}
+			j = k;
+		}
+		if (closeStart >= 0) {
+			const spanEnd = closeStart + runLen;
+			out += line.slice(pos, openStart);
+			out += " ".repeat(spanEnd - openStart);
+			pos = spanEnd;
+			i = spanEnd;
+		}
+	}
+	if (pos === 0) return line;
+	return out + line.slice(pos);
+}
+
 export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: boolean }): DetailsBlock[] {
 	if (!markdown || !/<details\b/i.test(markdown)) return [];
 
@@ -234,7 +281,12 @@ export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: bo
 			}
 		}
 
-		const openMatch = DETAILS_OPEN_LINE_RE.exec(trimmedLine);
+		if (!/details/i.test(trimmedLine)) {
+			continue;
+		}
+		const scanLine = maskInlineCodeSpans(trimmedLine);
+
+		const openMatch = DETAILS_OPEN_LINE_RE.exec(scanLine);
 		const openTag = openMatch?.[1];
 		if (stack.length === 0 && (!openMatch || !openTag)) {
 			continue;
@@ -243,7 +295,7 @@ export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: bo
 		const leadTagIndex = openMatch && openTag ? openMatch[0].length - openTag.length : -1;
 		DETAILS_TAG_RE.lastIndex = 0;
 		while (true) {
-			const tagMatch = DETAILS_TAG_RE.exec(trimmedLine);
+			const tagMatch = DETAILS_TAG_RE.exec(scanLine);
 			if (tagMatch === null) break;
 			const isClose = tagMatch[1] === "/";
 			if (!isClose) {
@@ -269,9 +321,12 @@ export function parseDetailsBlocks(markdown: string, opts?: { allowUnclosed?: bo
 
 			if (stack.length === 0) {
 				pushClosedBlock(frame.startOffset, frame.innerStart, closeTagStart, endOffset, frame.defaultOpen);
-				topClosedCount = blocks.length;
+				// Only cache once a newline follows `</details>`; an EOF line may still be mid-inline-code while streaming.
 				const nextLine = lines[lineIdx + 1];
-				lastTopClosedResumeOffset = nextLine ? nextLine.start : markdown.length;
+				if (nextLine) {
+					topClosedCount = blocks.length;
+					lastTopClosedResumeOffset = nextLine.start;
+				}
 				break;
 			}
 

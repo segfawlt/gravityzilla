@@ -289,6 +289,31 @@ test("MarginOverviewComponent renders exact width across sizes, states, and moda
 			assert.ok(plain.indexOf("RES") > plain.indexOf("PLAN"), "RES should render after PLAN");
 		}
 
+		// Paused continuation outcome renders → next step in muted color role
+		store.state.overview = {
+			...makeFakeOverview(),
+			outcome: {
+				kind: "next_step",
+				mark: "→",
+				label: "next step",
+				summary: "awaiting go-ahead to continue testing",
+			},
+		};
+		comp.invalidate();
+		const nextStepLines = comp.render(width);
+		if (rows >= 24) {
+			const resLine = nextStepLines.find((l) => stripAnsi(l).includes("→ next step")) ?? "";
+			assert.match(stripAnsi(resLine), /RES\s+→ next step · awaiting go-ahead/);
+			assert.equal(resLine.includes("181;173;163"), true);
+		}
+		store.state.overview = {
+			...makeFakeOverview(),
+			outcome: { kind: "clear", mark: "✓", label: "clear", summary: "4/4 tests pass" },
+			git: { branch: "main", dirty: true },
+			context: { tokens: 42000, maxTokens: 1000000, pct: 4.2 },
+		};
+		comp.invalidate();
+
 		// Topics modal
 		comp.handleInput("t");
 		lines = comp.render(width);

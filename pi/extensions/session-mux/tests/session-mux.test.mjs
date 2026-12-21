@@ -2880,6 +2880,8 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 				keymaps: {
 					switchSessions: "alt+q",
 					newSession: "alt+o",
+					closeSession: "alt+r",
+					deleteSession: "alt+y",
 					toggleSessionsSidebar: "alt+w",
 					focusSessionsSidebar: "alt+e",
 				},
@@ -2898,10 +2900,14 @@ test("R3/L6: OpenedSessionsSidebar pauses spinner timer when hidden/parked and h
 		});
 		assert.ok(shortcuts.has("alt+q"));
 		assert.ok(shortcuts.has("alt+o"));
+		assert.ok(shortcuts.has("alt+r"));
+		assert.ok(shortcuts.has("alt+y"));
 		assert.ok(shortcuts.has("alt+w"));
 		assert.ok(shortcuts.has("alt+e"));
 		assert.equal(shortcuts.has("alt+s"), false);
 		assert.equal(shortcuts.has("alt+n"), false);
+		assert.equal(shortcuts.has("alt+x"), false);
+		assert.equal(shortcuts.has("alt+d"), false);
 
 		const sidebarNewDirs = [];
 		const sidebar = new OpenedSessionsSidebar({
@@ -5426,7 +5432,7 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 			);
 		};
 		setupBrain(cids.done4, ["done", "done", "done", "done"]);
-		setupBrain(cids.part3, ["done", "done", "done", "pending"], "Should I proceed with step 4?");
+		setupBrain(cids.part3, ["done", "done", "done", "pending"], "Which target should step 4 use?");
 		setupBrain(cids.abort4, ["done", "done", "done", "done"]);
 
 		const makeSession = (name, cid, stopReason = "stop") => {
@@ -7891,6 +7897,8 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 			working: "d4444444-4444-4444-8444-444444444444",
 			unread: "e5555555-5555-4555-8555-555555555555",
 			viewed: "f6666666-6666-4666-8666-666666666666",
+			nextStep: "17777777-7777-4777-8777-777777777777",
+			optOffer: "28888888-8888-4888-8888-888888888888",
 		};
 		const writeBrain = (cid, rows, outcome = null) => {
 			const b = join(appData, "brain", cid);
@@ -8006,6 +8014,30 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 			]);
 		}
 
+		// Paused continuation turn (next_step) with unreadDone -> muted → next step (not green ✓ finished, not ? need input)
+		writeBrain(cids.nextStep, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Run tmux suites" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [],
+				content: "Want me to continue testing the remaining tmux suites?",
+			},
+		]);
+
+		// Completed turn with optional offer (clear) and unreadDone -> green ✓ finished
+		writeBrain(cids.optOffer, [
+			{ step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check bridge" },
+			{
+				step_index: 2,
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				tool_calls: [],
+				content: '**TL;DR** — Bridge connected.\n\n**Next:** If you want, say "fix" to harden auto-reconnect.',
+			},
+		]);
+
 		const makeSess = (name, cid) => {
 			const p = join(root, name);
 			writeFileSync(
@@ -8026,6 +8058,8 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 		const fWork = makeSess("working.jsonl", cids.working);
 		const fUnread = makeSess("unread.jsonl", cids.unread);
 		const fViewed = makeSess("viewed.jsonl", cids.viewed);
+		const fNextStep = makeSess("nextstep.jsonl", cids.nextStep);
+		const fOptOffer = makeSess("optoffer.jsonl", cids.optOffer);
 
 		const cache = new SessionProgressCache();
 		const sidebar = new OpenedSessionsSidebar({
@@ -8093,8 +8127,28 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 						busy: false,
 						label: "Viewed Fix",
 					},
+					{
+						paneId: "%7",
+						sessionFile: fNextStep,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						unreadDone: true,
+						label: "Continue Test",
+					},
+					{
+						paneId: "%8",
+						sessionFile: fOptOffer,
+						cwd: dir,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						unreadDone: true,
+						label: "Bridge Check",
+					},
 				],
-				poolPanes: new Set(["%2", "%3", "%4", "%5", "%6"]),
+				poolPanes: new Set(["%2", "%3", "%4", "%5", "%6", "%7", "%8"]),
 			}),
 			onSwitch: () => {},
 			onClose: async () => ({ ok: true }),
@@ -8113,12 +8167,18 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 		sidebar.refresh();
 		await new Promise((r) => setTimeout(r, 80));
 
-		const plain = sidebar.render(38).map(stripAnsi);
+		const rawLines = sidebar.render(38);
+		const plain = rawLines.map(stripAnsi);
 		const joined = plain.join("\n");
 		const card = (label) => {
 			const i = plain.findIndex((l) => l.includes(label));
 			assert.ok(i >= 0, `missing card ${label}`);
 			return plain.slice(i, i + 2).join("\n");
+		};
+		const cardRaw = (label) => {
+			const i = plain.findIndex((l) => l.includes(label));
+			assert.ok(i >= 0, `missing card ${label}`);
+			return rawLines.slice(i, i + 2).join("\n");
 		};
 
 		assert.match(card("Token Audit"), /\? need input/);
@@ -8131,6 +8191,11 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 		assert.match(card("Sidebar Card"), /3\/4 ⠋/);
 		assert.match(card("Unread Fix"), /✓ finished/);
 		assert.doesNotMatch(card("Viewed Fix"), /finished|Ready|Active session|—/);
+		assert.match(card("Continue Test"), /→ next step/);
+		assert.doesNotMatch(card("Continue Test"), /✓ finished|\? need input/);
+		assert.equal(cardRaw("Continue Test").includes("181;173;163"), true);
+		assert.match(card("Bridge Check"), /✓ finished/);
+		assert.equal(cardRaw("Bridge Check").includes("130;253;109"), true);
 
 		// Ensure forbidden metadata never renders on sidebar cards
 		assert.doesNotMatch(joined, /\bctx\b|%|\[plan\]|Carbon|Neon|Hydrogen|⎇/i);
@@ -9924,6 +9989,366 @@ test("live tmux workspace E2E: multi-session layouts, blank draft handoff, lazy 
 		await killAndWaitTmuxSocket(socket, tmuxTmpDir);
 		if (prevTmuxTmpDir === undefined) delete process.env.TMUX_TMPDIR;
 		else process.env.TMUX_TMPDIR = prevTmuxTmpDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Alt+X and Alt+D global shortcuts close/delete current session with busy/delete confirmation and guards", async () => {
+	await withHermeticEnv(async ({ root }) => {
+		const prevTmux = process.env.TMUX;
+		const prevPane = process.env.TMUX_PANE;
+		delete process.env.TMUX;
+		delete process.env.TMUX_PANE;
+		try {
+			const makeHarness = () => {
+				const commands = new Map();
+				const shortcuts = new Map();
+				const eventListeners = new Map();
+				const sent = [];
+				const fakePi = {
+					on() {},
+					registerCommand(name, opts) {
+						commands.set(name, opts.handler);
+					},
+					registerShortcut(key, opts) {
+						shortcuts.set(key, opts.handler);
+					},
+					sendUserMessage(msg, opts) {
+						sent.push([msg, opts]);
+					},
+					setSessionName() {},
+					events: {
+						on(name, cb) {
+							const list = eventListeners.get(name) ?? [];
+							list.push(cb);
+							eventListeners.set(name, list);
+							return () => {};
+						},
+						emit(name, payload) {
+							for (const cb of eventListeners.get(name) ?? []) cb(payload);
+						},
+					},
+				};
+				sessionMuxExtension(fakePi);
+				return {
+					altX: shortcuts.get("alt+x"),
+					altD: shortcuts.get("alt+d"),
+					sessionsCmd: commands.get("sessions"),
+					sent,
+					emit: fakePi.events.emit,
+				};
+			};
+
+			const makeSessionFile = (name) => {
+				const p = join(root, name);
+				writeFileSync(
+					p,
+					`${JSON.stringify({ type: "session", version: 3, id: name, cwd: root })}\n${JSON.stringify({
+						type: "message",
+						message: { role: "user", content: [{ type: "text", text: "keep me" }] },
+					})}\n`,
+				);
+				return p;
+			};
+
+			const makeCtx = ({ sessionFile, isIdle = true, hasUI = true, confirm, abort, notify, setWorkingVisible }) => {
+				return {
+					mode: "tui",
+					cwd: root,
+					hasUI,
+					isIdle: () => isIdle,
+					abort: abort ?? (() => {}),
+					sessionManager: {
+						getSessionFile: () => sessionFile,
+						getSessionName: () => "demo-session",
+						getBranch: () => [],
+						getHeader: () => ({ cwd: root }),
+					},
+					ui: {
+						theme: { appearance: "dark" },
+						...(confirm ? { confirm } : {}),
+						notify: notify ?? (() => {}),
+						...(setWorkingVisible ? { setWorkingVisible } : {}),
+					},
+				};
+			};
+
+			const makeCmdCtx = (sessionFile) => {
+				let activeFile = sessionFile;
+				return {
+					mode: "tui",
+					cwd: root,
+					hasUI: true,
+					isIdle: () => true,
+					newSession: async () => {
+						activeFile = join(root, "replacement.jsonl");
+						return { cancelled: false };
+					},
+					sessionManager: {
+						getSessionFile: () => activeFile,
+						getSessionName: () => "demo-session",
+						getBranch: () => [],
+						getHeader: () => ({ cwd: root }),
+					},
+					ui: {
+						theme: { appearance: "dark" },
+						notify() {},
+					},
+				};
+			};
+
+			// 1. Idle Alt+X closes immediately without prompting and keeps the session file on disk.
+			{
+				const h = makeHarness();
+				assert.ok(h.altX);
+				assert.ok(h.altD);
+				const file = makeSessionFile("idle-close.jsonl");
+				let confirms = 0;
+				const ctx = makeCtx({
+					sessionFile: file,
+					confirm: async () => {
+						confirms += 1;
+						return true;
+					},
+				});
+				await h.altX(ctx);
+				assert.equal(confirms, 0);
+				assert.deepEqual(h.sent, [["/sessions --apply-pending", { expandPromptTemplates: true }]]);
+				await h.sessionsCmd("--apply-pending", makeCmdCtx(file));
+				assert.equal(existsSync(file), true);
+			}
+
+			// 2a. Busy Alt+X (!ctx.isIdle()) prompts; declining keeps session open and restores working indicator.
+			{
+				const h = makeHarness();
+				const file = makeSessionFile("busy-close.jsonl");
+				const confirms = [];
+				let aborts = 0;
+				let workingShown = 0;
+				const declineCtx = makeCtx({
+					sessionFile: file,
+					isIdle: false,
+					abort: () => {
+						aborts += 1;
+					},
+					setWorkingVisible: (v) => {
+						if (v) workingShown += 1;
+					},
+					confirm: async (title, body) => {
+						confirms.push([title, body]);
+						return false;
+					},
+				});
+				await h.altX(declineCtx);
+				assert.equal(confirms.length, 1);
+				assert.match(confirms[0][0], /Close "demo-session"\?/);
+				assert.equal(aborts, 0);
+				assert.equal(workingShown, 1);
+				assert.equal(h.sent.length, 0);
+
+				// Confirming aborts and closes.
+				const acceptCtx = makeCtx({
+					sessionFile: file,
+					isIdle: false,
+					abort: () => {
+						aborts += 1;
+					},
+					confirm: async () => true,
+				});
+				await h.altX(acceptCtx);
+				assert.equal(aborts, 1);
+				assert.deepEqual(h.sent, [["/sessions --apply-pending", { expandPromptTemplates: true }]]);
+			}
+
+			// 2b. Remote busy (gemini-web:busy) prompts on Alt+X even when ctx.isIdle() is true.
+			{
+				const h = makeHarness();
+				h.emit("gemini-web:busy", { busy: true });
+				const file = makeSessionFile("remote-busy.jsonl");
+				let confirms = 0;
+				let workingShown = 0;
+				await h.altX(
+					makeCtx({
+						sessionFile: file,
+						isIdle: true,
+						setWorkingVisible: (v) => {
+							if (v) workingShown += 1;
+						},
+						confirm: async () => {
+							confirms += 1;
+							return false;
+						},
+					}),
+				);
+				assert.equal(confirms, 1);
+				assert.equal(workingShown, 0);
+				assert.equal(h.sent.length, 0);
+			}
+
+			// 3. Alt+D always prompts even when idle; decline keeps file, confirm deletes it.
+			{
+				const h = makeHarness();
+				const file = makeSessionFile("perm-delete.jsonl");
+				const confirms = [];
+				const declineCtx = makeCtx({
+					sessionFile: file,
+					isIdle: true,
+					confirm: async (title, body) => {
+						confirms.push([title, body]);
+						return false;
+					},
+				});
+				await h.altD(declineCtx);
+				assert.equal(confirms.length, 1);
+				assert.match(confirms[0][0], /Delete "demo-session" permanently\?/);
+				assert.equal(existsSync(file), true);
+				assert.equal(h.sent.length, 0);
+
+				const acceptCtx = makeCtx({
+					sessionFile: file,
+					isIdle: true,
+					confirm: async () => true,
+				});
+				await h.altD(acceptCtx);
+				assert.deepEqual(h.sent, [["/sessions --apply-pending", { expandPromptTemplates: true }]]);
+				await h.sessionsCmd("--apply-pending", makeCmdCtx(file));
+				assert.equal(existsSync(file), false);
+			}
+
+			// 4. Non-interactive context never deletes silently or aborts a busy session.
+			{
+				const h = makeHarness();
+				const file = makeSessionFile("no-ui.jsonl");
+				const notices = [];
+				let aborts = 0;
+				await h.altD(
+					makeCtx({
+						sessionFile: file,
+						hasUI: false,
+						notify: (msg, level) => notices.push([msg, level]),
+					}),
+				);
+				await h.altX(
+					makeCtx({
+						sessionFile: file,
+						isIdle: false,
+						hasUI: true,
+						abort: () => {
+							aborts += 1;
+						},
+						notify: (msg, level) => notices.push([msg, level]),
+					}),
+				);
+				assert.equal(notices.length, 2);
+				assert.equal(notices[0][1], "warning");
+				assert.equal(notices[1][1], "warning");
+				assert.equal(aborts, 0);
+				assert.equal(h.sent.length, 0);
+				assert.equal(existsSync(file), true);
+			}
+
+			// 5. Re-entrancy guard: second Alt+D while confirm is pending invokes confirm only once.
+			{
+				const h = makeHarness();
+				const file = makeSessionFile("reentrant.jsonl");
+				let confirms = 0;
+				let resolveConfirm;
+				const confirmPromise = new Promise((resolve) => {
+					resolveConfirm = resolve;
+				});
+				const ctx = makeCtx({
+					sessionFile: file,
+					isIdle: true,
+					confirm: () => {
+						confirms += 1;
+						return confirmPromise;
+					},
+				});
+				const p1 = h.altD(ctx);
+				const p2 = h.altD(ctx);
+				resolveConfirm(false);
+				await Promise.all([p1, p2]);
+				assert.equal(confirms, 1);
+				assert.equal(existsSync(file), true);
+			}
+		} finally {
+			if (prevTmux === undefined) delete process.env.TMUX;
+			else process.env.TMUX = prevTmux;
+			if (prevPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = prevPane;
+		}
+	});
+});
+
+test("SessionMuxPicker search and rename inputs delete previous word on ctrl+backspace, alt+backspace, and ctrl+w", () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-word-del-"));
+	try {
+		const fCur = join(root, "cur.jsonl");
+		writeFileSync(fCur, `${JSON.stringify({ type: "session", version: 3, id: "cur", cwd: root })}\n`);
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(120, 30),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: [
+					{
+						paneId: "%1",
+						sessionFile: fCur,
+						cwd: root,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "one two three",
+					},
+				],
+				poolPanes: new Set(),
+			}),
+			loadSavedSessions: async () => [],
+			initialSavedSessions: [],
+			onDone: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+
+		// Main search
+		picker.handleInput("/");
+		for (const ch of "alpha beta gamma delta") picker.handleInput(ch);
+		assert.equal(picker.query, "alpha beta gamma delta");
+		picker.handleInput("\x1b[127;5u");
+		assert.equal(picker.query, "alpha beta gamma ");
+		picker.handleInput("\x1b\x7f");
+		assert.equal(picker.query, "alpha beta ");
+		picker.handleInput("\x17");
+		assert.equal(picker.query, "alpha ");
+		// CSI-u ctrl+h (\x1b[104;5u) deletes word while plain Backspace (\x7f) deletes one char
+		for (const ch of "beta gamma") picker.handleInput(ch);
+		picker.handleInput("\x1b[104;5u");
+		assert.equal(picker.query, "alpha beta ");
+		picker.handleInput("\x7f");
+		assert.equal(picker.query, "alpha beta");
+		picker.handleInput("\x1b"); // exit search
+
+		// Rename mode
+		picker.handleInput("r");
+		picker.handleInput("\x1b[127;5u");
+		let rendered = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(rendered, /Rename: one two _/);
+		picker.handleInput("\x1b[104;5u");
+		rendered = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(rendered, /Rename: one _/);
+		picker.handleInput("\x7f");
+		rendered = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(rendered, /Rename: one_/);
+		picker.handleInput("\x1b\x7f");
+		rendered = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(rendered, /Rename: _/);
+		picker.handleInput("\x1b");
+		picker.dispose();
+	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });

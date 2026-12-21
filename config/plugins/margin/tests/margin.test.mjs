@@ -412,12 +412,126 @@ test('outcome: extractTurnExecution + buildHeuristicOutcome classify clear, unve
   assert.equal(failHeur.kind, 'blocked');
   assert.equal(failHeur.label, 'check failed');
 
-  // 5. **Next:**, Decision, and trailing ? -> needs_input (ignoring '?' inside fenced code blocks)
+  // 5. Follow-up classification: continuation -> next_step; optional offer -> clear; choices/Decision/question -> needs_input
   const nextHeur = buildHeuristicOutcome(extractTurnExecution([
     planner(1, [], T0, 'DONE', { content: '**TL;DR** — Ready to switch.\n\n**Next:** say "go" and I\'ll apply the migration.' }),
   ]));
-  assert.equal(nextHeur.kind, 'needs_input');
+  assert.equal(nextHeur.kind, 'next_step');
+  assert.equal(nextHeur.mark, '→');
+  assert.equal(nextHeur.label, 'next step');
   assert.match(nextHeur.items[0], /say "go"/);
+
+  const contQ1 = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: 'Want me to continue testing the remaining suites?' }),
+  ]));
+  assert.equal(contQ1.kind, 'next_step');
+  const contQ2 = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: 'Continue testing?' }),
+  ]));
+  assert.equal(contQ2.kind, 'next_step');
+
+  const optOffer = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: '**TL;DR** — Connected bridge.\n\n**Next:** If you want, say "fix" to harden auto-reconnect.' }),
+  ]));
+  assert.equal(optOffer.kind, 'clear');
+  assert.deepEqual(optOffer.items, []);
+
+  const nextChoiceQ = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: '**TL;DR** — Ready.\n\n**Next:** Which target environment should we migrate?' }),
+  ]));
+  assert.equal(nextChoiceQ.kind, 'needs_input');
+
+  const nextDirectiveChoice = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: '**TL;DR** — Ready.\n\n**Next:** Say "go" for A, or pick B.' }),
+  ]));
+  assert.equal(nextDirectiveChoice.kind, 'needs_input');
+
+  const picksHeur = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: '**TL;DR** — Ready.\n\n**Picks:** 1A · 2A\n**Next:** Say "go" to apply.' }),
+  ]));
+  assert.equal(picksHeur.kind, 'needs_input');
+
+  const unvNextHeur = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [['edit_file', { Path: '"/repo/a.js"' }]], T0),
+    generic(2, T0),
+    planner(3, [], T0, 'DONE', { content: '**TL;DR** — Updated file.\n\n**Next:** say "go" to continue.' }),
+  ]));
+  assert.equal(unvNextHeur.kind, 'caveats');
+  assert.equal(unvNextHeur.label, 'unverified');
+
+  // Review regression checks: unclamped Next, <details> stripping, destructive questions, optional phrasing, Decision log
+  const longOpt = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: '**TL;DR** — Done.\n\n**Next:** Run the follow-up benchmark script later against the staging cluster if you’d like.',
+    }),
+  ]));
+  assert.equal(longOpt.kind, 'clear');
+  assert.deepEqual(longOpt.items, []);
+
+  const letMeKnowOpt = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: '**TL;DR** — Done.\n\n**Next:** Let me know if you want me to also check the legacy route.',
+    }),
+  ]));
+  assert.equal(letMeKnowOpt.kind, 'clear');
+
+  const optWithCaveat = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: '**TL;DR** — Done.\n\n**Not covered:**\n- Skipped mobile viewport\n\n**Next:** If you want, say "fix" to harden reconnect.',
+    }),
+  ]));
+  assert.equal(optWithCaveat.kind, 'caveats');
+  assert.deepEqual(optWithCaveat.items, ['Skipped mobile viewport']);
+
+  const sayAorB = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: '**TL;DR** — Ready.\n\n**Next:** Say "A" or "B".',
+    }),
+  ]));
+  assert.equal(sayAorB.kind, 'needs_input');
+
+  const riskyForcePush = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: 'Should I go ahead and force-push to main?' }),
+  ]));
+  assert.equal(riskyForcePush.kind, 'needs_input');
+
+  const riskyDrop = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: 'Can I proceed with dropping the table?' }),
+  ]));
+  assert.equal(riskyDrop.kind, 'needs_input');
+
+  const qBeforeDetails = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: 'Which branch should we use?\n\n<details>\n<summary>Tech proof</summary>\n\n- **Picks:** 1A\n</details>',
+    }),
+  ]));
+  assert.equal(qBeforeDetails.kind, 'needs_input');
+
+  const detailsOnlyPicks = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: '**TL;DR** — Done cleanly.\n\n<details>\n<summary>Tech proof</summary>\n\n- **Picks:** 1A\n</details>',
+    }),
+  ]));
+  assert.equal(detailsOnlyPicks.kind, 'clear');
+
+  const inlineBacktickDetails = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: 'The `<details>` block now collapses.\n\n**Next:** say "go" to reload.\n\n<details>\n<summary>Tech proof</summary>\n\n- Mentions `</details>` and **Picks:** 1A\n</details>',
+    }),
+  ]));
+  assert.equal(inlineBacktickDetails.kind, 'next_step');
+
+  const crossSpanDetails = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', {
+      content: 'Updated `foo.ts`: <details><summary>Tech</summary> **Picks:** 1A (see `bar`)</details>',
+    }),
+  ]));
+  assert.equal(crossSpanDetails.kind, 'clear');
+
+  const decisionLog = buildHeuristicOutcome(extractTurnExecution([
+    planner(1, [], T0, 'DONE', { content: '## Decision log\n\n**Decision:** We chose SQLite for simplicity.' }),
+  ]));
+  assert.equal(decisionLog.kind, 'clear');
 
   const decHeur = buildHeuristicOutcome(extractTurnExecution([
     planner(1, [], T0, 'DONE', { content: '### Decision — Choose cache backend\n\n| **#** | **option** | **tradeoff** |\n| **A** | SQLite | simple |' }),
@@ -530,6 +644,75 @@ test('outcome: parseOutcomeReply, mergeOutcome guardrails, prompt builder, and s
   assert.equal(cleanMerged.kind, 'clear');
   assert.equal(cleanMerged.source, 'worker');
   assert.equal(cleanMerged.archiveSafe, true);
+
+  // parseOutcomeReply + mergeOutcome guardrails for next_step
+  const nextParsed = parseOutcomeReply([
+    'STATUS: next_step',
+    'LABEL: next step',
+    'SUMMARY: paused at checkpoint; waiting go-ahead',
+  ].join('\n'));
+  assert.equal(nextParsed.ok, true);
+  assert.equal(nextParsed.kind, 'next_step');
+  assert.equal(nextParsed.label, 'next step');
+
+  const workerNext = {
+    userStep: 0,
+    finalStep: 3,
+    kind: 'next_step',
+    label: 'next step',
+    summary: 'Waiting to continue testing.',
+    items: [],
+  };
+  const nextMerged = mergeOutcome({
+    heuristic: { ...baseHeur, kind: 'next_step', mark: '→', label: 'next step' },
+    stored: workerNext,
+    userStep: 0,
+    finalStep: 3,
+    exec: { verifyState: 'passed', evidence: '1 file edited · checks passed', askedQuestion: false, unresolvedErrors: false, finalReply: 'Continue testing?' },
+  });
+  assert.equal(nextMerged.kind, 'next_step');
+  assert.equal(nextMerged.mark, '→');
+  assert.equal(nextMerged.archiveSafe, false);
+
+  const nextGuardUnv = mergeOutcome({
+    heuristic: { ...baseHeur, kind: 'caveats', label: 'unverified' },
+    stored: workerNext,
+    userStep: 0,
+    finalStep: 3,
+    exec: { verifyState: 'unverified', evidence: '1 file edited · no check run', askedQuestion: false, unresolvedErrors: false },
+  });
+  assert.equal(nextGuardUnv.kind, 'caveats');
+  assert.equal(nextGuardUnv.label, 'unverified');
+
+  const nextGuardFail = mergeOutcome({
+    heuristic: { ...baseHeur, kind: 'blocked', label: 'check failed' },
+    stored: workerNext,
+    userStep: 0,
+    finalStep: 3,
+    exec: { verifyState: 'failed', evidence: '1 file edited · check failed', askedQuestion: false, unresolvedErrors: true },
+  });
+  assert.equal(nextGuardFail.kind, 'blocked');
+  assert.equal(nextGuardFail.label, 'check failed');
+
+  const nextGuardDecision = mergeOutcome({
+    heuristic: { ...baseHeur, kind: 'needs_input', label: 'needs input' },
+    stored: workerNext,
+    userStep: 0,
+    finalStep: 3,
+    exec: { verifyState: 'none', evidence: '', askedQuestion: false, unresolvedErrors: false, finalReply: '**Picks:** 1A\n**Next:** say "go".' },
+  });
+  assert.equal(nextGuardDecision.kind, 'needs_input');
+  assert.equal(nextGuardDecision.label, 'needs input');
+
+  const nextGuardAsk = mergeOutcome({
+    heuristic: { ...baseHeur, kind: 'needs_input', label: 'needs input' },
+    stored: workerNext,
+    userStep: 0,
+    finalStep: 3,
+    exec: { verifyState: 'none', evidence: '', askedQuestion: true, unresolvedErrors: false },
+  });
+  assert.equal(nextGuardAsk.kind, 'needs_input');
+  assert.equal(nextGuardAsk.label, 'needs input');
 
   // Running state expires after 60s
   assert.equal(isOutcomeRunning({ running: true, startedAtMs: at(T0) }, at(T0) + 10_000), true);

@@ -16,9 +16,150 @@ import {
 	unquote,
 } from "./transcript.mjs";
 
-const OUTCOME_KINDS = ["clear", "needs_input", "caveats", "blocked"];
-const OUTCOME_MARKS = { clear: "✓", needs_input: "?", caveats: "!", blocked: "✗" };
-const OUTCOME_LABELS = { clear: "clear", needs_input: "needs input", caveats: "caveats", blocked: "blocked" };
+const OUTCOME_KINDS = ["clear", "next_step", "needs_input", "caveats", "blocked"];
+const OUTCOME_MARKS = { clear: "✓", next_step: "→", needs_input: "?", caveats: "!", blocked: "✗" };
+const OUTCOME_LABELS = {
+	clear: "clear",
+	next_step: "next step",
+	needs_input: "needs input",
+	caveats: "caveats",
+	blocked: "blocked",
+};
+
+const CONTINUE_QUESTION_RE =
+	/^(?:(?:(?:want|would\s+you\s+like)\s+me\s+to|shall\s+(?:i|we)|should\s+(?:i|we)|ready\s+(?:to|for\s+me\s+to)|can\s+(?:i|we))\s+(?:continue|keep\s+(?:going|testing|running)|proceed(?:\s+with|\s+to)?|move\s+on(?:\s+to)?|go\s+ahead(?:\s+and|\s+with)?|resume|run\s+the\s+(?:next|remaining|rest)|finish\s+the\s+(?:remaining|rest))|(?:continue|proceed|keep\s+going|keep\s+testing|move\s+on|resume))\b/i;
+const RISKY_QUESTION_RE =
+	/\b(?:delete|deleting|drop|dropping|rm|force[- ]push|deploy|deploying|publish|publishing|reset|resetting|overwrite|overwriting|wipe|wiping|destroy|destroying|revoke|revoking|uninstall|purge|truncate)\b/i;
+const DIRECTIVE_CHOICE_RE =
+	/^(?:pick|choose|select|specify|provide|share|paste|send\s+(?:me\s+)?(?:the|your|a)|tell\s+me|let\s+me\s+know|clarify|confirm\s+whether)\b|\b(?:pick|choose|select)\s+(?:between|one|an?\s+option)\b|\bwhich\s+\S+\s+(?:to|you|should)\b|\bor\s+(?:send|pick|choose|say|tell|specify|reply\s+with|")/i;
+const OPTIONAL_CHOICE_RE = /\b(?:pick|choose|select)\b|\bor\s+(?:send|pick|choose|say|tell|specify|reply\s+with|")/i;
+const OPTIONAL_OFFER_RE =
+	/\b(?:if\s+you(?:['’]d|\s+would)?\s+(?:also\s+)?(?:want|like|need)|if\s+needed|optionally|^optional\b)/i;
+
+function stripMarkdown(s) {
+	return String(s ?? "")
+		.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/\*\*([^*]+)\*\*/g, "$1")
+		.replace(/__([^_]+)__/g, "$1")
+		.replace(/\*([^*]+)\*/g, "$1")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function maskInlineCodeLine(line) {
+	if (!line.includes("`") || !/details/i.test(line)) return line;
+	let out = "";
+	let pos = 0;
+	let i = 0;
+	while (i < line.length) {
+		if (line.charCodeAt(i) !== 96) {
+			i++;
+			continue;
+		}
+		const openStart = i;
+		while (i < line.length && line.charCodeAt(i) === 96) i++;
+		const runLen = i - openStart;
+		let j = i;
+		let closeStart = -1;
+		while (j < line.length) {
+			const next = line.indexOf("`", j);
+			if (next < 0) break;
+			let k = next;
+			while (k < line.length && line.charCodeAt(k) === 96) k++;
+			if (k - next === runLen) {
+				closeStart = next;
+				break;
+			}
+			j = k;
+		}
+		if (closeStart >= 0) {
+			const spanEnd = closeStart + runLen;
+			out += `${line.slice(pos, openStart)}${" ".repeat(spanEnd - openStart)}`;
+			pos = spanEnd;
+			i = spanEnd;
+		}
+	}
+	return pos === 0 ? line : out + line.slice(pos);
+}
+
+function stripCodeAndDetails(text) {
+	const noFences = String(text ?? "").replace(/```[\s\S]*?```/g, "\n");
+	if (!/<details\b/i.test(noFences)) return noFences;
+	const masked = noFences.split("\n").map(maskInlineCodeLine).join("\n");
+	const ranges = [];
+	const re = /<details\b[\s\S]*?<\/details>/gi;
+	while (true) {
+		const m = re.exec(masked);
+		if (m === null) break;
+		ranges.push([m.index, m.index + m[0].length]);
+	}
+	if (!ranges.length) return noFences;
+	let out = "";
+	let cursor = 0;
+	for (const [start, end] of ranges) {
+		out += `${noFences.slice(cursor, start)}\n`;
+		cursor = end;
+	}
+	return out + noFences.slice(cursor);
+}
+
+function hasDecisionBlock(prose) {
+	return (
+		/(?:^|\n)#{1,4}\s*Decision(?:\s+\d+\b|\s*[—–-])/i.test(prose) ||
+		/(?:^|\n)\*\*Decision(?:\s+\d+\b|\s*[—–-])/i.test(prose) ||
+		/\|\s*\*\*#\*\*\s*\|\s*\*\*option\*\*\s*\|/i.test(prose) ||
+		/(?:^|\n)\s*\*\*Picks:\*\*/i.test(prose)
+	);
+}
+
+function isContinueQuestion(q) {
+	const cleanQ = q.replace(/^\s*next:\s*/i, "").trim();
+	return (
+		!/^(?:which|what|where|who|when|why|how)\b/i.test(cleanQ) &&
+		!/\bor\b/i.test(cleanQ) &&
+		!RISKY_QUESTION_RE.test(cleanQ) &&
+		CONTINUE_QUESTION_RE.test(cleanQ)
+	);
+}
+
+function extractRawNextLine(prose) {
+	const m = /^\s*\*\*Next:\*\*\s*(.+)$/im.exec(prose);
+	return m?.[1] ? stripMarkdown(m[1]) : "";
+}
+
+function extractLastQuestionLine(prose) {
+	const lines = prose
+		.split("\n")
+		.map((l) => l.trim())
+		.filter((l) => l && !/^[-*_]{3,}$/.test(l));
+	if (!lines.length) return "";
+	const last = stripMarkdown(lines[lines.length - 1]);
+	return /\?["'”’)]*$/.test(last) ? last : "";
+}
+
+function classifyFollowUpKind({
+	prose = "",
+	nextLine = "",
+	lastQuestionLine = "",
+	askedQuestion = false,
+	hasIncompleteSteps = false,
+} = {}) {
+	if (askedQuestion || hasDecisionBlock(prose)) return "needs_input";
+	if (!nextLine && !lastQuestionLine) return "";
+
+	const nextIsQuestion = /\?["'”’)]*$/.test(nextLine);
+	const questions = [];
+	if (nextIsQuestion) questions.push(nextLine);
+	if (lastQuestionLine && lastQuestionLine !== nextLine) questions.push(lastQuestionLine);
+	if (questions.length > 0) {
+		return questions.every(isContinueQuestion) ? "next_step" : "needs_input";
+	}
+
+	if (!hasIncompleteSteps && OPTIONAL_OFFER_RE.test(nextLine) && !OPTIONAL_CHOICE_RE.test(nextLine)) return "";
+	if (DIRECTIVE_CHOICE_RE.test(nextLine)) return "needs_input";
+	return "next_step";
+}
 
 function readJsonSafe(filePath) {
 	try {
@@ -163,7 +304,7 @@ export function readOutcomeState(filePath) {
 	};
 }
 
-export function buildHeuristicOutcome(turnRows, { take = null } = {}) {
+export function buildHeuristicOutcome(turnRows, { take = null, steps = null } = {}) {
 	const rows = Array.isArray(turnRows) ? turnRows : [];
 	const lastReplyRow =
 		[...rows]
@@ -226,13 +367,27 @@ export function buildHeuristicOutcome(turnRows, { take = null } = {}) {
 				: passedAfterEdit
 					? "passed"
 					: "unverified";
-	const prose = finalReply.replace(/```[\s\S]*?```/g, "\n");
+	const effectiveSteps = Array.isArray(steps) ? steps : extractNativeSteps(rows);
+	const hasIncompleteSteps = effectiveSteps.some((s) => s.status === "in_progress" || s.status === "pending");
+	const prose = stripCodeAndDetails(finalReply);
+	const nextLine = extractRawNextLine(prose);
+	const lastQuestionLine = extractLastQuestionLine(prose);
+	const hasDecision = hasDecisionBlock(prose);
+	const followUpKind = classifyFollowUpKind({
+		prose,
+		nextLine,
+		lastQuestionLine,
+		askedQuestion,
+		hasIncompleteSteps,
+	});
+	const hasFollowUpPause = followUpKind === "next_step";
 	let kind = "clear";
 	if (verifyState === "failed" || (unresolvedErrors && /\b(blocked|cannot proceed|permission denied)\b/i.test(prose)))
 		kind = "blocked";
-	else if (askedQuestion || /^\s*\*\*Next:\*\*/im.test(prose) || /\?["'”’)]*$/.test(prose.trim()))
-		kind = "needs_input";
-	else if (verifyState === "unverified" || unresolvedErrors || /\*\*Not covered:\*\*/i.test(prose)) kind = "caveats";
+	else if (followUpKind === "needs_input") kind = "needs_input";
+	else if (verifyState === "unverified") kind = "caveats";
+	else if (hasFollowUpPause) kind = "next_step";
+	else if (unresolvedErrors || /\*\*Not covered:\*\*/i.test(prose)) kind = "caveats";
 	else if (take?.stance === "against" && editedFiles.length === 0) kind = "needs_input";
 
 	return {
@@ -250,6 +405,10 @@ export function buildHeuristicOutcome(turnRows, { take = null } = {}) {
 		evidence: editedFiles.length ? `${editedFiles.length} file${editedFiles.length === 1 ? "" : "s"} edited` : "",
 		editedCount: editedFiles.length,
 		verifyState,
+		askedQuestion,
+		hasDecision,
+		hasFollowUpPause,
+		unresolvedErrors,
 		source: "heuristic",
 		running: false,
 		failed: false,
@@ -317,29 +476,60 @@ export function readDiagnostics(cid, home = homedir()) {
 	}
 }
 
-export function resolveTurnOutcome(turnRows, { userStep = -1, storedOutcome = null, take = null } = {}) {
-	const heuristic = buildHeuristicOutcome(turnRows, { take });
+export function resolveTurnOutcome(turnRows, { userStep = -1, storedOutcome = null, take = null, steps = null } = {}) {
+	const heuristic = buildHeuristicOutcome(turnRows, { take, steps });
 	const same = Boolean(
 		storedOutcome?.kind &&
 			storedOutcome.finalStep === heuristic.finalStep &&
 			(userStep >= 0 ? storedOutcome.userStep === userStep : heuristic.finalStep >= 0),
 	);
-	return same
-		? {
-				...heuristic,
-				kind: storedOutcome.kind,
-				mark: OUTCOME_MARKS[storedOutcome.kind] || heuristic.mark,
-				label: storedOutcome.label || OUTCOME_LABELS[storedOutcome.kind],
-				summary: storedOutcome.summary || heuristic.summary,
-				items: storedOutcome.items,
-				source: "worker",
-			}
-		: heuristic;
+	const rawKind = same ? storedOutcome.kind : heuristic.kind;
+	let kind = rawKind;
+	let label = same ? storedOutcome.label || OUTCOME_LABELS[kind] : heuristic.label;
+	const summary = same ? storedOutcome.summary || heuristic.summary : heuristic.summary;
+	const items = same ? storedOutcome.items : heuristic.items;
+	const source = same ? "worker" : "heuristic";
+
+	if (heuristic.verifyState === "failed" && (kind === "clear" || kind === "caveats" || kind === "next_step")) {
+		kind = "blocked";
+		label = "check failed";
+	} else if (heuristic.verifyState === "unverified" && (kind === "clear" || kind === "next_step")) {
+		kind = "caveats";
+		label = "unverified";
+	} else if ((heuristic.askedQuestion || heuristic.hasDecision) && (kind === "clear" || kind === "next_step")) {
+		kind = "needs_input";
+		label = "needs input";
+	}
+
+	const hasFollowUpPause = rawKind === "next_step" || (!same && heuristic.hasFollowUpPause);
+
+	return {
+		...heuristic,
+		kind,
+		mark: OUTCOME_MARKS[kind] || heuristic.mark,
+		label,
+		summary,
+		items,
+		source,
+		hasFollowUpPause,
+		archiveSafe:
+			kind === "clear" &&
+			heuristic.verifyState !== "failed" &&
+			heuristic.verifyState !== "unverified" &&
+			!heuristic.unresolvedErrors,
+	};
 }
 
 export function finalizeTurnSteps(steps, { turnDone = false, outcome = null } = {}) {
 	const list = Array.isArray(steps) ? steps : [];
-	if (!turnDone || !list.length || outcome?.kind === "needs_input" || outcome?.kind === "blocked") {
+	if (
+		!turnDone ||
+		!list.length ||
+		outcome?.kind === "needs_input" ||
+		outcome?.kind === "next_step" ||
+		outcome?.kind === "blocked" ||
+		outcome?.hasFollowUpPause
+	) {
 		return list;
 	}
 	return list.map((s) => (s.status === "skipped" || s.status === "failed" ? s : { ...s, status: "completed" }));
@@ -373,6 +563,7 @@ export function buildOverview(brain, now = Date.now()) {
 			userStep: facts.userStep,
 			storedOutcome: readOutcomeState(outcomePath(brain)),
 			take: fresh?.take ? enrichTake(fresh.take) : null,
+			steps: rawSteps,
 		});
 	}
 	const steps = finalizeTurnSteps(hungSteps, { turnDone: facts.status === "done", outcome });
@@ -414,6 +605,7 @@ export function buildOverview(brain, now = Date.now()) {
 						userStep: prevUserStep,
 						storedOutcome: readOutcomeState(outcomePath(brain)),
 						take: stored && stored.userStep === prevUserStep && stored.take ? enrichTake(stored.take) : null,
+						steps: prevRawSteps,
 					})
 				: null;
 		previous = {

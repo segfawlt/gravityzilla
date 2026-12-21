@@ -507,6 +507,7 @@ export class MarginOverviewComponent implements Component {
 			if (outcomeObj) {
 				const outRoles: Record<string, PanelColorRole> = {
 					clear: "success",
+					next_step: "muted",
 					needs_input: "warning",
 					caveats: "warning",
 					unverified: "warning",

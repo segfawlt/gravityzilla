@@ -10,6 +10,7 @@ import {
   buildOutcomePrompt,
   extractTurnExecution,
   isOutcomeRunning,
+  mergeOutcome,
   parseOutcomeReply,
   readOutcomeState,
   writeOutcomeState,
@@ -146,10 +147,11 @@ export function runOutcomeWorker(brain, { preMarked = false } = {}) {
 
   const storedIntent = readIntent(intentPath(brain));
   const freshIntent = storedIntent && storedIntent.userStep === facts.userStep ? storedIntent : null;
+  const steps = resolveTurnSteps(facts.turnRows, freshIntent);
   const prompt = buildOutcomePrompt({
     ask: facts.ask,
     wants: freshIntent?.wants || '',
-    steps: resolveTurnSteps(facts.turnRows, freshIntent),
+    steps,
     exec,
   });
 
@@ -162,14 +164,36 @@ export function runOutcomeWorker(brain, { preMarked = false } = {}) {
   });
 
   const parsed = res.ok ? parseOutcomeReply(res.rawText) : { ok: false };
+  const merged = parsed.ok
+    ? mergeOutcome({
+        heuristic: {
+          kind: parsed.kind,
+          label: parsed.label,
+          summary: parsed.summary,
+          items: parsed.items,
+        },
+        stored: {
+          userStep: facts.userStep,
+          finalStep: exec.finalStep,
+          kind: parsed.kind,
+          label: parsed.label,
+          summary: parsed.summary,
+          items: parsed.items,
+        },
+        userStep: facts.userStep,
+        finalStep: exec.finalStep,
+        exec,
+        now: Date.now(),
+      })
+    : null;
   const doneIso = new Date().toISOString();
   writeOutcomeState(oFile, {
     userStep: facts.userStep,
     finalStep: exec.finalStep,
-    kind: parsed.ok ? parsed.kind : '',
-    label: parsed.ok ? parsed.label : '',
-    summary: parsed.ok ? parsed.summary : '',
-    items: parsed.ok ? parsed.items : [],
+    kind: merged ? merged.kind : '',
+    label: merged ? merged.label : '',
+    summary: merged ? merged.summary : '',
+    items: merged ? merged.items : [],
     running: false,
     failed: !parsed.ok,
     targetUserStep: facts.userStep,

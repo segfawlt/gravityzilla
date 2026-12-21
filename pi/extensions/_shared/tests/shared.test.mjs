@@ -33,6 +33,7 @@ import {
 	readDiagnostics,
 	readOutcomeState,
 	resolveOverview,
+	resolveTurnOutcome,
 } from "../agy-brain/overview.mjs";
 import { appDataDirs, brainDirOf, intentPath, outcomePath, topicsPath, transcriptPath } from "../agy-brain/paths.mjs";
 import { readRowsIncremental } from "../agy-brain/transcript.mjs";
@@ -96,6 +97,7 @@ import {
 } from "../pi-tui-adapter.ts";
 import { getExistingRightDock, getOrCreateRightDock } from "../right-dock.ts";
 import { VisualRangeSelection } from "../visual-select.ts";
+import { deleteWordBackward, deleteWordForward, findWordBoundaryLeft, findWordBoundaryRight } from "../word-edit.ts";
 
 function makeDummyBus() {
 	const listeners = new Map();
@@ -498,9 +500,11 @@ test("config.ts falls back section-by-section to legacy files and writes 0700/06
 	}
 });
 
-test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+K, toggles to Alt+,/Alt+., and migrates legacy configs", () => {
+test("normalizeKeymapsSection binds newSession to Alt+N, close/delete to Alt+X/Alt+D, next/prev to Alt+J/Alt+K, toggles to Alt+,/Alt+., and migrates legacy configs", () => {
 	const defaults = normalizeKeymapsSection(undefined);
 	assert.equal(defaults.newSession, "alt+n");
+	assert.equal(defaults.closeSession, "alt+x");
+	assert.equal(defaults.deleteSession, "alt+d");
 	assert.equal(defaults.cycleEffort, "alt+m");
 	assert.equal(defaults.nextSession, "alt+j");
 	assert.equal(defaults.prevSession, "alt+k");
@@ -508,9 +512,13 @@ test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+
 	assert.equal(defaults.toggleMarginSidebar, "alt+.");
 
 	const blankFallback = normalizeKeymapsSection({
+		closeSession: "",
+		deleteSession: "   ",
 		toggleSessionsSidebar: "",
 		toggleMarginSidebar: "   ",
 	});
+	assert.equal(blankFallback.closeSession, "alt+x");
+	assert.equal(blankFallback.deleteSession, "alt+d");
 	assert.equal(blankFallback.toggleSessionsSidebar, "alt+,");
 	assert.equal(blankFallback.toggleMarginSidebar, "alt+.");
 
@@ -520,6 +528,8 @@ test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+
 		toggleMarginSidebar: "alt+k",
 	});
 	assert.equal(migrated.newSession, "alt+n");
+	assert.equal(migrated.closeSession, "alt+x");
+	assert.equal(migrated.deleteSession, "alt+d");
 	assert.equal(migrated.cycleEffort, "alt+m");
 	assert.equal(migrated.nextSession, "alt+j");
 	assert.equal(migrated.prevSession, "alt+k");
@@ -528,10 +538,14 @@ test("normalizeKeymapsSection binds newSession to Alt+N, next/prev to Alt+J/Alt+
 
 	const custom = normalizeKeymapsSection({
 		newSession: "alt+o",
+		closeSession: "alt+q",
+		deleteSession: "alt+r",
 		cycleEffort: "alt+n",
 		toggleMarginSidebar: "alt+x",
 	});
 	assert.equal(custom.newSession, "alt+o");
+	assert.equal(custom.closeSession, "alt+q");
+	assert.equal(custom.deleteSession, "alt+r");
 	assert.equal(custom.cycleEffort, "alt+n");
 	assert.equal(custom.toggleMarginSidebar, "alt+x");
 	assert.equal(custom.toggleSessionsSidebar, "alt+,");
@@ -1372,9 +1386,10 @@ test("buildOverview and pollSessionsProgress share done-turn step finalization, 
 		const client = new BrainWorkerClient();
 		const h = client.acquire();
 		try {
-			// Before outcome.json: **Next:** triggers needs_input guardrail -> stays 2/3 in both paths
+			// Before outcome.json: **Next:** continuation triggers next_step guardrail -> stays 2/3 in both paths
 			const ovBefore = buildOverview(brain);
-			assert.equal(ovBefore.outcome?.kind, "needs_input");
+			assert.equal(ovBefore.outcome?.kind, "next_step");
+			assert.equal(ovBefore.outcome?.mark, "→");
 			assert.equal(ovBefore.stepProgress.done, 2);
 			assert.equal(ovBefore.stepProgress.total, 3);
 
@@ -1495,6 +1510,176 @@ test("buildOverview and pollSessionsProgress share done-turn step finalization, 
 			assert.equal(progPrevNeedsInput[sessStop]?.pill, "");
 			assert.equal(progPrevNeedsInput[sessStop]?.doneCount, 2);
 			assert.equal(progPrevNeedsInput[sessStop]?.totalCount, 3);
+
+			// Guardrail: when previous turn ended as next_step, previous.steps also stays 2/3
+			writeFileSync(
+				outcomePath(brain),
+				JSON.stringify({
+					userStep: 1,
+					finalStep: 3,
+					kind: "next_step",
+					label: "next step",
+					summary: "Ready to test live reload",
+					items: [],
+				}),
+			);
+			const ovPrevNextStep = buildOverview(brain);
+			assert.deepEqual(
+				ovPrevNextStep.previous?.steps.map((s) => s.status),
+				["completed", "completed", "in_progress"],
+			);
+			const progPrevNextStep = await h.pollSessionsProgress({
+				items: [{ sessionFile: sessStop, cwd: "/tmp/proj", isLive: true, isBusy: false }],
+				appDataDirs: [appData],
+				home,
+			});
+			assert.equal(progPrevNextStep[sessStop]?.stepsFromPrevTurn, true);
+			assert.equal(progPrevNextStep[sessStop]?.pill, "");
+			assert.equal(progPrevNextStep[sessStop]?.doneCount, 2);
+			assert.equal(progPrevNextStep[sessStop]?.totalCount, 3);
+
+			// Parity checks for buildHeuristicOutcome and resolveTurnOutcome guardrails
+			const contTurn = [
+				{
+					type: "PLANNER_RESPONSE",
+					step_index: 9,
+					status: "DONE",
+					tool_calls: [],
+					content: "Want me to continue testing the remaining suites?",
+				},
+			];
+			assert.equal(buildHeuristicOutcome(contTurn).kind, "next_step");
+			const optOfferTurn = [
+				{
+					type: "PLANNER_RESPONSE",
+					step_index: 10,
+					status: "DONE",
+					tool_calls: [],
+					content: '**TL;DR** — Bridge connected.\n\n**Next:** If you want, say "fix" to harden auto-reconnect.',
+				},
+			];
+			assert.equal(buildHeuristicOutcome(optOfferTurn).kind, "clear");
+			const realQTurn = [
+				{
+					type: "PLANNER_RESPONSE",
+					step_index: 11,
+					status: "DONE",
+					tool_calls: [],
+					content: "Which target branch should we migrate?",
+				},
+			];
+			assert.equal(buildHeuristicOutcome(realQTurn).kind, "needs_input");
+			const unvEditTurn = [
+				{
+					type: "PLANNER_RESPONSE",
+					step_index: 12,
+					status: "DONE",
+					tool_calls: [{ name: "edit_file", args: { Path: "/tmp/a.ts" } }],
+				},
+				{
+					type: "PLANNER_RESPONSE",
+					step_index: 13,
+					status: "DONE",
+					tool_calls: [],
+					content: 'Updated.\n\n**Next:** say "go" to continue.',
+				},
+			];
+			assert.equal(buildHeuristicOutcome(unvEditTurn).kind, "caveats");
+			assert.equal(buildHeuristicOutcome(unvEditTurn).label, "unverified");
+			const resolvedGuard = resolveTurnOutcome(unvEditTurn, {
+				userStep: 1,
+				storedOutcome: {
+					userStep: 1,
+					finalStep: 13,
+					kind: "next_step",
+					label: "next step",
+					summary: "Waiting to continue",
+					items: [],
+				},
+			});
+			assert.equal(resolvedGuard.kind, "caveats");
+			assert.equal(resolvedGuard.label, "unverified");
+			assert.equal(resolvedGuard.hasFollowUpPause, true);
+
+			// unverified edit + continuation pause keeps incomplete steps from auto-completing
+			// and <details> Tech proof does not trigger Decision/Picks needs_input
+			writeFileSync(
+				tp,
+				`${[
+					...turn1Rows.slice(0, 2),
+					{
+						type: "PLANNER_RESPONSE",
+						step_index: 3,
+						status: "DONE",
+						created_at: nowIso,
+						tool_calls: [{ name: "edit_file", args: { Path: "/tmp/dock.ts" } }],
+					},
+					{
+						type: "PLANNER_RESPONSE",
+						step_index: 4,
+						status: "DONE",
+						created_at: nowIso,
+						tool_calls: [],
+						content:
+							'Updated.\n\n**Next:** say "go" to continue.\n\n<details>\n<summary>Tech proof</summary>\n\n- **Picks:** 1A\n</details>',
+					},
+				]
+					.map((r) => JSON.stringify(r))
+					.join("\n")}\n`,
+			);
+			const ovUnvNext = buildOverview(brain);
+			assert.equal(ovUnvNext.outcome?.kind, "caveats");
+			assert.equal(ovUnvNext.outcome?.label, "unverified");
+			assert.equal(ovUnvNext.stepProgress.done, 2);
+			assert.equal(ovUnvNext.stepProgress.total, 3);
+
+			// intent.json incomplete steps prevent optional-phrased Next from settling as clear
+			assert.equal(
+				buildHeuristicOutcome(optOfferTurn, {
+					steps: [{ text: "Apply migration", status: "in_progress" }],
+				}).kind,
+				"next_step",
+			);
+			// Destructive confirmation questions stay needs_input
+			assert.equal(
+				buildHeuristicOutcome([
+					{
+						type: "PLANNER_RESPONSE",
+						step_index: 14,
+						status: "DONE",
+						tool_calls: [],
+						content: "Should I go ahead and force-push to main?",
+					},
+				]).kind,
+				"needs_input",
+			);
+			// Inline backtick `<details>` / `</details>` neither eat Next nor leak Picks out of Tech proof
+			assert.equal(
+				buildHeuristicOutcome([
+					{
+						type: "PLANNER_RESPONSE",
+						step_index: 15,
+						status: "DONE",
+						tool_calls: [],
+						content:
+							'The `<details>` block now collapses.\n\n**Next:** say "go" to reload.\n\n<details>\n<summary>Tech proof</summary>\n\n- Mentions `</details>` and **Picks:** 1A\n</details>',
+					},
+				]).kind,
+				"next_step",
+			);
+			// Unrelated inline code spans before/after <details> must not prevent stripping real block
+			assert.equal(
+				buildHeuristicOutcome([
+					{
+						type: "PLANNER_RESPONSE",
+						step_index: 16,
+						status: "DONE",
+						tool_calls: [],
+						content: "Updated `foo.ts`: <details><summary>Tech</summary> **Picks:** 1A (see `bar`)</details>",
+					},
+				]).kind,
+				"clear",
+			);
 		} finally {
 			h.release();
 		}
@@ -1671,4 +1856,42 @@ test("gemini-web-bridge registers under Symbol.for, validates shape, unregisters
 	} finally {
 		resetGeminiWebChatBridge();
 	}
+});
+
+test("word-edit helpers handle spaces, punctuation/paths, boundaries, and surrogate pairs", () => {
+	assert.equal(findWordBoundaryLeft("hello world", 11), 6);
+	assert.equal(findWordBoundaryLeft("hello   ", 8), 0);
+	assert.equal(findWordBoundaryLeft("foo/bar/baz", 11), 8);
+	assert.equal(findWordBoundaryLeft("foo/bar/baz", 8), 7);
+	assert.equal(findWordBoundaryLeft("foo/bar/baz", 7), 4);
+	assert.equal(findWordBoundaryLeft("abc", 0), 0);
+	assert.equal(findWordBoundaryRight("hello world", 0), 5);
+	assert.equal(findWordBoundaryRight("   hello", 0), 8);
+	assert.equal(findWordBoundaryRight("foo/bar/baz", 3), 4);
+	assert.equal(findWordBoundaryRight("abc", 3), 3);
+
+	assert.deepEqual(deleteWordBackward("hello world   "), { input: "hello ", cursor: 6 });
+	assert.deepEqual(deleteWordBackward("foo/bar/baz"), { input: "foo/bar/", cursor: 8 });
+	assert.deepEqual(deleteWordBackward("hello world", 5), { input: " world", cursor: 0 });
+	assert.deepEqual(deleteWordBackward("abc", 0), { input: "abc", cursor: 0 });
+
+	assert.deepEqual(deleteWordForward("hello world", 0), { input: " world", cursor: 0 });
+	assert.deepEqual(deleteWordForward("   hello world", 0), { input: " world", cursor: 0 });
+	assert.deepEqual(deleteWordForward("foo/bar/baz", 3), { input: "foobar/baz", cursor: 3 });
+	assert.deepEqual(deleteWordForward("abc", 3), { input: "abc", cursor: 3 });
+
+	// Surrogate pairs / emojis stay intact with no lone surrogates
+	const withEmoji = "hi 🌍🚀 ok";
+	const back = deleteWordBackward(withEmoji, 7); // after 🚀
+	assert.equal(back.input, "hi  ok");
+	assert.equal(back.cursor, 3);
+	assert.ok(!/\p{Cs}/u.test(back.input));
+
+	const fwd = deleteWordForward(withEmoji, 3); // before 🌍
+	assert.equal(fwd.input, "hi  ok");
+	assert.equal(fwd.cursor, 3);
+	assert.ok(!/\p{Cs}/u.test(fwd.input));
+
+	// Mid-surrogate cursor clamps cleanly
+	assert.deepEqual(deleteWordBackward("a😀b", 2), { input: "😀b", cursor: 0 });
 });

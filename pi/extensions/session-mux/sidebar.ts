@@ -114,6 +114,7 @@ function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: bo
 		prog.status !== "stopped" &&
 		(!item.unreadDone ||
 			prog.outcomeKind === "needs_input" ||
+			prog.outcomeKind === "next_step" ||
 			prog.outcomeKind === "blocked" ||
 			prog.outcomeKind === "caveats")
 			? "muted"
@@ -138,6 +139,9 @@ function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: bo
 	}
 	if (prog?.outcomeKind === "blocked") {
 		return [diagPart, pillPart, pt.fg("error", "✗ blocked"), splitPart].filter(Boolean).join(" ");
+	}
+	if (prog?.outcomeKind === "next_step") {
+		return [diagPart, pillPart, pt.fg("muted", "→ next step"), splitPart].filter(Boolean).join(" ");
 	}
 	if (item.unreadDone) {
 		return [diagPart, pillPart, pt.fg("success", "✓ finished"), splitPart].filter(Boolean).join(" ");

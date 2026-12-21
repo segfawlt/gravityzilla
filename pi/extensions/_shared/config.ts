@@ -52,6 +52,8 @@ export interface MarginOverviewConfig {
 export interface KeymapsConfig {
 	switchSessions: string;
 	newSession: string;
+	closeSession: string;
+	deleteSession: string;
 	nextSession: string;
 	prevSession: string;
 	toggleSessionsSidebar: string;
@@ -78,6 +80,8 @@ export interface PiAgyConfig {
 export const DEFAULT_KEYMAPS: Readonly<KeymapsConfig> = {
 	switchSessions: "alt+s",
 	newSession: "alt+n",
+	closeSession: "alt+x",
+	deleteSession: "alt+d",
 	nextSession: "alt+j",
 	prevSession: "alt+k",
 	toggleSessionsSidebar: "alt+,",
@@ -287,6 +291,8 @@ export function normalizeKeymapsSection(raw: unknown): KeymapsConfig {
 	return {
 		switchSessions: pick("switchSessions"),
 		newSession: pick("newSession"),
+		closeSession: pick("closeSession"),
+		deleteSession: pick("deleteSession"),
 		nextSession,
 		prevSession,
 		toggleSessionsSidebar,

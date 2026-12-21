@@ -15,6 +15,12 @@ import {
 } from "@earendil-works/pi-tui";
 import { locateDetailsHeaderRanges, transformDetailsMarkdown } from "../_shared/details-parser.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import {
+	deleteWordBackward,
+	deleteWordForward,
+	findWordBoundaryLeft,
+	findWordBoundaryRight,
+} from "../_shared/word-edit.ts";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -66,7 +72,12 @@ export function nextCodePointOffset(str: string, cursor: number): number {
 export function editInputAtCursor(
 	input: string,
 	cursor: number,
-	action: { type: "insert"; text: string } | { type: "backspace" } | { type: "delete" },
+	action:
+		| { type: "insert"; text: string }
+		| { type: "backspace" }
+		| { type: "delete" }
+		| { type: "deleteWordBackward" }
+		| { type: "deleteWordForward" },
 ): { input: string; cursor: number } {
 	const pos = clampCursorToCodePointBoundary(input, cursor);
 	if (action.type === "insert") {
@@ -82,6 +93,12 @@ export function editInputAtCursor(
 			input: input.slice(0, prev) + input.slice(pos),
 			cursor: prev,
 		};
+	}
+	if (action.type === "deleteWordBackward") {
+		return deleteWordBackward(input, pos);
+	}
+	if (action.type === "deleteWordForward") {
+		return deleteWordForward(input, pos);
 	}
 	if (pos >= input.length) return { input, cursor: input.length };
 	const next = nextCodePointOffset(input, pos);
@@ -477,6 +494,24 @@ export class BtwSidebarComponent implements Component {
 			return;
 		}
 
+		if (matchesKey(data, "ctrl+left") || matchesKey(data, "alt+left")) {
+			const nextCursor = findWordBoundaryLeft(active.input, active.cursor);
+			if (nextCursor !== active.cursor) {
+				active.cursor = nextCursor;
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+right") || matchesKey(data, "alt+right")) {
+			const nextCursor = findWordBoundaryRight(active.input, active.cursor);
+			if (nextCursor !== active.cursor) {
+				active.cursor = nextCursor;
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
 		if (matchesKey(data, "left")) {
 			const nextCursor = prevCodePointOffset(active.input, active.cursor);
 			if (nextCursor !== active.cursor) {
@@ -507,8 +542,28 @@ export class BtwSidebarComponent implements Component {
 			return;
 		}
 
+		if (matchesKey(data, "ctrl+backspace") || matchesKey(data, "ctrl+h") || matchesKey(data, "alt+backspace")) {
+			const next = editInputAtCursor(active.input, active.cursor, { type: "deleteWordBackward" });
+			if (next.input !== active.input || next.cursor !== active.cursor) {
+				active.input = next.input;
+				active.cursor = next.cursor;
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
 		if (matchesKey(data, "backspace")) {
 			const next = editInputAtCursor(active.input, active.cursor, { type: "backspace" });
+			if (next.input !== active.input || next.cursor !== active.cursor) {
+				active.input = next.input;
+				active.cursor = next.cursor;
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+delete") || matchesKey(data, "alt+delete")) {
+			const next = editInputAtCursor(active.input, active.cursor, { type: "deleteWordForward" });
 			if (next.input !== active.input || next.cursor !== active.cursor) {
 				active.input = next.input;
 				active.cursor = next.cursor;

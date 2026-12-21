@@ -19,6 +19,7 @@ import {
 } from "../_shared/gemini-web-bridge.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
 import { VisualRangeSelection } from "../_shared/visual-select.ts";
+import { deleteWordBackward } from "../_shared/word-edit.ts";
 import { type DeleteSessionResult, normalizeSessionPath } from "./archive.ts";
 import {
 	detectProjectMarkers,
@@ -1809,6 +1810,16 @@ export class SessionMuxPicker implements Component {
 				}
 				return;
 			}
+			if (
+				matchesKey(data, "ctrl+backspace") ||
+				matchesKey(data, "ctrl+h") ||
+				matchesKey(data, "alt+backspace") ||
+				matchesKey(data, "ctrl+w")
+			) {
+				mode.draft = deleteWordBackward(mode.draft).input;
+				this.#tui.requestRender();
+				return;
+			}
 			if (matchesKey(data, "backspace")) {
 				mode.draft = mode.draft.slice(0, -1);
 				this.#tui.requestRender();
@@ -2061,6 +2072,22 @@ export class SessionMuxPicker implements Component {
 				}
 				return;
 			}
+			if (
+				matchesKey(data, "ctrl+backspace") ||
+				matchesKey(data, "ctrl+h") ||
+				matchesKey(data, "alt+backspace") ||
+				matchesKey(data, "ctrl+w")
+			) {
+				if (mode.query.length > 0) {
+					this.#refilterWebChatsMode(
+						mode,
+						deleteWordBackward(mode.query).input,
+						mode.filtered[mode.selectedIndex]?.cid,
+					);
+					this.#tui.requestRender();
+				}
+				return;
+			}
 			if (matchesKey(data, "backspace")) {
 				if (mode.query.length > 0) {
 					const chars = Array.from(mode.query);
@@ -2235,6 +2262,22 @@ export class SessionMuxPicker implements Component {
 				if (mode.query.length > 0) {
 					this.#refilterFolderMode(mode, "");
 					mode.scrollOffset = 0;
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (
+				matchesKey(data, "ctrl+backspace") ||
+				matchesKey(data, "ctrl+h") ||
+				matchesKey(data, "alt+backspace") ||
+				matchesKey(data, "ctrl+w")
+			) {
+				if (mode.query.length > 0) {
+					this.#refilterFolderMode(
+						mode,
+						deleteWordBackward(mode.query).input,
+						mode.filtered[mode.selectedIndex]?.cwd,
+					);
 					this.#tui.requestRender();
 				}
 				return;
@@ -2518,6 +2561,20 @@ export class SessionMuxPicker implements Component {
 		if (matchesKey(data, "ctrl+u")) {
 			if (this.#query.length > 0) {
 				this.#query = "";
+				this.#rebuildRows(this.selectedItem?.sessionFile);
+				this.#tui.requestRender();
+			}
+			return;
+		}
+
+		if (
+			matchesKey(data, "ctrl+backspace") ||
+			matchesKey(data, "ctrl+h") ||
+			matchesKey(data, "alt+backspace") ||
+			matchesKey(data, "ctrl+w")
+		) {
+			if (this.#query.length > 0) {
+				this.#query = deleteWordBackward(this.#query).input;
 				this.#rebuildRows(this.selectedItem?.sessionFile);
 				this.#tui.requestRender();
 			}

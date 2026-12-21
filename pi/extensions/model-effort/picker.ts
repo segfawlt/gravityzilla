@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { createPanelTheme, type PanelTheme } from "../_shared/panel-theme.ts";
 import { VisualRangeSelection } from "../_shared/visual-select.ts";
+import { deleteWordBackward } from "../_shared/word-edit.ts";
 import {
 	cleanModelName,
 	DEFAULT_VISIBILITY_CONFIG,
@@ -821,6 +822,18 @@ export class ModelEffortPicker implements Component {
 		if (matchesKey(data, "ctrl+u")) {
 			if (this.#query.length > 0) {
 				this.#updateSearchQuery("");
+			}
+			return;
+		}
+
+		if (
+			matchesKey(data, "ctrl+backspace") ||
+			matchesKey(data, "ctrl+h") ||
+			matchesKey(data, "alt+backspace") ||
+			matchesKey(data, "ctrl+w")
+		) {
+			if (this.#query.length > 0) {
+				this.#updateSearchQuery(deleteWordBackward(this.#query).input);
 			}
 			return;
 		}

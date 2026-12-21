@@ -106,7 +106,7 @@ gravityzilla/
 | :--- | :--- | :--- |
 | `pi-antigravity-cli-acp` | Bridges Pi to `agy acp` with lazy startup, idle disconnect, and compact tool rendering | `/agy`, `--agy-mode`, `--agy-agent` |
 | `_shared/` | Typed ACP state bridge, left/right split dock, composable footer, `pi-agy.json` config/keymap, deterministic `agy-brain` reader, shared worker | — |
-| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive, workspace & draft restore | `Alt+S` switcher, `Alt+N` new chat, `Alt+J`/`Alt+K` next/prev chat, `Alt+H` focus/open sidebar, `Alt+,` hide/show sidebar, `/sessions` (`/sessions workspace [setup\|save\|restore\|clear\|status]`) |
+| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive, workspace & draft restore | `Alt+S` switcher, `Alt+N` new chat, `Alt+X` close chat, `Alt+D` delete chat, `Alt+J`/`Alt+K` next/prev chat, `Alt+H` focus/open sidebar, `Alt+,` hide/show sidebar, `/sessions` (`/sessions workspace [setup\|save\|restore\|clear\|status]`) |
 | `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) | `Alt+L` focus/open, `Alt+.` hide/show, `/margin` |
 | `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
 | `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+M`, `/models`, `/effort` |

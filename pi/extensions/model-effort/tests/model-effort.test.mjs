@@ -1660,3 +1660,42 @@ test("model-effort syncs idle blank windows on settings.json change without loop
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("ModelEffortPicker search deletes previous word on ctrl+backspace, alt+backspace, and ctrl+w", () => {
+	const tui = { terminal: { rows: 30, columns: 120 }, requestRender() {} };
+	const picker = new ModelEffortPicker({
+		models: [defaultModel, neonModel, carbonModel],
+		initialModel: neonModel,
+		initialEffort: "medium",
+		tui,
+		getTheme: () => ({ appearance: "dark" }),
+		onApply: () => {},
+		onCancel: () => {},
+	});
+
+	// Enter search mode and type query
+	picker.handleInput("/");
+	for (const ch of "gemini four neon beta") {
+		picker.handleInput(ch);
+	}
+	assert.equal(picker.query, "gemini four neon beta");
+
+	// Ctrl+Backspace deletes "beta"
+	picker.handleInput("\x1b[127;5u");
+	assert.equal(picker.query, "gemini four neon ");
+
+	// Alt+Backspace deletes "neon "
+	picker.handleInput("\x1b\x7f");
+	assert.equal(picker.query, "gemini four ");
+
+	// Ctrl+W deletes "four "
+	picker.handleInput("\x17");
+	assert.equal(picker.query, "gemini ");
+
+	// CSI-u ctrl+h (\x1b[104;5u) deletes word while plain Backspace (\x7f) deletes one char
+	for (const ch of "neon beta") picker.handleInput(ch);
+	picker.handleInput("\x1b[104;5u");
+	assert.equal(picker.query, "gemini neon ");
+	picker.handleInput("\x7f");
+	assert.equal(picker.query, "gemini neon");
+});

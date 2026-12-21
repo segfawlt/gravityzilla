@@ -181,6 +181,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	const cfg = readPiAgyConfig(getAgentDir());
 	const switchKey = cfg.keymaps.switchSessions;
 	const newSessionKey = cfg.keymaps.newSession;
+	const closeSessionKey = cfg.keymaps.closeSession;
+	const deleteSessionKey = cfg.keymaps.deleteSession;
 	const nextSessionKey = cfg.keymaps.nextSession;
 	const prevSessionKey = cfg.keymaps.prevSession;
 	const toggleKey = cfg.keymaps.toggleSessionsSidebar;
@@ -236,6 +238,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let activeSpawnController: AbortController | null = null;
 	let currentOpHandledExit = false;
 	let currentOpInFlight = false;
+	let currentShortcutOpInFlight = false;
 	let pendingOutsideTmuxOp: {
 		op: "close" | "archive" | "delete";
 		targetFile: string;
@@ -294,7 +297,14 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (!ctx || isShutDown) return false;
 		if (pickerOpen || agentRunActive || agentBusy || remoteBusy) return false;
 		if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return false;
-		if (activeSpawnController || cycleInFlight || newSessionInFlight || currentOpInFlight) return false;
+		if (
+			activeSpawnController ||
+			cycleInFlight ||
+			newSessionInFlight ||
+			currentOpInFlight ||
+			currentShortcutOpInFlight
+		)
+			return false;
 		return true;
 	};
 
@@ -1339,6 +1349,56 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 	};
 
+	const triggerCurrentSessionShortcut = async (op: "close" | "delete", ctx: ExtensionContext): Promise<void> => {
+		if (
+			isShutDown ||
+			pickerOpen ||
+			currentOpInFlight ||
+			currentOpHandledExit ||
+			currentShortcutOpInFlight ||
+			activeSpawnController ||
+			newSessionInFlight
+		) {
+			return;
+		}
+		const isBusy = !ctx.isIdle() || agentRunActive || agentBusy || remoteBusy;
+		const title = computeSessionLabel(ctx.sessionManager) || "current session";
+		const needsConfirm = op === "delete" || isBusy;
+		if (needsConfirm && (!ctx.hasUI || typeof ctx.ui?.confirm !== "function")) {
+			ctx.ui?.notify?.(
+				op === "delete"
+					? "Permanent delete requires interactive confirmation."
+					: "Session is still working; confirm unavailable.",
+				"warning",
+			);
+			return;
+		}
+		currentShortcutOpInFlight = true;
+		try {
+			blurSessionUi();
+			if (needsConfirm) {
+				const confirmTitle = op === "delete" ? `Delete "${title}" permanently?` : `Close "${title}"?`;
+				const confirmBody =
+					op === "delete"
+						? isBusy
+							? "This session is still working. Stop the active run and permanently delete this session and its conversation?"
+							: "Permanently delete this session and its conversation? This cannot be undone."
+						: "This session is still working. Stop the active run and close it? History is kept.";
+				const proceed = await ctx.ui.confirm(confirmTitle, confirmBody);
+				if (!proceed || isShutDown) {
+					if (!isShutDown && !ctx.isIdle()) {
+						ctx.ui.setWorkingVisible?.(true);
+					}
+					return;
+				}
+			}
+			await runCurrentSessionOp(op, undefined, ctx);
+		} finally {
+			currentShortcutOpInFlight = false;
+			maybeTriggerPendingReload();
+		}
+	};
+
 	const mountLeftSidebar = async (ctx: ExtensionContext): Promise<void> => {
 		if (isShutDown || ctx.mode !== "tui" || !ctx.hasUI || sidebarMounted) return;
 		if (sidebarMountPromise) return sidebarMountPromise;
@@ -1941,6 +2001,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		activeSpawnController?.abort();
 		activeSpawnController = null;
 		newSessionInFlight = false;
+		currentShortcutOpInFlight = false;
 		homePromptApproved = false;
 		parkedInMux = false;
 		tracker.stop();
@@ -2369,6 +2430,16 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				maybeTriggerPendingReload();
 			}
 		},
+	});
+
+	pi.registerShortcut(closeSessionKey as KeyId, {
+		description: "Close current session (keeps history)",
+		handler: (ctx) => triggerCurrentSessionShortcut("close", ctx),
+	});
+
+	pi.registerShortcut(deleteSessionKey as KeyId, {
+		description: "Permanently delete current session and conversation",
+		handler: (ctx) => triggerCurrentSessionShortcut("delete", ctx),
 	});
 
 	pi.registerShortcut(nextSessionKey as KeyId, {

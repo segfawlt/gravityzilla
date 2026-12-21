@@ -1032,3 +1032,82 @@ test("R4: btwChatExtension honors configurable keymap and cleanModelName", () =>
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("BtwSidebarComponent handles word jump, ctrl/alt word delete, and keeps ctrl+w closing thread", () => {
+	assert.deepEqual(editInputAtCursor("foo/bar baz", 11, { type: "deleteWordBackward" }), {
+		input: "foo/bar ",
+		cursor: 8,
+	});
+	assert.deepEqual(editInputAtCursor("foo/bar baz", 0, { type: "deleteWordForward" }), {
+		input: "/bar baz",
+		cursor: 0,
+	});
+
+	const state = makeState({ thread: { input: "alpha beta gamma", cursor: 16 } });
+	let closeCalls = 0;
+	const comp = new BtwSidebarComponent(
+		state,
+		{ terminal: { rows: 20, columns: 90 }, requestRender() {} },
+		() => ({ appearance: "dark" }),
+		() => ({ isFocused: () => true }),
+		{
+			onSubmit: () => {},
+			onClose: () => {},
+			onClear: () => {},
+			onAbort: () => {},
+			onCloseThread: () => {
+				closeCalls += 1;
+			},
+		},
+		{ fullHeight: true },
+	);
+
+	// CSI-u Ctrl+Backspace deletes "gamma"
+	comp.handleInput("\x1b[127;5u");
+	assert.equal(state.threads[0].input, "alpha beta ");
+	assert.equal(state.threads[0].cursor, 11);
+
+	// Alt+Backspace deletes "beta "
+	comp.handleInput("\x1b\x7f");
+	assert.equal(state.threads[0].input, "alpha ");
+	assert.equal(state.threads[0].cursor, 6);
+
+	// Word jump left/right (Ctrl+Left, Ctrl+Right)
+	state.threads[0].input = "one two three";
+	state.threads[0].cursor = 13;
+	comp.handleInput("\x1b[1;5D");
+	assert.equal(state.threads[0].cursor, 8);
+	comp.handleInput("\x1b[1;5D");
+	assert.equal(state.threads[0].cursor, 4);
+	comp.handleInput("\x1b[1;5C");
+	assert.equal(state.threads[0].cursor, 7);
+
+	// Ctrl+Delete deletes forward word (" three")
+	comp.handleInput("\x1b[3;5~");
+	assert.equal(state.threads[0].input, "one two");
+	assert.equal(state.threads[0].cursor, 7);
+
+	// Alt+Delete from start deletes "one"
+	comp.handleInput("\x01");
+	comp.handleInput("\x1b[3;3~");
+	assert.equal(state.threads[0].input, " two");
+	assert.equal(state.threads[0].cursor, 0);
+
+	// Ctrl+W still closes the active thread
+	comp.handleInput("\x17");
+	assert.equal(closeCalls, 1);
+	assert.equal(state.threads[0].input, " two");
+
+	// CSI-u ctrl+h (\x1b[104;5u) and raw 0x08 delete previous word while plain Backspace (\x7f) deletes one char
+	state.threads[0].input = "foo bar baz";
+	state.threads[0].cursor = 11;
+	comp.handleInput("\x1b[104;5u");
+	assert.equal(state.threads[0].input, "foo bar ");
+	assert.equal(state.threads[0].cursor, 8);
+	comp.handleInput("\x08");
+	assert.equal(state.threads[0].input, "foo ");
+	assert.equal(state.threads[0].cursor, 4);
+	comp.handleInput("\x7f");
+	assert.equal(state.threads[0].input, "foo");
+	assert.equal(state.threads[0].cursor, 3);
+});

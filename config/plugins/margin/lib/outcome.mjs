@@ -4,15 +4,17 @@ import { basename, dirname } from 'node:path';
 import { transcriptFullPath } from './paths.mjs';
 import { readRows, toolCalls, unquote } from './transcript.mjs';
 
-export const OUTCOME_KINDS = ['clear', 'needs_input', 'caveats', 'blocked'];
+export const OUTCOME_KINDS = ['clear', 'next_step', 'needs_input', 'caveats', 'blocked'];
 export const OUTCOME_MARKS = {
   clear: '✓',
+  next_step: '→',
   needs_input: '?',
   caveats: '!',
   blocked: '✗',
 };
 export const OUTCOME_DEFAULT_LABELS = {
   clear: 'clear',
+  next_step: 'next step',
   needs_input: 'needs input',
   caveats: 'caveats',
   blocked: 'blocked',
@@ -40,8 +42,61 @@ function stripMarkdown(s) {
     .trim();
 }
 
+function maskInlineCodeLine(line) {
+  if (!line.includes('`') || !/details/i.test(line)) return line;
+  let out = '';
+  let pos = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (line.charCodeAt(i) !== 96) {
+      i++;
+      continue;
+    }
+    const openStart = i;
+    while (i < line.length && line.charCodeAt(i) === 96) i++;
+    const runLen = i - openStart;
+    let j = i;
+    let closeStart = -1;
+    while (j < line.length) {
+      const next = line.indexOf('`', j);
+      if (next < 0) break;
+      let k = next;
+      while (k < line.length && line.charCodeAt(k) === 96) k++;
+      if (k - next === runLen) {
+        closeStart = next;
+        break;
+      }
+      j = k;
+    }
+    if (closeStart >= 0) {
+      const spanEnd = closeStart + runLen;
+      out += `${line.slice(pos, openStart)}${' '.repeat(spanEnd - openStart)}`;
+      pos = spanEnd;
+      i = spanEnd;
+    }
+  }
+  return pos === 0 ? line : out + line.slice(pos);
+}
+
 function stripCodeBlocks(text) {
-  return String(text ?? '').replace(/```[\s\S]*?```/g, '\n');
+  const noFences = String(text ?? '').replace(/```[\s\S]*?```/g, '\n');
+  if (!/<details\b/i.test(noFences)) return noFences;
+  const masked = noFences.split('\n').map(maskInlineCodeLine).join('\n');
+  const ranges = [];
+  const re = /<details\b[\s\S]*?<\/details>/gi;
+  while (true) {
+    const m = re.exec(masked);
+    if (m === null) break;
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  if (!ranges.length) return noFences;
+  let out = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    out += `${noFences.slice(cursor, start)}\n`;
+    cursor = end;
+  }
+  return out + noFences.slice(cursor);
 }
 
 function rowPathArg(call) {
@@ -212,10 +267,9 @@ function extractTldr(prose) {
   return '';
 }
 
-function extractNextLine(prose) {
+function extractRawNextLine(prose) {
   const m = /^\s*\*\*Next:\*\*\s*(.+)$/im.exec(prose);
-  if (!m?.[1]) return '';
-  return clamp(stripMarkdown(m[1]), 75);
+  return m?.[1] ? stripMarkdown(m[1]) : '';
 }
 
 function extractNotCovered(prose) {
@@ -241,49 +295,106 @@ function extractNotCovered(prose) {
   return items.slice(0, 3);
 }
 
-function lastProseLineEndsWithQuestion(prose) {
+const CONTINUE_QUESTION_RE =
+  /^(?:(?:(?:want|would\s+you\s+like)\s+me\s+to|shall\s+(?:i|we)|should\s+(?:i|we)|ready\s+(?:to|for\s+me\s+to)|can\s+(?:i|we))\s+(?:continue|keep\s+(?:going|testing|running)|proceed(?:\s+with|\s+to)?|move\s+on(?:\s+to)?|go\s+ahead(?:\s+and|\s+with)?|resume|run\s+the\s+(?:next|remaining|rest)|finish\s+the\s+(?:remaining|rest))|(?:continue|proceed|keep\s+going|keep\s+testing|move\s+on|resume))\b/i;
+const RISKY_QUESTION_RE =
+  /\b(?:delete|deleting|drop|dropping|rm|force[- ]push|deploy|deploying|publish|publishing|reset|resetting|overwrite|overwriting|wipe|wiping|destroy|destroying|revoke|revoking|uninstall|purge|truncate)\b/i;
+const DIRECTIVE_CHOICE_RE =
+  /^(?:pick|choose|select|specify|provide|share|paste|send\s+(?:me\s+)?(?:the|your|a)|tell\s+me|let\s+me\s+know|clarify|confirm\s+whether)\b|\b(?:pick|choose|select)\s+(?:between|one|an?\s+option)\b|\bwhich\s+\S+\s+(?:to|you|should)\b|\bor\s+(?:send|pick|choose|say|tell|specify|reply\s+with|")/i;
+const OPTIONAL_CHOICE_RE =
+  /\b(?:pick|choose|select)\b|\bor\s+(?:send|pick|choose|say|tell|specify|reply\s+with|")/i;
+const OPTIONAL_OFFER_RE =
+  /\b(?:if\s+you(?:['’]d|\s+would)?\s+(?:also\s+)?(?:want|like|need)|if\s+needed|optionally|^optional\b)/i;
+
+function hasDecisionBlock(prose) {
+  return (
+    /(?:^|\n)#{1,4}\s*Decision(?:\s+\d+\b|\s*[—–-])/i.test(prose) ||
+    /(?:^|\n)\*\*Decision(?:\s+\d+\b|\s*[—–-])/i.test(prose) ||
+    /\|\s*\*\*#\*\*\s*\|\s*\*\*option\*\*\s*\|/i.test(prose) ||
+    /(?:^|\n)\s*\*\*Picks:\*\*/i.test(prose)
+  );
+}
+
+function isContinueQuestion(q) {
+  const cleanQ = q.replace(/^\s*next:\s*/i, '').trim();
+  return (
+    !/^(?:which|what|where|who|when|why|how)\b/i.test(cleanQ) &&
+    !/\bor\b/i.test(cleanQ) &&
+    !RISKY_QUESTION_RE.test(cleanQ) &&
+    CONTINUE_QUESTION_RE.test(cleanQ)
+  );
+}
+
+function extractLastQuestionLine(prose) {
   const lines = prose
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l && !/^[-*_]{3,}$/.test(l));
-  if (!lines.length) return false;
+  if (!lines.length) return '';
   const last = stripMarkdown(lines[lines.length - 1]);
-  return /\?["'”’)]*$/.test(last);
+  return /\?["'”’)]*$/.test(last) ? last : '';
+}
+
+/** Classify whether a reply's follow-up needs user input, awaits a continuation nudge, or is optional. */
+export function classifyFollowUpKind({
+  prose = '',
+  nextLine = '',
+  lastQuestionLine = '',
+  askedQuestion = false,
+  hasIncompleteSteps = false,
+} = {}) {
+  if (askedQuestion || hasDecisionBlock(prose)) return 'needs_input';
+  if (!nextLine && !lastQuestionLine) return '';
+
+  const nextIsQuestion = /\?["'”’)]*$/.test(nextLine);
+  const questions = [];
+  if (nextIsQuestion) questions.push(nextLine);
+  if (lastQuestionLine && lastQuestionLine !== nextLine) questions.push(lastQuestionLine);
+  if (questions.length > 0) {
+    return questions.every(isContinueQuestion) ? 'next_step' : 'needs_input';
+  }
+
+  if (!hasIncompleteSteps && OPTIONAL_OFFER_RE.test(nextLine) && !OPTIONAL_CHOICE_RE.test(nextLine)) return '';
+  if (DIRECTIVE_CHOICE_RE.test(nextLine)) return 'needs_input';
+  return 'next_step';
 }
 
 /** Deterministic instant Outcome classification from turn execution + final reply markers. */
-export function buildHeuristicOutcome(exec, { take = null } = {}) {
+export function buildHeuristicOutcome(exec, { take = null, steps = [] } = {}) {
   const prose = stripCodeBlocks(exec?.finalReply || '');
   const tldr = extractTldr(prose);
-  const nextLine = extractNextLine(prose);
+  const rawNextLine = extractRawNextLine(prose);
+  const nextLine = clamp(rawNextLine, 75);
   const notCovered = extractNotCovered(prose);
 
-  const hasDecision =
-    /(?:^|\n)#{1,4}\s*Decision\b/i.test(prose) ||
-    /(?:^|\n)\*\*Decision\b/i.test(prose) ||
-    /\|\s*\*\*#\*\*\s*\|\s*\*\*option\*\*\s*\|/i.test(prose);
-  const endsWithQuestion = lastProseLineEndsWithQuestion(prose);
+  const hasIncompleteSteps = Array.isArray(steps) && steps.some((s) => s?.status === 'in_progress' || s?.status === 'pending');
+  const followUpKind = classifyFollowUpKind({
+    prose,
+    nextLine: rawNextLine,
+    lastQuestionLine: extractLastQuestionLine(prose),
+    askedQuestion: Boolean(exec?.askedQuestion),
+    hasIncompleteSteps,
+  });
   const hasUnverifiedMention = /\bunverified\b/i.test(prose);
   const hasBlockerMention = /\b(blocked|cannot proceed|missing credentials?|permission denied|could not complete)\b/i.test(prose);
 
   let kind = 'clear';
   if (exec.verifyState === 'failed' || (exec.unresolvedErrors && hasBlockerMention)) {
     kind = 'blocked';
-  } else if (Boolean(nextLine) || hasDecision || exec.askedQuestion || endsWithQuestion) {
+  } else if (followUpKind === 'needs_input') {
     kind = 'needs_input';
-  } else if (
-    notCovered.length > 0 ||
-    exec.verifyState === 'unverified' ||
-    hasUnverifiedMention ||
-    exec.unresolvedErrors
-  ) {
+  } else if (exec.verifyState === 'unverified') {
+    kind = 'caveats';
+  } else if (followUpKind === 'next_step') {
+    kind = 'next_step';
+  } else if (notCovered.length > 0 || hasUnverifiedMention || exec.unresolvedErrors) {
     kind = 'caveats';
   } else if (take?.stance === 'against' && exec.editedCount === 0 && !tldr) {
     kind = 'needs_input';
   }
 
   const items = [];
-  if (nextLine) items.push(nextLine);
+  if (nextLine && followUpKind && kind !== 'clear') items.push(nextLine);
   for (const nc of notCovered) {
     if (!items.includes(nc)) items.push(nc);
   }
@@ -328,16 +439,17 @@ export function buildOutcomePrompt({ ask = '', wants = '', steps = [], exec }) {
     'Classify finished turn so user knows immediately whether to archive or act.',
     '',
     'Reply ONLY in this exact format (no extra commentary):',
-    'STATUS: clear | needs_input | caveats | blocked',
-    'LABEL: 1-2 words, max 16 chars (e.g. "clear", "needs input", "caveats", "check failed")',
+    'STATUS: clear | next_step | needs_input | caveats | blocked',
+    'LABEL: 1-2 words, max 16 chars (e.g. "clear", "next step", "needs input", "caveats", "check failed")',
     'SUMMARY: telegraphic fragment, max 65 chars (~5-9 words), drop articles (a/an/the) and filler',
     '- optional short bullet (0 to 3 lines, max 55 chars each, terse fragment) ONLY for pending decisions, out-of-scope findings, unverified gaps, or blockers',
     '',
     'Rules:',
-    '- Pick needs_input if agent asks a question, offers options, or waits for approval.',
+    '- Pick needs_input ONLY if agent asks genuine question requiring user answer/choice, presents multi-option Decision table, or asks confirmation for risky/destructive action.',
+    '- Pick next_step if requested goal is unfinished or paused at plan/checkpoint and agent awaits simple green-light nudge (e.g. "say go", "continue testing", "run phase 2") without open choices.',
+    '- Pick clear if requested task/answer finished cleanly, EVEN IF agent appends optional bonus follow-up offer (e.g. "say fix if you also want X", "want me to also check Y?").',
     '- Pick caveats if task finished with out-of-scope findings, skipped/unrun checks, or caveats.',
     '- Pick blocked if work failed, check failed, or unresolved blocker stopped completion.',
-    '- Pick clear ONLY if work finished cleanly with nothing left for user.',
     '- Ultra-terse telegraphic plain words: drop articles and filler, keep negations exact; avoid code jargon, symbol names, file paths, and acronyms unless user used them.',
     '- Write in the language the user writes in.',
     '',
@@ -465,14 +577,16 @@ export function mergeOutcome({ heuristic, stored, userStep, finalStep, exec, now
   const items = sameResult ? (Array.isArray(stored.items) ? stored.items : []) : (heuristic.items || []);
   const source = sameResult ? 'worker' : 'heuristic';
 
-  // Hard evidence guardrails: never allow a false-green `clear` over failed/unverified checks or asked questions.
-  if (exec.verifyState === 'failed' && (kind === 'clear' || kind === 'caveats')) {
+  const hasDecision = hasDecisionBlock(stripCodeBlocks(exec?.finalReply || ''));
+
+  // Hard evidence guardrails: never allow false-green `clear` or `next_step` over failed/unverified checks or asked questions/decisions.
+  if (exec.verifyState === 'failed' && (kind === 'clear' || kind === 'caveats' || kind === 'next_step')) {
     kind = 'blocked';
     label = 'check failed';
-  } else if (exec.verifyState === 'unverified' && kind === 'clear') {
+  } else if (exec.verifyState === 'unverified' && (kind === 'clear' || kind === 'next_step')) {
     kind = 'caveats';
     label = 'unverified';
-  } else if (exec.askedQuestion && kind === 'clear') {
+  } else if ((exec.askedQuestion || hasDecision) && (kind === 'clear' || kind === 'next_step')) {
     kind = 'needs_input';
     label = 'needs input';
   }

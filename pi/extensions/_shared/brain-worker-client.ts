@@ -49,7 +49,7 @@ export interface PollSessionsProgressRequest {
 	nowMs?: number;
 }
 
-export type SessionOutcomeKind = "" | "clear" | "needs_input" | "caveats" | "blocked";
+export type SessionOutcomeKind = "" | "clear" | "next_step" | "needs_input" | "caveats" | "blocked";
 
 export interface SessionProgressItem {
 	cid: string | null;

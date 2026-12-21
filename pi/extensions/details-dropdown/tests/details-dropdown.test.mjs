@@ -52,6 +52,48 @@ test("parseDetailsBlocks handles standard, open, nested, streaming, and ignores 
 	assert.match(streamedMd, /> ▸ \*\*Tech proof\*\* \*\(streaming…\)\*/);
 });
 
+test("parseDetailsBlocks and AssistantMessageComponent ignore inline backtick details tags", () => {
+	const sample = [
+		"`<details>` is inline code outside any block.",
+		"",
+		"<details>",
+		"<summary>Tech proof</summary>",
+		"",
+		"- Added `<details>` and `<details open>` handling plus `</details>` guard.",
+		"- Also double backticks: `` `<details>` `` and stray ` tick.",
+		"</details>",
+	].join("\n");
+
+	const blocks = parseDetailsBlocks(sample, { allowUnclosed: false });
+	assert.equal(blocks.length, 1);
+	assert.equal(blocks[0].summary, "Tech proof");
+	assert.match(blocks[0].body, /`<details>`/);
+	assert.match(blocks[0].body, /`\/?details>`|<\/details>`/);
+	assert.match(blocks[0].body, /stray ` tick/);
+
+	const controller = new DetailsDropdownController({ hint: "click" });
+	const msg = {
+		role: "assistant",
+		content: [{ type: "text", text: sample }],
+		stopReason: "stop",
+	};
+	const comp = new AssistantMessageComponent(msg, false, getMarkdownTheme(), "Thinking...", 1, [
+		(md, ctx) => controller.transform(md, ctx.isStreaming),
+	]);
+	const rendered = comp.render(80).map(stripTerminalAnsi).join("\n");
+	assert.match(rendered, /▸ Tech proof \(click\)/);
+	assert.doesNotMatch(rendered, /<summary>Tech proof<\/summary>/);
+
+	// Streaming mid-inline-code `</details> must not poison closedPrefixCache for the final parse
+	const partialStream = "Answer.\n\n<details>\n<summary>Streamed proof</summary>\n\n- Mentions `</details>";
+	parseDetailsBlocks(partialStream, { allowUnclosed: true });
+	const completeStream = `${partialStream}\` safely.\n- Tail line\n</details>`;
+	const finalBlocks = parseDetailsBlocks(completeStream, { allowUnclosed: false });
+	assert.equal(finalBlocks.length, 1);
+	assert.equal(finalBlocks[0].summary, "Streamed proof");
+	assert.match(finalBlocks[0].body, /Tail line/);
+});
+
 test("distinct messages with identical Tech proof summaries get distinct block keys", () => {
 	const msg1 = "First reply.\n\n<details>\n<summary>Tech proof</summary>\n\n- A\n</details>";
 	const msg2 = "Second reply.\n\n<details>\n<summary>Tech proof</summary>\n\n- B\n</details>";
