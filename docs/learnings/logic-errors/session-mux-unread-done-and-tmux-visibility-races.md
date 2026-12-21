@@ -5,6 +5,7 @@ module: pi/extensions/session-mux/index.ts
 tags: [session-mux, tmux, heartbeat, concurrency, agent-settled, visibility, focus]
 problem_type: logic-error
 date: 2026-12-18
+last_updated: 2026-12-21
 ---
 
 # Session-Mux Unread Completion Lifecycle and Async Tmux Visibility Races
@@ -30,7 +31,7 @@ Tracking an unread finished indicator (`unreadDone`) for background `session-mux
 1. **Require `session_attached` and terminal input filtering ([tmux-pool.ts](../../../pi/extensions/session-mux/tmux-pool.ts), [index.ts](../../../pi/extensions/session-mux/index.ts)):** Query `#{session_name}\t#{window_active}\t#{pane_active}\t#{session_attached}` in `getTmuxPaneVisibilityAsync()` (requiring `sessionAttached && windowActive && paneActive && !parked`), settle `unreadDone` only in `agent_settled` when `!event.aborted && didLastTurnFinishCleanly()`, and ignore `\x1b[O` focus-out sequences in `ctx.ui.onTerminalInput`.
 2. **Decouple `runSeq` and `visSeq` across concurrent visibility checks ([index.ts](../../../pi/extensions/session-mux/index.ts)):**
    - `runSeq` tracks turn and focus-clear generations (`session_start`, `agent_start`, `turn_start`, `clearUnreadDone()`, `session_shutdown`) and cancels stale `agent_settled` completion writes.
-   - `visSeq` tracks visibility-query ordering. `checkParkedInMuxAsync()` captures `reqVisSeq = ++visSeq` and exits if `visSeq !== reqVisSeq`. `agent_settled` captures `settleVisSeq = ++visSeq` before querying `tmux`, checks `visIsLatest = visSeq === settleVisSeq`, bumps `visSeq` only when `visIsLatest`, updates `parkedInMux` only when `visIsLatest`, and still records `unreadDone` whenever `!vis.isActivelyViewed`.
+   - `visSeq` tracks visibility-query ordering. `checkParkedInMuxAsync()` captures `reqVisSeq = ++visSeq`, exits if `visSeq !== reqVisSeq`, and guards its `.finally()` cleanup (`if (visSeq !== reqVisSeq) return;`) so a stale check invalidated by `clearUnreadDone()` (`visSeq += 1`) never clears `visCheckInFlight` for a newer in-flight query. `agent_settled` captures `settleVisSeq = ++visSeq` before querying `tmux`, checks `visIsLatest = visSeq === settleVisSeq`, bumps `visSeq` only when `visIsLatest`, updates `parkedInMux` only when `visIsLatest`, and still records `unreadDone` whenever `!vis.isActivelyViewed`.
 3. **Enforce `!(busy && unreadDone)` in the heartbeat store ([heartbeat.ts](../../../pi/extensions/session-mux/heartbeat.ts)):** Normalize `unreadDone` to `undefined` whenever `busy` is `true` in `start()`, `update()`, and `readHeartbeatFile()`.
 
 ## Why This Works
