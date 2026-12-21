@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 
 import {
@@ -213,6 +213,36 @@ export class Terminals {
 		return running;
 	}
 
+	#hasLiveGroupMember(pgid: number): boolean {
+		try {
+			process.kill(-pgid, 0);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+			return true;
+		}
+		if (process.platform !== "linux") return true;
+		try {
+			for (const entry of readdirSync("/proc")) {
+				if (!/^\d+$/.test(entry)) continue;
+				try {
+					const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+					const close = stat.lastIndexOf(")");
+					if (close < 0) continue;
+					const fields = stat
+						.slice(close + 2)
+						.trimStart()
+						.split(/\s+/);
+					const state = fields[0];
+					const pgrp = Number.parseInt(fields[2] ?? "", 10);
+					if (pgrp === pgid && state !== "Z") return true;
+				} catch {}
+			}
+			return false;
+		} catch {
+			return true;
+		}
+	}
+
 	#exited(terminalId: string, child: ChildProcess) {
 		return new Promise<TerminalExitStatus>((resolve) => {
 			const end = (exit: TerminalExitStatus) => {
@@ -222,19 +252,18 @@ export class Terminals {
 			};
 			const closed = new Promise<void>((done) => child.once("close", () => done()));
 			child.once("exit", (exitCode, signalName) => {
-				if (!GROUPS || child.pid === undefined) {
+				if (!GROUPS || child.pid === undefined || !this.#hasLiveGroupMember(child.pid)) {
 					this.#clearKillTimer(terminalId);
-				} else {
-					try {
-						process.kill(-child.pid, 0);
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException)?.code === "ESRCH") {
-							this.#clearKillTimer(terminalId);
-						}
-					}
 				}
-				const drained = new Promise((done) => setTimeout(done, DRAIN_MS).unref());
-				const finish = () => end({ exitCode, signal: signalName });
+				let drainTimer: ReturnType<typeof setTimeout> | undefined;
+				const drained = new Promise<void>((done) => {
+					drainTimer = setTimeout(done, DRAIN_MS);
+					drainTimer.unref();
+				});
+				const finish = () => {
+					if (drainTimer !== undefined) clearTimeout(drainTimer);
+					end({ exitCode, signal: signalName });
+				};
 				void Promise.race([closed, drained]).then(finish, finish);
 			});
 			child.once("error", (error) => {

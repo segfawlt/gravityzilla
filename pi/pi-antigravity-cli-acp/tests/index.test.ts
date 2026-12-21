@@ -630,3 +630,32 @@ test("Antigravity watches catalog.json for sibling writes, emits models:catalog-
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("modelSelected publishes acp:state after updating status", async () => {
+	const bridgeSymbol = Symbol.for("pi.extensions.acpBridge.v1");
+	const { ui } = fakeUi();
+	const { session, events } = await start({ ui });
+	const emitted: unknown[] = [];
+	const unsub = events.on("acp:state", (data: unknown) => emitted.push(data));
+	const other = session.modelRuntime.getModel("other", "other-model");
+	expect.assert(other);
+	emitted.length = 0;
+	await session.setModel(other);
+	expect(emitted.length).toBeGreaterThanOrEqual(1);
+	expect(emitted).toContainEqual(expect.objectContaining({ connected: false }));
+	expect((globalThis as Record<symbol, unknown>)[bridgeSymbol]).toMatchObject({
+		connected: false,
+	});
+	unsub();
+});
+
+test("session_shutdown unsubscribes acp:set-mode so shutdown ignores stray mode events", async () => {
+	const bridgeSymbol = Symbol.for("pi.extensions.acpBridge.v1");
+	const { ui } = fakeUi();
+	const { session, events } = await start({ ui });
+	await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+	events.emit("acp:set-mode", { mode: "plan" });
+	expect((globalThis as Record<symbol, unknown>)[bridgeSymbol]).toMatchObject({
+		wantedMode: undefined,
+	});
+});

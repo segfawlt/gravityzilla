@@ -68,7 +68,18 @@ function registerMirrorTool(pi: ExtensionAPI, link: Antigravity) {
 
 function registerEvents(pi: ExtensionAPI, link: Antigravity) {
 	const compact = createCompactForwarder(pi, link);
+	let unsubSetMode: (() => void) | undefined;
+	const ensureSetModeSub = () => {
+		if (unsubSetMode) return;
+		unsubSetMode = pi.events.on(ACP_EVENT_SET_MODE, (data) => {
+			if (!isRecord(data)) return;
+			const { mode } = data;
+			if (typeof mode === "string") link.setWantedMode(mode);
+		});
+	};
+	ensureSetModeSub();
 	pi.on("session_start", (_event, ctx) => {
+		ensureSetModeSub();
 		link.sessionStarted(ctx);
 		compact.sync(ctx);
 	});
@@ -85,13 +96,10 @@ function registerEvents(pi: ExtensionAPI, link: Antigravity) {
 		return { cancel: true };
 	});
 	pi.on("session_shutdown", () => {
+		unsubSetMode?.();
+		unsubSetMode = undefined;
 		compact.reset();
 		link.shutdown();
-	});
-	pi.events.on(ACP_EVENT_SET_MODE, (data) => {
-		if (!isRecord(data)) return;
-		const { mode } = data;
-		if (typeof mode === "string") link.setWantedMode(mode);
 	});
 }
 

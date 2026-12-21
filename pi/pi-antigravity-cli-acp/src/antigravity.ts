@@ -2,19 +2,49 @@ import { existsSync, watch } from "node:fs";
 import { basename, dirname } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, VERSION } from "@earendil-works/pi-coding-agent";
 
-import { launch, type RunningAgent, resolveAgent } from "./agent.ts";
+import type { RunningAgent } from "./agent.ts";
 import { type Catalog, learn, PROVIDER, piModels, readCatalog, readCatalogStrict, writeCatalog } from "./catalog.ts";
-import { AcpClient, SignInRequired, type Workspace } from "./client.ts";
+import type { AcpClient, Workspace } from "./client.ts";
 import { Conversation, parseAnchor } from "./conversation.ts";
-import { answerElicitation } from "./elicit.ts";
 import { readFlags } from "./flags.ts";
 import { isRecord } from "./guards.ts";
 import { pick } from "./pick.ts";
 import type { AcpSession, SessionHooks } from "./session.ts";
-import { signIn } from "./sign-in.ts";
+import type { signIn as signInFn } from "./sign-in.ts";
 import { createStream, lastAnchor } from "./stream.ts";
 import { choiceLabels, TOOL_NAME, toolArguments } from "./tool.ts";
-import { workspaceFor } from "./workspace.ts";
+
+let agentModPromise: Promise<typeof import("./agent.ts")> | undefined;
+let clientModPromise: Promise<typeof import("./client.ts")> | undefined;
+let elicitModPromise: Promise<typeof import("./elicit.ts")> | undefined;
+let signInModPromise: Promise<typeof import("./sign-in.ts")> | undefined;
+let workspaceModPromise: Promise<typeof import("./workspace.ts")> | undefined;
+
+const loadAgent = () =>
+	(agentModPromise ??= import("./agent.ts").catch((err) => {
+		agentModPromise = undefined;
+		throw err;
+	}));
+const loadClient = () =>
+	(clientModPromise ??= import("./client.ts").catch((err) => {
+		clientModPromise = undefined;
+		throw err;
+	}));
+const loadElicit = () =>
+	(elicitModPromise ??= import("./elicit.ts").catch((err) => {
+		elicitModPromise = undefined;
+		throw err;
+	}));
+const loadSignIn = () =>
+	(signInModPromise ??= import("./sign-in.ts").catch((err) => {
+		signInModPromise = undefined;
+		throw err;
+	}));
+const loadWorkspace = () =>
+	(workspaceModPromise ??= import("./workspace.ts").catch((err) => {
+		workspaceModPromise = undefined;
+		throw err;
+	}));
 
 const STARTUP_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -256,6 +286,9 @@ export class Antigravity {
 			this.#forget(false);
 		} else if (sessionChanged) {
 			const replaced = this.live?.session.id;
+			if (this.live?.session.turn) {
+				void this.live.session.cancelTurn().catch(() => {});
+			}
 			this.#detachConversation("Pi session changed.");
 			if (replaced !== undefined) void this.#close(replaced);
 		}
@@ -271,6 +304,7 @@ export class Antigravity {
 		this.#pane = ctx;
 		this.#syncTool();
 		this.#showStatus();
+		this.#publishBridgeState();
 	}
 
 	runStarted(ctx: ExtensionContext) {
@@ -314,9 +348,25 @@ export class Antigravity {
 	setWantedMode(id: string) {
 		const clean = id.trim();
 		if (!clean) return;
+		const prevWanted = this.#wantedMode;
+		const conv = this.live;
 		this.#wantedMode = clean;
-		if (this.#connection.kind === "connected" && this.live && clean !== this.live.session.current("mode")) {
-			void this.live.session.select("mode", clean).catch(() => {});
+		if (this.#connection.kind === "connected" && conv && clean !== conv.session.current("mode")) {
+			void conv.session.select("mode", clean).catch((error: unknown) => {
+				if (
+					this.#conversation.kind === "live" &&
+					this.#conversation.conversation === conv &&
+					this.#wantedMode === clean
+				) {
+					this.#wantedMode = conv.session.current("mode") ?? prevWanted;
+					this.#showStatus();
+					this.#publishBridgeState();
+					if (this.#pane?.hasUI) {
+						const detail = error instanceof Error ? error.message : String(error);
+						this.#pane.ui.notify(`Could not switch Antigravity mode to "${clean}": ${detail}`, "warning");
+					}
+				}
+			});
 		}
 		this.#showStatus();
 		this.#publishBridgeState();
@@ -333,18 +383,24 @@ export class Antigravity {
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		this.#clearIdleTimer();
 		if (this.#conversation.kind === "live") {
-			if (
-				anchor === undefined &&
-				this.#conversation.conversation.anchor === undefined &&
-				this.#conversation.conversation.session.turns === 0
-			) {
-				this.#conversation = {
-					...this.#conversation,
-					piSessionId: this.#pane?.sessionManager.getSessionId(),
-				};
+			if (anchor !== undefined && this.#conversation.conversation.anchor !== anchor) {
+				const replaced = this.#conversation.conversation.session.id;
+				this.#detachConversation("Antigravity session changed.");
+				void this.#close(replaced);
+			} else {
+				if (
+					anchor === undefined &&
+					this.#conversation.conversation.anchor === undefined &&
+					this.#conversation.conversation.session.turns === 0
+				) {
+					this.#conversation = {
+						...this.#conversation,
+						piSessionId: this.#pane?.sessionManager.getSessionId(),
+					};
+				}
+				this.#scheduleIdleDisconnect();
+				return Promise.resolve(this.#conversation.conversation);
 			}
-			this.#scheduleIdleDisconnect();
-			return Promise.resolve(this.#conversation.conversation);
 		}
 		if (this.#conversation.kind === "opening") return this.#wait(this.#conversation.ready, signal);
 		const abort = new AbortController();
@@ -354,7 +410,7 @@ export class Antigravity {
 		const timeOut = () => abort.abort(new Error("Antigravity startup timed out."));
 		const started = performance.now();
 		let timer = setTimeout(timeOut, STARTUP_TIMEOUT_MS);
-		const authenticate = async (work: () => ReturnType<typeof signIn>) => {
+		const authenticate = async (work: () => ReturnType<typeof signInFn>) => {
 			clearTimeout(timer);
 			const remaining = Math.max(0, STARTUP_TIMEOUT_MS - (performance.now() - started));
 			try {
@@ -518,6 +574,7 @@ export class Antigravity {
 			this.#dialog(async () => {
 				const pane = this.#pane;
 				if (!pane?.hasUI) return { action: "cancel" };
+				const { answerElicitation } = await loadElicit();
 				return answerElicitation(request, pane.ui, signal);
 			}),
 		changed: (kind, sessionId) => {
@@ -557,6 +614,7 @@ export class Antigravity {
 	}
 
 	async #connect(started: RunningAgent): Promise<AcpClient> {
+		const { AcpClient } = await loadClient();
 		const identity = { name: "pi", title: "Pi", version: VERSION };
 		const connected = await AcpClient.connect(started.stream, identity, this.#hooks);
 		if (this.#connection.kind !== "connecting" || this.#connection.agent !== started) {
@@ -594,21 +652,48 @@ export class Antigravity {
 		if (this.#connection.kind === "connecting") return this.#wait(this.#connection.ready, signal);
 		const cwd = this.#pane?.cwd ?? process.cwd();
 		this.#connectionCwd = cwd;
-		const started = launch(resolveAgent(readFlags(this.#pi).agent), cwd);
+		const agentChoice = readFlags(this.#pi).agent;
 		const deadline = signal ? undefined : new AbortController();
+		const effectiveSignal = signal ?? deadline?.signal;
 		const timer = deadline
 			? setTimeout(() => deadline.abort(new Error("Antigravity startup timed out.")), STARTUP_TIMEOUT_MS)
 			: undefined;
-		const ready = this.#wait(this.#connect(started), signal ?? deadline?.signal)
-			.catch((error: unknown) => {
-				if (this.#connection.kind === "connecting" && this.#connection.agent === started) this.#forget();
-				throw error;
+		const launchReady = loadAgent()
+			.then(({ launch, resolveAgent }) => {
+				if (effectiveSignal?.aborted) throw effectiveSignal.reason;
+				const started = launch(resolveAgent(agentChoice), cwd);
+				if (this.#connection.kind === "connecting") {
+					this.#connection = { kind: "connecting", agent: started, ready };
+				}
+				return this.#connect(started).catch((error: unknown) => {
+					if (this.#connection.kind === "connecting" && this.#connection.agent === started) {
+						this.#connection = { kind: "idle" };
+						this.#connectionCwd = undefined;
+						started.stop();
+						this.#publishBridgeState();
+					}
+					throw error;
+				});
 			})
-			.finally(() => {
-				if (timer !== undefined) clearTimeout(timer);
-				this.#scheduleIdleDisconnect();
+			.catch((error: unknown) => {
+				if (this.#connection.kind === "connecting" && this.#connection.ready === ready) {
+					const agent = this.#connection.agent;
+					this.#connection = { kind: "idle" };
+					this.#connectionCwd = undefined;
+					agent.stop();
+					this.#publishBridgeState();
+				}
+				throw error;
 			});
-		this.#connection = { kind: "connecting", agent: started, ready };
+		const ready = this.#wait(launchReady, effectiveSignal).finally(() => {
+			if (timer !== undefined) clearTimeout(timer);
+			this.#scheduleIdleDisconnect();
+		});
+		const placeholderAgent: RunningAgent = {
+			stream: undefined as unknown as RunningAgent["stream"],
+			stop: () => {},
+		};
+		this.#connection = { kind: "connecting", agent: placeholderAgent, ready };
 		return ready;
 	}
 
@@ -627,12 +712,13 @@ export class Antigravity {
 	async #start(
 		anchor: string | undefined,
 		signal: AbortSignal,
-		authenticate: (work: () => ReturnType<typeof signIn>) => ReturnType<typeof signIn>,
+		authenticate: (work: () => ReturnType<typeof signInFn>) => ReturnType<typeof signInFn>,
 	): Promise<Conversation> {
 		const connected = await this.connected(signal);
 		signal.throwIfAborted();
 		const pane = this.#pane;
 		const trusted = pane?.isProjectTrusted() ?? false;
+		const { workspaceFor } = await loadWorkspace();
 		const { where, notes } = workspaceFor(this.#pi, pane?.cwd ?? process.cwd(), trusted);
 		for (const note of notes) this.#pane?.ui.notify(note, "warning");
 		for (const server of where.mcpServers ?? [])
@@ -644,11 +730,10 @@ export class Antigravity {
 		const conversation = await this.#begin(connected, anchor, where).catch(async (error: unknown) => {
 			signal.throwIfAborted();
 			const title = "Antigravity needs you to sign in";
-			if (
-				!(error instanceof SignInRequired) ||
-				!(await authenticate(() => signIn(connected, this.#pane, title, signal)))
-			)
-				throw error;
+			const { SignInRequired } = await loadClient();
+			if (!(error instanceof SignInRequired)) throw error;
+			const { signIn } = await loadSignIn();
+			if (!(await authenticate(() => signIn(connected, this.#pane, title, signal)))) throw error;
 			signal.throwIfAborted();
 			return this.#begin(connected, anchor, where);
 		});

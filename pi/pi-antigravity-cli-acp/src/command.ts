@@ -1,10 +1,27 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { type Antigravity, noSuchMode } from "./antigravity.ts";
-import { AcpError, reasonOf } from "./client.ts";
+import { AcpError, reasonOf } from "./errors.ts";
 import { pick } from "./pick.ts";
-import { openSaved } from "./sessions.ts";
-import { signIn } from "./sign-in.ts";
+
+let signInModPromise: Promise<typeof import("./sign-in.ts")> | undefined;
+let sessionsModPromise: Promise<typeof import("./sessions.ts")> | undefined;
+
+function loadSignIn() {
+	signInModPromise ??= import("./sign-in.ts").catch((err) => {
+		signInModPromise = undefined;
+		throw err;
+	});
+	return signInModPromise;
+}
+
+function loadSessions() {
+	sessionsModPromise ??= import("./sessions.ts").catch((err) => {
+		sessionsModPromise = undefined;
+		throw err;
+	});
+	return sessionsModPromise;
+}
 
 const USAGE =
 	"Usage: /agy status, /agy mode [id], /agy sessions, /agy login, /agy logout, or /agy <agent command> [input]";
@@ -55,6 +72,7 @@ async function showAgent(link: Antigravity, _value: string | undefined, ctx: Ext
 }
 
 async function logIn(link: Antigravity, _value: string | undefined, ctx: ExtensionContext) {
+	const { signIn } = await loadSignIn();
 	const method = await signIn(await link.connected(), ctx, "Sign in to Antigravity");
 	ctx.ui.notify(method ? `Signed in to Antigravity with ${method.name}.` : "Not signed in to Antigravity.", "info");
 }
@@ -82,7 +100,10 @@ const OWN: Record<string, Subcommand> = {
 	mode: chooseMode,
 	login: logIn,
 	logout: logOut,
-	sessions: (link, _value, ctx) => openSaved(link, ctx),
+	sessions: async (link, _value, ctx) => {
+		const { openSaved } = await loadSessions();
+		return openSaved(link, ctx);
+	},
 };
 
 function runAgentCommand(pi: ExtensionAPI, link: Antigravity, name: string, typed: string, ctx: ExtensionContext) {
