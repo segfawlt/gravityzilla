@@ -65,6 +65,7 @@ ALL_COMPONENTS=(
   memory
   rtk
   playwright
+  agy-tui
   pi-setup
 )
 
@@ -79,6 +80,7 @@ declare -A COMP_DESC=(
   [memory]="Cross-session memory & compound learnings (agent-memory, agy-compound)"
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
   [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
+  [agy-tui]="Pure-Rust Layer 2 daemon & custom TUI (agy-hub, agy-tui, agy-remote + systemd socket)"
   [pi-setup]="Optional Pi TUI & agy acp package (installs this repo into Pi via pi install)"
 )
 
@@ -116,7 +118,7 @@ Selection & Flags (agent / automation friendly):
   -h, --help         Show this help message
 
 Components:
-  Core:   rules, skills, ship, margin, diagnostics, watchdog, memory, rtk
+  Core:   rules, skills, ship, margin, diagnostics, watchdog, memory, rtk, agy-tui
   Opt-in: stats, playwright, pi-setup
 EOF
   exit 0
@@ -444,7 +446,21 @@ probe_all_components() {
     COMP_INSTALLED[playwright]="not installed"
   fi
 
-  # 11. pi-setup (optional)
+  # 11. agy-tui (core, pure-Rust Layer 2)
+  local cargo_ver="no cargo"
+  if command -v cargo >/dev/null 2>&1; then
+    cargo_ver="$(cargo --version 2>/dev/null | head -n1 || echo "installed")"
+  fi
+  COMP_DETECTED[agy-tui]="cargo: $cargo_ver"
+  if [[ -e "$HOME/.local/bin/agy-hub" || -L "$HOME/.local/bin/agy-hub" ]] \
+    && [[ -e "$HOME/.local/bin/agy-tui" || -L "$HOME/.local/bin/agy-tui" ]] \
+    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]]; then
+    COMP_INSTALLED[agy-tui]="installed"
+  else
+    COMP_INSTALLED[agy-tui]="not installed"
+  fi
+
+  # 12. pi-setup (optional)
   local pi_ver="not found" tmux_ver="no tmux"
   if command -v pi >/dev/null 2>&1; then
     pi_ver="$(pi --version 2>/dev/null | head -n1 || echo "installed")"
@@ -922,6 +938,20 @@ run_status_human() {
     check_entry "$SCRIPT_DIR/config/plugins/playwright" "$HOME/.gemini/config/plugins/playwright" "~/.gemini/config/plugins/playwright" || true
   fi
 
+  if should_check_comp agy-tui; then
+    echo "-- [agy-tui] (detected: ${COMP_DETECTED[agy-tui]}):"
+    for b in agy-hub agy-tui agy-remote; do
+      if [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]]; then
+        printf '  %b[OK]%b      ~/.local/bin/%s\n' "$C_GREEN" "$C_RST" "$b"
+      else
+        printf '  %b[MISSING]%b ~/.local/bin/%s\n' "$C_RED" "$C_RST" "$b"
+        DRIFT_COUNT=$((DRIFT_COUNT + 1))
+      fi
+    done
+    check_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket" "~/.config/systemd/user/agy-hub.socket" || true
+    check_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service" "~/.config/systemd/user/agy-hub.service" || true
+  fi
+
   if should_check_comp pi-setup; then
     echo "-- [pi-setup] (detected: ${COMP_DETECTED[pi-setup]}):"
     if pi_setup_configured; then
@@ -1071,6 +1101,17 @@ run_uninstall() {
 
   if [[ "${rm_comp[playwright]}" == true ]]; then
     remove_target_if_managed "$HOME/.gemini/config/plugins/playwright"
+  fi
+
+  if [[ "${rm_comp[agy-tui]}" == true ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now agy-hub.socket agy-hub.service 2>/dev/null || true
+    fi
+    for b in agy-hub agy-tui agy-remote; do
+      remove_target_if_managed "$HOME/.local/bin/$b"
+    done
+    remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.socket"
+    remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.service"
   fi
 
   if [[ "${rm_comp[pi-setup]}" == true ]] && pi_setup_configured; then
@@ -1281,6 +1322,42 @@ deploy_margin() {
   fi
 
   deploy_entry "$src" "$dest"
+}
+
+deploy_agy_tui() {
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    printf '  %b[NOTICE]%b  cargo not found; skipped Rust build for agy-hub, agy-tui, and agy-remote.\n' "$C_YELLOW" "$C_RST"
+    return 0
+  fi
+
+  printf '  %b[CARGO]%b   Running: cargo build --release --workspace\n' "$C_CYAN" "$C_RST"
+  if ! (cd "$REPO_REAL" && cargo build --release --workspace); then
+    printf '  %b[ERROR]%b   cargo build --release --workspace failed.\n' "$C_RED" "$C_RST" >&2
+    return 1
+  fi
+
+  local b src target_base="${CARGO_TARGET_DIR:-$REPO_REAL/target}"
+  for b in agy-hub agy-tui agy-remote; do
+    src="$target_base/release/$b"
+    if [[ -f "$src" ]]; then
+      deploy_entry "$src" "$HOME/.local/bin/$b" "true"
+    else
+      printf '  %b[NOTICE]%b  Expected binary missing: %s\n' "$C_YELLOW" "$C_RST" "$src"
+    fi
+  done
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    if systemctl --user daemon-reload && systemctl --user enable --now agy-hub.socket; then
+      printf '  %b[PASS]%b    Enabled and started agy-hub.socket\n' "$C_GREEN" "$C_RST"
+    else
+      printf '  %b[NOTICE]%b  Could not enable agy-hub.socket automatically; run systemctl --user enable --now agy-hub.socket\n' "$C_YELLOW" "$C_RST"
+    fi
+  else
+    printf '  %b[NOTICE]%b  systemctl --user is not active; skipped agy-hub.socket activation.\n' "$C_YELLOW" "$C_RST"
+  fi
 }
 
 deploy_pi_setup() {
@@ -1635,6 +1712,11 @@ fi
 if [[ "${COMP_SELECTED[playwright]}" == true ]]; then
   printf '%b-- [playwright]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[playwright]}" "$C_RST"
   deploy_entry "$SCRIPT_DIR/config/plugins/playwright" "$HOME/.gemini/config/plugins/playwright"
+fi
+
+if [[ "${COMP_SELECTED[agy-tui]}" == true ]]; then
+  printf '%b-- [agy-tui]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[agy-tui]}" "$C_RST"
+  deploy_agy_tui
 fi
 
 if [[ "${COMP_SELECTED[pi-setup]}" == true ]]; then

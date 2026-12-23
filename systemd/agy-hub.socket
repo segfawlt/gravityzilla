@@ -1,0 +1,12 @@
+[Unit]
+Description=Gravityzilla agy-hub Unix & Tailscale-loopback activation socket
+
+[Socket]
+ListenStream=%t/agy/hub.sock
+ListenStream=127.0.0.1:8788
+DirectoryMode=0700
+SocketMode=0600
+Accept=no
+
+[Install]
+WantedBy=sockets.target

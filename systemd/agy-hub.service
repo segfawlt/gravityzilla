@@ -1,0 +1,12 @@
+[Unit]
+Description=Gravityzilla agy-hub session & ACP daemon
+Requires=agy-hub.socket
+After=agy-hub.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agy-hub
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+UMask=0077

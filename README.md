@@ -100,7 +100,50 @@ gravityzilla/
 
 ---
 
-## Layer 2 — Pi Package (`pi/`)
+## Layer 2: Pure-Rust Hub & Custom TUI (`crates/`)
+
+The Rust workspace replaces `InteractiveMode` and the `tmux` pool with three binaries: `agy-hub`, `agy-tui`, and `agy-remote`.
+`agy-hub` runs as a single user daemon that multiplexes `agy acp` sessions over Unix and loopback sockets.
+
+| Component | Path / Binary | Role |
+| :--- | :--- | :--- |
+| **Core Library** | `crates/agy-core` | Shared protocol types, state machines, quota parser, and `openat` `O_NOFOLLOW` file guards |
+| **Session Daemon** | `agy-hub` | Manages ACP processes, session state, and socket listeners on `%t/agy/hub.sock` and `127.0.0.1:8788` |
+| **Custom TUI** | `agy-tui` | Native Ratatui client with direct layout control, Telescope switcher, quota picker, and floating toasts |
+| **Remote Exposure** | `agy-remote` | Exposes the loopback hub to Tailscale clients via `tailscale serve --https=9443` |
+
+### Systemd Socket Activation
+
+`install.sh` deploys `systemd/agy-hub.socket` and `systemd/agy-hub.service` to `~/.config/systemd/user/`.
+Socket activation keeps idle RAM at `0 MB` until a client connects to `%t/agy/hub.sock` or `127.0.0.1:8788`.
+Enable it manually on systemd hosts with:
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now agy-hub.socket
+```
+
+### Keybindings
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Alt+S` | Open the prefix-sigil session switcher |
+| `Alt+P` | Open the quota-aware model picker |
+| `Alt+I` | Open the toast inbox |
+| `Alt+A` | Accept the active permission toast action |
+| `Alt+D` | Deny the active permission toast action |
+| `Alt+Z` | Undo the active archive toast action |
+
+### Verification
+
+Run the Rust workspace tests from the repository root:
+
+```bash
+cargo test --workspace
+```
+
+---
+
+## Legacy Layer 2: Pi Package (`pi/`)
 
 | Extension / Module | Role | Default Shortcuts / Commands |
 | :--- | :--- | :--- |

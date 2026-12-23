@@ -1,0 +1,23 @@
+[package]
+name = "agy-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agy-hub"
+path = "src/main.rs"
+
+[[bin]]
+name = "agy-remote"
+path = "src/bin/agy_remote.rs"
+
+[dependencies]
+agy-core = { path = "../agy-core" }
+tokio.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
