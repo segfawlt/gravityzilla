@@ -35,7 +35,7 @@ export type SessionProgress = SessionProgressItem;
 export function resolveProgressPillRole(
 	progress: Pick<SessionProgress, "status" | "doneCount" | "totalCount">,
 ): PanelColorRole {
-	if (progress.status === "working" || progress.status === "planning") return "warning";
+	if (progress.status === "working" || progress.status === "planning") return "active";
 	if (
 		progress.totalCount > 0 &&
 		progress.doneCount === progress.totalCount &&

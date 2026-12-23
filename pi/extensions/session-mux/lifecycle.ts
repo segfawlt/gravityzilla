@@ -42,6 +42,116 @@ export function writeReloadSeq(agentDir = resolveDefaultAgentDir()): string {
 	return token;
 }
 
+export const MUX_ACTION_NOTICE_TTL_MS = 8_000;
+
+export type MuxActionNoticeLevel = "info" | "warning" | "error";
+
+export interface MuxActionNotice {
+	id: string;
+	ts: number;
+	sourcePid: number;
+	level: MuxActionNoticeLevel;
+	message: string;
+	deliverToFreshMount?: boolean;
+}
+
+export function defaultActionNoticePath(agentDir = resolveDefaultAgentDir()): string {
+	return join(agentDir, "mux", "action-notice.json");
+}
+
+export function sanitizeActionNoticeMessage(raw: string): string {
+	let out = "";
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (code === 0x1b) {
+			const next = raw[i + 1];
+			if (next === "[") {
+				i += 2;
+				while (i < raw.length) {
+					const c = raw.charCodeAt(i);
+					if (c >= 0x40 && c <= 0x7e) break;
+					i++;
+				}
+				continue;
+			}
+			if (next === "]") {
+				i += 2;
+				while (i < raw.length) {
+					const c = raw.charCodeAt(i);
+					if (c === 0x07) break;
+					if (c === 0x1b && raw[i + 1] === "\\") {
+						i++;
+						break;
+					}
+					i++;
+				}
+				continue;
+			}
+			if (next !== undefined) i++;
+			continue;
+		}
+		if (code === 0x09 || code === 0x0a || code === 0x0d) {
+			out += " ";
+			continue;
+		}
+		if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+			continue;
+		}
+		out += raw[i];
+	}
+	return out.replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+export function writeMuxActionNotice(
+	opts: {
+		message: string;
+		level?: MuxActionNoticeLevel;
+		sourcePid?: number;
+		deliverToFreshMount?: boolean;
+	},
+	agentDir = resolveDefaultAgentDir(),
+): MuxActionNotice | null {
+	const message = sanitizeActionNoticeMessage(opts.message);
+	if (!message) return null;
+	const ts = Date.now();
+	const sourcePid = opts.sourcePid ?? process.pid;
+	const notice: MuxActionNotice = {
+		id: `${ts}:${sourcePid}:${randomUUID().slice(0, 8)}`,
+		ts,
+		sourcePid,
+		level: opts.level ?? "info",
+		message,
+		...(opts.deliverToFreshMount ? { deliverToFreshMount: true } : {}),
+	};
+	writeFileAtomicSecure(defaultActionNoticePath(agentDir), `${JSON.stringify(notice)}\n`);
+	return notice;
+}
+
+export function readMuxActionNotice(agentDir = resolveDefaultAgentDir()): MuxActionNotice | null {
+	try {
+		const raw = JSON.parse(readFileSync(defaultActionNoticePath(agentDir), "utf8")) as Partial<MuxActionNotice>;
+		if (!raw || typeof raw !== "object") return null;
+		const id = typeof raw.id === "string" ? raw.id.trim() : "";
+		if (!id || typeof raw.ts !== "number" || !Number.isFinite(raw.ts) || typeof raw.sourcePid !== "number") {
+			return null;
+		}
+		const message = typeof raw.message === "string" ? sanitizeActionNoticeMessage(raw.message) : "";
+		if (!message) return null;
+		const level: MuxActionNoticeLevel =
+			raw.level === "warning" || raw.level === "error" || raw.level === "info" ? raw.level : "info";
+		return {
+			id,
+			ts: raw.ts,
+			sourcePid: raw.sourcePid,
+			level,
+			message,
+			...(raw.deliverToFreshMount === true ? { deliverToFreshMount: true } : {}),
+		};
+	} catch {
+		return null;
+	}
+}
+
 export const DEFAULT_UI_STATE_PATH = defaultUiStatePath();
 const CLEANUP_WORKER_PATH = join(dirname(fileURLToPath(import.meta.url)), "cleanup-worker.mjs");
 

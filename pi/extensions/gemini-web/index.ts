@@ -65,11 +65,19 @@ import {
 	resolveBackendRequest,
 } from "./status.ts";
 import type { RequestMetaInfo, StreamStatusComment } from "./stream.ts";
+import {
+	extractRecoveredContentText,
+	GeminiWebActionBar,
+	type GeminiWebActionId,
+	renderRecoveredGeminiWebMessage,
+} from "./ui.ts";
 import type { WebChatBindingEntry } from "./web-chats.ts";
 
 const WEB_CHAT_BINDING_CUSTOM_TYPE = "gemini-web:web-binding";
 const STATUS_KEY = "gemini-web";
 const WIDGET_KEY = "gemini-web-status";
+const ACTION_BAR_WIDGET_KEY = "gemini-web-actions";
+const ACTION_BAR_SHORTCUT = "alt+r";
 const RUN_ANCHOR_CUSTOM_TYPE = "gemini-web:run";
 const RECOVERY_WARNING_CUSTOM_TYPE = "gemini-web:recovery-warning";
 const STATUS_POLL_MS = 4_000;
@@ -108,6 +116,7 @@ interface ReconcileRequest {
 	ctx: ExtensionContext | undefined;
 	reason: ReconcileTriggerReason;
 	forceWarn?: boolean;
+	notifyResult?: boolean;
 	preFetchedStatus?: FetchLiveStatusResult;
 	wasRemoteRunning?: boolean;
 }
@@ -185,17 +194,7 @@ function hasConversationTurns(entries: readonly unknown[]): boolean {
 }
 
 function extractContentText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		const rec = block as Record<string, unknown>;
-		if (rec.type === "text" && typeof rec.text === "string" && rec.text.length > 0) {
-			parts.push(rec.text);
-		}
-	}
-	return parts.join("\n");
+	return extractRecoveredContentText(content);
 }
 
 function findWebBindingEntry(ctx: ExtensionContext | undefined): WebChatBindingEntry | null {
@@ -376,6 +375,9 @@ function extractBranchLocalAssistantState(
 				currentThreadSessionId;
 			if (msgSid) currentThreadSessionId = msgSid;
 			lastCompletedOrUserIndex = i;
+			if (det?.role === "user") {
+				continue;
+			}
 			if (!targetSessionId || !msgSid || msgSid === targetSessionId) {
 				const text = extractContentText(rawContent);
 				if (normalizeTextForHash(text).length > 0) {
@@ -438,6 +440,54 @@ function extractBranchLocalAssistantState(
 	return texts;
 }
 
+function extractTrailingPendingLocalUserText(ctx: ExtensionContext | undefined): string {
+	const entries = readBranchEntries(ctx);
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as
+			| {
+					type?: string;
+					customType?: string;
+					content?: unknown;
+					details?: unknown;
+					message?: {
+						role?: string;
+						stopReason?: string;
+						customType?: string;
+						content?: unknown;
+						details?: unknown;
+					};
+			  }
+			| undefined;
+		if (!entry) continue;
+		if (entry.type === "custom_message" && entry.customType === RECOVERED_CUSTOM_TYPE) {
+			const det =
+				entry.details && typeof entry.details === "object" && !Array.isArray(entry.details)
+					? (entry.details as Record<string, unknown>)
+					: undefined;
+			return det?.role === "user" ? extractContentText(entry.content).trim() : "";
+		}
+		if (entry.type !== "message" || !entry.message) continue;
+		const msg = entry.message;
+		if (msg.role === "custom" && msg.customType === RECOVERED_CUSTOM_TYPE) {
+			const det =
+				msg.details && typeof msg.details === "object" && !Array.isArray(msg.details)
+					? (msg.details as Record<string, unknown>)
+					: undefined;
+			return det?.role === "user" ? extractContentText(msg.content).trim() : "";
+		}
+		if (msg.role === "user") {
+			return extractContentText(msg.content).trim();
+		}
+		if (msg.role === "assistant") {
+			if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+				continue;
+			}
+			return "";
+		}
+	}
+	return "";
+}
+
 function noUsage(): AssistantMessage["usage"] {
 	return {
 		input: 0,
@@ -478,7 +528,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let reconcileAbort: AbortController | null = null;
 	let reconcileInFlight = false;
 	let reconcileLoopPromise: Promise<void> | null = null;
+	let activeReconcileGen = -1;
 	let queuedReconcile: ReconcileRequest | null = null;
+	let queuedReconcileGen = -1;
 	let activeAnchor: GeminiWebRunAnchor | null = null;
 	let lastPersistedAnchor: GeminiWebRunAnchor | null = null;
 	let lastUnfinishedStreamText = "";
@@ -492,7 +544,13 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	let lastEmittedBusy: boolean | null = null;
 	let unsubFooterSlot: (() => void) | null = null;
 	let unsubMuxParked: (() => void) | null = null;
+	let unsubReconcile: (() => void) | null = null;
+	let unsubAction: (() => void) | null = null;
 	let unsubChatBridge: (() => void) | null = null;
+	let syncingInFlight = false;
+	let actionBarComp: GeminiWebActionBar | null = null;
+	let actionBarMountedCtx: ExtensionContext | null = null;
+	let lastActionBarSig = "";
 	let lastAdvancedAnchor = "";
 	let revertingModelSelect = false;
 
@@ -583,11 +641,73 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		elapsedTimer.unref?.();
 	};
 
+	const getActionBarState = () => {
+		const hasChat = Boolean(
+			uiState.cid ||
+				activeAnchor?.cid ||
+				activeAnchor?.sessionId ||
+				activeAnchor?.requestId ||
+				findWebBindingEntry(latestCtx)?.cid,
+		);
+		return {
+			running: uiState.streamActive || uiState.remoteRunning,
+			syncing: syncingInFlight,
+			hasChat,
+		};
+	};
+
+	const unmountActionBar = (ctx: ExtensionContext | undefined = actionBarMountedCtx ?? latestCtx) => {
+		if (actionBarMountedCtx?.hasUI && typeof actionBarMountedCtx.ui?.setWidget === "function") {
+			actionBarMountedCtx.ui.setWidget(ACTION_BAR_WIDGET_KEY, undefined);
+		} else if (actionBarMountedCtx && ctx?.hasUI && typeof ctx.ui?.setWidget === "function") {
+			ctx.ui.setWidget(ACTION_BAR_WIDGET_KEY, undefined);
+		}
+		actionBarMountedCtx = null;
+		lastActionBarSig = "";
+	};
+
+	const syncActionBar = (ctx: ExtensionContext | undefined = latestCtx) => {
+		const shouldMount =
+			!disposed &&
+			selected(ctx) &&
+			Boolean(ctx?.hasUI && ctx.mode === "tui" && typeof ctx.ui?.setWidget === "function");
+		if (!shouldMount || !ctx) {
+			unmountActionBar(ctx);
+			return;
+		}
+		if (!actionBarComp) {
+			actionBarComp = new GeminiWebActionBar({
+				getTheme: () => latestCtx?.ui?.theme,
+				getState: getActionBarState,
+				onAction: (action) => {
+					void dispatchGeminiWebAction(action, latestCtx ?? ctx);
+				},
+			});
+		}
+		const st = getActionBarState();
+		const sig = `${st.running ? 1 : 0}|${st.syncing ? 1 : 0}|${st.hasChat ? 1 : 0}`;
+		if (actionBarMountedCtx !== ctx) {
+			actionBarMountedCtx = ctx;
+			lastActionBarSig = sig;
+			actionBarComp.invalidate();
+			ctx.ui.setWidget(ACTION_BAR_WIDGET_KEY, () => actionBarComp as GeminiWebActionBar, {
+				placement: "aboveEditor",
+			});
+			return;
+		}
+		if (sig !== lastActionBarSig) {
+			lastActionBarSig = sig;
+			actionBarComp.invalidate();
+			getActiveTui()?.requestRender();
+		}
+	};
+
 	const renderLiveUi = (ctx: ExtensionContext | undefined = latestCtx) => {
 		if (parkedInMux && (uiState.streamActive || uiState.remoteRunning)) {
 			clearElapsedTimer();
 			return;
 		}
+		syncActionBar(ctx);
 		const isSelected = selected(ctx);
 		const showWidget =
 			!disposed && (uiState.streamActive || uiState.remoteRunning) && (isSelected || uiState.manualWatch);
@@ -772,7 +892,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		const restored = restoreBranchAnchor(targetCtx);
 		const binding = findWebBindingEntry(targetCtx);
 		let workingAnchor = activeAnchor ?? restored.anchor;
-		if (!workingAnchor && binding && (selected(targetCtx) || binding.inProgressOnOpen)) {
+		if (!workingAnchor && binding) {
 			workingAnchor = {
 				version: 1,
 				sessionId: binding.sessionId,
@@ -831,7 +951,12 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					req.preFetchedStatus ??
 					(await fetchChatLiveStatus(
 						baseUrl,
-						{ cid: resolvedCid || undefined, sessionId: sessionId || undefined, limit: 6 },
+						{
+							cid: resolvedCid || undefined,
+							sessionId: sessionId || undefined,
+							...(binding ? { account: binding.account } : {}),
+							limit: 6,
+						},
 						{ apiKey, signal },
 					));
 				if (isStale()) return;
@@ -866,6 +991,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 						}
 						emitRemoteBusy(true, false);
 						renderLiveUi(targetCtx);
+						if (req.notifyResult) {
+							notifyUi(targetCtx, "Gemini Web task is still running — live watch attached.", "info");
+						}
 						scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
 						return;
 					}
@@ -938,9 +1066,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 			if (resolvedCid) {
 				const txRes = await fetchChatTranscript(baseUrl, resolvedCid, {
-					tail: 20,
-					role: "assistant",
-					limit: 200,
+					tail: 80,
+					role: "",
+					limit: 500,
+					...(binding ? { account: binding.account } : {}),
 					apiKey,
 					signal,
 				});
@@ -951,13 +1080,38 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					const transcriptPlan = planTranscriptRecovery({
 						remoteTurns: tx.turns,
 						localAssistantTexts,
+						pendingLocalUserText: extractTrailingPendingLocalUserText(targetCtx),
 						anchor: nextAnchor,
 						totalTurns: tx.totalTurns || latestStatusTurns,
 					});
+					const hasUserTurns = tx.turns.some((t) => t.role === "user");
+					const assistantCount = tx.turns.filter((t) => !t.role || t.role === "assistant").length;
+					const remoteExchangeCount =
+						binding || hasUserTurns ? assistantCount : Math.max(assistantCount, transcriptPlan.remoteTurns ?? 0);
 
 					if (transcriptPlan.kind === "recovered" && transcriptPlan.turns.length > 0) {
 						for (const turn of transcriptPlan.turns) {
 							try {
+								if (turn.userText) {
+									pi.sendMessage?.(
+										{
+											customType: RECOVERED_CUSTOM_TYPE,
+											content: turn.userText,
+											display: true,
+											details: {
+												cid: resolvedCid || undefined,
+												sessionId: sessionId || undefined,
+												anchor: anchorTag,
+												source: "chat",
+												role: "user",
+												rid: turn.rid,
+												ordinal: turn.ordinal && turn.ordinal > 1 ? turn.ordinal - 1 : undefined,
+												recoveredAt: Date.now(),
+											},
+										},
+										{ triggerTurn: false },
+									);
+								}
 								pi.sendMessage?.(
 									{
 										customType: RECOVERED_CUSTOM_TYPE,
@@ -976,6 +1130,36 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 									},
 									{ triggerTurn: false },
 								);
+							} catch {}
+						}
+
+						if (binding) {
+							try {
+								const { readWebChatBindings, writeWebChatBindings } = await loadWebChatsModule();
+								if (!isStale()) {
+									const bindings = readWebChatBindings(agentDir);
+									const bKey = `${binding.account}:${binding.cid}`;
+									const record = bindings[bKey];
+									if (record) {
+										const hasFreshTxRid = Boolean(transcriptPlan.latestRid);
+										const nextRid = hasFreshTxRid
+											? (transcriptPlan.latestRid ?? record.lastRid)
+											: record.lastRid;
+										const nextRcid = hasFreshTxRid ? (transcriptPlan.latestRcid ?? "") : record.lastRcid;
+										bindings[bKey] = {
+											...record,
+											lastRid: nextRid,
+											lastRcid: nextRcid,
+											lastRemoteOrdinal: Math.max(
+												record.lastRemoteOrdinal,
+												latestStatusTurns,
+												remoteExchangeCount,
+											),
+											updatedAt: Date.now(),
+										};
+										writeWebChatBindings(agentDir, bindings);
+									}
+								}
 							} catch {}
 						}
 
@@ -998,11 +1182,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 							awaitingReconcile: false,
 							lastReconciledRid: transcriptPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
 							lastReconciledRcid: transcriptPlan.latestRcid || nextAnchor.lastReconciledRcid,
-							lastRemoteTurns: Math.max(
-								nextAnchor.lastRemoteTurns ?? 0,
-								transcriptPlan.remoteTurns ?? 0,
-								latestStatusTurns,
-							),
+							lastRemoteTurns: Math.max(nextAnchor.lastRemoteTurns ?? 0, remoteExchangeCount, latestStatusTurns),
 							reconciledRids: appendBoundedUnique(nextAnchor.reconciledRids, allRids, MAX_RECONCILED_RIDS),
 							reconciledTextHashes: appendBoundedUnique(
 								nextAnchor.reconciledTextHashes,
@@ -1017,11 +1197,15 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 						settleRemoteIdle({
 							notifyIfNewTurn: wasRemoteRunning,
 							forceNotify: req.reason === "settle" && wasRemoteRunning,
-							latestTurnsCount: latestStatusTurns || transcriptPlan.remoteTurns,
+							latestTurnsCount: latestStatusTurns || remoteExchangeCount,
 							latestRid: transcriptPlan.latestRid || latestStatusRid,
 							headline: statusHeadline,
 							emitSettledEvent: wasRemoteRunning || req.reason === "settle",
 						});
+						if (req.notifyResult) {
+							const count = transcriptPlan.turns.length;
+							notifyUi(targetCtx, `Synced ${count} new Gemini Web ${count === 1 ? "turn" : "turns"}.`, "info");
+						}
 						return;
 					}
 
@@ -1053,11 +1237,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 							awaitingReconcile: false,
 							lastReconciledRid: transcriptPlan.latestRid || latestStatusRid || nextAnchor.lastReconciledRid,
 							lastReconciledRcid: transcriptPlan.latestRcid || nextAnchor.lastReconciledRcid,
-							lastRemoteTurns: Math.max(
-								nextAnchor.lastRemoteTurns ?? 0,
-								transcriptPlan.remoteTurns ?? 0,
-								latestStatusTurns,
-							),
+							lastRemoteTurns: Math.max(nextAnchor.lastRemoteTurns ?? 0, remoteExchangeCount, latestStatusTurns),
 							reconciledRids: appendBoundedUnique(nextAnchor.reconciledRids, allRids, MAX_RECONCILED_RIDS),
 							reconciledTextHashes: appendBoundedUnique(
 								nextAnchor.reconciledTextHashes,
@@ -1076,6 +1256,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 							headline: statusHeadline,
 							emitSettledEvent: wasRemoteRunning,
 						});
+						if (req.notifyResult) {
+							notifyUi(targetCtx, "Gemini Web chat is already up to date.", "info");
+						}
 						return;
 					}
 
@@ -1220,6 +1403,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				}
 				emitRemoteBusy(true, false);
 				renderLiveUi(targetCtx);
+				if (req.notifyResult) {
+					notifyUi(targetCtx, "Gemini Web task is still running — live watch attached.", "info");
+				}
 				scheduleNextPoll(parkedInMux ? parkedPollIntervalMs : pollIntervalMs);
 				return;
 			}
@@ -1294,6 +1480,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					headline: statusHeadline,
 					emitSettledEvent: wasRemoteRunning || req.reason === "settle",
 				});
+				if (req.notifyResult && trackerPlan.kind === "recovered") {
+					const count = trackerPlan.turns.length;
+					notifyUi(targetCtx, `Synced ${count} new Gemini Web ${count === 1 ? "turn" : "turns"}.`, "info");
+				}
 				return;
 			}
 
@@ -1327,6 +1517,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 						headline: statusHeadline,
 						emitSettledEvent: wasRemoteRunning,
 					});
+					if (req.notifyResult) {
+						notifyUi(targetCtx, "Gemini Web chat is already up to date.", "info");
+					}
 					return;
 				}
 			}
@@ -1357,6 +1550,9 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					headline: statusHeadline,
 					emitSettledEvent: wasRemoteRunning,
 				});
+				if (req.notifyResult) {
+					notifyUi(targetCtx, "Gemini Web chat is already up to date.", "info");
+				}
 				return;
 			}
 
@@ -1413,6 +1609,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		opts: {
 			reason: ReconcileTriggerReason;
 			forceWarn?: boolean;
+			notifyResult?: boolean;
 			preFetchedStatus?: FetchLiveStatusResult;
 			wasRemoteRunning?: boolean;
 		},
@@ -1425,40 +1622,82 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			ctx: ctx ?? latestCtx,
 			reason: opts.reason,
 			forceWarn: opts.forceWarn,
+			notifyResult: opts.notifyResult,
 			preFetchedStatus: opts.preFetchedStatus,
 			wasRemoteRunning: opts.wasRemoteRunning,
 		};
 
 		if (reconcileInFlight) {
-			queuedReconcile = {
-				ctx: incoming.ctx ?? queuedReconcile?.ctx,
-				reason: incoming.reason === "manual" || queuedReconcile?.reason === "manual" ? "manual" : incoming.reason,
-				forceWarn: Boolean(incoming.forceWarn || queuedReconcile?.forceWarn),
-				preFetchedStatus: incoming.preFetchedStatus,
-				wasRemoteRunning: Boolean(incoming.wasRemoteRunning || queuedReconcile?.wasRemoteRunning),
-			};
+			if (
+				activeReconcileGen === branchGen &&
+				incoming.reason === "manual" &&
+				!incoming.preFetchedStatus &&
+				syncingInFlight &&
+				!queuedReconcile
+			) {
+				return reconcileLoopPromise ?? Promise.resolve();
+			}
+			const sameQueuedGen = queuedReconcile !== null && queuedReconcileGen === branchGen;
+			queuedReconcile =
+				sameQueuedGen && queuedReconcile
+					? {
+							ctx: incoming.ctx ?? queuedReconcile.ctx,
+							reason:
+								incoming.reason === "manual" || queuedReconcile.reason === "manual"
+									? "manual"
+									: incoming.reason,
+							forceWarn: Boolean(incoming.forceWarn || queuedReconcile.forceWarn),
+							notifyResult: Boolean(incoming.notifyResult || queuedReconcile.notifyResult),
+							preFetchedStatus: incoming.preFetchedStatus,
+							wasRemoteRunning: Boolean(incoming.wasRemoteRunning || queuedReconcile.wasRemoteRunning),
+						}
+					: incoming;
+			queuedReconcileGen = branchGen;
+			if (incoming.reason === "manual" && !syncingInFlight) {
+				syncingInFlight = true;
+				syncActionBar(incoming.ctx);
+			}
 			return reconcileLoopPromise ?? Promise.resolve();
 		}
 
 		reconcileInFlight = true;
-		const startGen = branchGen;
+		if (incoming.reason === "manual") {
+			syncingInFlight = true;
+			syncActionBar(incoming.ctx);
+		}
 		const loop = (async () => {
 			let current: ReconcileRequest | null = incoming;
+			let currentGen = branchGen;
+			activeReconcileGen = currentGen;
 			try {
-				while (current && !disposed && !uiState.streamActive && startGen === branchGen) {
+				while (current && !disposed && !uiState.streamActive && currentGen === branchGen) {
 					const pass = current;
 					current = null;
 					await executeReconcilePass(pass);
-					if (queuedReconcile && !disposed && !uiState.streamActive && startGen === branchGen) {
+					if (queuedReconcile && !disposed && !uiState.streamActive && queuedReconcileGen === branchGen) {
 						current = queuedReconcile;
+						currentGen = queuedReconcileGen;
+						activeReconcileGen = currentGen;
 						queuedReconcile = null;
+						queuedReconcileGen = -1;
+						const nextSyncing = current.reason === "manual";
+						if (nextSyncing !== syncingInFlight) {
+							syncingInFlight = nextSyncing;
+							syncActionBar(current.ctx);
+						}
 					} else {
 						queuedReconcile = null;
+						queuedReconcileGen = -1;
 					}
 				}
 			} finally {
 				reconcileInFlight = false;
 				reconcileLoopPromise = null;
+				activeReconcileGen = -1;
+				if (syncingInFlight) {
+					syncingInFlight = false;
+					syncActionBar(latestCtx);
+				}
 			}
 		})();
 		reconcileLoopPromise = loop;
@@ -1491,9 +1730,15 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		try {
 			const { baseUrl, apiKey } = await resolvePollAuth();
 			if (disposed || myGen !== pollGen) return;
+			const binding = findWebBindingEntry(latestCtx);
 			res = await fetchChatLiveStatus(
 				baseUrl,
-				{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
+				{
+					cid: queryCid || undefined,
+					sessionId: querySessionId || undefined,
+					...(binding && !uiState.manualWatch ? { account: binding.account } : {}),
+					limit: 6,
+				},
 				{ apiKey, signal: controller.signal },
 			);
 		} finally {
@@ -1915,6 +2160,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	};
 
 	const updateStatus = (ctx: ExtensionContext | undefined) => {
+		syncActionBar(ctx);
 		if (!ctx?.hasUI) return;
 		const badge = selected(ctx) ? formatFooterBadge(uiState) : undefined;
 		lastFooterBadge = badge ?? "";
@@ -1951,8 +2197,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		unsubChatBridge = registerGeminiWebChatBridge({
 			listChats: async (opts) => (await getOrCreateChatBridge()).listChats(opts),
 			openOrMaterializeChat: async (opts) => (await getOrCreateChatBridge()).openOrMaterializeChat(opts),
-			onLocalSessionDeleted: async (sessionFile) =>
-				(await getOrCreateChatBridge()).onLocalSessionDeleted(sessionFile),
+			onLocalSessionDeleted: async (sessionFile, meta) =>
+				(await getOrCreateChatBridge()).onLocalSessionDeleted(sessionFile, meta),
 		});
 	};
 
@@ -1962,7 +2208,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		const binding = findWebBindingEntry(ctx);
 		const baseAnchor =
 			restored.anchor ??
-			(binding && (selected(ctx) || binding.inProgressOnOpen)
+			(binding
 				? {
 						version: 1 as const,
 						sessionId: binding.sessionId,
@@ -2042,34 +2288,48 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 							reason: "unpark",
 							wasRemoteRunning: uiState.remoteRunning,
 						});
+					} else if (findWebBindingEntry(latestCtx)) {
+						clearPollTimer();
+						void reconcileRemoteRun(latestCtx, {
+							reason: "unpark",
+							wasRemoteRunning: uiState.remoteRunning,
+						});
 					} else if (uiState.remoteRunning) {
 						clearPollTimer();
 						void pollStatusOnce({ scheduleFollowUp: true });
 					}
 				}
 			}) ?? null;
+		if (!unsubReconcile) {
+			unsubReconcile =
+				pi.events?.on?.("gemini-web:reconcile", () => {
+					if (!disposed && !uiState.streamActive) {
+						void reconcileRemoteRun(latestCtx, { reason: "manual" });
+					}
+				}) ?? null;
+		}
+		if (!unsubAction) {
+			unsubAction =
+				pi.events?.on?.("gemini-web:action", (data) => {
+					if (disposed || !latestCtx) return;
+					const action = (data as { action?: unknown } | undefined)?.action;
+					if (
+						action === "reload" ||
+						action === "status" ||
+						action === "chats" ||
+						action === "open" ||
+						action === "save" ||
+						action === "config"
+					) {
+						void dispatchGeminiWebAction(action, latestCtx);
+					}
+				}) ?? null;
+		}
 	};
 
-	pi.registerMessageRenderer?.(RECOVERED_CUSTOM_TYPE, (message, _options, theme) => {
-		const details =
-			message.details && typeof message.details === "object" && !Array.isArray(message.details)
-				? (message.details as Record<string, unknown>)
-				: {};
-		const fromTracker = details.source === "tracker";
-		const label = fromTracker ? "Gemini Web recovered output (local tracker — partial)" : "Gemini Web recovered turn";
-		const cidPart = typeof details.cid === "string" && details.cid.trim() ? ` · ${details.cid.trim()}` : "";
-		const header = `${theme.fg("customMessageLabel", theme.bold(label))}${cidPart ? theme.fg("dim", cidPart) : ""}`;
-		const body = extractContentText(message.content);
-
-		const container = new Container();
-		const box = new Box(1, 0, (line) => theme.bg("customMessageBg", line));
-		box.addChild(new Text(header, 0, 0));
-		if (body) {
-			box.addChild(new Text(theme.fg("customMessageText", body), 0, 0));
-		}
-		container.addChild(box);
-		return container;
-	});
+	pi.registerMessageRenderer?.(RECOVERED_CUSTOM_TYPE, (message, options, theme) =>
+		renderRecoveredGeminiWebMessage(message, options, theme),
+	);
 
 	pi.registerEntryRenderer?.(RECOVERY_WARNING_CUSTOM_TYPE, (entry, _options, theme) => {
 		const data =
@@ -2132,6 +2392,14 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 				rawRec.details && typeof rawRec.details === "object" && !Array.isArray(rawRec.details)
 					? (rawRec.details as Record<string, unknown>)
 					: undefined;
+			const text = extractContentText(rawRec.content);
+			if (det?.role === "user") {
+				return {
+					role: "user" as const,
+					content: text,
+					timestamp: typeof rawRec.timestamp === "number" ? rawRec.timestamp : Date.now(),
+				};
+			}
 			const explicitAnchor = typeof det?.anchor === "string" && det.anchor.trim() ? det.anchor.trim() : undefined;
 			const detSid = typeof det?.sessionId === "string" && det.sessionId.trim() ? det.sessionId.trim() : undefined;
 			const fallbackSid = detSid || runningParsed?.sessionId;
@@ -2146,7 +2414,6 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 					: undefined);
 			const parsedNext = parseAnchor(anchor);
 			if (parsedNext) runningParsed = parsedNext;
-			const text = extractContentText(rawRec.content);
 			const assistantMsg: AssistantMessage = {
 				role: "assistant",
 				api: ctx.model?.api ?? "gemini-web-tasks",
@@ -2168,6 +2435,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		latestCtx = ctx;
 		branchGen += 1;
 		queuedReconcile = null;
+		queuedReconcileGen = -1;
+		syncingInFlight = false;
 		lastAdvancedAnchor = "";
 		ensureFooterSlot();
 		ensureChatBridge();
@@ -2183,12 +2452,15 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 			void refreshCatalog(ctx).catch(() => {});
 		}
 		syncBranchAnchorAndReconcile(ctx, "session-start");
+		syncActionBar(ctx);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		latestCtx = ctx;
 		branchGen += 1;
 		queuedReconcile = null;
+		queuedReconcileGen = -1;
+		syncingInFlight = false;
 		lastAdvancedAnchor = "";
 		stopAllPolling();
 		postStreamBaseline = null;
@@ -2197,6 +2469,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		emitRemoteBusy(false);
 		renderLiveUi(ctx);
 		syncBranchAnchorAndReconcile(ctx, "tree");
+		syncActionBar(ctx);
 	});
 
 	pi.on("model_select", async (event, ctx) => {
@@ -2237,6 +2510,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		disposed = true;
 		branchGen += 1;
 		queuedReconcile = null;
+		queuedReconcileGen = -1;
+		syncingInFlight = false;
 		stopAllPolling();
 		postStreamBaseline = null;
 		activeAnchor = null;
@@ -2246,6 +2521,8 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		uiState = createIdleUiState();
 		emitRemoteBusy(false);
 		const targetCtx = ctx ?? latestCtx;
+		unmountActionBar(targetCtx);
+		actionBarComp = null;
 		if (targetCtx?.hasUI) {
 			targetCtx.ui?.setWidget?.(WIDGET_KEY, undefined);
 			targetCtx.ui?.setWorkingMessage?.(undefined);
@@ -2257,6 +2534,10 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		unsubChatBridge = null;
 		unsubMuxParked?.();
 		unsubMuxParked = null;
+		unsubReconcile?.();
+		unsubReconcile = null;
+		unsubAction?.();
+		unsubAction = null;
 		latestCtx = undefined;
 	});
 
@@ -2316,6 +2597,7 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		}
 
 		const isForeignArg = Boolean(rawArg && rawArg !== activeAnchor?.cid);
+		const binding = findWebBindingEntry(ctx);
 		const queryCid = rawArg || activeAnchor?.cid || uiState.cid;
 		const querySessionId = rawArg ? "" : activeAnchor?.sessionId || uiState.sessionId || findLatestSessionId(ctx);
 		const hasRequestHandle = !rawArg && Boolean(activeAnchor?.requestId);
@@ -2332,7 +2614,12 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 
 		const res = await fetchChatLiveStatus(
 			baseUrl,
-			{ cid: queryCid || undefined, sessionId: querySessionId || undefined, limit: 6 },
+			{
+				cid: queryCid || undefined,
+				sessionId: querySessionId || undefined,
+				...(binding && !isForeignArg ? { account: binding.account } : {}),
+				limit: 6,
+			},
 			{ apiKey },
 		);
 
@@ -2403,6 +2690,246 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 		});
 	};
 
+	const runGeminiWebSync = async (ctx: ExtensionContext | undefined): Promise<void> => {
+		const targetCtx = ctx ?? latestCtx;
+		if (disposed || !targetCtx) return;
+		latestCtx = targetCtx;
+		if (uiState.streamActive) {
+			notifyUi(targetCtx, "Gemini Web reply is already streaming.", "info");
+			return;
+		}
+		if (!activeAnchor) {
+			const restored = restoreBranchAnchor(targetCtx);
+			const binding = findWebBindingEntry(targetCtx);
+			activeAnchor =
+				restored.anchor ??
+				(binding
+					? {
+							version: 1,
+							sessionId: binding.sessionId,
+							cid: binding.cid,
+							updatedAt: 0,
+						}
+					: null);
+			lastPersistedAnchor = restored.persisted;
+		}
+		const hasTarget = Boolean(
+			activeAnchor?.cid ||
+				activeAnchor?.sessionId ||
+				activeAnchor?.requestId ||
+				uiState.cid ||
+				uiState.sessionId ||
+				findWebBindingEntry(targetCtx)?.cid,
+		);
+		if (!hasTarget) {
+			notifyUi(targetCtx, "No active Gemini Web chat to reload.", "info");
+			return;
+		}
+		await reconcileRemoteRun(targetCtx, { reason: "manual", forceWarn: true, notifyResult: true });
+	};
+
+	const runGwCommand = async (args: string | undefined, ctx: ExtensionContext): Promise<void> => {
+		const { registerGwCommand } = await loadCommandsModule();
+		if (disposed) return;
+		const holder: {
+			handler: ((args: string, ctx: Parameters<typeof runGeminiWebStatus>[1]) => Promise<void>) | null;
+		} = { handler: null };
+		registerGwCommand(
+			{
+				registerCommand: (_name, def) => {
+					holder.handler = def.handler as typeof holder.handler;
+				},
+			} as ExtensionAPI,
+			{
+				resolveAuth: async (authCtx) => {
+					let baseUrl: string;
+					try {
+						baseUrl = resolveServerUrl(config);
+					} catch (err) {
+						return { error: err instanceof Error ? err.message : String(err) };
+					}
+					const apiKey = await resolveProviderApiKey(authCtx);
+					activeBaseUrl = baseUrl;
+					activeApiKey = apiKey;
+					return { baseUrl, apiKey };
+				},
+				runStatus: async (statusCtx) => {
+					await runGeminiWebStatus("", statusCtx);
+				},
+				runSync: async (syncCtx) => {
+					await runGeminiWebSync(syncCtx);
+				},
+				getActiveCid: (cidCtx) => {
+					const restored = activeAnchor ?? restoreBranchAnchor(cidCtx).anchor;
+					return uiState.cid || restored?.cid || findWebBindingEntry(cidCtx)?.cid || "";
+				},
+				getActiveAccount: (acctCtx) => findWebBindingEntry(acctCtx)?.account,
+				readBranchEntries: (branchCtx) => readBranchEntries(branchCtx),
+				notify: (notifyCtx, msg, level) => notifyUi(notifyCtx, msg, level),
+				onSelectChat: async (chat, selectCtx) => {
+					const cid = chat.cid.trim();
+					if (!cid) return;
+					const switchFn = (selectCtx as { switchSession?: (path: string) => Promise<unknown> }).switchSession;
+					if (typeof switchFn === "function") {
+						const mat = await (await getOrCreateChatBridge()).openOrMaterializeChat({
+							cid,
+							account: chat.account ?? 0,
+							targetCwd: selectCtx.cwd,
+							title: chat.title,
+						});
+						await switchFn.call(selectCtx, mat.sessionFile);
+						return;
+					}
+					const maybeNewSession = (selectCtx as { newSession?: () => Promise<unknown> }).newSession;
+					if (typeof maybeNewSession !== "function") {
+						notifyUi(selectCtx, "Run /gw chats from the command bar to switch sessions.", "warning");
+						return;
+					}
+					await maybeNewSession.call(selectCtx);
+					stopAllPolling();
+					postStreamBaseline = null;
+					lastUnfinishedStreamText = "";
+					uiState = { ...createIdleUiState(), cid, manualWatch: true };
+					persistRunAnchor({
+						version: 1,
+						sessionId: cid,
+						cid,
+						updatedAt: Date.now(),
+					});
+					renderLiveUi(selectCtx);
+					updateStatus(selectCtx);
+				},
+			},
+		);
+		await holder.handler?.(args ?? "", ctx);
+	};
+
+	const runGeminiWebConfig = async (ctx: ExtensionContext): Promise<void> => {
+		const effectiveUrl = () => safeResolveServerUrl(config);
+
+		if (!ctx.hasUI) {
+			ctx.ui.notify(
+				`gemini-web: url=${effectiveUrl()} system=${config.includeSystemPrompt ? "ON" : "OFF"} project=${config.includeProjectContext ? "ON" : "OFF"} custom=${previewText(config.customPrompt)}`,
+				"info",
+			);
+			return;
+		}
+
+		while (true) {
+			const urlLabel = config.serverUrl.trim() ? config.serverUrl.trim() : `${effectiveUrl()} (default/env)`;
+			const items = [
+				`Base system prompt: ${config.includeSystemPrompt ? "ON" : "OFF"}`,
+				`Project rules (AGENTS.md/GEMINI.md): ${config.includeProjectContext ? "ON" : "OFF"}`,
+				`Custom instruction: ${previewText(config.customPrompt)}`,
+				`Server URL: ${urlLabel}`,
+				"Reset Gemini Web thread (next turn starts fresh)",
+				"Refresh models & check server health",
+				"Done",
+			];
+			const choice = await ctx.ui.select("Gemini Web Config (Tasks)", items);
+			if (!choice || choice === "Done") break;
+
+			if (choice.startsWith("Base system prompt:")) {
+				config = writeConfig(agentDir, { ...config, includeSystemPrompt: !config.includeSystemPrompt });
+				ctx.ui.notify(`Base system prompt: ${config.includeSystemPrompt ? "ON" : "OFF"}`, "info");
+			} else if (choice.startsWith("Project rules")) {
+				config = writeConfig(agentDir, { ...config, includeProjectContext: !config.includeProjectContext });
+				ctx.ui.notify(`Project rules: ${config.includeProjectContext ? "ON" : "OFF"}`, "info");
+			} else if (choice.startsWith("Custom instruction:")) {
+				const edited = await ctx.ui.editor("Gemini Web custom instruction", config.customPrompt);
+				if (edited !== undefined) {
+					config = writeConfig(agentDir, { ...config, customPrompt: edited });
+					ctx.ui.notify(edited.trim() ? "Saved custom instruction." : "Cleared custom instruction.", "info");
+				}
+			} else if (choice.startsWith("Server URL:")) {
+				const entered = await ctx.ui.input(
+					"geminiweb2api server URL (blank = GEMINI_SERVER_URL or http://127.0.0.1:8787)",
+					config.serverUrl,
+				);
+				if (entered !== undefined) {
+					const trimmed = entered.trim();
+					try {
+						if (trimmed) {
+							normalizeBaseUrl(trimmed);
+						}
+					} catch (err) {
+						ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+						continue;
+					}
+					config = writeConfig(agentDir, { ...config, serverUrl: trimmed });
+					currentModels = buildFallbackTasksModels(effectiveUrl());
+					publishProvider();
+					const catalog = await refreshCatalog(ctx);
+					ctx.ui.notify(
+						catalog.live
+							? `Server URL set to ${effectiveUrl()} (${catalog.models.length} Tasks models loaded).`
+							: `Server URL set to ${effectiveUrl()} (offline fallback active: ${catalog.error ?? "unreachable"}).`,
+						catalog.live ? "info" : "warning",
+					);
+				}
+			} else if (choice.startsWith("Reset Gemini Web thread")) {
+				resetNonce += 1;
+				ctx.ui.notify("Next Gemini Web turn will start a fresh backend thread.", "info");
+			} else if (choice.startsWith("Refresh models")) {
+				let baseUrl: string;
+				try {
+					baseUrl = resolveServerUrl(config);
+				} catch (err) {
+					ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+					continue;
+				}
+				const apiKey = await resolveProviderApiKey(ctx);
+				const [health, catalog] = await Promise.all([fetchServerHealth(baseUrl, { apiKey }), refreshCatalog(ctx)]);
+				const modelNames = catalog.models.map((m) => m.id).join(", ");
+				if (health.ok && catalog.live) {
+					ctx.ui.notify(formatHealthSummary(health, modelNames), "info");
+				} else {
+					const reason = health.error ?? catalog.error ?? "unreachable";
+					ctx.ui.notify(
+						`Server check failed at ${baseUrl}: ${reason}. Using fallback models: ${modelNames}`,
+						"warning",
+					);
+				}
+			}
+		}
+
+		updateStatus(ctx);
+	};
+
+	const dispatchGeminiWebAction = async (
+		action: GeminiWebActionId,
+		ctx: ExtensionContext | undefined,
+	): Promise<void> => {
+		if (disposed || !ctx) return;
+		if (action === "reload") {
+			await runGeminiWebSync(ctx);
+			return;
+		}
+		if (action === "status") {
+			await runGeminiWebStatus("", ctx);
+			return;
+		}
+		if (action === "chats") {
+			const req = { handled: false };
+			pi.events?.emit?.("session-mux:open-web-chats", req);
+			if (!req.handled) {
+				await runGwCommand("chats", ctx);
+			}
+			return;
+		}
+		if (action === "open") {
+			await runGwCommand("open", ctx);
+			return;
+		}
+		if (action === "save") {
+			await runGwCommand("save", ctx);
+			return;
+		}
+		if (action === "config") {
+			await runGeminiWebConfig(ctx);
+		}
+	};
+
 	pi.registerCommand("gemini-web-status", {
 		description: "Check or watch live Gemini Web running status (/gemini-web-status [cid-or-url | off])",
 		handler: async (args, ctx) => {
@@ -2411,158 +2938,25 @@ export default function geminiWebExtension(pi: ExtensionAPI, extOpts?: GeminiWeb
 	});
 
 	pi.registerCommand("gw", {
-		description: "Gemini Web viewer commands (/gw [status | chats | open | save [path]])",
+		description: "Gemini Web viewer commands (/gw [status | sync | chats | open | save [path]])",
 		handler: async (args, ctx) => {
-			const { registerGwCommand } = await loadCommandsModule();
-			if (disposed) return;
-			const holder: {
-				handler: ((args: string, ctx: Parameters<typeof runGeminiWebStatus>[1]) => Promise<void>) | null;
-			} = { handler: null };
-			registerGwCommand(
-				{
-					registerCommand: (_name, def) => {
-						holder.handler = def.handler as typeof holder.handler;
-					},
-				} as ExtensionAPI,
-				{
-					resolveAuth: async (authCtx) => {
-						let baseUrl: string;
-						try {
-							baseUrl = resolveServerUrl(config);
-						} catch (err) {
-							return { error: err instanceof Error ? err.message : String(err) };
-						}
-						const apiKey = await resolveProviderApiKey(authCtx);
-						activeBaseUrl = baseUrl;
-						activeApiKey = apiKey;
-						return { baseUrl, apiKey };
-					},
-					runStatus: async (statusCtx) => {
-						await runGeminiWebStatus("", statusCtx);
-					},
-					getActiveCid: (cidCtx) => {
-						const restored = activeAnchor ?? restoreBranchAnchor(cidCtx).anchor;
-						return uiState.cid || restored?.cid || findWebBindingEntry(cidCtx)?.cid || "";
-					},
-					readBranchEntries: (branchCtx) => readBranchEntries(branchCtx),
-					notify: (notifyCtx, msg, level) => notifyUi(notifyCtx, msg, level),
-					onSelectChat: (chat, selectCtx) => {
-						const cid = chat.cid.trim();
-						if (!cid) return;
-						stopAllPolling();
-						postStreamBaseline = null;
-						lastUnfinishedStreamText = "";
-						uiState = { ...createIdleUiState(), cid, manualWatch: true };
-						persistRunAnchor({
-							version: 1,
-							sessionId: cid,
-							cid,
-							updatedAt: Date.now(),
-						});
-						renderLiveUi(selectCtx);
-						updateStatus(selectCtx);
-					},
-				},
-			);
-			await holder.handler?.(args, ctx);
+			await runGwCommand(args, ctx);
 		},
 	});
 
 	pi.registerCommand("gemini-web-config", {
 		description: "Configure Gemini Web Tasks prompt toggles, server URL, and thread state",
 		handler: async (_args, ctx) => {
-			const effectiveUrl = () => safeResolveServerUrl(config);
+			await runGeminiWebConfig(ctx);
+		},
+	});
 
-			if (!ctx.hasUI) {
-				ctx.ui.notify(
-					`gemini-web: url=${effectiveUrl()} system=${config.includeSystemPrompt ? "ON" : "OFF"} project=${config.includeProjectContext ? "ON" : "OFF"} custom=${previewText(config.customPrompt)}`,
-					"info",
-				);
-				return;
+	pi.registerShortcut?.(ACTION_BAR_SHORTCUT, {
+		description: "Reload/sync latest Gemini Web chat turns",
+		handler: async (ctx) => {
+			if (selected(ctx) || findWebBindingEntry(ctx)) {
+				await runGeminiWebSync(ctx);
 			}
-
-			while (true) {
-				const urlLabel = config.serverUrl.trim() ? config.serverUrl.trim() : `${effectiveUrl()} (default/env)`;
-				const items = [
-					`Base system prompt: ${config.includeSystemPrompt ? "ON" : "OFF"}`,
-					`Project rules (AGENTS.md/GEMINI.md): ${config.includeProjectContext ? "ON" : "OFF"}`,
-					`Custom instruction: ${previewText(config.customPrompt)}`,
-					`Server URL: ${urlLabel}`,
-					"Reset Gemini Web thread (next turn starts fresh)",
-					"Refresh models & check server health",
-					"Done",
-				];
-				const choice = await ctx.ui.select("Gemini Web Config (Tasks)", items);
-				if (!choice || choice === "Done") break;
-
-				if (choice.startsWith("Base system prompt:")) {
-					config = writeConfig(agentDir, { ...config, includeSystemPrompt: !config.includeSystemPrompt });
-					ctx.ui.notify(`Base system prompt: ${config.includeSystemPrompt ? "ON" : "OFF"}`, "info");
-				} else if (choice.startsWith("Project rules")) {
-					config = writeConfig(agentDir, { ...config, includeProjectContext: !config.includeProjectContext });
-					ctx.ui.notify(`Project rules: ${config.includeProjectContext ? "ON" : "OFF"}`, "info");
-				} else if (choice.startsWith("Custom instruction:")) {
-					const edited = await ctx.ui.editor("Gemini Web custom instruction", config.customPrompt);
-					if (edited !== undefined) {
-						config = writeConfig(agentDir, { ...config, customPrompt: edited });
-						ctx.ui.notify(edited.trim() ? "Saved custom instruction." : "Cleared custom instruction.", "info");
-					}
-				} else if (choice.startsWith("Server URL:")) {
-					const entered = await ctx.ui.input(
-						"geminiweb2api server URL (blank = GEMINI_SERVER_URL or http://127.0.0.1:8787)",
-						config.serverUrl,
-					);
-					if (entered !== undefined) {
-						const trimmed = entered.trim();
-						try {
-							if (trimmed) {
-								normalizeBaseUrl(trimmed);
-							}
-						} catch (err) {
-							ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
-							continue;
-						}
-						config = writeConfig(agentDir, { ...config, serverUrl: trimmed });
-						currentModels = buildFallbackTasksModels(effectiveUrl());
-						publishProvider();
-						const catalog = await refreshCatalog(ctx);
-						ctx.ui.notify(
-							catalog.live
-								? `Server URL set to ${effectiveUrl()} (${catalog.models.length} Tasks models loaded).`
-								: `Server URL set to ${effectiveUrl()} (offline fallback active: ${catalog.error ?? "unreachable"}).`,
-							catalog.live ? "info" : "warning",
-						);
-					}
-				} else if (choice.startsWith("Reset Gemini Web thread")) {
-					resetNonce += 1;
-					ctx.ui.notify("Next Gemini Web turn will start a fresh backend thread.", "info");
-				} else if (choice.startsWith("Refresh models")) {
-					let baseUrl: string;
-					try {
-						baseUrl = resolveServerUrl(config);
-					} catch (err) {
-						ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
-						continue;
-					}
-					const apiKey = await resolveProviderApiKey(ctx);
-					const [health, catalog] = await Promise.all([
-						fetchServerHealth(baseUrl, { apiKey }),
-						refreshCatalog(ctx),
-					]);
-					const modelNames = catalog.models.map((m) => m.id).join(", ");
-					if (health.ok && catalog.live) {
-						ctx.ui.notify(formatHealthSummary(health, modelNames), "info");
-					} else {
-						const reason = health.error ?? catalog.error ?? "unreachable";
-						ctx.ui.notify(
-							`Server check failed at ${baseUrl}: ${reason}. Using fallback models: ${modelNames}`,
-							"warning",
-						);
-					}
-				}
-			}
-
-			updateStatus(ctx);
 		},
 	});
 }

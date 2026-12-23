@@ -22,7 +22,7 @@ import { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Text, TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { muxRuntimePaths, writeMuxEnvFile } from "../../_shared/bins.ts";
 import { getSharedBrainWorkerClient } from "../../_shared/brain-worker-client.ts";
-import { setActiveTui } from "../../_shared/right-dock.ts";
+import { getOrCreateRightDock, setActiveTui } from "../../_shared/right-dock.ts";
 import {
 	ARCHIVE_FILE_NAME,
 	deleteSessionAndConversation,
@@ -58,8 +58,10 @@ import {
 	closeBackgroundLiveSession,
 	isEmptyUnnamedSessionFile,
 	pickFallbackLiveSession,
+	readMuxActionNotice,
 	readReloadSeq,
 	readSidebarUiState,
+	writeMuxActionNotice,
 	writeSidebarUiState,
 } from "../lifecycle.ts";
 import {
@@ -68,7 +70,12 @@ import {
 	resolveProgressPillRole,
 	SessionProgressCache,
 } from "../progress.ts";
-import { buildGroupedOrder, clearSidebarGitCache, OpenedSessionsSidebar } from "../sidebar.ts";
+import {
+	buildGroupedOrder,
+	clearSidebarGitCache,
+	formatShiftMouseCaptureSeq,
+	OpenedSessionsSidebar,
+} from "../sidebar.ts";
 import { SessionMuxPicker } from "../switcher.ts";
 import {
 	collectSafeMuxEnvArgs,
@@ -1501,7 +1508,8 @@ test("$HOME guard warns in status bar and prompts once before first interactive 
 		const homeCtx = makeCtx({ cwd: home });
 		await sessionStart({ type: "session_start", reason: "startup" }, homeCtx);
 		assert.equal(statuses.at(-1)?.[0], "session-mux-home");
-		assert.match(statuses.at(-1)?.[1] ?? "", /~ \(no project/);
+		assert.match(statuses.at(-1)?.[1] ?? "", /~ \(no project\)/);
+		assert.equal((statuses.at(-1)?.[1] ?? "").includes("Alt+S"), false);
 
 		await sessionStart({ type: "session_start", reason: "resume" }, makeCtx({ cwd: "/tmp" }));
 		assert.deepEqual(statuses.at(-1), ["session-mux-home", undefined]);
@@ -1529,7 +1537,7 @@ test("$HOME guard warns in status bar and prompts once before first interactive 
 		assert.equal(escCtx.getEditorText(), "my unsent prompt");
 
 		// Pick folder restores draft, returns handled, and schedules switcher open
-		const pickCtx = makeCtx({ cwd: home, selectResult: "Pick a project folder (Alt+S -> o)" });
+		const pickCtx = makeCtx({ cwd: home, selectResult: "Pick a project folder" });
 		assert.deepEqual(await inputHandler({ type: "input", text: "work on beta", source: "interactive" }, pickCtx), {
 			action: "handled",
 		});
@@ -2335,10 +2343,11 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.match(fullPlain, /proj-beta/);
 		assert.equal(fullPlain.includes("●"), false);
 		assert.doesNotMatch(fullPlain, /\b(current|idle|pane)\b/);
-		assert.match(fullPlain, /alt\+h focus · alt\+, hide/);
-		assert.match(sidebar.render(25).map(stripAnsi).join("\n"), /alt\+h · alt\+, hide/);
+		assert.equal(fullPlain.includes("alt+h focus"), false);
+		assert.equal(fullPlain.includes("alt+, hide"), false);
 		assert.equal(fullPlain.includes("alt+j"), false);
 		assert.equal(fullPlain.includes("alt+l"), false);
+		assert.equal(plain34.at(-1)?.includes("─"), false, "expected bottom divider collapsed when idle");
 
 		// Flush-left spaced cards:
 		// Row 2 = proj-alpha, Row 3 = item 1 (current, 1-line idle), Row 4 = spacer,
@@ -2349,19 +2358,21 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.match(plain34[2], /^proj-alpha\s+│$/);
 		assert.equal(lines34[3].includes("\x1b[48;2;"), true);
 		assert.equal(lines34[4].includes("\x1b[48;2;"), false);
-		assert.match(plain34[3], /^1\s+Current Task\s{2,}× │$/);
+		assert.match(plain34[3], /^ 1\s+Current Task\s{2,}× │$/);
 		assert.match(plain34[4], /^\s+│$/);
 		assert.equal(lines34[5].includes("\x1b[48;2;"), false);
 		assert.equal(lines34[6].includes("\x1b[48;2;"), false);
-		assert.match(plain34[5], /^2\s+Background Idle\s{2,}× │$/);
+		assert.match(plain34[5], /^ 2\s+Background Idle\s{2,}× │$/);
 		assert.match(plain34[7], /^proj-beta\s+│$/);
 		assert.equal(lines34[8].includes("\x1b[48;2;"), false);
-		assert.match(plain34[8], /^3\s+Split Visible\s{2,}× │$/);
+		assert.match(plain34[8], /^ 3\s+Split Visible\s{2,}× │$/);
 		assert.match(plain34[9], /◫ │$/);
 		assert.match(plain34[10], /^\s+│$/);
 		assert.equal(lines34[11].includes("\x1b[48;2;"), false);
-		assert.match(plain34[11], /^4\s+Running Worker\s{2,}× │$/);
+		assert.match(plain34[11], /^ 4\s+Running Worker\s{2,}× │$/);
 		assert.match(plain34[12], /⠋ working │$/);
+		assert.equal(lines34[12].includes("253;206;109"), true);
+		assert.equal(lines34[12].includes("255;228;95"), false);
 
 		// Switching current pane preserves stable folder/session numbering while shifting highlight
 		const sidebarSwitched = new OpenedSessionsSidebar({
@@ -2515,7 +2526,9 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 			homeDir: root,
 			disableTimers: true,
 		});
-		assert.match(customSidebar.render(34).map(stripAnsi).join("\n"), /alt\+e focus · alt\+w hide/);
+		const customPlain = customSidebar.render(34).map(stripAnsi).join("\n");
+		assert.equal(customPlain.includes("alt+e focus"), false);
+		assert.equal(customPlain.includes("alt+w hide"), false);
 		customSidebar.setFocused(true);
 		customSidebar.handleInput("\x1bw");
 		assert.equal(customHidden, 1);
@@ -5158,6 +5171,8 @@ test("heartbeat unreadDone invariants, parseTmuxPaneVisibility, and didLastTurnF
 	assert.equal(parseTmuxPaneVisibility("work\t2\t1"), null);
 	assert.equal(parseTmuxPaneVisibility("work\t1\t1\tbad"), null);
 
+	assert.equal(resolveProgressPillRole({ status: "working", doneCount: 1, totalCount: 3 }), "active");
+	assert.equal(resolveProgressPillRole({ status: "planning", doneCount: 0, totalCount: 3 }), "active");
 	assert.equal(resolveProgressPillRole({ status: "done", doneCount: 0, totalCount: 0 }), "active");
 	assert.equal(resolveProgressPillRole({ status: "stopped", doneCount: 4, totalCount: 4 }), "active");
 	assert.equal(resolveProgressPillRole({ status: "done", doneCount: 4, totalCount: 4 }), "success");
@@ -5572,24 +5587,33 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 		const [abort4Top, abort4Sub] = findCardPair("AbortFour");
 
 		assert.equal(lines34.map(stripAnsi).join("\n").includes("○"), false);
-		assert.match(stripAnsi(curTop), /^1\s+CurChat\s{2,}× │$/);
+		assert.match(stripAnsi(curTop), /^▌1\s+CurChat\s{2,}× │$/);
 		assert.doesNotMatch(stripAnsi(curSub), /✓|○/);
 		assert.equal(curSub.includes("130;253;109"), false);
-		assert.match(stripAnsi(plainTop), /^2\s+PlainDone\s{2,}× │$/);
+		assert.match(stripAnsi(plainTop), /^ 2\s+PlainDone\s{2,}× │$/);
+		assert.equal(plainTop.includes("48;2;45;61;32"), true);
 		assert.match(stripAnsi(plainSub), /✓ finished │$/);
 		assert.equal(plainSub.includes("130;253;109"), true);
-		assert.match(stripAnsi(done4Top), /^3\s+AllFour\s{2,}× │$/);
+		assert.match(stripAnsi(done4Top), /^ 3\s+AllFour\s{2,}× │$/);
+		assert.equal(done4Top.includes("48;2;45;61;32"), true);
 		assert.match(stripAnsi(done4Sub), /4\/4 ✓ finished │$/);
 		assert.equal(stripAnsi(done4Sub).includes("✓ 4/4"), false);
 		assert.equal(done4Sub.includes("130;253;109"), true);
-		assert.match(stripAnsi(part3Top), /^4\s+PartialThree\s{2,}× │$/);
+		assert.match(stripAnsi(part3Top), /^ 4\s+PartialThree\s{2,}× │$/);
+		assert.equal(part3Top.includes("48;2;65;57;29"), true);
+		assert.equal(part3Top.includes("255;228;95"), true);
 		assert.match(stripAnsi(part3Sub), /3\/4 \? need input │$/);
-		assert.match(stripAnsi(splitTop), /^5\s+SplitUnread\s{2,}× │$/);
+		assert.equal(part3Sub.includes("255;228;95"), true);
+		assert.match(stripAnsi(splitTop), /^ 5\s+SplitUnread\s{2,}× │$/);
+		assert.equal(splitTop.includes("48;2;45;61;32"), true);
 		assert.match(stripAnsi(splitSub), /✓ finished ◫ │$/);
-		assert.match(stripAnsi(idleTop), /^6\s+IdleQuiet\s{2,}× │$/);
+		assert.match(stripAnsi(idleTop), /^ 6\s+IdleQuiet\s{2,}× │$/);
+		assert.equal(idleTop.includes("48;2;"), false);
 		assert.doesNotMatch(stripAnsi(idleSub), /✓|○/);
 		assert.equal(idleSub.includes("130;253;109"), false);
-		assert.match(stripAnsi(abort4Top), /^7\s+AbortFour\s{2,}× │$/);
+		assert.match(stripAnsi(abort4Top), /^ 7\s+AbortFour\s{2,}× │$/);
+		assert.equal(abort4Top.includes("48;2;65;38;29"), true);
+		assert.equal(abort4Top.includes("255;108;95"), true);
 		assert.match(stripAnsi(abort4Sub), /4\/4 ✗ aborted │$/);
 		assert.equal(abort4Sub.includes("130;253;109"), false);
 
@@ -5630,18 +5654,25 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 
 		const findPickerRow = (label) => pickerLines.find((l) => stripAnsi(l).includes(label)) ?? "";
 		const pPlain = findPickerRow("PlainDone");
+		const pPart3 = findPickerRow("PartialThree");
 		const pSplit = findPickerRow("SplitUnread");
 		const pIdle = findPickerRow("IdleQuiet");
 		const pAbort4 = findPickerRow("AbortFour");
 
 		assert.match(stripAnsi(pPlain), /✓\s+PlainDone.*done/);
 		assert.equal(pPlain.includes("130;253;109"), true);
+		assert.equal(pPlain.includes("48;2;45;61;32"), true);
+		assert.match(stripAnsi(pPart3), /\?\s+PartialThree.*need input/);
+		assert.equal(pPart3.includes("255;228;95"), true);
+		assert.equal(pPart3.includes("48;2;65;57;29"), true);
 		assert.match(stripAnsi(pSplit), /✓\s+SplitUnread.*done · pane/);
 		assert.doesNotMatch(stripAnsi(pIdle), /○/);
 		assert.match(stripAnsi(pIdle), /IdleQuiet.*idle/);
 		assert.equal(pIdle.includes("130;253;109"), false);
-		assert.match(stripAnsi(pAbort4), /AbortFour.*4\/4/);
+		assert.match(stripAnsi(pAbort4), /✗\s+AbortFour.*4\/4.*aborted/);
 		assert.equal(pAbort4.includes("130;253;109"), false);
+		assert.equal(pAbort4.includes("255;108;95"), true);
+		assert.equal(pAbort4.includes("48;2;65;38;29"), true);
 
 		picker.dispose();
 		sidebar.dispose();
@@ -7727,25 +7758,27 @@ test("OpenedSessionsSidebar renders flush-left spaced cards with wrapped titles,
 
 		const idx1 = plain36.findIndex((l) => l.includes("Refactor opened sessions"));
 		assert.equal(idx1, 3);
-		assert.match(plain36[idx1], /^1\s+Refactor opened sessions\s{2,}× │$/);
+		assert.match(plain36[idx1], /^ 1\s+Refactor opened sessions\s{2,}× │$/);
 		assert.doesNotMatch(plain36[idx1], /…/);
-		assert.match(plain36[idx1 + 1], /^ {2}sidebar to clean spaced cards\s+│$/);
+		assert.match(plain36[idx1 + 1], /^ {3}sidebar to clean spaced cards\s+│$/);
 		assert.match(plain36[idx1 + 2], /^\s+\? need input │$/);
 		assert.doesNotMatch(plain36[idx1 + 2], /Hidden/);
 		assert.match(plain36[idx1 + 3], /^\s+│$/);
 
 		const idx2 = plain36.findIndex((l) => l.includes("Audit OAuth refresh token"));
 		assert.equal(idx2, idx1 + 4);
-		assert.match(plain36[idx2], /^2\s+Audit OAuth refresh token\s{2,}× │$/);
-		assert.match(plain36[idx2 + 1], /^ {2}rotation across mobile/);
+		assert.match(plain36[idx2], /^ 2\s+Audit OAuth refresh token\s{2,}× │$/);
+		assert.match(plain36[idx2 + 1], /^ {3}rotation across mobile/);
 		assert.doesNotMatch(plain36.slice(idx2, idx2 + 2).join("\n"), /Ready|Active session|finished|—|⎇|Hidden/);
 		assert.match(plain36[idx2 + 2], /^\s+│$/);
 
 		const idx3 = plain36.findIndex((l) => l.includes("Heartbeat settle timer"));
 		assert.equal(idx3, idx2 + 3);
-		assert.match(plain36[idx3], /^3\s+Heartbeat settle timer fix\s{2,}× │$/);
-		assert.match(plain36[idx3 + 1], /^ {2}across panes\s+│$/);
-		assert.match(plain36[idx3 + 2], /^ {2}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
+		assert.match(plain36[idx3], /^ 3\s+Heartbeat settle timer fix\s{2,}× │$/);
+		assert.match(plain36[idx3 + 1], /^ {3}across panes\s+│$/);
+		assert.match(plain36[idx3 + 2], /^ {3}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
+		assert.equal(lines36[idx3 + 2].includes("253;206;109"), true);
+		assert.equal(lines36[idx3 + 2].includes("255;228;95"), false);
 
 		// Pressing z while focused leaves layout unchanged.
 		sidebar.setFocused(true);
@@ -7781,8 +7814,8 @@ test("OpenedSessionsSidebar renders flush-left spaced cards with wrapped titles,
 		const plain24 = lines24.map(stripAnsi);
 		const sIdx3 = plain24.findIndex((l) => l.includes("Heartbeat settle timer"));
 		assert.ok(sIdx3 >= 0);
-		assert.match(plain24[sIdx3 + 1], /^ {2}across panes\s+│$/);
-		assert.match(plain24[sIdx3 + 2], /^ {2}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
+		assert.match(plain24[sIdx3 + 1], /^ {3}across panes\s+│$/);
+		assert.match(plain24[sIdx3 + 2], /^ {3}▸ Add debounce guard\s{2,}1\/3 ⠋ │$/);
 
 		shortSidebar.dispose();
 		sidebar.dispose();
@@ -8064,6 +8097,7 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 		const fOptOffer = makeSess("optoffer.jsonl", cids.optOffer);
 
 		const cache = new SessionProgressCache();
+		let nextStepUnread = true;
 		const sidebar = new OpenedSessionsSidebar({
 			tui: makeFakeTui(120, 36),
 			getTheme: () => ({ appearance: "dark" }),
@@ -8136,7 +8170,7 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 						pid: process.pid,
 						owner: "%1",
 						busy: false,
-						unreadDone: true,
+						unreadDone: nextStepUnread,
 						label: "Continue Test",
 					},
 					{
@@ -8185,19 +8219,41 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 
 		assert.match(card("Token Audit"), /\? need input/);
 		assert.doesNotMatch(card("Token Audit"), /Should expired/);
+		assert.equal(cardRaw("Token Audit").includes("48;2;36;31;23"), true);
+		assert.equal(cardRaw("Token Audit").includes("48;2;65;57;29"), false);
 		assert.match(card("Test Run"), /diag ✗1/);
 		assert.match(card("Test Run"), /✗ blocked/);
 		assert.doesNotMatch(card("Test Run"), /Fix failing unit test/);
+		assert.equal(cardRaw("Test Run").includes("48;2;65;38;29"), true);
+		assert.equal(card("Test Run").startsWith(" "), true);
 		assert.match(card("Config Patch"), /! unverified/);
 		assert.match(card("Sidebar Card"), /▸ Write sidebar tests/);
 		assert.match(card("Sidebar Card"), /3\/4 ⠋/);
+		assert.equal(cardRaw("Sidebar Card").includes("253;206;109"), true);
+		assert.equal(cardRaw("Sidebar Card").includes("255;228;95"), false);
 		assert.match(card("Unread Fix"), /✓ finished/);
+		assert.equal(cardRaw("Unread Fix").includes("48;2;45;61;32"), true);
 		assert.doesNotMatch(card("Viewed Fix"), /finished|Ready|Active session|—/);
 		assert.match(card("Continue Test"), /→ next step/);
 		assert.doesNotMatch(card("Continue Test"), /✓ finished|\? need input/);
-		assert.equal(cardRaw("Continue Test").includes("181;173;163"), true);
+		assert.equal(card("Continue Test").startsWith(" "), true);
+		assert.equal(cardRaw("Continue Test").includes("48;2;45;61;32"), true);
+		assert.equal(rawLines[plain.findIndex((l) => l.includes("Continue Test")) + 1].includes("130;253;109"), true);
 		assert.match(card("Bridge Check"), /✓ finished/);
 		assert.equal(cardRaw("Bridge Check").includes("130;253;109"), true);
+
+		// Once viewed, Continue Test drops green rail/tint and settles to muted gray → next step.
+		nextStepUnread = false;
+		assert.equal(sidebar.refresh(), true);
+		const rawViewed = sidebar.render(38);
+		const plainViewed = rawViewed.map(stripAnsi);
+		const ctIdx = plainViewed.findIndex((l) => l.includes("Continue Test"));
+		assert.ok(ctIdx >= 0);
+		assert.equal(plainViewed[ctIdx].startsWith(" "), true);
+		assert.equal(rawViewed[ctIdx].includes("48;2;"), false);
+		assert.match(plainViewed[ctIdx + 1], /→ next step/);
+		assert.equal(rawViewed[ctIdx + 1].includes("181;173;163"), true);
+		assert.equal(rawViewed[ctIdx + 1].includes("130;253;109"), false);
 
 		// Ensure forbidden metadata never renders on sidebar cards
 		assert.doesNotMatch(joined, /\bctx\b|%|\[plan\]|Carbon|Neon|Hydrogen|⎇/i);
@@ -8397,31 +8453,31 @@ test("OpenedSessionsSidebar sanitizes multiline titles and active steps, skips s
 		});
 		await new Promise((r) => setTimeout(r, 30));
 
-		const lines = sidebar.render(36);
+		const lines = sidebar.render(37);
 		assert.equal(lines.length, 8);
-		for (const l of lines) assert.equal(visibleWidth(l), 36);
+		for (const l of lines) assert.equal(visibleWidth(l), 37);
 		const plain = lines.map(stripAnsi);
 		const cardIdx = plain.findIndex((l) => l.includes("Title line one"));
 		assert.ok(cardIdx >= 0);
 		assert.match(plain[cardIdx], /Title line one Title line two/);
-		assert.match(plain[cardIdx + 1], /^ {2}with control\s+│$/);
+		assert.match(plain[cardIdx + 1], /^ {3}with control\s+│$/);
 		assert.match(plain[cardIdx + 2], /\? need input │$/);
 		assert.doesNotMatch(plain.join("\n"), /Old interrupted step|Finished cleanly|Line one/);
 
 		// Tight viewport (confirm takes 2 footer lines at rows=8 -> listBudget=3) keeps all 3 card lines unclipped
 		sidebar.setFocused(true);
 		sidebar.handleInput("d");
-		const confirmLines = sidebar.render(36).map(stripAnsi);
+		const confirmLines = sidebar.render(37).map(stripAnsi);
 		assert.equal(confirmLines.length, 8);
 		const confirmCardIdx = confirmLines.findIndex((l) => l.includes("Title line one"));
 		assert.equal(confirmCardIdx, 2);
-		assert.match(confirmLines[confirmCardIdx + 1], /^ {2}with control\s+│$/);
+		assert.match(confirmLines[confirmCardIdx + 1], /^ {3}with control\s+│$/);
 		assert.match(confirmLines[confirmCardIdx + 2], /\? need input │$/);
 		sidebar.handleInput("n");
 
 		// Busy active step sanitizes embedded newlines and tabs into single spaces with >= 2 spaces before badge
 		sidebar.handleInput("j");
-		const busyLines = sidebar.render(36).map(stripAnsi);
+		const busyLines = sidebar.render(37).map(stripAnsi);
 		assert.equal(busyLines.length, 8);
 		const busyIdx = busyLines.findIndex((l) => l.includes("Active job"));
 		assert.ok(busyIdx >= 2);
@@ -9057,6 +9113,9 @@ test("SessionMuxPicker web-chats aborts in-flight listChats on Esc and dispose",
 		fx.picker.handleInput("w");
 		assert.equal(signals.length, 1);
 		assert.equal(signals[0].aborted, false);
+		// Tab while initial load is pending (accounts empty) must not abort the fetch.
+		fx.picker.handleInput("\t");
+		assert.equal(signals[0].aborted, false);
 		fx.picker.handleInput("\x1b");
 		assert.equal(signals[0].aborted, true);
 		const normalOut = fx.picker.render(100).map(stripAnsi).join("\n");
@@ -9188,6 +9247,149 @@ test("SessionMuxPicker web-chats strips raw ANSI sequences and prevents Tab + ac
 		assert.match(u1StillIntact, /Account One Keep/);
 		fx.picker.dispose();
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SessionMuxPicker web-chats auto-revalidates cached results, keeps cache on live failure, and fetches uncached Tab accounts", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-web-swr-"));
+	const liveFile = join(root, "live.jsonl");
+	writeFileSync(liveFile, '{"type":"session","version":3,"id":"l1"}\n');
+	const listCalls = [];
+	const actions = [];
+	let failNextLive = false;
+	const tui = { terminal: { rows: 32, columns: 120 }, requestRender: () => {} };
+	const bridge = {
+		async listChats(opts = {}) {
+			listCalls.push(opts);
+			if (!opts.refresh) {
+				return {
+					items: [
+						{
+							cid: "c_cached_0",
+							title: "Cached Zero",
+							account: 0,
+							model: "neon",
+							timestamp: 1700000100,
+							isPinned: false,
+							inProgress: false,
+							source: "web",
+							webUrl: "",
+						},
+					],
+					accounts: [0, 1],
+					errorsByAccount: {},
+					fromCache: true,
+				};
+			}
+			if (failNextLive) {
+				failNextLive = false;
+				throw new Error("bridge offline");
+			}
+			if (opts.account === 1) {
+				return {
+					items: [
+						{
+							cid: "c_u1_deep",
+							title: "Account One Deep",
+							account: 1,
+							model: "carbon",
+							timestamp: 1700000050,
+							isPinned: false,
+							inProgress: false,
+							source: "web",
+							webUrl: "",
+						},
+					],
+					accounts: [1],
+					errorsByAccount: {},
+					fromCache: false,
+				};
+			}
+			return {
+				items: [
+					{
+						cid: "c_live_0",
+						title: "Fresh Zero",
+						account: 0,
+						model: "neon",
+						timestamp: 1700000200,
+						isPinned: false,
+						inProgress: false,
+						source: "web",
+						webUrl: "",
+					},
+				],
+				accounts: [0, 1],
+				errorsByAccount: {},
+				fromCache: false,
+			};
+		},
+		async openOrMaterializeChat() {
+			throw new Error("unused");
+		},
+		async onLocalSessionDeleted() {},
+	};
+	const picker = new SessionMuxPicker({
+		tui,
+		getTheme: () => undefined,
+		currentPaneId: "%1",
+		currentCwd: root,
+		currentSessionFile: liveFile,
+		inTmux: true,
+		progressCache: new SessionProgressCache(),
+		loadLive: () => ({ live: [], poolPanes: new Set() }),
+		loadSavedSessions: async () => [],
+		initialSavedSessions: [],
+		webChatBridge: bridge,
+		onRename: () => {},
+		onDone: (action) => actions.push(action),
+		homeDir: root,
+		disableTimers: false,
+	});
+	try {
+		picker.handleInput("w");
+		await new Promise((r) => setTimeout(r, 40));
+		assert.equal(listCalls.length, 2);
+		assert.equal(listCalls[0].refresh, false);
+		assert.equal(listCalls[1].refresh, true);
+		assert.equal(listCalls[1].allAccounts, true);
+		const afterReval = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(afterReval, /Fresh Zero/);
+		assert.match(afterReval, /live/);
+
+		// Tab to /u/0 (not yet individually fetched) triggers refresh for account=0;
+		// failure during background revalidate keeps existing items and shows notice.
+		failNextLive = true;
+		picker.handleInput("\t");
+		await new Promise((r) => setTimeout(r, 40));
+		assert.equal(listCalls.length, 3);
+		assert.equal(listCalls[2].account, 0);
+		assert.equal(listCalls[2].refresh, true);
+		const afterErr = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(afterErr, /Fresh Zero/);
+		assert.match(afterErr, /Live refresh failed: bridge offline/);
+
+		// Tab to /u/1 fetches uncached account=1 items.
+		picker.handleInput("\t");
+		await new Promise((r) => setTimeout(r, 40));
+		assert.equal(listCalls.length, 4);
+		assert.equal(listCalls[3].account, 1);
+		assert.equal(listCalls[3].refresh, true);
+		const afterU1 = picker.render(120).map(stripAnsi).join("\n");
+		assert.match(afterU1, /Account One Deep/);
+
+		// Tab back to All -> /u/0 retries the failed account; /u/1 stays cached (no 6th call).
+		picker.handleInput("\t");
+		picker.handleInput("\t");
+		await new Promise((r) => setTimeout(r, 40));
+		assert.equal(listCalls.length, 5);
+		assert.equal(listCalls[4].account, 0);
+		picker.handleInput("\t");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(listCalls.length, 5);
+	} finally {
+		picker.dispose();
 		rmSync(root, { recursive: true, force: true });
 	}
 });
@@ -10577,6 +10779,928 @@ test("slice B: draft deduplication skips disk writes for unchanged and empty tex
 	} finally {
 		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
 		clearSessionMuxReloadGuards();
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = prevTmux;
+		if (prevPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = prevPane;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("formatShiftMouseCaptureSeq and OpenedSessionsSidebar Shift+Click force-delete on Line-1 × with busy guard", async () => {
+	assert.equal(formatShiftMouseCaptureSeq(true, false), "\x1b[>1s");
+	assert.equal(formatShiftMouseCaptureSeq(false, false), "\x1b[>0s");
+	assert.equal(formatShiftMouseCaptureSeq(true, true), "\x1bPtmux;\x1b\x1b[>1s\x1b\\");
+	assert.equal(formatShiftMouseCaptureSeq(false, true), "\x1bPtmux;\x1b\x1b[>0s\x1b\\");
+
+	const root = mkdtempSync(join(tmpdir(), "smux-shift-click-"));
+	try {
+		const repo = initTempGitRepo(root, "proj", "main");
+		const fCur = join(repo, "cur.jsonl");
+		const fIdle = join(repo, "idle.jsonl");
+		const fIdle2 = join(repo, "idle2.jsonl");
+		const fBusy = join(repo, "busy.jsonl");
+		for (const f of [fCur, fIdle, fIdle2, fBusy]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: f, cwd: repo })}\n`);
+		}
+		const longTitle = "Very long wrapped idle session title for testing line two and three";
+		const cache = {
+			getBatch: async () => ({
+				[fIdle2]: {
+					cid: "22222222-2222-4222-8222-222222222222",
+					status: "done",
+					goal: longTitle,
+					pill: "1/2",
+					doneCount: 1,
+					totalCount: 2,
+				},
+			}),
+			dispose() {},
+		};
+		const live = [
+			{
+				paneId: "%1",
+				sessionFile: fCur,
+				cwd: repo,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "Current Idle",
+			},
+			{ paneId: "%2", sessionFile: fIdle, cwd: repo, pid: process.pid, owner: "%1", busy: false, label: "Idle One" },
+			{ paneId: "%3", sessionFile: fIdle2, cwd: repo, pid: process.pid, owner: "%1", busy: false, label: longTitle },
+			{ paneId: "%4", sessionFile: fBusy, cwd: repo, pid: process.pid, owner: "%1", busy: true, label: "Busy Task" },
+		];
+		const switched = [];
+		const closed = [];
+		const deleted = [];
+		const currentOps = [];
+		let unfocused = 0;
+		const sidebar = new OpenedSessionsSidebar({
+			tui: { terminal: { columns: 100, rows: 30 }, requestRender() {} },
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live: [...live], poolPanes: new Set(["%2", "%3", "%4"]) }),
+			onSwitch: (it) => switched.push(it.sessionFile),
+			onClose: async (it) => {
+				closed.push(it.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async () => ({ ok: true }),
+			onDelete: async (it) => {
+				deleted.push(it.sessionFile);
+				const idx = live.findIndex((hb) => hb.sessionFile === it.sessionFile);
+				if (idx >= 0) live.splice(idx, 1);
+				return { ok: true, method: "unlink", agyStatus: "skipped-no-cid" };
+			},
+			onCurrentOp: (op, it) => currentOps.push([op, it.sessionFile]),
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {
+				unfocused += 1;
+			},
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		// Let async progress batch settle so Idle Two becomes a 3-line card (2 wrapped lines + pill row)
+		await new Promise((r) => setTimeout(r, 20));
+		const width = 30; // innerW = 28, × at x = 27
+
+		// Keyboard "d" on idle row still requires confirmation
+		sidebar.setFocused(true);
+		sidebar.handleInput("d");
+		assert.match(sidebar.render(width).map(stripAnsi).join("\n"), /Delete "Current Idle"\?/);
+
+		// Shift+Click on Line-1 × of idle background row deletes immediately, clears stale confirm, and does NOT focus
+		const lines1 = sidebar.render(width).map(stripAnsi);
+		const idleOneY = lines1.findIndex((l) => l.includes("Idle One"));
+		assert.ok(idleOneY >= 2);
+		const idleDelRes = sidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: idleOneY,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		assert.deepEqual(idleDelRes, { handled: true, render: true });
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(closed, []);
+		assert.deepEqual(deleted, [fIdle]);
+		assert.doesNotMatch(sidebar.render(width).map(stripAnsi).join("\n"), /Delete "Current Idle"\?/);
+
+		// Shift+Click on spacer row is inert; Shift+Click on Line 2 & Line 3 at × column switches instead of deleting
+		const lines2 = sidebar.render(width).map(stripAnsi);
+		const idleTwoY = lines2.findIndex((l) => l.includes("Very long wrapped"));
+		assert.ok(idleTwoY >= 3);
+		assert.deepEqual(
+			sidebar.handleMouse({
+				type: "press",
+				button: "left",
+				x: 5,
+				y: idleTwoY - 1,
+				shift: true,
+				alt: false,
+				ctrl: false,
+			}),
+			{ handled: true, render: false },
+		);
+		sidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: idleTwoY + 1,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		sidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: idleTwoY + 2,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(deleted, [fIdle]);
+		assert.deepEqual(switched, [fIdle2, fIdle2]);
+
+		// Shift+Click on Line-1 × of busy row opens inline delete confirmation and focuses sidebar
+		const lines3 = sidebar.render(width).map(stripAnsi);
+		const busyY = lines3.findIndex((l) => l.includes("Busy Task"));
+		assert.ok(busyY >= 2);
+		const busyShiftRes = sidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: busyY,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		assert.deepEqual(busyShiftRes, { handled: true, focus: true, render: true });
+		assert.match(sidebar.render(width).map(stripAnsi).join("\n"), /Delete "Busy Task"\?/);
+		sidebar.handleInput("n");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(deleted, [fIdle]);
+
+		// Confirming Shift+Click delete on busy row runs onDelete
+		sidebar.handleMouse({ type: "press", button: "left", x: 27, y: busyY, shift: true, alt: false, ctrl: false });
+		sidebar.handleInput("y");
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(deleted, [fIdle, fBusy]);
+
+		// Shift+Click on Line-1 × of idle current row unfocuses and invokes onCurrentOp("delete", item)
+		const lines4 = sidebar.render(width).map(stripAnsi);
+		const curY = lines4.findIndex((l) => l.includes("Current Idle"));
+		assert.ok(curY >= 2);
+		const unfocusBeforeCur = unfocused;
+		const curShiftRes = sidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: curY,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		assert.deepEqual(curShiftRes, { handled: true, render: true });
+		assert.equal(unfocused, unfocusBeforeCur + 1);
+		assert.deepEqual(currentOps, [["delete", fCur]]);
+		assert.deepEqual(closed, []);
+
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("TuiAltScreen dispatches raw SGR Shift+Left-Click bytes through RightDock to delete idle background row", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-sgr-shift-"));
+	let dockHandle = null;
+	let tui = null;
+	let sidebar = null;
+	try {
+		const repo = initTempGitRepo(root, "proj", "main");
+		const fCur = join(repo, "cur.jsonl");
+		const fBg = join(repo, "bg.jsonl");
+		writeFileSync(fCur, `${JSON.stringify({ type: "session", version: 3, id: "cur", cwd: repo })}\n`);
+		writeFileSync(fBg, `${JSON.stringify({ type: "session", version: 3, id: "bg", cwd: repo })}\n`);
+		let sendInput = null;
+		tui = new TuiAltScreen(
+			{
+				columns: 100,
+				rows: 24,
+				kittyProtocolActive: false,
+				start(onInput) {
+					sendInput = onInput;
+				},
+				stop() {},
+				async drainInput() {},
+				write() {},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const editor = {
+			focused: false,
+			render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+			invalidate() {},
+			handleInput() {},
+			onExtensionShortcut: () => false,
+		};
+		const centerDoc = new Container();
+		centerDoc.addChild(editor);
+		tui.setLayoutRoot(centerDoc);
+		tui.start();
+		tui.setFocus(editor);
+
+		const closed = [];
+		const deleted = [];
+		sidebar = new OpenedSessionsSidebar({
+			tui,
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: repo,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: () => ({
+				live: [
+					{ paneId: "%1", sessionFile: fCur, cwd: repo, pid: process.pid, owner: "%1", busy: false, label: "Cur" },
+					{
+						paneId: "%2",
+						sessionFile: fBg,
+						cwd: repo,
+						pid: process.pid,
+						owner: "%1",
+						busy: false,
+						label: "BgIdle",
+					},
+				],
+				poolPanes: new Set(["%2"]),
+			}),
+			onSwitch: () => {},
+			onClose: async (it) => {
+				closed.push(it.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async () => ({ ok: true }),
+			onDelete: async (it) => {
+				deleted.push(it.sessionFile);
+				return { ok: true, method: "unlink", agyStatus: "skipped-no-cid" };
+			},
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => dockHandle?.unfocus(),
+			appDataDirs: [],
+			homeDir: root,
+			disableTimers: true,
+		});
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		dockHandle = dock.register({
+			id: "session-mux-opened-test",
+			side: "left",
+			priority: 10,
+			component: sidebar,
+			isVisible: () => true,
+			preferredWidth: () => 26,
+			onFocusChange: (f) => sidebar.setFocused(f),
+		});
+		tui.renderNow();
+		const screen = tui.getScreenLines().map(stripAnsi);
+		const rowY = screen.findIndex((l) => l.includes("BgIdle"));
+		assert.ok(rowY >= 2);
+		const closeX = screen[rowY].indexOf("×");
+		assert.ok(closeX > 0);
+		assert.ok(sendInput);
+
+		// Raw SGR Shift+Left press (button=4) + release at 1-based terminal coordinates
+		sendInput(`\x1b[<4;${closeX + 1};${rowY + 1}M`);
+		sendInput(`\x1b[<4;${closeX + 1};${rowY + 1}m`);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(deleted, [fBg]);
+		assert.deepEqual(closed, []);
+		assert.equal(dockHandle.isFocused(), false);
+	} finally {
+		dockHandle?.dispose();
+		sidebar?.dispose();
+		tui?.stop({ preserveScreen: true });
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("sessionMuxExtension manages XTSHIFTESCAPE across mount, hide/show, focus, park/unpark, reload, and quit", async () => {
+	clearSessionMuxReloadGuards();
+	await withHermeticEnv(async ({ root, agentDir }) => {
+		const origPath = process.env.PATH;
+		const binDir = join(root, "bin");
+		const visFile = join(root, "tmux-vis");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(visFile, "work\t1\t1\t1\n");
+		const tmuxMock = join(binDir, "tmux");
+		writeFileSync(
+			tmuxMock,
+			[
+				"#!/usr/bin/env bash",
+				'if [[ "$*" == *"display-message"* ]]; then',
+				`  cat ${JSON.stringify(visFile)}`,
+				"  exit 0",
+				"fi",
+				"exit 0",
+			].join("\n"),
+		);
+		chmodSync(tmuxMock, 0o755);
+		process.env.PATH = `${binDir}:${origPath ?? ""}`;
+		process.env.TMUX = "/tmp/tmux-mock,1,0";
+		process.env.TMUX_PANE = "%77";
+
+		const cwd = join(root, "proj");
+		mkdirSync(cwd, { recursive: true });
+		const sessionFile = join(cwd, "s1.jsonl");
+		writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "s1", cwd })}\n`);
+
+		const writes = [];
+		const tui = new TuiAltScreen(
+			{
+				columns: 100,
+				rows: 24,
+				kittyProtocolActive: false,
+				start() {},
+				stop() {},
+				async drainInput() {},
+				write(seq) {
+					writes.push(seq);
+				},
+				moveBy() {},
+				hideCursor() {},
+				showCursor() {},
+				clearLine() {},
+				clearFromCursor() {},
+				clearScreen() {},
+				setTitle() {},
+				setProgress() {},
+				setProgramStatus() {},
+			},
+			false,
+		);
+		const editor = {
+			focused: false,
+			render: (w) => [`EDITOR${" ".repeat(Math.max(0, w - 6))}`],
+			invalidate() {},
+			handleInput() {},
+			onExtensionShortcut: () => false,
+		};
+		const centerDoc = new Container();
+		centerDoc.addChild(editor);
+		tui.setLayoutRoot(centerDoc);
+		tui.start();
+		setActiveTui(tui);
+
+		const ENABLE_TMUX = "\x1bPtmux;\x1b\x1b[>1s\x1b\\";
+		const DISABLE_TMUX = "\x1bPtmux;\x1b\x1b[>0s\x1b\\";
+		const shiftWrites = () => writes.filter((s) => s === ENABLE_TMUX || s === DISABLE_TMUX);
+
+		const handlers = new Map();
+		const commands = new Map();
+		let termInput = null;
+		const pi = {
+			events: { on: () => () => {}, emit() {} },
+			on(name, fn) {
+				if (!handlers.has(name)) handlers.set(name, []);
+				handlers.get(name).push(fn);
+			},
+			registerCommand(name, def) {
+				commands.set(name, def.handler);
+			},
+			registerShortcut() {},
+			setSessionName() {},
+			sendUserMessage() {},
+		};
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd,
+			isIdle: () => true,
+			abort() {},
+			shutdown() {},
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getSessionDir: () => cwd,
+				getSessionName: () => "Shift Test",
+				getBranch: () => [],
+				getHeader: () => undefined,
+			},
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify() {},
+				setStatus() {},
+				setEditorText() {},
+				onTerminalInput(fn) {
+					termInput = fn;
+					return () => {
+						termInput = null;
+					};
+				},
+			},
+		};
+
+		sessionMuxExtension(pi, { reloadInstanceId: "xtshift-lifecycle-test" });
+		try {
+			// Mounting visible sidebar inside tmux writes DCS-wrapped enable
+			for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+			await waitForCondition(() => shiftWrites().includes(ENABLE_TMUX), 1500, "XTSHIFTESCAPE enable not written");
+			assert.deepEqual(shiftWrites(), [ENABLE_TMUX]);
+
+			// Hiding sidebar resets, showing re-enables
+			writes.length = 0;
+			await commands.get("sessions")("sidebar hide", ctx);
+			assert.deepEqual(shiftWrites(), [DISABLE_TMUX]);
+			writes.length = 0;
+			await commands.get("sessions")("sidebar show", ctx);
+			assert.deepEqual(shiftWrites(), [ENABLE_TMUX]);
+
+			// Focus-out does not reset; focus-in re-asserts
+			writes.length = 0;
+			termInput("\x1b[O");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.deepEqual(shiftWrites(), []);
+			termInput("\x1b[I");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.ok(shiftWrites().length >= 1);
+			assert.ok(shiftWrites().every((s) => s === ENABLE_TMUX));
+
+			// Parking suppresses reset; unparking re-asserts enable
+			writes.length = 0;
+			writeFileSync(visFile, "_pi-mux\t0\t0\t0\n");
+			termInput("\x1b[O");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.deepEqual(shiftWrites(), []);
+			writeFileSync(visFile, "work\t1\t1\t1\n");
+			termInput("\x1b[I");
+			await new Promise((r) => setTimeout(r, 80));
+			assert.ok(shiftWrites().includes(ENABLE_TMUX));
+			assert.ok(!shiftWrites().includes(DISABLE_TMUX));
+
+			// Reload shutdown does not emit reset
+			writes.length = 0;
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "reload" }, ctx);
+			assert.deepEqual(shiftWrites(), []);
+
+			// Re-start and quit without fallback swap DOES emit reset
+			setActiveTui(tui);
+			writes.length = 0;
+			for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "reload" }, ctx);
+			await waitForCondition(() => shiftWrites().includes(ENABLE_TMUX), 1500, "XTSHIFTESCAPE re-enable not written");
+			writes.length = 0;
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+			assert.deepEqual(shiftWrites(), [DISABLE_TMUX]);
+
+			// Quitting while parked does NOT emit reset
+			assert.ok(agentDir);
+			setActiveTui(tui);
+			writes.length = 0;
+			for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+			await waitForCondition(() => shiftWrites().includes(ENABLE_TMUX), 1500, "enable before park quit missing");
+			writeFileSync(visFile, "_pi-mux\t0\t0\t0\n");
+			termInput("\x1b[O");
+			await new Promise((r) => setTimeout(r, 80));
+			writes.length = 0;
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+			assert.deepEqual(shiftWrites(), []);
+		} finally {
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+			setActiveTui(null);
+			tui.stop({ preserveScreen: true });
+			clearSessionMuxReloadGuards();
+			if (origPath === undefined) delete process.env.PATH;
+			else process.env.PATH = origPath;
+		}
+	});
+});
+
+test("OpenedSessionsSidebar and SessionMuxPicker satisfy card tint, border-reset, focus/visual, no-bg, hitbox, and active-working invariants", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-card-tint-"));
+	try {
+		const dir = join(root, "proj");
+		mkdirSync(dir, { recursive: true });
+		const fCur = join(dir, "cur.jsonl");
+		const fWait = join(dir, "wait.jsonl");
+		const fDone = join(dir, "done.jsonl");
+		const fBlock = join(dir, "block.jsonl");
+		const fBusy = join(dir, "busy.jsonl");
+		for (const f of [fCur, fWait, fDone, fBlock, fBusy]) {
+			writeFileSync(f, `${JSON.stringify({ type: "session", version: 3, id: "s", cwd: dir })}\n`);
+		}
+		const baseProg = {
+			cid: "11111111-1111-4111-8111-111111111111",
+			goal: "",
+			steps: [],
+			stepsFromPrevTurn: false,
+			doneCount: 0,
+			totalCount: 0,
+			activeStepText: "",
+			pill: "",
+			outcomeLabel: "",
+			outcomeSummary: "",
+			topicsSummary: "",
+			editedCount: 0,
+			diagErrors: 0,
+		};
+		const progMap = {
+			[fCur]: { ...baseProg, status: "done", outcomeKind: "clear" },
+			[fWait]: { ...baseProg, status: "done", outcomeKind: "needs_input" },
+			[fDone]: { ...baseProg, status: "done", outcomeKind: "clear" },
+			[fBlock]: { ...baseProg, status: "done", outcomeKind: "blocked" },
+			[fBusy]: { ...baseProg, status: "working", doneCount: 1, totalCount: 3, pill: "1/3" },
+		};
+		const cache = { getBatch: async () => progMap, clear() {}, dispose() {} };
+		const live = [
+			{ paneId: "%1", sessionFile: fCur, cwd: dir, pid: process.pid, owner: "%1", busy: false, label: "Current" },
+			{
+				paneId: "%2",
+				sessionFile: fWait,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "Very long truncated waiting card title across narrow view",
+			},
+			{
+				paneId: "%3",
+				sessionFile: fDone,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				unreadDone: true,
+				label: "Finished card title",
+			},
+			{
+				paneId: "%4",
+				sessionFile: fBlock,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: false,
+				label: "Blocked card title",
+			},
+			{
+				paneId: "%5",
+				sessionFile: fBusy,
+				cwd: dir,
+				pid: process.pid,
+				owner: "%1",
+				busy: true,
+				label: "Working card",
+			},
+		];
+		const poolPanes = new Set(["%2", "%3", "%4", "%5"]);
+		const switched = [];
+		const closed = [];
+		let activeTheme = { appearance: "dark" };
+		const sidebar = new OpenedSessionsSidebar({
+			tui: makeFakeTui(120, 32),
+			getTheme: () => activeTheme,
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live, poolPanes }),
+			onSwitch: (it) => switched.push(it.sessionFile),
+			onClose: async (it) => {
+				closed.push(it.sessionFile);
+				return { ok: true };
+			},
+			onArchive: async () => ({ ok: true }),
+			onDelete: async () => ({ ok: true, method: "unlink", agyStatus: "skipped-no-cid" }),
+			onCurrentOp: () => {},
+			onNewInDir: () => {},
+			onOpenSwitcher: () => {},
+			onUnfocus: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await new Promise((r) => setTimeout(r, 30));
+
+		// 1. Narrow widths preserve exact visibleWidth and reset tint before the right border.
+		for (const w of [25, 34]) {
+			const rendered = sidebar.render(w);
+			for (const line of rendered) {
+				assert.equal(visibleWidth(line), w);
+				if (line.includes("\x1b[48;2;")) {
+					const lastReset = line.lastIndexOf("\x1b[49m");
+					assert.ok(lastReset >= 0, `missing \\x1b[49m before right border: ${JSON.stringify(line)}`);
+					assert.equal(line.slice(lastReset + 5).includes("\x1b[48;"), false);
+				}
+			}
+		}
+
+		// 2. Focus cursor and visual selection apply selectedBg while preserving ▌ rail, restoring bgTint on move.
+		const findCardStart = (lines, label) => lines.findIndex((l) => stripAnsi(l).includes(label));
+		const unfocusRows = sidebar.render(34);
+		const waitY = findCardStart(unfocusRows, "Very long");
+		assert.ok(waitY >= 0);
+		assert.equal(unfocusRows[waitY].includes("48;2;65;57;29"), true);
+		assert.equal(stripAnsi(unfocusRows[waitY]).startsWith(" "), true);
+
+		sidebar.setFocused(true);
+		sidebar.handleInput("j"); // select fWait
+		const focusedWait = sidebar.render(34);
+		const fwY = findCardStart(focusedWait, "Very long");
+		assert.equal(focusedWait[fwY].includes("48;2;36;31;23"), true);
+		assert.equal(focusedWait[fwY].includes("48;2;65;57;29"), false);
+		assert.equal(stripAnsi(focusedWait[fwY]).startsWith("▌"), true);
+
+		sidebar.handleInput("v"); // enter visual on fWait
+		const visWait = sidebar.render(34);
+		assert.equal(visWait[fwY].includes("48;2;36;31;23"), true);
+		assert.equal(stripAnsi(visWait[fwY]).startsWith("▌"), true);
+		sidebar.handleInput("j"); // move cursor to fDone; fWait stays in visual with ▌ + selectedBg
+		const visMoved = sidebar.render(34);
+		assert.equal(visMoved[fwY].includes("48;2;36;31;23"), true);
+		assert.equal(stripAnsi(visMoved[fwY]).startsWith("▌"), true);
+		sidebar.handleInput("\x1b"); // clear visual
+		const movedWait = sidebar.render(34);
+		assert.equal(movedWait[fwY].includes("48;2;65;57;29"), true);
+		assert.equal(movedWait[fwY].includes("48;2;36;31;23"), false);
+		sidebar.setFocused(false);
+
+		// 3. No-bg live theme degrades cleanly to colored ▌ rail + badge without \x1b[7m or \x1b[48; on attention cards.
+		activeTheme = {
+			appearance: "dark",
+			name: "nobg",
+			fg: (_tok, t) => `\x1b[33m${t}\x1b[39m`,
+			getFgAnsi: () => "\x1b[33m",
+			getBgAnsi: () => "\x1b[49m",
+		};
+		const noBgRows = sidebar.render(34);
+		const nbWaitY = findCardStart(noBgRows, "Very long");
+		const nbDoneY = findCardStart(noBgRows, "Finished card");
+		for (const y of [nbWaitY, nbDoneY]) {
+			assert.equal(stripAnsi(noBgRows[y]).startsWith(" "), true);
+			assert.equal(noBgRows[y].includes("\x1b[7m"), false);
+			assert.equal(noBgRows[y].includes("\x1b[48;"), false);
+		}
+		activeTheme = { appearance: "dark" };
+
+		// 4. Line-1 × close hitbox vs Line-2/Line-3 switch and inert spacer row with the 1-col rail.
+		const hitboxRows = sidebar.render(34);
+		const innerW = 34 - 2;
+		const hitWaitY = findCardStart(hitboxRows, "Very long");
+		const hitSpacerY = hitWaitY - 1;
+		assert.equal(stripAnsi(hitboxRows[hitSpacerY]).trim(), "│");
+		assert.deepEqual(sidebar.handleMouse({ type: "press", button: "left", x: 5, y: hitSpacerY }), {
+			handled: true,
+			render: false,
+		});
+		sidebar.handleMouse({ type: "press", button: "left", x: innerW - 1, y: hitWaitY + 1 });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(closed, []);
+		assert.deepEqual(switched, [fWait]);
+		sidebar.handleMouse({ type: "press", button: "left", x: innerW - 1, y: hitWaitY });
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(closed, [fWait]);
+
+		// 5. SessionMuxPicker uses active (not warning) on working rows and shows Need input / Blocked in preview.
+		const picker = new SessionMuxPicker({
+			tui: makeFakeTui(130, 34),
+			getTheme: () => ({ appearance: "dark" }),
+			currentPaneId: "%1",
+			currentCwd: dir,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: cache,
+			loadLive: () => ({ live, poolPanes }),
+			loadSavedSessions: async () => [],
+			initialSavedSessions: [],
+			onRename: () => {},
+			onDone: () => {},
+			homeDir: root,
+			disableTimers: true,
+		});
+		await picker.refreshProgressForTesting();
+		const pickerLines = picker.render(130);
+		const workingRow = pickerLines.find((l) => stripAnsi(l).includes("Working card")) ?? "";
+		assert.match(stripAnsi(workingRow), /1\/3 · working/);
+		assert.equal(workingRow.includes("253;206;109"), true);
+		assert.equal(workingRow.includes("255;228;95"), false);
+
+		picker.handleInput("j"); // select fBusy (Working card)
+		const workPreviewRaw = picker.render(130).join("\n");
+		assert.match(stripAnsi(workPreviewRaw), /◐ Working/);
+		const workPreviewLine = picker.render(130).find((l) => stripAnsi(l).includes("◐ Working")) ?? "";
+		const previewHalf = workPreviewLine.slice(workPreviewLine.indexOf("◐ Working") - 25);
+		assert.equal(previewHalf.includes("253;206;109"), true);
+		assert.equal(previewHalf.includes("255;228;95"), false);
+
+		picker.handleInput("j"); // select fWait
+		const waitPreview = picker.render(130).map(stripAnsi).join("\n");
+		assert.match(waitPreview, /\? Need input/);
+		picker.handleInput("j"); // fDone
+		picker.handleInput("j"); // fBlock
+		const blockPreview = picker.render(130).map(stripAnsi).join("\n");
+		assert.match(blockPreview, /✗ Blocked/);
+
+		picker.dispose();
+		sidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("mux action notices sanitize control escapes, broadcast on Shift+Click delete, and expire on sibling sidebar", async () => {
+	const root = mkdtempSync(join(tmpdir(), "smux-action-notice-"));
+	try {
+		const written = writeMuxActionNotice(
+			{
+				message: 'Deleted "Alpha\x1b]8;;evil\x07\nChat\x9b"',
+				level: "info",
+				sourcePid: 999999,
+			},
+			root,
+		);
+		assert.ok(written);
+		const read = readMuxActionNotice(root);
+		assert.ok(read);
+		assert.equal(read.message, 'Deleted "Alpha Chat"');
+		assert.equal(read.level, "info");
+		assert.equal(read.sourcePid, 999999);
+
+		const fCur = join(root, "cur.jsonl");
+		const fIdle = join(root, "idle.jsonl");
+		const hdr = (cwd) => JSON.stringify({ type: "session", version: 3, id: "s", cwd });
+		writeFileSync(fCur, `${hdr(root)}\n`);
+		writeFileSync(fIdle, `${hdr(root)}\n`);
+
+		const broadcasts = [];
+		const makeLive = () => ({
+			live: [
+				{ paneId: "%1", sessionFile: fCur, cwd: root, pid: 100, owner: "%1", busy: false, label: "Current" },
+				{ paneId: "%2", sessionFile: fIdle, cwd: root, pid: 101, owner: "%2", busy: false, label: "Idle One" },
+			],
+			poolPanes: new Set(),
+		});
+		const mkTui = () => ({ terminal: { rows: 24, columns: 30 }, requestRender() {} });
+
+		const sourceSidebar = new OpenedSessionsSidebar({
+			tui: mkTui(),
+			getTheme: () => undefined,
+			currentPaneId: "%1",
+			currentCwd: root,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: makeLive,
+			onSwitch() {},
+			onClose: () => ({ ok: true }),
+			onArchive: () => ({ ok: true }),
+			onDelete: () => ({ ok: true, agyStatus: "skipped-no-cid" }),
+			onCurrentOp() {},
+			onNoticeBroadcast: (message, level) => broadcasts.push({ message, level }),
+			onNewInDir() {},
+			onOpenSwitcher() {},
+			onUnfocus() {},
+			disableTimers: true,
+		});
+
+		const lines = sourceSidebar.render(30).map(stripAnsi);
+		const idleY = lines.findIndex((l) => l.includes("Idle One"));
+		assert.ok(idleY >= 2);
+		sourceSidebar.handleMouse({
+			type: "press",
+			button: "left",
+			x: 27,
+			y: idleY,
+			shift: true,
+			alt: false,
+			ctrl: false,
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(broadcasts, [{ message: 'Deleted "Idle One"', level: "info" }]);
+
+		const siblingSidebar = new OpenedSessionsSidebar({
+			tui: mkTui(),
+			getTheme: () => undefined,
+			currentPaneId: "%3",
+			currentCwd: root,
+			currentSessionFile: fCur,
+			inTmux: true,
+			progressCache: new SessionProgressCache(),
+			loadLive: makeLive,
+			onSwitch() {},
+			onClose: () => ({ ok: true }),
+			onArchive: () => ({ ok: true }),
+			onDelete: () => ({ ok: true, agyStatus: "skipped-no-cid" }),
+			onCurrentOp() {},
+			onNewInDir() {},
+			onOpenSwitcher() {},
+			onUnfocus() {},
+			disableTimers: true,
+		});
+
+		siblingSidebar.setExternalNotice('Deleted "Idle One"\n\x1b[31m', 40);
+		assert.match(siblingSidebar.render(30).map(stripAnsi).join("\n"), /Deleted "Idle One"/);
+		await new Promise((r) => setTimeout(r, 80));
+		assert.doesNotMatch(siblingSidebar.render(30).map(stripAnsi).join("\n"), /Deleted "Idle One"/);
+
+		sourceSidebar.dispose();
+		siblingSidebar.dispose();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("session-mux handles session-mux:open-web-chats in TUI mode and unsubscribes on shutdown", async () => {
+	const root = mkdtempSync(join(tmpdir(), "mux-open-web-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevTmux = process.env.TMUX;
+	const prevPane = process.env.TMUX_PANE;
+	try {
+		process.env.PI_CODING_AGENT_DIR = root;
+		delete process.env.TMUX;
+		delete process.env.TMUX_PANE;
+
+		const listeners = new Map();
+		const handlers = new Map();
+		let customOpened = 0;
+		const pi = {
+			events: {
+				on(ev, fn) {
+					if (!listeners.has(ev)) listeners.set(ev, new Set());
+					listeners.get(ev).add(fn);
+					return () => listeners.get(ev)?.delete(fn);
+				},
+				emit(ev, data) {
+					for (const fn of listeners.get(ev) ?? []) fn(data);
+				},
+			},
+			on(ev, fn) {
+				if (!handlers.has(ev)) handlers.set(ev, []);
+				handlers.get(ev).push(fn);
+			},
+			registerCommand() {},
+			registerShortcut() {},
+		};
+		const ctx = {
+			cwd: root,
+			mode: "tui",
+			hasUI: false,
+			isIdle: () => true,
+			sessionManager: {
+				getSessionFile: () => undefined,
+				getSessionDir: () => root,
+				getSessionName: () => undefined,
+				getHeader: () => undefined,
+				getBranch: () => [],
+			},
+			ui: {
+				notify() {},
+				setStatus() {},
+				custom: async () => {
+					customOpened += 1;
+					return { kind: "cancel" };
+				},
+			},
+		};
+		sessionMuxExtension(pi);
+		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+		const req1 = { handled: false };
+		pi.events.emit("session-mux:open-web-chats", req1);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(req1.handled, true);
+		assert.equal(customOpened, 1);
+
+		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "quit" }, ctx);
+		const req2 = { handled: false };
+		pi.events.emit("session-mux:open-web-chats", req2);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(req2.handled, false);
+		assert.equal(customOpened, 1);
+	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 		if (prevTmux === undefined) delete process.env.TMUX;

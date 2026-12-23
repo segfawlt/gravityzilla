@@ -123,6 +123,7 @@ export interface FetchChatTranscriptOptions extends FetchLiveStatusOptions {
 	tail?: number;
 	role?: string;
 	limit?: number;
+	account?: number;
 	cached?: boolean;
 }
 
@@ -440,7 +441,7 @@ export function isTrackedRequestActive(
 
 export async function fetchChatLiveStatus(
 	baseUrl: string,
-	query: { cid?: string; sessionId?: string; limit?: number },
+	query: { cid?: string; sessionId?: string; account?: number; limit?: number },
 	opts: FetchLiveStatusOptions = {},
 ): Promise<FetchLiveStatusResult> {
 	const fetchImpl = opts.fetchImpl ?? fetch;
@@ -452,6 +453,9 @@ export async function fetchChatLiveStatus(
 		const params = new URLSearchParams();
 		if (query.cid?.trim()) params.set("cid", query.cid.trim());
 		if (query.sessionId?.trim()) params.set("session_id", query.sessionId.trim());
+		if (typeof query.account === "number" && Number.isFinite(query.account) && query.account >= 0) {
+			params.set("account", String(Math.max(0, Math.floor(query.account))));
+		}
 		if (typeof query.limit === "number" && Number.isFinite(query.limit) && query.limit > 0) {
 			params.set("limit", String(Math.floor(query.limit)));
 		}
@@ -506,6 +510,9 @@ export async function fetchChatTranscript(
 		params.set("tail", String(tail));
 		if (role) params.set("role", role);
 		params.set("limit", String(limit));
+		if (typeof opts.account === "number" && Number.isFinite(opts.account) && opts.account >= 0) {
+			params.set("account", String(Math.max(0, Math.floor(opts.account))));
+		}
 		if (opts.cached !== undefined) {
 			params.set("cached", opts.cached ? "true" : "false");
 		}

@@ -46,6 +46,7 @@ export interface RecoveredTurn {
 	rid?: string;
 	rcid?: string;
 	ordinal?: number;
+	userText?: string;
 	text: string;
 	thoughts?: string;
 }
@@ -64,6 +65,7 @@ export interface RecoveryPlan {
 export interface PlanTranscriptRecoveryInput {
 	remoteTurns: readonly GeminiWebTranscriptTurn[];
 	localAssistantTexts: readonly string[];
+	pendingLocalUserText?: string;
 	anchor?: GeminiWebRunAnchor | null;
 	totalTurns?: number;
 }
@@ -93,6 +95,30 @@ export interface FormatRecoveryWarningInput {
 
 export function normalizeTextForHash(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
+}
+
+const ACTION_CARD_URL_LINE_RE = /^https?:\/\/googleusercontent\.com\/action_card_content\/[a-zA-Z0-9_-]+\/?$/i;
+const AUTO_ALLOWED_ACTION_LINE_RE = /^\[Auto-allowed action #\d+\]$/i;
+const ACTION_CONFIRM_PROMPT_LINE = "are you sure you want to proceed with this action?";
+
+export function isActionCardConfirmationStub(text: string): boolean {
+	const lines = text
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0 && !AUTO_ALLOWED_ACTION_LINE_RE.test(line));
+	if (lines.length === 0) return false;
+	let sawActionUrl = false;
+	for (const line of lines) {
+		if (ACTION_CARD_URL_LINE_RE.test(line)) {
+			sawActionUrl = true;
+			continue;
+		}
+		if (line.toLowerCase() === ACTION_CONFIRM_PROMPT_LINE) {
+			continue;
+		}
+		return false;
+	}
+	return sawActionUrl;
 }
 
 export function hashText(text: string): string {
@@ -271,15 +297,22 @@ function findNewestNonEmptyText(texts: readonly string[]): string {
 }
 
 export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): RecoveryPlan {
-	const { remoteTurns, localAssistantTexts, anchor, totalTurns } = input;
+	const { remoteTurns, localAssistantTexts, pendingLocalUserText, anchor, totalTurns } = input;
 	const remoteCount =
 		typeof totalTurns === "number" && Number.isFinite(totalTurns) && totalTurns > 0
 			? Math.floor(totalTurns)
 			: remoteTurns.length;
 
-	const assistantTurns = remoteTurns.filter(
-		(turn) => (!turn.role || turn.role === "assistant") && normalizeTextForHash(turn.text).length > 0,
-	);
+	const assistantTurns: Array<{ turn: GeminiWebTranscriptTurn; userText: string }> = [];
+	for (let i = 0; i < remoteTurns.length; i++) {
+		const turn = remoteTurns[i];
+		if (!turn || (turn.role && turn.role !== "assistant") || normalizeTextForHash(turn.text).length === 0) {
+			continue;
+		}
+		const prev = i > 0 ? remoteTurns[i - 1] : undefined;
+		const userText = prev && prev.role === "user" && normalizeTextForHash(prev.text).length > 0 ? prev.text : "";
+		assistantTurns.push({ turn, userText });
+	}
 	if (assistantTurns.length === 0) {
 		return {
 			kind: "none",
@@ -290,7 +323,7 @@ export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): Reco
 		};
 	}
 
-	const newestTurn = assistantTurns[assistantTurns.length - 1];
+	const newestTurn = assistantTurns[assistantTurns.length - 1]?.turn;
 	const latestRid = newestTurn?.rid || undefined;
 	const latestRcid = newestTurn?.rcid || undefined;
 
@@ -310,7 +343,7 @@ export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): Reco
 	let lastMatchedIdx = -1;
 	if (anchor?.lastReconciledRid) {
 		for (let i = assistantTurns.length - 1; i >= 0; i--) {
-			if (assistantTurns[i]?.rid === anchor.lastReconciledRid) {
+			if (assistantTurns[i]?.turn.rid === anchor.lastReconciledRid) {
 				lastMatchedIdx = i;
 				break;
 			}
@@ -320,11 +353,13 @@ export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): Reco
 	const candidates = lastMatchedIdx >= 0 ? assistantTurns.slice(lastMatchedIdx + 1) : assistantTurns;
 	const newestLocal = findNewestNonEmptyText(localAssistantTexts);
 	const newestLocalHash = newestLocal ? hashText(newestLocal) : "";
+	const normPendingUser = normalizeTextForHash(pendingLocalUserText ?? "");
+	let pendingUserMatched = false;
 
 	const priorTurnHashes = new Set<string>();
 	if (lastMatchedIdx >= 0) {
 		for (let i = 0; i <= lastMatchedIdx; i++) {
-			const prior = assistantTurns[i];
+			const prior = assistantTurns[i]?.turn;
 			if (prior) priorTurnHashes.add(hashText(prior.text));
 		}
 	}
@@ -335,12 +370,20 @@ export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): Reco
 		(lastMatchedIdx === -1 || (Boolean(anchor?.streamUnfinished) && !priorTurnHashes.has(newestLocalHash)));
 
 	let prefixConsumed = false;
+	let pendingStubUserText = "";
 	const recovered: RecoveredTurn[] = [];
 
-	for (const turn of candidates) {
+	for (const { turn, userText } of candidates) {
 		if (turn.rid && knownRids.has(turn.rid)) {
+			if (userText) pendingStubUserText = "";
 			continue;
 		}
+		if (isActionCardConfirmationStub(turn.text)) {
+			if (userText && !pendingStubUserText) pendingStubUserText = userText;
+			continue;
+		}
+		const effectiveUserText = userText || pendingStubUserText;
+		pendingStubUserText = "";
 		const turnHash = hashText(turn.text);
 		if (knownHashes.has(turnHash)) {
 			continue;
@@ -358,10 +401,20 @@ export function planTranscriptRecovery(input: PlanTranscriptRecoveryInput): Reco
 			}
 		}
 
+		let attachedUserText: string | undefined;
+		if (effectiveUserText) {
+			if (!pendingUserMatched && normPendingUser && normalizeTextForHash(effectiveUserText) === normPendingUser) {
+				pendingUserMatched = true;
+			} else {
+				attachedUserText = effectiveUserText;
+			}
+		}
+
 		recovered.push({
 			...(turn.rid ? { rid: turn.rid } : {}),
 			...(turn.rcid ? { rcid: turn.rcid } : {}),
 			...(turn.ordinal > 0 ? { ordinal: turn.ordinal } : {}),
+			...(attachedUserText ? { userText: attachedUserText } : {}),
 			text: textToInject,
 			...(turn.thoughts ? { thoughts: turn.thoughts } : {}),
 		});

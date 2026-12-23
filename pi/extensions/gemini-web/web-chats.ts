@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -10,6 +10,7 @@ import type {
 	GeminiWebChatListOptions,
 	GeminiWebChatListResult,
 	GeminiWebChatSummary,
+	GeminiWebDeleteMeta,
 	GeminiWebMaterializeOptions,
 	GeminiWebMaterializeResult,
 } from "../_shared/gemini-web-bridge.ts";
@@ -22,6 +23,7 @@ export const BINDINGS_FILENAME = "gemini-web-chats.json";
 
 const CHAT_REQUEST_TIMEOUT_MS = 15_000;
 const DELETE_SESSION_TIMEOUT_MS = 1_500;
+const DELETE_TAIL_BYTES = 262_144;
 const HISTORY_FETCH_LIMIT = 500;
 const DEFAULT_TASKS_BASE_MODEL = "gemini-2.5-pro";
 
@@ -258,6 +260,83 @@ export function advanceBindingAfterPiTurn(
 	return null;
 }
 
+export function extractGeminiWebDeleteTargetsFromJsonl(rawTail: string): {
+	sessionIds: string[];
+	title: string;
+} {
+	const sessionIds = new Set<string>();
+	let title = "";
+	for (const line of rawTail.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("{")) continue;
+		let parsed: Record<string, unknown>;
+		try {
+			const val = JSON.parse(trimmed) as unknown;
+			if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+			parsed = val as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (parsed.type === "session_info" && typeof parsed.name === "string") {
+			const clean = sanitizeRemoteLine(parsed.name).trim();
+			if (clean) title = clean;
+			continue;
+		}
+		if (
+			parsed.type === "custom" &&
+			(parsed.customType === "gemini-web:run" || parsed.customType === WEB_CHAT_BINDING_CUSTOM_TYPE)
+		) {
+			const data = asObject(parsed.data);
+			const sid = asTrimmedString(data?.sessionId);
+			if (sid) sessionIds.add(sid);
+			continue;
+		}
+		const msg = asObject(parsed.message);
+		if (parsed.type === "message" && msg?.provider === PROVIDER && typeof msg.responseId === "string") {
+			const sid = parseAnchor(msg.responseId)?.sessionId;
+			if (sid) sessionIds.add(sid);
+			continue;
+		}
+		if (parsed.customType === "gemini-web:recovered" || msg?.customType === "gemini-web:recovered") {
+			const details = asObject(parsed.details ?? msg?.details);
+			const fromAnchor = typeof details?.anchor === "string" ? parseAnchor(details.anchor)?.sessionId : undefined;
+			const sid = fromAnchor || asTrimmedString(details?.sessionId);
+			if (sid) sessionIds.add(sid);
+		}
+	}
+	return { sessionIds: [...sessionIds], title };
+}
+
+export function extractGeminiWebDeleteTargetsFromFile(sessionFile: string): {
+	sessionIds: string[];
+	title: string;
+} {
+	if (!sessionFile || !existsSync(sessionFile)) {
+		return { sessionIds: [], title: "" };
+	}
+	let fd = -1;
+	try {
+		const size = statSync(sessionFile).size;
+		const start = Math.max(0, size - DELETE_TAIL_BYTES);
+		const len = size - start;
+		if (len <= 0) return { sessionIds: [], title: "" };
+		fd = openSync(sessionFile, "r");
+		const buf = Buffer.allocUnsafe(len);
+		const bytesRead = readSync(fd, buf, 0, len, start);
+		const raw = buf.toString("utf8", 0, bytesRead);
+		const tail = start > 0 && raw.includes("\n") ? raw.slice(raw.indexOf("\n") + 1) : raw;
+		return extractGeminiWebDeleteTargetsFromJsonl(tail);
+	} catch {
+		return { sessionIds: [], title: "" };
+	} finally {
+		if (fd >= 0) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+	}
+}
+
 export function removeBindingBySessionFile(agentDir: string, sessionFile: string): WebChatBindingRecord[] {
 	const target = canonicalizeSessionPath(sessionFile);
 	if (!target) return [];
@@ -302,7 +381,7 @@ function resolveTasksModelId(rawModel: string): string {
 	return `${cleaned || DEFAULT_TASKS_BASE_MODEL}:tasks`;
 }
 
-function parseChatSummary(raw: unknown): GeminiWebChatSummary | null {
+function parseChatSummary(raw: unknown, fallbackAccount = 0): GeminiWebChatSummary | null {
 	const obj = asObject(raw);
 	if (!obj) return null;
 	const cid = sanitizeRemoteLine(asTrimmedString(obj.cid)).trim();
@@ -310,7 +389,7 @@ function parseChatSummary(raw: unknown): GeminiWebChatSummary | null {
 	return {
 		cid,
 		title: sanitizeRemoteLine(asString(obj.title)),
-		account: asNonNegativeInt(obj.account, 0),
+		account: asNonNegativeInt(obj.account, fallbackAccount),
 		model: sanitizeRemoteLine(asString(obj.model)),
 		timestamp: asFiniteNumber(obj.timestamp, 0),
 		isPinned: Boolean(obj.is_pinned ?? obj.isPinned),
@@ -323,14 +402,19 @@ function parseChatSummary(raw: unknown): GeminiWebChatSummary | null {
 function parseChatListResponse(
 	raw: unknown,
 	fallbackCached: boolean,
+	requestedAccount?: number,
 ): Omit<GeminiWebChatListResult, "items"> & {
 	items: GeminiWebChatSummary[];
 } {
 	const obj = asObject(raw);
+	const fallbackAccount =
+		typeof obj?.account === "number" && Number.isFinite(obj.account)
+			? Math.max(0, Math.floor(obj.account))
+			: Math.max(0, Math.floor(requestedAccount ?? 0));
 	const rawChats = Array.isArray(obj?.chats) ? obj.chats : [];
 	const items: GeminiWebChatSummary[] = [];
 	for (const entry of rawChats) {
-		const summary = parseChatSummary(entry);
+		const summary = parseChatSummary(entry, fallbackAccount);
 		if (summary) items.push(summary);
 	}
 	const accounts: number[] = [];
@@ -760,7 +844,7 @@ export function createGeminiWebChatBridge(deps: GeminiWebChatBridgeDeps): Gemini
 			throw new Error(text ? `HTTP ${res.status}: ${text.slice(0, 160)}` : `HTTP ${res.status}`);
 		}
 		const json = (await res.json()) as unknown;
-		return parseChatListResponse(json, cached);
+		return parseChatListResponse(json, cached, opts?.account);
 	};
 
 	return {
@@ -943,15 +1027,34 @@ export function createGeminiWebChatBridge(deps: GeminiWebChatBridgeDeps): Gemini
 			};
 		},
 
-		async onLocalSessionDeleted(sessionFile: string): Promise<void> {
+		async onLocalSessionDeleted(sessionFile: string, meta?: GeminiWebDeleteMeta): Promise<void> {
 			const removed = removeBindingBySessionFile(deps.getAgentDir(), sessionFile);
-			if (removed.length === 0) return;
+			const fromFile = existsSync(sessionFile)
+				? extractGeminiWebDeleteTargetsFromFile(sessionFile)
+				: { sessionIds: [], title: "" };
+			const fallbackTitle = sanitizeRemoteLine(meta?.title || fromFile.title).trim();
+			const targets = new Map<string, string>();
+			for (const sid of fromFile.sessionIds) {
+				const cleanSid = sid.trim();
+				if (cleanSid) targets.set(cleanSid, fallbackTitle);
+			}
+			for (const record of removed) {
+				targets.set(record.sessionId, fallbackTitle || sanitizeRemoteLine(record.title).trim());
+			}
+			for (const sid of meta?.sessionIds ?? []) {
+				const cleanSid = typeof sid === "string" ? sid.trim() : "";
+				if (cleanSid && !targets.has(cleanSid)) {
+					targets.set(cleanSid, fallbackTitle);
+				}
+			}
+			if (targets.size === 0) return;
 			const baseUrl = resolveBaseUrl();
 			const apiKey = await deps.getApiKey().catch(() => undefined);
 			await Promise.all(
-				removed.map(async (record) => {
+				[...targets.entries()].map(async ([sessionId, title]) => {
+					const qs = title ? `?title=${encodeURIComponent(title.slice(0, 80))}` : "";
 					try {
-						await fetchImpl(`${baseUrl}/v1/sessions/${encodeURIComponent(record.sessionId)}`, {
+						await fetchImpl(`${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}${qs}`, {
 							method: "DELETE",
 							headers: buildHeaders(apiKey),
 							redirect: "error",

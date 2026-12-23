@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { open, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveAgyBinary, trashOrUnlink } from "../_shared/bins.ts";
 import { getPiAgyConfigPath, readPiAgyConfig, updatePiAgySection, writeFileAtomicSecure } from "../_shared/config.ts";
-import { getGeminiWebChatBridge, isAgyUuidCid } from "../_shared/gemini-web-bridge.ts";
+import { type GeminiWebDeleteMeta, getGeminiWebChatBridge, isAgyUuidCid } from "../_shared/gemini-web-bridge.ts";
 import { extractSessionTailMeta, normalizeSessionPath } from "./progress.ts";
 
 export { normalizeSessionPath };
@@ -22,6 +22,7 @@ export interface DeleteSessionOptions {
 	sessionFile: string;
 	otherSessionFiles: readonly string[];
 	cid?: string | null;
+	title?: string;
 	trashFn?: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
 	unlinkFn?: (filePath: string) => Promise<void>;
 	cleanAgyFn?: (cid: string) => Promise<{ ok: boolean; notFound?: boolean; error?: string }>;
@@ -173,8 +174,96 @@ async function defaultCleanAgy(cid: string): Promise<{ ok: boolean; notFound?: b
 	}
 }
 
+function parseAnchorSessionId(raw: unknown): string | null {
+	if (typeof raw !== "string") return null;
+	const pipe = raw.lastIndexOf("|");
+	if (pipe <= 0) return null;
+	const head = raw.slice(0, pipe);
+	const slash = head.lastIndexOf("/");
+	if (slash <= 0) return null;
+	const sessionId = head.slice(0, slash).trim();
+	return sessionId || null;
+}
+
+function extractPreDeleteGeminiWebMeta(sessionFile: string, explicitTitle?: string): GeminiWebDeleteMeta {
+	const cleanedExplicit = (explicitTitle ?? "").trim();
+	if (!sessionFile || !existsSync(sessionFile)) {
+		return cleanedExplicit ? { title: cleanedExplicit } : {};
+	}
+	const sessionIds = new Set<string>();
+	let fallbackTitle = "";
+	let fd = -1;
+	try {
+		const size = statSync(sessionFile).size;
+		const start = Math.max(0, size - CID_REF_TAIL_BYTES);
+		const len = size - start;
+		if (len <= 0) {
+			return cleanedExplicit ? { title: cleanedExplicit } : {};
+		}
+		fd = openSync(sessionFile, "r");
+		const buf = Buffer.allocUnsafe(len);
+		const bytesRead = readSync(fd, buf, 0, len, start);
+		const raw = buf.toString("utf8", 0, bytesRead);
+		const tail = start > 0 && raw.includes("\n") ? raw.slice(raw.indexOf("\n") + 1) : raw;
+		for (const line of tail.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed.startsWith("{")) continue;
+			let parsed: Record<string, unknown>;
+			try {
+				const val = JSON.parse(trimmed) as unknown;
+				if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+				parsed = val as Record<string, unknown>;
+			} catch {
+				continue;
+			}
+			if (parsed.type === "session_info" && typeof parsed.name === "string" && parsed.name.trim()) {
+				fallbackTitle = parsed.name.trim();
+				continue;
+			}
+			if (
+				parsed.type === "custom" &&
+				(parsed.customType === "gemini-web:run" || parsed.customType === "gemini-web:web-binding")
+			) {
+				const data = parsed.data as { sessionId?: unknown } | undefined;
+				if (typeof data?.sessionId === "string" && data.sessionId.trim()) {
+					sessionIds.add(data.sessionId.trim());
+				}
+				continue;
+			}
+			const msg = parsed.message as
+				| { provider?: unknown; responseId?: unknown; customType?: unknown; details?: unknown }
+				| undefined;
+			if (parsed.type === "message" && msg?.provider === "gemini-web") {
+				const sid = parseAnchorSessionId(msg.responseId);
+				if (sid) sessionIds.add(sid);
+				continue;
+			}
+			if (parsed.customType === "gemini-web:recovered" || msg?.customType === "gemini-web:recovered") {
+				const details = (parsed.details ?? msg?.details) as { anchor?: unknown; sessionId?: unknown } | undefined;
+				const sid =
+					parseAnchorSessionId(details?.anchor) ||
+					(typeof details?.sessionId === "string" ? details.sessionId.trim() : "");
+				if (sid) sessionIds.add(sid);
+			}
+		}
+	} catch {
+	} finally {
+		if (fd >= 0) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+	}
+	const title = cleanedExplicit || fallbackTitle;
+	return {
+		...(title ? { title } : {}),
+		...(sessionIds.size > 0 ? { sessionIds: [...sessionIds] } : {}),
+	};
+}
+
 export async function deleteSessionAndConversation(opts: DeleteSessionOptions): Promise<DeleteSessionResult> {
 	// Resolve cid and shared-fork references before deleting the local file so realpath/tail metadata remain readable.
+	const preDeleteGwMeta = extractPreDeleteGeminiWebMeta(opts.sessionFile, opts.title);
 	const rawCid = opts.cid !== undefined ? opts.cid : extractSessionTailMeta(opts.sessionFile).cid;
 	const safeCid = rawCid && RAW_SAFE_CID_RE.test(rawCid) && !rawCid.startsWith("-") ? rawCid : null;
 	const isAgyCid = safeCid !== null && isAgyUuidCid(safeCid);
@@ -210,7 +299,7 @@ export async function deleteSessionAndConversation(opts: DeleteSessionOptions): 
 	}
 
 	try {
-		await getGeminiWebChatBridge()?.onLocalSessionDeleted(opts.sessionFile);
+		await getGeminiWebChatBridge()?.onLocalSessionDeleted(opts.sessionFile, preDeleteGwMeta);
 	} catch {}
 
 	if (!safeCid) {

@@ -14,10 +14,17 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { DEFAULT_KEYMAPS } from "../_shared/config.ts";
-import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import {
+	createPanelTheme,
+	type PanelColorRole,
+	type PanelTheme,
+	type PanelTintRole,
+	SAFE_RESET,
+} from "../_shared/panel-theme.ts";
 import { VisualRangeSelection } from "../_shared/visual-select.ts";
 import type { DeleteSessionResult } from "./archive.ts";
 import type { SessionHeartbeat } from "./heartbeat.ts";
+import { sanitizeActionNoticeMessage } from "./lifecycle.ts";
 import {
 	buildSessionCatalog,
 	formatDisplayPath,
@@ -62,6 +69,11 @@ export function clearSidebarGitCache(): void {
 	gitInfoCache.clear();
 }
 
+export function formatShiftMouseCaptureSeq(enable: boolean, insideTmux: boolean): string {
+	const raw = enable ? "\x1b[>1s" : "\x1b[>0s";
+	return insideTmux ? `\x1bPtmux;\x1b${raw}\x1b\\` : raw;
+}
+
 function toSingleLineText(raw: string): string {
 	let out = "";
 	for (let i = 0; i < raw.length; i++) {
@@ -101,6 +113,14 @@ function splitCardTitle(rawTitle: string, line1MaxW: number, line2MaxW: number):
 	return { line1, line2 };
 }
 
+function resolveCardAccentRole(item: OpenedSessionItem): PanelTintRole | null {
+	if (item.isCurrent || item.isBusy || !item.unreadDone) return null;
+	const prog = item.progress;
+	if (prog?.status === "aborted" || prog?.outcomeKind === "blocked") return "error";
+	if (prog?.outcomeKind === "needs_input") return "warning";
+	return "success";
+}
+
 function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: boolean, pt: PanelTheme): string {
 	const prog = item.progress;
 	const pill = prog?.pill ?? "";
@@ -114,7 +134,6 @@ function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: bo
 		prog.status !== "stopped" &&
 		(!item.unreadDone ||
 			prog.outcomeKind === "needs_input" ||
-			prog.outcomeKind === "next_step" ||
 			prog.outcomeKind === "blocked" ||
 			prog.outcomeKind === "caveats")
 			? "muted"
@@ -128,8 +147,8 @@ function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: bo
 	const splitPart = isSplitVisible && !item.isBusy ? pt.fg("muted", "◫") : "";
 
 	if (item.isBusy) {
-		if (pillPart) return `${pillPart} ${pt.fg("warning", spinGlyph)}`;
-		return pt.fg("warning", prog?.status === "planning" ? `${spinGlyph} planning` : `${spinGlyph} working`);
+		if (pillPart) return `${pillPart} ${pt.fg("active", spinGlyph)}`;
+		return pt.fg("active", prog?.status === "planning" ? `${spinGlyph} planning` : `${spinGlyph} working`);
 	}
 	if (prog?.status === "aborted") {
 		return [diagPart, pillPart, pt.fg("error", "✗ aborted"), splitPart].filter(Boolean).join(" ");
@@ -141,7 +160,8 @@ function buildStatusBadge(item: OpenedSessionItem, spinGlyph: string, inTmux: bo
 		return [diagPart, pillPart, pt.fg("error", "✗ blocked"), splitPart].filter(Boolean).join(" ");
 	}
 	if (prog?.outcomeKind === "next_step") {
-		return [diagPart, pillPart, pt.fg("muted", "→ next step"), splitPart].filter(Boolean).join(" ");
+		const nextRole: PanelColorRole = item.unreadDone ? "success" : "muted";
+		return [diagPart, pillPart, pt.fg(nextRole, "→ next step"), splitPart].filter(Boolean).join(" ");
 	}
 	if (item.unreadDone) {
 		return [diagPart, pillPart, pt.fg("success", "✓ finished"), splitPart].filter(Boolean).join(" ");
@@ -189,7 +209,9 @@ function paintSidebarLine(content: string, width: number, pt: PanelTheme, border
 	const w = Math.max(3, Math.floor(width));
 	const innerW = w - 2;
 	const border = pt.fg(borderRole, "│");
-	return `${padExact(content, innerW)} ${border}\x1b[0m`;
+	const safe = truncateToWidth(content, innerW, "…").replaceAll("\x1b[0m", `${SAFE_RESET}\x1b[49m`);
+	const pad = Math.max(0, innerW - visibleWidth(safe));
+	return `${safe}${" ".repeat(pad)} ${border}\x1b[0m`;
 }
 
 function decodedChar(data: string): string | undefined {
@@ -369,7 +391,8 @@ export interface OpenedSessionsSidebarOptions {
 	onClose: (item: OpenedSessionItem) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 	onArchive: (item: OpenedSessionItem) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 	onDelete: (item: OpenedSessionItem) => Promise<DeleteSessionResult> | DeleteSessionResult;
-	onCurrentOp: (op: ConfirmOp, item: OpenedSessionItem) => Promise<void> | void;
+	onCurrentOp: (op: ConfirmOp, item: OpenedSessionItem, summaryOverride?: string) => Promise<void> | void;
+	onNoticeBroadcast?: (message: string, level: "info" | "warning" | "error") => void;
 	onNewInDir: (cwd: string) => Promise<void> | void;
 	onOpenSwitcher: (mode: "sessions" | "pick-folder") => Promise<void> | void;
 	onUnfocus: () => void;
@@ -411,6 +434,7 @@ export class OpenedSessionsSidebar implements Component {
 	#onArchive: OpenedSessionsSidebarOptions["onArchive"];
 	#onDelete: OpenedSessionsSidebarOptions["onDelete"];
 	#onCurrentOp: OpenedSessionsSidebarOptions["onCurrentOp"];
+	#onNoticeBroadcast?: OpenedSessionsSidebarOptions["onNoticeBroadcast"];
 	#onNewInDir: OpenedSessionsSidebarOptions["onNewInDir"];
 	#onOpenSwitcher: OpenedSessionsSidebarOptions["onOpenSwitcher"];
 	#onUnfocus: () => void;
@@ -438,6 +462,7 @@ export class OpenedSessionsSidebar implements Component {
 	#visual = new VisualRangeSelection();
 	#confirm: { op: ConfirmOp; items: OpenedSessionItem[] } | null = null;
 	#notice: string | null = null;
+	#externalNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 	#opInFlight = false;
 	#busyFiles = new Set<string>();
 	#spinnerFrame = 0;
@@ -472,6 +497,7 @@ export class OpenedSessionsSidebar implements Component {
 		this.#onArchive = opts.onArchive;
 		this.#onDelete = opts.onDelete;
 		this.#onCurrentOp = opts.onCurrentOp;
+		this.#onNoticeBroadcast = opts.onNoticeBroadcast;
 		this.#onNewInDir = opts.onNewInDir;
 		this.#onOpenSwitcher = opts.onOpenSwitcher;
 		this.#onUnfocus = opts.onUnfocus;
@@ -827,8 +853,42 @@ export class OpenedSessionsSidebar implements Component {
 		this.#stateVersion += 1;
 	}
 
+	#clearExternalNoticeTimer(): void {
+		if (this.#externalNoticeTimer) {
+			clearTimeout(this.#externalNoticeTimer);
+			this.#externalNoticeTimer = null;
+		}
+	}
+
+	#setNotice(message: string | null): void {
+		this.#clearExternalNoticeTimer();
+		this.#notice = message;
+	}
+
+	setExternalNotice(message: string, ttlMs = 6_000): void {
+		if (this.#disposed) return;
+		const clean = sanitizeActionNoticeMessage(message);
+		if (!clean) return;
+		this.#clearExternalNoticeTimer();
+		this.#notice = clean;
+		this.invalidate();
+		this.#tui.requestRender();
+		if (ttlMs > 0) {
+			this.#externalNoticeTimer = setTimeout(() => {
+				this.#externalNoticeTimer = null;
+				if (!this.#disposed && this.#notice === clean) {
+					this.#notice = null;
+					this.invalidate();
+					this.#tui.requestRender();
+				}
+			}, ttlMs);
+			this.#externalNoticeTimer.unref?.();
+		}
+	}
+
 	dispose(): void {
 		this.#disposed = true;
+		this.#clearExternalNoticeTimer();
 		this.#stopSpinnerTimer();
 		this.#stopLivePollTimer();
 		this.#stopProgressTimers();
@@ -861,7 +921,7 @@ export class OpenedSessionsSidebar implements Component {
 
 	#reportActionError(prefix: string, err: unknown): void {
 		if (this.#disposed) return;
-		this.#notice = `${prefix}: ${err instanceof Error ? err.message : String(err)}`;
+		this.#setNotice(`${prefix}: ${err instanceof Error ? err.message : String(err)}`);
 		this.invalidate();
 		this.#tui.requestRender();
 	}
@@ -869,7 +929,7 @@ export class OpenedSessionsSidebar implements Component {
 	#moveSelection(delta: number): void {
 		if (this.#items.length === 0) return;
 		this.#selectedIndex = Math.max(0, Math.min(this.#items.length - 1, this.#selectedIndex + delta));
-		this.#notice = null;
+		this.#setNotice(null);
 		this.invalidate();
 		this.#tui.requestRender();
 	}
@@ -883,25 +943,26 @@ export class OpenedSessionsSidebar implements Component {
 	#requestAction(op: ConfirmOp, items: readonly OpenedSessionItem[], skipConfirmIfIdle = false): boolean {
 		if (items.length === 0) return false;
 		if (this.#opInFlight || items.some((item) => this.#isBusyPath(item.sessionFile))) {
-			this.#notice = "Action already in progress";
+			this.#setNotice("Action already in progress");
 			this.invalidate();
 			this.#tui.requestRender();
 			return false;
 		}
 		if (items.length === 1 && items[0]) {
 			const only = items[0];
-			if (op === "delete" || !skipConfirmIfIdle || only.isBusy) {
-				this.#notice = null;
+			if (!skipConfirmIfIdle || only.isBusy) {
+				this.#setNotice(null);
 				this.#confirm = { op, items: [only] };
 				this.invalidate();
 				this.#tui.requestRender();
 				return true;
 			}
+			this.#confirm = null;
 			this.#visual.clear();
 			this.#executeOp(op, only);
 			return false;
 		}
-		this.#notice = null;
+		this.#setNotice(null);
 		this.#confirm = { op, items: [...items] };
 		this.invalidate();
 		this.#tui.requestRender();
@@ -924,7 +985,7 @@ export class OpenedSessionsSidebar implements Component {
 		}
 
 		const verbGerund = op === "delete" ? "Deleting" : op === "archive" ? "Archiving" : "Closing";
-		this.#notice = `${verbGerund} 1/${items.length}…`;
+		this.#setNotice(`${verbGerund} 1/${items.length}…`);
 		this.invalidate();
 		this.#tui.requestRender();
 
@@ -936,7 +997,7 @@ export class OpenedSessionsSidebar implements Component {
 					const item = nonCurrent[i];
 					if (!item) continue;
 					if (!this.#disposed) {
-						this.#notice = `${verbGerund} ${i + 1}/${items.length}…`;
+						this.#setNotice(`${verbGerund} ${i + 1}/${items.length}…`);
 						this.invalidate();
 						this.#tui.requestRender();
 					}
@@ -966,13 +1027,16 @@ export class OpenedSessionsSidebar implements Component {
 				if (this.#disposed) return;
 				this.#rebuildItems();
 
+				const pastVerb = op === "delete" ? "Deleted" : op === "archive" ? "Archived" : "Closed";
 				if (currentItem && failed === 0) {
 					this.#onUnfocus();
 					try {
-						await this.#onCurrentOp(op, currentItem);
+						await this.#onCurrentOp(op, currentItem, `${pastVerb} ${items.length} sessions`);
 					} catch (err) {
 						if (!this.#disposed) {
-							this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+							const errMsg = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+							this.#setNotice(errMsg);
+							this.#onNoticeBroadcast?.(errMsg, "error");
 							this.invalidate();
 							this.#tui.requestRender();
 						}
@@ -980,16 +1044,18 @@ export class OpenedSessionsSidebar implements Component {
 					return;
 				}
 
-				const pastVerb = op === "delete" ? "Deleted" : op === "archive" ? "Archived" : "Closed";
+				let summary: string;
 				if (failed > 0 && succeeded === 0) {
-					this.#notice = currentItem ? `${failed} failed; kept current` : `${op} failed (${failed})`;
+					summary = currentItem ? `${failed} failed; kept current` : `${op} failed (${failed})`;
 				} else if (failed > 0) {
-					this.#notice = currentItem
+					summary = currentItem
 						? `${succeeded} ok, ${failed} fail; kept current`
 						: `${pastVerb} ${succeeded} (${failed} failed)`;
 				} else {
-					this.#notice = `${pastVerb} ${succeeded} sessions`;
+					summary = `${pastVerb} ${succeeded} sessions`;
 				}
+				this.#setNotice(summary);
+				this.#onNoticeBroadcast?.(summary, failed > 0 ? "warning" : "info");
 				this.invalidate();
 				this.#tui.requestRender();
 			} finally {
@@ -1014,7 +1080,9 @@ export class OpenedSessionsSidebar implements Component {
 			void Promise.resolve(this.#onCurrentOp(op, item))
 				.catch((err) => {
 					if (this.#disposed) return;
-					this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+					const errMsg = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+					this.#setNotice(errMsg);
+					this.#onNoticeBroadcast?.(errMsg, "error");
 					this.invalidate();
 					this.#tui.requestRender();
 				})
@@ -1026,12 +1094,13 @@ export class OpenedSessionsSidebar implements Component {
 			return;
 		}
 
-		this.#notice =
+		this.#setNotice(
 			op === "delete"
 				? `Deleting "${item.title}"…`
 				: op === "archive"
 					? `Archiving "${item.title}"…`
-					: `Closing "${item.title}"…`;
+					: `Closing "${item.title}"…`,
+		);
 		this.invalidate();
 		this.#tui.requestRender();
 
@@ -1062,13 +1131,16 @@ export class OpenedSessionsSidebar implements Component {
 					);
 					this.#rebuildItems();
 				}
-				this.#notice = outcome.msg;
+				this.#setNotice(outcome.msg);
+				this.#onNoticeBroadcast?.(outcome.msg, outcome.ok ? "info" : "warning");
 				this.invalidate();
 				this.#tui.requestRender();
 			})
 			.catch((err) => {
 				if (this.#disposed) return;
-				this.#notice = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+				const errMsg = `${op} failed: ${err instanceof Error ? err.message : String(err)}`;
+				this.#setNotice(errMsg);
+				this.#onNoticeBroadcast?.(errMsg, "error");
 				this.invalidate();
 				this.#tui.requestRender();
 			})
@@ -1093,11 +1165,12 @@ export class OpenedSessionsSidebar implements Component {
 			this.#selectedIndex = hit.index;
 			this.#visual.clear();
 			if (event.x >= hit.closeColStart && event.x <= hit.closeColEnd) {
-				const needsConfirm = this.#requestAction("close", [item], true);
+				const op: ConfirmOp = event.shift ? "delete" : "close";
+				const needsConfirm = this.#requestAction(op, [item], true);
 				return needsConfirm ? { handled: true, focus: true, render: true } : { handled: true, render: true };
 			}
 			this.#confirm = null;
-			this.#notice = null;
+			this.#setNotice(null);
 			this.invalidate();
 			if (!item.isCurrent) {
 				this.#clearVisualAndUnfocus();
@@ -1153,7 +1226,7 @@ export class OpenedSessionsSidebar implements Component {
 					if (match) liveItems.push(match);
 				}
 				if (liveItems.length === 0) {
-					this.#notice = "Session already closed";
+					this.#setNotice("Session already closed");
 					this.invalidate();
 					this.#tui.requestRender();
 					return;
@@ -1175,7 +1248,7 @@ export class OpenedSessionsSidebar implements Component {
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
 			if (this.#visual.active && matchesKey(data, "escape")) {
 				this.#visual.clear();
-				this.#notice = null;
+				this.#setNotice(null);
 				this.invalidate();
 				this.#tui.requestRender();
 				return;
@@ -1189,7 +1262,7 @@ export class OpenedSessionsSidebar implements Component {
 			const item = this.#items[targetIdx];
 			if (item) {
 				this.#selectedIndex = targetIdx;
-				this.#notice = null;
+				this.#setNotice(null);
 				this.#clearVisualAndUnfocus();
 				if (!item.isCurrent) {
 					void Promise.resolve(this.#onSwitch(item)).catch((err) => {
@@ -1222,7 +1295,7 @@ export class OpenedSessionsSidebar implements Component {
 		if (ch === "g") {
 			if (this.#items.length > 0) {
 				this.#selectedIndex = 0;
-				this.#notice = null;
+				this.#setNotice(null);
 				this.invalidate();
 				this.#tui.requestRender();
 			}
@@ -1231,7 +1304,7 @@ export class OpenedSessionsSidebar implements Component {
 		if (ch === "G") {
 			if (this.#items.length > 0) {
 				this.#selectedIndex = this.#items.length - 1;
-				this.#notice = null;
+				this.#setNotice(null);
 				this.invalidate();
 				this.#tui.requestRender();
 			}
@@ -1241,7 +1314,7 @@ export class OpenedSessionsSidebar implements Component {
 			const item = this.selectedItem;
 			if (item) {
 				this.#visual.toggle(this.#sessionKey(item.sessionFile));
-				this.#notice = null;
+				this.#setNotice(null);
 				this.invalidate();
 				this.#tui.requestRender();
 			}
@@ -1252,7 +1325,7 @@ export class OpenedSessionsSidebar implements Component {
 			if (first) {
 				this.#visual.enter(this.#sessionKey(first.sessionFile));
 				this.#selectedIndex = this.#items.length - 1;
-				this.#notice = null;
+				this.#setNotice(null);
 				this.invalidate();
 				this.#tui.requestRender();
 			}
@@ -1347,25 +1420,13 @@ export class OpenedSessionsSidebar implements Component {
 			footerLines.push(paintSidebarLine(pt.fg("warning", this.#notice), w, pt, borderRole));
 		} else if (this.#focused && this.#visual.active) {
 			const visCount = this.#getVisualTargets().length;
-			footerLines.push(
-				paintSidebarLine(pt.fg("muted", `VISUAL (${visCount}) · x · a · d · Esc`), w, pt, borderRole),
-			);
-		} else if (this.#focused) {
-			const focusHint = innerW >= 25 ? "1-9 · Enter · x · d · Esc" : "1-9 · Enter · x · d";
-			footerLines.push(paintSidebarLine(pt.fg("muted", focusHint), w, pt, borderRole));
+			footerLines.push(paintSidebarLine(pt.fg("muted", `VISUAL (${visCount})`), w, pt, borderRole));
 		} else if (!this.#inTmux) {
 			footerLines.push(paintSidebarLine(pt.fg("faint", "single pane (no tmux)"), w, pt, borderRole));
-		} else if (this.#hideKey) {
-			const fullHint = `${this.#focusKey} focus · ${this.#hideKey} hide`;
-			const navHint = innerW >= fullHint.length ? fullHint : `${this.#focusKey} · ${this.#hideKey} hide`;
-			footerLines.push(paintSidebarLine(pt.fg("faint", navHint), w, pt, borderRole));
-		} else {
-			const fullHint = `${this.#focusKey} focus`;
-			const navHint = innerW >= fullHint.length ? fullHint : this.#focusKey;
-			footerLines.push(paintSidebarLine(pt.fg("faint", navHint), w, pt, borderRole));
 		}
 
-		const listBudget = Math.max(1, totalHeight - 2 - footerLines.length - 1);
+		const bottomRows = footerLines.length > 0 ? 1 + footerLines.length : 0;
+		const listBudget = Math.max(1, totalHeight - 2 - bottomRows);
 		const listStartY = 2;
 		const bodyLines: string[] = [];
 
@@ -1436,17 +1497,20 @@ export class OpenedSessionsSidebar implements Component {
 					const isSelected = itemIndex === this.#selectedIndex;
 					const inVisual = visualIndices.has(itemIndex);
 					const highlightRow = focusActive ? isSelected || inVisual : item.isCurrent;
+					const cardAccent = resolveCardAccentRole(item);
 
 					const numStr = String(displayNumber).padStart(numWidth, " ");
-					const numRole: PanelColorRole = item.isCurrent || highlightRow ? "active" : "muted";
-					const numPart = pt.fg(numRole, numStr, { bold: item.isCurrent || highlightRow });
-					const closeGlyph = pt.fg(highlightRow || isSelected ? "muted" : "faint", "×");
+					const numRole: PanelColorRole = item.isCurrent || highlightRow ? "active" : (cardAccent ?? "muted");
+					const numPart = pt.fg(numRole, numStr, { bold: item.isCurrent || highlightRow || cardAccent !== null });
+					const closeGlyph = pt.fg(highlightRow || isSelected || cardAccent !== null ? "muted" : "faint", "×");
 					const closeW = visibleWidth(closeGlyph);
 					const titleRole: PanelColorRole = item.isCurrent ? "active" : "text";
-					const titleBold = item.isCurrent || highlightRow;
-					const leadGlyph = visualModeActive ? (inVisual && !isSelected ? pt.fg("active", "▌") : " ") : "";
+					const titleBold = item.isCurrent || highlightRow || cardAccent !== null;
+					const leadGlyph = highlightRow || (visualModeActive && inVisual) ? pt.fg("active", "▌") : " ";
 					const subIndent = `${leadGlyph}${" ".repeat(numWidth + 1)}`;
 					const subIndentW = visibleWidth(subIndent);
+					const paintCardBg = (inner: string): string =>
+						highlightRow ? pt.bgSelected(inner) : cardAccent ? pt.bgTint(cardAccent, inner) : inner;
 
 					const closeGap = innerW - subIndentW - closeW >= MIN_CLOSE_GAP + 1 ? MIN_CLOSE_GAP : 1;
 					const line1TitleMaxW = Math.max(1, innerW - subIndentW - closeW - closeGap);
@@ -1457,12 +1521,7 @@ export class OpenedSessionsSidebar implements Component {
 					const line1SafeLeft = truncateToWidth(line1RawLeft, Math.max(1, innerW - closeW - closeGap), "…");
 					const line1Gap = Math.max(1, innerW - visibleWidth(line1SafeLeft) - closeW);
 					const line1Inner = padExact(`${line1SafeLeft}${" ".repeat(line1Gap)}${closeGlyph}`, innerW);
-					const line1Rendered = paintSidebarLine(
-						highlightRow ? pt.bgSelected(line1Inner) : line1Inner,
-						w,
-						pt,
-						borderRole,
-					);
+					const line1Rendered = paintSidebarLine(paintCardBg(line1Inner), w, pt, borderRole);
 
 					const start = visualRows.length;
 					const minTop = start > 0 && visualRows[start - 1]?.kind === "dir" ? start - 1 : start;
@@ -1480,12 +1539,7 @@ export class OpenedSessionsSidebar implements Component {
 							`${subIndent}${pt.fg(titleRole, titleParts.line2, { bold: titleBold })}`,
 							innerW,
 						);
-						const line2Rendered = paintSidebarLine(
-							highlightRow ? pt.bgSelected(line2Inner) : line2Inner,
-							w,
-							pt,
-							borderRole,
-						);
+						const line2Rendered = paintSidebarLine(paintCardBg(line2Inner), w, pt, borderRole);
 						visualRows.push({
 							kind: "card-line",
 							itemIndex,
@@ -1496,7 +1550,7 @@ export class OpenedSessionsSidebar implements Component {
 					}
 
 					const busyStep = resolveBusyStepText(item);
-					const infoLeft = busyStep ? `${pt.fg("warning", "▸ ")}${pt.fg("text", busyStep)}` : "";
+					const infoLeft = busyStep ? `${pt.fg("active", "▸ ")}${pt.fg("text", busyStep)}` : "";
 					const idleStatusPreview = item.isBusy ? "" : buildStatusBadge(item, spinner, this.#inTmux, pt);
 					const hasInfoRow = item.isBusy || Boolean(infoLeft) || Boolean(idleStatusPreview);
 
@@ -1506,7 +1560,7 @@ export class OpenedSessionsSidebar implements Component {
 								? buildStatusBadge(item, spinGlyph, this.#inTmux, pt)
 								: idleStatusPreview;
 							const infoInner = formatSplitSubRow(subIndent, subIndentW, infoLeft, statusRight, innerW);
-							return paintSidebarLine(highlightRow ? pt.bgSelected(infoInner) : infoInner, w, pt, borderRole);
+							return paintSidebarLine(paintCardBg(infoInner), w, pt, borderRole);
 						};
 						visualRows.push({
 							kind: "card-line",
@@ -1560,7 +1614,10 @@ export class OpenedSessionsSidebar implements Component {
 			bodyLines.push(paintSidebarLine("", w, pt, borderRole));
 		}
 
-		const rendered = [headerLine, ruleLine, ...bodyLines.slice(0, listBudget), ruleLine, ...footerLines];
+		const rendered =
+			footerLines.length > 0
+				? [headerLine, ruleLine, ...bodyLines.slice(0, listBudget), ruleLine, ...footerLines]
+				: [headerLine, ruleLine, ...bodyLines.slice(0, listBudget)];
 		this.#cachedKey = cacheKey;
 		this.#cachedSpinnerFrame = this.#spinnerFrame;
 		this.#cachedBusyRows = busyRows;

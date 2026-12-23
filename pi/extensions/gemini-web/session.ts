@@ -163,7 +163,8 @@ function toOpenAIMessage(message: TranscriptMessageLike): OpenAIChatMessage | un
 			const text = extractTextParts(message.content);
 			if (!text) return undefined;
 			if (isRecoveredGeminiWebMessage(message)) {
-				return { role: "assistant", content: text };
+				const rec = extractRecoveredDetailsRecord(message);
+				return { role: rec?.role === "user" ? "user" : "assistant", content: text };
 			}
 			return { role: "user", content: text };
 		}
@@ -186,7 +187,7 @@ function findLatestAnchor(
 			continue;
 		}
 		const rec = extractRecoveredDetailsRecord(message);
-		if (rec && typeof rec.anchor === "string") {
+		if (rec && rec.role !== "user" && typeof rec.anchor === "string") {
 			const parsed = parseAnchor(rec.anchor);
 			if (parsed) {
 				return { index, anchor: parsed };

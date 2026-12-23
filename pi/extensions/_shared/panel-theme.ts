@@ -153,14 +153,40 @@ function fgHex(hex: string, text: string, opts?: { bold?: boolean; dim?: boolean
 }
 
 export type PanelSurface = "modal";
+export type PanelTintRole = "warning" | "success" | "error";
+
+const TINT_ROLES: readonly PanelTintRole[] = ["warning", "success", "error"];
 
 function normalizeBgAnsi(ansi: string | undefined): string {
 	return !ansi || ansi === "\x1b[49m" ? "" : ansi;
 }
 
-function hexToBgAnsi(hex: string): string {
-	const [r, g, b] = parseHex(hex);
+const ANSI_RGB_RE = new RegExp(`${String.fromCharCode(27)}\\[(?:38|48);2;(\\d+);(\\d+);(\\d+)m`);
+
+function parseAnsiRgb(ansi: string | undefined): [number, number, number] | null {
+	if (!ansi) return null;
+	const match = ANSI_RGB_RE.exec(ansi);
+	if (!match?.[1] || !match[2] || !match[3]) return null;
+	const clamp = (v: string): number => Math.max(0, Math.min(255, Number.parseInt(v, 10)));
+	return [clamp(match[1]), clamp(match[2]), clamp(match[3])];
+}
+
+function mixRgb(
+	base: [number, number, number],
+	tint: [number, number, number],
+	weight: number,
+): [number, number, number] {
+	const w = Math.max(0, Math.min(1, weight));
+	const mix = (a: number, b: number): number => Math.max(0, Math.min(255, Math.round(a * (1 - w) + b * w)));
+	return [mix(base[0], tint[0]), mix(base[1], tint[1]), mix(base[2], tint[2])];
+}
+
+function rgbToBgAnsi([r, g, b]: [number, number, number]): string {
 	return `\x1b[48;2;${r};${g};${b}m`;
+}
+
+function hexToBgAnsi(hex: string): string {
+	return rgbToBgAnsi(parseHex(hex));
 }
 
 function applySurfaceBg(bgAnsi: string, text: string): string {
@@ -169,6 +195,12 @@ function applySurfaceBg(bgAnsi: string, text: string): string {
 	}
 	const safe = text.replaceAll(FULL_RESET, `${SAFE_RESET}${bgAnsi}`).replaceAll("\x1b[49m", bgAnsi);
 	return `${bgAnsi}${safe}${FULL_RESET}`;
+}
+
+function applyTintBg(bgAnsi: string, text: string): string {
+	if (!bgAnsi || !text) return text;
+	const safe = text.replaceAll(FULL_RESET, `${SAFE_RESET}${bgAnsi}`).replaceAll("\x1b[49m", bgAnsi);
+	return `${bgAnsi}${safe}\x1b[49m`;
 }
 
 function bgHex(hex: string, text: string): string {
@@ -182,6 +214,7 @@ export interface PanelTheme {
 	signature: string;
 	fg(role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string;
 	bgSelected(text: string): string;
+	bgTint(role: PanelTintRole, text: string): string;
 	hasSelectedBg(): boolean;
 	paintSurface(surface: PanelSurface, text: string): string;
 	buildMarkdownTheme(): MarkdownTheme;
@@ -214,6 +247,20 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 		// Built-in dark/light themes set userMessageBg === selectedBg (blueBg) and customMessageBg to purple,
 		// so fall back to neutral toolPendingBg when userMessageBg would collide with selected row highlights.
 		const modalBgAnsi = userBgAnsi && userBgAnsi !== selectedBgAnsi ? userBgAnsi : fallbackModalBgAnsi;
+		const stubFallback = appearance === "light" ? STUB_LIGHT : STUB_DARK;
+		const tintBaseRgb: [number, number, number] =
+			parseAnsiRgb(modalBgAnsi) ??
+			parseAnsiRgb(fallbackModalBgAnsi) ??
+			parseAnsiRgb(selectedBgAnsi) ??
+			(appearance === "light" ? [245, 240, 232] : [17, 19, 23]);
+		const tintWeight = appearance === "light" ? 0.14 : 0.16;
+		const tintBgMap: Record<PanelTintRole, string> = { warning: "", success: "", error: "" };
+		if (selectedBgAnsi) {
+			for (const role of TINT_ROLES) {
+				const fgRgb = parseAnsiRgb(theme.getFgAnsi(resolveLiveToken(role, theme))) ?? parseHex(stubFallback[role]);
+				tintBgMap[role] = rgbToBgAnsi(mixRgb(tintBaseRgb, fgRgb, tintWeight));
+			}
+		}
 		const signature = [
 			"live",
 			appearance,
@@ -221,6 +268,9 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 			...SIGNATURE_FG_TOKENS.map((tok) => theme.getFgAnsi(tok)),
 			selectedBgAnsi,
 			modalBgAnsi,
+			tintBgMap.warning,
+			tintBgMap.success,
+			tintBgMap.error,
 		].join("|");
 
 		const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string => {
@@ -246,6 +296,8 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 				.replaceAll("\x1b[27m", "");
 			return `\x1b[7m${safe}\x1b[27m`;
 		};
+
+		const bgTint = (role: PanelTintRole, text: string): string => applyTintBg(tintBgMap[role], text);
 
 		const hasSelectedBg = (): boolean => Boolean(selectedBgAnsi);
 
@@ -281,6 +333,7 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 			signature,
 			fg,
 			bgSelected,
+			bgTint,
 			hasSelectedBg,
 			paintSurface,
 			buildMarkdownTheme,
@@ -291,12 +344,21 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 	const appearance: "dark" | "light" = rawAppearance === "light" ? "light" : "dark";
 	const palette = appearance === "light" ? STUB_LIGHT : STUB_DARK;
 	const modalBgAnsi = hexToBgAnsi(palette.modalBg);
+	const tintBaseRgb = parseHex(palette.modalBg);
+	const tintWeight = appearance === "light" ? 0.14 : 0.16;
+	const tintBgMap: Record<PanelTintRole, string> = {
+		warning: rgbToBgAnsi(mixRgb(tintBaseRgb, parseHex(palette.warning), tintWeight)),
+		success: rgbToBgAnsi(mixRgb(tintBaseRgb, parseHex(palette.success), tintWeight)),
+		error: rgbToBgAnsi(mixRgb(tintBaseRgb, parseHex(palette.error), tintWeight)),
+	};
 	const signature = `stub:${appearance}`;
 
 	const fg = (role: PanelColorRole, text: string, opts?: { bold?: boolean; dim?: boolean }): string =>
 		fgHex(palette[role], text, opts);
 
 	const bgSelected = (text: string): string => bgHex(palette.selectedBg, text);
+
+	const bgTint = (role: PanelTintRole, text: string): string => applyTintBg(tintBgMap[role], text);
 
 	const hasSelectedBg = (): boolean => true;
 
@@ -332,6 +394,7 @@ export function createPanelTheme(theme?: unknown): PanelTheme {
 		signature,
 		fg,
 		bgSelected,
+		bgTint,
 		hasSelectedBg,
 		paintSurface,
 		buildMarkdownTheme,

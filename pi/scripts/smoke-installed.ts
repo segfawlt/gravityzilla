@@ -21,6 +21,6 @@ const loader = new DefaultResourceLoader({
 await loader.reload();
 const result = loader.getExtensions();
 assert.equal(result.errors.length, 0, "Packed extensions must load without errors");
-assert.equal(result.extensions.length, 10, "Expected all 10 packed extension entries");
+assert.equal(result.extensions.length, 11, "Expected all 11 packed extension entries");
 
-process.stdout.write("All 10 packed extensions loaded through Pi.\n");
+process.stdout.write("All 11 packed extensions loaded through Pi.\n");

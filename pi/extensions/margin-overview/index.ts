@@ -14,6 +14,7 @@ import {
 import { type FooterSnapshot, registerFooterSlot, renderFooterLine, updateFooterSnapshot } from "../_shared/footer.ts";
 import { cleanModelName, isAgyProvider } from "../_shared/models.ts";
 import {
+	computeCompactLeftWidth,
 	type DockSlotHandle,
 	getActiveTui,
 	getExistingRightDock,
@@ -155,7 +156,8 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const toggleKey = cfg.keymaps.toggleMarginSidebar;
 	const focusKey = cfg.keymaps.focusMarginSidebar;
 	const leaderModeKey = cfg.keymaps.leaderMode;
-	let leaderBindings = buildAltLeaderBindings(cfg.keymaps);
+	let latestKeymaps = cfg.keymaps;
+	let leaderBindings = buildAltLeaderBindings(latestKeymaps);
 	const rightOverviewPreferredWidth = (cols: number, _rows: number, both: boolean): number =>
 		both ? Math.min(36, Math.max(26, Math.floor(cols * 0.23))) : Math.min(44, Math.max(28, Math.floor(cols * 0.26)));
 
@@ -181,10 +183,10 @@ export default function marginOverview(pi: ExtensionAPI) {
 	let leaderActive = false;
 	let leaderPinned = false;
 	let leaderDockHandle: DockSlotHandle | null = null;
+	let leaderFarRightHandle: DockSlotHandle | null = null;
 	let leaderOverlayHandle: OverlayHandle | null = null;
 	let leaderOverlayClose: (() => void) | null = null;
 	let leaderComp: AltLeaderComponent | null = null;
-	let tabUnsubs: Array<() => void> = [];
 	let unsubTerminalInput: (() => void) | null = null;
 	let bareAltDownAt: number | null = null;
 	let bareAltDirty = false;
@@ -195,6 +197,11 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const LEADER_MIN_DOCK_ROWS = 14;
 	const LEADER_MIN_OVERLAY_COLS = 52;
 	const LEADER_MIN_OVERLAY_ROWS = 12;
+
+	const syncLeaderDock = (): void => {
+		leaderDockHandle?.sync();
+		leaderFarRightHandle?.sync();
+	};
 
 	const closeLeaderOverlay = (): void => {
 		const close = leaderOverlayClose;
@@ -215,11 +222,14 @@ export default function marginOverview(pi: ExtensionAPI) {
 			if (leaderDockHandle?.isFocused()) {
 				leaderDockHandle.unfocus();
 			}
+			if (leaderFarRightHandle?.isFocused()) {
+				leaderFarRightHandle.unfocus();
+			}
 		} else if (!leaderActive && leaderPinned && leaderOverlayHandle?.isFocused()) {
 			leaderOverlayHandle.unfocus();
 		}
 		leaderComp?.invalidate();
-		leaderDockHandle?.sync();
+		syncLeaderDock();
 		if (opts?.restoreTab && (wasActive || (opts.clearPinned && wasPinned))) {
 			restorePreviousRightTab();
 		}
@@ -229,7 +239,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const restorePreviousRightTab = (): void => {
 		if (prevRightTab === "btw-chat" && btwOpen) {
 			// Preserve editor focus instead of re-focusing /btw on leader dismissal
-			leaderDockHandle?.sync();
+			syncLeaderDock();
 			tuiRef?.requestRender();
 			return;
 		}
@@ -250,6 +260,8 @@ export default function marginOverview(pi: ExtensionAPI) {
 						getAcpMode: () => getAcpBridgeState().mode,
 						isPinned: () => leaderPinned,
 						isArmed: () => leaderActive,
+						isBtwOpen: () => btwOpen,
+						isGeminiWeb: () => latestCtx?.model?.provider === "gemini-web",
 						isFocused: () => Boolean(leaderOverlayHandle?.isFocused()),
 						getRows: () => Math.min(16, Math.max(12, tui.terminal?.rows ?? 16)),
 						onKey: (data: string) => handleLeaderKey(data),
@@ -257,6 +269,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 					return {
 						render: (w: number) => comp.render(w),
 						handleInput: (data: string) => comp.handleInput(data),
+						handleMouse: (event) => comp.handleMouse(event),
 						invalidate: () => comp.invalidate(),
 						dispose: () => {
 							leaderOverlayHandle = null;
@@ -322,9 +335,9 @@ export default function marginOverview(pi: ExtensionAPI) {
 		if (useDock) {
 			closeLeaderOverlay();
 			leaderComp?.invalidate();
-			leaderDockHandle?.sync();
+			syncLeaderDock();
 		} else {
-			leaderDockHandle?.sync();
+			syncLeaderDock();
 			openLeaderOverlay(ctx);
 			if (leaderActive) {
 				leaderOverlayHandle?.focus();
@@ -347,6 +360,10 @@ export default function marginOverview(pi: ExtensionAPI) {
 	const selectRightTab = (id: "margin-overview" | "btw-chat" | "alt-leader"): void => {
 		const ctx = latestCtx;
 		if (id === "alt-leader") {
+			if (btwOpen && leaderPinned && !leaderActive) {
+				closeLeader({ clearPinned: true, restoreTab: true });
+				return;
+			}
 			if (ctx) openLeader(ctx, { pin: true });
 			return;
 		}
@@ -392,7 +409,11 @@ export default function marginOverview(pi: ExtensionAPI) {
 			return;
 		}
 		const normalized = normalizeLeaderPrintableKey(data).toLowerCase();
-		const action = leaderBindings[normalized];
+		const activeBindings =
+			latestCtx?.model?.provider === "gemini-web"
+				? buildAltLeaderBindings(latestKeymaps, { isGeminiWeb: true })
+				: leaderBindings;
+		const action = activeBindings[normalized];
 		if (!action) {
 			if (leaderActive) {
 				closeLeader({ restoreTab: !leaderPinned });
@@ -407,7 +428,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 					leaderOverlayHandle.unfocus();
 				}
 				leaderComp?.invalidate();
-				leaderDockHandle?.sync();
+				syncLeaderDock();
 				tuiRef?.requestRender();
 			} else {
 				closeLeader({ clearPinned: true, restoreTab: true });
@@ -419,7 +440,13 @@ export default function marginOverview(pi: ExtensionAPI) {
 			requestAcpMode(pi, action.mode);
 			return;
 		}
-		closeLeader({ restoreTab: !leaderPinned });
+		if (action.kind === "event") {
+			closeLeader({ restoreTab: !leaderPinned });
+			pi.events.emit(action.event, action.payload);
+			return;
+		}
+		const forceClearPinned = btwOpen && action.kind === "shortcut" && (normalized === "," || normalized === "h");
+		closeLeader({ clearPinned: forceClearPinned, restoreTab: !leaderPinned || forceClearPinned });
 		const seq = encodeShortcutSequence(action.keyId);
 		const dock = tuiRef ? getExistingRightDock(tuiRef) : null;
 		if (seq && dock) {
@@ -540,6 +567,9 @@ export default function marginOverview(pi: ExtensionAPI) {
 		}
 		if (leaderDockHandle?.isFocused()) {
 			leaderDockHandle.unfocus();
+		}
+		if (leaderFarRightHandle?.isFocused()) {
+			leaderFarRightHandle.unfocus();
 		}
 		const hadModal = store.state.modal !== null;
 		const hadFocus = store.state.focused || Boolean(handle?.isFocused());
@@ -684,7 +714,12 @@ export default function marginOverview(pi: ExtensionAPI) {
 			component?.invalidate();
 			tuiRef?.requestRender();
 		}
-		leaderBindings = buildAltLeaderBindings(nextCfg.keymaps);
+		latestKeymaps = nextCfg.keymaps;
+		leaderBindings = buildAltLeaderBindings(latestKeymaps);
+		leaderComp?.invalidate();
+		if (leaderActive || leaderPinned) {
+			syncLeaderDock();
+		}
 	};
 
 	const stopAgentWatcher = (): void => {
@@ -744,7 +779,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 		}
 		leaderComp?.invalidate();
 		if (leaderActive || leaderPinned) {
-			leaderDockHandle?.sync();
+			syncLeaderDock();
 		}
 	});
 
@@ -759,7 +794,12 @@ export default function marginOverview(pi: ExtensionAPI) {
 
 	const unsubSuspend = pi.events.on("margin:suspend", () => {
 		btwOpen = true;
-		closeLeader({ clearPinned: true });
+		if (leaderActive) {
+			closeLeader({ restoreTab: false });
+		} else {
+			leaderComp?.invalidate();
+			syncLeaderDock();
+		}
 		store.setExternalHidden(true);
 		syncVisibility();
 	});
@@ -862,7 +902,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 						? 0
 						: marginVisible
 							? Math.min(44, Math.max(28, Math.floor(cols * 0.26)))
-							: Math.max(34, Math.floor(cols * 0.34));
+							: Math.max(34, Math.floor(cols * 0.5));
 					const barWidth = sidebarActive ? Math.max(16, Math.min(width, cols - sidebarW - 1)) : width;
 
 					return [renderFooterLine({ width: barWidth, theme })];
@@ -933,8 +973,10 @@ export default function marginOverview(pi: ExtensionAPI) {
 				getAcpMode: () => getAcpBridgeState().mode,
 				isPinned: () => leaderPinned,
 				isArmed: () => leaderActive,
-				isFocused: () => leaderDockHandle?.isFocused() ?? false,
-				getRows: () => Math.max(1, (activeTui.terminal?.rows ?? 24) - dock.getHeaderRows("right")),
+				isBtwOpen: () => btwOpen,
+				isGeminiWeb: () => latestCtx?.model?.provider === "gemini-web",
+				isFocused: () => Boolean(leaderDockHandle?.isFocused() || leaderFarRightHandle?.isFocused()),
+				getRows: () => Math.max(1, (activeTui.terminal?.rows ?? 24) - (btwOpen ? 0 : dock.getHeaderRows("right"))),
 				onKey: (data: string) => handleLeaderKey(data),
 			});
 			leaderDockHandle = dock.register({
@@ -945,39 +987,32 @@ export default function marginOverview(pi: ExtensionAPI) {
 				getTheme: () => ctx.ui.theme,
 				component: leaderComp,
 				isVisible: (w, h) =>
-					(leaderActive || leaderPinned) && w >= LEADER_MIN_DOCK_COLS && h >= LEADER_MIN_DOCK_ROWS,
+					!btwOpen && (leaderActive || leaderPinned) && w >= LEADER_MIN_DOCK_COLS && h >= LEADER_MIN_DOCK_ROWS,
 				preferredWidth: rightOverviewPreferredWidth,
 				onFocusChange: () => {
 					leaderComp?.invalidate();
 				},
 			});
-			for (const u of tabUnsubs) u();
-			tabUnsubs = [
-				dock.registerTab({
-					id: "margin-overview",
-					label: "Overview",
-					order: 10,
-					onSelect: () => selectRightTab("margin-overview"),
-				}),
-				dock.registerTab({
-					id: "btw-chat",
-					label: "/btw",
-					order: 20,
-					onSelect: () => selectRightTab("btw-chat"),
-				}),
-				dock.registerTab({
-					id: "alt-leader",
-					label: "Keys",
-					order: 30,
-					onSelect: () => selectRightTab("alt-leader"),
-				}),
-			];
+			leaderFarRightHandle = dock.register({
+				id: "alt-leader-aux",
+				side: "far-right",
+				priority: 30,
+				suppressLeft: true,
+				getTheme: () => ctx.ui.theme,
+				component: leaderComp,
+				isVisible: (w, h) =>
+					btwOpen && (leaderActive || leaderPinned) && w >= LEADER_MIN_DOCK_COLS && h >= LEADER_MIN_DOCK_ROWS,
+				preferredWidth: (cols) => computeCompactLeftWidth(cols),
+				onFocusChange: () => {
+					leaderComp?.invalidate();
+				},
+			});
 			installTerminalInput(activeTui);
 			closeOverlay = () => {
-				for (const u of tabUnsubs) u();
-				tabUnsubs = [];
 				leaderDockHandle?.dispose();
 				leaderDockHandle = null;
+				leaderFarRightHandle?.dispose();
+				leaderFarRightHandle = null;
 				leaderComp = null;
 				dockHandle?.dispose();
 				dockHandle = null;
@@ -1138,7 +1173,8 @@ export default function marginOverview(pi: ExtensionAPI) {
 		parkedPoller.reset();
 		latestCtx = ctx;
 		const latestCfg = readPiAgyConfig(getAgentDir());
-		leaderBindings = buildAltLeaderBindings(latestCfg.keymaps);
+		latestKeymaps = latestCfg.keymaps;
+		leaderBindings = buildAltLeaderBindings(latestKeymaps);
 		compactThreshold = latestCfg.autoCompact.thresholdTokens;
 		store.setUserHidden(latestCfg.marginOverview.sidebarHidden);
 		const acp = getAcpBridgeState();
@@ -1181,6 +1217,10 @@ export default function marginOverview(pi: ExtensionAPI) {
 		latestCtx = ctx;
 		store.setModelProvider(event.model?.provider ?? ctx.model?.provider, event.model?.id ?? ctx.model?.id);
 		refreshFooterState(ctx, undefined, event.model);
+		leaderComp?.invalidate();
+		if (leaderActive || leaderPinned) {
+			syncLeaderDock();
+		}
 		syncVisibility();
 	});
 
@@ -1239,8 +1279,6 @@ export default function marginOverview(pi: ExtensionAPI) {
 		unsubTerminalInput?.();
 		unsubTerminalInput = null;
 		closeLeader({ clearPinned: true });
-		for (const u of tabUnsubs) u();
-		tabUnsubs = [];
 		unregisterSlots();
 		btwOpen = false;
 		bareAltDownAt = null;
@@ -1255,6 +1293,7 @@ export default function marginOverview(pi: ExtensionAPI) {
 			setActiveTui(null);
 		}
 		leaderDockHandle = null;
+		leaderFarRightHandle = null;
 		leaderComp = null;
 		dockHandle = null;
 		handle = null;

@@ -9,10 +9,11 @@ import { resetAcpBridgeState, setAcpBridgeState } from "../../_shared/acp-bridge
 import { BrainWorkerClient } from "../../_shared/brain-worker-client.ts";
 import { readPiAgyConfig, updatePiAgySection } from "../../_shared/config.ts";
 import { clearFooterSlots, getFooterSlots, getFooterSnapshot, resetFooterSnapshot } from "../../_shared/footer.ts";
-import { RightDock } from "../../_shared/right-dock.ts";
+import { computeCompactLeftWidth, RightDock } from "../../_shared/right-dock.ts";
 import {
 	ALT_LEADER_BINDINGS,
 	AltLeaderComponent,
+	buildAltLeaderBindings,
 	encodeShortcutSequence,
 	parseBareAltKittyEvent,
 } from "../alt-leader.ts";
@@ -1629,7 +1630,8 @@ test("Margin overview registers Alt+L and Alt+. (no legacy Alt+K hide), ignores 
 		);
 
 		const unfocusedPlain = comp.render(34).map(stripAnsi).join("\n");
-		assert.match(unfocusedPlain, /alt\+l focus · alt\+\. hide/);
+		assert.equal(unfocusedPlain.includes("alt+l focus"), false);
+		assert.equal(unfocusedPlain.includes("alt+. hide"), false);
 		assert.equal(unfocusedPlain.includes("alt+k"), false);
 		assert.equal(unfocusedPlain.includes("alt+m"), false);
 		assert.equal(unfocusedPlain.includes("alt+o"), false);
@@ -1668,7 +1670,7 @@ test("Margin overview registers Alt+L and Alt+. (no legacy Alt+K hide), ignores 
 		assert.equal(unfocusedCalls, 2);
 		store.setUserHidden(false);
 
-		// Custom toggle key hides and unfocuses while focused and shows in footer hint
+		// Custom toggle key hides and unfocuses while focused without rendering footer key hints
 		const customComp = new MarginOverviewComponent(
 			store,
 			{ terminal: { rows: 26, columns: 130 }, requestRender() {} },
@@ -1677,7 +1679,9 @@ test("Margin overview registers Alt+L and Alt+. (no legacy Alt+K hide), ignores 
 			() => {},
 			{ fullHeight: true, toggleKey: "alt+x", focusKey: "alt+y" },
 		);
-		assert.match(customComp.render(34).map(stripAnsi).join("\n"), /alt\+y focus · alt\+x hide/);
+		const customPlain = customComp.render(34).map(stripAnsi).join("\n");
+		assert.equal(customPlain.includes("alt+y focus"), false);
+		assert.equal(customPlain.includes("alt+x hide"), false);
 		store.setFocused(true);
 		customComp.handleInput("\x1bx");
 		assert.equal(store.state.userHidden, true);
@@ -2235,29 +2239,33 @@ test("Alt+L auto-opens and focuses Margin Overview from Alt+. hidden and /btw-su
 		try {
 			handlers.get("session_start")({}, ctx);
 			tui.renderNow();
-			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /alt\+l focus · alt\+\. hide/);
+			const initialScreen = tui.getScreenLines().map(stripAnsi).join("\n");
+			assert.match(initialScreen, /\bSESS\b/);
+			assert.equal(initialScreen.includes("alt+l focus"), false);
 
 			// Hide via Alt+., then auto-open and focus directly via Alt+L
 			shortcuts.get("alt+.")(ctx);
 			tui.renderNow();
-			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+l focus"), false);
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("SESS"), false);
 			assert.equal(tui.getFocusedComponent(), editor);
 
 			shortcuts.get("alt+l")(ctx);
 			tui.renderNow();
 			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
-			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /j\/k scroll/);
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("j/k scroll"), false);
 
 			// Pressing Alt+L again unfocuses while leaving Margin Overview open
 			shortcuts.get("alt+l")(ctx);
 			tui.renderNow();
 			assert.equal(tui.getFocusedComponent(), editor);
-			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /alt\+l focus · alt\+\. hide/);
+			const restoredScreen = tui.getScreenLines().map(stripAnsi).join("\n");
+			assert.match(restoredScreen, /\bSESS\b/);
+			assert.equal(restoredScreen.includes("alt+l focus"), false);
 
 			// Suspend via margin:suspend (/btw open), then verify short pane (12 rows) does not close /btw on Alt+L
 			emit("margin:suspend");
 			tui.renderNow();
-			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("alt+l focus"), false);
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("SESS"), false);
 			assert.equal(btwCloseCalls, 0);
 
 			tui.terminal.rows = 12;
@@ -2269,7 +2277,7 @@ test("Alt+L auto-opens and focuses Margin Overview from Alt+. hidden and /btw-su
 			tui.renderNow();
 			assert.equal(btwCloseCalls, 1);
 			assert.equal(tui.getFocusedComponent()?.capturesViewportInput, true);
-			assert.match(tui.getScreenLines().map(stripAnsi).join("\n"), /j\/k scroll/);
+			assert.equal(tui.getScreenLines().map(stripAnsi).join("\n").includes("j/k scroll"), false);
 		} finally {
 			handlers.get("session_shutdown")({}, ctx);
 			tui.stop({ preserveScreen: true });
@@ -2709,26 +2717,26 @@ test("cross-session Margin sync persists sidebarHidden, unfocuses dock, boots hi
 
 			await waitForMargin(() => {
 				const screen = b.renderScreen();
-				return !screen.includes("alt+l focus") && b.tui.getFocusedComponent() === b.editor;
+				return !screen.includes("SESS") && b.tui.getFocusedComponent() === b.editor;
 			});
 
 			// Fresh instance C boots hidden while sidebarHidden is persisted true.
 			c = createMarginSyncHarness();
 			c.start();
-			assert.equal(c.renderScreen().includes("alt+l focus"), false);
+			assert.equal(c.renderScreen().includes("SESS"), false);
 
 			// Open /btw in B, then unhide from A -> C shows while B keeps /btw open until margin:resume.
 			b.emit("margin:suspend");
 			a.shortcuts.get("alt+.")(a.ctx);
 			assert.equal(readPiAgyConfig(agentDir).marginOverview.sidebarHidden, false);
 
-			await waitForMargin(() => c.renderScreen().includes("alt+l focus"));
+			await waitForMargin(() => c.renderScreen().includes("SESS"));
 			await new Promise((resolve) => setTimeout(resolve, 200));
 			assert.equal(b.getBtwCloseCalls(), 0);
-			assert.equal(b.renderScreen().includes("alt+l focus"), false);
+			assert.equal(b.renderScreen().includes("SESS"), false);
 
 			b.emit("margin:resume");
-			assert.equal(b.renderScreen().includes("alt+l focus"), true);
+			assert.equal(b.renderScreen().includes("SESS"), true);
 
 			// External autoCompact.thresholdTokens update refreshes B's bottom footer live.
 			updatePiAgySection(agentDir, "autoCompact", { enabled: true, thresholdTokens: 200_000 });
@@ -2738,7 +2746,7 @@ test("cross-session Margin sync persists sidebarHidden, unfocuses dock, boots hi
 			writeFileSync(join(agentDir, "pi-agy.json"), "{broken", "utf8");
 			await new Promise((resolve) => setTimeout(resolve, 240));
 			assert.match(b.renderFooter(), /12k\/200k \(6%\)/);
-			assert.equal(b.renderScreen().includes("alt+l focus"), true);
+			assert.equal(b.renderScreen().includes("SESS"), true);
 		} finally {
 			a.shutdown();
 			b.shutdown();
@@ -2823,6 +2831,14 @@ test("alt-leader encodes shortcuts for legacy and Kitty protocols and parses bar
 	assert.equal(ALT_LEADER_BINDINGS.d?.keyId, "alt+d");
 	assert.equal(ALT_LEADER_BINDINGS["1"]?.kind, "acp-mode");
 	assert.equal(ALT_LEADER_BINDINGS["?"]?.kind, "pin");
+	assert.equal(ALT_LEADER_BINDINGS.f?.kind, "event");
+	assert.equal(ALT_LEADER_BINDINGS.f?.event, "btw:toggle-fullscreen");
+	assert.equal(ALT_LEADER_BINDINGS.y?.kind, "event");
+	assert.equal(ALT_LEADER_BINDINGS.y?.event, "chat-media:clip");
+	assert.equal(ALT_LEADER_BINDINGS.a?.kind, "event");
+	assert.equal(ALT_LEADER_BINDINGS.a?.event, "chat-media:attach");
+	assert.equal(ALT_LEADER_BINDINGS.v?.kind, "event");
+	assert.equal(ALT_LEADER_BINDINGS.v?.event, "chat-media:view");
 });
 
 test("AltLeaderComponent renders full dock layout and compact <=14-row narrow overlay with PANELS visible", () => {
@@ -3000,9 +3016,11 @@ test("marginOverview Alt Leader Mode dispatches 1-shot shortcuts, preserves /btw
 
 		// Pinned Keys leaves normal typing unconsumed, re-arms on Alt+Space, dispatches 's' while staying pinned, and unpins on Alt+Space -> '?'
 		assert.equal(inputListeners[0]("a"), undefined);
-		const pinnedHeader = stripAnsi(rightHost.render(32)[0] ?? "");
-		assert.match(pinnedHeader, /\[Keys\]/);
-		const pinnedBody = rightHost.render(32).map(stripAnsi).join("\n");
+		assert.equal(dock.getHeaderRows("right"), 0);
+		const pinnedLines = rightHost.render(32);
+		assert.equal(pinnedLines.length, 28);
+		const pinnedBody = pinnedLines.map(stripAnsi).join("\n");
+		assert.equal(pinnedBody.includes("Overview · /btw"), false);
 		assert.match(pinnedBody, /KEYS · PINNED/);
 
 		dispatched.length = 0;
@@ -3017,7 +3035,11 @@ test("marginOverview Alt Leader Mode dispatches 1-shot shortcuts, preserves /btw
 		// Unpin via Alt+Space -> '?' restores Overview
 		assert.deepEqual(inputListeners[0]("\x1b "), { consume: true });
 		assert.deepEqual(inputListeners[0]("?"), { consume: true });
-		assert.match(stripAnsi(rightHost.render(32)[0] ?? ""), /\[Overview\]/);
+		const restoredLines = rightHost.render(32);
+		assert.equal(restoredLines.length, 28);
+		const restoredBody = restoredLines.map(stripAnsi).join("\n");
+		assert.doesNotMatch(restoredBody, /KEYS/);
+		assert.equal(restoredBody.includes("Overview · /btw"), false);
 
 		// Verify /btw focus is NOT re-requested when leader is dismissed
 		let btwSelectEmits = 0;
@@ -3036,6 +3058,388 @@ test("marginOverview Alt Leader Mode dispatches 1-shot shortcuts, preserves /btw
 		await commands.get("keys").handler("", ctx);
 		assert.ok(notifications.some((m) => /52x12/.test(m)));
 
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+		tui.stop({ preserveScreen: true });
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Alt+Space while /btw is open hides Left, keeps 50/50 chat widths, renders far-right /BTW Keys, and honors pre-hidden Left and ,/h", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "margin-btw-leader-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const listeners = new Map();
+		const handlers = new Map();
+		const commands = new Map();
+		const inputListeners = [];
+		const dispatched = [];
+		let leftHidden = false;
+
+		const pi = {
+			events: {
+				on: (name, fn) => {
+					if (!listeners.has(name)) listeners.set(name, new Set());
+					listeners.get(name).add(fn);
+					return () => listeners.get(name)?.delete(fn);
+				},
+				emit: (name, payload) => {
+					for (const fn of listeners.get(name) ?? []) fn(payload);
+				},
+			},
+			on: (name, fn) => {
+				if (!handlers.has(name)) handlers.set(name, []);
+				handlers.get(name).push(fn);
+			},
+			getThinkingLevel: () => "high",
+			registerShortcut: () => {},
+			registerCommand: (k, def) => commands.set(k, def),
+		};
+
+		const terminal = {
+			columns: 160,
+			rows: 28,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const tui = new TuiAltScreen(terminal, false);
+		tui.addInputListener = (fn) => {
+			inputListeners.push(fn);
+			return () => {
+				const idx = inputListeners.indexOf(fn);
+				if (idx >= 0) inputListeners.splice(idx, 1);
+			};
+		};
+		const editor = {
+			render: (w) => Array.from({ length: 28 }, () => `MAIN${" ".repeat(Math.max(0, w - 4))}`),
+			invalidate() {},
+			onExtensionShortcut: (data) => {
+				dispatched.push(data);
+				if (data === "\x1b,") {
+					leftHidden = !leftHidden;
+					leftSlot?.sync();
+				} else if (data === "\x1bh") {
+					leftHidden = false;
+					leftSlot?.sync();
+					leftSlot?.focus();
+				}
+				return true;
+			},
+		};
+		tui.setLayoutRoot(editor);
+		tui.start();
+
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: dir,
+			model: { provider: "antigravity", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", reasoning: true },
+			sessionManager: { getBranch: () => [] },
+			getContextUsage: () => ({ tokens: 1000 }),
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t },
+				notify() {},
+				pasteToEditor() {},
+				setFooter: (factory) => {
+					factory(tui, ctx.ui.theme, { getGitBranch: () => "main", onBranchChange: () => () => {} });
+				},
+				custom: async () => undefined,
+			},
+		};
+
+		let leftSlot = null;
+		let btwSlot = null;
+		marginOverview(pi);
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+
+		const dock = tui[Symbol.for("pi.extensions.rightDock.v1")];
+		assert.ok(dock);
+		leftSlot = dock.register({
+			id: "session-mux-opened",
+			side: "left",
+			priority: 10,
+			isVisible: () => !leftHidden,
+			preferredWidth: (cols, _rows, both, dctx) =>
+				dctx?.rightPaneId === "btw-chat"
+					? computeCompactLeftWidth(cols)
+					: both
+						? Math.min(34, Math.max(26, Math.floor(cols * 0.23)))
+						: 36,
+			component: { render: (w) => Array.from({ length: 28 }, () => `L`.repeat(w)), invalidate() {} },
+		});
+		const btwOpenFlag = true;
+		btwSlot = dock.register({
+			id: "btw-chat",
+			side: "right",
+			priority: 20,
+			equalCenterSplit: true,
+			isVisible: () => btwOpenFlag,
+			preferredWidth: (cols, _rows, both, dctx) => {
+				const rail = both || dctx?.farRightVisible ? computeCompactLeftWidth(cols) : 0;
+				return Math.max(24, Math.floor((cols - rail) / 2));
+			},
+			component: { render: (w) => Array.from({ length: 27 }, () => `B`.repeat(w)), invalidate() {} },
+		});
+		pi.events.emit("margin:suspend", undefined);
+		btwSlot.sync();
+
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[25, 68, 67],
+		);
+
+		// Open 1-shot Alt+Space while /btw is open -> Left hidden, Main=68, /btw=67, Keys=25 on far-right with /BTW section
+		inputListeners[0]("\x1b ");
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[68, 67, 25],
+		);
+		const pushedScreen = tui.getScreenLines().map(stripAnsi).join("\n");
+		assert.match(pushedScreen, /\/BTW/);
+		assert.match(pushedScreen, /\^P Model/);
+		assert.match(pushedScreen, /\^T\/W Tab/);
+		assert.match(pushedScreen, /\^X Copy/);
+		assert.equal(pushedScreen.includes("LLLLL"), false);
+
+		// Esc restores Left=25, Main=68, /btw=67
+		inputListeners[0]("\x1b");
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[25, 68, 67],
+		);
+
+		// Pin Keys, then press Alt+Space -> 'h' unpins Keys and reveals+focuses Left
+		await commands.get("keys").handler("pin", ctx);
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[68, 67, 25],
+		);
+		inputListeners[0]("\x1b ");
+		inputListeners[0]("h");
+		tui.renderNow();
+		assert.ok(dispatched.includes("\x1bh"));
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[25, 68, 67],
+		);
+		assert.equal(leftSlot.isFocused(), true);
+		leftSlot.unfocus();
+
+		// Pre-hidden Left stays hidden after Alt+Space closes
+		leftHidden = true;
+		leftSlot.sync();
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[80, 80],
+		);
+		inputListeners[0]("\x1b ");
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[68, 67, 25],
+		);
+		inputListeners[0]("\x1b");
+		tui.renderNow();
+		assert.deepEqual(
+			(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+			[80, 80],
+		);
+
+		btwSlot.dispose();
+		leftSlot.dispose();
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+		tui.stop({ preserveScreen: true });
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("AltLeaderComponent swaps to WEB TASK on gemini-web, dispatches clicks accurately, and emits gemini-web:action", async () => {
+	const webBindings = buildAltLeaderBindings(undefined, { isGeminiWeb: true });
+	assert.equal(webBindings["1"], undefined);
+	assert.equal(webBindings["2"], undefined);
+	assert.equal(webBindings["3"], undefined);
+	assert.equal(webBindings.s?.kind, "shortcut");
+	assert.equal(webBindings.r?.event, "gemini-web:action");
+	assert.deepEqual(webBindings.r?.payload, { action: "reload" });
+	assert.deepEqual(webBindings.t?.payload, { action: "status" });
+	assert.deepEqual(webBindings.w?.payload, { action: "chats" });
+	assert.deepEqual(webBindings.o?.payload, { action: "open" });
+	assert.deepEqual(webBindings.e?.payload, { action: "save" });
+	assert.deepEqual(webBindings.g?.payload, { action: "config" });
+
+	const clickedKeys = [];
+	const compFull = new AltLeaderComponent({
+		getTheme: () => ({ appearance: "dark" }),
+		getAcpMode: () => "auto",
+		isPinned: () => false,
+		isGeminiWeb: () => true,
+		getRows: () => 28,
+		onKey: (k) => clickedKeys.push(k),
+	});
+	const fullLines = compFull.render(31);
+	assert.equal(fullLines.length, 28);
+	for (const line of fullLines) {
+		assert.equal(visibleWidth(line), 31);
+	}
+	const fullPlain = fullLines.map(stripAnsi);
+	const fullJoined = fullPlain.join("\n");
+	assert.match(fullJoined, /WEB TASK/);
+	assert.match(fullJoined, /Reload/);
+	assert.match(fullJoined, /Status/);
+	assert.match(fullJoined, /Chats/);
+	assert.match(fullJoined, /Open/);
+	assert.match(fullJoined, /Save/);
+	assert.match(fullJoined, /Config/);
+	assert.equal(fullJoined.includes("[auto]"), false);
+	assert.equal(fullJoined.includes("[plan]"), false);
+
+	const reloadRow = fullPlain.findIndex((l) => l.includes("r Reload"));
+	const statusCol = fullPlain[reloadRow].indexOf("t Status");
+	const reloadCol = fullPlain[reloadRow].indexOf("r Reload");
+	assert.ok(reloadRow > 0 && reloadCol >= 2 && statusCol > reloadCol);
+
+	assert.deepEqual(
+		compFull.handleMouse({ type: "click", button: "left", x: reloadCol + 1, y: reloadRow, clickCount: 1 }),
+		{
+			handled: true,
+			render: true,
+		},
+	);
+	assert.deepEqual(
+		compFull.handleMouse({ type: "click", button: "left", x: statusCol + 1, y: reloadRow, clickCount: 1 }),
+		{
+			handled: true,
+			render: true,
+		},
+	);
+	// Header click falls back to focus without dispatching a key
+	assert.deepEqual(compFull.handleMouse({ type: "click", button: "left", x: 3, y: 0, clickCount: 1 }), {
+		handled: true,
+		render: false,
+		focus: true,
+	});
+	assert.deepEqual(clickedKeys, ["r", "t"]);
+
+	const compCompact = new AltLeaderComponent({
+		getTheme: () => ({ appearance: "dark" }),
+		getAcpMode: () => "plan",
+		isPinned: () => true,
+		isGeminiWeb: () => true,
+		getRows: () => 14,
+	});
+	const compactLines = compCompact.render(34);
+	assert.ok(compactLines.length <= 14);
+	for (const line of compactLines) {
+		assert.equal(visibleWidth(line), 34);
+	}
+	const compactJoined = compactLines.map(stripAnsi).join("\n");
+	assert.match(compactJoined, /WEB TASK/);
+	assert.match(compactJoined, /Reload/);
+	assert.match(compactJoined, /Config/);
+	assert.equal(compactJoined.includes("[plan]"), false);
+
+	// End-to-end marginOverview Alt+Space -> r emits gemini-web:action { action: "reload" }
+	const dir = mkdtempSync(join(tmpdir(), "margin-gw-leader-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const listeners = new Map();
+		const handlers = new Map();
+		const emittedActions = [];
+		const inputListeners = [];
+		const pi = {
+			events: {
+				on: (name, fn) => {
+					if (!listeners.has(name)) listeners.set(name, new Set());
+					listeners.get(name).add(fn);
+					return () => listeners.get(name)?.delete(fn);
+				},
+				emit: (name, payload) => {
+					if (name === "gemini-web:action") emittedActions.push(payload);
+					for (const fn of listeners.get(name) ?? []) fn(payload);
+				},
+			},
+			on: (name, fn) => {
+				if (!handlers.has(name)) handlers.set(name, []);
+				handlers.get(name).push(fn);
+			},
+			getThinkingLevel: () => "off",
+			registerShortcut: () => {},
+			registerCommand: () => {},
+		};
+		const terminal = {
+			columns: 120,
+			rows: 28,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const tui = new TuiAltScreen(terminal, { frameMs: 0 });
+		tui.addInputListener = (fn) => {
+			inputListeners.push(fn);
+			return () => {
+				const idx = inputListeners.indexOf(fn);
+				if (idx >= 0) inputListeners.splice(idx, 1);
+			};
+		};
+		tui.setLayoutRoot({ render: () => ["EDITOR"], invalidate() {} });
+		tui.start();
+		marginOverview(pi);
+		const ctx = {
+			cwd: dir,
+			mode: "tui",
+			hasUI: true,
+			model: { provider: "gemini-web", id: "carbon:tasks" },
+			sessionManager: { getBranch: () => [] },
+			getContextUsage: () => undefined,
+			ui: {
+				theme: { appearance: "dark", fg: (_c, t) => t, bg: (_c, t) => t, getFgAnsi: () => "", getBgAnsi: () => "" },
+				notify() {},
+				pasteToEditor() {},
+				custom: async () => undefined,
+				setFooter(factory) {
+					factory(tui, ctx.ui.theme, { getGitBranch: () => null, onBranchChange: () => () => {} });
+				},
+			},
+		};
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+		inputListeners[0]("\x1b ");
+		inputListeners[0]("r");
+		assert.deepEqual(emittedActions, [{ action: "reload" }]);
 		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
 		tui.stop({ preserveScreen: true });
 	} finally {

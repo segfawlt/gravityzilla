@@ -12,15 +12,19 @@ import { createPanelTheme, type PanelColorRole, type PanelTheme, paintLine } fro
 
 export type AcpMode = "auto" | "plan" | "default";
 
+export type AltLeaderGroup = "SESSIONS" | "ACP & MODEL" | "WEB TASK" | "PANELS";
+
 export type AltLeaderAction =
-	| { kind: "shortcut"; keyId: string; label: string; group: "SESSIONS" | "ACP & MODEL" | "PANELS" }
+	| { kind: "shortcut"; keyId: string; label: string; group: AltLeaderGroup }
+	| { kind: "event"; event: string; payload?: unknown; label: string; group: AltLeaderGroup }
 	| { kind: "acp-mode"; mode: AcpMode; label: string; group: "ACP & MODEL" }
 	| { kind: "pin"; label: string; group: "PANELS" };
 
 export function buildAltLeaderBindings(
 	keymaps: KeymapsConfig = DEFAULT_KEYMAPS,
+	opts?: { isGeminiWeb?: boolean },
 ): Readonly<Record<string, AltLeaderAction>> {
-	return {
+	const base: Record<string, AltLeaderAction> = {
 		s: {
 			kind: "shortcut",
 			keyId: keymaps.switchSessions || DEFAULT_KEYMAPS.switchSessions,
@@ -88,10 +92,11 @@ export function buildAltLeaderBindings(
 			label: "Effort",
 			group: "ACP & MODEL",
 		},
-		"1": { kind: "acp-mode", mode: "auto", label: "auto", group: "ACP & MODEL" },
-		"2": { kind: "acp-mode", mode: "plan", label: "plan", group: "ACP & MODEL" },
-		"3": { kind: "acp-mode", mode: "default", label: "default", group: "ACP & MODEL" },
 		b: { kind: "shortcut", keyId: keymaps.toggleBtw || DEFAULT_KEYMAPS.toggleBtw, label: "/btw", group: "PANELS" },
+		f: { kind: "event", event: "btw:toggle-fullscreen", label: "Zoom /btw", group: "PANELS" },
+		y: { kind: "event", event: "chat-media:clip", label: "Copy/Clip", group: "PANELS" },
+		a: { kind: "event", event: "chat-media:attach", label: "Attach", group: "PANELS" },
+		v: { kind: "event", event: "chat-media:view", label: "View media", group: "PANELS" },
 		".": {
 			kind: "shortcut",
 			keyId: keymaps.toggleMarginSidebar || DEFAULT_KEYMAPS.toggleMarginSidebar,
@@ -105,6 +110,61 @@ export function buildAltLeaderBindings(
 			group: "PANELS",
 		},
 		"?": { kind: "pin", label: "Pin", group: "PANELS" },
+	};
+
+	if (opts?.isGeminiWeb) {
+		return {
+			...base,
+			r: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "reload" },
+				label: "Reload",
+				group: "WEB TASK",
+			},
+			t: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "status" },
+				label: "Status",
+				group: "WEB TASK",
+			},
+			w: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "chats" },
+				label: "Chats",
+				group: "WEB TASK",
+			},
+			o: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "open" },
+				label: "Open",
+				group: "WEB TASK",
+			},
+			e: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "save" },
+				label: "Save",
+				group: "WEB TASK",
+			},
+			g: {
+				kind: "event",
+				event: "gemini-web:action",
+				payload: { action: "config" },
+				label: "Config",
+				group: "WEB TASK",
+			},
+		};
+	}
+
+	return {
+		...base,
+		"1": { kind: "acp-mode", mode: "auto", label: "auto", group: "ACP & MODEL" },
+		"2": { kind: "acp-mode", mode: "plan", label: "plan", group: "ACP & MODEL" },
+		"3": { kind: "acp-mode", mode: "default", label: "default", group: "ACP & MODEL" },
 	};
 }
 
@@ -154,8 +214,22 @@ export interface AltLeaderComponentOptions {
 	isPinned: () => boolean;
 	isArmed?: () => boolean;
 	isFocused?: () => boolean;
+	isBtwOpen?: () => boolean;
+	isGeminiWeb?: () => boolean;
 	getRows?: () => number;
 	onKey?: (data: string) => void;
+}
+
+interface LeaderRowSeg {
+	text: string;
+	key?: string;
+}
+
+interface LeaderHitTarget {
+	row: number;
+	startCol: number;
+	endCol: number;
+	key: string;
 }
 
 export class AltLeaderComponent implements Component {
@@ -164,8 +238,11 @@ export class AltLeaderComponent implements Component {
 	#isPinned: () => boolean;
 	#isArmed: () => boolean;
 	#isFocused: () => boolean;
+	#isBtwOpen: () => boolean;
+	#isGeminiWeb: () => boolean;
 	#getRows: () => number;
 	#onKey?: (data: string) => void;
+	#hitTargets: LeaderHitTarget[] = [];
 
 	constructor(opts: AltLeaderComponentOptions) {
 		this.#getTheme = opts.getTheme;
@@ -173,6 +250,8 @@ export class AltLeaderComponent implements Component {
 		this.#isPinned = opts.isPinned;
 		this.#isArmed = opts.isArmed ?? (() => false);
 		this.#isFocused = opts.isFocused ?? (() => false);
+		this.#isBtwOpen = opts.isBtwOpen ?? (() => false);
+		this.#isGeminiWeb = opts.isGeminiWeb ?? (() => false);
 		this.#getRows = opts.getRows ?? (() => 24);
 		this.#onKey = opts.onKey;
 	}
@@ -185,6 +264,11 @@ export class AltLeaderComponent implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+			const hit = this.#hitTargets.find((t) => t.row === event.y && event.x >= t.startCol && event.x < t.endCol);
+			if (hit) {
+				this.#onKey?.(hit.key);
+				return { handled: true, render: true };
+			}
 			return { handled: true, render: false, focus: true };
 		}
 		return undefined;
@@ -198,86 +282,189 @@ export class AltLeaderComponent implements Component {
 		const borderRole: PanelColorRole = this.#isFocused() ? "focusBorder" : "border";
 		const pinned = this.#isPinned();
 		const armed = this.#isArmed();
+		const btwOpen = this.#isBtwOpen();
+		const isGeminiWeb = this.#isGeminiWeb();
+		const narrow = innerW < 25;
 		const mode = (this.#getAcpMode() ?? "").toLowerCase();
 
-		const row = (text: string) => paintLine(text, w, pt, { borderRole });
-		const pair = (k1: string, l1: string, k2: string, l2: string) =>
-			`${pt.fg("active", k1, { bold: true })} ${pt.fg("text", l1)}${pt.fg("faint", " · ")}${pt.fg("active", k2, { bold: true })} ${pt.fg("text", l2)}`;
-		const single = (k: string, l: string) => `${pt.fg("active", k, { bold: true })} ${pt.fg("text", l)}`;
-		const modeTag = (num: string, name: AcpMode) => {
+		const hitTargets: LeaderHitTarget[] = [];
+		const lines: string[] = [];
+
+		const pushRow = (text: string): void => {
+			lines.push(paintLine(text, w, pt, { borderRole }));
+		};
+
+		const pushSegRow = (segs: readonly LeaderRowSeg[]): void => {
+			const rowIdx = lines.length;
+			let col = 2; // "│ " prefix from paintLine
+			const maxCol = Math.max(2, w);
+			let joined = "";
+			for (const seg of segs) {
+				const segW = visibleWidth(seg.text);
+				if (seg.key && col < maxCol && segW > 0) {
+					hitTargets.push({
+						row: rowIdx,
+						startCol: col,
+						endCol: Math.min(col + segW, maxCol),
+						key: seg.key,
+					});
+				}
+				joined += seg.text;
+				col += segW;
+			}
+			lines.push(paintLine(joined, w, pt, { borderRole }));
+		};
+
+		const sepSeg = (): LeaderRowSeg => ({ text: pt.fg("faint", " · ") });
+		const singleSegs = (k: string, l: string, key = k): LeaderRowSeg[] => [
+			{ text: `${pt.fg("active", k, { bold: true })} ${pt.fg("text", l)}`, key },
+		];
+		const pairSegs = (k1: string, l1: string, k2: string, l2: string): LeaderRowSeg[] => [
+			{ text: `${pt.fg("active", k1, { bold: true })} ${pt.fg("text", l1)}`, key: k1 },
+			sepSeg(),
+			{ text: `${pt.fg("active", k2, { bold: true })} ${pt.fg("text", l2)}`, key: k2 },
+		];
+		const modeSeg = (num: string, name: AcpMode): LeaderRowSeg => {
 			const active = mode === name;
 			const label = active ? `[${name}]` : name;
-			return `${pt.fg("active", num, { bold: true })} ${pt.fg(active ? "success" : "text", label, { bold: active })}`;
+			return {
+				text: `${pt.fg("active", num, { bold: true })} ${pt.fg(active ? "success" : "text", label, { bold: active })}`,
+				key: num,
+			};
+		};
+		const pushBtwRows = (): void => {
+			pushRow(pt.fg("label", "/BTW", { bold: true }));
+			pushRow(
+				`${pt.fg("active", "^P", { bold: true })} ${pt.fg("text", "Model")}${pt.fg("faint", " · ")}${pt.fg("active", "^S", { bold: true })} ${pt.fg("text", innerW >= 21 ? "Promote" : "Prom")}`,
+			);
+			pushRow(
+				`${pt.fg("active", "^T/W", { bold: true })} ${pt.fg("text", "Tab")}${pt.fg("faint", " · ")}${pt.fg("active", "^X", { bold: true })} ${pt.fg("text", "Copy")}`,
+			);
 		};
 
 		const titleLeft = pinned
 			? pt.fg("title", "KEYS · PINNED", { bold: true })
 			: pt.fg("title", "KEYS", { bold: true });
-		const titleRight = pt.fg("faint", pinned ? (armed ? "[?] · 1-shot" : "[?]") : "1-shot");
+		const armedTag = innerW < 24 ? "[?]·1x" : "[?] · 1-shot";
+		const titleRight = pt.fg("faint", pinned ? (armed ? armedTag : "[?]") : "1-shot");
 		const gap = Math.max(1, innerW - visibleWidth(titleLeft) - visibleWidth(titleRight));
 		const header = `${titleLeft}${" ".repeat(gap)}${titleRight}`;
 
 		if (targetRows < 23) {
-			// Compact paired layout so SESSIONS, ACP & MODEL, PANELS, and exit hint fit in <= 14 rows
-			const compact: string[] = [
-				row(header),
-				row(pt.fg("label", "SESSIONS", { bold: true })),
-				row(pair("s", "Switch", "n", "New")),
-				row(pair("x", "Close", "d", "Delete")),
-				row(pair("j/k", "Next/Prev", "h/,", "Left")),
-				row(pt.fg("label", "ACP & MODEL", { bold: true })),
-				row(pair("p", "Model", "m", "Effort")),
-				row(
-					pair("[/]", "Prev/Next", "", "")
-						.replace(/\s*·\s*$/, "")
-						.trim(),
-				),
-				row(
-					`${modeTag("1", "auto")} ${pt.fg("faint", "·")} ${modeTag("2", "plan")} ${pt.fg("faint", "·")} ${modeTag("3", "default")}`,
-				),
-				row(pt.fg("label", "PANELS", { bold: true })),
-				row(pair("b", "/btw", ".", "Hide R")),
-				row(pair("l", "Overview", "?", pinned ? "Unpin" : "Pin")),
-				row(pt.fg("faint", "Tab · Esc")),
-			];
-			return compact.slice(0, targetRows);
+			// Compact paired layout so SESSIONS, ACP/WEB, PANELS, and exit hint fit in <= 14 rows
+			pushRow(header);
+			pushRow(pt.fg("label", "SESSIONS", { bold: true }));
+			pushSegRow(pairSegs("s", "Switch", "n", "New"));
+			pushSegRow(pairSegs("x", "Close", "d", "Delete"));
+			pushSegRow([
+				{ text: pt.fg("active", "j", { bold: true }), key: "j" },
+				{ text: pt.fg("active", "/", { bold: true }) },
+				{ text: `${pt.fg("active", "k", { bold: true })} ${pt.fg("text", "Next/Prev")}`, key: "k" },
+				sepSeg(),
+				{ text: pt.fg("active", "h", { bold: true }), key: "h" },
+				{ text: pt.fg("active", "/", { bold: true }) },
+				{ text: `${pt.fg("active", ",", { bold: true })} ${pt.fg("text", "Left")}`, key: "," },
+			]);
+			if (isGeminiWeb) {
+				pushRow(pt.fg("label", "WEB TASK", { bold: true }));
+				pushSegRow(pairSegs("r", "Reload", "t", "Status"));
+				pushSegRow(pairSegs("w", "Chats", "o", "Open"));
+				pushSegRow(pairSegs("e", "Save", "g", "Config"));
+			} else {
+				pushRow(pt.fg("label", "ACP & MODEL", { bold: true }));
+				pushSegRow(pairSegs("p", "Model", "m", "Effort"));
+				pushSegRow([
+					{ text: pt.fg("active", "[", { bold: true }), key: "[" },
+					{ text: pt.fg("active", "/", { bold: true }) },
+					{ text: `${pt.fg("active", "]", { bold: true })} ${pt.fg("text", "Prev/Next")}`, key: "]" },
+				]);
+				pushSegRow([modeSeg("1", "auto"), sepSeg(), modeSeg("2", "plan"), sepSeg(), modeSeg("3", "default")]);
+			}
+			pushRow(pt.fg("label", "PANELS", { bold: true }));
+			pushSegRow(pairSegs("b", "/btw", ".", innerW < 21 ? "Hide" : "Hide R"));
+			pushSegRow([
+				{ text: `${pt.fg("active", "f", { bold: true })} ${pt.fg("text", "Zoom")}`, key: "f" },
+				sepSeg(),
+				{ text: pt.fg("active", "y", { bold: true }), key: "y" },
+				{ text: pt.fg("active", "/", { bold: true }) },
+				{ text: pt.fg("active", "a", { bold: true }), key: "a" },
+				{ text: pt.fg("active", "/", { bold: true }) },
+				{
+					text: `${pt.fg("active", "v", { bold: true })} ${pt.fg("text", narrow ? "Media" : "Clip/Media")}`,
+					key: "v",
+				},
+			]);
+			pushSegRow(pairSegs("l", "Overview", "?", pinned ? "Unpin" : "Pin"));
+			if (btwOpen && targetRows >= 17) {
+				pushBtwRows();
+			}
+			pushRow(pt.fg("faint", "Tab · Esc"));
+			this.#hitTargets = hitTargets.filter((t) => t.row < targetRows);
+			return lines.slice(0, targetRows);
 		}
 
+		const compactFull = btwOpen && targetRows < 28;
 		const rule = pt.fg("border", "─".repeat(Math.max(4, innerW)));
-		const lines: string[] = [
-			row(header),
-			row(rule),
-			row(pt.fg("label", "SESSIONS", { bold: true })),
-			row(pair("s", "Switch", "n", "New")),
-			row(pair("x", "Close", "d", "Delete")),
-			row(pair("j", "Next", "k", "Prev")),
-			row(single(",", "Toggle left sidebar")),
-			row(single("h", "Focus left sidebar")),
-			row(""),
-			row(pt.fg("label", "ACP & MODEL", { bold: true })),
-			row(single("p", "Model picker")),
-			row(single("m", "Cycle effort")),
-			row(pair("[", "Prev", "]", "Next model")),
-			row(modeTag("1", "auto")),
-			row(modeTag("2", "plan")),
-			row(modeTag("3", "default")),
-			row(""),
-			row(pt.fg("label", "PANELS", { bold: true })),
-			row(single("b", "/btw side chat")),
-			row(single("l", "Overview sidebar")),
-			row(single(".", "Hide right sidebar")),
-			row(single("?", pinned ? "Unpin cheat sheet" : "Pin cheat sheet")),
-		];
+		pushRow(header);
+		pushRow(rule);
+		pushRow(pt.fg("label", "SESSIONS", { bold: true }));
+		pushSegRow(pairSegs("s", "Switch", "n", "New"));
+		pushSegRow(pairSegs("x", "Close", "d", "Delete"));
+		pushSegRow(pairSegs("j", "Next", "k", "Prev"));
+		pushSegRow(singleSegs(",", narrow ? "Toggle left" : "Toggle left sidebar"));
+		pushSegRow(singleSegs("h", narrow ? "Focus left" : "Focus left sidebar"));
+		if (!compactFull) pushRow("");
 
-		const footerText = "Tab cycle · Esc to exit";
-		const footerLines = wrapTextWithAnsi(footerText, innerW).map((l) => row(pt.fg("faint", l)));
+		if (isGeminiWeb) {
+			pushRow(pt.fg("label", "MODEL", { bold: true }));
+			pushSegRow(singleSegs("p", "Model picker"));
+			pushSegRow(pairSegs("[", "Prev", "]", narrow ? "Next" : "Next model"));
+			if (!compactFull) pushRow("");
+			pushRow(pt.fg("label", "WEB TASK", { bold: true }));
+			pushSegRow(pairSegs("r", "Reload", "t", "Status"));
+			pushSegRow(pairSegs("w", "Chats", "o", "Open"));
+			pushSegRow(pairSegs("e", "Save", "g", "Config"));
+		} else {
+			pushRow(pt.fg("label", "ACP & MODEL", { bold: true }));
+			pushSegRow(singleSegs("p", "Model picker"));
+			pushSegRow(singleSegs("m", "Cycle effort"));
+			pushSegRow(pairSegs("[", "Prev", "]", narrow ? "Next" : "Next model"));
+			if (compactFull) {
+				if (innerW >= 29) {
+					pushSegRow([modeSeg("1", "auto"), sepSeg(), modeSeg("2", "plan"), sepSeg(), modeSeg("3", "default")]);
+				} else {
+					pushSegRow([modeSeg("1", "auto"), sepSeg(), modeSeg("2", "plan")]);
+					pushSegRow([modeSeg("3", "default")]);
+				}
+			} else {
+				pushSegRow([modeSeg("1", "auto")]);
+				pushSegRow([modeSeg("2", "plan")]);
+				pushSegRow([modeSeg("3", "default")]);
+			}
+		}
+		if (!compactFull) pushRow("");
+		pushRow(pt.fg("label", "PANELS", { bold: true }));
+		pushSegRow(pairSegs("b", narrow ? "/btw" : "/btw chat", "f", narrow ? "Zoom" : "Zoom /btw"));
+		pushSegRow(pairSegs("l", "Overview", ".", narrow ? (innerW < 21 ? "Hide" : "Hide R") : "Hide right"));
+		pushSegRow(pairSegs("y", narrow ? "Clip" : "Copy/Clip", "a", "Attach"));
+		pushSegRow(pairSegs("v", narrow ? "View" : "View media", "?", pinned ? "Unpin" : "Pin"));
+		if (btwOpen) {
+			if (!compactFull) pushRow("");
+			pushBtwRows();
+		}
+
+		const footerText = innerW < 23 ? "Tab · Esc" : "Tab cycle · Esc to exit";
+		const footerLines = wrapTextWithAnsi(footerText, innerW).map((l) =>
+			paintLine(pt.fg("faint", l), w, pt, { borderRole }),
+		);
 		while (lines.length < targetRows - footerLines.length - 1) {
-			lines.push(row(""));
+			pushRow("");
 		}
 		if (lines.length < targetRows - footerLines.length) {
-			lines.push(row(rule));
+			pushRow(rule);
 		}
 		lines.push(...footerLines);
+		this.#hitTargets = hitTargets.filter((t) => t.row < targetRows);
 		return lines.slice(0, targetRows);
 	}
 }

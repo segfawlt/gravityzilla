@@ -9,9 +9,11 @@ import {
 	buildAgyArgs,
 	buildBtwPrompt,
 	buildMainContextSnapshot,
+	formatAgyToolStep,
 	getActiveBtwProcessCount,
 	mapEffortToAgy,
 	parseAgyJsonOutput,
+	parseAgyStreamLine,
 	runAgyBtwTurn,
 	shutdownActiveBtwProcesses,
 } from "../backend.ts";
@@ -105,7 +107,7 @@ test("buildAgyArgs uses attached -p= and maps model, effort, and conversation", 
 
 	assert.deepEqual(args, [
 		"--output-format",
-		"json",
+		"stream-json",
 		"--disable-slash-commands",
 		"--mode",
 		"plan",
@@ -195,7 +197,10 @@ test("BtwSidebarComponent handles input, submit, Esc interrupt vs close, Ctrl+C 
 			assert.doesNotMatch(line, BG_TRUECOLOR_RE);
 		}
 		const plain = lines.map(stripAnsi).join("\n");
-		assert.match(plain, /BTW/);
+		assert.equal(plain.includes("BTW side chat"), false);
+		assert.equal(/\bready\b/.test(plain), false);
+		assert.doesNotMatch(plain, /^│ BTW\s*│?$/m);
+		assert.match(plain, /It manages the sidebar state/);
 		assert.match(plain, /What does this file do/);
 		assert.match(plain, /\[1\]/);
 		assert.match(plain, /\[\+\] \[×\]/);
@@ -275,7 +280,7 @@ test("BtwSidebarComponent multi-chat shortcuts, tab clicks, and narrow overflow 
 	for (const line of narrowLines) {
 		assert.equal(visibleWidth(line), 34);
 	}
-	const tabPlain = stripAnsi(narrowLines[1]);
+	const tabPlain = stripAnsi(narrowLines[0]);
 	assert.match(tabPlain, /\[6\]/);
 	assert.match(tabPlain, /\[\+\] \[×\]/);
 
@@ -298,9 +303,9 @@ test("BtwSidebarComponent multi-chat shortcuts, tab clicks, and narrow overflow 
 		button: "left",
 		clickCount: 1,
 		x: tab7X,
-		y: 1,
+		y: 0,
 		screenX: tab7X,
-		screenY: 1,
+		screenY: 0,
 		width: 34,
 		height: 22,
 	});
@@ -309,9 +314,9 @@ test("BtwSidebarComponent multi-chat shortcuts, tab clicks, and narrow overflow 
 		button: "left",
 		clickCount: 1,
 		x: newX,
-		y: 1,
+		y: 0,
 		screenX: newX,
-		screenY: 1,
+		screenY: 0,
 		width: 34,
 		height: 22,
 	});
@@ -320,9 +325,9 @@ test("BtwSidebarComponent multi-chat shortcuts, tab clicks, and narrow overflow 
 		button: "left",
 		clickCount: 1,
 		x: closeX,
-		y: 1,
+		y: 0,
 		screenX: closeX,
-		screenY: 1,
+		screenY: 0,
 		width: 34,
 		height: 22,
 	});
@@ -425,7 +430,9 @@ test("BtwSidebarComponent wraps empty hints, supports fullHeight, and wrapBtwInp
 	}
 	const plain = lines.map(stripAnsi).join("\n");
 	assert.match(plain, /snapshot/);
-	assert.match(plain, /Ctrl\+T new/);
+	assert.equal(plain.includes("Ctrl+T new"), false);
+	assert.equal(plain.includes("BTW side chat"), false);
+	assert.equal(/\bready\b/.test(plain), false);
 	assert.match(plain, /input box/);
 });
 
@@ -491,7 +498,7 @@ test("BtwSidebarComponent renders assistant Markdown and interactive details dro
 	assert.doesNotMatch(plain, /hidden until clicked/);
 
 	const detailsRow = plainLines.findIndex((line) => line.includes("▸ Tech proof"));
-	assert.ok(detailsRow >= 4, "expected collapsed details row inside body");
+	assert.ok(detailsRow >= 3, "expected collapsed details row inside body");
 
 	const clickResult = comp.handleMouse({
 		type: "click",
@@ -676,7 +683,7 @@ test("btwChatExtension manages multi-chat open, cycle, close, and last-tab hide"
 	assert.ok(overlayComp, "expected sidebar component to mount");
 	assert.equal(overlayHidden, false);
 
-	const tabLine = () => stripAnsi(overlayComp.render(44)[1]);
+	const tabLine = () => stripAnsi(overlayComp.render(44)[0]);
 	assert.match(tabLine(), /\[1\]/);
 
 	// Ctrl+T opens chat #2 and switches to it
@@ -966,7 +973,7 @@ test("R3: BtwSidebarComponent preserves #mdCache across invalidate() and prunes 
 
 	// Toggle details on thread 1 and thread 2
 	const row1 = lines1.map(stripAnsi).findIndex((l) => l.includes("▸ Proof 1"));
-	assert.ok(row1 >= 4);
+	assert.ok(row1 >= 3);
 	comp.handleMouse({
 		type: "click",
 		button: "left",
@@ -983,7 +990,7 @@ test("R3: BtwSidebarComponent preserves #mdCache across invalidate() and prunes 
 	state.activeThreadIndex = 1;
 	const lines2 = comp.render(44);
 	const row2 = lines2.map(stripAnsi).findIndex((l) => l.includes("▸ Proof 2"));
-	assert.ok(row2 >= 4);
+	assert.ok(row2 >= 3);
 	comp.handleMouse({
 		type: "click",
 		button: "left",
@@ -1198,4 +1205,976 @@ test("btwChatExtension handles right-dock:select-tab focus:false vs default focu
 	assert.equal(listeners.get("right-dock:select-tab")?.size, 1);
 	for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
 	assert.equal(listeners.get("right-dock:select-tab")?.size, 0);
+});
+
+test("BtwSidebarComponent bounds multi-line drag selection inside RightDock ScrollView (no left/main/gutter text)", async () => {
+	const { ScrollView, TuiAltScreen } = await import("@earendil-works/pi-tui");
+	const { getOrCreateRightDock } = await import("../../_shared/right-dock.ts");
+	const terminal = {
+		columns: 120,
+		rows: 20,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+	const copiedTexts = [];
+	const mainScroll = new ScrollView(
+		{ render: () => Array.from({ length: 20 }, (_, i) => `MAIN_CHAT_LINE_${i}`), invalidate() {} },
+		{ primary: true, follow: "end" },
+	);
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: true,
+		copySelection: async (text) => {
+			copiedTexts.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(mainScroll);
+	tui.start();
+	try {
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		const leftPane = dock.register({
+			id: "left-marker",
+			side: "left",
+			priority: 10,
+			isVisible: () => true,
+			component: { render: () => Array.from({ length: 20 }, (_, i) => `LEFT_SIDEBAR_${i}`), invalidate() {} },
+		});
+		const state = makeState({
+			thread: {
+				messages: [
+					{ role: "user", text: "BTW_USER_ALPHA" },
+					{ role: "assistant", text: "BTW_REPLY_BRAVO\nBTW_REPLY_CHARLIE" },
+				],
+			},
+		});
+		const comp = new BtwSidebarComponent(
+			state,
+			tui,
+			() => ({ appearance: "dark" }),
+			() => ({
+				hide() {},
+				setHidden() {},
+				isHidden: () => false,
+				focus() {},
+				unfocus() {},
+				isFocused: () => true,
+				getBounds: () => undefined,
+			}),
+			{ onSubmit() {}, onClose() {}, onClear() {}, onAbort() {} },
+			{ fullHeight: true, getRows: () => 19 },
+		);
+		const rightPane = dock.register({
+			id: "btw-chat",
+			side: "right",
+			priority: 20,
+			isVisible: () => true,
+			component: comp,
+		});
+		const unsubTab = dock.registerTab({ id: "btw-chat", label: "/btw", order: 20, onSelect: () => {} });
+		tui.renderNow?.();
+
+		const rightBox = tui.currentLayout?.root?.children?.[2];
+		assert.ok(rightBox);
+		// Drag inside the btw transcript area (below right tab header + 3 top rows, past "│ " gutter)
+		const xStart = rightBox.rect.x + 2 + 1; // 1-indexed SGR column inside text column
+		const xEnd = rightBox.rect.x + rightBox.rect.width - 2;
+		const yStart = 4 + 1; // 1-indexed SGR row over transcript
+		const yEnd = 8 + 1;
+		tui.handleMouseEvent({ button: 0, x: xStart - 1, y: yStart - 1, release: false });
+		tui.handleMouseEvent({ button: 32, x: xEnd - 1, y: yEnd - 1, release: false });
+		tui.handleMouseEvent({ button: 0, x: xEnd - 1, y: yEnd - 1, release: true });
+		await new Promise((r) => setTimeout(r, 10));
+
+		assert.ok(copiedTexts.length >= 1, "Expected drag release to copy selection");
+		const selected = copiedTexts.at(-1);
+		assert.match(selected, /BTW_/);
+		assert.doesNotMatch(selected, /LEFT_SIDEBAR/);
+		assert.doesNotMatch(selected, /MAIN_CHAT_LINE/);
+		assert.doesNotMatch(selected, /│/);
+
+		unsubTab();
+		leftPane.dispose();
+		rightPane.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("BtwSidebarComponent handles multiline paste, Shift+Enter, history, busy queue, Ctrl+X copy, Alt+F, Ctrl+P, and Ctrl+S", () => {
+	const events = [];
+	const copied = [];
+	const state = makeState({
+		thread: {
+			messages: [{ role: "assistant", text: "Last side reply" }],
+		},
+	});
+	const comp = new BtwSidebarComponent(
+		state,
+		{ terminal: { columns: 80, rows: 24 }, requestRender() {}, hasActiveSelection: () => false },
+		() => ({ appearance: "dark" }),
+		() => ({
+			hide() {},
+			setHidden() {},
+			isHidden: () => false,
+			focus() {},
+			unfocus() {},
+			isFocused: () => true,
+			getBounds: () => undefined,
+		}),
+		{
+			onSubmit: (t) => events.push(["submit", t]),
+			onClose: () => events.push(["close"]),
+			onClear: () => events.push(["clear"]),
+			onAbort: () => events.push(["abort"]),
+			onToggleFullscreen: () => events.push(["fullscreen"]),
+			onPickModel: () => events.push(["pickModel"]),
+			onPromoteThread: () => events.push(["promote"]),
+			onCopyText: (t) => copied.push(t),
+		},
+		{ fullHeight: false },
+	);
+
+	// Multiline bracketed paste + Shift+Enter/Ctrl+J
+	comp.handleInput(`${ESC}[200~line one\r\nline two${ESC}[201~`);
+	assert.equal(state.threads[0].input, "line one\nline two");
+	comp.handleInput("\x0a"); // ctrl+j newline
+	assert.equal(state.threads[0].input, "line one\nline two\n");
+	const wrapped = wrapBtwInput("a\nb\nc", 3, 20, true, 6);
+	assert.equal(wrapped.length, 3);
+
+	// Enter submits even when busy (queueing handled by index.ts)
+	state.threads[0].busy = true;
+	comp.handleInput("\r");
+	assert.deepEqual(events.at(-1), ["submit", "line one\nline two"]);
+	assert.equal(state.threads[0].input, "");
+
+	// Up recalls history; Down restores saved draft
+	state.threads[0].input = "draft";
+	state.threads[0].cursor = 5;
+	comp.handleInput(`${ESC}[A`); // up
+	assert.equal(state.threads[0].input, "line one\nline two");
+	comp.handleInput(`${ESC}[B`); // down
+	assert.equal(state.threads[0].input, "draft");
+
+	// Ctrl+X copies last assistant reply when no active selection
+	comp.handleInput("\x18");
+	assert.deepEqual(copied, ["Last side reply"]);
+
+	// Alt+F toggles fullscreen; Esc exits fullscreen before closing
+	state.threads[0].busy = false;
+	comp.handleInput(`${ESC}f`);
+	assert.deepEqual(events.at(-1), ["fullscreen"]);
+	state.fullscreen = true;
+	comp.handleInput(`${ESC}`);
+	assert.deepEqual(events.at(-1), ["fullscreen"]);
+	state.fullscreen = false;
+	comp.handleInput(`${ESC}`);
+	assert.deepEqual(events.at(-1), ["close"]);
+
+	// Ctrl+P picks model, Ctrl+S promotes
+	comp.handleInput("\x10");
+	assert.deepEqual(events.at(-1), ["pickModel"]);
+	comp.handleInput("\x13");
+	assert.deepEqual(events.at(-1), ["promote"]);
+
+	// Clean header uses clickable [⤢] / [100%] badge without footer or empty-state key legends
+	const emptyState = makeState({ thread: { messages: [] } });
+	const emptyComp = new BtwSidebarComponent(
+		emptyState,
+		{ terminal: { columns: 80, rows: 24 }, requestRender() {} },
+		() => ({ appearance: "dark" }),
+		() => ({
+			hide() {},
+			setHidden() {},
+			isHidden: () => false,
+			focus() {},
+			unfocus() {},
+			isFocused: () => true,
+			getBounds: () => undefined,
+		}),
+		{
+			onSubmit() {},
+			onClose() {},
+			onClear() {},
+			onAbort() {},
+			onToggleFullscreen: () => events.push(["headerZoom"]),
+		},
+		{ fullHeight: false },
+	);
+	const emptyLines = emptyComp.render(34).map(stripAnsi);
+	const emptyPlain = emptyLines.join("\n");
+	assert.match(emptyLines[0], /\[⤢\]/);
+	assert.equal(emptyPlain.includes("[Alt+F]"), false);
+	assert.equal(emptyPlain.includes("[Esc]"), false);
+	assert.equal(emptyPlain.includes("Enter send"), false);
+	assert.equal(emptyPlain.includes("Keys: Alt+B"), false);
+	const zoomCol = emptyLines[0].indexOf("[⤢]");
+	assert.ok(zoomCol >= 2);
+	emptyComp.handleMouse({ type: "click", button: "left", clickCount: 1, x: zoomCol, y: 0, width: 34, height: 24 });
+	assert.deepEqual(events.at(-1), ["headerZoom"]);
+	emptyState.fullscreen = true;
+	assert.match(stripAnsi(emptyComp.render(34)[0]), /\[100%\]/);
+});
+
+test("btwChatExtension gates Alt+F on state.open, streams non-agy models via streamSimple, queues busy turns, and promotes session", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "btw-promote-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const listeners = new Map();
+		const handlers = new Map();
+		const commands = new Map();
+		const inputHandlers = [];
+		const switched = [];
+		let hidden = true;
+		let streamCalls = 0;
+
+		const pi = {
+			events: {
+				on: (n, fn) => {
+					if (!listeners.has(n)) listeners.set(n, new Set());
+					listeners.get(n).add(fn);
+					return () => listeners.get(n)?.delete(fn);
+				},
+				emit: (n, p) => {
+					for (const fn of listeners.get(n) ?? []) fn(p);
+				},
+			},
+			on: (n, fn) => {
+				if (!handlers.has(n)) handlers.set(n, []);
+				handlers.get(n).push(fn);
+			},
+			getThinkingLevel: () => "medium",
+			registerShortcut: () => {},
+			registerCommand: (n, d) => commands.set(n, d),
+			sendUserMessage: () => {},
+		};
+		const customModel = {
+			provider: "openrouter",
+			id: "test/model",
+			name: "Test Model",
+			api: "openai-completions",
+			baseUrl: "https://example.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 4096,
+		};
+		const fakeTui = { terminal: { columns: 100, rows: 28 }, requestRender() {} };
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: dir,
+			model: customModel,
+			sessionManager: {
+				getBranch: () => [],
+				getSessionDir: () => dir,
+			},
+			modelRegistry: {
+				getAvailable: () => [customModel],
+				streamSimple: () => {
+					streamCalls += 1;
+					const call = streamCalls;
+					return (async function* () {
+						yield { type: "text_delta", delta: `stream-${call}-` };
+						yield { type: "text_delta", delta: "done" };
+						yield { type: "done", reason: "stop" };
+					})();
+				},
+			},
+			switchSession: async (file) => {
+				switched.push(file);
+				return { cancelled: false };
+			},
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				onTerminalInput: (fn) => {
+					inputHandlers.push(fn);
+					return () => {};
+				},
+				custom: async (factory, opts) => {
+					if (opts?.overlayOptions?.visible?.() === false) {
+						let captured = null;
+						factory(fakeTui, { appearance: "dark" }, null, (v) => {
+							captured = v;
+						});
+						return captured;
+					}
+					factory(fakeTui, { appearance: "dark" }, null, () => {});
+					opts?.onHandle?.({
+						hide: () => {
+							hidden = true;
+						},
+						setHidden: (h) => {
+							hidden = h;
+						},
+						isHidden: () => hidden,
+						focus() {},
+						unfocus() {},
+						isFocused: () => true,
+						getBounds: () => undefined,
+					});
+					return undefined;
+				},
+			},
+		};
+
+		btwChatExtension(pi);
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+
+		// Alt+F ignored while /btw is closed (main editor keeps word-forward)
+		assert.equal(inputHandlers[0](`${ESC}f`), undefined);
+
+		// Open /btw with a question -> streams via modelRegistry.streamSimple
+		await commands.get("btw").handler("hello world", ctx);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(hidden, false);
+		assert.equal(streamCalls, 1);
+
+		// Alt+F consumed while /btw is open
+		assert.deepEqual(inputHandlers[0](`${ESC}f`), { consume: true });
+
+		// Promote creates a real session file and calls switchSession
+		await commands.get("btw").handler("promote", ctx);
+		assert.equal(switched.length, 1);
+		assert.ok(existsSync(switched[0]));
+		const jsonl = readFileSync(switched[0], "utf8");
+		assert.match(jsonl, /hello world/);
+		assert.match(jsonl, /stream-1-done/);
+		assert.match(jsonl, /\[btw\] hello world/);
+
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("docked BtwSidebarComponent keeps focus on rightHost across header/model/body clicks and syncs fullscreen on mount/tab switch", async () => {
+	const { ScrollView, TuiAltScreen } = await import("@earendil-works/pi-tui");
+	const { getOrCreateRightDock } = await import("../../_shared/right-dock.ts");
+	const terminal = {
+		columns: 120,
+		rows: 22,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+	const mainScroll = new ScrollView(
+		{ render: () => Array.from({ length: 22 }, (_, i) => `MAIN_${i}`), invalidate() {} },
+		{ primary: true, follow: "end" },
+	);
+	const tui = new TuiAltScreen(terminal, false);
+	tui.setLayoutRoot(mainScroll);
+	tui.start();
+	const dir = mkdtempSync(join(tmpdir(), "btw-focus-"));
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		const rightHost = dock.splitRoot.entries?.[2]?.component;
+		assert.ok(rightHost);
+
+		const state = makeState({
+			thread: {
+				messages: [
+					{ role: "user", text: "Hello" },
+					{ role: "assistant", text: "World reply" },
+				],
+			},
+		});
+		let fsState = false;
+		let dockSlot = null;
+		let modelPickCalls = 0;
+		const callOrder = [];
+		const comp = new BtwSidebarComponent(
+			state,
+			tui,
+			() => ({ appearance: "dark" }),
+			() => ({
+				hide() {},
+				setHidden() {},
+				isHidden: () => false,
+				focus: () => {
+					callOrder.push("focus");
+					dockSlot?.focus();
+				},
+				unfocus: () => dockSlot?.unfocus(),
+				isFocused: () => dockSlot?.isFocused() ?? false,
+				getBounds: () => undefined,
+			}),
+			{
+				onSubmit() {},
+				onClose() {},
+				onClear() {},
+				onAbort() {},
+				onFocus: () => {
+					callOrder.push("focus");
+					dockSlot?.focus();
+				},
+				onToggleFullscreen: () => dockSlot?.toggleFullscreen(),
+				onPickModel: () => {
+					callOrder.push("pickModel");
+					modelPickCalls += 1;
+				},
+			},
+			{ fullHeight: true, getRows: () => 21 },
+		);
+		dockSlot = dock.register({
+			id: "btw-chat",
+			side: "right",
+			priority: 20,
+			isVisible: () => true,
+			component: comp,
+			onFullscreenChange: (fs) => {
+				fsState = fs;
+				state.fullscreen = fs;
+			},
+		});
+		const unsubTab = dock.registerTab({ id: "btw-chat", label: "/btw", order: 20, onSelect: () => {} });
+		tui.renderNow?.();
+		const rb = tui.currentLayout?.root?.children?.at(-1);
+		assert.ok(rb);
+
+		// Click tab row (y=1), model row (y=2), and plain transcript row (y=5) — focus must stay on rightHost
+		for (const y of [1, 2, 5]) {
+			tui.handleMouseEvent({ button: 0, x: rb.rect.x + 3, y, release: false });
+			tui.handleMouseEvent({ button: 0, x: rb.rect.x + 3, y, release: true });
+			assert.equal(dockSlot.isFocused(), true, `Expected focus on rightHost after click at y=${y}`);
+			assert.equal(tui.getFocusedComponent(), rightHost, `TUI focus leaked from rightHost at y=${y}`);
+		}
+		assert.equal(modelPickCalls, 1);
+		const pickIdx = callOrder.indexOf("pickModel");
+		assert.ok(pickIdx > 0 && callOrder[pickIdx - 1] === "focus", `Expected focus before pickModel: ${callOrder}`);
+
+		// Typing routes through rightHost into /btw input
+		rightHost.handleInput("x");
+		assert.equal(state.threads[0].input, "x");
+
+		// Fullscreen clears when higher-priority tab takes over and fires onFullscreenChange(false)
+		dockSlot.setFullscreen(true);
+		assert.equal(fsState, true);
+		const leaderSlot = dock.register({
+			id: "alt-leader",
+			side: "right",
+			priority: 100,
+			isVisible: () => true,
+			component: { render: () => ["KEYS"], invalidate() {} },
+		});
+		assert.equal(fsState, false);
+		assert.equal(state.fullscreen, false);
+
+		leaderSlot.dispose();
+		unsubTab();
+		dockSlot.dispose();
+
+		// First-ever /btw fullscreen applies dock fullscreen once async mount finishes
+		const handlers = new Map();
+		const commands = new Map();
+		const pi = {
+			events: { on: () => () => {}, emit() {} },
+			on: (n, fn) => {
+				if (!handlers.has(n)) handlers.set(n, []);
+				handlers.get(n).push(fn);
+			},
+			getThinkingLevel: () => "medium",
+			registerShortcut() {},
+			registerCommand: (n, d) => commands.set(n, d),
+			sendUserMessage() {},
+		};
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: dir,
+			model: { provider: "antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true },
+			sessionManager: { getBranch: () => [], getSessionDir: () => dir },
+			ui: {
+				theme: { appearance: "dark" },
+				notify() {},
+				onTerminalInput: () => () => {},
+				custom: async (factory, opts) => {
+					if (opts?.overlayOptions?.visible?.() === false) {
+						let captured = null;
+						factory(tui, { appearance: "dark" }, null, (v) => {
+							captured = v;
+						});
+						return captured;
+					}
+					return undefined;
+				},
+			},
+		};
+		btwChatExtension(pi);
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+		await commands.get("btw").handler("fullscreen", ctx);
+		await new Promise((r) => setTimeout(r, 30));
+		const activeRight = tui.currentLayout?.root?.children?.[0];
+		assert.equal(activeRight?.rect?.width, 120, "First-ever /btw fullscreen must expand to full 120 cols");
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+	} finally {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		tui.stop({ preserveScreen: true });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("docked /btw shifted into middle slot by far-right Keys bounds ScrollView drag-selection cleanly", async () => {
+	const { ScrollView, TuiAltScreen } = await import("@earendil-works/pi-tui");
+	const { computeCompactLeftWidth, getOrCreateRightDock } = await import("../../_shared/right-dock.ts");
+	const copiedTexts = [];
+	const terminal = {
+		columns: 160,
+		rows: 24,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+	const mainScroll = new ScrollView(
+		{ render: () => Array.from({ length: 24 }, (_, i) => `MAIN_COL_ROW_${i}`), invalidate() {} },
+		{ primary: true, follow: "end" },
+	);
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copyOnSelect: true,
+		copySelection: async (text) => {
+			copiedTexts.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(mainScroll);
+	tui.start();
+	try {
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		const leftPane = dock.register({
+			id: "left-rail",
+			side: "left",
+			priority: 10,
+			isVisible: () => true,
+			preferredWidth: (cols) => computeCompactLeftWidth(cols),
+			component: { render: (w) => Array.from({ length: 24 }, () => "L".repeat(w)), invalidate() {} },
+		});
+		const state = makeState({
+			thread: {
+				messages: [
+					{ role: "user", text: "BTW_MIDDLE_ASK" },
+					{ role: "assistant", text: "BTW_MIDDLE_ONE\nBTW_MIDDLE_TWO" },
+				],
+			},
+		});
+		const comp = new BtwSidebarComponent(
+			state,
+			tui,
+			() => ({ appearance: "dark" }),
+			() => ({
+				hide() {},
+				setHidden() {},
+				isHidden: () => false,
+				focus() {},
+				unfocus() {},
+				isFocused: () => true,
+				getBounds: () => undefined,
+			}),
+			{ onSubmit() {}, onClose() {}, onClear() {}, onAbort() {} },
+			{ fullHeight: true, getRows: () => 24 },
+		);
+		const btwPane = dock.register({
+			id: "btw-chat",
+			side: "right",
+			priority: 20,
+			equalCenterSplit: true,
+			isVisible: () => true,
+			preferredWidth: (cols, _rows, both, ctx) => {
+				const rail = both || ctx?.farRightVisible ? computeCompactLeftWidth(cols) : 0;
+				return Math.max(24, Math.floor((cols - rail) / 2));
+			},
+			component: comp,
+		});
+		const keysPane = dock.register({
+			id: "alt-leader-aux",
+			side: "far-right",
+			priority: 30,
+			suppressLeft: true,
+			isVisible: () => true,
+			preferredWidth: (cols) => computeCompactLeftWidth(cols),
+			component: { render: (w) => Array.from({ length: 24 }, () => `KEYS_${"X".repeat(w - 5)}`), invalidate() {} },
+		});
+		tui.renderNow?.();
+
+		const children = tui.currentLayout?.root?.children ?? [];
+		assert.deepEqual(
+			children.map((c) => c.rect.width),
+			[68, 67, 25],
+		);
+		const middleBox = children[1];
+		assert.ok(middleBox);
+		const xStart = middleBox.rect.x + 2;
+		const xEnd = middleBox.rect.x + middleBox.rect.width - 2;
+		tui.handleMouseEvent({ button: 0, x: xStart, y: 3, release: false });
+		tui.handleMouseEvent({ button: 32, x: xEnd, y: 7, release: false });
+		tui.handleMouseEvent({ button: 0, x: xEnd, y: 7, release: true });
+		await new Promise((r) => setTimeout(r, 10));
+
+		assert.ok(copiedTexts.length >= 1, "Expected drag release inside shifted /btw to copy selection");
+		const selected = copiedTexts.at(-1);
+		assert.match(selected, /BTW_MIDDLE/);
+		assert.doesNotMatch(selected, /MAIN_COL_ROW/);
+		assert.doesNotMatch(selected, /KEYS_/);
+		assert.doesNotMatch(selected, /│/);
+
+		keysPane.dispose();
+		btwPane.dispose();
+		leftPane.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("parseAgyStreamLine, formatAgyToolStep, and parseAgyJsonOutput handle NDJSON events, errors, subagents, and legacy JSON", () => {
+	assert.equal(parseAgyStreamLine("warning: banner line"), null);
+	assert.equal(parseAgyStreamLine(""), null);
+
+	assert.deepEqual(parseAgyStreamLine(JSON.stringify({ event: "init", conversation_id: "cid-init", init: {} })), {
+		kind: "init",
+		conversationId: "cid-init",
+	});
+
+	assert.equal(
+		parseAgyStreamLine(JSON.stringify({ event: "step_update", step_update: { step_type: "user_input" } })),
+		null,
+	);
+	assert.equal(
+		parseAgyStreamLine(JSON.stringify({ event: "step_update", step_update: { step_type: "checkpoint" } })),
+		null,
+	);
+
+	assert.deepEqual(
+		parseAgyStreamLine(
+			JSON.stringify({
+				event: "step_update",
+				step_update: { step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello " },
+			}),
+		),
+		{ kind: "text_delta", stepIndex: 2, state: "ACTIVE", delta: "Hello " },
+	);
+
+	const readStep = formatAgyToolStep({
+		step_index: 3,
+		state: "DONE",
+		step_type: "tool",
+		tool_name: "read_file",
+		duration_seconds: 1.4,
+		tool_info: {
+			name: "read_file",
+			parameters: { Path: "/repo/src/backend.ts", StartLine: 10, EndLine: 25 },
+		},
+	});
+	assert.deepEqual(readStep, {
+		stepIndex: 3,
+		state: "DONE",
+		toolName: "read_file",
+		summary: "Analyzed backend.ts #L10-25",
+		durationSeconds: 1.4,
+	});
+
+	const searchStep = parseAgyStreamLine(
+		JSON.stringify({
+			event: "step_update",
+			step_update: {
+				step_index: 4,
+				state: "ACTIVE",
+				step_type: "tool",
+				tool_name: "grep_search",
+				tool_info: { name: "grep_search", parameters: JSON.stringify({ Query: "registerTab" }) },
+			},
+		}),
+	);
+	assert.equal(searchStep?.kind, "tool_step");
+	assert.equal(searchStep?.step.summary, "Searching registerTab");
+
+	const errCmdStep = formatAgyToolStep({
+		step_index: 5,
+		state: "DONE",
+		step_type: "tool",
+		tool_name: "run_command",
+		tool_info: {
+			name: "run_command",
+			parameters: { CommandLine: "npm test", toolSummary: "Run tests" },
+			error: "\nCommand failed with exit code 1\nstack trace",
+		},
+	});
+	assert.equal(errCmdStep?.summary, "Ran Run tests");
+	assert.equal(errCmdStep?.isError, true);
+	assert.equal(errCmdStep?.detail, "Command failed with exit code 1");
+
+	const subStep = formatAgyToolStep({
+		step_index: 6,
+		state: "ACTIVE",
+		step_type: "tool",
+		tool_name: "invoke_subagent",
+		subagent_info: { subagents: [{ type_name: "research", role: "Code Scout" }] },
+	});
+	assert.equal(subStep?.summary, "Delegating Code Scout");
+
+	const resultEv = parseAgyStreamLine(
+		JSON.stringify({
+			event: "result",
+			conversation_id: "cid-top",
+			result: { status: "SUCCESS", response: "Final answer" },
+		}),
+	);
+	assert.deepEqual(resultEv, {
+		kind: "result",
+		result: { conversationId: "cid-top", response: "Final answer", status: "SUCCESS", error: undefined },
+	});
+
+	const unwrapped = parseAgyJsonOutput(
+		JSON.stringify({
+			event: "result",
+			result: { conversation_id: "cid-wrap", status: "SUCCESS", response: "Wrapped" },
+		}),
+	);
+	assert.deepEqual(unwrapped, {
+		conversationId: "cid-wrap",
+		response: "Wrapped",
+		status: "SUCCESS",
+		error: undefined,
+	});
+
+	const legacyEv = parseAgyStreamLine(
+		JSON.stringify({ conversation_id: "cid-leg", status: "SUCCESS", response: "Legacy" }),
+	);
+	assert.deepEqual(legacyEv, {
+		kind: "legacy_result",
+		result: { conversationId: "cid-leg", response: "Legacy", status: "SUCCESS", error: undefined },
+	});
+
+	const flatResultEv = parseAgyStreamLine(
+		JSON.stringify({ event: "result", conversation_id: "cid-flat", status: "ERROR", error: "boom" }),
+	);
+	assert.deepEqual(flatResultEv, {
+		kind: "result",
+		result: { conversationId: "cid-flat", response: "", status: "ERROR", error: "boom" },
+	});
+});
+
+test("runAgyBtwTurn streams NDJSON deltas and tool steps incrementally across chunk and UTF-8 splits and dedups final result", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "btw-stream-"));
+	try {
+		const streamScript = join(dir, "fake-agy-stream.mjs");
+		writeFileSync(
+			streamScript,
+			[
+				`#!${process.execPath}`,
+				`const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");`,
+				`const wait = (ms) => new Promise((r) => setTimeout(r, ms));`,
+				`process.stdout.write("warning: noisy banner\\n");`,
+				`write({ event: "init", conversation_id: "cid-stream-1", init: {} });`,
+				`await wait(15);`,
+				`write({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "read_file", tool_info: { name: "read_file", parameters: { Path: "/repo/a.ts", StartLine: 1, EndLine: 5 } } } });`,
+				`await wait(15);`,
+				`write({ event: "step_update", step_update: { step_index: 1, state: "DONE", step_type: "tool", tool_name: "read_file", duration_seconds: 1.2, tool_info: { name: "read_file", parameters: { Path: "/repo/a.ts", StartLine: 1, EndLine: 5 } } } });`,
+				// Split a multi-byte UTF-8 character across two stdout chunks
+				`const lineBuf = Buffer.from(JSON.stringify({ event: "step_update", step_update: { step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello 🚀 " } }) + "\\n", "utf8");`,
+				`const emojiIdx = lineBuf.indexOf(Buffer.from("🚀"));`,
+				`process.stdout.write(lineBuf.subarray(0, emojiIdx + 2));`,
+				`await wait(15);`,
+				`process.stdout.write(lineBuf.subarray(emojiIdx + 2));`,
+				`await wait(15);`,
+				`write({ event: "step_update", step_update: { step_index: 2, state: "DONE", step_type: "agent_response", text_delta: "world" } });`,
+				`await wait(15);`,
+				`write({ event: "result", result: { conversation_id: "cid-stream-1", status: "SUCCESS", response: "Hello 🚀 world" } });`,
+			].join("\n"),
+		);
+		chmodSync(streamScript, 0o755);
+
+		const seen = [];
+		const res = await runAgyBtwTurn({
+			cwd: dir,
+			prompt: "explain",
+			bin: streamScript,
+			onConversationId: (cid) => seen.push(["init", cid]),
+			onToolStep: (step) => seen.push(["tool", step.state, step.summary]),
+			onTextDelta: (stepIndex, delta) => seen.push(["delta", stepIndex, delta]),
+		});
+
+		assert.deepEqual(res, {
+			conversationId: "cid-stream-1",
+			response: "Hello 🚀 world",
+			status: "SUCCESS",
+			error: undefined,
+		});
+		assert.deepEqual(seen, [
+			["init", "cid-stream-1"],
+			["tool", "ACTIVE", "Analyzing a.ts #L1-5"],
+			["tool", "DONE", "Analyzed a.ts #L1-5"],
+			["delta", 2, "Hello 🚀 "],
+			["delta", 2, "world"],
+		]);
+
+		// Mid-stream crash (non-zero exit after partial text without result event) must reject
+		const crashScript = join(dir, "fake-agy-crash.mjs");
+		writeFileSync(
+			crashScript,
+			[
+				`#!${process.execPath}`,
+				`process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "partial" } }) + "\\n");`,
+				`process.stderr.write("fatal crash\\n");`,
+				`process.exit(1);`,
+			].join("\n"),
+		);
+		chmodSync(crashScript, 0o755);
+		await assert.rejects(() => runAgyBtwTurn({ cwd: dir, prompt: "boom", bin: crashScript }), /fatal crash/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("BtwSidebarComponent renders interleaved tool steps, error details, block details toggle, Ctrl+X clean copy, and row-0/row-1 hitboxes", () => {
+	const events = [];
+	const copied = [];
+	const state = makeState({
+		thread: {
+			id: 1,
+			busy: true,
+			messages: [
+				{ role: "user", text: "Check backend" },
+				{
+					role: "assistant",
+					text: "Clean final answer",
+					blocks: [
+						{
+							type: "tool",
+							step: {
+								stepIndex: 1,
+								state: "DONE",
+								toolName: "read_file",
+								summary: "Analyzed backend.ts #L1-20",
+								durationSeconds: 1.4,
+							},
+						},
+						{
+							type: "tool",
+							step: {
+								stepIndex: 2,
+								state: "DONE",
+								toolName: "run_command",
+								summary: "Ran unit tests",
+								isError: true,
+								detail: "exit status 1",
+							},
+						},
+						{
+							type: "text",
+							stepIndex: 3,
+							text: "Clean final answer\n\n<details>\n<summary>Trace</summary>\n\n- Hidden note\n</details>",
+						},
+					],
+				},
+			],
+		},
+	});
+	const comp = new BtwSidebarComponent(
+		state,
+		{ terminal: { columns: 100, rows: 24 }, requestRender() {}, hasActiveSelection: () => false },
+		() => ({ appearance: "dark" }),
+		() => ({ isFocused: () => true }),
+		{
+			onSubmit() {},
+			onClose() {},
+			onClear() {},
+			onAbort() {},
+			onToggleFullscreen: () => events.push("zoom"),
+			onPromoteThread: () => events.push("promote"),
+			onNewThread: () => events.push("new"),
+			onCloseThread: () => events.push("close"),
+			onPickModel: () => events.push("model"),
+			onCopyText: (t) => copied.push(t),
+		},
+		{ fullHeight: true },
+	);
+
+	const rawLines = comp.render(48);
+	assert.equal(rawLines.length, 24);
+	for (const line of rawLines) {
+		assert.equal(visibleWidth(line), 48);
+		assert.doesNotMatch(line, BG_TRUECOLOR_RE);
+	}
+	const plainLines = rawLines.map(stripAnsi);
+	const plain = plainLines.join("\n");
+	assert.match(plainLines[0], /thinking…/);
+	assert.match(plainLines[0], /\[⤢\] \[↗\] \[\+\] \[×\]/);
+	assert.equal(plain.includes("BTW side chat"), false);
+	assert.equal(/\bready\b/.test(plain), false);
+	assert.doesNotMatch(plain, /^│ BTW\s*│?$/m);
+	assert.match(plain, /· Analyzed backend\.ts #L1-20 1\.4s/);
+	assert.match(plain, /× Ran unit tests failed/);
+	assert.match(plain, /exit status 1/);
+	assert.match(plain, /▸ Trace/);
+	assert.doesNotMatch(plain, /Hidden note/);
+
+	// Click details header inside a block message
+	const traceRow = plainLines.findIndex((l) => l.includes("▸ Trace"));
+	assert.ok(traceRow >= 3);
+	comp.handleMouse({ type: "click", button: "left", clickCount: 1, x: 5, y: traceRow, width: 48, height: 24 });
+	assert.match(comp.render(48).map(stripAnsi).join("\n"), /Hidden note/);
+
+	// Ctrl+X copies clean msg.text without tool steps
+	comp.handleInput("\x18");
+	assert.deepEqual(copied, ["Clean final answer"]);
+
+	// Row-0 controls ([⤢], [↗], [+], [×]) and row-1 model hitbox
+	const row0 = plainLines[0];
+	for (const [label, expected] of [
+		["[⤢]", "zoom"],
+		["[↗]", "promote"],
+		["[+]", "new"],
+		["[×]", "close"],
+	]) {
+		const col = row0.indexOf(label);
+		assert.ok(col >= 2, `expected ${label} on row 0: ${row0}`);
+		comp.handleMouse({ type: "click", button: "left", clickCount: 1, x: col, y: 0, width: 48, height: 24 });
+		assert.equal(events.at(-1), expected);
+	}
+	comp.handleMouse({ type: "click", button: "left", clickCount: 1, x: 4, y: 1, width: 48, height: 24 });
+	assert.equal(events.at(-1), "model");
 });

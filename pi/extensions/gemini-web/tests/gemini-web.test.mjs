@@ -13,7 +13,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalAnsi } from "../../_shared/details-parser.ts";
 
 import { getFooterSlots } from "../../_shared/footer.ts";
 import { getGeminiWebChatBridge, resetGeminiWebChatBridge } from "../../_shared/gemini-web-bridge.ts";
@@ -42,6 +44,7 @@ import {
 	PROVIDER,
 	parseTasksModelsResponse,
 } from "../models.ts";
+import { isActionCardConfirmationStub, planTranscriptRecovery } from "../recovery.ts";
 import { formatAnchor, parseAnchor, planTasksTurn } from "../session.ts";
 import {
 	applyRemoteStatus,
@@ -52,6 +55,7 @@ import {
 	normalizeLiveStatus,
 } from "../status.ts";
 import { streamGeminiWebTasks } from "../stream.ts";
+import { GeminiWebActionBar, renderRecoveredGeminiWebMessage } from "../ui.ts";
 import {
 	advanceBindingAfterPiTurn,
 	BINDINGS_FILENAME,
@@ -62,6 +66,7 @@ import {
 	readWebChatBindings,
 	removeBindingBySessionFile,
 	WEB_CHAT_BINDING_CUSTOM_TYPE,
+	writeWebChatBindings,
 } from "../web-chats.ts";
 
 async function withHttpServer(handler, fn) {
@@ -1558,6 +1563,7 @@ function createRecoveryTestHarness(serverUrl, extOpts = {}) {
 	const commands = new Map();
 	const messageRenderers = new Map();
 	const entryRenderers = new Map();
+	const shortcuts = new Map();
 	const busListeners = new Map();
 	const emittedBus = [];
 
@@ -1579,6 +1585,9 @@ function createRecoveryTestHarness(serverUrl, extOpts = {}) {
 		},
 		registerCommand(name, def) {
 			commands.set(name, def);
+		},
+		registerShortcut(key, def) {
+			shortcuts.set(key, def);
 		},
 		registerMessageRenderer(customType, fn) {
 			messageRenderers.set(customType, fn);
@@ -1674,6 +1683,7 @@ function createRecoveryTestHarness(serverUrl, extOpts = {}) {
 		ctx,
 		getProvider: () => providerDef,
 		commands,
+		shortcuts,
 		messageRenderers,
 		entryRenderers,
 		emittedBus,
@@ -4019,4 +4029,664 @@ test("web-chats skips empty-account live retry, preserves partial inProgress rep
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("web-chats onLocalSessionDeleted sends DELETE with title for fresh gemini-web:run sessions and skips non-web sessions", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-fresh-del-"));
+	const received = [];
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "DELETE") {
+					received.push({ pathname: url.pathname, title: url.searchParams.get("title") });
+					res.writeHead(404, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ detail: "not found" }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-fresh",
+				});
+
+				// 1. Fresh session file still present on disk (e.g., current-session delete before cleanup).
+				const freshFile = join(dir, "fresh-run.jsonl");
+				writeFileSync(
+					freshFile,
+					`${[
+						JSON.stringify({ type: "session", version: 3, id: "s1", cwd: dir }),
+						JSON.stringify({ type: "session_info", name: "Unsaved Chat" }),
+						JSON.stringify({
+							type: "custom",
+							customType: "gemini-web:run",
+							data: { version: 1, sessionId: "pi-gw-fresh-disk", updatedAt: 1 },
+						}),
+						JSON.stringify({
+							type: "message",
+							message: { role: "assistant", provider: "gemini-web", responseId: "pi-gw-resp-disk/1|fp" },
+						}),
+					].join("\n")}\n`,
+				);
+				await bridge.onLocalSessionDeleted(freshFile);
+				assert.deepEqual(received, [
+					{ pathname: "/v1/sessions/pi-gw-fresh-disk", title: "Unsaved Chat" },
+					{ pathname: "/v1/sessions/pi-gw-resp-disk", title: "Unsaved Chat" },
+				]);
+
+				// 2. Deleted file with pre-extracted meta forwarded by session-mux.
+				received.length = 0;
+				await bridge.onLocalSessionDeleted(join(dir, "already-trashed.jsonl"), {
+					title: "Trashed Chat",
+					sessionIds: ["pi-gw-trashed-1"],
+				});
+				assert.deepEqual(received, [{ pathname: "/v1/sessions/pi-gw-trashed-1", title: "Trashed Chat" }]);
+
+				// 3. Non-gemini-web session sends zero HTTP requests.
+				received.length = 0;
+				const plainFile = join(dir, "plain-agy.jsonl");
+				writeFileSync(
+					plainFile,
+					`${[
+						JSON.stringify({ type: "session", version: 3, id: "s2", cwd: dir }),
+						JSON.stringify({ type: "session_info", name: "Normal Chat" }),
+						JSON.stringify({
+							type: "message",
+							message: {
+								role: "assistant",
+								provider: "antigravity",
+								responseId: "11111111-2222-4333-8444-555555555555/1.1",
+							},
+						}),
+					].join("\n")}\n`,
+				);
+				await bridge.onLocalSessionDeleted(plainFile);
+				assert.deepEqual(received, []);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("live-pane web delta sync forwards account, recovers user+assistant turns, preserves session reuse, and /gw chats materializes", async () => {
+	const statusUrls = [];
+	const txUrls = [];
+	const chatListUrls = [];
+	const putBodies = [];
+	const remoteTurns = [
+		{ ordinal: 1, role: "user", text: "Turn 1 from Pi" },
+		{ ordinal: 2, role: "assistant", text: "Reply 1", rid: "r_d1", rcid: "rc_d1" },
+		{ ordinal: 3, role: "user", text: "Follow-up typed in Firefox" },
+		{ ordinal: 4, role: "assistant", text: "Reply 2 from web", rid: "r_d2", rcid: "rc_d2" },
+	];
+
+	await withHttpServer(
+		(req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (req.method === "GET" && url.pathname === "/v1/chats") {
+				chatListUrls.push(req.url ?? "");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						account: null,
+						accounts: [0, 1],
+						cached: false,
+						chats: [
+							{
+								cid: "c_delta_u1",
+								title: "Delta Sync Chat",
+								account: 1,
+								model: "carbon",
+								timestamp: 1700005000,
+								is_pinned: false,
+								in_progress: false,
+							},
+						],
+					}),
+				);
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/v1/chats/status") {
+				statusUrls.push(req.url ?? "");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_delta_u1",
+						running: false,
+						phase: "idle",
+						turns_count: 2,
+						latest_rid: "r_d2",
+						latest_rcid: "rc_d2",
+					}),
+				);
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/v1/chats/c_delta_u1") {
+				txUrls.push(req.url ?? "");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_delta_u1",
+						account: 1,
+						title: "Delta Sync Chat",
+						model: "carbon",
+						total_turns: remoteTurns.length,
+						turns: remoteTurns,
+					}),
+				);
+				return;
+			}
+			if (req.method === "PUT" && url.pathname.startsWith("/v1/sessions/")) {
+				let raw = "";
+				req.on("data", (chunk) => {
+					raw += chunk;
+				});
+				req.on("end", () => {
+					putBodies.push(JSON.parse(raw));
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true }));
+				});
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				const bindingDir = h.dir;
+				writeWebChatBindings(bindingDir, {
+					"1:c_delta_u1": {
+						cid: "c_delta_u1",
+						account: 1,
+						sessionId: "pi-gw-delta-1",
+						sessionFile: join(bindingDir, "delta.jsonl"),
+						cwd: bindingDir,
+						title: "Delta Sync Chat",
+						model: "carbon",
+						lastRemoteOrdinal: 1,
+						lastRid: "r_d1",
+						lastRcid: "rc_d1",
+						lastUserText: "Turn 1 from Pi",
+						lastAssistantText: "Reply 1",
+						updatedAt: 1700005000000,
+					},
+				});
+				// Bind latestCtx cleanly before testing the gemini-web:reconcile event path.
+				h.setBranch([]);
+				await h.emitEvent("session_start");
+
+				// Simulate materialized branch currently viewing another provider model.
+				h.ctx.model = { provider: "antigravity", id: "gemini-4-hydrogen" };
+				h.setBranch([
+					{ type: "message", message: { role: "user", content: "Turn 1 from Pi" } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							responseId: "pi-gw-delta-1/1|fp-d",
+							content: [{ type: "text", text: "Reply 1" }],
+						},
+					},
+					{
+						type: "custom",
+						customType: WEB_CHAT_BINDING_CUSTOM_TYPE,
+						data: {
+							cid: "c_delta_u1",
+							account: 1,
+							sessionId: "pi-gw-delta-1",
+							inProgressOnOpen: false,
+						},
+					},
+				]);
+
+				h.pi.events.emit("gemini-web:reconcile");
+				const gotPair = await waitForCondition(() => h.sentMessages.length === 2);
+				assert.equal(gotPair, true);
+				assert.ok(statusUrls.some((u) => u.includes("account=1")));
+				assert.ok(
+					txUrls.some((u) => u.includes("tail=80") && u.includes("account=1") && !u.includes("role=assistant")),
+				);
+				assert.equal(h.sentMessages[0].msg.details?.role, "user");
+				assert.equal(h.sentMessages[0].msg.content, "Follow-up typed in Firefox");
+				assert.equal(h.sentMessages[1].msg.details?.role, undefined);
+				assert.equal(h.sentMessages[1].msg.content, "Reply 2 from web");
+
+				const updatedBinding = findBindingBySessionId(bindingDir, "pi-gw-delta-1");
+				assert.equal(updatedBinding?.lastRid, "r_d2");
+				assert.equal(updatedBinding?.lastRcid, "rc_d2");
+				assert.equal(updatedBinding?.lastRemoteOrdinal, 2);
+
+				// Ensure planTasksTurn keeps reusing pi-gw-delta-1 after recovered (user, assistant) pair.
+				const reusePlan = planTasksTurn({
+					messages: [
+						{ role: "user", content: "Turn 1 from Pi" },
+						{ role: "assistant", provider: PROVIDER, responseId: "pi-gw-delta-1/1|fp-d", content: "Reply 1" },
+						{
+							role: "custom",
+							customType: "gemini-web:recovered",
+							content: "Follow-up typed in Firefox",
+							details: { role: "user", sessionId: "pi-gw-delta-1", anchor: "pi-gw-delta-1/1|fp-d" },
+						},
+						{
+							role: "custom",
+							customType: "gemini-web:recovered",
+							content: "Reply 2 from web",
+							details: { sessionId: "pi-gw-delta-1", anchor: "pi-gw-delta-1/1|fp-d" },
+						},
+						{ role: "user", content: "Turn 3 from Pi" },
+					],
+					configFingerprint: "fp-d",
+				});
+				assert.equal(reusePlan.reused, true);
+				assert.equal(reusePlan.sessionId, "pi-gw-delta-1");
+				assert.deepEqual(
+					reusePlan.requestMessages.map((m) => [m.role, m.content]),
+					[
+						["user", "Turn 1 from Pi"],
+						["assistant", "Reply 1"],
+						["user", "Follow-up typed in Firefox"],
+						["assistant", "Reply 2 from web"],
+						["user", "Turn 3 from Pi"],
+					],
+				);
+
+				// Verify /gw chats sends all_accounts=true and materializes + calls switchSession instead of newSession.
+				const switchedFiles = [];
+				let newSessionCalls = 0;
+				const gwCmd = h.commands.get("gw");
+				assert.ok(gwCmd);
+				await gwCmd.handler("chats", {
+					...h.ctx,
+					cwd: h.dir,
+					hasUI: true,
+					ui: {
+						...h.ctx.ui,
+						select: async (_title, labels) => labels[0],
+					},
+					newSession: async () => {
+						newSessionCalls += 1;
+					},
+					switchSession: async (path) => {
+						switchedFiles.push(path);
+					},
+				});
+				assert.ok(chatListUrls.some((u) => u.includes("all_accounts=true")));
+				assert.equal(newSessionCalls, 0);
+				assert.equal(switchedFiles.length, 1);
+				assert.ok(existsSync(switchedFiles[0]));
+				assert.equal(putBodies.length, 1);
+				assert.equal(putBodies[0].account, 1);
+				assert.equal(putBodies[0].mode, "tasks");
+				rmSync(switchedFiles[0], { force: true });
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
+});
+
+test("web-chats listChats inherits top-level account on single-account responses omitting per-item account", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gw-wc-acct-fallback-"));
+	try {
+		await withHttpServer(
+			(req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				if (req.method === "GET" && url.pathname === "/v1/chats") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							account: 1,
+							cached: false,
+							chats: [
+								{
+									cid: "c_u1_only",
+									title: "U1 Single Account",
+									timestamp: 1700006000,
+									is_pinned: false,
+									web_url: "https://gemini.google.com/u/1/app/u1_only",
+								},
+							],
+						}),
+					);
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			},
+			async (baseUrl) => {
+				const bridge = createGeminiWebChatBridge({
+					getAgentDir: () => dir,
+					getBaseUrl: () => baseUrl,
+					getApiKey: async () => undefined,
+					getFingerprint: () => "fp-acct",
+				});
+				const res = await bridge.listChats({ account: 1, refresh: true });
+				assert.equal(res.items.length, 1);
+				assert.equal(res.items[0].cid, "c_u1_only");
+				assert.equal(res.items[0].account, 1);
+			},
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("isActionCardConfirmationStub and planTranscriptRecovery skip pure confirmation stubs while advancing latestRid", () => {
+	const stubWithCount = [
+		"Are you sure you want to proceed with this action?",
+		"",
+		"http://googleusercontent.com/action_card_content/130a30fe-18f2-4186-b218-1bf63348babb",
+		"",
+		"[Auto-allowed action #1]",
+	].join("\n");
+	const stubNoCount =
+		"Are you sure you want to proceed with this action?\n\nhttps://googleusercontent.com/action_card_content/abc_123-def";
+	const realReplyWithUrl = [
+		"Here is the summary you asked for:",
+		"",
+		"http://googleusercontent.com/action_card_content/130a30fe-18f2-4186-b218-1bf63348babb",
+	].join("\n");
+
+	assert.equal(isActionCardConfirmationStub(stubWithCount), true);
+	assert.equal(isActionCardConfirmationStub(stubNoCount), true);
+	assert.equal(isActionCardConfirmationStub(realReplyWithUrl), false);
+	assert.equal(isActionCardConfirmationStub("Are you sure you want to proceed with this action?"), false);
+
+	const planOnlyStub = planTranscriptRecovery({
+		remoteTurns: [
+			{ role: "user", text: "Run it", thoughts: "", rid: "", rcid: "", ordinal: 1 },
+			{ role: "assistant", text: stubWithCount, thoughts: "", rid: "r_stub_1", rcid: "rc_stub_1", ordinal: 2 },
+		],
+		localAssistantTexts: [],
+	});
+	assert.equal(planOnlyStub.kind, "none");
+	assert.equal(planOnlyStub.turns.length, 0);
+	assert.equal(planOnlyStub.latestRid, "r_stub_1");
+
+	const planMixed = planTranscriptRecovery({
+		remoteTurns: [
+			{ role: "user", text: "Run summary", thoughts: "", rid: "", rcid: "", ordinal: 1 },
+			{ role: "assistant", text: stubNoCount, thoughts: "", rid: "r_stub_2", rcid: "", ordinal: 2 },
+			{ role: "assistant", text: realReplyWithUrl, thoughts: "", rid: "r_real_1", rcid: "rc_1", ordinal: 3 },
+		],
+		localAssistantTexts: [],
+	});
+	assert.equal(planMixed.kind, "recovered");
+	assert.equal(planMixed.turns.length, 1);
+	assert.equal(planMixed.turns[0].rid, "r_real_1");
+	assert.equal(planMixed.turns[0].userText, "Run summary");
+});
+
+test("renderRecoveredGeminiWebMessage renders Markdown with stub and real Pi theme, user bubbles, and collapsed stubs", () => {
+	const gfm = [
+		"## Heading Here",
+		"",
+		"Use **bold** and `code`.",
+		"",
+		"| **col** | **val** |",
+		"| --- | --- |",
+		"| a | 1 |",
+		"",
+		"```ts",
+		"const x = 1;",
+		"```",
+	].join("\n");
+
+	const mockTheme = {
+		fg: (_color, text) => text,
+		bg: (_color, text) => text,
+		bold: (text) => text,
+	};
+
+	const mockRendered = renderRecoveredGeminiWebMessage(
+		{ content: gfm, details: { cid: "c_fmt", source: "chat" } },
+		{ expanded: true, outputPad: 1 },
+		mockTheme,
+	)
+		.render(80)
+		.join("\n");
+	assert.equal(mockRendered.includes("## Heading Here"), false);
+	assert.equal(mockRendered.includes("**bold**"), false);
+	assert.ok(mockRendered.includes("Heading Here"));
+	assert.ok(mockRendered.includes("bold"));
+	assert.ok(mockRendered.includes("const x = 1;"));
+	assert.ok(mockRendered.includes("│"));
+
+	initTheme("dark");
+	const piTheme = globalThis[Symbol.for("@earendil-works/pi-coding-agent:theme")];
+	assert.ok(piTheme);
+	const customBgAnsi = piTheme.getBgAnsi("customMessageBg");
+	const userBgAnsi = piTheme.getBgAnsi("userMessageBg");
+
+	const assistantLines = renderRecoveredGeminiWebMessage(
+		{ content: gfm, details: { cid: "c_real", source: "chat" } },
+		{ expanded: true, outputPad: 1 },
+		piTheme,
+	).render(90);
+	const assistantRaw = assistantLines.join("\n");
+	const assistantPlain = stripTerminalAnsi(assistantRaw);
+	assert.equal(assistantRaw.includes(customBgAnsi), false);
+	assert.ok(assistantRaw.includes("\x1b["));
+	assert.equal(assistantPlain.includes("**bold**"), false);
+	assert.equal(assistantPlain.includes("## Heading Here"), false);
+	assert.ok(assistantPlain.includes("Heading Here"));
+	assert.ok(assistantPlain.includes("const x = 1;"));
+
+	const userLines = renderRecoveredGeminiWebMessage(
+		{ content: "Hello from browser", details: { cid: "c_real", role: "user" } },
+		{ expanded: true, outputPad: 1 },
+		piTheme,
+	).render(90);
+	const userRaw = userLines.join("\n");
+	assert.ok(userRaw.includes("Gemini Web user prompt"));
+	assert.ok(userRaw.includes(userBgAnsi));
+
+	const stubLines = renderRecoveredGeminiWebMessage(
+		{
+			content:
+				"Are you sure you want to proceed with this action?\n\nhttp://googleusercontent.com/action_card_content/130a30fe-18f2-4186-b218-1bf63348babb",
+			details: { cid: "c_real", source: "chat" },
+		},
+		{ expanded: true, outputPad: 1 },
+		piTheme,
+	).render(90);
+	assert.equal(stubLines.length, 1);
+	assert.equal(stripTerminalAnsi(stubLines[0]).trim(), "· Gemini Web auto-allowed action");
+});
+
+test("GeminiWebActionBar renders chips at wide width, drops trailing chips cleanly when narrow, and hit-tests clicks", () => {
+	const clicked = [];
+	const bar = new GeminiWebActionBar({
+		getTheme: () => ({ appearance: "dark" }),
+		getState: () => ({ running: false, syncing: false, hasChat: true }),
+		onAction: (action) => clicked.push(action),
+	});
+
+	const wide = bar.render(100);
+	assert.equal(wide.length, 1);
+	const widePlain = stripTerminalAnsi(wide[0]);
+	assert.ok(visibleWidth(widePlain) <= 100);
+	for (const label of ["Reload", "Status", "Chats", "Open", "Save", "Config", "Alt+Space"]) {
+		assert.ok(widePlain.includes(label), `missing ${label} in "${widePlain}"`);
+	}
+
+	const reloadCol = widePlain.indexOf("[r] Reload");
+	const statusCol = widePlain.indexOf("[t] Status");
+	const configCol = widePlain.indexOf("[g] Config");
+	assert.ok(reloadCol >= 0 && statusCol > reloadCol && configCol > statusCol);
+
+	assert.deepEqual(bar.handleMouse({ type: "click", button: "left", x: reloadCol + 1, y: 0, clickCount: 1 }), {
+		handled: true,
+		render: true,
+	});
+	assert.deepEqual(bar.handleMouse({ type: "click", button: "left", x: configCol + 2, y: 0, clickCount: 1 }), {
+		handled: true,
+		render: true,
+	});
+	// Right-click and miss coordinates return undefined
+	assert.equal(bar.handleMouse({ type: "click", button: "right", x: reloadCol + 1, y: 0, clickCount: 1 }), undefined);
+	assert.equal(bar.handleMouse({ type: "click", button: "left", x: 0, y: 0, clickCount: 1 }), undefined);
+	assert.equal(bar.handleMouse({ type: "click", button: "left", x: reloadCol + 1, y: 1, clickCount: 1 }), undefined);
+	assert.deepEqual(clicked, ["reload", "config"]);
+
+	const narrow = bar.render(44);
+	assert.equal(narrow.length, 1);
+	const narrowPlain = stripTerminalAnsi(narrow[0]);
+	assert.ok(visibleWidth(narrowPlain) <= 44);
+	assert.ok(narrowPlain.includes("[r] Reload"));
+	assert.equal(narrowPlain.includes("Config"), false);
+	// Previously visible [g] Config hitbox must no longer fire after narrow render
+	assert.equal(bar.handleMouse({ type: "click", button: "left", x: configCol + 2, y: 0, clickCount: 1 }), undefined);
+});
+
+test("geminiWebExtension mounts action bar in TUI, handles /gw sync, /gw reload, Alt+R, gemini-web:action, and non-bound user prompts", async () => {
+	const statusUrls = [];
+	const txUrls = [];
+	let remoteTurns = [
+		{ role: "user", text: "Turn 1 from Pi", thoughts: "", rid: "", rcid: "", ordinal: 1 },
+		{ role: "assistant", text: "Reply 1 from Pi", thoughts: "", rid: "r_nb_1", rcid: "rc_nb_1", ordinal: 2 },
+	];
+
+	await withHttpServer(
+		(req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (req.method === "GET" && url.pathname === "/v1/models") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ data: [{ id: "carbon:tasks", display_name: "Carbon" }] }));
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/v1/chats/status") {
+				statusUrls.push(req.url);
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_nb_1",
+						running: false,
+						phase: "idle",
+						turns_count: Math.floor(remoteTurns.length / 2),
+						latest_rid: remoteTurns.at(-1)?.rid ?? "",
+					}),
+				);
+				return;
+			}
+			if (req.method === "GET" && url.pathname === "/v1/chats/c_nb_1") {
+				txUrls.push(req.url);
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						cid: "c_nb_1",
+						turns: remoteTurns,
+						total_turns: Math.floor(remoteTurns.length / 2),
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		},
+		async (baseUrl) => {
+			const h = createRecoveryTestHarness(baseUrl);
+			try {
+				h.ctx.mode = "tui";
+				h.setBranch([
+					{ type: "message", message: { role: "user", content: "Turn 1 from Pi" } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							provider: PROVIDER,
+							stopReason: "stop",
+							responseId: "pi-gw-nb/1|fp-nb",
+							content: [{ type: "text", text: "Reply 1 from Pi" }],
+						},
+					},
+					{
+						type: "custom",
+						customType: "gemini-web:run",
+						data: {
+							version: 1,
+							sessionId: "pi-gw-nb",
+							turn: 1,
+							cid: "c_nb_1",
+							lastReconciledRid: "r_nb_1",
+							updatedAt: 1700000000000,
+						},
+					},
+				]);
+
+				await h.emitEvent("session_start");
+				const mounted = h.widgetCalls.some((w) => w.key === "gemini-web-actions" && typeof w.lines === "function");
+				assert.equal(mounted, true);
+
+				// Up-to-date sync via /gw sync notifies cleanly and fetches role-tagged turns (no role=assistant filter)
+				await h.commands.get("gw").handler("sync", h.ctx);
+				assert.ok(h.notifyCalls.some((n) => n.msg === "Gemini Web chat is already up to date."));
+				assert.ok(txUrls.some((u) => !u.includes("role=assistant")));
+
+				// Browser adds a new user+assistant exchange; /gw reload syncs both and notifies count
+				remoteTurns = [
+					...remoteTurns,
+					{ role: "user", text: "Browser follow-up", thoughts: "", rid: "", rcid: "", ordinal: 3 },
+					{ role: "assistant", text: "Browser reply", thoughts: "", rid: "r_nb_2", rcid: "rc_nb_2", ordinal: 4 },
+				];
+				h.notifyCalls.length = 0;
+				await h.commands.get("gw").handler("reload", h.ctx);
+				assert.ok(
+					h.sentMessages.some((m) => m.msg.details?.role === "user" && m.msg.content === "Browser follow-up"),
+				);
+				assert.ok(h.sentMessages.some((m) => !m.msg.details?.role && m.msg.content === "Browser reply"));
+				assert.ok(h.notifyCalls.some((n) => n.msg === "Synced 1 new Gemini Web turn."));
+
+				// Alt+R and gemini-web:action reload report up to date
+				h.notifyCalls.length = 0;
+				await h.shortcuts.get("alt+r").handler(h.ctx);
+				assert.ok(h.notifyCalls.some((n) => n.msg === "Gemini Web chat is already up to date."));
+
+				h.notifyCalls.length = 0;
+				h.pi.events.emit("gemini-web:action", { action: "reload" });
+				const gotActionToast = await waitForCondition(() =>
+					h.notifyCalls.some((n) => n.msg === "Gemini Web chat is already up to date."),
+				);
+				assert.equal(gotActionToast, true);
+
+				// Switch to antigravity -> action bar unmounts and Alt+R no-ops on unbound branch
+				h.ctx.model = { provider: "antigravity", id: "gemini-4-hydrogen" };
+				await h.emitEvent("model_select", { source: "picker", model: h.ctx.model });
+				assert.equal(h.widgetCalls.filter((w) => w.key === "gemini-web-actions").at(-1)?.lines, undefined);
+				h.setBranch([]);
+				h.notifyCalls.length = 0;
+				await h.shortcuts.get("alt+r").handler(h.ctx);
+				assert.equal(h.notifyCalls.length, 0);
+
+				// Bound status check forwards account=1
+				h.ctx.model = { provider: PROVIDER, id: "carbon:tasks", api: "gemini-web-tasks" };
+				h.setBranch([
+					{
+						type: "custom",
+						customType: WEB_CHAT_BINDING_CUSTOM_TYPE,
+						data: { cid: "c_nb_1", account: 1, sessionId: "pi-gw-nb", inProgressOnOpen: false },
+					},
+				]);
+				statusUrls.length = 0;
+				await h.commands.get("gemini-web-status").handler("", h.ctx);
+				assert.ok(statusUrls.some((u) => u.includes("account=1")));
+
+				// Shutdown clears action bar widget too
+				await h.emitEvent("model_select", { source: "picker", model: h.ctx.model });
+				await h.emitEvent("session_shutdown");
+				assert.equal(h.widgetCalls.filter((w) => w.key === "gemini-web-actions").at(-1)?.lines, undefined);
+			} finally {
+				await h.cleanup();
+			}
+		},
+	);
 });

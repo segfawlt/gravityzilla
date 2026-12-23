@@ -2,27 +2,35 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	decodePrintableKey,
+	HStack,
 	isKeyRelease,
 	Markdown,
 	matchesKey,
 	type OverlayHandle,
+	ScrollView,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	truncateToWidth,
+	VStack,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { locateDetailsHeaderRanges, transformDetailsMarkdown } from "../_shared/details-parser.ts";
 import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import { getLayoutNodeSymbol, readLayoutNode } from "../_shared/pi-tui-adapter.ts";
 import {
 	deleteWordBackward,
 	deleteWordForward,
 	findWordBoundaryLeft,
 	findWordBoundaryRight,
 } from "../_shared/word-edit.ts";
+import type { BtwToolStep } from "./backend.ts";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const MAX_HISTORY_ENTRIES = 50;
+const BRACKETED_PASTE_START = "\x1b[200~";
+const BRACKETED_PASTE_END = "\x1b[201~";
 
 function isHighSurrogate(code: number): boolean {
 	return code >= 0xd800 && code <= 0xdbff;
@@ -32,13 +40,54 @@ function isLowSurrogate(code: number): boolean {
 	return code >= 0xdc00 && code <= 0xdfff;
 }
 
-function isPrintableText(data: string): boolean {
+function stripDisallowedControls(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code === 0x0a) {
+			out += "\n";
+		} else if (code === 0x09) {
+			out += "  ";
+		} else if (code >= 0x20 && code !== 0x7f) {
+			out += text[i];
+		}
+	}
+	return out;
+}
+
+function isPrintableText(data: string, allowNewline = false): boolean {
 	if (!data) return false;
 	for (let i = 0; i < data.length; i++) {
 		const code = data.charCodeAt(i);
+		if (allowNewline && code === 0x0a) continue;
 		if (code < 0x20 || code === 0x7f) return false;
 	}
 	return true;
+}
+
+/**
+ * Extract insertable text from raw input, supporting bracketed multiline pastes
+ * while rejecting bare control sequences so Ctrl shortcuts never insert garbage.
+ */
+export function extractInsertableText(data: string): string | undefined {
+	if (!data) return undefined;
+	if (data.includes(BRACKETED_PASTE_START) || data.includes(BRACKETED_PASTE_END)) {
+		const cleaned = stripDisallowedControls(
+			data
+				.replaceAll(BRACKETED_PASTE_START, "")
+				.replaceAll(BRACKETED_PASTE_END, "")
+				.replaceAll("\r\n", "\n")
+				.replaceAll("\r", "\n"),
+		);
+		return cleaned || undefined;
+	}
+	const decoded = decodePrintableKey(data);
+	if (decoded) return decoded;
+	if (data.length > 1 && (data.includes("\n") || data.includes("\r"))) {
+		const normalized = data.replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "  ");
+		return isPrintableText(normalized, true) ? normalized : undefined;
+	}
+	return isPrintableText(data, false) ? data : undefined;
 }
 
 export function clampCursorToCodePointBoundary(str: string, cursor: number): number {
@@ -67,6 +116,27 @@ export function nextCodePointOffset(str: string, cursor: number): number {
 		return pos + 2;
 	}
 	return pos + 1;
+}
+
+function moveCursorVertical(input: string, cursor: number, delta: -1 | 1): number {
+	const pos = clampCursorToCodePointBoundary(input, cursor);
+	const lineStart = input.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+	const col = pos - (pos > 0 && input[pos - 1] === "\n" ? pos : lineStart);
+	const effectiveLineStart = pos > 0 && input[pos - 1] === "\n" ? pos : lineStart;
+
+	if (delta === -1) {
+		if (effectiveLineStart === 0) return 0;
+		const prevLineEnd = effectiveLineStart - 1;
+		const prevLineStart = prevLineEnd > 0 ? input.lastIndexOf("\n", prevLineEnd - 1) + 1 : 0;
+		return clampCursorToCodePointBoundary(input, Math.min(prevLineEnd, prevLineStart + col));
+	}
+
+	const lineEnd = input.indexOf("\n", pos);
+	if (lineEnd < 0) return input.length;
+	const nextLineStart = lineEnd + 1;
+	const nextLineEndIdx = input.indexOf("\n", nextLineStart);
+	const nextLineEnd = nextLineEndIdx < 0 ? input.length : nextLineEndIdx;
+	return clampCursorToCodePointBoundary(input, Math.min(nextLineEnd, nextLineStart + col));
 }
 
 export function editInputAtCursor(
@@ -116,7 +186,7 @@ interface InputCell {
 }
 
 /**
- * Wrap single-line input text cleanly across multiple visual lines of at most `maxWidth` columns,
+ * Wrap single- or multi-line input text cleanly across visual lines of at most `maxWidth` columns,
  * highlighting the cursor cell when focused and sliding a `maxLines` viewport window around it.
  */
 export function wrapBtwInput(
@@ -124,37 +194,10 @@ export function wrapBtwInput(
 	cursor: number,
 	maxWidth: number,
 	isFocused: boolean,
-	maxLines = 4,
+	maxLines = 6,
 ): string[] {
 	const safeW = Math.max(4, Math.floor(maxWidth));
 	const clampedCursor = clampCursorToCodePointBoundary(input, cursor);
-	const cells: InputCell[] = [];
-
-	for (const seg of graphemeSegmenter.segment(input)) {
-		const start = seg.index;
-		const end = start + seg.segment.length;
-		const isCursorCell = isFocused && clampedCursor >= start && clampedCursor < end;
-		const raw = seg.segment;
-		const width = Math.max(0, visibleWidth(raw));
-		cells.push({
-			text: isCursorCell ? `\x1b[7m${raw}\x1b[27m` : raw,
-			width,
-			isSpace: /^\s+$/.test(raw),
-			isCursor: isCursorCell,
-		});
-	}
-
-	if (isFocused && clampedCursor === input.length) {
-		cells.push({
-			text: "\x1b[7m \x1b[27m",
-			width: 1,
-			isSpace: false,
-			isCursor: true,
-		});
-	}
-
-	if (cells.length === 0) return [""];
-
 	const lines: string[] = [];
 	let curCells: InputCell[] = [];
 	let curW = 0;
@@ -168,7 +211,35 @@ export function wrapBtwInput(
 		lines.push(chunk.map((c) => c.text).join(""));
 	};
 
-	for (const cell of cells) {
+	for (const seg of graphemeSegmenter.segment(input)) {
+		const start = seg.index;
+		const end = start + seg.segment.length;
+		const raw = seg.segment;
+
+		if (raw === "\n") {
+			if (isFocused && clampedCursor === start) {
+				curCells.push({
+					text: "\x1b[7m \x1b[27m",
+					width: 1,
+					isSpace: false,
+					isCursor: true,
+				});
+			}
+			flushLine(curCells);
+			curCells = [];
+			curW = 0;
+			continue;
+		}
+
+		const isCursorCell = isFocused && clampedCursor >= start && clampedCursor < end;
+		const width = Math.max(0, visibleWidth(raw));
+		const cell: InputCell = {
+			text: isCursorCell ? `\x1b[7m${raw}\x1b[27m` : raw,
+			width,
+			isSpace: /^\s+$/.test(raw),
+			isCursor: isCursorCell,
+		};
+
 		if (curW + cell.width > safeW && curCells.length > 0) {
 			// Prefer breaking right after the last space on the current line unless current cell is space
 			let breakAt = -1;
@@ -195,7 +266,17 @@ export function wrapBtwInput(
 		curCells.push(cell);
 		curW += cell.width;
 	}
-	if (curCells.length > 0) {
+
+	if (isFocused && clampedCursor === input.length) {
+		curCells.push({
+			text: "\x1b[7m \x1b[27m",
+			width: 1,
+			isSpace: false,
+			isCursor: true,
+		});
+	}
+
+	if (curCells.length > 0 || lines.length === 0) {
 		flushLine(curCells);
 	}
 
@@ -204,9 +285,20 @@ export function wrapBtwInput(
 	return lines.slice(start, start + maxLines);
 }
 
+export type BtwTurnBlock = { type: "text"; stepIndex: number; text: string } | { type: "tool"; step: BtwToolStep };
+
 export interface BtwMessage {
 	role: "user" | "assistant" | "error";
 	text: string;
+	blocks?: BtwTurnBlock[];
+}
+
+export interface BtwModelOverride {
+	provider: string;
+	id: string;
+	name?: string;
+	reasoning?: boolean;
+	thinkingLevelMap?: Record<string, string | null | undefined>;
 }
 
 export interface BtwThreadState {
@@ -218,14 +310,22 @@ export interface BtwThreadState {
 	cursor: number;
 	scrollOffset: number;
 	follow: boolean;
+	history: string[];
+	historyIndex: number;
+	savedDraft: string;
+	queuedPrompts: string[];
+	modelOverride?: BtwModelOverride | null;
+	effortOverride?: string | null;
 }
 
 export interface BtwSidebarState {
 	open: boolean;
 	focused: boolean;
+	fullscreen?: boolean;
 	threads: BtwThreadState[];
 	activeThreadIndex: number;
 	modelLabel: string;
+	resolveThreadModelLabel?: (thread: BtwThreadState) => string;
 }
 
 export function createBtwThread(id: number): BtwThreadState {
@@ -238,6 +338,12 @@ export function createBtwThread(id: number): BtwThreadState {
 		cursor: 0,
 		scrollOffset: 0,
 		follow: true,
+		history: [],
+		historyIndex: -1,
+		savedDraft: "",
+		queuedPrompts: [],
+		modelOverride: null,
+		effortOverride: null,
 	};
 }
 
@@ -264,23 +370,37 @@ export interface BtwSidebarCallbacks {
 	onClose: () => void;
 	onClear: () => void;
 	onAbort: () => void;
+	onFocus?: () => void;
+	onToggleFullscreen?: () => void;
+	onPickModel?: () => void;
+	onPromoteThread?: () => void;
+	onCopyText?: (text: string) => void;
 	onNewThread?: () => void;
 	onSelectThread?: (index: number) => void;
 	onCycleThread?: (delta: 1 | -1) => void;
 	onCloseThread?: (index?: number) => void;
 }
 
-type TabHitAction = { type: "select"; index: number } | { type: "new" } | { type: "close" };
+type TabHitAction =
+	| { type: "select"; index: number }
+	| { type: "zoom" }
+	| { type: "promote" }
+	| { type: "new" }
+	| { type: "close" };
 
-interface TabHitTarget {
+interface ColHitTarget {
 	startCol: number;
 	endCol: number;
+}
+
+interface TabHitTarget extends ColHitTarget {
 	action: TabHitAction;
 }
 
 interface SelectableTui extends TUI {
 	hasActiveSelection?: () => boolean;
 	copyActiveSelectionToClipboard?: () => Promise<boolean>;
+	copyTextToClipboard?: (text: string) => Promise<boolean>;
 }
 
 const LEFT_GUTTER_COLS = 2; // "│ " prefix added by paintLine
@@ -293,13 +413,19 @@ export class BtwSidebarComponent implements Component {
 	#callbacks: BtwSidebarCallbacks;
 	#fullHeight: boolean;
 	#getRows?: () => number;
+	#fullscreenKey: string;
 	#expandedDetails = new Map<string, boolean>();
-	#detailsHeaderRows = new Map<number, { key: string; defaultOpen: boolean; msg: BtwMessage }>();
-	#mdCache = new WeakMap<BtwMessage, { themeSig: string; text: string; md: Markdown }>();
+	#detailsHeaderRows = new Map<number, { key: string; defaultOpen: boolean; cacheKey: object }>();
+	#mdCache = new WeakMap<object, { themeSig: string; text: string; md: Markdown }>();
 	#tabHitTargets: TabHitTarget[] = [];
-	#tabRowIndex = 1;
-	#lastTopRowsCount = 4;
+	#tabRowIndex = 0;
+	#lastTopRowsCount = 3;
 	#lastBodyBudget = 0;
+	#scrollView: ScrollView;
+	#layoutRoot: VStack;
+	#scrollThreadId: number | null = null;
+	#pendingScrollSync = false;
+	#inLayoutTree = false;
 
 	constructor(
 		state: BtwSidebarState,
@@ -307,7 +433,7 @@ export class BtwSidebarComponent implements Component {
 		getTheme: () => Theme | undefined,
 		getHandle: () => OverlayHandle | null,
 		callbacks: BtwSidebarCallbacks,
-		opts?: { fullHeight?: boolean; getRows?: () => number },
+		opts?: { fullHeight?: boolean; getRows?: () => number; fullscreenKey?: string },
 	) {
 		this.#state = state;
 		this.#tui = tui as SelectableTui;
@@ -316,6 +442,89 @@ export class BtwSidebarComponent implements Component {
 		this.#callbacks = callbacks;
 		this.#fullHeight = Boolean(opts?.fullHeight);
 		this.#getRows = opts?.getRows;
+		this.#fullscreenKey = opts?.fullscreenKey?.trim() || "alt+f";
+
+		const transcriptLeaf: Component = {
+			render: (width: number) => this.#renderTranscriptLeaf(width),
+			invalidate: () => {},
+			handleMouse: (event: TuiMouseEvent) => this.#handleTranscriptMouse(event),
+		};
+
+		this.#scrollView = new ScrollView(transcriptLeaf, {
+			follow: "end",
+			primary: false,
+			overscroll: "contain",
+			scrollbar: "auto",
+		});
+
+		const leftBorderComp: Component = {
+			render: () => {
+				const pt = createPanelTheme(this.#getTheme());
+				const borderRole = this.#borderRole();
+				const borderLine = `${pt.fg(borderRole, "│")} \x1b[0m`;
+				const count = Math.max(24, (this.#tui?.terminal?.rows ?? 40) + 4);
+				return Array.from({ length: count }, () => borderLine);
+			},
+			invalidate: () => {},
+		};
+
+		const topHeaderComp: Component = {
+			render: (width: number) => {
+				const active = this.#activeThread();
+				const pt = createPanelTheme(this.#getTheme());
+				const innerW = Math.max(4, width - 3);
+				const borderRole = this.#borderRole();
+				return this.#buildTopRows(active, innerW, pt).map((line) => paintLine(line, width, pt, borderRole));
+			},
+			invalidate: () => {},
+			handleMouse: (event: TuiMouseEvent) => this.#handleHeaderMouse(event),
+		};
+
+		const bottomInputComp: Component = {
+			render: (width: number) => {
+				const active = this.#activeThread();
+				const pt = createPanelTheme(this.#getTheme());
+				const innerW = Math.max(4, width - 3);
+				const isFocused = this.#isFocused();
+				const borderRole = isFocused ? "focusBorder" : "border";
+				return this.#buildBottomRows(active, innerW, pt, isFocused).map((line) =>
+					paintLine(line, width, pt, borderRole),
+				);
+			},
+			invalidate: () => {},
+			handleMouse: (event: TuiMouseEvent) => {
+				if (event.type === "wheel" && event.wheelDelta) {
+					this.#scrollBy(event.wheelDelta);
+					return { handled: true, render: true };
+				}
+				if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+					this.#callbacks.onFocus?.();
+					return { handled: true, render: true };
+				}
+				return undefined;
+			},
+		};
+
+		const bodyHStack = new HStack([
+			{ component: leftBorderComp, basis: 2, grow: 0, shrink: 0 },
+			{ component: this.#scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+		]);
+
+		this.#layoutRoot = new VStack([
+			{ component: topHeaderComp, basis: "auto", grow: 0, shrink: 0 },
+			{ component: bodyHStack, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+			{ component: bottomInputComp, basis: "auto", grow: 0, shrink: 0 },
+		]);
+
+		Object.defineProperty(this, getLayoutNodeSymbol(), {
+			enumerable: false,
+			configurable: true,
+			value: () => {
+				if (!this.#fullHeight) return undefined;
+				this.#inLayoutTree = true;
+				return readLayoutNode(this.#layoutRoot);
+			},
+		});
 	}
 
 	get expandedDetailsCount(): number {
@@ -324,6 +533,172 @@ export class BtwSidebarComponent implements Component {
 
 	getCachedMarkdown(msg: BtwMessage): Markdown | undefined {
 		return this.#mdCache.get(msg)?.md;
+	}
+
+	/** Persist outgoing ScrollView position before switching the active thread index. */
+	syncThreadScrollBeforeSwitch(): void {
+		if (this.#scrollThreadId === null) return;
+		const prev = this.#state.threads.find((t) => t.id === this.#scrollThreadId);
+		if (prev) {
+			prev.scrollOffset = this.#scrollView.scrollTop;
+			prev.follow = this.#scrollView.isFollowingEnd;
+		}
+		this.#pendingScrollSync = true;
+	}
+
+	/** Force ScrollView to the bottom unconditionally (e.g. on submit or clear). */
+	scrollToEnd(): void {
+		const active = this.#activeThread();
+		active.follow = true;
+		if (this.#fullHeight) {
+			this.#scrollView.scrollToEnd();
+			active.scrollOffset = this.#scrollView.scrollTop;
+		} else {
+			active.scrollOffset = 0;
+		}
+	}
+
+	/** Reset cached ScrollView thread tracking when threads are reset or recreated. */
+	resetScrollState(): void {
+		this.#scrollThreadId = null;
+		this.#pendingScrollSync = true;
+		if (this.#fullHeight) {
+			this.#scrollView.scrollToEnd();
+		}
+	}
+
+	/** Request that the ScrollView snap to the end only if it is currently following the end. */
+	scrollToEndIfFollowing(threadId?: number): void {
+		const active = this.#activeThread();
+		if (threadId !== undefined && active.id !== threadId) return;
+		if (this.#fullHeight) {
+			if (this.#scrollView.isFollowingEnd) {
+				this.#scrollView.scrollToEnd();
+				active.scrollOffset = this.#scrollView.scrollTop;
+				active.follow = true;
+			} else {
+				active.follow = false;
+				active.scrollOffset = this.#scrollView.scrollTop;
+			}
+			return;
+		}
+		if (active.follow) {
+			active.scrollOffset = Math.max(0, active.scrollOffset);
+		}
+	}
+
+	#isFocused(): boolean {
+		return Boolean(this.#getHandle()?.isFocused() ?? this.#state.focused);
+	}
+
+	#borderRole(): PanelColorRole {
+		return this.#isFocused() ? "focusBorder" : "border";
+	}
+
+	#scrollBy(delta: number): void {
+		const active = this.#activeThread();
+		if (this.#fullHeight) {
+			this.#scrollView.scrollBy(delta);
+			active.scrollOffset = this.#scrollView.scrollTop;
+			active.follow = this.#scrollView.isFollowingEnd;
+			return;
+		}
+		if (delta < 0) active.follow = false;
+		active.scrollOffset = Math.max(0, active.scrollOffset + delta);
+	}
+
+	#renderTranscriptLeaf(width: number): string[] {
+		this.#pruneExpandedDetails();
+		const active = this.#activeThread();
+		const pt = createPanelTheme(this.#getTheme());
+		const innerW = Math.max(4, width - 1);
+
+		if (this.#scrollThreadId !== active.id || this.#pendingScrollSync) {
+			this.#scrollThreadId = active.id;
+			this.#pendingScrollSync = false;
+			if (active.follow) {
+				this.#scrollView.scrollToEnd();
+			} else {
+				const targetOffset = Math.max(0, active.scrollOffset);
+				this.#scrollView.scrollTo(targetOffset, { disableFollow: true });
+				if (targetOffset > 0 && this.#scrollView.scrollTop !== targetOffset) {
+					const expectedId = active.id;
+					queueMicrotask(() => {
+						if (this.#scrollThreadId !== expectedId) return;
+						if (this.#scrollView.scrollTop !== targetOffset) {
+							this.#scrollView.scrollTo(targetOffset, { disableFollow: true });
+							this.#tui.requestRender?.();
+						}
+					});
+				}
+			}
+		}
+
+		const rawLines = this.#buildTranscriptLines(active, innerW, pt);
+		return rawLines.map((line) => {
+			if (!line) return "";
+			const safe = truncateToWidth(line, innerW, "…").replaceAll("\x1b[0m", `${SAFE_RESET}\x1b[49m`);
+			return safe;
+		});
+	}
+
+	#handleTranscriptMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		// Leave press/drag/release/wheel/multi-click unhandled so TuiAltScreen's native ScrollView
+		// selection (pane-bounded drag, word/line selection, auto-scroll) and wheel routing work.
+		if (event.type !== "click" || event.button !== "left" || (event.clickCount ?? 1) !== 1) {
+			return undefined;
+		}
+		const hit = this.#detailsHeaderRows.get(event.y);
+		if (hit) {
+			const cur = this.#expandedDetails.get(hit.key) ?? hit.defaultOpen;
+			this.#expandedDetails.set(hit.key, !cur);
+			this.#mdCache.delete(hit.cacheKey);
+			this.#callbacks.onFocus?.();
+			return { handled: true, render: true };
+		}
+		return undefined;
+	}
+
+	#handleHeaderMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "wheel" && event.wheelDelta) {
+			this.#scrollBy(event.wheelDelta);
+			return { handled: true, render: true };
+		}
+		if (event.type !== "click" || event.button !== "left" || (event.clickCount ?? 1) !== 1) {
+			return undefined;
+		}
+		if (event.y === this.#tabRowIndex) {
+			for (const target of this.#tabHitTargets) {
+				if (event.x >= target.startCol && event.x < target.endCol) {
+					this.#dispatchTabAction(target.action);
+					this.#callbacks.onFocus?.();
+					return { handled: true, render: true };
+				}
+			}
+			this.#callbacks.onFocus?.();
+			return { handled: true };
+		}
+		if (event.y === 1) {
+			this.#callbacks.onFocus?.();
+			this.#callbacks.onPickModel?.();
+			return { handled: true, render: true };
+		}
+		this.#callbacks.onFocus?.();
+		return { handled: true };
+	}
+
+	#dispatchTabAction(action: TabHitAction): void {
+		if (action.type === "select") {
+			this.#callbacks.onSelectThread?.(action.index);
+		} else if (action.type === "zoom") {
+			this.#callbacks.onToggleFullscreen?.();
+		} else if (action.type === "promote") {
+			this.#callbacks.onPromoteThread?.();
+		} else if (action.type === "new") {
+			this.#callbacks.onNewThread?.();
+		} else if (action.type === "close") {
+			this.#callbacks.onCloseThread?.();
+		}
 	}
 
 	#pruneExpandedDetails(): void {
@@ -358,10 +733,11 @@ export class BtwSidebarComponent implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.#inLayoutTree) {
+			return undefined;
+		}
 		if (event.type === "wheel" && event.wheelDelta) {
-			const active = this.#activeThread();
-			active.follow = false;
-			active.scrollOffset = Math.max(0, active.scrollOffset + event.wheelDelta);
+			this.#scrollBy(event.wheelDelta);
 			return { handled: true, render: true };
 		}
 
@@ -379,17 +755,17 @@ export class BtwSidebarComponent implements Component {
 		if (event.y === this.#tabRowIndex) {
 			for (const target of this.#tabHitTargets) {
 				if (event.x >= target.startCol && event.x < target.endCol) {
-					if (target.action.type === "select") {
-						this.#callbacks.onSelectThread?.(target.action.index);
-					} else if (target.action.type === "new") {
-						this.#callbacks.onNewThread?.();
-					} else if (target.action.type === "close") {
-						this.#callbacks.onCloseThread?.();
-					}
+					this.#dispatchTabAction(target.action);
 					return { handled: true, focus: true, render: true };
 				}
 			}
 			return { handled: true, focus: true };
+		}
+
+		if (event.y === 1) {
+			this.#callbacks.onFocus?.();
+			this.#callbacks.onPickModel?.();
+			return { handled: true, render: true };
 		}
 
 		const bodyTop = this.#lastTopRowsCount;
@@ -400,7 +776,7 @@ export class BtwSidebarComponent implements Component {
 			if (hit) {
 				const cur = this.#expandedDetails.get(hit.key) ?? hit.defaultOpen;
 				this.#expandedDetails.set(hit.key, !cur);
-				this.#mdCache.delete(hit.msg);
+				this.#mdCache.delete(hit.cacheKey);
 				return { handled: true, focus: true, render: true };
 			}
 		}
@@ -412,10 +788,21 @@ export class BtwSidebarComponent implements Component {
 		if (isKeyRelease(data)) return;
 
 		const active = this.#activeThread();
+		active.history ??= [];
+		active.historyIndex ??= -1;
+		active.savedDraft ??= "";
+		active.queuedPrompts ??= [];
+
+		if (matchesKey(data, this.#fullscreenKey as Parameters<typeof matchesKey>[1])) {
+			this.#callbacks.onToggleFullscreen?.();
+			return;
+		}
 
 		if (matchesKey(data, "escape")) {
 			if (active.busy) {
 				this.#callbacks.onAbort();
+			} else if (this.#state.fullscreen) {
+				this.#callbacks.onToggleFullscreen?.();
 			} else {
 				this.#callbacks.onClose();
 			}
@@ -430,8 +817,40 @@ export class BtwSidebarComponent implements Component {
 			if (!active.busy && active.input.length > 0) {
 				active.input = "";
 				active.cursor = 0;
+				active.historyIndex = -1;
+				active.savedDraft = "";
 				this.#tui.requestRender();
 			}
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+x")) {
+			if (this.#tui.hasActiveSelection?.()) {
+				void this.#tui.copyActiveSelectionToClipboard?.();
+				return;
+			}
+			for (let i = active.messages.length - 1; i >= 0; i--) {
+				const msg = active.messages[i];
+				if (msg?.role === "assistant" && msg.text.trim()) {
+					const text = msg.text.trim();
+					if (this.#callbacks.onCopyText) {
+						this.#callbacks.onCopyText(text);
+					} else {
+						void this.#tui.copyTextToClipboard?.(text);
+					}
+					return;
+				}
+			}
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+p")) {
+			this.#callbacks.onPickModel?.();
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+s")) {
+			this.#callbacks.onPromoteThread?.();
 			return;
 		}
 
@@ -460,39 +879,104 @@ export class BtwSidebarComponent implements Component {
 			return;
 		}
 
+		if (matchesKey(data, "shift+enter") || matchesKey(data, "ctrl+j")) {
+			const next = editInputAtCursor(active.input, active.cursor, { type: "insert", text: "\n" });
+			active.input = next.input;
+			active.cursor = next.cursor;
+			this.#tui.requestRender();
+			return;
+		}
+
 		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
 			const trimmed = active.input.trim();
-			if (!trimmed || active.busy) return;
+			if (!trimmed) return;
+			if (active.history.at(-1) !== trimmed) {
+				active.history.push(trimmed);
+				if (active.history.length > MAX_HISTORY_ENTRIES) {
+					active.history.splice(0, active.history.length - MAX_HISTORY_ENTRIES);
+				}
+			}
+			active.historyIndex = -1;
+			active.savedDraft = "";
 			active.input = "";
 			active.cursor = 0;
 			active.follow = true;
+			if (this.#fullHeight) {
+				this.#scrollView.scrollToEnd();
+			}
 			this.#callbacks.onSubmit(trimmed);
 			return;
 		}
 
 		if (matchesKey(data, "pageUp") || matchesKey(data, "ctrl+u")) {
-			active.follow = false;
-			active.scrollOffset = Math.max(0, active.scrollOffset - 6);
+			this.#scrollBy(-6);
 			this.#tui.requestRender();
 			return;
 		}
 
 		if (matchesKey(data, "pageDown") || matchesKey(data, "ctrl+d")) {
-			active.scrollOffset += 6;
+			this.#scrollBy(6);
 			this.#tui.requestRender();
 			return;
 		}
 
-		if (matchesKey(data, "up") && active.input.length === 0) {
-			active.follow = false;
-			active.scrollOffset = Math.max(0, active.scrollOffset - 1);
-			this.#tui.requestRender();
+		if (matchesKey(data, "up")) {
+			const onFirstLine = !active.input.slice(0, active.cursor).includes("\n");
+			if (active.history.length > 0 && (active.historyIndex >= 0 || onFirstLine)) {
+				if (active.historyIndex < 0) {
+					active.savedDraft = active.input;
+					active.historyIndex = active.history.length - 1;
+				} else {
+					active.historyIndex = Math.max(0, active.historyIndex - 1);
+				}
+				const entry = active.history[active.historyIndex] ?? "";
+				active.input = entry;
+				active.cursor = entry.length;
+				this.#tui.requestRender();
+				return;
+			}
+			if (active.input.includes("\n")) {
+				const nextCursor = moveCursorVertical(active.input, active.cursor, -1);
+				if (nextCursor !== active.cursor) {
+					active.cursor = nextCursor;
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (active.input.length === 0) {
+				this.#scrollBy(-1);
+				this.#tui.requestRender();
+			}
 			return;
 		}
 
-		if (matchesKey(data, "down") && active.input.length === 0) {
-			active.scrollOffset += 1;
-			this.#tui.requestRender();
+		if (matchesKey(data, "down")) {
+			const onLastLine = !active.input.slice(active.cursor).includes("\n");
+			if (active.historyIndex >= 0 && onLastLine) {
+				if (active.historyIndex >= active.history.length - 1) {
+					active.historyIndex = -1;
+					active.input = active.savedDraft;
+					active.savedDraft = "";
+				} else {
+					active.historyIndex += 1;
+					active.input = active.history[active.historyIndex] ?? "";
+				}
+				active.cursor = active.input.length;
+				this.#tui.requestRender();
+				return;
+			}
+			if (active.input.includes("\n")) {
+				const nextCursor = moveCursorVertical(active.input, active.cursor, 1);
+				if (nextCursor !== active.cursor) {
+					active.cursor = nextCursor;
+					this.#tui.requestRender();
+				}
+				return;
+			}
+			if (active.input.length === 0) {
+				this.#scrollBy(1);
+				this.#tui.requestRender();
+			}
 			return;
 		}
 
@@ -584,9 +1068,9 @@ export class BtwSidebarComponent implements Component {
 			return;
 		}
 
-		const printable = decodePrintableKey(data) ?? (isPrintableText(data) ? data : undefined);
-		if (printable) {
-			const next = editInputAtCursor(active.input, active.cursor, { type: "insert", text: printable });
+		const insertable = extractInsertableText(data);
+		if (insertable) {
+			const next = editInputAtCursor(active.input, active.cursor, { type: "insert", text: insertable });
 			active.input = next.input;
 			active.cursor = next.cursor;
 			this.#tui.requestRender();
@@ -597,14 +1081,14 @@ export class BtwSidebarComponent implements Component {
 		return `${threadId}:${blockKey}`;
 	}
 
-	#getMarkdownComponent(threadId: number, msg: BtwMessage, pt: PanelTheme): Markdown {
-		const cached = this.#mdCache.get(msg);
-		if (cached && cached.themeSig === pt.signature && cached.text === msg.text) {
+	#getMarkdownComponent(threadId: number, cacheKey: object, rawText: string, pt: PanelTheme): Markdown {
+		const cached = this.#mdCache.get(cacheKey);
+		if (cached && cached.themeSig === pt.signature && cached.text === rawText) {
 			return cached.md;
 		}
 		const mdTheme = pt.buildMarkdownTheme();
 		const md = new Markdown(
-			msg.text.trim(),
+			rawText.trim(),
 			0,
 			0,
 			mdTheme,
@@ -618,18 +1102,33 @@ export class BtwSidebarComponent implements Component {
 					}).markdown,
 			},
 		);
-		this.#mdCache.set(msg, { themeSig: pt.signature, text: msg.text, md });
+		this.#mdCache.set(cacheKey, { themeSig: pt.signature, text: rawText, md });
 		return md;
 	}
 
-	#buildTabLine(innerW: number, pt: PanelTheme): string {
+	#buildTabLine(active: BtwThreadState, innerW: number, pt: PanelTheme): string {
 		this.#tabHitTargets = [];
 		const threads = this.#state.threads;
 		const activeIdx = this.#state.activeThreadIndex;
 
+		const zoomLabel = innerW >= 22 ? (this.#state.fullscreen ? "[100%]" : "[⤢]") : "";
+		const promoteLabel = innerW >= 26 ? "[↗]" : "";
 		const newLabel = "[+]";
 		const closeLabel = "[×]";
-		const controlsPlain = `${newLabel} ${closeLabel}`;
+		const rightItems: Array<{ label: string; role: PanelColorRole; action: TabHitAction }> = [];
+		if (zoomLabel) {
+			rightItems.push({
+				label: zoomLabel,
+				role: this.#state.fullscreen ? "active" : "faint",
+				action: { type: "zoom" },
+			});
+		}
+		if (promoteLabel) {
+			rightItems.push({ label: promoteLabel, role: "muted", action: { type: "promote" } });
+		}
+		rightItems.push({ label: newLabel, role: "muted", action: { type: "new" } });
+		rightItems.push({ label: closeLabel, role: "faint", action: { type: "close" } });
+		const controlsPlain = rightItems.map((item) => item.label).join(" ");
 		const controlsWidth = visibleWidth(controlsPlain);
 		const maxTabsWidth = Math.max(4, innerW - controlsWidth - 1);
 
@@ -701,24 +1200,127 @@ export class BtwSidebarComponent implements Component {
 
 		const leftStr = parts.join(" ");
 		const leftW = visibleWidth(leftStr);
-		const gap = Math.max(1, innerW - leftW - controlsWidth);
-		const controlsStartCol = LEFT_GUTTER_COLS + leftW + gap;
+		const qCount = active.queuedPrompts?.length ?? 0;
+		const busyRaw = active.busy ? (qCount > 0 ? `thinking… (+${qCount})` : "thinking…") : "";
+		const busyW = busyRaw ? visibleWidth(busyRaw) : 0;
+		const showBusy = Boolean(busyRaw && innerW - leftW - controlsWidth >= busyW + 2);
+		const busyReserve = showBusy ? busyW + 1 : 0;
+		const gap = Math.max(1, innerW - leftW - busyReserve - controlsWidth);
+		let controlCol = LEFT_GUTTER_COLS + leftW + gap + busyReserve;
+		const rightParts: string[] = [];
 
-		const newW = visibleWidth(newLabel);
-		const closeW = visibleWidth(closeLabel);
-		this.#tabHitTargets.push({
-			startCol: controlsStartCol,
-			endCol: controlsStartCol + newW,
-			action: { type: "new" },
-		});
-		this.#tabHitTargets.push({
-			startCol: controlsStartCol + newW + 1,
-			endCol: controlsStartCol + newW + 1 + closeW,
-			action: { type: "close" },
-		});
+		for (const item of rightItems) {
+			const itemW = visibleWidth(item.label);
+			this.#tabHitTargets.push({
+				startCol: controlCol,
+				endCol: controlCol + itemW,
+				action: item.action,
+			});
+			rightParts.push(pt.fg(item.role, item.label));
+			controlCol += itemW + 1;
+		}
 
-		const rightStr = `${pt.fg("muted", newLabel)} ${pt.fg("faint", closeLabel)}`;
-		return `${leftStr}${" ".repeat(gap)}${rightStr}`;
+		const middle = showBusy ? `${pt.fg("active", busyRaw)} ` : "";
+		return `${leftStr}${" ".repeat(gap)}${middle}${rightParts.join(" ")}`;
+	}
+
+	#buildTopRows(active: BtwThreadState, innerW: number, pt: PanelTheme): string[] {
+		const rule = pt.fg("border", "─".repeat(innerW));
+		const tabLine = this.#buildTabLine(active, innerW, pt);
+		const effectiveModelLabel = this.#state.resolveThreadModelLabel?.(active) ?? this.#state.modelLabel;
+		const modelLine = effectiveModelLabel ? pt.fg("faint", effectiveModelLabel) : pt.fg("faint", "agy default");
+
+		this.#tabRowIndex = 0;
+		return [tabLine, modelLine, rule];
+	}
+
+	#buildBottomRows(active: BtwThreadState, innerW: number, pt: PanelTheme, isFocused: boolean): string[] {
+		const rule = pt.fg("border", "─".repeat(innerW));
+		const qCount = active.queuedPrompts?.length ?? 0;
+		const inputPrompt = pt.fg(isFocused ? "active" : "muted", "› ");
+		const cursorChar = isFocused ? "\x1b[7m \x1b[27m" : "";
+		const inputLines: string[] = [];
+		const maxInputLines = this.#state.fullscreen ? 10 : 6;
+
+		if (active.input.length === 0) {
+			const placeholder = active.busy
+				? qCount > 0
+					? `queue next (${qCount} queued)…`
+					: "type to queue next…"
+				: "ask /btw question…";
+			inputLines.push(`${inputPrompt}${cursorChar}${pt.fg("faint", placeholder)}`);
+		} else {
+			const wrappedInput = wrapBtwInput(
+				active.input,
+				active.cursor,
+				Math.max(6, innerW - 2),
+				isFocused,
+				maxInputLines,
+			);
+			wrappedInput.forEach((line, idx) => {
+				const lead = idx === 0 ? inputPrompt : "  ";
+				inputLines.push(`${lead}${pt.fg("text", line)}`);
+			});
+		}
+
+		return [rule, ...inputLines];
+	}
+
+	#renderToolStepLines(step: BtwToolStep, innerW: number, pt: PanelTheme): string[] {
+		const isActive = step.state === "ACTIVE";
+		const marker = step.isError ? pt.fg("error", "×") : pt.fg(isActive ? "active" : "muted", "·");
+		const spaceIdx = step.summary.indexOf(" ");
+		const verb = spaceIdx > 0 ? step.summary.slice(0, spaceIdx) : step.summary;
+		const target = spaceIdx > 0 ? step.summary.slice(spaceIdx + 1) : "";
+		const durationSuffix =
+			!isActive && !step.isError && step.durationSeconds !== undefined && step.durationSeconds >= 1
+				? ` ${pt.fg("faint", `${step.durationSeconds.toFixed(1)}s`)}`
+				: "";
+		const tail = isActive
+			? ` ${pt.fg("faint", "…")}`
+			: step.isError
+				? ` ${pt.fg("error", "failed")}`
+				: durationSuffix;
+		const body = step.isError
+			? pt.fg("error", step.summary)
+			: target
+				? `${pt.fg(isActive ? "active" : "muted", verb)} ${pt.fg(isActive ? "text" : "muted", target)}`
+				: pt.fg(isActive ? "active" : "muted", verb);
+		const wrapped = wrapTextWithAnsi(`${body}${tail}`, Math.max(8, innerW - 2));
+		const lines = wrapped.map((chunk, idx) => `${idx === 0 ? `${marker} ` : "  "}${chunk}`);
+		if (step.isError && step.detail) {
+			for (const chunk of wrapTextWithAnsi(step.detail, Math.max(8, innerW - 2))) {
+				lines.push(`  ${pt.fg("error", chunk)}`);
+			}
+		}
+		return lines;
+	}
+
+	#renderMarkdownSegment(
+		threadId: number,
+		cacheKey: object,
+		rawText: string,
+		innerW: number,
+		pt: PanelTheme,
+		out: string[],
+	): void {
+		const md = this.#getMarkdownComponent(threadId, cacheKey, rawText, pt);
+		const mdLines = md.render(innerW);
+		const startRow = out.length;
+		const headerRanges = locateDetailsHeaderRanges(mdLines, rawText);
+		for (const range of headerRanges) {
+			const scopedKey = this.#detailsKey(threadId, range.block.key);
+			for (let lineIdx = range.startLine; lineIdx <= range.endLine; lineIdx++) {
+				this.#detailsHeaderRows.set(startRow + lineIdx, {
+					key: scopedKey,
+					defaultOpen: range.block.defaultOpen,
+					cacheKey,
+				});
+			}
+		}
+		for (const line of mdLines) {
+			out.push(line);
+		}
 	}
 
 	#buildTranscriptLines(active: BtwThreadState, innerW: number, pt: PanelTheme): string[] {
@@ -731,35 +1333,40 @@ export class BtwSidebarComponent implements Component {
 				),
 				"",
 				...wrapTextWithAnsi("Context: read-only main chat snapshot", innerW).map((l) => pt.fg("faint", l)),
-				...wrapTextWithAnsi(
-					"Keys: Alt+B toggle · Ctrl+T new · Tab cycle · Ctrl+W close · Esc stop/hide",
-					innerW,
-				).map((l) => pt.fg("faint", l)),
 			];
 		}
 
 		const out: string[] = [];
+		const lastMsg = active.messages.at(-1);
 		for (const msg of active.messages) {
 			if (msg.role === "assistant") {
-				out.push(pt.fg("label", "BTW", { bold: true }));
-				const md = this.#getMarkdownComponent(active.id, msg, pt);
-				const mdLines = md.render(innerW);
-				const startRow = out.length;
-				const headerRanges = locateDetailsHeaderRanges(mdLines, msg.text);
-				for (const range of headerRanges) {
-					const scopedKey = this.#detailsKey(active.id, range.block.key);
-					for (let lineIdx = range.startLine; lineIdx <= range.endLine; lineIdx++) {
-						this.#detailsHeaderRows.set(startRow + lineIdx, {
-							key: scopedKey,
-							defaultOpen: range.block.defaultOpen,
-							msg,
-						});
+				if (msg.blocks && msg.blocks.length > 0) {
+					let prevType: "tool" | "text" | null = null;
+					for (const block of msg.blocks) {
+						if (block.type === "tool") {
+							if (prevType === "text") out.push("");
+							out.push(...this.#renderToolStepLines(block.step, innerW, pt));
+							prevType = "tool";
+						} else if (block.text.trim()) {
+							if (prevType !== null) out.push("");
+							this.#renderMarkdownSegment(active.id, block, block.text, innerW, pt, out);
+							prevType = "text";
+						}
 					}
+					const lastBlock = msg.blocks.at(-1);
+					if (active.busy && msg === lastMsg && lastBlock?.type === "tool" && lastBlock.step.state === "DONE") {
+						out.push(pt.fg("faint", "thinking…"));
+					} else if (prevType === null && active.busy && msg === lastMsg) {
+						out.push(pt.fg("muted", "thinking…"));
+					}
+					out.push("");
+				} else if (msg.text.trim()) {
+					this.#renderMarkdownSegment(active.id, msg, msg.text, innerW, pt, out);
+					out.push("");
+				} else if (active.busy && msg === lastMsg) {
+					out.push(pt.fg("muted", "thinking…"));
+					out.push("");
 				}
-				for (const line of mdLines) {
-					out.push(line);
-				}
-				out.push("");
 				continue;
 			}
 
@@ -780,7 +1387,10 @@ export class BtwSidebarComponent implements Component {
 		}
 
 		if (active.busy) {
-			out.push(`${pt.fg("label", "BTW", { bold: true })}  ${pt.fg("muted", "thinking…")}`);
+			const hasStreamingAssistant = active.messages.at(-1)?.role === "assistant";
+			if (!hasStreamingAssistant) {
+				out.push(pt.fg("muted", "thinking…"));
+			}
 		}
 		return out;
 	}
@@ -791,52 +1401,11 @@ export class BtwSidebarComponent implements Component {
 		const totalHeight = this.#visibleHeight();
 		const pt = createPanelTheme(this.#getTheme());
 		const innerW = Math.max(4, width - 3);
-		const isFocused = Boolean(this.#getHandle()?.isFocused() ?? this.#state.focused);
+		const isFocused = this.#isFocused();
 		const borderRole: PanelColorRole = isFocused ? "focusBorder" : "border";
-		const rule = pt.fg("border", "─".repeat(innerW));
 
-		const statusStr = active.busy
-			? pt.fg("active", "thinking…")
-			: active.conversationId
-				? pt.fg("muted", `${Math.ceil(active.messages.length / 2)}t`)
-				: pt.fg("faint", "ready");
-		const headerLeft = `${pt.fg("label", "BTW", { bold: true })} ${pt.fg("muted", "side chat")}`;
-		const escTag = pt.fg("faint", active.busy ? "[Esc stop]" : "[Esc]");
-		const headerRight = `${statusStr} ${escTag}`;
-		const headerGap = Math.max(1, innerW - visibleWidth(headerLeft) - visibleWidth(headerRight));
-		const headerLine = `${headerLeft}${" ".repeat(headerGap)}${headerRight}`;
-
-		const tabLine = this.#buildTabLine(innerW, pt);
-
-		const modelLine = this.#state.modelLabel
-			? pt.fg("faint", `model: ${this.#state.modelLabel}`)
-			: pt.fg("faint", "model: agy default");
-
-		// Bottom input + footer block: rule(1) + input(1..4) + hint(1..2)
-		const inputPrompt = pt.fg(isFocused ? "active" : "muted", "› ");
-		const cursorChar = isFocused ? "\x1b[7m \x1b[27m" : "";
-		const inputLines: string[] = [];
-		if (active.input.length === 0) {
-			const placeholder = active.busy ? "waiting for reply…" : "ask /btw question…";
-			inputLines.push(`${inputPrompt}${cursorChar}${pt.fg("faint", placeholder)}`);
-		} else {
-			const wrappedInput = wrapBtwInput(active.input, active.cursor, Math.max(6, innerW - 2), isFocused, 4);
-			wrappedInput.forEach((line, idx) => {
-				const lead = idx === 0 ? inputPrompt : "  ";
-				inputLines.push(`${lead}${pt.fg("text", line)}`);
-			});
-		}
-
-		const rawHint = isFocused
-			? active.busy
-				? "Esc stop · Tab switch · Ctrl+T new · Ctrl+W close"
-				: "Enter send · Tab switch · Ctrl+T new · Ctrl+W close · Esc hide"
-			: "Alt+B focus/close";
-		const hintLines = wrapTextWithAnsi(rawHint, innerW).map((l) => pt.fg("faint", l));
-
-		const topRows = [headerLine, tabLine, modelLine, rule];
-		this.#tabRowIndex = 1;
-		const bottomRows = [rule, ...inputLines, ...hintLines];
+		const topRows = this.#buildTopRows(active, innerW, pt);
+		const bottomRows = this.#buildBottomRows(active, innerW, pt, isFocused);
 		const bodyBudget = Math.max(1, totalHeight - topRows.length - bottomRows.length);
 		this.#lastTopRowsCount = topRows.length;
 		this.#lastBodyBudget = bodyBudget;

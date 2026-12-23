@@ -10,6 +10,7 @@ import {
 import { createPanelTheme, paintLine } from "./panel-theme.ts";
 import {
 	getFocusedComponent,
+	getLayoutNodeSymbol,
 	getLayoutRoot,
 	hasViewportLayout,
 	readLayoutNode,
@@ -20,7 +21,11 @@ import {
 
 const ACTIVE_TUI_SYM = Symbol.for("pi.extensions.activeTui.v1");
 const DOCK_SYM = Symbol.for("pi.extensions.rightDock.v1");
-export const DOCK_VERSION = 4;
+export const DOCK_VERSION = 6;
+
+export function computeCompactLeftWidth(cols: number): number {
+	return Math.min(25, Math.max(22, Math.floor(cols * 0.16)));
+}
 
 export function setActiveTui(tui: TUI | null): void {
 	(globalThis as Record<symbol, unknown>)[ACTIVE_TUI_SYM] = tui ?? undefined;
@@ -31,7 +36,14 @@ export function getActiveTui(): TUI | null {
 	return (value as TUI | undefined) ?? null;
 }
 
-export type DockSide = "left" | "right";
+export type DockSide = "left" | "right" | "far-right";
+
+export interface DockWidthContext {
+	leftPaneId: string | null;
+	rightPaneId: string | null;
+	farRightPaneId: string | null;
+	farRightVisible: boolean;
+}
 
 export interface DockTabItem {
 	id: string;
@@ -46,8 +58,11 @@ export interface DockPane {
 	priority: number;
 	component: Component;
 	isVisible: (cols: number, rows: number) => boolean;
-	preferredWidth?: (cols: number, rows: number, bothSidesVisible: boolean) => number;
+	preferredWidth?: (cols: number, rows: number, bothSidesVisible: boolean, context?: DockWidthContext) => number;
+	equalCenterSplit?: boolean;
+	suppressLeft?: boolean;
 	onFocusChange?: (focused: boolean) => void;
+	onFullscreenChange?: (fullscreen: boolean) => void;
 	tabLabel?: string;
 	tabOrder?: number;
 	getTheme?: () => unknown;
@@ -59,6 +74,9 @@ export interface DockSlotHandle {
 	unfocus(): void;
 	isFocused(): boolean;
 	isDocked(): boolean;
+	setFullscreen(enabled: boolean): void;
+	toggleFullscreen(): boolean;
+	isFullscreen(): boolean;
 	dispose(): void;
 }
 
@@ -80,14 +98,18 @@ export class RightDock {
 	#splitRoot: HStack;
 	#leftHost: HostComponent;
 	#rightHost: HostComponent;
+	#farRightHost: HostComponent;
+	#rightTabHeaderComp: Component;
 	#panes = new Map<string, DockPane>();
 	#tabs = new Map<string, DockTabItem>();
 	#rightTabHitTargets: RightTabHitTarget[] = [];
 	#focusedSide: DockSide | null = null;
 	#focusedPaneId: string | null = null;
+	#fullscreenPaneId: string | null = null;
 	#previousFocus: Component | null = null;
 	#lastActiveLeftId: string | null = null;
 	#lastActiveRightId: string | null = null;
+	#lastActiveFarRightId: string | null = null;
 	#lastViewportCols = 0;
 	#lastViewportRows = 0;
 	#disposed = false;
@@ -95,14 +117,66 @@ export class RightDock {
 	constructor(tui: TuiInternals, originalRoot: Component) {
 		this.#tui = tui;
 		this.#originalRoot = originalRoot;
+		this.#rightTabHeaderComp = this.#createRightTabHeaderComponent();
 		this.#leftHost = this.#createHost("left");
 		this.#rightHost = this.#createHost("right");
+		this.#farRightHost = this.#createHost("far-right");
 		this.#splitRoot = this.#buildSplitRoot();
 		this.#installSplitRoot();
 	}
 
+	#createRightTabHeaderComponent(): Component {
+		const dock = this;
+		return {
+			render(width: number): readonly string[] {
+				const active = dock.#getActivePane("right");
+				if (!active) return [];
+				return [dock.#renderRightTabHeader(width, active)];
+			},
+			invalidate(): void {},
+			handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+				if (event.type !== "click" || event.button !== "left" || (event.clickCount ?? 1) !== 1) {
+					return undefined;
+				}
+				for (const target of dock.#rightTabHitTargets) {
+					if (event.x >= target.startCol && event.x < target.endCol) {
+						target.onSelect();
+						return { handled: true, render: true };
+					}
+				}
+				return { handled: true, render: false };
+			},
+		};
+	}
+
+	#isRightFullscreen(width?: number, height?: number): boolean {
+		if (!this.#fullscreenPaneId || this.#disposed) return false;
+		return this.#getActivePane("right", width, height)?.id === this.#fullscreenPaneId;
+	}
+
 	#isOwnHost(comp: Component | null): boolean {
-		return comp === this.#leftHost || comp === this.#rightHost;
+		return comp === this.#leftHost || comp === this.#rightHost || comp === this.#farRightHost;
+	}
+
+	#getEffectivePanes(
+		cols?: number,
+		rows?: number,
+	): {
+		left: DockPane | null;
+		right: DockPane | null;
+		farRight: DockPane | null;
+		suppressLeft: boolean;
+	} {
+		const rawLeft = this.#getActivePane("left", cols, rows);
+		const right = this.#getActivePane("right", cols, rows);
+		const farRight = this.#getActivePane("far-right", cols, rows);
+		const suppressLeft = Boolean(farRight?.suppressLeft && right !== null);
+		return {
+			left: suppressLeft ? null : rawLeft,
+			right,
+			farRight,
+			suppressLeft,
+		};
 	}
 
 	#findDefaultEditor(): Component | null {
@@ -159,7 +233,7 @@ export class RightDock {
 
 	#createHost(side: DockSide): HostComponent {
 		const dock = this;
-		return {
+		const host: HostComponent & Record<symbol, unknown> = {
 			capturesViewportInput: true,
 			get focused(): boolean {
 				return dock.#focusedSide === side && dock.#focusedPaneId !== null;
@@ -179,6 +253,24 @@ export class RightDock {
 						dock.#setFocusedPane(side, active.id);
 					}
 				}
+			},
+			[getLayoutNodeSymbol()]() {
+				const active = dock.#getActivePane(side);
+				if (!active) return undefined;
+				const activeNode = readLayoutNode(active.component);
+				if (!activeNode) return undefined;
+				if (side === "right" && dock.getHeaderRows("right") === 1) {
+					return {
+						type: "vstack",
+						gap: 0,
+						align: "stretch",
+						entries: [
+							{ component: dock.#rightTabHeaderComp, basis: 1, grow: 0, shrink: 0, minSize: 1 },
+							{ component: active.component, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+						],
+					};
+				}
+				return activeNode;
 			},
 			render(width: number): readonly string[] {
 				const active = dock.#getActivePane(side);
@@ -207,6 +299,29 @@ export class RightDock {
 			},
 			handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 				const active = dock.#getActivePane(side);
+				if (active && readLayoutNode(active.component)) {
+					if (
+						event.type === "press" &&
+						event.button === "left" &&
+						dock.#focusedSide !== null &&
+						dock.#focusedSide !== side
+					) {
+						dock.#releaseHostFocus();
+						return undefined;
+					}
+					if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+						const currentFocus = getFocusedComponent(dock.#tui);
+						if (!dock.#isOwnHost(currentFocus)) {
+							dock.#previousFocus = currentFocus;
+						}
+						dock.#setFocusedPane(side, active.id);
+						if (currentFocus !== host) {
+							dock.#tui.setFocus(host);
+						}
+						return { handled: true, render: true };
+					}
+					return undefined;
+				}
 				const headerRows = side === "right" ? dock.getHeaderRows("right") : 0;
 				if (side === "right" && headerRows === 1 && event.y === 0) {
 					if (event.type !== "click" || event.button !== "left" || (event.clickCount ?? 1) !== 1) {
@@ -241,6 +356,7 @@ export class RightDock {
 				return result;
 			},
 		};
+		return host;
 	}
 
 	#renderRightTabHeader(width: number, active: DockPane): string {
@@ -281,16 +397,65 @@ export class RightDock {
 	#computeSideWidths(
 		width: number,
 		height: number,
-	): { leftVisible: boolean; rightVisible: boolean; leftBasis: number; rightBasis: number } {
+	): {
+		leftVisible: boolean;
+		rightVisible: boolean;
+		farRightVisible: boolean;
+		leftBasis: number;
+		rightBasis: number;
+		farRightBasis: number;
+	} {
 		if (width > 0) this.#lastViewportCols = width;
 		if (height > 0) this.#lastViewportRows = height;
-		const leftPane = this.#getActivePane("left", width, height);
-		const rightPane = this.#getActivePane("right", width, height);
+		if (this.#isRightFullscreen(width, height)) {
+			const farRightPane = this.#getActivePane("far-right", width, height);
+			if (farRightPane) {
+				const widthCtx: DockWidthContext = {
+					leftPaneId: null,
+					rightPaneId: this.#fullscreenPaneId,
+					farRightPaneId: farRightPane.id,
+					farRightVisible: true,
+				};
+				const rawFar = farRightPane.preferredWidth
+					? farRightPane.preferredWidth(width, height, false, widthCtx)
+					: computeCompactLeftWidth(width);
+				const farRightBasis = Math.min(rawFar, Math.max(20, Math.floor(width * 0.35)));
+				return {
+					leftVisible: false,
+					rightVisible: true,
+					farRightVisible: true,
+					leftBasis: 0,
+					rightBasis: Math.max(1, width - farRightBasis),
+					farRightBasis,
+				};
+			}
+			return {
+				leftVisible: false,
+				rightVisible: true,
+				farRightVisible: false,
+				leftBasis: 0,
+				rightBasis: Math.max(1, width),
+				farRightBasis: 0,
+			};
+		}
+		const { left: leftPane, right: rightPane, farRight: farRightPane } = this.#getEffectivePanes(width, height);
 		const both = leftPane !== null && rightPane !== null;
+		const widthCtx: DockWidthContext = {
+			leftPaneId: leftPane?.id ?? null,
+			rightPaneId: rightPane?.id ?? null,
+			farRightPaneId: farRightPane?.id ?? null,
+			farRightVisible: farRightPane !== null,
+		};
+
+		let farRightBasis = farRightPane
+			? farRightPane.preferredWidth
+				? farRightPane.preferredWidth(width, height, rightPane !== null || leftPane !== null, widthCtx)
+				: computeCompactLeftWidth(width)
+			: 0;
 
 		let leftBasis = leftPane
 			? leftPane.preferredWidth
-				? leftPane.preferredWidth(width, height, both)
+				? leftPane.preferredWidth(width, height, both, widthCtx)
 				: both
 					? Math.min(28, Math.max(22, Math.floor(width * 0.18)))
 					: Math.min(32, Math.max(22, Math.floor(width * 0.19)))
@@ -298,30 +463,42 @@ export class RightDock {
 
 		let rightBasis = rightPane
 			? rightPane.preferredWidth
-				? rightPane.preferredWidth(width, height, both)
+				? rightPane.preferredWidth(width, height, both, widthCtx)
 				: both
 					? Math.min(44, Math.max(28, Math.floor(width * 0.3)))
 					: Math.min(64, Math.max(27, Math.floor(width * 0.34)))
 			: 40;
 
-		if (both) {
+		if (rightPane?.equalCenterSplit) {
+			const railCols = (leftPane ? leftBasis : 0) + (farRightPane ? farRightBasis : 0);
+			const availChat = Math.max(0, width - railCols);
+			rightBasis = Math.min(rightBasis, Math.max(20, Math.floor(availChat / 2)));
+		} else if (both || (farRightPane && (leftPane || rightPane))) {
 			const minCenter = Math.min(56, Math.floor(width * 0.45));
 			const maxSideBudget = Math.max(0, width - minCenter);
-			if (leftBasis + rightBasis > maxSideBudget) {
-				const trimRight = Math.min(Math.max(0, rightBasis - 22), leftBasis + rightBasis - maxSideBudget);
+			const usedSides = () =>
+				(leftPane ? leftBasis : 0) + (rightPane ? rightBasis : 0) + (farRightPane ? farRightBasis : 0);
+			if (farRightPane && usedSides() > maxSideBudget) {
+				const trimFar = Math.min(Math.max(0, farRightBasis - 20), usedSides() - maxSideBudget);
+				farRightBasis -= trimFar;
+			}
+			if (rightPane && usedSides() > maxSideBudget) {
+				const trimRight = Math.min(Math.max(0, rightBasis - 22), usedSides() - maxSideBudget);
 				rightBasis -= trimRight;
-				if (leftBasis + rightBasis > maxSideBudget) {
-					const trimLeft = Math.min(Math.max(0, leftBasis - 16), leftBasis + rightBasis - maxSideBudget);
-					leftBasis -= trimLeft;
-				}
+			}
+			if (leftPane && usedSides() > maxSideBudget) {
+				const trimLeft = Math.min(Math.max(0, leftBasis - 16), usedSides() - maxSideBudget);
+				leftBasis -= trimLeft;
 			}
 		}
 
 		return {
 			leftVisible: leftPane !== null,
 			rightVisible: rightPane !== null,
+			farRightVisible: farRightPane !== null,
 			leftBasis,
 			rightBasis,
+			farRightBasis,
 		};
 	}
 
@@ -340,7 +517,7 @@ export class RightDock {
 						setStackEntryBasis(stack, 0, dims.leftBasis);
 					} else if (this.#focusedSide === "left") {
 						queueMicrotask(() => {
-							if (this.#focusedSide === "left" && !this.#getActivePane("left")) {
+							if (this.#focusedSide === "left" && !this.#getEffectivePanes().left) {
 								this.#releaseHostFocus();
 							}
 						});
@@ -348,14 +525,20 @@ export class RightDock {
 					return dims.leftVisible;
 				},
 			},
-			{ component: this.#originalRoot, basis: 0, grow: 1, shrink: 1, minSize: 0 },
+			{
+				component: this.#originalRoot,
+				basis: 0,
+				grow: 1,
+				shrink: 1,
+				minSize: 0,
+				visible: ({ width, height }) => !this.#isRightFullscreen(width, height),
+			},
 			{
 				component: this.#rightHost,
 				basis: 40,
 				grow: 0,
 				shrink: 1,
 				minSize: 0,
-				maxSize: 64,
 				visible: ({ width, height }) => {
 					const dims = this.#computeSideWidths(width, height);
 					if (dims.rightVisible) {
@@ -370,12 +553,34 @@ export class RightDock {
 					return dims.rightVisible;
 				},
 			},
+			{
+				component: this.#farRightHost,
+				basis: 25,
+				grow: 0,
+				shrink: 1,
+				minSize: 0,
+				visible: ({ width, height }) => {
+					const dims = this.#computeSideWidths(width, height);
+					if (dims.farRightVisible) {
+						setStackEntryBasis(stack, 3, dims.farRightBasis);
+					} else if (this.#focusedSide === "far-right") {
+						queueMicrotask(() => {
+							if (this.#focusedSide === "far-right" && !this.#getActivePane("far-right")) {
+								this.#releaseHostFocus();
+							}
+						});
+					}
+					return dims.farRightVisible;
+				},
+			},
 		]);
 		stack.handleMouse = (event: TuiMouseEvent): undefined => {
 			if (event.type === "press" && event.button === "left" && this.#focusedSide !== null) {
 				const dims = this.#computeSideWidths(event.width, event.height);
 				const leftEnd = dims.leftVisible ? dims.leftBasis : 0;
-				const rightStart = dims.rightVisible ? Math.max(leftEnd, event.width - dims.rightBasis) : event.width;
+				const rightTotal =
+					(dims.rightVisible ? dims.rightBasis : 0) + (dims.farRightVisible ? dims.farRightBasis : 0);
+				const rightStart = rightTotal > 0 ? Math.max(leftEnd, event.width - rightTotal) : event.width;
 				if (event.x >= leftEnd && event.x < rightStart) {
 					this.#releaseHostFocus();
 				}
@@ -510,39 +715,57 @@ export class RightDock {
 		}
 
 		const side: DockSide = pane.side ?? "right";
-		const host = side === "left" ? this.#leftHost : this.#rightHost;
+		const host = side === "left" ? this.#leftHost : side === "far-right" ? this.#farRightHost : this.#rightHost;
 		this.#panes.set(pane.id, pane);
 		let disposed = false;
 
 		const sync = () => {
 			if (disposed || this.#disposed) return;
-			const activeLeft = this.#getActivePane("left");
-			const activeRight = this.#getActivePane("right");
+			const { left: activeLeft, right: activeRight, farRight: activeFarRight } = this.#getEffectivePanes();
 
 			if (this.#focusedPaneId && this.#focusedSide) {
-				const activeOnFocused = this.#focusedSide === "left" ? activeLeft : activeRight;
+				const activeOnFocused =
+					this.#focusedSide === "left"
+						? activeLeft
+						: this.#focusedSide === "far-right"
+							? activeFarRight
+							: activeRight;
 				if (!activeOnFocused || activeOnFocused.id !== this.#focusedPaneId) {
 					this.#releaseHostFocus();
 				}
 			}
 
+			if (this.#fullscreenPaneId && activeRight?.id !== this.#fullscreenPaneId) {
+				const prevId = this.#fullscreenPaneId;
+				this.#fullscreenPaneId = null;
+				this.#panes.get(prevId)?.onFullscreenChange?.(false);
+				this.#originalRoot.invalidate();
+				this.#tui.invalidate();
+			}
+
 			const leftId = activeLeft?.id ?? null;
 			const rightId = activeRight?.id ?? null;
-			const visibilityChanged = leftId !== this.#lastActiveLeftId || rightId !== this.#lastActiveRightId;
+			const farRightId = activeFarRight?.id ?? null;
+			const visibilityChanged =
+				leftId !== this.#lastActiveLeftId ||
+				rightId !== this.#lastActiveRightId ||
+				farRightId !== this.#lastActiveFarRightId;
 			this.#lastActiveLeftId = leftId;
 			this.#lastActiveRightId = rightId;
+			this.#lastActiveFarRightId = farRightId;
 			if (visibilityChanged) {
 				this.#originalRoot.invalidate();
 				this.#tui.invalidate();
 			}
 			this.#leftHost.invalidate();
 			this.#rightHost.invalidate();
+			this.#farRightHost.invalidate();
 			this.#tui.requestRender();
 		};
 
 		const focus = () => {
 			if (disposed || this.#disposed) return;
-			const active = this.#getActivePane(side);
+			const active = side === "left" ? this.#getEffectivePanes().left : this.#getActivePane(side);
 			if (!active || active.id !== pane.id) return;
 			const currentFocus = getFocusedComponent(this.#tui);
 			if (!this.#isOwnHost(currentFocus)) {
@@ -573,8 +796,40 @@ export class RightDock {
 			return !disposed && !this.#disposed && getLayoutRoot(this.#tui) === this.#splitRoot;
 		};
 
+		const setFullscreen = (enabled: boolean) => {
+			if (disposed || this.#disposed || side !== "right") return;
+			const prevId = this.#fullscreenPaneId;
+			const next = enabled ? pane.id : prevId === pane.id ? null : prevId;
+			if (next === prevId) return;
+			this.#fullscreenPaneId = next;
+			if (prevId && prevId !== next) {
+				this.#panes.get(prevId)?.onFullscreenChange?.(false);
+			}
+			if (next) {
+				this.#panes.get(next)?.onFullscreenChange?.(true);
+			}
+			this.#originalRoot.invalidate();
+			this.#tui.invalidate();
+			sync();
+		};
+
+		const isFullscreen = () => {
+			if (disposed || this.#disposed || side !== "right") return false;
+			return this.#isRightFullscreen();
+		};
+
+		const toggleFullscreen = () => {
+			const next = !isFullscreen();
+			setFullscreen(next);
+			return isFullscreen();
+		};
+
 		const dispose = () => {
 			if (disposed) return;
+			if (this.#fullscreenPaneId === pane.id) {
+				this.#fullscreenPaneId = null;
+				pane.onFullscreenChange?.(false);
+			}
 			unfocus();
 			disposed = true;
 			if (this.#panes.get(pane.id) === pane) {
@@ -582,8 +837,10 @@ export class RightDock {
 			}
 			if (this.#panes.size === 0) {
 				this.#disposed = true;
+				this.#fullscreenPaneId = null;
 				this.#lastActiveLeftId = null;
 				this.#lastActiveRightId = null;
+				this.#lastActiveFarRightId = null;
 				if (getLayoutRoot(this.#tui) === this.#splitRoot) {
 					setLayoutRoot(this.#tui, this.#originalRoot);
 				}
@@ -600,7 +857,7 @@ export class RightDock {
 		};
 
 		sync();
-		return { sync, focus, unfocus, isFocused, isDocked, dispose };
+		return { sync, focus, unfocus, isFocused, isDocked, setFullscreen, toggleFullscreen, isFullscreen, dispose };
 	}
 }
 

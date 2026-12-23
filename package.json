@@ -57,6 +57,7 @@
 	"pi": {
 		"extensions": [
 			"./pi/pi-antigravity-cli-acp/src/index.ts",
+			"./pi/extensions/chat-media/index.ts",
 			"./pi/extensions/agy-helpers/index.ts",
 			"./pi/extensions/btw-chat/index.ts",
 			"./pi/extensions/details-dropdown/index.ts",

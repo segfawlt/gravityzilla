@@ -49,10 +49,15 @@ export interface GeminiWebMaterializeResult {
 	readonly inProgress: boolean;
 }
 
+export interface GeminiWebDeleteMeta {
+	readonly title?: string;
+	readonly sessionIds?: readonly string[];
+}
+
 export interface GeminiWebChatBridge {
 	listChats(opts?: GeminiWebChatListOptions): Promise<GeminiWebChatListResult>;
 	openOrMaterializeChat(opts: GeminiWebMaterializeOptions): Promise<GeminiWebMaterializeResult>;
-	onLocalSessionDeleted(sessionFile: string): Promise<void>;
+	onLocalSessionDeleted(sessionFile: string, meta?: GeminiWebDeleteMeta): Promise<void>;
 }
 
 export function isAgyUuidCid(cid: string | null | undefined): cid is string {

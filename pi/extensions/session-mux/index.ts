@@ -12,6 +12,7 @@ import { muxRuntimePaths, resolvePiLaunch } from "../_shared/bins.ts";
 import { readPiAgyConfig, resolveDefaultAgentDir } from "../_shared/config.ts";
 import { getGeminiWebChatBridge } from "../_shared/gemini-web-bridge.ts";
 import {
+	computeCompactLeftWidth,
 	type DockSlotHandle,
 	getActiveTui,
 	getExistingRightDock,
@@ -34,10 +35,14 @@ import {
 import {
 	closeBackgroundLiveSession,
 	isEmptyUnnamedSessionFile,
+	MUX_ACTION_NOTICE_TTL_MS,
+	type MuxActionNoticeLevel,
 	rankFallbackLiveSessions,
+	readMuxActionNotice,
 	readReloadSeq,
 	readSidebarUiState,
 	spawnDetachedCurrentCleanup,
+	writeMuxActionNotice,
 	writeReloadSeq,
 	writeSidebarUiState,
 } from "./lifecycle.ts";
@@ -97,6 +102,7 @@ interface ReloadGuardEntry {
 	lastSeenToken: string;
 	suppressNextShutdownBroadcast: boolean;
 	preservedUnreadDone: boolean;
+	lastSeenActionNoticeId?: string;
 }
 
 export interface SessionMuxExtensionOptions {
@@ -197,6 +203,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let latestCtx: ExtensionContext | null = null;
 	let isShutDown = false;
 	let ownedTui: TUI | null = null;
+	let shiftCaptureTui: TUI | null = null;
+	let shiftCaptureEnabled = false;
+	let formatShiftSeq: ((enable: boolean, insideTmux: boolean) => string) | null = null;
 	let sidebarMounted = false;
 	let sidebarMountPromise: Promise<void> | null = null;
 	let sidebarMountTimer: ReturnType<typeof setTimeout> | null = null;
@@ -218,6 +227,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let remoteBusy = false;
 	let pendingReloadToken = "";
 	let localReloadCommandPending = false;
+	const instanceBootMs = Date.now();
+	let lastSeenActionNoticeId = "";
 	let runSeq = 0;
 	let visSeq = 0;
 	let unreadVisSeq = 0;
@@ -235,6 +246,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let unsubTerminalInput: (() => void) | null = null;
 	let unsubRawFocus: (() => void) | null = null;
 	let unsubGwBusy: (() => void) | null = null;
+	let unsubOpenWebChats: (() => void) | null = null;
 	let activeSwitcherPicker: SessionMuxPicker | null = null;
 	let sidebarModulePromise: Promise<typeof import("./sidebar.ts")> | null = null;
 	let switcherModulePromise: Promise<typeof import("./switcher.ts")> | null = null;
@@ -263,6 +275,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	let pendingTmuxRefreshForce = false;
 	let activeSpawnController: AbortController | null = null;
 	let currentOpHandledExit = false;
+	let currentOpActivatedFallback = false;
 	let currentOpInFlight = false;
 	let currentShortcutOpInFlight = false;
 	let pendingOutsideTmuxOp: {
@@ -363,6 +376,61 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		pendingReloadToken = diskToken;
 		maybeTriggerPendingReload();
+	};
+
+	const rememberSeenNoticeId = (id: string): void => {
+		lastSeenActionNoticeId = id;
+		getReloadGuard(getAgentDir()).lastSeenActionNoticeId = id;
+	};
+
+	const broadcastActionNotice = (
+		message: string,
+		level: MuxActionNoticeLevel = "info",
+		opts?: { deliverToFreshMount?: boolean },
+	): void => {
+		const written = writeMuxActionNotice(
+			{
+				message,
+				level,
+				sourcePid: process.pid,
+				deliverToFreshMount: opts?.deliverToFreshMount,
+			},
+			getAgentDir(),
+		);
+		if (written) {
+			rememberSeenNoticeId(written.id);
+		}
+	};
+
+	const initActionNoticeCursor = (): void => {
+		const guard = getReloadGuard(getAgentDir());
+		if (guard.lastSeenActionNoticeId) {
+			lastSeenActionNoticeId = guard.lastSeenActionNoticeId;
+		}
+		const existing = readMuxActionNotice(getAgentDir());
+		if (!existing) return;
+		if (
+			existing.sourcePid === process.pid ||
+			Date.now() - existing.ts > MUX_ACTION_NOTICE_TTL_MS ||
+			(instanceBootMs > existing.ts + 50 && !existing.deliverToFreshMount)
+		) {
+			rememberSeenNoticeId(existing.id);
+		}
+	};
+
+	const consumePendingActionNotice = (): void => {
+		if (isShutDown || parkedInMux) return;
+		const notice = readMuxActionNotice(getAgentDir());
+		if (!notice || notice.id === lastSeenActionNoticeId) return;
+		if (notice.sourcePid === process.pid || Date.now() - notice.ts > MUX_ACTION_NOTICE_TTL_MS) {
+			rememberSeenNoticeId(notice.id);
+			return;
+		}
+		rememberSeenNoticeId(notice.id);
+		sidebarComp?.setExternalNotice(notice.message, 6_000);
+		if (latestCtx?.mode === "tui" && latestCtx.hasUI && typeof latestCtx.ui?.notify === "function") {
+			latestCtx.ui.notify(notice.message, notice.level);
+		}
 	};
 
 	const getHeartbeatsDir = (): string => defaultHeartbeatDir(getAgentDir());
@@ -569,8 +637,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (isHomeDir(ctx.cwd)) {
 			const text =
 				typeof ctx.ui.theme?.fg === "function"
-					? ctx.ui.theme.fg("warning", "⚠ ~ (no project — Alt+S)")
-					: "⚠ ~ (no project — Alt+S)";
+					? ctx.ui.theme.fg("warning", "⚠ ~ (no project)")
+					: "⚠ ~ (no project)";
 			ctx.ui.setStatus(HOME_STATUS_KEY, text);
 		} else {
 			ctx.ui.setStatus(HOME_STATUS_KEY, undefined);
@@ -620,6 +688,28 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 
 	const syncSidebarPauseState = (tui?: TUI | null): void => {
 		sidebarComp?.setPaused(isSidebarPausedNow(tui));
+	};
+
+	const syncShiftMouseCapture = (forceReassert = false, tui?: TUI | null): void => {
+		const targetTui = tui ?? shiftCaptureTui ?? ownedTui ?? getActiveTui();
+		const write = targetTui?.terminal?.write;
+		if (!targetTui || typeof write !== "function" || !formatShiftSeq) return;
+		const want = sidebarMounted && !isShutDown && !parkedInMux && !uiState.sidebarHidden;
+		if (want) {
+			if (!shiftCaptureEnabled || forceReassert) {
+				try {
+					write.call(targetTui.terminal, formatShiftSeq(true, inTmux()));
+					shiftCaptureEnabled = true;
+				} catch {}
+			}
+			return;
+		}
+		if (shiftCaptureEnabled && !parkedInMux && !isShutDown) {
+			try {
+				write.call(targetTui.terminal, formatShiftSeq(false, inTmux()));
+			} catch {}
+		}
+		shiftCaptureEnabled = false;
 	};
 
 	const blurSessionUi = (opts?: { closePickers?: boolean }): void => {
@@ -695,13 +785,17 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					pi.events?.emit?.("mux:parked", { parked: parkedInMux });
 					syncSidebarPauseState();
 					if (vis.parked) {
+						shiftCaptureEnabled = false;
 						blurSessionUi();
 					} else {
 						if (vis.isActivelyViewed) {
 							terminalFocused = true;
 						}
+						syncShiftMouseCapture(true);
 						refreshLiveTmuxSnapshotAsync(true);
 					}
+				} else if (isLatestVis && !vis.parked && vis.isActivelyViewed && !shiftCaptureEnabled) {
+					syncShiftMouseCapture(true);
 				}
 				if (pendingBlurSeq > 0 && startedBlurSeq >= pendingBlurSeq) {
 					pendingBlurSeq = 0;
@@ -712,6 +806,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					visCheckQueued = true;
 				}
 				if (isLatestVis) {
+					if (!vis.parked) {
+						consumePendingActionNotice();
+					}
 					const activelyViewedNow = vis.isActivelyViewed && terminalFocused;
 					if (activelyViewedNow && (tracker.isUnreadDone || wasParked)) {
 						clearUnreadDone();
@@ -747,6 +844,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			if (tracker.isUnreadDone) {
 				clearUnreadDone();
 			}
+			syncShiftMouseCapture(true);
 			checkParkedInMuxAsync();
 			refreshLiveTmuxSnapshotAsync(true);
 			if (isSidebarRenderableNow() && sidebarComp?.refresh()) {
@@ -843,7 +941,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	const handleMuxFilesystemChange = (triggerTmuxPoolQuery: boolean): void => {
 		if (isShutDown) return;
 		checkDiskReloadSeq();
-		if (isShutDown || !sidebarMounted) return;
+		if (isShutDown) return;
+		consumePendingActionNotice();
+		if (!sidebarMounted) return;
 		const nextUiState = readSidebarUiState(undefined, getAgentDir());
 		if (nextUiState.sidebarHidden !== uiState.sidebarHidden) {
 			uiState = nextUiState;
@@ -852,6 +952,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			}
 			sidebarDockHandle?.sync();
 			syncSidebarPauseState();
+			syncShiftMouseCapture();
 			getActiveTui()?.requestRender();
 		}
 		checkParkedInMuxAsync();
@@ -896,7 +997,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					name === "ui-state.json" ||
 					name === "swap-seq" ||
 					name === "reload-seq" ||
-					name === "dormant-sessions.json"
+					name === "dormant-sessions.json" ||
+					name === "action-notice.json"
 				) {
 					scheduleMuxRefresh(name === "swap-seq");
 					if (name === "swap-seq") {
@@ -1215,6 +1317,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			sessionFile: item.sessionFile,
 			otherSessionFiles,
 			cid: item.progress?.cid ?? undefined,
+			title: item.title,
 		});
 		if (res.ok) {
 			removeSessionFromWorkspaceSnapshot(agentDir, item.sessionFile);
@@ -1310,6 +1413,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				sessionFile: targetFile,
 				otherSessionFiles: [...otherFiles, ...(activeAfter ? [activeAfter] : [])],
 				cid,
+				title,
 			});
 			if (targetCwd) {
 				tryCleanupUntouchedAutoWorktree(targetCwd, [ctx.cwd]);
@@ -1328,10 +1432,12 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		op: "close" | "archive" | "delete",
 		item: OpenedSessionItem | undefined,
 		ctx: ExtensionContext,
+		summaryOverride?: string,
 	): Promise<void> => {
 		if (currentOpInFlight || currentOpHandledExit) return;
 		currentOpInFlight = true;
 		try {
+			currentOpActivatedFallback = false;
 			const targetFile = item?.sessionFile ?? ctx.sessionManager.getSessionFile() ?? "";
 			const title = item?.title || computeSessionLabel(ctx.sessionManager) || "current session";
 			const cid = item?.progress?.cid ?? (targetFile ? extractSessionTailMeta(targetFile).cid : null);
@@ -1354,6 +1460,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				});
 			}
 			if (inTmux() && selfPane) {
+				const pastVerb = op === "delete" ? "Deleted" : op === "archive" ? "Archived" : "Closed";
+				const noticeMsg = summaryOverride || `${pastVerb} "${title}"`;
+				broadcastActionNotice(noticeMsg, "info", { deliverToFreshMount: true });
 				const { live, poolPanes } = await readTmuxLiveHeartbeatsAsync();
 				const otherLive = live.filter((hb) => hb.paneId !== selfPane);
 				const poolCandidates = otherLive.filter((hb) => poolPanes.has(hb.paneId));
@@ -1392,6 +1501,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					}
 				}
 
+				currentOpActivatedFallback = activatedFallback;
 				currentOpHandledExit = true;
 				tracker.stop();
 
@@ -1404,7 +1514,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				}
 				if (op === "delete" && targetFile) {
 					await getGeminiWebChatBridge()
-						?.onLocalSessionDeleted(targetFile)
+						?.onLocalSessionDeleted(targetFile, { title })
 						.catch(() => {});
 				}
 
@@ -1522,9 +1632,11 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			const dock = getOrCreateRightDock(tui);
 			if (!dock) return;
 
-			const { OpenedSessionsSidebar } = await loadSidebarModule();
+			const { OpenedSessionsSidebar, formatShiftMouseCaptureSeq } = await loadSidebarModule();
 			if (isShutDown || sidebarMounted) return;
 
+			formatShiftSeq = formatShiftMouseCaptureSeq;
+			shiftCaptureTui = tui;
 			sidebarMounted = true;
 			const comp = new OpenedSessionsSidebar({
 				tui,
@@ -1544,7 +1656,9 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					const otherFiles = [...saved.map((s) => s.path), ...snap.live.map((hb) => hb.sessionFile)];
 					return deleteAnySession(item, otherFiles);
 				},
-				onCurrentOp: (op, item) => runCurrentSessionOp(op, item, latestCtx ?? ctx),
+				onCurrentOp: (op, item, summaryOverride) =>
+					runCurrentSessionOp(op, item, latestCtx ?? ctx, summaryOverride),
+				onNoticeBroadcast: (msg, level) => broadcastActionNotice(msg, level),
 				onNewInDir: async (cwd) => {
 					await createNewSessionInDir(cwd, latestCtx ?? ctx);
 				},
@@ -1558,16 +1672,19 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				newSessionKey,
 			});
 			sidebarComp = comp;
+			initActionNoticeCursor();
 			sidebarDockHandle = dock.register({
 				id: "session-mux-opened",
 				side: "left",
 				priority: 10,
 				component: comp,
 				isVisible: (cols, rows) => !uiState.sidebarHidden && cols >= MIN_SIDEBAR_COLS && rows >= MIN_SIDEBAR_ROWS,
-				preferredWidth: (cols, _rows, both) =>
-					both
-						? Math.min(34, Math.max(26, Math.floor(cols * 0.23)))
-						: Math.min(36, Math.max(26, Math.floor(cols * 0.24))),
+				preferredWidth: (cols, _rows, both, dockCtx) =>
+					dockCtx?.rightPaneId === "btw-chat"
+						? computeCompactLeftWidth(cols)
+						: both
+							? Math.min(34, Math.max(26, Math.floor(cols * 0.23)))
+							: Math.min(36, Math.max(26, Math.floor(cols * 0.24))),
 				onFocusChange: (focused) => comp.setFocused(focused),
 			});
 
@@ -1583,9 +1700,12 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				sidebarDockHandle?.sync();
 				syncSidebarPauseState(tui);
 			}
+			syncShiftMouseCapture(false, tui);
 			if (inTmux()) {
 				refreshLiveTmuxSnapshotAsync(true);
 				checkParkedInMuxAsync();
+			} else {
+				consumePendingActionNotice();
 			}
 		};
 
@@ -1605,6 +1725,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		if (!sidebarMounted) await mountLeftSidebar(ctx);
 		sidebarDockHandle?.sync();
 		syncSidebarPauseState();
+		syncShiftMouseCapture();
 		if (nextHidden && sidebarDockHandle?.isFocused()) sidebarDockHandle.unfocus();
 	};
 
@@ -1632,6 +1753,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		}
 		sidebarDockHandle?.sync();
 		syncSidebarPauseState();
+		syncShiftMouseCapture();
 		if (sidebarDockHandle?.isFocused()) {
 			sidebarDockHandle.unfocus();
 		} else {
@@ -1747,9 +1869,26 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 								throw err;
 							}
 						},
-						onCloseSession: (item, opts) =>
-							closeBackgroundSession(item, !opts?.forArchive, { clearDraft: !opts?.forArchive }),
-						onDeleteSession: (item, otherSessionFiles) => deleteAnySession(item, otherSessionFiles),
+						onCloseSession: async (item, opts) => {
+							const res = await closeBackgroundSession(item, !opts?.forArchive, {
+								clearDraft: !opts?.forArchive,
+							});
+							if (!opts?.forArchive) {
+								broadcastActionNotice(
+									res.ok ? `Closed "${item.title}"` : `Close failed: ${res.error || "error"}`,
+									res.ok ? "info" : "warning",
+								);
+							}
+							return res;
+						},
+						onDeleteSession: async (item, otherSessionFiles) => {
+							const res = await deleteAnySession(item, otherSessionFiles);
+							broadcastActionNotice(
+								res.ok ? `Deleted "${item.title}"` : `Delete failed: ${res.error || "error"}`,
+								res.ok ? "info" : "warning",
+							);
+							return res;
+						},
 						onDone: (res) => done(res),
 					});
 					activeSwitcherPicker = picker;
@@ -1781,9 +1920,16 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 				const liveHit = action.materializedSessionFile
 					? findLiveBySessionFile(snap.live, action.materializedSessionFile)
 					: undefined;
-				if (liveHit) {
+				if (liveHit && liveHit.pid > 0) {
+					const currentFile = ctx.sessionManager.getSessionFile();
+					const isSameCurrent =
+						Boolean(currentFile) &&
+						normalizeSessionPath(liveHit.sessionFile) === normalizeSessionPath(currentFile ?? "");
 					unarchiveSessionFile(liveHit.sessionFile);
 					await activateSelectedSession(liveHit.sessionFile, liveHit.cwd, ctx);
+					if (isSameCurrent) {
+						pi.events?.emit?.("gemini-web:reconcile", { cid: action.cid, account: action.account });
+					}
 					return;
 				}
 				const res = await bridge.openOrMaterializeChat({
@@ -1894,6 +2040,15 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					}
 				}
 			}) ?? null;
+		unsubOpenWebChats?.();
+		unsubOpenWebChats =
+			pi.events?.on?.("session-mux:open-web-chats", (data) => {
+				if (isShutDown || latestCtx?.mode !== "tui") return;
+				if (data && typeof data === "object") {
+					(data as { handled?: boolean }).handled = true;
+				}
+				void openSwitcher(latestCtx, "web-chats");
+			}) ?? null;
 	};
 
 	attachGwBusyListener();
@@ -1901,6 +2056,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 	pi.on("session_start", (event, ctx) => {
 		isShutDown = false;
 		currentOpHandledExit = false;
+		currentOpActivatedFallback = false;
 		currentOpInFlight = false;
 		terminalFocused = true;
 		pendingBlurSeq = 0;
@@ -2110,6 +2266,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		stopUnreadFocusTimer();
 		unsubGwBusy?.();
 		unsubGwBusy = null;
+		unsubOpenWebChats?.();
+		unsubOpenWebChats = null;
 		unsubTerminalInput?.();
 		unsubTerminalInput = null;
 		unsubRawFocus?.();
@@ -2123,6 +2281,10 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 		activeSpawnController = null;
 		newSessionInFlight = false;
 		currentShortcutOpInFlight = false;
+		const termTui = shiftCaptureTui ?? ownedTui ?? getActiveTui();
+		const wasShiftCaptureEnabled = shiftCaptureEnabled;
+		const wasParkedInMux = parkedInMux;
+		const resetShiftSeq = formatShiftSeq;
 		homePromptApproved = false;
 		parkedInMux = false;
 		tracker.stop();
@@ -2146,10 +2308,13 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			setActiveTui(null);
 		}
 		ownedTui = null;
+		shiftCaptureTui = null;
+		shiftCaptureEnabled = false;
 		sidebarMounted = false;
 
 		const handledByOp = currentOpHandledExit;
 		currentOpHandledExit = false;
+		let quitSwappedFallback = false;
 		if (event?.reason === "quit" && !handledByOp) {
 			const curFile = ctx?.sessionManager?.getSessionFile?.();
 			const sessionUntouched = isSessionUntouchedForWorktreeCleanup(ctx?.sessionManager, curFile || undefined);
@@ -2197,6 +2362,7 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 									signalOldPid: false,
 								});
 								spawnedDetached = true;
+								quitSwappedFallback = true;
 								break;
 							} catch {}
 						}
@@ -2209,6 +2375,19 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 					.map((hb) => hb.cwd);
 				tryCleanupUntouchedAutoWorktree(ctx.cwd, otherCwds);
 			}
+		}
+		const swappedToAnotherPi = (handledByOp && currentOpActivatedFallback) || quitSwappedFallback;
+		currentOpActivatedFallback = false;
+		if (
+			wasShiftCaptureEnabled &&
+			!wasParkedInMux &&
+			event?.reason !== "reload" &&
+			!swappedToAnotherPi &&
+			resetShiftSeq
+		) {
+			try {
+				termTui?.terminal?.write?.(resetShiftSeq(false, inTmux()));
+			} catch {}
 		}
 	});
 
@@ -2240,8 +2419,8 @@ export default function sessionMuxExtension(pi: ExtensionAPI, opts?: SessionMuxE
 			return { action: "continue" };
 		}
 
-		const PICK_FOLDER = "Pick a project folder (Alt+S -> o)";
-		const OPEN_SWITCHER = "Open session switcher (Alt+S)";
+		const PICK_FOLDER = "Pick a project folder";
+		const OPEN_SWITCHER = "Open session switcher";
 		const CONTINUE_HOME = "Continue in ~ for this session";
 		const choice = await ctx.ui.select("Working directory is ~ (no project rules or memory will load)", [
 			PICK_FOLDER,

@@ -17,7 +17,13 @@ import {
 	type GeminiWebChatSummary,
 	getGeminiWebChatBridge,
 } from "../_shared/gemini-web-bridge.ts";
-import { createPanelTheme, type PanelColorRole, type PanelTheme, SAFE_RESET } from "../_shared/panel-theme.ts";
+import {
+	createPanelTheme,
+	type PanelColorRole,
+	type PanelTheme,
+	type PanelTintRole,
+	SAFE_RESET,
+} from "../_shared/panel-theme.ts";
 import { VisualRangeSelection } from "../_shared/visual-select.ts";
 import { deleteWordBackward } from "../_shared/word-edit.ts";
 import { type DeleteSessionResult, normalizeSessionPath } from "./archive.ts";
@@ -121,6 +127,7 @@ interface WebChatRestoreState {
 	selectedCid?: string;
 	items: GeminiWebChatSummary[];
 	accounts: number[];
+	fetchedAccounts: number[];
 	errorsByAccount: Record<string, string>;
 	fromCache: boolean;
 	targetCwd: string;
@@ -148,6 +155,7 @@ type InputMode =
 			scrollOffset: number;
 			accountFilter: number | null;
 			accounts: number[];
+			fetchedAccounts: Set<number>;
 			targetCwd: string;
 			loading: boolean;
 			error: string | null;
@@ -1353,7 +1361,11 @@ export class SessionMuxPicker implements Component {
 		this.#stateVersion += 1;
 	}
 
-	#fetchWebChats(mode: Extract<InputMode, { kind: "web-chats" }>, refresh: boolean): void {
+	#fetchWebChats(
+		mode: Extract<InputMode, { kind: "web-chats" }>,
+		refresh: boolean,
+		opts?: { backgroundRevalidate?: boolean },
+	): void {
 		const bridge = this.#webChatBridge;
 		if (!bridge) {
 			mode.loading = false;
@@ -1370,7 +1382,6 @@ export class SessionMuxPicker implements Component {
 		this.#stateVersion += 1;
 
 		const requestedAccount = mode.accountFilter;
-		const preserveCid = mode.filtered[mode.selectedIndex]?.cid;
 		void bridge
 			.listChats({
 				allAccounts: requestedAccount === null,
@@ -1383,6 +1394,7 @@ export class SessionMuxPicker implements Component {
 				if (this.#disposed || reqSeq !== this.#webChatsReqSeq || this.#inputMode?.kind !== "web-chats") return;
 				this.#webChatsAbort = null;
 				const current = this.#inputMode;
+				const preserveCid = current.filtered[current.selectedIndex]?.cid;
 				const incomingItems = res.items.map(sanitizeWebChatSummary);
 				const incomingErrors = sanitizeWebErrorsMap(res.errorsByAccount);
 				let nextItems: GeminiWebChatSummary[];
@@ -1390,7 +1402,13 @@ export class SessionMuxPicker implements Component {
 				if (requestedAccount === null) {
 					nextItems = incomingItems;
 					nextErrors = incomingErrors;
+					if (refresh) {
+						current.fetchedAccounts.clear();
+					}
 				} else {
+					if (refresh) {
+						current.fetchedAccounts.add(requestedAccount);
+					}
 					const incomingKeys = new Set(incomingItems.map((it) => `${it.account}:${it.cid}`));
 					const keptSiblings = current.items.filter(
 						(it) => it.account !== requestedAccount && !incomingKeys.has(`${it.account}:${it.cid}`),
@@ -1419,14 +1437,24 @@ export class SessionMuxPicker implements Component {
 				}
 				this.#refilterWebChatsMode(current, current.query, preserveCid);
 				this.#tui.requestRender();
+				if (!refresh && res.fromCache && !this.#disableTimers && !this.#disposed && this.#inputMode === current) {
+					this.#fetchWebChats(current, true, { backgroundRevalidate: true });
+					this.#tui.requestRender();
+				}
 			})
 			.catch((err) => {
 				if (this.#disposed || reqSeq !== this.#webChatsReqSeq || this.#inputMode?.kind !== "web-chats") return;
 				this.#webChatsAbort = null;
 				if (err instanceof Error && err.name === "AbortError") return;
 				const current = this.#inputMode;
+				const msg = sanitizeWebText(err instanceof Error ? err.message : String(err));
 				current.loading = false;
-				current.error = sanitizeWebText(err instanceof Error ? err.message : String(err));
+				if (opts?.backgroundRevalidate && current.items.length > 0) {
+					current.error = null;
+					this.#notice = `Live refresh failed: ${msg}`;
+				} else {
+					current.error = msg;
+				}
 				this.#stateVersion += 1;
 				this.#tui.requestRender();
 			});
@@ -1445,6 +1473,7 @@ export class SessionMuxPicker implements Component {
 				scrollOffset: 0,
 				accountFilter: restore.accountFilter,
 				accounts: [...restore.accounts],
+				fetchedAccounts: new Set(restore.fetchedAccounts),
 				targetCwd: restore.targetCwd,
 				loading: false,
 				error: null,
@@ -1470,6 +1499,7 @@ export class SessionMuxPicker implements Component {
 			scrollOffset: 0,
 			accountFilter: null,
 			accounts: [],
+			fetchedAccounts: new Set(),
 			targetCwd: this.#currentCwd,
 			loading: Boolean(this.#webChatBridge),
 			error: this.#webChatBridge ? null : "Gemini Web extension is not loaded",
@@ -1986,21 +2016,21 @@ export class SessionMuxPicker implements Component {
 				return;
 			}
 			if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
-				const wasLoading = mode.loading;
+				const options: (number | null)[] = [null, ...mode.accounts];
+				if (options.length <= 1) {
+					return;
+				}
 				this.#abortWebChatsFetch();
 				mode.loading = false;
-				const options: (number | null)[] = [null, ...mode.accounts];
-				if (options.length > 1) {
-					const curIdx = Math.max(0, options.indexOf(mode.accountFilter));
-					const step = matchesKey(data, "shift+tab") ? -1 : 1;
-					const nextIdx = (curIdx + step + options.length) % options.length;
-					mode.accountFilter = options[nextIdx] ?? null;
-					this.#refilterWebChatsMode(mode, mode.query, mode.filtered[mode.selectedIndex]?.cid);
-					this.#tui.requestRender();
-				} else if (wasLoading) {
-					this.#stateVersion += 1;
-					this.#tui.requestRender();
+				const curIdx = Math.max(0, options.indexOf(mode.accountFilter));
+				const step = matchesKey(data, "shift+tab") ? -1 : 1;
+				const nextIdx = (curIdx + step + options.length) % options.length;
+				mode.accountFilter = options[nextIdx] ?? null;
+				this.#refilterWebChatsMode(mode, mode.query, mode.filtered[mode.selectedIndex]?.cid);
+				if (!this.#disableTimers && mode.accountFilter !== null && !mode.fetchedAccounts.has(mode.accountFilter)) {
+					this.#fetchWebChats(mode, true, { backgroundRevalidate: true });
 				}
+				this.#tui.requestRender();
 				return;
 			}
 			if (!mode.searchMode) {
@@ -2042,6 +2072,7 @@ export class SessionMuxPicker implements Component {
 						selectedCid: mode.filtered[mode.selectedIndex]?.cid,
 						items: [...mode.items],
 						accounts: [...mode.accounts],
+						fetchedAccounts: [...mode.fetchedAccounts],
 						errorsByAccount: { ...mode.errorsByAccount },
 						fromCache: mode.fromCache,
 						targetCwd: mode.targetCwd,
@@ -2635,22 +2666,35 @@ export class SessionMuxPicker implements Component {
 		const item = row.item;
 		const isSelected = rowIndex === this.#selectedRowIndex;
 		const spinner = spinnerChar ?? SPINNER_FRAMES[this.#spinnerFrame] ?? "⠋";
+		const prog = item.progress;
+		const accentRole: PanelTintRole | null =
+			item.kind !== "opened" || item.isCurrent || item.isBusy
+				? null
+				: prog?.status === "aborted" || prog?.outcomeKind === "blocked"
+					? "error"
+					: prog?.outcomeKind === "needs_input"
+						? "warning"
+						: item.unreadDone
+							? "success"
+							: null;
+		const formatMarker = (glyph: string, role: PanelColorRole): string =>
+			isSelected
+				? pt.fg(role, `›${glyph}`)
+				: inVisual
+					? `${pt.fg("active", "▌")}${pt.fg(role, glyph)}`
+					: pt.fg(role, `${glyph} `);
 		let marker: string;
 		if (item.kind === "opened") {
 			if (item.isCurrent) {
 				marker = pt.fg("active", isSelected ? "›●" : inVisual ? "▌●" : "● ", { bold: true });
 			} else if (item.isBusy) {
-				marker = isSelected
-					? pt.fg("warning", `›${spinner}`)
-					: inVisual
-						? `${pt.fg("active", "▌")}${pt.fg("warning", spinner)}`
-						: pt.fg("warning", `${spinner} `);
+				marker = formatMarker(spinner, "active");
+			} else if (prog?.status === "aborted" || prog?.outcomeKind === "blocked") {
+				marker = formatMarker("✗", "error");
+			} else if (prog?.outcomeKind === "needs_input") {
+				marker = formatMarker("?", "warning");
 			} else if (item.unreadDone) {
-				marker = isSelected
-					? pt.fg("success", "›✓")
-					: inVisual
-						? `${pt.fg("active", "▌")}${pt.fg("success", "✓")}`
-						: pt.fg("success", "✓ ");
+				marker = formatMarker("✓", "success");
 			} else {
 				marker = isSelected ? pt.fg("active", "› ", { bold: true }) : inVisual ? pt.fg("active", "▌ ") : "  ";
 			}
@@ -2658,7 +2702,6 @@ export class SessionMuxPicker implements Component {
 			marker = isSelected ? pt.fg("active", "› ", { bold: true }) : inVisual ? pt.fg("active", "▌ ") : "  ";
 		}
 
-		const prog = item.progress;
 		const rightBadges: string[] = [];
 		if (prog?.pill) {
 			rightBadges.push(pt.fg(resolveProgressPillRole(prog), prog.pill));
@@ -2668,12 +2711,22 @@ export class SessionMuxPicker implements Component {
 			if (item.isCurrent) {
 				rightBadges.push(pt.fg("active", "current"));
 			} else if (item.isBusy) {
-				rightBadges.push(pt.fg("warning", "working"));
+				rightBadges.push(pt.fg("active", prog?.status === "planning" ? "planning" : "working"));
+			} else if (prog?.status === "aborted") {
+				rightBadges.push(pt.fg("error", "aborted"));
+				if (!item.inPool) rightBadges.push(pt.fg("muted", "pane"));
+			} else if (prog?.outcomeKind === "needs_input") {
+				rightBadges.push(pt.fg("warning", "need input"));
+				if (!item.inPool) rightBadges.push(pt.fg("muted", "pane"));
+			} else if (prog?.outcomeKind === "blocked") {
+				rightBadges.push(pt.fg("error", "blocked"));
+				if (!item.inPool) rightBadges.push(pt.fg("muted", "pane"));
+			} else if (prog?.outcomeKind === "next_step") {
+				rightBadges.push(pt.fg(item.unreadDone ? "success" : "muted", "next step"));
+				if (!item.inPool) rightBadges.push(pt.fg("muted", "pane"));
 			} else if (item.unreadDone) {
 				rightBadges.push(pt.fg("success", "done"));
-				if (!item.inPool) {
-					rightBadges.push(pt.fg("muted", "pane"));
-				}
+				if (!item.inPool) rightBadges.push(pt.fg("muted", "pane"));
 			} else if (!item.inPool) {
 				rightBadges.push(pt.fg("muted", "pane"));
 			} else {
@@ -2698,11 +2751,11 @@ export class SessionMuxPicker implements Component {
 		const rightW = visibleWidth(rightStr);
 		const leftBudget = Math.max(8, width - rightW - 2);
 		const titleRole: PanelColorRole = item.kind === "opened" && item.isCurrent ? "active" : "text";
-		const rawLeft = `${marker} ${pt.fg(titleRole, item.title, { bold: isSelected })}`;
+		const rawLeft = `${marker} ${pt.fg(titleRole, item.title, { bold: isSelected || accentRole !== null })}`;
 		const safeLeft = truncateToWidth(rawLeft, leftBudget, "…");
 		const gap = Math.max(1, width - visibleWidth(safeLeft) - rightW);
 		const line = padExact(`${safeLeft}${" ".repeat(gap)}${rightStr}`, width);
-		return isSelected || inVisual ? pt.bgSelected(line) : line;
+		return isSelected || inVisual ? pt.bgSelected(line) : accentRole ? pt.bgTint(accentRole, line) : line;
 	}
 
 	#renderPreviewLines(width: number, height: number, pt: PanelTheme): string[] {
@@ -2774,8 +2827,8 @@ export class SessionMuxPicker implements Component {
 		lines.push(...titleWrapped);
 
 		const statusMap: Record<SessionRunStatus, [string, PanelColorRole]> = {
-			working: ["◐ Working", "warning"],
-			planning: ["◌ Planning", "warning"],
+			working: ["◐ Working", "active"],
+			planning: ["◌ Planning", "active"],
 			done: ["✓ Done", "success"],
 			idle: ["○ Idle", "success"],
 			aborted: ["✗ Aborted", "error"],
@@ -2785,7 +2838,13 @@ export class SessionMuxPicker implements Component {
 			prog?.status ?? (item.kind === "opened" ? (item.isBusy ? "working" : "idle") : "idle");
 		const [statusText, statusRole] = statusMap[statusKey];
 		const stateTag =
-			item.kind === "opened" && item.isCurrent ? pt.fg("active", "Current") : pt.fg(statusRole, statusText);
+			item.kind === "opened" && item.isCurrent
+				? pt.fg("active", "Current")
+				: item.kind === "opened" && !item.isBusy && prog?.outcomeKind === "needs_input"
+					? pt.fg("warning", "? Need input")
+					: item.kind === "opened" && !item.isBusy && prog?.outcomeKind === "blocked"
+						? pt.fg("error", "✗ Blocked")
+						: pt.fg(statusRole, statusText);
 		const dirLabel = pt.fg("muted", formatDisplayPath(item.cwd, this.#homeDir));
 		const age = formatRelativeAge(item.modifiedMs);
 		const metaParts = [stateTag, dirLabel, ...(age ? [pt.fg("faint", age)] : [])];
@@ -2840,7 +2899,7 @@ export class SessionMuxPicker implements Component {
 				step.status === "completed"
 					? (["✓", "success", false] as const)
 					: step.status === "in_progress"
-						? (["▸", "warning", true] as const)
+						? (["▸", "active", true] as const)
 						: step.status === "failed"
 							? (["✗", "error", false] as const)
 							: step.status === "skipped"
@@ -2895,7 +2954,7 @@ export class SessionMuxPicker implements Component {
 		spinnerChar: string,
 	): string {
 		const cursor = isSelected ? pt.fg("active", "›", { bold: true }) : " ";
-		const statusMark = item.inProgress ? pt.fg("warning", spinnerChar) : item.isPinned ? pt.fg("warning", "★") : " ";
+		const statusMark = item.inProgress ? pt.fg("active", spinnerChar) : item.isPinned ? pt.fg("warning", "★") : " ";
 		const rightBadges: string[] = [];
 		const matFile = item.materializedSessionFile;
 		if (matFile) {
@@ -2947,7 +3006,7 @@ export class SessionMuxPicker implements Component {
 		lines.push(...titleLines);
 
 		const stateParts: string[] = [`/u/${item.account}`];
-		if (item.inProgress) stateParts.push(pt.fg("warning", "in progress"));
+		if (item.inProgress) stateParts.push(pt.fg("active", "in progress"));
 		if (item.isPinned) stateParts.push(pt.fg("warning", "pinned"));
 		const cleanModel = sanitizeWebText(item.model).trim();
 		if (cleanModel) stateParts.push(pt.fg("muted", cleanModel));

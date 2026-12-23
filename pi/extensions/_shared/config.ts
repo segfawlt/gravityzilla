@@ -62,6 +62,7 @@ export interface KeymapsConfig {
 	toggleMarginSidebar: string;
 	focusMarginSidebar: string;
 	toggleBtw: string;
+	fullscreenBtw: string;
 	modelPicker: string;
 	nextModel: string;
 	prevModel: string;
@@ -91,6 +92,7 @@ export const DEFAULT_KEYMAPS: Readonly<KeymapsConfig> = {
 	toggleMarginSidebar: "alt+.",
 	focusMarginSidebar: "alt+l",
 	toggleBtw: "alt+b",
+	fullscreenBtw: "alt+f",
 	modelPicker: "alt+p",
 	nextModel: "alt+]",
 	prevModel: "alt+[",
@@ -303,6 +305,7 @@ export function normalizeKeymapsSection(raw: unknown): KeymapsConfig {
 		toggleMarginSidebar,
 		focusMarginSidebar: pick("focusMarginSidebar"),
 		toggleBtw: pick("toggleBtw"),
+		fullscreenBtw: pick("fullscreenBtw"),
 		modelPicker: pick("modelPicker"),
 		nextModel: pick("nextModel"),
 		prevModel: pick("prevModel"),

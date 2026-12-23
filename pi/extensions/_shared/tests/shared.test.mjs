@@ -95,7 +95,7 @@ import {
 	readChildLines,
 	setLayoutRoot,
 } from "../pi-tui-adapter.ts";
-import { getExistingRightDock, getOrCreateRightDock } from "../right-dock.ts";
+import { computeCompactLeftWidth, getExistingRightDock, getOrCreateRightDock } from "../right-dock.ts";
 import { VisualRangeSelection } from "../visual-select.ts";
 import { deleteWordBackward, deleteWordForward, findWordBoundaryLeft, findWordBoundaryRight } from "../word-edit.ts";
 
@@ -292,7 +292,7 @@ test("RightDock clears and replaces stale instances across createInteractiveTuiR
 
 		const dock3 = getOrCreateRightDock(uiProxy);
 		assert.ok(dock3);
-		assert.equal(dock3.version, 4);
+		assert.equal(dock3.version, 6);
 		assert.notEqual(dock3, staleDock);
 		assert.equal(renderer[DOCK_SYM], dock3);
 
@@ -797,7 +797,7 @@ test("panel-theme.ts uses generic hash-based roles without cavecrew overrides", 
 });
 
 test("panel-theme.ts paints surfaces, restores bg after resets, and handles empty-bg / colliding-bg themes", () => {
-	const makeLiveTheme = (bgs) =>
+	const makeLiveTheme = (bgs, fgOverrides = {}) =>
 		new Theme(
 			{
 				accent: "#9abffe",
@@ -849,6 +849,7 @@ test("panel-theme.ts paints surfaces, restores bg after resets, and handles empt
 				thinkingXhigh: "#d9c6ff",
 				thinkingMax: "#ff729a",
 				bashMode: "#7ffe91",
+				...fgOverrides,
 			},
 			bgs,
 			"truecolor",
@@ -904,10 +905,65 @@ test("panel-theme.ts paints surfaces, restores bg after resets, and handles empt
 	assert.equal(noBg.bgSelected("hi"), "\x1b[7mhi\x1b[27m");
 	assert.equal(noBg.paintSurface("modal", `a${FULL_RESET}b`), `a${SAFE_RESET}\x1b[49mb${FULL_RESET}`);
 
-	// 4. Stub theme always has modal + selectedBg
+	// 4. Stub theme always has modal + selectedBg + distinct RGB tints
 	const stub = createPanelTheme({ appearance: "dark" });
 	assert.equal(stub.hasSelectedBg(), true);
 	assert.ok(stub.paintSurface("modal", "ok").startsWith("\x1b[48;2;29;25;17m"));
+	const stubWarnTint = stub.bgTint("warning", "w");
+	const stubOkTint = stub.bgTint("success", "s");
+	const stubErrTint = stub.bgTint("error", "e");
+	assert.notEqual(stubWarnTint, stubOkTint);
+	assert.notEqual(stubOkTint, stubErrTint);
+	assert.notEqual(stubWarnTint, stubErrTint);
+	assert.match(stubWarnTint.replaceAll("\x1b", "<ESC>"), /^<ESC>\[48;2;\d+;\d+;\d+mw<ESC>\[49m$/);
+	const stubLight = createPanelTheme({ appearance: "light" });
+	assert.notEqual(stubLight.bgTint("warning", "w"), stubWarnTint);
+	assert.notEqual(stubLight.bgTint("warning", "w"), stubLight.bgTint("success", "s"));
+	assert.notEqual(stubLight.bgTint("success", "s"), stubLight.bgTint("error", "e"));
+
+	// 5. Live RGB bgTint mixes against modalBg, rewrites resets, and updates signature
+	assert.equal(
+		distinct.bgTint("warning", `a${FULL_RESET}b\x1b[49mc`),
+		`\x1b[48;2;60;62;43ma${SAFE_RESET}\x1b[48;2;60;62;43mb\x1b[48;2;60;62;43mc\x1b[49m`,
+	);
+	assert.ok(distinct.bgTint("success", "ok").startsWith("\x1b[48;2;40;62;48m"));
+	assert.ok(distinct.bgTint("error", "err").startsWith("\x1b[48;2;60;40;50m"));
+	const nestedInModal = distinct.paintSurface("modal", `a${distinct.bgTint("warning", "b")}c`);
+	assert.equal(nestedInModal, `\x1b[48;2;23;26;30ma\x1b[48;2;60;62;43mb\x1b[48;2;23;26;30mc${FULL_RESET}`);
+	const altFgTheme = createPanelTheme(
+		makeLiveTheme(
+			{
+				selectedBg: "#1d2025",
+				searchMatchBg: "#3b4659",
+				userMessageBg: "#171a1e",
+				customMessageBg: "#171a1e",
+				toolPendingBg: "#111317",
+				toolSuccessBg: "#171a1e",
+				toolErrorBg: "#412a34",
+			},
+			{ warning: "#ffaa00" },
+		),
+	);
+	assert.notEqual(altFgTheme.signature, distinct.signature);
+
+	// 6. No-bg live theme leaves bgTint unpainted (no reverse-video or RGB fills)
+	assert.equal(noBg.bgTint("warning", "hi"), "hi");
+	assert.equal(noBg.bgTint("success", "hi"), "hi");
+	assert.equal(noBg.bgTint("error", "hi"), "hi");
+
+	// 7. Non-RGB ANSI-16/256 fg with RGB selectedBg falls back to stub RGB tint without throwing
+	const ansi16Theme = createPanelTheme({
+		appearance: "dark",
+		name: "ansi16-test",
+		fg: (_tok, t) => t,
+		getFgAnsi: () => "\x1b[33m",
+		getBgAnsi: (tok) =>
+			tok === "selectedBg" ? "\x1b[48;2;29;32;37m" : tok === "userMessageBg" ? "\x1b[48;2;23;26;30m" : "\x1b[49m",
+	});
+	assert.match(
+		ansi16Theme.bgTint("warning", "ok").replaceAll("\x1b", "<ESC>"),
+		/^<ESC>\[48;2;\d+;\d+;\d+mok<ESC>\[49m$/,
+	);
 });
 
 test("details-parser.ts handles nested/fenced/streaming blocks in sub-linear streaming time", () => {
@@ -1924,7 +1980,7 @@ test("RightDock v4 renders right tab strip at narrow slice width 32 when termina
 	try {
 		const dock = getOrCreateRightDock(tui);
 		assert.ok(dock);
-		assert.equal(dock.version, 4);
+		assert.equal(dock.version, 6);
 
 		const selected = [];
 		const bodyClicks = [];
@@ -2024,4 +2080,221 @@ test("RightDock v4 renders right tab strip at narrow slice width 32 when termina
 	} finally {
 		tui.stop({ preserveScreen: true });
 	}
+});
+
+test("RightDock v5 supports fullscreen zoom beyond 64 cols and delegates LAYOUT_NODE while keeping primaryScrollView", async () => {
+	const { ScrollView, TuiAltScreen, VStack } = await import("@earendil-works/pi-tui");
+	const terminal = {
+		columns: 120,
+		rows: 24,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+	const mainScroll = new ScrollView(
+		{ render: () => Array.from({ length: 30 }, (_, i) => `MAIN_ROW_${i}`), invalidate() {} },
+		{ primary: true, follow: "end" },
+	);
+	const sideScroll = new ScrollView(
+		{ render: () => Array.from({ length: 30 }, (_, i) => `SIDE_ROW_${i}`), invalidate() {} },
+		{ primary: false, follow: "end", overscroll: "contain" },
+	);
+	const sideRoot = new VStack([{ component: sideScroll, basis: 0, grow: 1, shrink: 1, minSize: 1 }]);
+	const tui = new TuiAltScreen(terminal, false);
+	tui.setLayoutRoot(mainScroll);
+	tui.start();
+	try {
+		const dock = getOrCreateRightDock(tui);
+		assert.ok(dock);
+		assert.equal(dock.version, 6);
+		const leftPane = dock.register({
+			id: "left-test",
+			side: "left",
+			priority: 10,
+			isVisible: () => true,
+			component: { render: () => Array.from({ length: 24 }, (_, i) => `LEFT_ROW_${i}`), invalidate() {} },
+		});
+		const rightPane = dock.register({
+			id: "right-scroll",
+			side: "right",
+			priority: 20,
+			isVisible: () => true,
+			component: sideRoot,
+		});
+		const unsubTab = dock.registerTab({ id: "right-scroll", label: "/btw", order: 20, onSelect: () => {} });
+
+		// Normal split frame keeps primaryScrollView on mainScroll
+		tui.renderNow?.();
+		const frameNormal = tui.currentLayout;
+		assert.equal(frameNormal?.primaryScrollView, mainScroll);
+		const rightBoxNormal = frameNormal?.root?.children?.[2];
+		assert.ok(rightBoxNormal && rightBoxNormal.rect.width <= 64);
+
+		// Fullscreen hides left + center and expands right host to all 120 columns
+		assert.equal(rightPane.toggleFullscreen(), true);
+		assert.equal(rightPane.isFullscreen(), true);
+		tui.renderNow?.();
+		const frameFull = tui.currentLayout;
+		const fullRightBox = frameFull?.root?.children?.[0];
+		assert.ok(fullRightBox && fullRightBox.rect.width === 120);
+		assert.equal(frameFull?.root?.children?.length, 1);
+
+		// Exiting fullscreen restores split layout
+		rightPane.setFullscreen(false);
+		assert.equal(rightPane.isFullscreen(), false);
+		tui.renderNow?.();
+		assert.equal(tui.currentLayout?.root?.children?.length, 3);
+
+		unsubTab();
+		leftPane.dispose();
+		rightPane.dispose();
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+});
+
+test("RightDock v6 supports equalCenterSplit with compact left rail and far-right suppressLeft push without reflow", () => {
+	assert.equal(computeCompactLeftWidth(120), 22);
+	assert.equal(computeCompactLeftWidth(140), 22);
+	assert.equal(computeCompactLeftWidth(160), 25);
+	assert.equal(computeCompactLeftWidth(200), 25);
+
+	const runCase = (cols) => {
+		const tui = new TuiAltScreen(makeFakeTerminal(cols, 24), false);
+		const editor = {
+			render: (w) => Array.from({ length: 24 }, () => `M`.repeat(w)),
+			invalidate() {},
+			onExtensionShortcut: () => false,
+		};
+		tui.setLayoutRoot(editor);
+		tui.setFocus(editor);
+		tui.start();
+		try {
+			const dock = getOrCreateRightDock(tui);
+			assert.ok(dock);
+			assert.equal(dock.version, 6);
+
+			const leftSlot = dock.register({
+				id: "session-mux-opened",
+				side: "left",
+				priority: 10,
+				isVisible: () => true,
+				preferredWidth: (c, _r, _b, ctx) => (ctx?.rightPaneId === "btw-chat" ? computeCompactLeftWidth(c) : 32),
+				component: { render: (w) => Array.from({ length: 24 }, () => "L".repeat(w)), invalidate() {} },
+			});
+			const rightSlot = dock.register({
+				id: "btw-chat",
+				side: "right",
+				priority: 20,
+				equalCenterSplit: true,
+				isVisible: () => true,
+				preferredWidth: (c, _r, both, ctx) => {
+					const rail = both || ctx?.farRightVisible ? computeCompactLeftWidth(c) : 0;
+					return Math.max(24, Math.floor((c - rail) / 2));
+				},
+				component: { render: (w) => Array.from({ length: 24 }, () => "B".repeat(w)), invalidate() {} },
+			});
+
+			let farVisible = false;
+			const farSlot = dock.register({
+				id: "alt-leader-aux",
+				side: "far-right",
+				priority: 30,
+				suppressLeft: true,
+				isVisible: () => farVisible,
+				preferredWidth: (c) => computeCompactLeftWidth(c),
+				component: { render: (w) => Array.from({ length: 24 }, () => "K".repeat(w)), invalidate() {} },
+			});
+
+			const rail = computeCompactLeftWidth(cols);
+			const expectedRight = Math.floor((cols - rail) / 2);
+			const expectedMain = cols - rail - expectedRight;
+
+			// 1. Left + Main + /btw
+			tui.renderNow?.();
+			const normal = tui.currentLayout?.root?.children ?? [];
+			assert.equal(normal.length, 3);
+			assert.deepEqual(
+				normal.map((c) => c.rect.width),
+				[rail, expectedMain, expectedRight],
+			);
+
+			// 2. Far-right suppressLeft hides Left while keeping Main and /btw at identical widths
+			farVisible = true;
+			farSlot.sync();
+			tui.renderNow?.();
+			const pushed = tui.currentLayout?.root?.children ?? [];
+			assert.equal(pushed.length, 3);
+			assert.deepEqual(
+				pushed.map((c) => c.rect.width),
+				[expectedMain, expectedRight, rail],
+			);
+
+			// Clicking Main area blurs focused right or far-right pane
+			rightSlot.focus();
+			assert.equal(rightSlot.isFocused(), true);
+			dock.splitRoot.handleMouse({
+				type: "press",
+				button: "left",
+				x: expectedMain - 1,
+				y: 5,
+				screenX: expectedMain - 1,
+				screenY: 5,
+				width: cols,
+				height: 24,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.equal(rightSlot.isFocused(), false);
+
+			// 3. Fullscreen /btw + far-right Keys preserves fullscreen state and reserves far-right rail
+			rightSlot.setFullscreen(true);
+			assert.equal(rightSlot.isFullscreen(), true);
+			tui.renderNow?.();
+			const fullPushed = tui.currentLayout?.root?.children ?? [];
+			assert.equal(fullPushed.length, 2);
+			assert.deepEqual(
+				fullPushed.map((c) => c.rect.width),
+				[cols - rail, rail],
+			);
+
+			// Dismissing far-right restores 100% fullscreen width
+			farVisible = false;
+			farSlot.sync();
+			assert.equal(rightSlot.isFullscreen(), true);
+			tui.renderNow?.();
+			const fullOnly = tui.currentLayout?.root?.children ?? [];
+			assert.equal(fullOnly.length, 1);
+			assert.equal(fullOnly[0].rect.width, cols);
+
+			// Exiting fullscreen restores Left + Main + /btw
+			rightSlot.setFullscreen(false);
+			tui.renderNow?.();
+			assert.deepEqual(
+				(tui.currentLayout?.root?.children ?? []).map((c) => c.rect.width),
+				[rail, expectedMain, expectedRight],
+			);
+
+			farSlot.dispose();
+			rightSlot.dispose();
+			leftSlot.dispose();
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	};
+
+	runCase(140);
+	runCase(160);
 });

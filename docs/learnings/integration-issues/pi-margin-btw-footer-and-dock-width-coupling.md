@@ -5,6 +5,7 @@ module: pi/extensions/margin-overview/index.ts
 tags: [pi-extensions, right-dock, margin-overview, btw-chat, session-mux, width, footer]
 problem_type: integration-issue
 date: 2026-12-21
+last_updated: 2026-12-22
 ---
 
 # Margin Overview Owns `/btw` Non-Docked Footer Width and Shares `RightDock` Defaults
@@ -27,7 +28,8 @@ Shrinking `margin-overview` from `30%`/`34%` to `23%`/`26%` to give `session-mux
 
 1. Leave `RightDock`'s default fallback widths (`0.30` / `0.34`) unchanged so `btw-chat` and standalone `RightDock` callers keep their wider reading column.
 2. Register explicit `preferredWidth` callbacks on `margin-overview` (`both ? min(36, max(26, floor(cols * 0.23))) : min(44, max(28, floor(cols * 0.26)))`) and `session-mux` (`both ? min(34, max(26, floor(cols * 0.23))) : min(36, max(26, floor(cols * 0.24)))`).
-3. In `margin-overview/index.ts` `mountFooter()`, branch on `isSidebarVisibleNow(tui)` vs `btwOpen`: reserve `26%` (`28..44`) when Margin is visible, and preserve `Math.max(34, Math.floor(cols * 0.34))` when only `/btw` is open in non-docked overlay fallback mode.
+3. In `margin-overview/index.ts` `mountFooter()`, branch on `isSidebarVisibleNow(tui)` vs `btwOpen`: reserve `26%` (`28..44`) when Margin is visible, and preserve `Math.max(34, Math.floor(cols * 0.5))` when only `/btw` is open in non-docked overlay fallback mode (matching `btw-chat/index.ts` `width: "50%"`).
+4. When docked, `btw-chat` opts into `equalCenterSplit: true` with `computeCompactLeftWidth` so Main and `/btw` split the space outside the compact rail 50/50 without widening `RightDock`'s default `0.30`/`0.34` fallbacks. See also [RightDock far-right rail swap, equalCenterSplit, and fullscreen coexistence](./pi-right-dock-far-right-rail-swap-and-equal-split.md).
 
 ## Why This Works
 
@@ -40,4 +42,4 @@ Shrinking `margin-overview` from `30%`/`34%` to `23%`/`26%` to give `session-mux
 
 ## References
 
-0
+1

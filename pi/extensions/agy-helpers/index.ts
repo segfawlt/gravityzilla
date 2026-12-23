@@ -192,7 +192,7 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 			description,
 			handler: async (args, ctx: ExtensionContext) => {
 				if (ctx.model?.provider !== "antigravity") {
-					ctx.ui.notify(`/${name} requires an Antigravity model (select one with Alt+P or /model).`, "warning");
+					ctx.ui.notify(`/${name} requires an Antigravity model (select one with /model).`, "warning");
 					return;
 				}
 				const message = formatAliasMessage(name, args);
@@ -282,7 +282,7 @@ export default function agyHelpersExtension(pi: ExtensionAPI) {
 		description: "Antigravity permission mode (/mode [auto | plan | default | lock | unlock | status])",
 		handler: async (args, ctx: ExtensionContext) => {
 			if (ctx.model?.provider !== "antigravity") {
-				ctx.ui.notify("/mode requires an Antigravity model (select one with Alt+P or /model).", "warning");
+				ctx.ui.notify("/mode requires an Antigravity model (select one with /model).", "warning");
 				return;
 			}
 			const cfg = ensureConfig();

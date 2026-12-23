@@ -247,3 +247,100 @@ test("cleanup-worker.mjs invokes agy only for UUID cids and skips c_<hex> while 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("deleteSessionAndConversation forwards pre-extracted gemini-web:run sessionIds and title on delete success only", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "smux-gw-meta-"));
+	const calls = [];
+	try {
+		registerGeminiWebChatBridge({
+			async listChats() {
+				return { items: [], accounts: [], errorsByAccount: {}, fromCache: false };
+			},
+			async openOrMaterializeChat(opts) {
+				return {
+					sessionFile: "",
+					cwd: opts.targetCwd,
+					sessionId: "",
+					title: "",
+					created: false,
+					appendedTurns: 0,
+					inProgress: false,
+				};
+			},
+			async onLocalSessionDeleted(sessionFile, meta) {
+				calls.push({ sessionFile, meta });
+			},
+		});
+
+		const runFile = join(dir, "gw-run.jsonl");
+		writeFileSync(
+			runFile,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-12-20T00:00:00Z", cwd: dir }),
+				JSON.stringify({ type: "session_info", name: "Fresh Web Chat" }),
+				JSON.stringify({
+					type: "custom",
+					customType: "gemini-web:run",
+					data: { version: 1, sessionId: "pi-gw-fresh-01", cid: "c_fresh123", updatedAt: 1 },
+				}),
+				JSON.stringify({
+					type: "message",
+					message: { role: "assistant", provider: "gemini-web", responseId: "pi-gw-anchor-02/1|fp" },
+				}),
+			].join("\n")}\n`,
+		);
+
+		const resOk = await deleteSessionAndConversation({
+			sessionFile: runFile,
+			otherSessionFiles: [],
+			trashFn: async (p) => {
+				rmSync(p);
+				return { ok: true };
+			},
+			cleanAgyFn: async () => {
+				throw new Error("must not call cleanAgyFn");
+			},
+		});
+		assert.equal(resOk.ok, true);
+		assert.deepEqual(calls, [
+			{
+				sessionFile: runFile,
+				meta: {
+					title: "Fresh Web Chat",
+					sessionIds: ["pi-gw-fresh-01", "pi-gw-anchor-02"],
+				},
+			},
+		]);
+
+		const failFile = join(dir, "gw-run-fail.jsonl");
+		writeFileSync(
+			failFile,
+			`${[
+				JSON.stringify({ type: "session", version: 3, id: "s2", timestamp: "2026-12-20T00:00:00Z", cwd: dir }),
+				JSON.stringify({
+					type: "custom",
+					customType: "gemini-web:run",
+					data: { version: 1, sessionId: "pi-gw-fail-01", updatedAt: 1 },
+				}),
+			].join("\n")}\n`,
+		);
+		calls.length = 0;
+		const resFail = await deleteSessionAndConversation({
+			sessionFile: failFile,
+			otherSessionFiles: [],
+			title: "Keep Me",
+			trashFn: async () => ({ ok: false, error: "trash failed" }),
+			unlinkFn: async () => {
+				throw new Error("unlink failed");
+			},
+			cleanAgyFn: async () => {
+				throw new Error("must not call cleanAgyFn");
+			},
+		});
+		assert.equal(resFail.ok, false);
+		assert.deepEqual(calls, []);
+	} finally {
+		resetGeminiWebChatBridge();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

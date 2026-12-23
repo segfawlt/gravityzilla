@@ -8,6 +8,7 @@ import { isRecoveredGeminiWebMessage } from "./session.ts";
 export interface RemoteChatItem {
 	cid: string;
 	title: string;
+	account?: number;
 	updatedAt?: string;
 }
 
@@ -19,6 +20,7 @@ export interface FetchChatsResult {
 
 export type ParsedGwCommand =
 	| { sub: "status" }
+	| { sub: "sync" }
 	| { sub: "chats" }
 	| { sub: "open" }
 	| { sub: "save"; pathArg: string }
@@ -31,14 +33,18 @@ export function parseGwCommandArgs(rawArgs: string | undefined): ParsedGwCommand
 	const head = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
 	const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 	if (head === "status") return { sub: "status" };
+	if (head === "sync" || head === "reload") return { sub: "sync" };
 	if (head === "chats") return { sub: "chats" };
 	if (head === "open") return { sub: "open" };
 	if (head === "save") return { sub: "save", pathArg: rest };
 	return { sub: "unknown", raw: trimmed };
 }
 
-export function toGeminiWebUrl(cid: string): string {
+export function toGeminiWebUrl(cid: string, account?: number): string {
 	const clean = cid.trim().replace(/^c_/, "");
+	if (typeof account === "number" && Number.isFinite(account) && account > 0) {
+		return `https://gemini.google.com/u/${Math.floor(account)}/app/${clean}`;
+	}
 	return `https://gemini.google.com/app/${clean}`;
 }
 
@@ -91,13 +97,34 @@ export function extractLatestReplyText(entries: readonly unknown[]): string {
 			| undefined;
 		if (!entry) continue;
 		if (entry.type === "custom_message" && entry.customType === "gemini-web:recovered") {
+			const det = (entry as { details?: unknown }).details;
+			if (
+				det &&
+				typeof det === "object" &&
+				!Array.isArray(det) &&
+				(det as Record<string, unknown>).role === "user"
+			) {
+				continue;
+			}
 			const text = extractText(entry.content).trim();
 			if (text) return text;
 			continue;
 		}
 		if (entry.type === "message" && entry.message) {
 			const msg = entry.message;
-			if (msg.role === "assistant" || isRecoveredGeminiWebMessage(msg as { role: string; customType?: string })) {
+			const isRec = isRecoveredGeminiWebMessage(msg as { role: string; customType?: string });
+			if (isRec) {
+				const det = (msg as { details?: unknown }).details;
+				if (
+					det &&
+					typeof det === "object" &&
+					!Array.isArray(det) &&
+					(det as Record<string, unknown>).role === "user"
+				) {
+					continue;
+				}
+			}
+			if (msg.role === "assistant" || isRec) {
 				const text = extractText(msg.content).trim();
 				if (text) return text;
 			}
@@ -127,17 +154,20 @@ export async function fetchRecentChats(
 ): Promise<FetchChatsResult> {
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const timeoutMs = options.timeoutMs ?? DISCOVERY_TIMEOUT_MS;
-	const limit = options.limit ?? 20;
+	const limit = options.limit ?? 50;
 	try {
 		const cleanBaseUrl = normalizeBaseUrl(baseUrl) || DEFAULT_SERVER_URL;
 		const timeoutSignal = AbortSignal.timeout(timeoutMs);
 		const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-		const res = await fetchImpl(`${cleanBaseUrl}/v1/chats?limit=${encodeURIComponent(String(limit))}`, {
-			method: "GET",
-			headers: buildHeaders(options.apiKey),
-			redirect: "error",
-			signal,
-		});
+		const res = await fetchImpl(
+			`${cleanBaseUrl}/v1/chats?limit=${encodeURIComponent(String(limit))}&all_accounts=true`,
+			{
+				method: "GET",
+				headers: buildHeaders(options.apiKey),
+				redirect: "error",
+				signal,
+			},
+		);
 		if (!res.ok) {
 			return { ok: false, chats: [], error: `HTTP ${res.status}` };
 		}
@@ -161,7 +191,16 @@ export async function fetchRecentChats(
 							? rec.summary.trim()
 							: cid;
 				const updatedAt = typeof rec.updated_at === "string" ? rec.updated_at : undefined;
-				chats.push({ cid, title, ...(updatedAt ? { updatedAt } : {}) });
+				const account =
+					typeof rec.account === "number" && Number.isFinite(rec.account)
+						? Math.max(0, Math.floor(rec.account))
+						: undefined;
+				chats.push({
+					cid,
+					title,
+					...(account !== undefined ? { account } : {}),
+					...(updatedAt ? { updatedAt } : {}),
+				});
 			}
 		}
 		return { ok: true, chats };
@@ -172,14 +211,18 @@ export async function fetchRecentChats(
 
 export function formatChatListSummary(chats: readonly RemoteChatItem[]): string {
 	if (chats.length === 0) return "No recent Gemini Web chats found.";
-	const lines = chats.map((chat, idx) => `${idx + 1}. ${chat.title} (${chat.cid}) - ${toGeminiWebUrl(chat.cid)}`);
+	const lines = chats.map(
+		(chat, idx) => `${idx + 1}. ${chat.title} (${chat.cid}) - ${toGeminiWebUrl(chat.cid, chat.account)}`,
+	);
 	return `Recent Gemini Web chats:\n${lines.join("\n")}`;
 }
 
 export interface RegisterGwCommandDeps {
 	resolveAuth: (ctx: ExtensionContext) => Promise<{ baseUrl: string; apiKey?: string } | { error: string }>;
 	runStatus: (ctx: ExtensionContext) => Promise<void>;
+	runSync: (ctx: ExtensionContext) => Promise<void>;
 	getActiveCid: (ctx: ExtensionContext) => string;
+	getActiveAccount?: (ctx: ExtensionContext) => number | undefined;
 	readBranchEntries: (ctx: ExtensionContext) => unknown[];
 	notify: (ctx: ExtensionContext, msg: string, level: "info" | "warning" | "error") => void;
 	onSelectChat?: (chat: RemoteChatItem, ctx: ExtensionContext) => Promise<void> | void;
@@ -187,13 +230,13 @@ export interface RegisterGwCommandDeps {
 
 export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps): void {
 	pi.registerCommand("gw", {
-		description: "Gemini Web viewer commands (/gw [status | chats | open | save [path]])",
+		description: "Gemini Web viewer commands (/gw [status | sync | chats | open | save [path]])",
 		handler: async (args, ctx) => {
 			const parsed = parseGwCommandArgs(args);
 			if (parsed.sub === "unknown") {
 				deps.notify(
 					ctx,
-					`Unknown /gw subcommand "${parsed.raw}". Use: /gw [status | chats | open | save [path]]`,
+					`Unknown /gw subcommand "${parsed.raw}". Use: /gw [status | sync | chats | open | save [path]]`,
 					"warning",
 				);
 				return;
@@ -202,13 +245,17 @@ export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps)
 				await deps.runStatus(ctx);
 				return;
 			}
+			if (parsed.sub === "sync") {
+				await deps.runSync(ctx);
+				return;
+			}
 			if (parsed.sub === "open") {
 				const cid = deps.getActiveCid(ctx).trim();
 				if (!cid) {
 					deps.notify(ctx, "No active Gemini Web chat ID found on this branch.", "info");
 					return;
 				}
-				deps.notify(ctx, `Gemini Web chat URL: ${toGeminiWebUrl(cid)}`, "info");
+				deps.notify(ctx, `Gemini Web chat URL: ${toGeminiWebUrl(cid, deps.getActiveAccount?.(ctx))}`, "info");
 				return;
 			}
 			if (parsed.sub === "save") {
@@ -234,7 +281,7 @@ export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps)
 				deps.notify(ctx, auth.error, "warning");
 				return;
 			}
-			const result = await fetchRecentChats(auth.baseUrl, { apiKey: auth.apiKey, limit: 20 });
+			const result = await fetchRecentChats(auth.baseUrl, { apiKey: auth.apiKey, limit: 50 });
 			if (!result.ok) {
 				deps.notify(ctx, `Failed to list Gemini Web chats: ${result.error ?? "unknown error"}`, "warning");
 				return;
@@ -245,17 +292,16 @@ export function registerGwCommand(pi: ExtensionAPI, deps: RegisterGwCommandDeps)
 			}
 
 			if (ctx.hasUI && typeof ctx.ui?.select === "function") {
-				const labels = result.chats.map((chat) => `${chat.title} (${chat.cid})`);
+				const multiAccount = new Set(result.chats.map((c) => c.account ?? 0)).size > 1;
+				const labels = result.chats.map((chat) =>
+					multiAccount ? `${chat.title} [/u/${chat.account ?? 0}] (${chat.cid})` : `${chat.title} (${chat.cid})`,
+				);
 				const picked = await ctx.ui.select("Gemini Web Chats", labels);
 				if (!picked) return;
 				const idx = labels.indexOf(picked);
 				const chosen = idx >= 0 ? result.chats[idx] : undefined;
 				if (!chosen) return;
-				const url = toGeminiWebUrl(chosen.cid);
-				const maybeNewSession = (ctx as { newSession?: () => Promise<unknown> }).newSession;
-				if (typeof maybeNewSession === "function") {
-					await maybeNewSession.call(ctx);
-				}
+				const url = toGeminiWebUrl(chosen.cid, chosen.account);
 				await deps.onSelectChat?.(chosen, ctx);
 				deps.notify(ctx, `Selected Gemini Web chat ${chosen.cid}: ${url}`, "info");
 				return;

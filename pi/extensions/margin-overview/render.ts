@@ -461,10 +461,7 @@ export class MarginOverviewComponent implements Component {
 
 			const topicText = topics[0] || (about.running ? "skimming…" : about.failed ? "update failed" : "—");
 			const topicRole = topics[0] ? tone("muted") : tone("faint");
-			const rightTag =
-				topics.length >= 2
-					? { text: this.#store.state.focused ? "[t] all" : "show all", role: tone("label") }
-					: undefined;
+			const rightTag = topics.length >= 2 ? { text: "show all", role: tone("label") } : undefined;
 			topicRows.push(...labelledRows("TOPIC", topicText, topicRole, innerWidth, pt, rightTag));
 
 			const usingPrev = Boolean(!ov.reported && ov.previous);
@@ -687,27 +684,7 @@ export class MarginOverviewComponent implements Component {
 			dimmedAll,
 		);
 
-		let hintText = "";
-		if (this.#store.state.focused) {
-			hintText =
-				innerWidth >= 43
-					? "j/k scroll · 1-7 used · t topics · Esc back"
-					: innerWidth >= 26
-						? "j/k scroll · 1-7 · t · Esc"
-						: innerWidth >= 22
-							? "j/k scroll · 1-7 · Esc"
-							: "j/k · 1-7 · Esc";
-		} else if (this.#toggleKey) {
-			const full = `${this.#focusKey} focus · ${this.#toggleKey} hide`;
-			const short = `${this.#focusKey} · ${this.#toggleKey} hide`;
-			hintText = innerWidth >= full.length ? full : innerWidth >= short.length ? short : "";
-		} else {
-			const full = `${this.#focusKey} focus`;
-			hintText = innerWidth >= full.length ? full : innerWidth >= this.#focusKey.length ? this.#focusKey : "";
-		}
-		const hintLines = hintText ? [pt.fg("faint", truncateToWidth(hintText, innerWidth, "…"))] : [];
-
-		const bottomRows = [fullRule, ...alertRows, ...statusHudRows, ...quotaRows, ...hintLines];
+		const bottomRows = [fullRule, ...alertRows, ...statusHudRows, ...quotaRows];
 
 		// PLAN rows
 		const steps = ov?.steps?.length ? ov.steps : (ov?.previous?.steps ?? []);
