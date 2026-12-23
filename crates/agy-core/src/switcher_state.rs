@@ -317,6 +317,7 @@ mod tests {
             git: GitSummary::default(),
             margin: MarginSummary::default(),
             last_message_preview: None,
+            ..Default::default()
         }
     }
 

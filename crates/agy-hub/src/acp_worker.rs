@@ -1,0 +1,2077 @@
+use agy_core::{
+    acp::{
+        MAX_CHILD_PIPE_BYTES, configure_child_safety, kill_process_group, read_pipe_draining,
+        resolve_agy_agent_command,
+    },
+    pi_config::AutoCompactConfig,
+    security::{read_regular_file_nofollow, write_regular_file_nofollow},
+    types::*,
+};
+use serde_json::{self as sj, Value, json};
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering as O},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, oneshot, watch},
+};
+
+pub const MAX_NDJSON_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_TERMINAL_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_QUEUED_PROMPTS: usize = 16;
+pub const STEER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+fn je(code: i64, m: impl Into<String>) -> JsonRpcError {
+    JsonRpcError {
+        code,
+        message: m.into(),
+        data: None,
+    }
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn so(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(Into::into)
+}
+
+fn req_s<'a>(v: &'a Value, k: &str) -> Result<&'a str, JsonRpcError> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .ok_or_else(|| je(-32602, format!("missing {k}")))
+}
+
+fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub enum AcpWorkerEvent {
+    CatalogDiscovered {
+        models: Vec<ModelEntry>,
+    },
+    CommandsUpdated {
+        session_id: String,
+        commands: Vec<String>,
+    },
+    AcpSessionBound {
+        session_id: String,
+        acp_session_id: String,
+        reloaded: bool,
+    },
+    SessionInfoUpdated {
+        session_id: String,
+        title: Option<String>,
+    },
+    ConfigSynced {
+        session_id: String,
+        model_id: Option<String>,
+        effort: Option<EffortLevel>,
+        mode: Option<PermissionMode>,
+    },
+    PlanUpdated {
+        session_id: String,
+        steps: Vec<PlanStep>,
+    },
+    UsageUpdated {
+        session_id: String,
+        context_tokens: u64,
+        max_context_tokens: Option<u64>,
+    },
+    TurnStarted {
+        session_id: String,
+        message_id: String,
+        is_compact: bool,
+    },
+    TurnDelta {
+        session_id: String,
+        message_id: String,
+        text_delta: String,
+        thought_delta: Option<String>,
+    },
+    ToolCallUpsert {
+        session_id: String,
+        message_id: String,
+        tool_call: ToolCallView,
+    },
+    BgTasksChanged {
+        session_id: String,
+        bg_tasks: Vec<BgTaskInfo>,
+    },
+    TurnCompleted {
+        session_id: String,
+        message_id: String,
+        phase: SessionPhase,
+        error: Option<String>,
+        is_compact: bool,
+    },
+    PermissionRequested {
+        dialog: DialogRequest,
+        responder: oneshot::Sender<String>,
+    },
+    ElicitationRequested {
+        elicitation: ElicitationRequest,
+        responder: oneshot::Sender<ElicitationReplyRequest>,
+    },
+    Toast {
+        session_id: Option<String>,
+        severity: ToastSeverity,
+        title: String,
+        body: String,
+    },
+    AuthRequired {
+        session_id: String,
+        message: String,
+        auth_methods: Vec<String>,
+    },
+    WorkerExited {
+        session_id: String,
+        unexpected: bool,
+    },
+}
+
+use AcpWorkerEvent as E;
+
+#[derive(Debug, Clone)]
+pub struct AcpSessionInit {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub existing_acp_session_id: Option<String>,
+    pub expected_user_turns: usize,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub mode: PermissionMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpPromptJob {
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<AttachmentPayload>,
+    pub is_compact: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AutoCompactGate {
+    pub post_compact_stale: bool,
+    pub deferred_post_compact: Option<AcpPromptJob>,
+}
+
+impl AutoCompactGate {
+    pub fn intercept_prompt(
+        &mut self,
+        job: AcpPromptJob,
+        cfg: &AutoCompactConfig,
+        prov: ProviderKind,
+        tok: u64,
+        cid: String,
+    ) -> (AcpPromptJob, bool) {
+        if cfg.enabled
+            && prov == ProviderKind::AntigravityAcp
+            && tok >= cfg.threshold_tokens
+            && !self.post_compact_stale
+            && job.text.trim() != "/compact"
+            && !job.is_compact
+        {
+            self.deferred_post_compact = Some(job);
+            self.post_compact_stale = true;
+            return (
+                AcpPromptJob {
+                    message_id: cid,
+                    text: "/compact".into(),
+                    attachments: vec![],
+                    is_compact: true,
+                },
+                true,
+            );
+        }
+        (job, false)
+    }
+
+    pub fn on_usage_update(&mut self, tok: u64, thr: u64) {
+        if tok < thr {
+            self.post_compact_stale = false;
+        }
+    }
+
+    pub fn on_turn_finished(
+        &mut self,
+        is_compact: bool,
+        ok: bool,
+    ) -> Result<Option<AcpPromptJob>, String> {
+        if !is_compact {
+            self.post_compact_stale = false;
+            return Ok(None);
+        }
+        if ok {
+            Ok(self.deferred_post_compact.take())
+        } else {
+            self.deferred_post_compact = None;
+            Err("Auto-compact failed or was cancelled; deferred prompt cleared".into())
+        }
+    }
+}
+
+#[derive(Default)]
+struct TermBuf {
+    out: Vec<u8>,
+    trunc: bool,
+}
+
+struct ManagedTerm {
+    pid: u32,
+    buf: Arc<Mutex<TermBuf>>,
+    exit_rx: watch::Receiver<Option<i32>>,
+}
+
+type PendingMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+type TermMap = Arc<Mutex<BTreeMap<String, ManagedTerm>>>;
+type BgMap = Arc<Mutex<BTreeMap<String, BgTaskInfo>>>;
+type WorkerMap = Arc<Mutex<BTreeMap<String, AcpWorkerHandle>>>;
+
+struct WorkerShared {
+    session_id: String,
+    cwd: PathBuf,
+    stdin_tx: mpsc::Sender<Value>,
+    pending: PendingMap,
+    next_id: AtomicU64,
+    terminals: TermMap,
+    bg_tasks: BgMap,
+    active_msg_id: Mutex<Option<String>>,
+    replaying: AtomicBool,
+    in_replay_user_chunk: AtomicBool,
+    replayed_user_turns: AtomicU64,
+    acp_session_id: Mutex<Option<String>>,
+    dead: AtomicBool,
+    closing: AtomicBool,
+    pid: u32,
+    event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+}
+
+impl WorkerShared {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        if self.dead.load(O::Acquire) {
+            return Err(je(-32099, "worker closed"));
+        }
+        let id = self.next_id.fetch_add(1, O::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if self.stdin_tx.send(msg).await.is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(je(-32099, "stdin closed"));
+        }
+        rx.await.unwrap_or_else(|_| Err(je(-32099, "rpc dropped")))
+    }
+
+    async fn notify(&self, method: &str, params: Value) {
+        let _ = self
+            .stdin_tx
+            .send(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await;
+    }
+
+    fn emit(&self, ev: AcpWorkerEvent) {
+        let _ = self.event_tx.send(ev);
+    }
+
+    fn kill_all(&self) {
+        let pids: Vec<u32> = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.pid)
+            .collect();
+        for p in pids {
+            kill_process_group(p);
+        }
+        self.terminals.lock().unwrap().clear();
+        kill_process_group(self.pid);
+    }
+
+    fn emit_bg(&self) {
+        let bg_tasks = self.bg_tasks.lock().unwrap().values().cloned().collect();
+        self.emit(E::BgTasksChanged {
+            session_id: self.session_id.clone(),
+            bg_tasks,
+        });
+    }
+
+    fn acp_sid(&self) -> String {
+        self.acp_session_id
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+pub struct AcpWorkerHandle {
+    shared: Arc<WorkerShared>,
+}
+
+impl AcpWorkerHandle {
+    pub fn pid(&self) -> u32 {
+        self.shared.pid
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.shared.dead.load(O::Acquire)
+    }
+
+    pub fn acp_session_id(&self) -> Option<String> {
+        self.shared.acp_session_id.lock().unwrap().clone()
+    }
+
+    pub fn bg_tasks(&self) -> Vec<BgTaskInfo> {
+        self.shared
+            .bg_tasks
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn reap_stale_bg_tasks(&self, max_age: Duration) {
+        let cut = now_ms().saturating_sub(max_age.as_millis() as u64);
+        let mut m = self.shared.bg_tasks.lock().unwrap();
+        let n = m.len();
+        m.retain(|_, t| t.updated_at_ms >= cut);
+        let changed = m.len() != n;
+        drop(m);
+        if changed {
+            self.shared.emit_bg();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AcpWorkerManager {
+    agent_override: Option<(PathBuf, Vec<String>)>,
+    event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    workers: WorkerMap,
+}
+
+impl AcpWorkerManager {
+    pub fn new(
+        agent_override: Option<(PathBuf, Vec<String>)>,
+        event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    ) -> Self {
+        Self {
+            agent_override,
+            event_tx,
+            workers: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn handle(&self, sid: &str) -> Option<AcpWorkerHandle> {
+        self.workers.lock().unwrap().get(sid).cloned()
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.workers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| !h.is_dead())
+            .count()
+    }
+
+    pub fn reap_stale_bg_tasks(&self, max_age: Duration) {
+        let handles: Vec<AcpWorkerHandle> =
+            self.workers.lock().unwrap().values().cloned().collect();
+        for h in handles {
+            h.reap_stale_bg_tasks(max_age);
+        }
+    }
+
+    pub async fn ensure_worker(&self, init: &AcpSessionInit) -> Result<AcpWorkerHandle, String> {
+        if let Some(h) = self.handle(&init.session_id)
+            && !h.is_dead()
+        {
+            return Ok(h);
+        }
+        let h = spawn_and_handshake(
+            self.agent_override.clone(),
+            init,
+            self.event_tx.clone(),
+            self.workers.clone(),
+        )
+        .await?;
+        self.workers
+            .lock()
+            .unwrap()
+            .insert(init.session_id.clone(), h.clone());
+        Ok(h)
+    }
+
+    pub async fn send_prompt(
+        &self,
+        init: AcpSessionInit,
+        job: AcpPromptJob,
+    ) -> Result<(), String> {
+        let (mut h, mut retried) = (self.ensure_worker(&init).await?, false);
+        let _ = self.event_tx.send(E::TurnStarted {
+            session_id: init.session_id.clone(),
+            message_id: job.message_id.clone(),
+            is_compact: job.is_compact,
+        });
+        loop {
+            *h.shared.active_msg_id.lock().unwrap() = Some(job.message_id.clone());
+            let mut prompt = vec![json!({"type": "text", "text": job.text})];
+            for a in &job.attachments {
+                prompt.push(if a.mime_type.starts_with("image/") {
+                    json!({"type": "image", "mimeType": a.mime_type, "data": a.base64_data})
+                } else {
+                    json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": format!("attachment://{}", a.filename),
+                            "mimeType": a.mime_type,
+                            "blob": a.base64_data
+                        }
+                    })
+                });
+            }
+            let res = h
+                .shared
+                .call(
+                    "session/prompt",
+                    json!({"sessionId": h.shared.acp_sid(), "prompt": prompt}),
+                )
+                .await;
+            *h.shared.active_msg_id.lock().unwrap() = None;
+            match res {
+                Ok(v) => {
+                    let phase = if s(&v, "stopReason") == "cancelled" {
+                        SessionPhase::Aborted
+                    } else {
+                        SessionPhase::Idle
+                    };
+                    h.shared.emit(E::TurnCompleted {
+                        session_id: init.session_id,
+                        message_id: job.message_id,
+                        phase,
+                        error: None,
+                        is_compact: job.is_compact,
+                    });
+                    return Ok(());
+                }
+                Err(e) if e.code == -32099 && !retried && !h.shared.closing.load(O::Acquire) => {
+                    retried = true;
+                    self.workers.lock().unwrap().remove(&init.session_id);
+                    match self.ensure_worker(&init).await {
+                        Ok(next_h) => h = next_h,
+                        Err(spawn_err) => {
+                            let _ = self.event_tx.send(E::TurnCompleted {
+                                session_id: init.session_id,
+                                message_id: job.message_id,
+                                phase: SessionPhase::Failed,
+                                error: Some(spawn_err.clone()),
+                                is_compact: job.is_compact,
+                            });
+                            return Err(spawn_err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e.code == -32000 {
+                        h.shared.emit(E::AuthRequired {
+                            session_id: init.session_id.clone(),
+                            message: e.message.clone(),
+                            auth_methods: vec![],
+                        });
+                    }
+                    h.shared.emit(E::TurnCompleted {
+                        session_id: init.session_id,
+                        message_id: job.message_id,
+                        phase: SessionPhase::Failed,
+                        error: Some(e.message.clone()),
+                        is_compact: job.is_compact,
+                    });
+                    return Err(e.message);
+                }
+            }
+        }
+    }
+
+    pub async fn cancel_or_steer(&self, sid: &str) {
+        let Some(h) = self.handle(sid) else {
+            return;
+        };
+        h.shared
+            .notify("session/cancel", json!({"sessionId": h.shared.acp_sid()}))
+            .await;
+        let dl = tokio::time::Instant::now() + STEER_CANCEL_TIMEOUT;
+        while tokio::time::Instant::now() < dl {
+            if h.shared.active_msg_id.lock().unwrap().is_none() || h.is_dead() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        h.shared.closing.store(true, O::Release);
+        h.shared.kill_all();
+        let mut workers = self.workers.lock().unwrap();
+        if workers
+            .get(sid)
+            .is_some_and(|existing| Arc::ptr_eq(&existing.shared, &h.shared))
+        {
+            workers.remove(sid);
+        }
+    }
+
+    pub async fn set_config_option(
+        &self,
+        sid: &str,
+        cfg_id: &str,
+        val: &str,
+    ) -> Result<(), String> {
+        let h = self.handle(sid).ok_or("worker not running")?;
+        h.shared
+            .call(
+                "session/set_config_option",
+                json!({"sessionId": h.shared.acp_sid(), "configId": cfg_id, "value": val}),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    pub async fn close_session(&self, sid: &str) {
+        let Some(h) = self.workers.lock().unwrap().remove(sid) else {
+            return;
+        };
+        h.shared.closing.store(true, O::Release);
+        if let Some(a) = h.acp_session_id() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                h.shared.call("session/close", json!({"sessionId": a})),
+            )
+            .await;
+        }
+        h.shared.kill_all();
+    }
+
+    pub async fn close_all(&self) {
+        let ids: Vec<String> = self.workers.lock().unwrap().keys().cloned().collect();
+        for sid in ids {
+            self.close_session(&sid).await;
+        }
+    }
+
+    pub async fn run_agy_command(&self, req: &AgyCommandRequest) -> Result<AgyCommandResponse, String> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        match req {
+            AgyCommandRequest::Logout => {
+                let (bin, _) = self
+                    .agent_override
+                    .clone()
+                    .or_else(resolve_agy_agent_command)
+                    .ok_or_else(|| "agy agent binary not found".to_string())?;
+                let mut cmd = Command::new(bin);
+                cmd.arg("logout")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                configure_child_safety(&mut cmd);
+                let out = cmd.output().await.map_err(|e| format!("logout failed: {e}"))?;
+                Ok(AgyCommandResponse {
+                    message: if out.status.success() {
+                        "Logged out of Antigravity CLI".into()
+                    } else {
+                        String::from_utf8_lossy(&out.stderr).trim().to_string()
+                    },
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                })
+            }
+            AgyCommandRequest::AuthStatus => {
+                let cwd = std::env::temp_dir();
+                let (sh, mut child) = spawn_child_io(
+                    self.agent_override.clone(),
+                    "oneshot-auth".into(),
+                    cwd,
+                    true,
+                    tx,
+                    None,
+                )?;
+                let iv = sh
+                    .call("initialize", json!({"protocolVersion": 1}))
+                    .await
+                    .map_err(|e| e.message);
+                sh.kill_all();
+                let _ = child.wait().await;
+                let iv = iv?;
+                let auth_methods = parse_auth(&iv);
+                Ok(AgyCommandResponse {
+                    message: format!("ACP ready ({} auth methods)", auth_methods.len()),
+                    auth_methods,
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                })
+            }
+            AgyCommandRequest::ListSavedSessions { cwd } => {
+                let p = PathBuf::from(cwd);
+                let run_cwd = if p.is_dir() { p } else { std::env::temp_dir() };
+                let (sh, mut child) = spawn_child_io(
+                    self.agent_override.clone(),
+                    "oneshot-list".into(),
+                    run_cwd,
+                    true,
+                    tx,
+                    None,
+                )?;
+                let _ = sh.call("initialize", json!({"protocolVersion": 1})).await;
+                let res = sh.call("session/list", json!({"cwd": cwd})).await;
+                sh.kill_all();
+                let _ = child.wait().await;
+                let v = res.map_err(|e| e.message)?;
+                let saved_sessions = arr(&v, "sessions")
+                    .iter()
+                    .filter_map(|item| {
+                        let acp_session_id = item
+                            .get("sessionId")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)?
+                            .to_string();
+                        Some(SavedAcpSessionEntry {
+                            title: item
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&acp_session_id)
+                                .to_string(),
+                            acp_session_id,
+                            cwd: item
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .unwrap_or(cwd.as_str())
+                                .to_string(),
+                            updated_at: so(item, "updatedAt"),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(AgyCommandResponse {
+                    message: format!("Found {} saved ACP sessions", saved_sessions.len()),
+                    auth_methods: vec![],
+                    saved_sessions,
+                    loaded_session: None,
+                })
+            }
+            AgyCommandRequest::LoadSavedSession { acp_session_id, .. } => Ok(AgyCommandResponse {
+                message: format!("Requested load of {acp_session_id}"),
+                auth_methods: vec![],
+                saved_sessions: vec![],
+                loaded_session: None,
+            }),
+        }
+    }
+}
+
+fn spawn_child_io(
+    ov: Option<(PathBuf, Vec<String>)>,
+    sid: String,
+    cwd: PathBuf,
+    closing: bool,
+    event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    workers: Option<WorkerMap>,
+) -> Result<(Arc<WorkerShared>, Child), String> {
+    let (bin, args) = match ov {
+        Some(p) => p,
+        None => resolve_agy_agent_command().ok_or_else(|| "agy agent binary not found".to_string())?,
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_safety(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let pid = child.id().unwrap_or(0);
+    let (mut sin, sout, serr) = (
+        child.stdin.take().ok_or("no stdin")?,
+        child.stdout.take().ok_or("no stdout")?,
+        child.stderr.take().ok_or("no stderr")?,
+    );
+    let (stdin_tx, mut srx) = mpsc::channel::<Value>(128);
+    tokio::spawn(async move {
+        while let Some(v) = srx.recv().await {
+            if let Ok(l) = sj::to_string(&v)
+                && (sin.write_all(l.as_bytes()).await.is_err()
+                    || sin.write_all(b"\n").await.is_err()
+                    || sin.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = read_pipe_draining(serr, MAX_CHILD_PIPE_BYTES).await;
+    });
+    let sh = Arc::new(WorkerShared {
+        session_id: sid,
+        cwd,
+        stdin_tx,
+        pending: Default::default(),
+        next_id: AtomicU64::new(1),
+        terminals: Default::default(),
+        bg_tasks: Default::default(),
+        active_msg_id: Mutex::new(None),
+        replaying: AtomicBool::new(false),
+        in_replay_user_chunk: AtomicBool::new(false),
+        replayed_user_turns: AtomicU64::new(0),
+        acp_session_id: Mutex::new(None),
+        dead: AtomicBool::new(false),
+        closing: AtomicBool::new(closing),
+        pid,
+        event_tx,
+    });
+    let rs = sh.clone();
+    tokio::spawn(async move {
+        let (mut r, mut buf) = (BufReader::new(sout), Vec::with_capacity(4096));
+        while let Ok(Some(l)) = read_bounded_line(&mut r, &mut buf, MAX_NDJSON_LINE_BYTES).await {
+            if let Ok(m) = sj::from_slice::<Value>(&l) {
+                handle_incoming(rs.clone(), m);
+            }
+        }
+        rs.dead.store(true, O::Release);
+        let unexpected = !rs.closing.load(O::Acquire);
+        for (_, tx) in std::mem::take(&mut *rs.pending.lock().unwrap()) {
+            let _ = tx.send(Err(je(-32099, "acp stdout EOF")));
+        }
+        rs.kill_all();
+        rs.bg_tasks.lock().unwrap().clear();
+        if let Some(ws) = workers {
+            rs.emit_bg();
+            if unexpected {
+                ws.lock().unwrap().remove(&rs.session_id);
+            }
+            rs.emit(E::WorkerExited {
+                session_id: rs.session_id.clone(),
+                unexpected,
+            });
+        }
+    });
+    Ok((sh, child))
+}
+
+async fn spawn_and_handshake(
+    ov: Option<(PathBuf, Vec<String>)>,
+    init: &AcpSessionInit,
+    tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    workers: WorkerMap,
+) -> Result<AcpWorkerHandle, String> {
+    let (sh, mut child) = spawn_child_io(
+        ov,
+        init.session_id.clone(),
+        init.cwd.clone(),
+        false,
+        tx,
+        Some(workers),
+    )?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    let iv = match sh
+        .call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": true, "writeTextFile": true},
+                    "terminal": true,
+                    "elicitation": {"form": true, "url": true}
+                }
+            }),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if e.code == -32000 {
+                sh.emit(E::AuthRequired {
+                    session_id: init.session_id.clone(),
+                    message: e.message.clone(),
+                    auth_methods: vec![],
+                });
+            }
+            sh.closing.store(true, O::Release);
+            sh.kill_all();
+            return Err(e.message);
+        }
+    };
+    let auth_methods = parse_auth(&iv);
+    let can_load = iv
+        .pointer("/agentCapabilities/loadSession")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cwd_s = init.cwd.to_string_lossy();
+    let (acp_sid, sv, reloaded) = if let Some(saved) = &init.existing_acp_session_id
+        && can_load
+    {
+        sh.replayed_user_turns.store(0, O::Release);
+        sh.in_replay_user_chunk.store(false, O::Release);
+        sh.replaying.store(true, O::Release);
+        let lr = sh
+            .call("session/load", json!({"sessionId": saved, "cwd": cwd_s}))
+            .await;
+        sh.replaying.store(false, O::Release);
+        let rep = sh.replayed_user_turns.load(O::Acquire) as usize;
+        let div = (rep > 0 || init.expected_user_turns > 0) && rep != init.expected_user_turns;
+        match lr {
+            Ok(v) if !div => (saved.clone(), v, true),
+            Err(e) if e.code == -32000 => {
+                sh.emit(E::AuthRequired {
+                    session_id: init.session_id.clone(),
+                    message: e.message.clone(),
+                    auth_methods,
+                });
+                sh.closing.store(true, O::Release);
+                sh.kill_all();
+                return Err(e.message);
+            }
+            _ => {
+                let _ = sh.call("session/close", json!({"sessionId": saved})).await;
+                let fresh = sh
+                    .call("session/new", json!({"cwd": cwd_s}))
+                    .await
+                    .map_err(|e| e.message)?;
+                sh.emit(E::Toast {
+                    session_id: Some(init.session_id.clone()),
+                    severity: ToastSeverity::Warning,
+                    title: "Reopened fresh ACP session (saved state diverged)".into(),
+                    body: format!(
+                        "Saved {saved} replayed {rep} user turns; expected {}",
+                        init.expected_user_turns
+                    ),
+                });
+                (s(&fresh, "sessionId").into(), fresh, false)
+            }
+        }
+    } else {
+        let fresh = sh
+            .call("session/new", json!({"cwd": cwd_s}))
+            .await
+            .map_err(|e| e.message)?;
+        (s(&fresh, "sessionId").into(), fresh, false)
+    };
+    *sh.acp_session_id.lock().unwrap() = Some(acp_sid.clone());
+    let models = parse_models(&sv);
+    if !models.is_empty() {
+        sh.emit(E::CatalogDiscovered { models });
+    }
+    sh.emit(E::AcpSessionBound {
+        session_id: init.session_id.clone(),
+        acp_session_id: acp_sid.clone(),
+        reloaded,
+    });
+    if sv.get("configOptions").is_some() {
+        for (k, v) in [
+            ("model", init.model_id.as_str()),
+            ("thought_level", init.effort.as_str()),
+            ("mode", init.mode.as_str()),
+        ] {
+            if !v.is_empty() {
+                let _ = sh
+                    .call(
+                        "session/set_config_option",
+                        json!({"sessionId": acp_sid, "configId": k, "value": v}),
+                    )
+                    .await;
+            }
+        }
+    }
+    Ok(AcpWorkerHandle { shared: sh })
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    buf.clear();
+    let mut over = false;
+    loop {
+        let a = r.fill_buf().await?;
+        if a.is_empty() {
+            return Ok((!buf.is_empty() && !over).then(|| std::mem::take(buf)));
+        }
+        if let Some(p) = a.iter().position(|&b| b == b'\n') {
+            if !over && buf.len() + p <= max {
+                buf.extend_from_slice(&a[..p]);
+            } else {
+                over = true;
+            }
+            r.consume(p + 1);
+            if over {
+                buf.clear();
+                over = false;
+                continue;
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(std::mem::take(buf)));
+        }
+        let n = a.len();
+        if !over && buf.len() + n <= max {
+            buf.extend_from_slice(a);
+        } else {
+            over = true;
+            buf.clear();
+        }
+        r.consume(n);
+    }
+}
+
+fn handle_incoming(sh: Arc<WorkerShared>, m: Value) {
+    let method = m.get("method").and_then(Value::as_str);
+    let raw_id = m.get("id").filter(|v| v.is_number() || v.is_string()).cloned();
+    match (method, raw_id) {
+        (None, Some(id_val)) => {
+            if let Some(id) = id_val.as_u64()
+                && let Some(tx) = sh.pending.lock().unwrap().remove(&id)
+            {
+                let r = m.get("error").map_or_else(
+                    || Ok(m.get("result").cloned().unwrap_or(Value::Null)),
+                    |e| {
+                        Err(JsonRpcError {
+                            code: e.get("code").and_then(Value::as_i64).unwrap_or(-32000),
+                            message: s(e, "message").into(),
+                            data: e.get("data").cloned(),
+                        })
+                    },
+                );
+                let _ = tx.send(r);
+            }
+        }
+        (Some("session/update"), None) => handle_update(&sh, m.get("params").unwrap_or(&Value::Null)),
+        (Some(meth), Some(id_val)) => {
+            let (p, meth) = (
+                m.get("params").cloned().unwrap_or(Value::Null),
+                meth.to_string(),
+            );
+            tokio::spawn(async move {
+                let r = match handle_agent_req(&sh, &meth, p).await {
+                    Ok(v) => json!({"jsonrpc": "2.0", "id": id_val, "result": v}),
+                    Err(e) => {
+                        json!({"jsonrpc": "2.0", "id": id_val, "error": {"code": e.code, "message": e.message}})
+                    }
+                };
+                let _ = sh.stdin_tx.send(r).await;
+            });
+        }
+        _ => {}
+    }
+}
+
+fn handle_update(sh: &WorkerShared, params: &Value) {
+    let u = params.get("update").unwrap_or(params);
+    let kind = s(u, "sessionUpdate");
+    if sh.replaying.load(O::Acquire) {
+        match kind {
+            "user_message" => {
+                sh.in_replay_user_chunk.store(false, O::Relaxed);
+                sh.replayed_user_turns.fetch_add(1, O::Relaxed);
+            }
+            "user_message_chunk" => {
+                if !sh.in_replay_user_chunk.swap(true, O::Relaxed) {
+                    sh.replayed_user_turns.fetch_add(1, O::Relaxed);
+                }
+            }
+            _ => {
+                sh.in_replay_user_chunk.store(false, O::Relaxed);
+            }
+        }
+        return;
+    }
+    let sid = sh.session_id.clone();
+    let msg_id = sh.active_msg_id.lock().unwrap().clone().unwrap_or_default();
+    let ev = match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let t = u
+                .pointer("/content/text")
+                .or_else(|| u.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if t.is_empty() {
+                return;
+            }
+            let (text_delta, thought_delta) = if kind == "agent_thought_chunk" {
+                (String::new(), Some(t.into()))
+            } else {
+                (t.into(), None)
+            };
+            E::TurnDelta {
+                session_id: sid,
+                message_id: msg_id,
+                text_delta,
+                thought_delta,
+            }
+        }
+        "tool_call" | "tool_call_update" => {
+            let tid = u
+                .get("toolCallId")
+                .or_else(|| u.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("tc");
+            let (tc, bg) = classify_tool_call(tid, u);
+            if let Some(t) = bg {
+                sh.bg_tasks.lock().unwrap().insert(t.id.clone(), t);
+                sh.emit_bg();
+            } else if matches!(tc.status.as_str(), "completed" | "failed")
+                && sh.bg_tasks.lock().unwrap().remove(tid).is_some()
+            {
+                sh.emit_bg();
+            }
+            E::ToolCallUpsert {
+                session_id: sid,
+                message_id: msg_id,
+                tool_call: tc,
+            }
+        }
+        "config_option_update" => {
+            let (mut model_id, mut effort, mut mode) = (None, None, None);
+            for o in arr(u, "configOptions") {
+                match s(o, "id") {
+                    "model" => model_id = Some(s(o, "currentValue").into()),
+                    "thought_level" => effort = parse_effort(s(o, "currentValue")),
+                    "mode" => mode = parse_mode(s(o, "currentValue")),
+                    _ => {}
+                }
+            }
+            E::ConfigSynced {
+                session_id: sid,
+                model_id,
+                effort,
+                mode,
+            }
+        }
+        "current_mode_update" => E::ConfigSynced {
+            session_id: sid,
+            model_id: None,
+            effort: None,
+            mode: parse_mode(s(u, "currentModeId")),
+        },
+        "available_commands_update" => E::CommandsUpdated {
+            session_id: sid,
+            commands: arr(u, "availableCommands")
+                .iter()
+                .filter_map(|v| so(v, "name"))
+                .collect(),
+        },
+        "session_info_update" => E::SessionInfoUpdated {
+            session_id: sid,
+            title: so(u, "title"),
+        },
+        "plan" => E::PlanUpdated {
+            session_id: sid,
+            steps: arr(u, "entries")
+                .iter()
+                .map(|v| PlanStep {
+                    text: v
+                        .get("content")
+                        .or_else(|| v.get("title"))
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into(),
+                    status: v
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .into(),
+                })
+                .collect(),
+        },
+        "usage_update" => E::UsageUpdated {
+            session_id: sid,
+            context_tokens: u
+                .get("used")
+                .or_else(|| u.get("contextTokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            max_context_tokens: u
+                .get("size")
+                .or_else(|| u.get("maxContextTokens"))
+                .and_then(Value::as_u64),
+        },
+        _ => return,
+    };
+    sh.emit(ev);
+}
+
+async fn handle_agent_req(
+    sh: &Arc<WorkerShared>,
+    meth: &str,
+    p: Value,
+) -> Result<Value, JsonRpcError> {
+    let allowed = std::slice::from_ref(&sh.cwd);
+    match meth {
+        "fs/read_text_file" => {
+            let raw_p = Path::new(req_s(&p, "path")?);
+            let full = if raw_p.is_absolute() { raw_p.to_path_buf() } else { sh.cwd.join(raw_p) };
+            let content = read_regular_file_nofollow(&full, allowed, 16 * 1024 * 1024)
+                .map_err(|e| je(-32602, e))?;
+            Ok(json!({"content": content}))
+        }
+        "fs/write_text_file" => {
+            let raw_p = Path::new(req_s(&p, "path")?);
+            let full = if raw_p.is_absolute() { raw_p.to_path_buf() } else { sh.cwd.join(raw_p) };
+            write_regular_file_nofollow(&full, req_s(&p, "content")?.as_bytes(), allowed)
+                .map_err(|e| je(-32602, e))?;
+            Ok(json!({}))
+        }
+        "terminal/create" => {
+            let cwd = validate_terminal_cwd(&sh.cwd, p.get("cwd").and_then(Value::as_str))
+                .map_err(|e| je(-32602, e))?;
+            let mut cmd = Command::new(req_s(&p, "command")?);
+            cmd.args(arr(&p, "args").iter().filter_map(Value::as_str))
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_child_safety(&mut cmd);
+            let mut ch = cmd.spawn().map_err(|e| je(-32001, e.to_string()))?;
+            let (pid, buf) = (ch.id().unwrap_or(0), Arc::new(Mutex::new(TermBuf::default())));
+            let tid = format!("term-{pid}-{}", now_ms());
+            let (etx, exit_rx) = watch::channel(None);
+            if let Some(o) = ch.stdout.take() {
+                tokio::spawn(drain_term(o, buf.clone()));
+            }
+            if let Some(e) = ch.stderr.take() {
+                tokio::spawn(drain_term(e, buf.clone()));
+            }
+            tokio::spawn(async move {
+                let _ = etx.send(ch.wait().await.ok().and_then(|st| st.code()));
+            });
+            sh.terminals
+                .lock()
+                .unwrap()
+                .insert(tid.clone(), ManagedTerm { pid, buf, exit_rx });
+            Ok(json!({"terminalId": tid}))
+        }
+        "terminal/output" => {
+            let tid = req_s(&p, "terminalId")?;
+            let m = sh.terminals.lock().unwrap();
+            let t = m
+                .get(tid)
+                .ok_or_else(|| je(-32602, "unknown terminalId"))?;
+            let b = t.buf.lock().unwrap();
+            Ok(json!({
+                "output": String::from_utf8_lossy(&b.out),
+                "truncated": b.trunc,
+                "exitStatus": (*t.exit_rx.borrow()).map(|c| json!({"exitCode": c}))
+            }))
+        }
+        "terminal/wait_for_exit" => {
+            let tid = req_s(&p, "terminalId")?;
+            let mut rx = sh
+                .terminals
+                .lock()
+                .unwrap()
+                .get(tid)
+                .ok_or_else(|| je(-32602, "unknown terminalId"))?
+                .exit_rx
+                .clone();
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok(json!({"exitCode": *rx.borrow()}))
+        }
+        "terminal/kill" => {
+            let tid = req_s(&p, "terminalId")?;
+            let pid = sh.terminals.lock().unwrap().get(tid).map(|t| t.pid);
+            if let Some(pid) = pid {
+                kill_process_group(pid);
+            }
+            Ok(json!({}))
+        }
+        "terminal/release" => {
+            if let Some(t) = sh.terminals.lock().unwrap().remove(req_s(&p, "terminalId")?) {
+                kill_process_group(t.pid);
+            }
+            Ok(json!({}))
+        }
+        "session/request_permission" => {
+            let id = format!("perm-{}-{}", sh.session_id, sh.next_id.fetch_add(1, O::Relaxed));
+            let tc_title = p
+                .pointer("/toolCall/title")
+                .and_then(Value::as_str)
+                .unwrap_or("Approve tool execution?")
+                .to_string();
+            let opts = arr(&p, "options");
+            let mut option_map: Vec<(String, String)> = Vec::new();
+            for o in opts {
+                if let Some(oid) = o.get("optionId").and_then(Value::as_str) {
+                    let label = o
+                        .get("name")
+                        .or_else(|| o.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(oid);
+                    option_map.push((label.to_string(), oid.to_string()));
+                }
+            }
+            if option_map.is_empty() {
+                option_map.push(("Allow".into(), "allow_once".into()));
+                option_map.push(("Deny".into(), "reject_once".into()));
+            }
+            let options: Vec<String> = option_map.iter().map(|(l, _)| l.clone()).collect();
+            let (tx, rx) = oneshot::channel();
+            sh.emit(E::PermissionRequested {
+                dialog: DialogRequest {
+                    request_id: id.clone(),
+                    session_id: sh.session_id.clone(),
+                    toast_id: format!("toast-{id}"),
+                    title: "Tool permission required".into(),
+                    prompt: tc_title,
+                    options,
+                    created_at_ms: now_ms(),
+                },
+                responder: tx,
+            });
+            Ok(match rx.await {
+                Ok(chosen) if !chosen.is_empty() && !chosen.eq_ignore_ascii_case("cancelled") => {
+                    let oid = option_map
+                        .iter()
+                        .find(|(l, oid)| {
+                            l.eq_ignore_ascii_case(chosen.trim())
+                                || oid.eq_ignore_ascii_case(chosen.trim())
+                        })
+                        .map(|(_, oid)| oid.clone())
+                        .unwrap_or(chosen);
+                    json!({"outcome": {"outcome": "selected", "optionId": oid}})
+                }
+                _ => json!({"outcome": {"outcome": "cancelled"}}),
+            })
+        }
+        "elicitation/create" => {
+            let id = format!("elicit-{}-{}", sh.session_id, sh.next_id.fetch_add(1, O::Relaxed));
+            let mode = p.get("mode").and_then(Value::as_str).unwrap_or("form");
+            let (tx, rx) = oneshot::channel();
+            sh.emit(E::ElicitationRequested {
+                elicitation: ElicitationRequest {
+                    request_id: id.clone(),
+                    session_id: sh.session_id.clone(),
+                    toast_id: format!("toast-{id}"),
+                    is_url: mode.eq_ignore_ascii_case("url"),
+                    title: p
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Input required")
+                        .into(),
+                    message: s(&p, "message").into(),
+                    url: so(&p, "url"),
+                    fields: parse_elicit_fields(p.get("requestedSchema")),
+                    created_at_ms: now_ms(),
+                },
+                responder: tx,
+            });
+            Ok(match rx.await {
+                Ok(r) => json!({
+                    "action": match r.action {
+                        ElicitationReplyAction::Accept => "accept",
+                        ElicitationReplyAction::Decline => "decline",
+                        ElicitationReplyAction::Cancel => "cancel",
+                    },
+                    "content": r.values
+                }),
+                Err(_) => json!({"action": "cancel"}),
+            })
+        }
+        _ => Err(je(-32601, format!("unsupported {meth}"))),
+    }
+}
+
+async fn drain_term<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: Arc<Mutex<TermBuf>>) {
+    let mut tmp = [0u8; 4096];
+    while let Ok(n @ 1..) = r.read(&mut tmp).await {
+        let mut b = buf.lock().unwrap();
+        let take = MAX_TERMINAL_OUTPUT_BYTES
+            .saturating_sub(b.out.len())
+            .min(n);
+        if take > 0 {
+            b.out.extend_from_slice(&tmp[..take]);
+        }
+        if take < n {
+            b.trunc = true;
+        }
+    }
+}
+
+pub fn validate_terminal_cwd(session_cwd: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(session_cwd).map_err(|e| format!("bad cwd: {e}"))?;
+    let Some(req) = requested.filter(|x| !x.is_empty()) else {
+        return Ok(root);
+    };
+    let req_path = Path::new(req);
+    let rel = if req_path.is_absolute() {
+        req_path
+            .strip_prefix(&root)
+            .or_else(|_| req_path.strip_prefix(session_cwd))
+            .map_err(|_| "cwd escapes session_cwd")?
+    } else {
+        req_path
+    };
+    let cr = CString::new(root.as_os_str().as_bytes()).map_err(|_| "nul")?;
+    let mut fd = unsafe { libc::open(cr.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err("open cwd failed".into());
+    }
+    let mut out = root;
+    for c in rel.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                unsafe {
+                    libc::close(fd);
+                }
+                return Err("traversal rejected".into());
+            }
+            Component::Normal(seg) => {
+                let cs = CString::new(seg.as_bytes()).map_err(|_| {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    "nul"
+                })?;
+                let nx = unsafe {
+                    libc::openat(
+                        fd,
+                        cs.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                unsafe {
+                    libc::close(fd);
+                }
+                if nx < 0 {
+                    return Err("symlink or missing directory in cwd".into());
+                }
+                fd = nx;
+                out.push(seg);
+            }
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+    Ok(out)
+}
+
+pub fn classify_tool_call(id: &str, raw: &Value) -> (ToolCallView, Option<BgTaskInfo>) {
+    let k = raw
+        .get("kind")
+        .or_else(|| raw.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("run")
+        .to_ascii_lowercase();
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("running")
+        .to_ascii_lowercase();
+    let done = matches!(status.as_str(), "completed" | "failed");
+    let (verb_done, verb_active) = [
+        ("read", "Analyzed", "Analyzing"),
+        ("view", "Analyzed", "Analyzing"),
+        ("edit", "Edited", "Editing"),
+        ("write", "Edited", "Editing"),
+        ("patch", "Edited", "Editing"),
+        ("delete", "Deleted", "Deleting"),
+        ("remove", "Deleted", "Deleting"),
+        ("move", "Moved", "Moving"),
+        ("rename", "Moved", "Moving"),
+        ("search", "Searched", "Searching"),
+        ("grep", "Searched", "Searching"),
+        ("find", "Searched", "Searching"),
+        ("fetch", "Fetched", "Fetching"),
+        ("web", "Fetched", "Fetching"),
+        ("browse", "Fetched", "Fetching"),
+        ("think", "Thought", "Thinking"),
+        ("switch", "Switched", "Switching"),
+        ("mode", "Switched", "Switching"),
+    ]
+    .into_iter()
+    .find(|(p, _, _)| k.contains(p))
+    .map(|(_, a, b)| (a, b))
+    .unwrap_or(("Ran", "Running"));
+
+    let target = raw
+        .pointer("/locations/0/path")
+        .or_else(|| raw.get("title"))
+        .or_else(|| raw.pointer("/rawInput/command"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let (badge_glyph, badge_role) = match Path::new(&target)
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+    {
+        "rs" => ("RS", "rust"),
+        "ts" | "tsx" => ("TS", "ts"),
+        "js" | "mjs" => ("JS", "js"),
+        "py" => ("PY", "py"),
+        "md" => ("M↓", "md"),
+        "json" => ("{}", "json"),
+        "sh" => ("SH", "shell"),
+        "toml" | "yml" | "yaml" => ("CFG", "cfg"),
+        "html" => ("<>", "html"),
+        "css" => ("#", "css"),
+        _ => ("·", "cmd"),
+    };
+
+    let line_range = raw
+        .pointer("/locations/0/line")
+        .or_else(|| raw.get("startLine"))
+        .or_else(|| raw.get("line"))
+        .and_then(Value::as_u64)
+        .map(|st| {
+            let e = raw.get("endLine").and_then(Value::as_u64).unwrap_or(st);
+            if e > st {
+                format!("#L{st}-{e}")
+            } else {
+                format!("#L{st}")
+            }
+        });
+
+    let (added, removed) = raw.get("diff").and_then(Value::as_str).map_or_else(
+        || {
+            (
+                s(raw, "newText").lines().count() as u32,
+                s(raw, "oldText").lines().count() as u32,
+            )
+        },
+        |d| {
+            (
+                d.lines()
+                    .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                    .count() as u32,
+                d.lines()
+                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                    .count() as u32,
+            )
+        },
+    );
+
+    let raw_output = raw
+        .pointer("/rawOutput/output")
+        .or_else(|| raw.get("output"))
+        .or_else(|| raw.pointer("/content/0/content/text"))
+        .and_then(Value::as_str)
+        .map(|x| x.chars().take(2048).collect::<String>());
+
+    let error_preview = if status == "failed" {
+        raw.get("error")
+            .and_then(Value::as_str)
+            .map(|x| x.chars().take(200).collect())
+            .or_else(|| raw_output.as_ref().map(|x| x.chars().take(200).collect()))
+    } else {
+        None
+    };
+
+    let is_bg = raw.get("background").and_then(Value::as_bool).unwrap_or(false)
+        || raw_output
+            .as_deref()
+            .is_some_and(|x| x.contains("Tool is running as a background task"));
+    let bg = (is_bg && !done).then(|| BgTaskInfo {
+        id: id.into(),
+        description: if target.is_empty() {
+            "background task".into()
+        } else {
+            target.clone()
+        },
+        running: true,
+        updated_at_ms: now_ms(),
+    });
+
+    (
+        ToolCallView {
+            id: id.into(),
+            kind: k,
+            verb_done: verb_done.into(),
+            verb_active: verb_active.into(),
+            badge_glyph: badge_glyph.into(),
+            badge_role: badge_role.into(),
+            target,
+            line_range,
+            added,
+            removed,
+            status,
+            error_preview,
+            raw_output,
+            expanded: false,
+        },
+        bg,
+    )
+}
+
+fn parse_auth(iv: &Value) -> Vec<String> {
+    arr(iv, "authMethods")
+        .iter()
+        .filter_map(|v| {
+            v.get("name")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect()
+}
+
+fn parse_effort(raw: &str) -> Option<EffortLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(EffortLevel::Off),
+        "low" => Some(EffortLevel::Low),
+        "medium" | "med" => Some(EffortLevel::Medium),
+        "high" => Some(EffortLevel::High),
+        _ => None,
+    }
+}
+
+fn parse_mode(raw: &str) -> Option<PermissionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(PermissionMode::Auto),
+        "plan" => Some(PermissionMode::Plan),
+        "default" => Some(PermissionMode::Default),
+        _ => None,
+    }
+}
+
+fn parse_models(sv: &Value) -> Vec<ModelEntry> {
+    let mut out = Vec::new();
+    let list = sv
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for m in list {
+        let Some(id) = m
+            .get("modelId")
+            .or_else(|| m.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string();
+        let lower = format!("{id} {name}").to_ascii_lowercase();
+        let (family, quota_group_key) = if lower.contains("claude") {
+            ("Claude".into(), Some("claude".into()))
+        } else {
+            ("Gemini".into(), Some("gemini".into()))
+        };
+        out.push(ModelEntry {
+            id: id.into(),
+            name,
+            family,
+            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+            quota_group_key,
+            leaving_soon: m
+                .get("leavingSoon")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            provider: ProviderKind::AntigravityAcp,
+        });
+    }
+    out
+}
+
+fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
+    let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let req_set: Vec<&str> = schema
+        .and_then(|s| s.get("required"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    props
+        .iter()
+        .map(|(name, prop)| {
+            let label = prop
+                .get("title")
+                .or_else(|| prop.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_string();
+            let required = req_set.contains(&name.as_str());
+            let ty = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+            let kind = if let Some(opts) = prop.get("enum").and_then(Value::as_array) {
+                ElicitFieldKind::Enum {
+                    options: opts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect(),
+                    multi: false,
+                }
+            } else if ty == "array"
+                && let Some(opts) = prop
+                    .pointer("/items/enum")
+                    .and_then(Value::as_array)
+            {
+                ElicitFieldKind::Enum {
+                    options: opts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect(),
+                    multi: true,
+                }
+            } else if ty == "boolean" {
+                ElicitFieldKind::Boolean
+            } else if ty == "number" || ty == "integer" {
+                ElicitFieldKind::Number
+            } else {
+                ElicitFieldKind::Text {
+                    max_len: prop
+                        .get("maxLength")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    pattern: so(prop, "pattern"),
+                }
+            };
+            ElicitField {
+                name: name.clone(),
+                label,
+                required,
+                kind,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "agy-acp-w-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn persistent_pid_survives_across_turns_with_bg_task_and_nonblocking_io() {
+        let dir = unique_dir("persist");
+        fs::write(dir.join("hello.txt"), "WORLD").unwrap();
+        let script = write_script(
+            &dir,
+            "mock-agy.py",
+            r#"#!/usr/bin/env python3
+import json, os, sys
+turn = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-1"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        turn += 1
+        if turn == 1:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-1","kind":"run_command","title":"server","status":"running","output":"Tool is running as a background task"}}}) + "\n")
+            big = "X" * 8192
+            for _ in range(32):
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":big}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":9001,"method":"fs/read_text_file","params":{"path":os.path.join(os.getcwd(), "hello.txt")}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":9002,"method":"session/request_permission","params":{"toolCall":{"title":"Run cmd","kind":"bash"},"options":[{"optionId":"allow"},{"optionId":"deny"}]}}) + "\n")
+            sys.stdout.flush()
+            got = 0
+            while got < 2:
+                rline = sys.stdin.readline()
+                if not rline:
+                    break
+                rmsg = json.loads(rline)
+                if rmsg.get("id") in (9001, 9002):
+                    got += 1
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"pid={os.getpid()}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "s1".into(),
+            cwd: dir.clone(),
+            existing_acp_session_id: None,
+            expected_user_turns: 0,
+            model_id: "orchestrator-carbon".into(),
+            effort: EffortLevel::High,
+            mode: PermissionMode::Default,
+        };
+
+        let mgr_c = mgr.clone();
+        let init_c = init.clone();
+        let t1 = tokio::spawn(async move {
+            mgr_c
+                .send_prompt(
+                    init_c,
+                    AcpPromptJob {
+                        message_id: "m1".into(),
+                        text: "hi".into(),
+                        attachments: vec![],
+                        is_compact: false,
+                    },
+                )
+                .await
+        });
+
+        let mut total_bytes = 0usize;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                E::PermissionRequested { responder, .. } => {
+                    let _ = responder.send("allow".into());
+                }
+                E::TurnDelta { text_delta, .. } => {
+                    total_bytes += text_delta.len();
+                }
+                E::TurnCompleted { phase, .. } => {
+                    assert_eq!(phase, SessionPhase::Idle);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        t1.await.unwrap().unwrap();
+        assert!(total_bytes >= 256 * 1024);
+
+        let h1 = mgr.handle("s1").expect("persistent handle");
+        let pid1 = h1.pid();
+        assert_eq!(h1.bg_tasks().len(), 1);
+
+        mgr.send_prompt(
+            init.clone(),
+            AcpPromptJob {
+                message_id: "m2".into(),
+                text: "turn2".into(),
+                attachments: vec![],
+                is_compact: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let h2 = mgr.handle("s1").expect("same handle");
+        assert_eq!(h2.pid(), pid1, "must reuse exact same persistent child PID");
+        mgr.close_session("s1").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn crash_eof_cleans_up_and_autocompact_prevents_stale_loop() {
+        let mut gate = AutoCompactGate::default();
+        let cfg = AutoCompactConfig {
+            enabled: true,
+            threshold_tokens: 300_000,
+        };
+        let user_job = AcpPromptJob {
+            message_id: "u1".into(),
+            text: "ship it".into(),
+            attachments: vec![],
+            is_compact: false,
+        };
+        let (first, intercepted) = gate.intercept_prompt(
+            user_job,
+            &cfg,
+            ProviderKind::AntigravityAcp,
+            310_000,
+            "c1".into(),
+        );
+        assert!(intercepted);
+        assert_eq!(first.text, "/compact");
+        assert!(first.is_compact);
+
+        let deferred = gate
+            .on_turn_finished(true, true)
+            .unwrap()
+            .expect("deferred user prompt");
+        assert_eq!(deferred.text, "ship it");
+        let (second, intercepted_again) = gate.intercept_prompt(
+            deferred,
+            &cfg,
+            ProviderKind::AntigravityAcp,
+            305_000,
+            "c2".into(),
+        );
+        assert!(
+            !intercepted_again,
+            "post_compact_stale must prevent infinite /compact loop"
+        );
+        assert_eq!(second.text, "ship it");
+
+        let dir = unique_dir("crash");
+        let script = write_script(
+            &dir,
+            "crash-agy.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-c"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{}}) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
+"#,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "sc".into(),
+            cwd: dir.clone(),
+            existing_acp_session_id: None,
+            expected_user_turns: 0,
+            model_id: "m1".into(),
+            effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+        };
+        let res = mgr
+            .send_prompt(
+                init,
+                AcpPromptJob {
+                    message_id: "mc".into(),
+                    text: "boom".into(),
+                    attachments: vec![],
+                    is_compact: false,
+                },
+            )
+            .await;
+        assert!(res.is_err());
+        let mut saw_unexpected_exit = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, E::WorkerExited { unexpected: true, .. }) {
+                saw_unexpected_exit = true;
+            }
+        }
+        assert!(saw_unexpected_exit);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_load_divergence_falls_back_and_terminal_cwd_rejects_escape() {
+        let dir = unique_dir("load");
+        let outside = unique_dir("outside");
+        assert!(validate_terminal_cwd(&dir, Some("../outside")).is_err());
+        assert!(validate_terminal_cwd(&dir, outside.to_str()).is_err());
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(validate_terminal_cwd(&dir, Some("sub")).is_ok());
+
+        let script = write_script(
+            &dir,
+            "div-agy.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"text":"only1"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"fresh-99"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+"#,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "sd".into(),
+            cwd: dir.clone(),
+            existing_acp_session_id: Some("old-1".into()),
+            expected_user_turns: 3,
+            model_id: "m1".into(),
+            effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+        };
+        let h = mgr.ensure_worker(&init).await.unwrap();
+        assert_eq!(h.acp_session_id().as_deref(), Some("fresh-99"));
+        let mut saw_warn = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let E::Toast { title, .. } = ev
+                && title.contains("Reopened fresh ACP session")
+            {
+                saw_warn = true;
+            }
+        }
+        assert!(saw_warn);
+        mgr.close_session("sd").await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn df15_multichunk_replay_counts_single_user_turn() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (event_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sh = Arc::new(WorkerShared {
+            session_id: "s-replay".into(),
+            cwd: PathBuf::from("/tmp"),
+            stdin_tx: tx,
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: AtomicU64::new(1),
+            terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            active_msg_id: Mutex::new(None),
+            replaying: AtomicBool::new(true),
+            in_replay_user_chunk: AtomicBool::new(false),
+            replayed_user_turns: AtomicU64::new(0),
+            acp_session_id: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pid: 0,
+            event_tx,
+        });
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message_chunk"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message_chunk"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message_chunk"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message_chunk"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message"}}));
+        assert_eq!(sh.replayed_user_turns.load(O::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn df15_terminal_kill_keeps_output_until_release() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (event_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sh = Arc::new(WorkerShared {
+            session_id: "s-term".into(),
+            cwd: PathBuf::from("/tmp"),
+            stdin_tx: tx,
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: AtomicU64::new(1),
+            terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            active_msg_id: Mutex::new(None),
+            replaying: AtomicBool::new(false),
+            in_replay_user_chunk: AtomicBool::new(false),
+            replayed_user_turns: AtomicU64::new(0),
+            acp_session_id: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pid: 0,
+            event_tx,
+        });
+        let (_etx, erx) = watch::channel(Some(0));
+        sh.terminals.lock().unwrap().insert(
+            "t-1".into(),
+            ManagedTerm {
+                pid: 0,
+                buf: Arc::new(Mutex::new(TermBuf {
+                    out: b"hello".to_vec(),
+                    trunc: false,
+                })),
+                exit_rx: erx,
+            },
+        );
+        handle_agent_req(&sh, "terminal/kill", json!({"terminalId": "t-1"}))
+            .await
+            .unwrap();
+        let out = handle_agent_req(&sh, "terminal/output", json!({"terminalId": "t-1"}))
+            .await
+            .unwrap();
+        assert_eq!(out["output"], "hello");
+        handle_agent_req(&sh, "terminal/release", json!({"terminalId": "t-1"}))
+            .await
+            .unwrap();
+        assert!(
+            handle_agent_req(&sh, "terminal/output", json!({"terminalId": "t-1"}))
+                .await
+                .is_err()
+        );
+    }
+}

@@ -26,3 +26,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 crossterm = "0.29"
 nucleo-matcher = "0.3"
 libc = "0.2"
+base64 = "0.22"
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
+webpki-roots = "0.26"

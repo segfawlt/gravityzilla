@@ -4,9 +4,13 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use agy_core::config::AgyHubPaths;
+use agy_core::pi_config::PiAgyConfig;
 use agy_core::types::{
-    ActionReplyRequest, BootstrapResponse, CreateSessionRequest, DialogReplyRequest, HubEnvelope,
-    SendPromptRequest, SessionDetail, SessionSummary, UpdateModelRequest,
+    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse,
+    BtwActionRequest, BtwActionResponse, CreateSessionRequest, DialogReplyRequest,
+    ElicitationReplyRequest, HubEnvelope, OpenWebChatRequest, RenameSessionRequest,
+    SendPromptRequest, SessionDetail, SessionSummary, UpdateModelRequest, WebChatImportEntry,
+    WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -66,6 +70,12 @@ impl HubClient {
             let addr: SocketAddr = authority
                 .parse()
                 .map_err(|e| format!("invalid http:// socket address '{authority}': {e}"))?;
+            if !addr.ip().is_loopback() {
+                return Err(format!(
+                    "http:// hub URL must target a loopback IP, got '{}'",
+                    addr.ip()
+                ));
+            }
             return Ok(Self {
                 transport: Transport::Tcp(addr),
             });
@@ -212,6 +222,15 @@ impl HubClient {
         self.request_json(Method::GET, "/v1/bootstrap", None).await
     }
 
+    pub async fn get_config(&self) -> Result<PiAgyConfig, String> {
+        self.request_json(Method::GET, "/v1/config", None).await
+    }
+
+    pub async fn update_config(&self, cfg: &PiAgyConfig) -> Result<PiAgyConfig, String> {
+        self.request_json(Method::POST, "/v1/config", Some(Self::encode_body(cfg)?))
+            .await
+    }
+
     pub async fn get_session(&self, session_id: &str) -> Result<SessionDetail, String> {
         self.request_json(Method::GET, &format!("/v1/sessions/{session_id}"), None)
             .await
@@ -234,6 +253,19 @@ impl HubClient {
             .await
     }
 
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        req: &RenameSessionRequest,
+    ) -> Result<SessionSummary, String> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/rename"),
+            Some(Self::encode_body(req)?),
+        )
+        .await
+    }
+
     pub async fn archive_session(&self, session_id: &str) -> Result<SessionSummary, String> {
         self.request_json(
             Method::POST,
@@ -243,11 +275,47 @@ impl HubClient {
         .await
     }
 
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), String> {
+        let (status, body) = self
+            .send_raw(
+                Method::DELETE,
+                &format!("/v1/sessions/{session_id}"),
+                Bytes::new(),
+            )
+            .await?;
+        let collected = body
+            .collect()
+            .await
+            .map_err(|e| format!("delete_session body: {e}"))?
+            .to_bytes();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "delete_session failed ({status}): {}",
+                String::from_utf8_lossy(&collected)
+            ))
+        }
+    }
+
     pub async fn cancel_turn(&self, session_id: &str) -> Result<SessionSummary, String> {
         self.request_json(
             Method::POST,
             &format!("/v1/sessions/{session_id}/cancel"),
             Some(Bytes::from_static(b"{}")),
+        )
+        .await
+    }
+
+    pub async fn btw_action(
+        &self,
+        session_id: &str,
+        req: &BtwActionRequest,
+    ) -> Result<BtwActionResponse, String> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/btw"),
+            Some(Self::encode_body(req)?),
         )
         .await
     }
@@ -269,7 +337,7 @@ impl HubClient {
             .await
             .map_err(|e| format!("prompt body: {e}"))?
             .to_bytes();
-        if status.is_success() || status == StatusCode::CONFLICT {
+        if status.is_success() {
             Ok(())
         } else {
             Err(format!(
@@ -326,6 +394,22 @@ impl HubClient {
         Ok(status)
     }
 
+    pub async fn reply_elicitation(
+        &self,
+        request_id: &str,
+        req: &ElicitationReplyRequest,
+    ) -> Result<StatusCode, String> {
+        let (status, body) = self
+            .send_raw(
+                Method::POST,
+                &format!("/v1/elicitations/{request_id}/reply"),
+                Self::encode_body(req)?,
+            )
+            .await?;
+        let _ = body.collect().await;
+        Ok(status)
+    }
+
     pub async fn reply_action(
         &self,
         toast_id: &str,
@@ -340,6 +424,40 @@ impl HubClient {
             .await?;
         let _ = body.collect().await;
         Ok(status)
+    }
+
+    pub async fn list_web_chats(&self) -> Result<Vec<WebChatImportEntry>, String> {
+        self.request_json(Method::GET, "/v1/web-chats", None).await
+    }
+
+    pub async fn open_web_chat(&self, req: &OpenWebChatRequest) -> Result<SessionSummary, String> {
+        self.request_json(
+            Method::POST,
+            "/v1/web-chats/open",
+            Some(Self::encode_body(req)?),
+        )
+        .await
+    }
+
+    pub async fn workspace_action(
+        &self,
+        req: &WorkspaceActionRequest,
+    ) -> Result<WorkspaceActionResponse, String> {
+        self.request_json(
+            Method::POST,
+            "/v1/workspaces",
+            Some(Self::encode_body(req)?),
+        )
+        .await
+    }
+
+    pub async fn agy_command(&self, req: &AgyCommandRequest) -> Result<AgyCommandResponse, String> {
+        self.request_json(
+            Method::POST,
+            "/v1/agy/command",
+            Some(Self::encode_body(req)?),
+        )
+        .await
     }
 
     pub async fn stream_events(
@@ -411,4 +529,15 @@ pub fn parse_sse_envelope(raw_block: &str) -> Option<HubEnvelope> {
     }
     let joined = data_lines.join("\n");
     serde_json::from_str::<HubEnvelope>(&joined).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_url_enforces_loopback_http() {
+        assert!(HubClient::from_url("http://100.64.0.5:8788").is_err());
+        assert!(HubClient::from_url("http://127.0.0.1:8788").is_ok());
+    }
 }

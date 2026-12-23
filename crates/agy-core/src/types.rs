@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
+    #[default]
     Idle,
     Working,
     WaitingInput,
@@ -74,7 +75,30 @@ impl EffortLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    AntigravityAcp,
+    GeminiWebTasks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    #[default]
+    ImmediateOrQueue,
+    SteerInterrupt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentPayload {
+    pub filename: String,
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ModelEntry {
     pub id: String,
     pub name: String,
@@ -82,6 +106,8 @@ pub struct ModelEntry {
     pub supported_efforts: Vec<EffortLevel>,
     pub quota_group_key: Option<String>,
     pub leaving_soon: bool,
+    #[serde(default)]
+    pub provider: ProviderKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +128,47 @@ pub struct GitSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MarginTake {
+    pub stance: String,
+    pub label: String,
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MarginOutcome {
+    pub kind: String,
+    pub mark: String,
+    pub label: String,
+    pub summary: Option<String>,
+    pub has_follow_up_pause: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UsedItem {
+    pub name: String,
+    pub paste_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UsedCategory {
+    pub count: u32,
+    pub agent_count: u32,
+    pub items: Vec<UsedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiagAlert {
+    pub file: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MarginSummary {
     pub topic: Option<String>,
     pub ask: Option<String>,
@@ -111,6 +178,54 @@ pub struct MarginSummary {
     pub diag_ok: bool,
     pub watchdog_ok: bool,
     pub used_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub sess_summary: Option<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub wants: Option<String>,
+    #[serde(default)]
+    pub take: Option<MarginTake>,
+    #[serde(default)]
+    pub steps: Vec<PlanStep>,
+    #[serde(default)]
+    pub outcome: Option<MarginOutcome>,
+    #[serde(default)]
+    pub used_details: BTreeMap<String, UsedCategory>,
+    #[serde(default)]
+    pub diag_enabled: bool,
+    #[serde(default)]
+    pub diag_errors: u32,
+    #[serde(default)]
+    pub diag_items: Vec<DiagAlert>,
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default)]
+    pub watchdog_status: Option<String>,
+    #[serde(default)]
+    pub watchdog_alert: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub last_step_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ToolCallView {
+    pub id: String,
+    pub kind: String,
+    pub verb_done: String,
+    pub verb_active: String,
+    pub badge_glyph: String,
+    pub badge_role: String,
+    pub target: String,
+    pub line_range: Option<String>,
+    pub added: u32,
+    pub removed: u32,
+    pub status: String,
+    pub error_preview: Option<String>,
+    pub raw_output: Option<String>,
+    pub expanded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +235,10 @@ pub struct ChatMessage {
     pub text: String,
     pub thought: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallView>,
+    #[serde(default)]
+    pub is_recovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,9 +257,37 @@ pub struct BtwTab {
     pub model_name: String,
     pub messages: Vec<ChatMessage>,
     pub working: bool,
+    #[serde(default)]
+    pub queued_prompts: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BgTaskInfo {
+    pub id: String,
+    pub description: String,
+    pub running: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubagentStatus {
+    pub cid: String,
+    pub title: String,
+    pub running: bool,
+    pub done: bool,
+    pub steps_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GeminiWebStatus {
+    pub phase: String,
+    pub subagents_running: u32,
+    pub subagents_total: u32,
+    pub steps_count: u32,
+    pub subagents: Vec<SubagentStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SessionSummary {
     pub id: String,
     pub slot_number: usize,
@@ -166,6 +313,22 @@ pub struct SessionSummary {
     pub git: GitSummary,
     pub margin: MarginSummary,
     pub last_message_preview: Option<String>,
+    #[serde(default)]
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
+    #[serde(default)]
+    pub bg_tasks: Vec<BgTaskInfo>,
+    #[serde(default)]
+    pub queued_prompts: Vec<String>,
+    #[serde(default)]
+    pub unread_done: bool,
+    #[serde(default)]
+    pub post_compact_stale: bool,
+    #[serde(default)]
+    pub gw_status: Option<GeminiWebStatus>,
+    #[serde(default)]
+    pub busy_step: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,7 +442,129 @@ pub struct WebChatImportEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+pub enum ElicitFieldKind {
+    Text {
+        max_len: Option<usize>,
+        pattern: Option<String>,
+    },
+    Number,
+    Boolean,
+    Enum {
+        options: Vec<String>,
+        multi: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElicitField {
+    pub name: String,
+    pub label: String,
+    pub required: bool,
+    pub kind: ElicitFieldKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElicitationRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub toast_id: String,
+    pub is_url: bool,
+    pub title: String,
+    pub message: String,
+    pub url: Option<String>,
+    pub fields: Vec<ElicitField>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationReplyAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElicitationReplyRequest {
+    pub action: ElicitationReplyAction,
+    #[serde(default)]
+    pub values: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameSessionRequest {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BtwActionRequest {
+    NewTab { model_id: Option<String> },
+    CloseTab { tab_id: String },
+    SelectTab { tab_id: String },
+    ClearTab { tab_id: String },
+    PromoteTab { tab_id: String },
+    SummarizeTab { tab_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtwActionResponse {
+    pub tabs: Vec<BtwTab>,
+    pub active_tab: Option<String>,
+    pub promoted_session: Option<SessionSummary>,
+    pub summary_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WorkspaceActionRequest {
+    Save { name: Option<String> },
+    Restore { name: Option<String> },
+    Clear,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActionResponse {
+    pub saved_sessions: usize,
+    pub active_name: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWebChatRequest {
+    pub cid: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum AgyCommandRequest {
+    ListSavedSessions { cwd: String },
+    LoadSavedSession { acp_session_id: String, cwd: String },
+    AuthStatus,
+    Logout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAcpSessionEntry {
+    pub acp_session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyCommandResponse {
+    pub message: String,
+    pub auth_methods: Vec<String>,
+    pub saved_sessions: Vec<SavedAcpSessionEntry>,
+    pub loaded_session: Option<SessionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubPayload {
     SessionUpsert { session: SessionSummary },
     SessionRemoved { session_id: String },
@@ -292,6 +577,11 @@ pub enum HubPayload {
     QuotaUpdated { quota: QuotaSnapshot },
     CatalogUpdated { models: Vec<ModelEntry>, pinned_model_ids: Vec<String> },
     SnapshotRequired { hub_epoch: u64, latest_seq: u64 },
+    ConfigUpdated { config: crate::pi_config::PiAgyConfig },
+    ElicitationRequested { elicitation: ElicitationRequest },
+    ElicitationResolved { request_id: String, action: ElicitationReplyAction },
+    CommandsUpdated { commands: Vec<String> },
+    WebChatsUpdated { web_chats: Vec<WebChatImportEntry> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +610,12 @@ pub struct BootstrapResponse {
     pub toast_inbox: Vec<ToastRecord>,
     pub pending_dialogs: Vec<DialogRequest>,
     pub web_chats: Vec<WebChatImportEntry>,
+    #[serde(default)]
+    pub config: crate::pi_config::PiAgyConfig,
+    #[serde(default)]
+    pub pending_elicitations: Vec<ElicitationRequest>,
+    #[serde(default)]
+    pub available_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,10 +627,15 @@ pub struct CreateSessionRequest {
     pub model_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SendPromptRequest {
     pub text: String,
+    #[serde(default)]
     pub btw_tab_id: Option<String>,
+    #[serde(default)]
+    pub delivery: PromptDelivery,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

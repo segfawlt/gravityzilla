@@ -110,6 +110,7 @@ mod tests {
             git: GitSummary::default(),
             margin: MarginSummary::default(),
             last_message_preview: None,
+            ..Default::default()
         }
     }
 
@@ -121,6 +122,7 @@ mod tests {
             supported_efforts: efforts,
             quota_group_key: group.map(str::to_string),
             leaving_soon: false,
+            ..Default::default()
         }
     }
 
@@ -143,9 +145,21 @@ mod tests {
 
     #[test]
     fn clamp_effort_preserves_desired_and_clamps_down_then_up() {
-        assert_eq!(clamp_effort(EffortLevel::High, &[EffortLevel::Low, EffortLevel::Medium]), EffortLevel::Medium);
-        assert_eq!(clamp_effort(EffortLevel::Off, &[EffortLevel::Low, EffortLevel::High]), EffortLevel::Low);
-        assert_eq!(clamp_effort(EffortLevel::Medium, &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]), EffortLevel::Medium);
+        assert_eq!(
+            clamp_effort(EffortLevel::High, &[EffortLevel::Low, EffortLevel::Medium]),
+            EffortLevel::Medium
+        );
+        assert_eq!(
+            clamp_effort(EffortLevel::Off, &[EffortLevel::Low, EffortLevel::High]),
+            EffortLevel::Low
+        );
+        assert_eq!(
+            clamp_effort(
+                EffortLevel::Medium,
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+            ),
+            EffortLevel::Medium
+        );
     }
 
     #[test]
@@ -157,13 +171,17 @@ mod tests {
         let locked = make_session(SessionPhase::Idle, Some("desktop"));
         assert_eq!(
             evaluate_model_switch(&locked, &model, EffortLevel::High, &ok_quota, 5, None),
-            Ok(SwitchDecision::BlockedLocked { locked_by: "desktop".into() })
+            Ok(SwitchDecision::BlockedLocked {
+                locked_by: "desktop".into()
+            })
         );
 
         let idle = make_session(SessionPhase::Idle, None);
         assert_eq!(
             evaluate_model_switch(&idle, &model, EffortLevel::High, &zero_quota, 5, None),
-            Ok(SwitchDecision::BlockedQuotaZero { model_id: "m2".into() })
+            Ok(SwitchDecision::BlockedQuotaZero {
+                model_id: "m2".into()
+            })
         );
 
         let working = make_session(SessionPhase::Working, None);
@@ -177,7 +195,10 @@ mod tests {
             }))
         );
 
-        assert!(evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 8, Some(7)).is_err());
+        assert!(
+            evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 8, Some(7))
+                .is_err()
+        );
         assert_eq!(
             evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 7, Some(7)),
             Ok(SwitchDecision::AppliedImmediate {

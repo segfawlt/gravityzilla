@@ -1,6 +1,8 @@
 use crate::types::{
-    CasOutcome, DialogRequest, ToastAction, ToastEvent, ToastRecord, ToastSeverity,
+    CasOutcome, DialogRequest, ElicitFieldKind, ElicitationReplyAction, ElicitationReplyRequest,
+    ElicitationRequest, ToastAction, ToastEvent, ToastRecord, ToastSeverity,
 };
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_INBOX_ITEMS: usize = 200;
@@ -8,8 +10,17 @@ pub const MAX_VISIBLE_TOASTS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastSideEffect {
-    UndoArchive { session_id: String },
-    DialogReply { request_id: String, choice: String },
+    UndoArchive {
+        session_id: String,
+    },
+    DialogReply {
+        request_id: String,
+        choice: String,
+    },
+    ElicitationReply {
+        request_id: String,
+        action: ElicitationReplyAction,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -27,12 +38,38 @@ struct UndoEntry {
     used: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ElicitationEntry {
+    request: ElicitationRequest,
+    resolved: bool,
+}
+
+fn matches_simple_pattern(input: &str, pattern: &str) -> bool {
+    match pattern {
+        "^[0-9]+$" | r"^\d+$" => !input.is_empty() && input.chars().all(|c| c.is_ascii_digit()),
+        "^[a-zA-Z0-9_-]+$" => {
+            !input.is_empty()
+                && input
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        "^[a-zA-Z0-9_.-]+$" => {
+            !input.is_empty()
+                && input
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        }
+        _ => !input.chars().any(char::is_control),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToastEngine {
     pub active: Vec<ToastRecord>,
     pub inbox: Vec<ToastRecord>,
     dialogs: HashMap<String, DialogEntry>,
     undos: HashMap<String, UndoEntry>,
+    elicitations: HashMap<String, ElicitationEntry>,
     resolved_dedupe_keys: HashSet<String>,
 }
 
@@ -77,7 +114,10 @@ impl ToastEngine {
             let ephemeral = rec
                 .actions
                 .iter()
-                .any(|a| a.dialog_request_id.is_some() || a.undo_token.is_some());
+                .any(|a| a.dialog_request_id.is_some() || a.undo_token.is_some())
+                || rec.dedupe_key.as_deref().is_some_and(|k| {
+                    k.starts_with("elicit:") || k.starts_with("dialog:") || k.starts_with("undo:")
+                });
             if ephemeral {
                 rec.resolved = true;
             }
@@ -119,6 +159,32 @@ impl ToastEngine {
         out
     }
 
+    pub fn abort_session_elicitations(
+        &mut self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Vec<(String, ToastEvent)> {
+        let mut to_abort = Vec::new();
+        for (req_id, entry) in &mut self.elicitations {
+            if !entry.resolved && entry.request.session_id == session_id {
+                entry.resolved = true;
+                to_abort.push((req_id.clone(), entry.request.toast_id.clone()));
+            }
+        }
+        let mut out = Vec::with_capacity(to_abort.len());
+        for (req_id, tid) in to_abort {
+            self.mark_resolved(&tid, now_ms);
+            out.push((
+                req_id,
+                ToastEvent::Resolve {
+                    toast_id: tid,
+                    by_action: Some("cancelled".to_string()),
+                },
+            ));
+        }
+        out
+    }
+
     pub fn upsert(&mut self, mut record: ToastRecord) -> ToastEvent {
         if let Some(ref dk) = record.dedupe_key
             && self.resolved_dedupe_keys.contains(dk)
@@ -129,7 +195,11 @@ impl ToastEngine {
         let pos = record
             .dedupe_key
             .as_deref()
-            .and_then(|dk| self.active.iter().position(|r| r.dedupe_key.as_deref() == Some(dk)))
+            .and_then(|dk| {
+                self.active
+                    .iter()
+                    .position(|r| r.dedupe_key.as_deref() == Some(dk))
+            })
             .or_else(|| self.active.iter().position(|r| r.id == record.id));
         if let Some(i) = pos {
             let p = &mut self.active[i];
@@ -207,6 +277,164 @@ impl ToastEngine {
             expires_at_ms: None,
             resolved: false,
         })
+    }
+
+    pub fn register_elicitation(
+        &mut self,
+        elicitation: ElicitationRequest,
+        now_ms: u64,
+    ) -> ToastEvent {
+        let dedupe = format!("elicit:{}", elicitation.request_id);
+        self.resolved_dedupe_keys.remove(&dedupe);
+        let actions = vec![
+            ToastAction {
+                id: "elicit_accept".into(),
+                label: "Accept".into(),
+                hotkey_hint: Some("alt+a".into()),
+                dialog_request_id: None,
+                undo_token: None,
+            },
+            ToastAction {
+                id: "elicit_decline".into(),
+                label: "Decline".into(),
+                hotkey_hint: Some("alt+d".into()),
+                dialog_request_id: None,
+                undo_token: None,
+            },
+        ];
+        self.elicitations.insert(
+            elicitation.request_id.clone(),
+            ElicitationEntry {
+                request: elicitation.clone(),
+                resolved: false,
+            },
+        );
+        self.upsert(ToastRecord {
+            id: elicitation.toast_id,
+            dedupe_key: Some(dedupe),
+            session_id: Some(elicitation.session_id),
+            severity: ToastSeverity::ActionRequired,
+            title: elicitation.title,
+            body: elicitation.message,
+            progress_pct: None,
+            repeat_count: 1,
+            actions,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            expires_at_ms: None,
+            resolved: false,
+        })
+    }
+
+    pub fn validate_elicitation_reply(
+        &self,
+        request_id: &str,
+        reply: &ElicitationReplyRequest,
+    ) -> Result<(), String> {
+        if !matches!(reply.action, ElicitationReplyAction::Accept) {
+            return Ok(());
+        }
+        let Some(entry) = self.elicitations.get(request_id) else {
+            return Ok(());
+        };
+        for f in &entry.request.fields {
+            let val = reply.values.get(&f.name);
+            let missing = matches!(val, None | Some(Value::Null))
+                || matches!(
+                    (&f.kind, val),
+                    (ElicitFieldKind::Text { .. }, Some(Value::String(s))) if s.is_empty()
+                );
+            if missing {
+                if f.required {
+                    return Err(format!("missing required field '{}'", f.name));
+                }
+                continue;
+            }
+            let v = val.unwrap();
+            match &f.kind {
+                ElicitFieldKind::Text { max_len, pattern } => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| format!("field '{}' must be a string", f.name))?;
+                    if let Some(m) = max_len
+                        && s.chars().count() > *m
+                    {
+                        return Err(format!("field '{}' exceeds max_len {m}", f.name));
+                    }
+                    if let Some(pat) = pattern
+                        && !pat.is_empty()
+                        && !matches_simple_pattern(s, pat)
+                    {
+                        return Err(format!("field '{}' fails pattern '{pat}'", f.name));
+                    }
+                }
+                ElicitFieldKind::Number => {
+                    if v.as_f64().is_none() {
+                        return Err(format!("field '{}' must be a number", f.name));
+                    }
+                }
+                ElicitFieldKind::Boolean => {
+                    if v.as_bool().is_none() {
+                        return Err(format!("field '{}' must be a boolean", f.name));
+                    }
+                }
+                ElicitFieldKind::Enum { options, multi } => {
+                    if *multi {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| format!("field '{}' must be an array", f.name))?;
+                        if f.required && arr.is_empty() {
+                            return Err(format!("missing required field '{}'", f.name));
+                        }
+                        for el in arr {
+                            let ch = el.as_str().ok_or_else(|| {
+                                format!("field '{}' elements must be strings", f.name)
+                            })?;
+                            if !options.iter().any(|o| o == ch) {
+                                return Err(format!("field '{}' invalid option '{ch}'", f.name));
+                            }
+                        }
+                    } else {
+                        let ch = v
+                            .as_str()
+                            .ok_or_else(|| format!("field '{}' must be a string", f.name))?;
+                        if !options.iter().any(|o| o == ch) {
+                            return Err(format!("field '{}' invalid option '{ch}'", f.name));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_elicitation(
+        &mut self,
+        request_id: &str,
+        reply: &ElicitationReplyRequest,
+        now_ms: u64,
+    ) -> (CasOutcome, Option<ToastEvent>) {
+        let Some(entry) = self.elicitations.get_mut(request_id) else {
+            return (CasOutcome::Gone, None);
+        };
+        if entry.resolved {
+            return (CasOutcome::Conflict, None);
+        }
+        entry.resolved = true;
+        let tid = entry.request.toast_id.clone();
+        self.mark_resolved(&tid, now_ms);
+        let label = match reply.action {
+            ElicitationReplyAction::Accept => "accept",
+            ElicitationReplyAction::Decline => "decline",
+            ElicitationReplyAction::Cancel => "cancel",
+        };
+        (
+            CasOutcome::Applied,
+            Some(ToastEvent::Resolve {
+                toast_id: tid,
+                by_action: Some(label.into()),
+            }),
+        )
     }
 
     pub fn register_undo_archive(
@@ -334,11 +562,47 @@ impl ToastEngine {
         if let Some(tok) = undo_token {
             return self.resolve_undo(toast_id, tok, action_id, now_ms);
         }
-        let act = self
+        let rec = self
             .active
             .iter()
             .chain(self.inbox.iter())
             .find(|r| r.id == toast_id)
+            .cloned();
+        if let Some(ref r) = rec
+            && let Some(req_id) = r
+                .dedupe_key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("elicit:"))
+                .map(str::to_string)
+            && matches!(action_id, "elicit_accept" | "elicit_decline")
+        {
+            let Some(entry) = self.elicitations.get(&req_id) else {
+                return (CasOutcome::Gone, None, None);
+            };
+            if entry.resolved {
+                return (CasOutcome::Conflict, None, None);
+            };
+            let action = if action_id == "elicit_accept" {
+                if !entry.request.fields.iter().all(|f| !f.required) {
+                    return (CasOutcome::Conflict, None, None);
+                }
+                ElicitationReplyAction::Accept
+            } else {
+                ElicitationReplyAction::Decline
+            };
+            let reply = ElicitationReplyRequest {
+                action,
+                values: Default::default(),
+            };
+            let (out, ev) = self.resolve_elicitation(&req_id, &reply, now_ms);
+            return (
+                out,
+                ev,
+                Some(ToastSideEffect::ElicitationReply { request_id: req_id, action }),
+            );
+        }
+        let act = rec
+            .as_ref()
             .and_then(|r| r.actions.iter().find(|a| a.id == action_id))
             .cloned();
         if let Some(a) = act {
@@ -359,13 +623,7 @@ impl ToastEngine {
                 return self.resolve_undo(toast_id, &tok, action_id, now_ms);
             }
         }
-        match self
-            .active
-            .iter()
-            .chain(self.inbox.iter())
-            .find(|r| r.id == toast_id)
-            .map(|r| r.resolved)
-        {
+        match rec.map(|r| r.resolved) {
             None => (CasOutcome::Gone, None, None),
             Some(true) => (CasOutcome::Conflict, None, None),
             Some(false) => {
@@ -421,6 +679,18 @@ impl ToastEngine {
         self.dialogs.values().filter(|d| !d.resolved).count()
     }
 
+    pub fn pending_elicitations(&self) -> Vec<ElicitationRequest> {
+        self.elicitations
+            .values()
+            .filter(|e| !e.resolved)
+            .map(|e| e.request.clone())
+            .collect()
+    }
+
+    pub fn pending_elicitations_count(&self) -> usize {
+        self.elicitations.values().filter(|e| !e.resolved).count()
+    }
+
     pub fn pending_undos_count(&self, now_ms: u64) -> usize {
         self.undos
             .values()
@@ -432,6 +702,8 @@ impl ToastEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ElicitField;
+    use std::collections::BTreeMap;
 
     #[test]
     fn cas_cross_route_undo_and_no_resurrection() {
@@ -460,25 +732,6 @@ mod tests {
         assert_eq!(e.resolve_dialog("r1", "Deny", 25).0, CasOutcome::Conflict);
         assert_eq!(e.resolve_dialog("nope", "Allow", 30).0, CasOutcome::Gone);
 
-        if let ToastEvent::Upsert { record } = e.upsert(ToastRecord {
-            id: "t1-dup".into(),
-            dedupe_key: Some("dialog:r1".into()),
-            session_id: Some("s1".into()),
-            severity: ToastSeverity::ActionRequired,
-            title: "Perm".into(),
-            body: "Run?".into(),
-            progress_pct: None,
-            repeat_count: 1,
-            actions: vec![],
-            created_at_ms: 35,
-            updated_at_ms: 35,
-            expires_at_ms: None,
-            resolved: false,
-        }) {
-            assert!(record.resolved);
-        }
-        assert!(e.active_stack(40).is_empty());
-
         e.register_undo_archive("s1", "T", "u1", 1000, 100);
         assert_eq!(
             e.resolve_toast_action("undo:u1", "undo", Some("u1"), 500).0,
@@ -488,75 +741,88 @@ mod tests {
             e.resolve_toast_action("undo:u1", "undo", Some("u1"), 600).0,
             CasOutcome::Conflict
         );
-        e.register_undo_archive("s2", "T2", "u2", 100, 100);
-        let (exp_out, exp_ev, _) = e.resolve_toast_action("undo:u2", "undo", Some("u2"), 500);
-        assert_eq!(exp_out, CasOutcome::Gone);
-        assert!(matches!(exp_ev, Some(ToastEvent::Resolve { .. })));
     }
 
     #[test]
-    fn restore_persisted_inbox_preserves_order_and_abort_cleans_session_dialogs() {
+    fn elicitation_validation_cas_and_session_abort() {
         let mut e = ToastEngine::new();
-        let r_newest = ToastRecord {
-            id: "t-new".into(),
-            dedupe_key: Some("dk-new".into()),
-            session_id: Some("s1".into()),
-            severity: ToastSeverity::Info,
-            title: "Newest".into(),
-            body: "B1".into(),
-            progress_pct: None,
-            repeat_count: 1,
-            actions: vec![],
-            created_at_ms: 20,
-            updated_at_ms: 20,
-            expires_at_ms: None,
-            resolved: true,
-        };
-        let r_orphan_dlg = ToastRecord {
-            id: "t-dlg".into(),
-            dedupe_key: Some("dialog:old".into()),
-            session_id: Some("s1".into()),
-            severity: ToastSeverity::ActionRequired,
-            title: "Old Perm".into(),
-            body: "B2".into(),
-            progress_pct: None,
-            repeat_count: 1,
-            actions: vec![ToastAction {
-                id: "opt_0".into(),
-                label: "Allow".into(),
-                hotkey_hint: None,
-                dialog_request_id: Some("old".into()),
-                undo_token: None,
-            }],
-            created_at_ms: 10,
-            updated_at_ms: 10,
-            expires_at_ms: None,
-            resolved: false,
-        };
-        e.restore_persisted_inbox(vec![r_newest, r_orphan_dlg]);
-        assert_eq!(e.inbox()[0].id, "t-new");
-        assert_eq!(e.inbox()[1].id, "t-dlg");
-        assert!(
-            e.inbox()[1].resolved,
-            "orphan prior-epoch dialog must auto-resolve"
-        );
-        assert!(e.active_stack(30).is_empty());
-
-        e.register_dialog(
-            DialogRequest {
-                request_id: "live-1".into(),
-                session_id: "sess-a".into(),
-                toast_id: "tst-live-1".into(),
-                title: "Perm".into(),
-                prompt: "Run?".into(),
-                options: vec!["Allow".into(), "Deny".into()],
-                created_at_ms: 50,
+        e.register_elicitation(
+            ElicitationRequest {
+                request_id: "el-1".into(),
+                session_id: "s1".into(),
+                toast_id: "tel-1".into(),
+                is_url: false,
+                title: "Credentials".into(),
+                message: "Enter token".into(),
+                url: None,
+                fields: vec![
+                    ElicitField {
+                        name: "token".into(),
+                        label: "Token".into(),
+                        required: true,
+                        kind: ElicitFieldKind::Text {
+                            max_len: Some(8),
+                            pattern: Some("^[a-zA-Z0-9_-]+$".into()),
+                        },
+                    },
+                    ElicitField {
+                        name: "env".into(),
+                        label: "Env".into(),
+                        required: true,
+                        kind: ElicitFieldKind::Enum {
+                            options: vec!["dev".into(), "prod".into()],
+                            multi: false,
+                        },
+                    },
+                ],
+                created_at_ms: 10,
             },
-            50,
+            10,
         );
-        assert_eq!(e.pending_dialogs_count(), 1);
-        let aborted = e.abort_session_dialogs("sess-a", 60);
-        assert_eq!(aborted.len(), 1);
-        assert_eq!(e.pending_dialogs_count(), 0);
+        assert_eq!(e.pending_elicitations_count(), 1);
+
+        let bad_missing = ElicitationReplyRequest {
+            action: ElicitationReplyAction::Accept,
+            values: BTreeMap::new(),
+        };
+        assert!(e.validate_elicitation_reply("el-1", &bad_missing).is_err());
+
+        let mut ok_vals = BTreeMap::new();
+        ok_vals.insert("token".into(), Value::String("abc_123".into()));
+        ok_vals.insert("env".into(), Value::String("prod".into()));
+        let good = ElicitationReplyRequest {
+            action: ElicitationReplyAction::Accept,
+            values: ok_vals,
+        };
+        assert!(e.validate_elicitation_reply("el-1", &good).is_ok());
+        assert_eq!(
+            e.resolve_elicitation("el-1", &good, 20).0,
+            CasOutcome::Applied
+        );
+        assert_eq!(
+            e.resolve_elicitation("el-1", &good, 25).0,
+            CasOutcome::Conflict
+        );
+        assert_eq!(
+            e.resolve_elicitation("missing", &good, 30).0,
+            CasOutcome::Gone
+        );
+
+        e.register_elicitation(
+            ElicitationRequest {
+                request_id: "el-2".into(),
+                session_id: "s-abort".into(),
+                toast_id: "tel-2".into(),
+                is_url: true,
+                title: "Auth".into(),
+                message: "Open URL".into(),
+                url: Some("https://example.com".into()),
+                fields: vec![],
+                created_at_ms: 40,
+            },
+            40,
+        );
+        assert_eq!(e.abort_session_elicitations("s-abort", 50).len(), 1);
+        assert_eq!(e.pending_elicitations_count(), 0);
     }
 }

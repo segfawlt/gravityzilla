@@ -3,15 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agy_core::config::resolve_hub_paths;
-use agy_core::types::{CreateSessionRequest, DialogReplyRequest, HubEnvelope};
-use agy_tui::app::{App, HubCommand};
+use agy_core::types::{CreateSessionRequest, DialogReplyRequest, HubEnvelope, RenameSessionRequest};
+use agy_tui::app::{ActiveOverlay, App, HubCommand};
 use agy_tui::client::HubClient;
 use agy_tui::render;
+use agy_tui::terminal_io::{TerminalGuard, write_osc52_to};
+use agy_tui::theme::ThemeStyles;
 use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -21,23 +19,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    }
 }
 
 async fn execute_hub_command(
@@ -80,6 +61,14 @@ async fn execute_hub_command(
         HubCommand::ArchiveSession(id) => {
             let _ = client.archive_session(&id).await;
         }
+        HubCommand::DeleteSession(id) => {
+            let _ = client.delete_session(&id).await;
+        }
+        HubCommand::RenameSession { session_id, title } => {
+            let _ = client
+                .rename_session(&session_id, &RenameSessionRequest { title })
+                .await;
+        }
         HubCommand::SendPrompt { session_id, req } => {
             let _ = client.send_prompt(&session_id, &req).await;
         }
@@ -94,8 +83,51 @@ async fn execute_hub_command(
                 .reply_dialog(&request_id, &DialogReplyRequest { choice })
                 .await;
         }
+        HubCommand::ReplyElicitation { request_id, req } => {
+            let _ = client.reply_elicitation(&request_id, &req).await;
+        }
         HubCommand::ReplyToastAction { toast_id, req } => {
             let _ = client.reply_action(&toast_id, &req).await;
+        }
+        HubCommand::UpdateConfig(cfg) => {
+            if let Ok(saved) = client.update_config(&cfg).await {
+                app.config = saved;
+            }
+        }
+        HubCommand::BtwAction { session_id, req } => {
+            let _ = client.btw_action(&session_id, &req).await;
+        }
+        HubCommand::OpenWebChat(req) => {
+            if let Ok(summary) = client.open_web_chat(&req).await {
+                let _ = client.activate_session(&summary.id).await;
+                if let Ok(det) = client.get_session(&summary.id).await {
+                    app.apply_session_detail(det);
+                }
+            }
+        }
+        HubCommand::WorkspaceAction(req) => {
+            let _ = client.workspace_action(&req).await;
+        }
+        HubCommand::AgyCommand(req) => {
+            if let Ok(resp) = client.agy_command(&req).await {
+                app.status_banner = Some(resp.message);
+                if !resp.saved_sessions.is_empty() {
+                    app.saved_acp_sessions = resp.saved_sessions;
+                    app.saved_sessions_cursor_idx = 0;
+                    app.overlay = ActiveOverlay::SavedAcpSessions;
+                }
+                if let Some(s) = resp.loaded_session {
+                    let _ = client.activate_session(&s.id).await;
+                    if let Ok(det) = client.get_session(&s.id).await {
+                        app.apply_session_detail(det);
+                    }
+                }
+            }
+        }
+        HubCommand::CopyOsc52(text) => {
+            let mut stdout = io::stdout();
+            let _ = write_osc52_to(&mut stdout, &text);
+            app.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
         }
     }
     false
@@ -165,6 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut theme_tick = tokio::time::interval(Duration::from_secs(2));
 
     loop {
         terminal.draw(|f| render::render(f, &app, now_ms()))?;
@@ -178,16 +211,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.switcher.flush_pending(now_ms());
                 }
             }
+            _ = theme_tick.tick() => {
+                app.theme = ThemeStyles::load_live();
+            }
             Some(ev) = term_rx.recv() => {
-                if let Event::Key(key) = ev
-                    && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                {
-                    let cmds = app.handle_key(key, now_ms());
-                    for cmd in cmds {
-                        if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
-                            return Ok(());
+                match ev {
+                    Event::Key(key)
+                        if matches!(
+                            key.kind,
+                            KeyEventKind::Press | KeyEventKind::Repeat | KeyEventKind::Release
+                        ) =>
+                    {
+                        let cmds = app.handle_key(key, now_ms());
+                        for cmd in cmds {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
+                                return Ok(());
+                            }
                         }
                     }
+                    Event::Paste(raw) => {
+                        app.handle_paste(&raw);
+                    }
+                    Event::Mouse(mouse) => {
+                        let cmds = app.handle_mouse(mouse);
+                        for cmd in cmds {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some(env) = sse_rx.recv() => {

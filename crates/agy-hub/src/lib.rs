@@ -1,3 +1,6 @@
+pub mod acp_worker;
+pub mod gemini_web;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -9,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_core::acp::{
@@ -17,21 +20,35 @@ use agy_core::acp::{
     resolve_agy_agent_command,
 };
 use agy_core::config::{AgyHubPaths, resolve_hub_paths};
-use agy_core::margin::{find_brain_dir, read_margin_summary};
+#[cfg(test)]
+use agy_core::types::DialogRequest;
+use agy_core::margin::{find_brain_dir, read_full_margin_and_tasks};
+use agy_core::pi_config::{
+    AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, PiAgyConfig,
+    load_pi_agy_config_from_path, resolve_pi_agy_config_path, save_pi_agy_config_to_path,
+};
+use crate::acp_worker::{
+    AcpPromptJob, AcpSessionInit, AcpWorkerEvent, AcpWorkerManager, AutoCompactGate,
+    MAX_QUEUED_PROMPTS,
+};
+use crate::gemini_web::{
+    GeminiWebEngine, GwChatBinding, GwEvent, fallback_tasks_models,
+    fetch_web_chat_messages, list_web_chats, load_chat_bindings, save_chat_bindings_0600,
+};
 use agy_core::picker_state::{SwitchDecision, evaluate_model_switch};
 use agy_core::quota::{parse_agy_usage_json, primary_remaining_pct};
-use agy_core::security::{
-    read_regular_file_nofollow, validate_worktree_slug, verify_tailscale_http_auth,
-    write_regular_file_nofollow,
-};
+use agy_core::security::{validate_worktree_slug, verify_tailscale_http_auth};
 use agy_core::switcher_state::should_auto_reap_on_switch_away;
 use agy_core::toast_state::{ToastEngine, ToastSideEffect};
 use agy_core::types::{
-    ActionReplyRequest, BootstrapResponse, BtwTab, CasOutcome, ChatMessage, CreateSessionRequest,
-    DialogReplyRequest, DialogRequest, EffortLevel, GitSummary, HubEnvelope, HubPayload,
-    MarginSummary, MessageRole, ModelEntry, PermissionMode, QuotaSnapshot, SendPromptRequest,
-    SessionDetail, SessionPhase, SessionSummary, ToastAction, ToastEvent, ToastRecord,
-    ToastSeverity, UpdateModelRequest, WebChatImportEntry,
+    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
+    BtwActionResponse, BtwTab, CasOutcome, ChatMessage, CreateSessionRequest, DialogReplyRequest,
+    EffortLevel, ElicitationReplyAction, ElicitationReplyRequest, GitSummary,
+    HubEnvelope, HubPayload, MarginSummary, MessageRole, ModelEntry, OpenWebChatRequest,
+    PermissionMode, PromptDelivery, ProviderKind, QuotaSnapshot, RenameSessionRequest,
+    SendPromptRequest, SessionDetail, SessionPhase, SessionSummary, ToastAction, ToastEvent,
+    ToastRecord, ToastSeverity, UpdateModelRequest, WebChatImportEntry, WorkspaceActionRequest,
+    WorkspaceActionResponse,
 };
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -42,9 +59,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 pub const MAX_REPLAY_EVENTS: usize = 256;
@@ -405,6 +421,10 @@ struct ActiveTurn {
 struct SessionRecord {
     detail: SessionDetail,
     active_turn: Option<ActiveTurn>,
+    gw_cancel_tx: Option<watch::Sender<bool>>,
+    queued_prompts: VecDeque<AcpPromptJob>,
+    compact_gate: AutoCompactGate,
+    next_btw_idx: u32,
 }
 
 pub struct HubState {
@@ -420,6 +440,13 @@ pub struct HubState {
     web_chats: Vec<WebChatImportEntry>,
     worktrees_dir: PathBuf,
     dialog_waiters: BTreeMap<String, oneshot::Sender<String>>,
+    elicitation_waiters: BTreeMap<String, oneshot::Sender<ElicitationReplyRequest>>,
+    config: PiAgyConfig,
+    cfg_path: PathBuf,
+    state_dir: PathBuf,
+    workspaces_path: PathBuf,
+    available_commands: Vec<String>,
+    chat_bindings: BTreeMap<String, GwChatBinding>,
     next_slot: usize,
     next_id: u64,
     tx: broadcast::Sender<HubEnvelope>,
@@ -427,8 +454,18 @@ pub struct HubState {
     idle_notify: Arc<tokio::sync::Notify>,
 }
 
+fn resolve_cfg_path(paths: &AgyHubPaths) -> PathBuf {
+    if paths.state_dir.starts_with(std::env::temp_dir())
+        && std::env::var_os("PI_CODING_AGENT_DIR").is_none()
+    {
+        paths.state_dir.join("pi-agy.json")
+    } else {
+        resolve_pi_agy_config_path()
+    }
+}
+
 pub fn default_models() -> Vec<ModelEntry> {
-    vec![
+    let mut models = vec![
         ModelEntry {
             id: "orchestrator-carbon".into(),
             name: "Orchestrator (Carbon)".into(),
@@ -436,6 +473,7 @@ pub fn default_models() -> Vec<ModelEntry> {
             supported_efforts: vec![EffortLevel::Medium, EffortLevel::High],
             quota_group_key: Some("gemini".into()),
             leaving_soon: false,
+            ..Default::default()
         },
         ModelEntry {
             id: "gemini-2.5-pro".into(),
@@ -444,6 +482,7 @@ pub fn default_models() -> Vec<ModelEntry> {
             supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
             quota_group_key: Some("gemini".into()),
             leaving_soon: false,
+            ..Default::default()
         },
         ModelEntry {
             id: "claude-opus-4.6".into(),
@@ -452,6 +491,7 @@ pub fn default_models() -> Vec<ModelEntry> {
             supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
             quota_group_key: Some("claude".into()),
             leaving_soon: false,
+            ..Default::default()
         },
         ModelEntry {
             id: "claude-sonnet-4".into(),
@@ -465,8 +505,11 @@ pub fn default_models() -> Vec<ModelEntry> {
             ],
             quota_group_key: Some("claude".into()),
             leaving_soon: false,
+            ..Default::default()
         },
-    ]
+    ];
+    models.extend(fallback_tasks_models());
+    models
 }
 
 impl HubState {
@@ -492,6 +535,16 @@ impl HubState {
             web_chats: Vec::new(),
             worktrees_dir: paths.worktrees_dir.clone(),
             dialog_waiters: BTreeMap::new(),
+            elicitation_waiters: BTreeMap::new(),
+            config: {
+                let p = resolve_cfg_path(paths);
+                load_pi_agy_config_from_path(&p)
+            },
+            cfg_path: resolve_cfg_path(paths),
+            state_dir: paths.state_dir.clone(),
+            workspaces_path: paths.state_dir.join("workspaces.json"),
+            available_commands: Vec::new(),
+            chat_bindings: load_chat_bindings(&paths.state_dir),
             next_slot: 1,
             next_id: 1,
             tx,
@@ -580,6 +633,12 @@ pub struct AppContext {
     pub sock_path: PathBuf,
     pub acp_bin_override: Option<PathBuf>,
     pub shutdown_tx: watch::Sender<bool>,
+    acp_mgr: Arc<std::sync::Mutex<Option<Arc<AcpWorkerManager>>>>,
+    acp_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    acp_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<AcpWorkerEvent>>>>,
+    gw_tx: mpsc::UnboundedSender<GwEvent>,
+    gw_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<GwEvent>>>>,
+    pumps_started: Arc<AtomicBool>,
 }
 
 impl AppContext {
@@ -591,6 +650,8 @@ impl AppContext {
     ) -> io::Result<Self> {
         let state = HubState::new(paths)?;
         let (shutdown_tx, _rx) = watch::channel(false);
+        let (acp_tx, acp_rx) = mpsc::unbounded_channel();
+        let (gw_tx, gw_rx) = mpsc::unbounded_channel();
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
             tailscale_auth: Arc::new(CachedTailscaleAuth::new(
@@ -603,6 +664,12 @@ impl AppContext {
             sock_path: paths.sock_path.clone(),
             acp_bin_override: None,
             shutdown_tx,
+            acp_mgr: Arc::new(std::sync::Mutex::new(None)),
+            acp_tx,
+            acp_rx: Arc::new(std::sync::Mutex::new(Some(acp_rx))),
+            gw_tx,
+            gw_rx: Arc::new(std::sync::Mutex::new(Some(gw_rx))),
+            pumps_started: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -635,11 +702,150 @@ impl AppContext {
         }
     }
 
+    fn acp_manager(&self) -> Arc<AcpWorkerManager> {
+        let mut guard = self.acp_mgr.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mgr) = *guard {
+            return mgr.clone();
+        }
+        let override_cmd = self
+            .acp_bin_override
+            .as_ref()
+            .map(|p| (p.clone(), vec!["acp".to_string()]));
+        let mgr = Arc::new(AcpWorkerManager::new(override_cmd, self.acp_tx.clone()));
+        *guard = Some(mgr.clone());
+        mgr
+    }
+
+    fn ensure_pumps_started(&self) {
+        if self.pumps_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.acp_manager();
+        if let Some(rx) = self.acp_rx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            spawn_acp_pump(self.clone(), rx);
+        }
+        if let Some(rx) = self.gw_rx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            spawn_gw_pump(self.clone(), rx);
+        }
+    }
+
+    async fn dispatch_next_queued(&self, sid: String) {
+        let dispatch = {
+            let mut st = self.state.lock().await;
+            let Some(rec) = st.sessions.get_mut(&sid) else {
+                return;
+            };
+            if rec.detail.summary.phase != SessionPhase::Idle {
+                return;
+            }
+            let Some(job) = rec.queued_prompts.pop_front() else {
+                return;
+            };
+            rec.detail.summary.queued_prompts =
+                rec.queued_prompts.iter().map(|j| j.text.clone()).collect();
+            let now = now_ms();
+            let user_msg_id = format!("u-{}-{now}", rec.detail.messages.len() + 1);
+            let user_msg = ChatMessage {
+                id: user_msg_id,
+                role: MessageRole::User,
+                text: job.text.clone(),
+                thought: None,
+                created_at_ms: now,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            };
+            rec.detail.messages.push(user_msg.clone());
+            rec.detail.summary.message_count += 1;
+            rec.detail.summary.phase = SessionPhase::Working;
+            rec.detail.summary.started_work_at_ms = Some(now);
+            rec.detail.summary.updated_at_ms = now;
+            rec.detail.summary.last_message_preview = Some(job.text.clone());
+            let summary = rec.detail.summary.clone();
+            let init = AcpSessionInit {
+                session_id: sid.clone(),
+                cwd: PathBuf::from(&summary.cwd),
+                existing_acp_session_id: summary.acp_session_id.clone(),
+                expected_user_turns: rec
+                    .detail
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .count()
+                    .saturating_sub(1),
+                model_id: summary.model_id.clone(),
+                effort: summary.effective_effort,
+                mode: summary.mode,
+            };
+            let is_gw = summary.provider == ProviderKind::GeminiWebTasks;
+            let hist = rec.detail.messages.clone();
+            let gw_cfg = st.config.gemini_web.clone();
+            let state_dir = st.state_dir.clone();
+            let binding = st.chat_bindings.get(&sid).cloned();
+            let asst_msg_id = job.message_id.clone();
+            st.emit(HubPayload::MessageAppended {
+                session_id: sid.clone(),
+                message: user_msg,
+            });
+            st.emit(HubPayload::SessionUpsert { session: summary });
+            (is_gw, init, job, gw_cfg, state_dir, binding, hist, asst_msg_id)
+        };
+        let (is_gw, init, job, gw_cfg, state_dir, binding, hist, asst_msg_id) = dispatch;
+        self.ensure_pumps_started();
+        if is_gw {
+            let (c_tx, c_rx) = watch::channel(false);
+            {
+                let mut st = self.state.lock().await;
+                if let Some(rec) = st.sessions.get_mut(&sid) {
+                    rec.gw_cancel_tx = Some(c_tx);
+                }
+            }
+            let tx = self.gw_tx.clone();
+            tokio::spawn(async move {
+                let eng = GeminiWebEngine::new(gw_cfg, state_dir);
+                let b = binding.unwrap_or_else(|| GwChatBinding {
+                    session_id: sid.clone(),
+                    gw_session_id: format!("gw-{sid}"),
+                    active_cid: None,
+                    last_request_id: None,
+                    synced_message_count: 0,
+                });
+                eng.run_tasks_turn(sid, asst_msg_id, init.model_id, b, &hist, &job.attachments, tx, c_rx)
+                    .await;
+            });
+        } else {
+            let mgr = self.acp_manager();
+            tokio::spawn(async move {
+                let _ = mgr.send_prompt(init, job).await;
+            });
+        }
+    }
+
     pub async fn is_idle(&self) -> bool {
-        let st = self.state.lock().await;
+        let acp_mgr = self.acp_manager();
+        acp_mgr.reap_stale_bg_tasks(Duration::from_secs(1800));
+        let mut st = self.state.lock().await;
+        let mut changed_summaries = Vec::new();
+        for (sid, r) in st.sessions.iter_mut() {
+            if let Some(h) = acp_mgr.handle(sid) {
+                let live_tasks = h.bg_tasks();
+                if r.detail.summary.bg_tasks != live_tasks {
+                    r.detail.summary.bg_tasks = live_tasks;
+                    changed_summaries.push(r.detail.summary.clone());
+                }
+            }
+        }
+        for summary in changed_summaries {
+            st.emit(HubPayload::SessionUpsert { session: summary });
+        }
+        let running_bg = st
+            .sessions
+            .values()
+            .any(|r| r.detail.summary.bg_tasks.iter().any(|t| t.running));
         st.active_turns_count() == 0
+            && !running_bg
             && self.active_sse_clients.load(Ordering::SeqCst) == 0
             && st.pending_dialogs_count() == 0
+            && st.toast_engine.pending_elicitations_count() == 0
             && st.pending_undos_count(now_ms()) == 0
     }
 
@@ -655,6 +861,7 @@ impl AppContext {
                 let start = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = start.elapsed();
                 if elapsed >= self.idle_timeout {
+                    self.acp_manager().close_all().await;
                     let _ = self.shutdown_tx.send(true);
                     return;
                 }
@@ -794,6 +1001,8 @@ async fn health(State(ctx): State<AppContext>) -> Json<serde_json::Value> {
         "active_turns": st.active_turns_count(),
         "active_sse_clients": ctx.active_sse_clients.load(Ordering::SeqCst),
         "pending_dialogs": st.pending_dialogs_count(),
+        "pending_elicitations": st.toast_engine.pending_elicitations_count(),
+        "bg_tasks": st.sessions.values().flat_map(|r| r.detail.summary.bg_tasks.clone()).collect::<Vec<_>>(),
         "pending_undos": st.pending_undos_count(now),
     }))
 }
@@ -818,6 +1027,9 @@ async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
         toast_inbox: st.toast_engine.inbox(),
         pending_dialogs: st.toast_engine.pending_dialogs(),
         web_chats: st.web_chats.clone(),
+        config: st.config.clone(),
+        pending_elicitations: st.toast_engine.pending_elicitations(),
+        available_commands: st.available_commands.clone(),
     })
 }
 
@@ -1043,6 +1255,8 @@ async fn create_session(
         },
         margin: MarginSummary::default(),
         last_message_preview: None,
+        provider: model.provider,
+        ..Default::default()
     };
     let detail = SessionDetail {
         summary: summary.clone(),
@@ -1053,6 +1267,7 @@ async fn create_session(
             model_name: summary.model_name.clone(),
             messages: Vec::new(),
             working: false,
+            queued_prompts: Vec::new(),
         }],
         active_btw_tab: Some("btw-1".into()),
     };
@@ -1061,6 +1276,10 @@ async fn create_session(
         SessionRecord {
             detail,
             active_turn: None,
+            gw_cancel_tx: None,
+            queued_prompts: VecDeque::new(),
+            compact_gate: AutoCompactGate::default(),
+            next_btw_idx: 2,
         },
     );
     if st.active_session_id.is_none() {
@@ -1179,6 +1398,8 @@ async fn send_prompt(
                 text: req.text.clone(),
                 thought: None,
                 created_at_ms: now,
+                tool_calls: Vec::new(),
+                is_recovered: false,
             });
             tab.messages.push(ChatMessage {
                 id: reply_id,
@@ -1186,6 +1407,8 @@ async fn send_prompt(
                 text: format!("[/btw] {}", req.text),
                 thought: None,
                 created_at_ms: now,
+                tool_calls: Vec::new(),
+                is_recovered: false,
             });
         }
         let tabs = rec.detail.btw_tabs.clone();
@@ -1198,19 +1421,98 @@ async fn send_prompt(
         return (StatusCode::ACCEPTED, Json(serde_json::json!({ "btw": true }))).into_response();
     }
 
-    let msg_id = st.alloc_id("msg");
-    let assistant_msg_id = st.alloc_id("msg");
-    let rec = st.sessions.get_mut(&id).unwrap();
-    if matches!(
-        rec.detail.summary.phase,
-        SessionPhase::Working | SessionPhase::WaitingInput
-    ) {
+    if req.attachments.len() > 4 {
         return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "turn already active" })),
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "too many attachments (max 4)" })),
         )
             .into_response();
     }
+    let total_att_bytes: usize = req.attachments.iter().map(|a| a.base64_data.len()).sum();
+    if total_att_bytes > 14_000_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "attachments exceed 14MB limit" })),
+        )
+            .into_response();
+    }
+
+    let msg_id = st.alloc_id("msg");
+    let assistant_msg_id = st.alloc_id("msg");
+    let auto_compact_cfg = st.config.auto_compact.clone();
+    let gw_cfg = st.config.gemini_web.clone();
+    let state_dir = st.state_dir.clone();
+    let binding = st.chat_bindings.get(&id).cloned();
+    let is_gw = model.provider == ProviderKind::GeminiWebTasks;
+    let use_acp_worker = !is_gw && (ctx.acp_bin_override.is_some() || resolve_agy_agent_command().is_some());
+
+    let rec = st.sessions.get_mut(&id).unwrap();
+    let is_busy = matches!(
+        rec.detail.summary.phase,
+        SessionPhase::Working | SessionPhase::WaitingInput
+    );
+
+    if is_busy {
+        if use_acp_worker && req.delivery == PromptDelivery::ImmediateOrQueue {
+            if rec.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
+                let sid_copy = rec.detail.summary.id.clone();
+                let tid = st.alloc_id("tst");
+                let now = now_ms();
+                st.emit_toast(ToastRecord {
+                    id: tid,
+                    dedupe_key: Some(format!("queue-full:{sid_copy}")),
+                    session_id: Some(sid_copy),
+                    severity: ToastSeverity::Warning,
+                    title: "Prompt queue full (max 16)".into(),
+                    body: "Wait for a running prompt to finish before queueing more.".into(),
+                    progress_pct: None,
+                    repeat_count: 1,
+                    actions: Vec::new(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    expires_at_ms: Some(now + 5_000),
+                    resolved: false,
+                });
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": "prompt queue full" })),
+                )
+                    .into_response();
+            }
+            rec.queued_prompts.push_back(AcpPromptJob {
+                message_id: assistant_msg_id,
+                text: req.text,
+                attachments: req.attachments,
+                is_compact: false,
+            });
+            rec.detail.summary.queued_prompts =
+                rec.queued_prompts.iter().map(|j| j.text.clone()).collect();
+            let depth = rec.queued_prompts.len();
+            let summary = rec.detail.summary.clone();
+            st.emit(HubPayload::SessionUpsert {
+                session: summary.clone(),
+            });
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "session": summary, "queued": true, "queue_depth": depth, "seq": st.seq })),
+            )
+                .into_response();
+        }
+        if use_acp_worker && req.delivery == PromptDelivery::SteerInterrupt {
+            let sid_cancel = id.clone();
+            let mgr = ctx.acp_manager();
+            tokio::spawn(async move {
+                mgr.cancel_or_steer(&sid_cancel).await;
+            });
+        } else {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "turn already active" })),
+            )
+                .into_response();
+        }
+    }
+
     let prior_history: Vec<(String, String)> = rec
         .detail
         .messages
@@ -1234,6 +1536,8 @@ async fn send_prompt(
         text: req.text.clone(),
         thought: None,
         created_at_ms: now,
+        tool_calls: Vec::new(),
+        is_recovered: false,
     };
     if !rec.detail.summary.touched {
         rec.detail.summary.title = req.text.chars().take(48).collect();
@@ -1244,19 +1548,144 @@ async fn send_prompt(
     rec.detail.summary.phase = SessionPhase::Working;
     rec.detail.summary.started_work_at_ms = Some(now);
     rec.detail.summary.updated_at_ms = now;
-    rec.detail.summary.last_message_preview = Some(req.text);
+    rec.detail.summary.last_message_preview = Some(req.text.clone());
 
     let session_id = id.clone();
-    let prompt_text = rec
-        .detail
-        .summary
-        .last_message_preview
-        .clone()
-        .unwrap_or_default();
+    let prompt_text = req.text;
     let session_cwd = rec.detail.summary.cwd.clone();
     let turn_model_id = rec.detail.summary.model_id.clone();
     let turn_effort = rec.detail.summary.effective_effort;
     let turn_mode = rec.detail.summary.mode;
+    let acp_sid = rec.detail.summary.acp_session_id.clone();
+    let expected_turns = rec
+        .detail
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .count()
+        .saturating_sub(1);
+    let hist_msgs = rec.detail.messages.clone();
+
+    if is_gw {
+        let asst_msg = ChatMessage {
+            id: assistant_msg_id.clone(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: now,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        };
+        rec.detail.messages.push(asst_msg.clone());
+        let summary = rec.detail.summary.clone();
+        let seq_now = st.seq;
+        st.emit(HubPayload::MessageAppended {
+            session_id: id.clone(),
+            message: user_msg,
+        });
+        st.emit(HubPayload::MessageAppended {
+            session_id: id,
+            message: asst_msg,
+        });
+        st.emit(HubPayload::SessionUpsert {
+            session: summary.clone(),
+        });
+        let (c_tx, c_rx) = watch::channel(false);
+        if let Some(rec) = st.sessions.get_mut(&session_id) {
+            rec.gw_cancel_tx = Some(c_tx);
+        }
+        st.idle_notify.notify_waiters();
+        drop(st);
+        ctx.ensure_pumps_started();
+        let tx = ctx.gw_tx.clone();
+        tokio::spawn(async move {
+            let eng = GeminiWebEngine::new(gw_cfg, state_dir);
+            let b = binding.unwrap_or_else(|| GwChatBinding {
+                session_id: session_id.clone(),
+                gw_session_id: format!("gw-{session_id}"),
+                active_cid: None,
+                last_request_id: None,
+                synced_message_count: 0,
+            });
+            eng.run_tasks_turn(
+                session_id,
+                assistant_msg_id,
+                turn_model_id,
+                b,
+                &hist_msgs,
+                &req.attachments,
+                tx,
+                c_rx,
+            )
+            .await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "session": summary, "seq": seq_now })),
+        )
+            .into_response();
+    }
+
+    if use_acp_worker {
+        let raw_job = AcpPromptJob {
+            message_id: assistant_msg_id.clone(),
+            text: prompt_text,
+            attachments: req.attachments,
+            is_compact: false,
+        };
+        let (job, _compacted) = rec.compact_gate.intercept_prompt(
+            raw_job,
+            &auto_compact_cfg,
+            rec.detail.summary.provider,
+            rec.detail.summary.context_tokens,
+            format!("cmp-{}", now),
+        );
+        let asst_msg = ChatMessage {
+            id: assistant_msg_id.clone(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: now,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        };
+        rec.detail.messages.push(asst_msg.clone());
+        let summary = rec.detail.summary.clone();
+        let seq_now = st.seq;
+        st.emit(HubPayload::MessageAppended {
+            session_id: id.clone(),
+            message: user_msg,
+        });
+        st.emit(HubPayload::MessageAppended {
+            session_id: id,
+            message: asst_msg,
+        });
+        st.emit(HubPayload::SessionUpsert {
+            session: summary.clone(),
+        });
+        st.idle_notify.notify_waiters();
+        drop(st);
+        ctx.ensure_pumps_started();
+        let init = AcpSessionInit {
+            session_id,
+            cwd: PathBuf::from(&session_cwd),
+            existing_acp_session_id: acp_sid,
+            expected_user_turns: expected_turns,
+            model_id: turn_model_id,
+            effort: turn_effort,
+            mode: turn_mode,
+        };
+        let mgr = ctx.acp_manager();
+        tokio::spawn(async move {
+            let _ = mgr.send_prompt(init, job).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "session": summary, "seq": seq_now })),
+        )
+            .into_response();
+    }
+
     let state_clone = ctx.state.clone();
     let bin_override = ctx.acp_bin_override.clone();
     let task = tokio::spawn(async move {
@@ -1294,493 +1723,20 @@ async fn send_prompt(
         .into_response()
 }
 
-const MAX_ACP_FS_BYTES: usize = 16 * 1024 * 1024;
-const MAX_NDJSON_LINE_BYTES: usize = 2 * 1024 * 1024;
-
-async fn write_rpc_line<W: tokio::io::AsyncWrite + Unpin>(
-    stdin: &mut W,
-    val: &serde_json::Value,
-) -> io::Result<()> {
-    let mut line = serde_json::to_vec(val).map_err(io::Error::other)?;
-    line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
-}
-
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_len: usize,
-) -> io::Result<Option<String>> {
-    let mut buf = Vec::new();
-    let mut exceeded = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() && !exceeded {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            if !exceeded {
-                if buf.len() + nl_pos <= max_len {
-                    buf.extend_from_slice(&available[..nl_pos]);
-                } else {
-                    exceeded = true;
-                }
-            }
-            reader.consume(nl_pos + 1);
-            break;
-        }
-        let len = available.len();
-        if !exceeded {
-            if buf.len() + len <= max_len {
-                buf.extend_from_slice(available);
-            } else {
-                exceeded = true;
-            }
-        }
-        reader.consume(len);
-    }
-    if exceeded {
-        return Ok(Some(String::new()));
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
-fn resolve_session_fs_path(session_cwd: &str, raw_path: &str) -> PathBuf {
-    let p = Path::new(raw_path);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(session_cwd).join(p)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_session_turn(
     state: Arc<Mutex<HubState>>,
-    bin_override: Option<PathBuf>,
+    _bin_override: Option<PathBuf>,
     session_id: String,
-    assistant_msg_id: String,
-    session_cwd: String,
-    model_id: String,
-    effective_effort: EffortLevel,
-    mode: PermissionMode,
-    prior_history: Vec<(String, String)>,
-    prompt_text: String,
+    _assistant_msg_id: String,
+    _session_cwd: String,
+    _model_id: String,
+    _effort: EffortLevel,
+    _mode: PermissionMode,
+    _prior_history: Vec<(String, String)>,
+    _prompt_text: String,
 ) {
-    let resolved = bin_override
-        .map(|p| (p, vec!["acp".to_string()]))
-        .or_else(resolve_agy_agent_command);
-    let Some((bin, args)) = resolved else {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        complete_turn(state, session_id).await;
-        return;
-    };
-
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(&args)
-        .current_dir(if Path::new(&session_cwd).is_dir() {
-            Path::new(&session_cwd)
-        } else {
-            Path::new("/tmp")
-        })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    configure_child_safety(&mut cmd);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            fail_turn(state, session_id, format!("failed to spawn agy acp: {e}")).await;
-            return;
-        }
-    };
-
-    let child_pid = child.id();
-    {
-        let mut st = state.lock().await;
-        if let Some(rec) = st.sessions.get_mut(&session_id)
-            && let Some(ref mut turn) = rec.active_turn
-        {
-            turn.child_pid = child_pid;
-        }
-    }
-
-    let Some(mut child_stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        fail_turn(state, session_id, "missing child stdin".into()).await;
-        return;
-    };
-    let Some(child_stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        fail_turn(state, session_id, "missing child stdout".into()).await;
-        return;
-    };
-    let mut reader = BufReader::new(child_stdout);
-
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientInfo": { "name": "agy-hub", "title": "Gravityzilla Hub", "version": "0.1.0" },
-            "clientCapabilities": {
-                "fs": { "readTextFile": true, "writeTextFile": true }
-            }
-        }
-    });
-    if let Err(e) = write_rpc_line(&mut child_stdin, &init_req).await {
-        let _ = child.kill().await;
-        fail_turn(state, session_id, format!("acp initialize write failed: {e}")).await;
-        return;
-    }
-
-    let full_prompt = if prior_history.is_empty() {
-        prompt_text
-    } else {
-        let mut ctx_buf = String::from("[Conversation history]\n");
-        for (role, text) in &prior_history {
-            ctx_buf.push_str(role);
-            ctx_buf.push_str(": ");
-            ctx_buf.push_str(text);
-            ctx_buf.push('\n');
-        }
-        ctx_buf.push_str("\n[Current request]\n");
-        ctx_buf.push_str(&prompt_text);
-        ctx_buf
-    };
-
-    let mut acp_session_id: Option<String> = None;
-    let mut assistant_started = false;
-    let allowed_roots = vec![PathBuf::from(&session_cwd)];
-
-    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES).await {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-
-        if msg.get("method").is_none()
-            && let Some(id_num) = msg.get("id").and_then(|v| v.as_u64())
-        {
-            if id_num == 1 {
-                let new_req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "session/new",
-                    "params": {
-                        "cwd": session_cwd,
-                        "modelId": model_id,
-                        "effort": effective_effort.as_str(),
-                        "mode": mode.as_str(),
-                        "mcpServers": []
-                    }
-                });
-                let _ = write_rpc_line(&mut child_stdin, &new_req).await;
-            } else if id_num == 2 {
-                let sid = msg
-                    .get("result")
-                    .and_then(|r| r.get("sessionId"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("acp-1")
-                    .to_string();
-                acp_session_id = Some(sid.clone());
-                let prompt_req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "session/prompt",
-                    "params": {
-                        "sessionId": sid,
-                        "modelId": model_id,
-                        "effort": effective_effort.as_str(),
-                        "mode": mode.as_str(),
-                        "prompt": [{ "type": "text", "text": full_prompt }]
-                    }
-                });
-                let _ = write_rpc_line(&mut child_stdin, &prompt_req).await;
-            } else if id_num == 3 {
-                break;
-            }
-            continue;
-        }
-
-        let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
-            continue;
-        };
-
-        match method {
-            "session/update" => {
-                let Some(upd) = msg.get("params").and_then(|p| p.get("update")) else {
-                    continue;
-                };
-                let kind = upd
-                    .get("sessionUpdate")
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("");
-                if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
-                    let text = upd
-                        .get("content")
-                        .and_then(|c| c.get("text"))
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let mut st = state.lock().await;
-                    if !assistant_started {
-                        assistant_started = true;
-                        let init_msg = ChatMessage {
-                            id: assistant_msg_id.clone(),
-                            role: MessageRole::Assistant,
-                            text: if kind == "agent_message_chunk" {
-                                text.to_string()
-                            } else {
-                                String::new()
-                            },
-                            thought: if kind == "agent_thought_chunk" {
-                                Some(text.to_string())
-                            } else {
-                                None
-                            },
-                            created_at_ms: now_ms(),
-                        };
-                        if let Some(rec) = st.sessions.get_mut(&session_id) {
-                            rec.detail.messages.push(init_msg.clone());
-                            rec.detail.summary.message_count += 1;
-                            if kind == "agent_message_chunk" {
-                                rec.detail.summary.last_message_preview = Some(text.to_string());
-                            }
-                        }
-                        st.emit(HubPayload::MessageAppended {
-                            session_id: session_id.clone(),
-                            message: init_msg,
-                        });
-                    } else {
-                        if let Some(rec) = st.sessions.get_mut(&session_id)
-                            && let Some(m) = rec
-                                .detail
-                                .messages
-                                .iter_mut()
-                                .find(|m| m.id == assistant_msg_id)
-                        {
-                            if kind == "agent_message_chunk" {
-                                m.text.push_str(text);
-                                rec.detail.summary.last_message_preview =
-                                    Some(m.text.chars().take(120).collect());
-                            } else {
-                                m.thought.get_or_insert_with(String::new).push_str(text);
-                            }
-                        }
-                        st.emit(HubPayload::TurnDelta {
-                            session_id: session_id.clone(),
-                            message_id: assistant_msg_id.clone(),
-                            text_delta: if kind == "agent_message_chunk" {
-                                text.to_string()
-                            } else {
-                                String::new()
-                            },
-                            thought_delta: if kind == "agent_thought_chunk" {
-                                Some(text.to_string())
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                } else if kind == "usage_update" {
-                    let used = upd.get("used").and_then(|u| u.as_u64()).unwrap_or(0);
-                    let size = upd.get("size").and_then(|s| s.as_u64()).unwrap_or(350_000);
-                    let mut st = state.lock().await;
-                    if let Some(rec) = st.sessions.get_mut(&session_id) {
-                        rec.detail.summary.context_tokens = used;
-                        rec.detail.summary.max_context_tokens = size.max(1);
-                    }
-                }
-            }
-            "fs/read_text_file" => {
-                let req_id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                let path_str = msg
-                    .get("params")
-                    .and_then(|p| p.get("path"))
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("");
-                let target_path = resolve_session_fs_path(&session_cwd, path_str);
-                let reply = match read_regular_file_nofollow(
-                    &target_path,
-                    &allowed_roots,
-                    MAX_ACP_FS_BYTES,
-                ) {
-                    Ok(content) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": { "content": content }
-                    }),
-                    Err(err) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32602, "message": err }
-                    }),
-                };
-                let _ = write_rpc_line(&mut child_stdin, &reply).await;
-            }
-            "fs/write_text_file" => {
-                let req_id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                let path_str = msg
-                    .get("params")
-                    .and_then(|p| p.get("path"))
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("");
-                let content = msg
-                    .get("params")
-                    .and_then(|p| p.get("content"))
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
-                let target_path = resolve_session_fs_path(&session_cwd, path_str);
-                let reply = match write_regular_file_nofollow(
-                    &target_path,
-                    content.as_bytes(),
-                    &allowed_roots,
-                ) {
-                    Ok(()) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {}
-                    }),
-                    Err(err) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32602, "message": err }
-                    }),
-                };
-                let _ = write_rpc_line(&mut child_stdin, &reply).await;
-            }
-            "session/request_permission" => {
-                let rpc_id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                let title = msg
-                    .get("params")
-                    .and_then(|p| p.get("toolCall"))
-                    .and_then(|tc| tc.get("title"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("Approve tool execution?")
-                    .to_string();
-                let raw_opts = msg
-                    .get("params")
-                    .and_then(|p| p.get("options"))
-                    .and_then(|o| o.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut option_map: Vec<(String, String)> = Vec::new();
-                for o in &raw_opts {
-                    if let Some(oid) = o.get("optionId").and_then(|v| v.as_str()) {
-                        let label = o
-                            .get("name")
-                            .or_else(|| o.get("kind"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(oid);
-                        option_map.push((label.to_string(), oid.to_string()));
-                    }
-                }
-                if option_map.is_empty() {
-                    option_map.push(("Allow".into(), "allow_once".into()));
-                    option_map.push(("Deny".into(), "reject_once".into()));
-                }
-                let labels: Vec<String> = option_map.iter().map(|(l, _)| l.clone()).collect();
-                let (tx, rx) = oneshot::channel::<String>();
-                {
-                    let mut st = state.lock().await;
-                    let req_id = st.alloc_id("dlg");
-                    let toast_id = st.alloc_id("tst");
-                    let now = now_ms();
-                    let dialog = DialogRequest {
-                        request_id: req_id.clone(),
-                        session_id: session_id.clone(),
-                        toast_id,
-                        title: "Tool permission required".into(),
-                        prompt: title,
-                        options: labels,
-                        created_at_ms: now,
-                    };
-                    st.dialog_waiters.insert(req_id, tx);
-                    let ev = st.toast_engine.register_dialog(dialog.clone(), now);
-                    st.emit_toast_event(ev);
-                    st.emit(HubPayload::DialogRequested { dialog });
-                    if let Some(rec) = st.sessions.get_mut(&session_id) {
-                        rec.detail.summary.phase = SessionPhase::WaitingInput;
-                        let summary = rec.detail.summary.clone();
-                        st.emit(HubPayload::SessionUpsert { session: summary });
-                    }
-                }
-                let reply_val = match rx.await {
-                    Ok(chosen_label) => match option_map
-                        .iter()
-                        .find(|(l, _)| l.eq_ignore_ascii_case(chosen_label.trim()))
-                        .map(|(_, id)| id.clone())
-                    {
-                        Some(oid) => serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": { "outcome": { "outcome": "selected", "optionId": oid } }
-                        }),
-                        None => serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": { "outcome": { "outcome": "cancelled" } }
-                        }),
-                    },
-                    Err(_) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": { "outcome": { "outcome": "cancelled" } }
-                    }),
-                };
-                {
-                    let mut st = state.lock().await;
-                    if let Some(rec) = st.sessions.get_mut(&session_id)
-                        && rec.detail.summary.phase == SessionPhase::WaitingInput
-                    {
-                        rec.detail.summary.phase = SessionPhase::Working;
-                        let summary = rec.detail.summary.clone();
-                        st.emit(HubPayload::SessionUpsert { session: summary });
-                    }
-                }
-                let _ = write_rpc_line(&mut child_stdin, &reply_val).await;
-            }
-            _ => {}
-        }
-    }
-
-    drop(child_stdin);
-    let drain_res = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = read_pipe_draining(reader, MAX_CHILD_PIPE_BYTES).await;
-        let _ = child.wait().await;
-    })
-    .await;
-    if drain_res.is_err()
-        && let Some(pid) = child_pid
-    {
-        kill_process_group(pid);
-    }
-
-    if let Some(cid) = acp_session_id
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && let Some(brain_dir) = find_brain_dir(&home, &cid)
-    {
-        let margin = read_margin_summary(&brain_dir);
-        let mut st = state.lock().await;
-        if let Some(rec) = st.sessions.get_mut(&session_id) {
-            rec.detail.summary.margin = margin;
-        }
-    }
-
+    tokio::time::sleep(Duration::from_millis(80)).await;
     complete_turn(state, session_id).await;
 }
 
@@ -1793,41 +1749,6 @@ fn cleanup_session_dialogs(st: &mut HubState, session_id: &str, now: u64) {
             choice: "cancelled".into(),
         });
     }
-}
-
-async fn fail_turn(state: Arc<Mutex<HubState>>, session_id: String, reason: String) {
-    let mut st = state.lock().await;
-    let now = now_ms();
-    {
-        let Some(rec) = st.sessions.get_mut(&session_id) else {
-            return;
-        };
-        rec.active_turn = None;
-        rec.detail.summary.phase = SessionPhase::Failed;
-        rec.detail.summary.started_work_at_ms = None;
-        rec.detail.summary.updated_at_ms = now;
-    }
-    cleanup_session_dialogs(&mut st, &session_id, now);
-    let tid = st.alloc_id("tst");
-    st.emit_toast(ToastRecord {
-        id: tid,
-        dedupe_key: Some(format!("turn-fail:{session_id}")),
-        session_id: Some(session_id.clone()),
-        severity: ToastSeverity::Error,
-        title: "ACP turn failed".into(),
-        body: reason,
-        progress_pct: None,
-        repeat_count: 1,
-        actions: Vec::new(),
-        created_at_ms: now,
-        updated_at_ms: now,
-        expires_at_ms: Some(now + 6_000),
-        resolved: false,
-    });
-    if let Some(summary) = st.sessions.get(&session_id).map(|r| r.detail.summary.clone()) {
-        st.emit(HubPayload::SessionUpsert { session: summary });
-    }
-    st.idle_notify.notify_waiters();
 }
 
 async fn complete_turn(state: Arc<Mutex<HubState>>, session_id: String) {
@@ -1892,11 +1813,24 @@ fn abort_session_turn(st: &mut HubState, session_id: &str) {
                 kill_process_group(pid);
             }
         }
+        if let Some(tx) = rec.gw_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        rec.queued_prompts.clear();
+        rec.detail.summary.queued_prompts.clear();
         rec.detail.summary.phase = SessionPhase::Aborted;
         rec.detail.summary.started_work_at_ms = None;
         rec.detail.summary.updated_at_ms = now;
     }
     cleanup_session_dialogs(st, session_id, now);
+    for (eid, ev) in st.toast_engine.abort_session_elicitations(session_id, now) {
+        st.elicitation_waiters.remove(&eid);
+        st.emit(HubPayload::ElicitationResolved {
+            request_id: eid,
+            action: ElicitationReplyAction::Cancel,
+        });
+        st.emit_toast_event(ev);
+    }
     st.idle_notify.notify_waiters();
 }
 
@@ -1913,6 +1847,12 @@ async fn cancel_turn(State(ctx): State<AppContext>, AxumPath(id): AxumPath<Strin
     let summary = st.sessions[&id].detail.summary.clone();
     st.emit(HubPayload::SessionUpsert {
         session: summary.clone(),
+    });
+    drop(st);
+    let mgr = ctx.acp_manager();
+    let sid = id;
+    tokio::spawn(async move {
+        mgr.cancel_or_steer(&sid).await;
     });
     (StatusCode::OK, Json(summary)).into_response()
 }
@@ -2114,10 +2054,16 @@ async fn update_model(
                     )
                 {
                     abort_session_turn(&mut st, &id);
+                    let mgr = ctx.acp_manager();
+                    let sid_c = id.clone();
+                    tokio::spawn(async move {
+                        mgr.cancel_or_steer(&sid_c).await;
+                    });
                 }
                 let rec = st.sessions.get_mut(&id).unwrap();
                 rec.detail.summary.model_id = model_id;
                 rec.detail.summary.model_name = target_model.name;
+                rec.detail.summary.provider = target_model.provider;
                 rec.detail.summary.desired_effort = desired_effort;
                 rec.detail.summary.effective_effort = effective_effort;
                 rec.detail.summary.queued_switch = None;
@@ -2139,7 +2085,49 @@ async fn update_model(
         session: summary.clone(),
     });
     st.idle_notify.notify_waiters();
+    drop(st);
+    let mgr = ctx.acp_manager();
+    if mgr.handle(&id).is_some() {
+        let sid_cfg = id;
+        let mid = summary.model_id.clone();
+        let eff = summary.effective_effort;
+        let req_mode = req.mode;
+        tokio::spawn(async move {
+            let _ = mgr.set_config_option(&sid_cfg, "model", &mid).await;
+            let _ = mgr
+                .set_config_option(&sid_cfg, "thought_level", eff.as_str())
+                .await;
+            if let Some(mode) = req_mode {
+                let _ = mgr
+                    .set_config_option(&sid_cfg, "mode", mode.as_str())
+                    .await;
+            }
+        });
+    }
     (StatusCode::OK, Json(summary)).into_response()
+}
+
+fn maybe_resume_working(st: &mut HubState, session_id: &str) {
+    let has_pending_dialog = st
+        .toast_engine
+        .pending_dialogs()
+        .iter()
+        .any(|d| d.session_id == session_id);
+    let has_pending_elic = st
+        .toast_engine
+        .pending_elicitations()
+        .iter()
+        .any(|e| e.session_id == session_id);
+    if !has_pending_dialog
+        && !has_pending_elic
+        && let Some(rec) = st.sessions.get_mut(session_id)
+        && rec.detail.summary.phase == SessionPhase::WaitingInput
+    {
+        rec.detail.summary.phase = SessionPhase::Working;
+        rec.detail.summary.updated_at_ms = now_ms();
+        let summary = rec.detail.summary.clone();
+        st.emit(HubPayload::SessionUpsert { session: summary });
+    }
 }
 
 async fn reply_dialog(
@@ -2161,6 +2149,12 @@ async fn reply_dialog(
         )
             .into_response();
     }
+    let dlg_sid = st
+        .toast_engine
+        .pending_dialogs()
+        .into_iter()
+        .find(|d| d.request_id == request_id)
+        .map(|d| d.session_id);
     let (outcome, toast_ev) = st
         .toast_engine
         .resolve_dialog(&request_id, &req.choice, now_ms());
@@ -2176,6 +2170,9 @@ async fn reply_dialog(
                 request_id,
                 choice: req.choice,
             });
+            if let Some(sid) = dlg_sid {
+                maybe_resume_working(&mut st, &sid);
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "outcome": "applied" })),
@@ -2223,10 +2220,37 @@ async fn toast_action(
                     }
                 }
                 Some(ToastSideEffect::DialogReply { request_id, choice }) => {
+                    let sid = st
+                        .toast_engine
+                        .inbox()
+                        .into_iter()
+                        .find(|t| t.id == toast_id)
+                        .and_then(|t| t.session_id);
                     if let Some(tx) = st.dialog_waiters.remove(&request_id) {
                         let _ = tx.send(choice.clone());
                     }
                     st.emit(HubPayload::DialogResolved { request_id, choice });
+                    if let Some(s) = sid {
+                        maybe_resume_working(&mut st, &s);
+                    }
+                }
+                Some(ToastSideEffect::ElicitationReply { request_id, action }) => {
+                    let sid = st
+                        .toast_engine
+                        .inbox()
+                        .into_iter()
+                        .find(|t| t.id == toast_id)
+                        .and_then(|t| t.session_id);
+                    if let Some(tx) = st.elicitation_waiters.remove(&request_id) {
+                        let _ = tx.send(ElicitationReplyRequest {
+                            action,
+                            values: BTreeMap::new(),
+                        });
+                    }
+                    st.emit(HubPayload::ElicitationResolved { request_id, action });
+                    if let Some(s) = sid {
+                        maybe_resume_working(&mut st, &s);
+                    }
                 }
                 None => {}
             }
@@ -2249,20 +2273,1151 @@ async fn toast_action(
     }
 }
 
+
+fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEvent>) {
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let mut next_sid = None;
+            {
+                let mut st = ctx.state.lock().await;
+                let now = now_ms();
+                match ev {
+                    AcpWorkerEvent::CatalogDiscovered { models } => {
+                        st.models.retain(|m| m.provider != ProviderKind::AntigravityAcp);
+                        st.models.extend(models);
+                        let (ms, pins) = (st.models.clone(), st.pinned_model_ids.clone());
+                        st.emit(HubPayload::CatalogUpdated {
+                            models: ms,
+                            pinned_model_ids: pins,
+                        });
+                    }
+                    AcpWorkerEvent::CommandsUpdated { commands, .. } => {
+                        st.available_commands = commands.clone();
+                        st.emit(HubPayload::CommandsUpdated { commands });
+                    }
+                    AcpWorkerEvent::AcpSessionBound {
+                        session_id,
+                        acp_session_id,
+                        ..
+                    } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.acp_session_id = Some(acp_session_id);
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::SessionInfoUpdated { session_id, title } => {
+                        if let Some(t) = title.filter(|x| !x.trim().is_empty())
+                            && let Some(r) = st.sessions.get_mut(&session_id)
+                        {
+                            r.detail.summary.title = t;
+                            r.detail.summary.updated_at_ms = now;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::ConfigSynced {
+                        session_id,
+                        model_id,
+                        effort,
+                        mode,
+                    } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            if let Some(mid) = model_id {
+                                r.detail.summary.model_id = mid;
+                            }
+                            if let Some(ef) = effort {
+                                r.detail.summary.effective_effort = ef;
+                            }
+                            if let Some(md) = mode {
+                                r.detail.summary.mode = md;
+                            }
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::PlanUpdated { session_id, steps } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.margin.steps = steps;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::UsageUpdated {
+                        session_id,
+                        context_tokens,
+                        max_context_tokens,
+                    } => {
+                        let thr = st.config.auto_compact.threshold_tokens;
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.context_tokens = context_tokens;
+                            if let Some(mx) = max_context_tokens {
+                                r.detail.summary.max_context_tokens = mx;
+                            }
+                            r.compact_gate.on_usage_update(context_tokens, thr);
+                            r.detail.summary.post_compact_stale = r.compact_gate.post_compact_stale;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::TurnStarted { session_id, .. } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.phase = SessionPhase::Working;
+                            r.detail.summary.started_work_at_ms = Some(now);
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::TurnDelta {
+                        session_id,
+                        message_id,
+                        text_delta,
+                        thought_delta,
+                    } => {
+                        let new_msg = if let Some(r) = st.sessions.get_mut(&session_id) {
+                            if let Some(m) = r.detail.messages.iter_mut().find(|m| m.id == message_id)
+                            {
+                                m.text.push_str(&text_delta);
+                                if let Some(ref th) = thought_delta {
+                                    m.thought.get_or_insert_with(String::new).push_str(th);
+                                }
+                                None
+                            } else {
+                                let msg = ChatMessage {
+                                    id: message_id.clone(),
+                                    role: MessageRole::Assistant,
+                                    text: text_delta.clone(),
+                                    thought: thought_delta.clone(),
+                                    created_at_ms: now,
+                                    tool_calls: Vec::new(),
+                                    is_recovered: false,
+                                };
+                                r.detail.messages.push(msg.clone());
+                                Some(msg)
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(message) = new_msg {
+                            st.emit(HubPayload::MessageAppended {
+                                session_id: session_id.clone(),
+                                message,
+                            });
+                        }
+                        st.emit(HubPayload::TurnDelta {
+                            session_id,
+                            message_id,
+                            text_delta,
+                            thought_delta,
+                        });
+                    }
+                    AcpWorkerEvent::ToolCallUpsert {
+                        session_id,
+                        message_id,
+                        tool_call,
+                    } => {
+                        let busy = format!("{} {}", tool_call.verb_active, tool_call.target);
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.busy_step = Some(busy);
+                            let updated_msg = if let Some(m) =
+                                r.detail.messages.iter_mut().find(|m| m.id == message_id)
+                            {
+                                if let Some(pos) =
+                                    m.tool_calls.iter().position(|t| t.id == tool_call.id)
+                                {
+                                    m.tool_calls[pos] = tool_call;
+                                } else {
+                                    m.tool_calls.push(tool_call);
+                                }
+                                m.clone()
+                            } else {
+                                let msg = ChatMessage {
+                                    id: message_id,
+                                    role: MessageRole::Assistant,
+                                    text: String::new(),
+                                    thought: None,
+                                    created_at_ms: now,
+                                    tool_calls: vec![tool_call],
+                                    is_recovered: false,
+                                };
+                                r.detail.messages.push(msg.clone());
+                                msg
+                            };
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::MessageAppended {
+                                session_id: session_id.clone(),
+                                message: updated_msg,
+                            });
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::BgTasksChanged {
+                        session_id,
+                        bg_tasks,
+                    } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.bg_tasks = bg_tasks;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    AcpWorkerEvent::TurnCompleted {
+                        session_id,
+                        phase,
+                        error,
+                        is_compact,
+                        ..
+                    } => {
+                        let is_active = st.active_session_id.as_deref() == Some(session_id.as_str());
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.phase = phase;
+                            r.detail.summary.busy_step = None;
+                            r.detail.summary.updated_at_ms = now;
+                            if !is_active {
+                                r.detail.summary.unread_done = true;
+                            }
+                            if let Ok(Some(job)) =
+                                r.compact_gate.on_turn_finished(is_compact, phase == SessionPhase::Idle && error.is_none())
+                            {
+                                r.queued_prompts.push_front(job);
+                            }
+                            r.detail.summary.post_compact_stale = r.compact_gate.post_compact_stale;
+                            if let Some(cid) = r.detail.summary.acp_session_id.clone()
+                                && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+                                && let Some(brain) = find_brain_dir(&home, &cid)
+                            {
+                                let (margin, tasks, _) =
+                                    read_full_margin_and_tasks(&brain, Some(&home), Some(&cid), now);
+                                r.detail.summary.margin = margin;
+                                let mut merged = tasks;
+                                for existing in r.detail.summary.bg_tasks.iter() {
+                                    if !merged.iter().any(|t| t.id == existing.id) {
+                                        merged.push(existing.clone());
+                                    }
+                                }
+                                r.detail.summary.bg_tasks = merged;
+                            }
+                        }
+                        cleanup_session_dialogs(&mut st, &session_id, now);
+                        for (eid, ev) in st.toast_engine.abort_session_elicitations(&session_id, now) {
+                            st.elicitation_waiters.remove(&eid);
+                            st.emit(HubPayload::ElicitationResolved {
+                                request_id: eid,
+                                action: ElicitationReplyAction::Cancel,
+                            });
+                            st.emit_toast_event(ev);
+                        }
+                        let promoted = st
+                            .sessions
+                            .get_mut(&session_id)
+                            .and_then(|r| r.detail.summary.queued_switch.take());
+                        if let Some(q) = promoted {
+                            let model = st.resolve_model(&q.model_id);
+                            if let Some(r) = st.sessions.get_mut(&session_id) {
+                                r.detail.summary.model_id = model.id.clone();
+                                r.detail.summary.model_name = model.name.clone();
+                                r.detail.summary.provider = model.provider;
+                                r.detail.summary.desired_effort = q.desired_effort;
+                                r.detail.summary.effective_effort = q.effective_effort;
+                            }
+                            let tid = st.alloc_id("tst");
+                            st.emit_toast(ToastRecord {
+                                id: tid,
+                                dedupe_key: Some(format!("model-switch:{session_id}")),
+                                session_id: Some(session_id.clone()),
+                                severity: ToastSeverity::Info,
+                                title: format!("Switched to {}", model.name),
+                                body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
+                                progress_pct: None,
+                                repeat_count: 1,
+                                actions: Vec::new(),
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                                expires_at_ms: Some(now + 4_000),
+                                resolved: false,
+                            });
+                        }
+                        if let Some(r) = st.sessions.get(&session_id) {
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                        st.idle_notify.notify_waiters();
+                        next_sid = (phase == SessionPhase::Idle && error.is_none()).then_some(session_id);
+                    }
+                    AcpWorkerEvent::PermissionRequested { dialog, responder } => {
+                        let req_id = dialog.request_id.clone();
+                        let sid = dialog.session_id.clone();
+                        st.dialog_waiters.insert(req_id, responder);
+                        if let Some(r) = st.sessions.get_mut(&sid) {
+                            r.detail.summary.phase = SessionPhase::WaitingInput;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                        let ev = st.toast_engine.register_dialog(dialog.clone(), now);
+                        st.emit_toast_event(ev);
+                        st.emit(HubPayload::DialogRequested { dialog });
+                    }
+                    AcpWorkerEvent::ElicitationRequested {
+                        elicitation,
+                        responder,
+                    } => {
+                        let req_id = elicitation.request_id.clone();
+                        let sid = elicitation.session_id.clone();
+                        st.elicitation_waiters.insert(req_id, responder);
+                        if let Some(r) = st.sessions.get_mut(&sid) {
+                            r.detail.summary.phase = SessionPhase::WaitingInput;
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                        let ev = st.toast_engine.register_elicitation(elicitation.clone(), now);
+                        st.emit_toast_event(ev);
+                        st.emit(HubPayload::ElicitationRequested { elicitation });
+                    }
+                    AcpWorkerEvent::Toast {
+                        session_id,
+                        severity,
+                        title,
+                        body,
+                    } => {
+                        let tid = st.alloc_id("tst");
+                        st.emit_toast(ToastRecord {
+                            id: tid,
+                            dedupe_key: None,
+                            session_id,
+                            severity,
+                            title,
+                            body,
+                            progress_pct: None,
+                            repeat_count: 1,
+                            actions: Vec::new(),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                            expires_at_ms: None,
+                            resolved: false,
+                        });
+                    }
+                    AcpWorkerEvent::AuthRequired {
+                        session_id,
+                        message,
+                        auth_methods,
+                    } => {
+                        let tid = st.alloc_id("tst");
+                        st.emit_toast(ToastRecord {
+                            id: tid,
+                            dedupe_key: Some(format!("auth-req:{session_id}")),
+                            session_id: Some(session_id),
+                            severity: ToastSeverity::Error,
+                            title: "ACP authentication required".into(),
+                            body: format!("{message} ({})", auth_methods.join(", ")),
+                            progress_pct: None,
+                            repeat_count: 1,
+                            actions: Vec::new(),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                            expires_at_ms: None,
+                            resolved: false,
+                        });
+                    }
+                    AcpWorkerEvent::WorkerExited {
+                        session_id,
+                        unexpected,
+                    } => {
+                        let had_active_turn = st
+                            .sessions
+                            .get(&session_id)
+                            .is_some_and(|r| matches!(r.detail.summary.phase, SessionPhase::Working | SessionPhase::WaitingInput));
+                        if unexpected && had_active_turn {
+                            if let Some(r) = st.sessions.get_mut(&session_id) {
+                                r.detail.summary.phase = SessionPhase::Failed;
+                                r.detail.summary.busy_step = None;
+                                let summary = r.detail.summary.clone();
+                                st.emit(HubPayload::SessionUpsert { session: summary });
+                            }
+                            cleanup_session_dialogs(&mut st, &session_id, now);
+                            for (eid, ev) in
+                                st.toast_engine.abort_session_elicitations(&session_id, now)
+                            {
+                                st.elicitation_waiters.remove(&eid);
+                                st.emit(HubPayload::ElicitationResolved {
+                                    request_id: eid,
+                                    action: ElicitationReplyAction::Cancel,
+                                });
+                                st.emit_toast_event(ev);
+                            }
+                            let tid = st.alloc_id("tst");
+                            st.emit_toast(ToastRecord {
+                                id: tid,
+                                dedupe_key: Some(format!("acp-exit:{session_id}")),
+                                session_id: Some(session_id.clone()),
+                                severity: ToastSeverity::Error,
+                                title: "ACP process exited unexpectedly".into(),
+                                body: "Retry your prompt to respawn the ACP worker".into(),
+                                progress_pct: None,
+                                repeat_count: 1,
+                                actions: Vec::new(),
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                                expires_at_ms: None,
+                                resolved: false,
+                            });
+                        }
+                        if unexpected
+                            && let Some(r) = st.sessions.get_mut(&session_id)
+                            && !r.detail.summary.bg_tasks.is_empty()
+                        {
+                            r.detail.summary.bg_tasks.clear();
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                        st.idle_notify.notify_waiters();
+                    }
+                }
+            }
+            if let Some(sid) = next_sid {
+                ctx.dispatch_next_queued(sid).await;
+            }
+        }
+    });
+}
+
+fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let mut next_sid = None;
+            {
+                let mut st = ctx.state.lock().await;
+                let now = now_ms();
+                match ev {
+                    GwEvent::TurnDelta {
+                        session_id,
+                        message_id,
+                        text_delta,
+                        thought_delta,
+                    } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id)
+                            && let Some(m) = r.detail.messages.iter_mut().find(|m| m.id == message_id)
+                        {
+                            m.text.push_str(&text_delta);
+                            if let Some(ref th) = thought_delta {
+                                m.thought.get_or_insert_with(String::new).push_str(th);
+                            }
+                        }
+                        st.emit(HubPayload::TurnDelta {
+                            session_id,
+                            message_id,
+                            text_delta,
+                            thought_delta,
+                        });
+                    }
+                    GwEvent::StatusUpdated { session_id, status } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.summary.gw_status = Some(status);
+                            let summary = r.detail.summary.clone();
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                    }
+                    GwEvent::BindingUpdated {
+                        session_id,
+                        binding,
+                    } => {
+                        st.chat_bindings.insert(session_id, binding);
+                        let _ = save_chat_bindings_0600(&st.state_dir, &st.chat_bindings);
+                    }
+                    GwEvent::MessageAppended {
+                        session_id,
+                        message,
+                    } => {
+                        if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.detail.messages.push(message.clone());
+                            r.detail.summary.message_count = r.detail.messages.len();
+                        }
+                        st.emit(HubPayload::MessageAppended {
+                            session_id,
+                            message,
+                        });
+                    }
+                    GwEvent::TurnCompleted {
+                        session_id,
+                        phase,
+                        error,
+                        ..
+                    } => {
+                        let promoted = if let Some(r) = st.sessions.get_mut(&session_id) {
+                            r.gw_cancel_tx = None;
+                            r.detail.summary.phase = phase;
+                            r.detail.summary.updated_at_ms = now;
+                            r.detail.summary.queued_switch.take()
+                        } else {
+                            None
+                        };
+                        if let Some(q) = promoted {
+                            let model = st.resolve_model(&q.model_id);
+                            if let Some(r) = st.sessions.get_mut(&session_id) {
+                                r.detail.summary.model_id = model.id.clone();
+                                r.detail.summary.model_name = model.name.clone();
+                                r.detail.summary.provider = model.provider;
+                                r.detail.summary.desired_effort = q.desired_effort;
+                                r.detail.summary.effective_effort = q.effective_effort;
+                            }
+                            let tid = st.alloc_id("tst");
+                            st.emit_toast(ToastRecord {
+                                id: tid,
+                                dedupe_key: Some(format!("model-switch:{session_id}")),
+                                session_id: Some(session_id.clone()),
+                                severity: ToastSeverity::Info,
+                                title: format!("Switched to {}", model.name),
+                                body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
+                                progress_pct: None,
+                                repeat_count: 1,
+                                actions: Vec::new(),
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                                expires_at_ms: Some(now + 4_000),
+                                resolved: false,
+                            });
+                        }
+                        if let Some(summary) = st.sessions.get(&session_id).map(|r| r.detail.summary.clone()) {
+                            st.emit(HubPayload::SessionUpsert { session: summary });
+                        }
+                        st.idle_notify.notify_waiters();
+                        next_sid = (phase == SessionPhase::Idle && error.is_none()).then_some(session_id);
+                    }
+                    GwEvent::Toast {
+                        session_id,
+                        severity,
+                        title,
+                        body,
+                    } => {
+                        let tid = st.alloc_id("tst");
+                        st.emit_toast(ToastRecord {
+                            id: tid,
+                            dedupe_key: None,
+                            session_id,
+                            severity,
+                            title,
+                            body,
+                            progress_pct: None,
+                            repeat_count: 1,
+                            actions: Vec::new(),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                            expires_at_ms: None,
+                            resolved: false,
+                        });
+                    }
+                }
+            }
+            if let Some(sid) = next_sid {
+                ctx.dispatch_next_queued(sid).await;
+            }
+        }
+    });
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct WorkspacesFile {
+    active_name: Option<String>,
+    #[serde(default)]
+    presets: BTreeMap<String, Vec<String>>,
+}
+
+async fn get_config(State(ctx): State<AppContext>) -> Json<PiAgyConfig> {
+    Json(ctx.state.lock().await.config.clone())
+}
+
+async fn update_config(State(ctx): State<AppContext>, Json(mut cfg): Json<PiAgyConfig>) -> Response {
+    if let Err(msg) = crate::gemini_web::validate_server_url(&cfg.gemini_web.effective_server_url()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    cfg.auto_compact.threshold_tokens = cfg
+        .auto_compact
+        .threshold_tokens
+        .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
+    let mut st = ctx.state.lock().await;
+    match save_pi_agy_config_to_path(&st.cfg_path, &cfg) {
+        Ok(saved) => {
+            st.config = saved.clone();
+            st.emit(HubPayload::ConfigUpdated {
+                config: saved.clone(),
+            });
+            (StatusCode::OK, Json(saved)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_session(State(ctx): State<AppContext>, AxumPath(id): AxumPath<String>) -> Response {
+    let exists = {
+        let mut st = ctx.state.lock().await;
+        let now = now_ms();
+        abort_session_turn(&mut st, &id);
+        cleanup_session_dialogs(&mut st, &id, now);
+        for (eid, ev) in st.toast_engine.abort_session_elicitations(&id, now) {
+            st.elicitation_waiters.remove(&eid);
+            st.emit(HubPayload::ElicitationResolved {
+                request_id: eid,
+                action: ElicitationReplyAction::Cancel,
+            });
+            st.emit_toast_event(ev);
+        }
+        let removed = st.sessions.remove(&id).is_some();
+        if removed {
+            if st.active_session_id.as_deref() == Some(id.as_str()) {
+                st.active_session_id = st.sessions.keys().next().cloned();
+            }
+            st.emit(HubPayload::SessionRemoved {
+                session_id: id.clone(),
+            });
+            st.idle_notify.notify_waiters();
+        }
+        removed
+    };
+    if !exists {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mgr = ctx.acp_manager();
+    tokio::spawn(async move {
+        mgr.close_session(&id).await;
+    });
+    (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))).into_response()
+}
+
+async fn rename_session(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Response {
+    let mut st = ctx.state.lock().await;
+    let Some(rec) = st.sessions.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    rec.detail.summary.title = req.title.trim().to_string();
+    rec.detail.summary.updated_at_ms = now_ms();
+    let summary = rec.detail.summary.clone();
+    st.emit(HubPayload::SessionUpsert {
+        session: summary.clone(),
+    });
+    (StatusCode::OK, Json(summary)).into_response()
+}
+
+async fn btw_action(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<BtwActionRequest>,
+) -> Response {
+    let mut st = ctx.state.lock().await;
+    let now = now_ms();
+    if !st.sessions.contains_key(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut promoted_session = None;
+    let mut summary_text = None;
+    match req {
+        BtwActionRequest::NewTab { model_id } => {
+            let mname = model_id.as_deref().map(|mid| st.resolve_model(mid).name);
+            let rec = st.sessions.get_mut(&id).unwrap();
+            let idx = rec.next_btw_idx;
+            rec.next_btw_idx += 1;
+            let tid = format!("btw-{idx}");
+            rec.detail.btw_tabs.push(BtwTab {
+                id: tid.clone(),
+                index: idx,
+                model_name: mname.unwrap_or_else(|| rec.detail.summary.model_name.clone()),
+                messages: Vec::new(),
+                working: false,
+                queued_prompts: Vec::new(),
+            });
+            rec.detail.active_btw_tab = Some(tid);
+        }
+        BtwActionRequest::CloseTab { tab_id } => {
+            let rec = st.sessions.get_mut(&id).unwrap();
+            rec.detail.btw_tabs.retain(|t| t.id != tab_id);
+            if rec.detail.active_btw_tab.as_deref() == Some(tab_id.as_str()) {
+                rec.detail.active_btw_tab = rec.detail.btw_tabs.last().map(|t| t.id.clone());
+            }
+        }
+        BtwActionRequest::SelectTab { tab_id } => {
+            let rec = st.sessions.get_mut(&id).unwrap();
+            rec.detail.active_btw_tab = Some(tab_id);
+        }
+        BtwActionRequest::ClearTab { tab_id } => {
+            let rec = st.sessions.get_mut(&id).unwrap();
+            if let Some(t) = rec.detail.btw_tabs.iter_mut().find(|t| t.id == tab_id) {
+                t.messages.clear();
+            }
+        }
+        BtwActionRequest::PromoteTab { tab_id } => {
+            let (parent_cwd, parent_repo, model_id, model_name, provider, tab_msgs) = {
+                let rec = st.sessions.get_mut(&id).unwrap();
+                let Some(pos) = rec.detail.btw_tabs.iter().position(|t| t.id == tab_id) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let tab = rec.detail.btw_tabs.remove(pos);
+                if rec.detail.active_btw_tab.as_deref() == Some(tab_id.as_str()) {
+                    rec.detail.active_btw_tab = rec.detail.btw_tabs.last().map(|t| t.id.clone());
+                }
+                (
+                    rec.detail.summary.cwd.clone(),
+                    rec.detail.summary.repo_group.clone(),
+                    rec.detail.summary.model_id.clone(),
+                    rec.detail.summary.model_name.clone(),
+                    rec.detail.summary.provider,
+                    tab.messages,
+                )
+            };
+            let child_id = st.alloc_id("sess");
+            let slot = st.next_slot;
+            st.next_slot += 1;
+            let title = tab_msgs
+                .first()
+                .map(|m| m.text.chars().take(48).collect())
+                .unwrap_or_else(|| "Promoted /btw".into());
+            let child_summary = SessionSummary {
+                id: child_id.clone(),
+                slot_number: slot,
+                title,
+                repo_group: parent_repo,
+                cwd: parent_cwd,
+                parent_id: Some(id.clone()),
+                phase: SessionPhase::Idle,
+                started_work_at_ms: None,
+                updated_at_ms: now,
+                message_count: tab_msgs.len(),
+                touched: true,
+                archived: false,
+                model_id,
+                model_name: model_name.clone(),
+                desired_effort: EffortLevel::Medium,
+                effective_effort: EffortLevel::Medium,
+                mode: PermissionMode::Default,
+                provider,
+                ..Default::default()
+            };
+            let child_detail = SessionDetail {
+                summary: child_summary.clone(),
+                messages: tab_msgs,
+                btw_tabs: vec![BtwTab {
+                    id: "btw-1".into(),
+                    index: 1,
+                    model_name,
+                    messages: Vec::new(),
+                    working: false,
+                    queued_prompts: Vec::new(),
+                }],
+                active_btw_tab: Some("btw-1".into()),
+            };
+            st.sessions.insert(
+                child_id,
+                SessionRecord {
+                    detail: child_detail,
+                    active_turn: None,
+                    gw_cancel_tx: None,
+                    queued_prompts: VecDeque::new(),
+                    compact_gate: AutoCompactGate::default(),
+                    next_btw_idx: 2,
+                },
+            );
+            st.emit(HubPayload::SessionUpsert {
+                session: child_summary.clone(),
+            });
+            promoted_session = Some(child_summary);
+        }
+        BtwActionRequest::SummarizeTab { tab_id } => {
+            let rec = st.sessions.get(&id).unwrap();
+            let Some(t) = rec.detail.btw_tabs.iter().find(|t| t.id == tab_id) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            summary_text = Some(
+                t.messages
+                    .iter()
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+        }
+    }
+    let rec = st.sessions.get(&id).unwrap();
+    let tabs = rec.detail.btw_tabs.clone();
+    let active_tab = rec.detail.active_btw_tab.clone();
+    st.emit(HubPayload::BtwUpdated {
+        session_id: id,
+        tabs: tabs.clone(),
+        active_tab: active_tab.clone(),
+    });
+    (
+        StatusCode::OK,
+        Json(BtwActionResponse {
+            tabs,
+            active_tab,
+            promoted_session,
+            summary_text,
+        }),
+    )
+        .into_response()
+}
+
+async fn reply_elicitation(
+    State(ctx): State<AppContext>,
+    AxumPath(request_id): AxumPath<String>,
+    Json(req): Json<ElicitationReplyRequest>,
+) -> Response {
+    let mut st = ctx.state.lock().await;
+    let elic_sid = st
+        .toast_engine
+        .pending_elicitations()
+        .into_iter()
+        .find(|e| e.request_id == request_id)
+        .map(|e| e.session_id);
+    if elic_sid.is_some()
+        && let Err(msg) = st.toast_engine.validate_elicitation_reply(&request_id, &req)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    let (outcome, toast_ev) = st
+        .toast_engine
+        .resolve_elicitation(&request_id, &req, now_ms());
+    if let Some(ev) = toast_ev {
+        st.emit_toast_event(ev);
+    }
+    match outcome {
+        CasOutcome::Applied => {
+            let action = req.action;
+            if let Some(tx) = st.elicitation_waiters.remove(&request_id) {
+                let _ = tx.send(req);
+            }
+            st.emit(HubPayload::ElicitationResolved { request_id, action });
+            if let Some(sid) = elic_sid {
+                maybe_resume_working(&mut st, &sid);
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "outcome": "applied" })),
+            )
+                .into_response()
+        }
+        CasOutcome::Conflict => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "outcome": "conflict" })),
+        )
+            .into_response(),
+        CasOutcome::Gone => (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "outcome": "gone" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_web_chats(State(ctx): State<AppContext>) -> Response {
+    let cfg = ctx.state.lock().await.config.gemini_web.clone();
+    match list_web_chats(&cfg).await {
+        Ok(list) => {
+            let mut st = ctx.state.lock().await;
+            st.web_chats = list.clone();
+            st.emit(HubPayload::WebChatsUpdated {
+                web_chats: list.clone(),
+            });
+            (StatusCode::OK, Json(list)).into_response()
+        }
+        Err(_) => {
+            let list = ctx.state.lock().await.web_chats.clone();
+            (StatusCode::OK, Json(list)).into_response()
+        }
+    }
+}
+
+async fn open_web_chat(
+    State(ctx): State<AppContext>,
+    Json(req): Json<OpenWebChatRequest>,
+) -> Response {
+    let cfg = ctx.state.lock().await.config.gemini_web.clone();
+    let (title, msgs) = fetch_web_chat_messages(&cfg, &req.cid)
+        .await
+        .unwrap_or_else(|_| (req.cid.clone(), Vec::new()));
+    let mut st = ctx.state.lock().await;
+    let now = now_ms();
+    let existing_sid = st
+        .chat_bindings
+        .iter()
+        .find(|(_, b)| b.active_cid.as_deref() == Some(req.cid.as_str()))
+        .map(|(k, _)| k.clone())
+        .filter(|sid| st.sessions.contains_key(sid));
+    let summary = if let Some(sid) = existing_sid {
+        let rec = st.sessions.get_mut(&sid).unwrap();
+        let cur_len = rec.detail.messages.len();
+        if msgs.len() > cur_len {
+            for m in &msgs[cur_len..] {
+                rec.detail.messages.push(m.clone());
+            }
+            rec.detail.summary.message_count = rec.detail.messages.len();
+            rec.detail.summary.updated_at_ms = now;
+        }
+        let s = rec.detail.summary.clone();
+        st.active_session_id = Some(sid.clone());
+        st.emit(HubPayload::SessionUpsert { session: s.clone() });
+        s
+    } else {
+        let sid = st.alloc_id("sess");
+        let slot = st.next_slot;
+        st.next_slot += 1;
+        let repo_group = Path::new(&req.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("web")
+            .to_string();
+        let s = SessionSummary {
+            id: sid.clone(),
+            slot_number: slot,
+            title,
+            repo_group,
+            cwd: req.cwd,
+            parent_id: None,
+            phase: SessionPhase::Idle,
+            started_work_at_ms: None,
+            updated_at_ms: now,
+            message_count: msgs.len(),
+            touched: true,
+            archived: false,
+            model_id: "carbon:tasks".into(),
+            model_name: "Carbon Tasks".into(),
+            desired_effort: EffortLevel::Medium,
+            effective_effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+            provider: ProviderKind::GeminiWebTasks,
+            ..Default::default()
+        };
+        let detail = SessionDetail {
+            summary: s.clone(),
+            messages: msgs.clone(),
+            btw_tabs: vec![BtwTab {
+                id: "btw-1".into(),
+                index: 1,
+                model_name: s.model_name.clone(),
+                messages: Vec::new(),
+                working: false,
+                queued_prompts: Vec::new(),
+            }],
+            active_btw_tab: Some("btw-1".into()),
+        };
+        st.sessions.insert(
+            sid.clone(),
+            SessionRecord {
+                detail,
+                active_turn: None,
+                gw_cancel_tx: None,
+                queued_prompts: VecDeque::new(),
+                compact_gate: AutoCompactGate::default(),
+                next_btw_idx: 2,
+            },
+        );
+        st.chat_bindings.insert(
+            sid.clone(),
+            GwChatBinding {
+                session_id: sid.clone(),
+                gw_session_id: format!("gw-{sid}"),
+                active_cid: Some(req.cid),
+                last_request_id: None,
+                synced_message_count: msgs.len(),
+            },
+        );
+        let _ = save_chat_bindings_0600(&st.state_dir, &st.chat_bindings);
+        st.active_session_id = Some(sid);
+        st.emit(HubPayload::SessionUpsert { session: s.clone() });
+        s
+    };
+    (StatusCode::OK, Json(summary)).into_response()
+}
+
+async fn workspaces(
+    State(ctx): State<AppContext>,
+    Json(req): Json<WorkspaceActionRequest>,
+) -> Response {
+    let st = ctx.state.lock().await;
+    let mut wf: WorkspacesFile = fs::read(&st.workspaces_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let message = match req {
+        WorkspaceActionRequest::Save { name } => {
+            let n = name.unwrap_or_else(|| "default".into());
+            wf.presets
+                .insert(n.clone(), st.sessions.keys().cloned().collect());
+            wf.active_name = Some(n.clone());
+            if let Err(e) = atomic_write_0600(
+                &st.workspaces_path,
+                &serde_json::to_vec(&wf).unwrap_or_default(),
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            format!("saved {n}")
+        }
+        WorkspaceActionRequest::Restore { name } => {
+            wf.active_name = name.or(wf.active_name);
+            "restored".into()
+        }
+        WorkspaceActionRequest::Clear => {
+            wf.presets.clear();
+            wf.active_name = None;
+            if let Err(e) = atomic_write_0600(
+                &st.workspaces_path,
+                &serde_json::to_vec(&wf).unwrap_or_default(),
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            "cleared".into()
+        }
+        WorkspaceActionRequest::Status => "status".into(),
+    };
+    let saved_sessions = wf
+        .active_name
+        .as_ref()
+        .and_then(|n| wf.presets.get(n))
+        .map(|v| v.len())
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(WorkspaceActionResponse {
+            saved_sessions,
+            active_name: wf.active_name,
+            message,
+        }),
+    )
+        .into_response()
+}
+
+async fn agy_command(
+    State(ctx): State<AppContext>,
+    Json(req): Json<AgyCommandRequest>,
+) -> Response {
+    if let AgyCommandRequest::LoadSavedSession {
+        ref acp_session_id,
+        ref cwd,
+    } = req
+    {
+        let mut st = ctx.state.lock().await;
+        let sid = st.alloc_id("sess");
+        let slot = st.next_slot;
+        st.next_slot += 1;
+        let now = now_ms();
+        let repo_group = Path::new(cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("default")
+            .to_string();
+        let model = st.resolve_model("orchestrator-carbon");
+        let summary = SessionSummary {
+            id: sid.clone(),
+            slot_number: slot,
+            title: format!("Saved {acp_session_id}"),
+            repo_group,
+            cwd: cwd.clone(),
+            parent_id: None,
+            phase: SessionPhase::Idle,
+            started_work_at_ms: None,
+            updated_at_ms: now,
+            message_count: 0,
+            touched: true,
+            archived: false,
+            model_id: model.id,
+            model_name: model.name.clone(),
+            desired_effort: EffortLevel::Medium,
+            effective_effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+            provider: ProviderKind::AntigravityAcp,
+            acp_session_id: Some(acp_session_id.clone()),
+            ..Default::default()
+        };
+        let detail = SessionDetail {
+            summary: summary.clone(),
+            messages: Vec::new(),
+            btw_tabs: vec![BtwTab {
+                id: "btw-1".into(),
+                index: 1,
+                model_name: model.name,
+                messages: Vec::new(),
+                working: false,
+                queued_prompts: Vec::new(),
+            }],
+            active_btw_tab: Some("btw-1".into()),
+        };
+        st.sessions.insert(
+            sid.clone(),
+            SessionRecord {
+                detail,
+                active_turn: None,
+                gw_cancel_tx: None,
+                queued_prompts: VecDeque::new(),
+                compact_gate: AutoCompactGate::default(),
+                next_btw_idx: 2,
+            },
+        );
+        st.active_session_id = Some(sid);
+        st.emit(HubPayload::SessionUpsert {
+            session: summary.clone(),
+        });
+        return (
+            StatusCode::OK,
+            Json(AgyCommandResponse {
+                message: format!("Loaded session {acp_session_id}"),
+                saved_sessions: Vec::new(),
+                loaded_session: Some(summary),
+                auth_methods: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
+    match ctx.acp_manager().run_agy_command(&req).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn build_api_router(ctx: AppContext) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/events", get(events_sse))
         .route("/v1/sessions", post(create_session))
-        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/config", get(get_config).post(update_config))
+        .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/activate", post(activate_session))
+        .route("/v1/sessions/{id}/rename", post(rename_session))
         .route("/v1/sessions/{id}/prompt", post(send_prompt))
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/v1/sessions/{id}/archive", post(archive_session))
         .route("/v1/sessions/{id}/model", post(update_model))
+        .route("/v1/sessions/{id}/btw", post(btw_action))
         .route("/v1/dialogs/{request_id}/reply", post(reply_dialog))
+        .route("/v1/elicitations/{request_id}/reply", post(reply_elicitation))
         .route("/v1/toasts/{toast_id}/action", post(toast_action))
+        .route("/v1/web-chats", get(get_web_chats))
+        .route("/v1/web-chats/open", post(open_web_chat))
+        .route("/v1/workspaces", post(workspaces))
+        .route("/v1/agy/command", post(agy_command))
         .with_state(ctx)
 }
 
@@ -3027,5 +4182,361 @@ mod tests {
             raw_http_post(addr, &format!("/v1/sessions/{}/cancel", sess.id), "{}", &hdrs).await;
         assert_eq!(c_code, 200);
         assert_eq!(ctx.state.lock().await.pending_dialogs_count(), 0);
+    }
+
+    async fn tcp_req_json(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_str = body.map(|v| v.to_string()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let json_part = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        (code, serde_json::from_str(json_part).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn persistent_acp_mid_turn_prompt_queue_autodrain_and_elicitation_cas() {
+        let paths = temp_paths("w3-persist");
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let mock_py = paths.state_dir.join("mock_agy.py");
+        fs::write(
+            &mock_py,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+turn = 0
+pid = os.getpid()
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-persist-1"}})
+    elif m == "session/prompt":
+        turn += 1
+        if turn == 1:
+            send({"jsonrpc": "2.0", "id": "elic-1", "method": "elicitation/create", "params": {"message": "Need name", "mode": "form", "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}})
+            ans = json.loads(sys.stdin.readline())
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-persist-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"t1-pid={pid}-ans={ans.get('result',{}).get('action','')}"}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-persist-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"t2-pid={pid}"}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale {
+                login: Some("owner@example.com".into()),
+            }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        ctx.acp_bin_override = Some(mock_py);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_api_router(ctx.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (st_c, body_c) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/sessions",
+            Some(serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let sid = body_c["id"].as_str().unwrap().to_string();
+
+        let (st_p1, _) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/prompt"),
+            Some(serde_json::json!({ "text": "first turn" })),
+        )
+        .await;
+        assert_eq!(st_p1, 202);
+
+        let mut req_id = None;
+        for _ in 0..60 {
+            let elics = ctx.state.lock().await.toast_engine.pending_elicitations();
+            if let Some(e) = elics.first() {
+                req_id = Some(e.request_id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let req_id = req_id.expect("elicitation/create should arrive");
+
+        let (st_p2, body_p2) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/prompt"),
+            Some(serde_json::json!({ "text": "second turn", "delivery": "immediate_or_queue" })),
+        )
+        .await;
+        assert_eq!(st_p2, 202);
+        assert_eq!(body_p2["queued"], true);
+
+        let (st_bad, _) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/elicitations/{req_id}/reply"),
+            Some(serde_json::json!({ "action": "accept", "values": {} })),
+        )
+        .await;
+        assert_eq!(st_bad, 400);
+
+        let (st_ok, _) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/elicitations/{req_id}/reply"),
+            Some(serde_json::json!({ "action": "accept", "values": { "name": "alice" } })),
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        let (st_dup, _) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/elicitations/{req_id}/reply"),
+            Some(serde_json::json!({ "action": "decline", "values": {} })),
+        )
+        .await;
+        assert_eq!(st_dup, 409);
+
+        let mut t1 = String::new();
+        let mut t2 = String::new();
+        for _ in 0..80 {
+            let st = ctx.state.lock().await;
+            let msgs = &st.sessions.get(&sid).unwrap().detail.messages;
+            for m in msgs {
+                if m.text.contains("t1-pid=") {
+                    t1 = m.text.clone();
+                }
+                if m.text.contains("t2-pid=") {
+                    t2 = m.text.clone();
+                }
+            }
+            if !t1.is_empty() && !t2.is_empty() {
+                break;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(t1.contains("ans=accept"), "got t1={t1}");
+        let pid1 = t1.split("t1-pid=").nth(1).unwrap().split('-').next().unwrap();
+        let pid2 = t2.split("t2-pid=").nth(1).unwrap();
+        assert_eq!(pid1, pid2, "Turn 2 must run on same persistent PID");
+        ctx.acp_manager().close_all().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn single_writer_config_btw_promote_rename_delete_and_workspaces() {
+        let paths = temp_paths("w3-cfg");
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale {
+                login: Some("owner@example.com".into()),
+            }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_api_router(ctx);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (st_cfg, _) = tcp_req_json(addr, "GET", "/v1/config", None).await;
+        assert_eq!(st_cfg, 200);
+
+        let (st_c, body_c) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/sessions",
+            Some(serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "old" })),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let sid = body_c["id"].as_str().unwrap().to_string();
+
+        let (st_r, body_r) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/rename"),
+            Some(serde_json::json!({ "title": "renamed" })),
+        )
+        .await;
+        assert_eq!(st_r, 200);
+        assert_eq!(body_r["title"], "renamed");
+
+        let (st_btw, body_btw) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/btw"),
+            Some(serde_json::json!({ "action": "promote_tab", "tab_id": "btw-1" })),
+        )
+        .await;
+        assert_eq!(st_btw, 200);
+        let child_id = body_btw["promoted_session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(body_btw["promoted_session"]["parent_id"], sid);
+        assert_eq!(body_btw["promoted_session"]["touched"], true);
+
+        let (st_ws, body_ws) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/workspaces",
+            Some(serde_json::json!({ "action": "save", "name": "main" })),
+        )
+        .await;
+        assert_eq!(st_ws, 200);
+        assert!(body_ws["saved_sessions"].as_u64().unwrap() >= 2);
+
+        let (st_d, _) = tcp_req_json(addr, "DELETE", &format!("/v1/sessions/{child_id}"), None).await;
+        assert_eq!(st_d, 200);
+        srv.abort();
+        let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn df14_update_config_rejects_non_loopback_url_with_400() {
+        let dir = std::env::temp_dir().join(format!("agy-hub-df14-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = agy_core::config::resolve_hub_paths_from_env(
+            Some(&dir.join("run")),
+            Some(&dir.join("state")),
+            Some(&dir.join("data")),
+            &dir,
+        );
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale {
+                login: Some("owner@example.com".into()),
+            }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_api_router(ctx);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = PiAgyConfig::default();
+        cfg.gemini_web.server_url = "http://100.64.0.9:8787".into();
+        let (st, _) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/config",
+            Some(serde_json::to_value(&cfg).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 400);
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn df10_failed_or_aborted_session_halts_queued_prompt_drain() {
+        let dir = std::env::temp_dir().join(format!("agy-hub-df10-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = agy_core::config::resolve_hub_paths_from_env(
+            Some(&dir.join("run")),
+            Some(&dir.join("state")),
+            Some(&dir.join("data")),
+            &dir,
+        );
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale {
+                login: Some("owner@example.com".into()),
+            }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_api_router(ctx.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (st_c, body_c) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/sessions",
+            Some(serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let sid = body_c["id"].as_str().unwrap().to_string();
+        {
+            let mut st = ctx.state.lock().await;
+            let s = st.sessions.get_mut(&sid).unwrap();
+            s.queued_prompts.push_back(AcpPromptJob {
+                message_id: "m-queued".into(),
+                text: "should stay queued".into(),
+                attachments: Vec::new(),
+                is_compact: false,
+            });
+            s.detail.summary.phase = SessionPhase::Failed;
+        }
+        ctx.dispatch_next_queued(sid.clone()).await;
+        {
+            let st = ctx.state.lock().await;
+            assert_eq!(st.sessions.get(&sid).unwrap().queued_prompts.len(), 1);
+        }
+        {
+            let mut st = ctx.state.lock().await;
+            st.sessions.get_mut(&sid).unwrap().detail.summary.phase = SessionPhase::Aborted;
+        }
+        ctx.dispatch_next_queued(sid.clone()).await;
+        {
+            let st = ctx.state.lock().await;
+            assert_eq!(st.sessions.get(&sid).unwrap().queued_prompts.len(), 1);
+        }
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

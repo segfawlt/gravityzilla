@@ -1,20 +1,24 @@
 pub mod app;
 pub mod client;
+pub mod commands;
 pub mod render;
+pub mod terminal_io;
 pub mod theme;
 
 #[cfg(test)]
 mod tests {
-    use super::app::{ActiveOverlay, App, RightDockMode};
+    use super::app::{ActiveOverlay, App, FocusPane, RightDockMode};
     use super::client::{HubClient, find_sse_event_boundary, parse_sse_envelope};
     use super::render;
     use agy_core::types::{
-        BtwTab, ChatMessage, EffortLevel, GitSummary, HubEnvelope, HubPayload, MarginSummary,
-        MessageRole, ModelEntry, PermissionMode, QuotaBucket, QuotaGroup, QuotaSnapshot,
-        SessionDetail, SessionPhase, SessionSummary, ToastRecord, ToastSeverity,
+        BtwTab, ChatMessage, DiagAlert, EffortLevel, GitSummary, HubEnvelope, HubPayload,
+        MarginOutcome, MarginSummary, MarginTake, MessageRole, ModelEntry, PermissionMode,
+        PlanStep, QuotaBucket, QuotaGroup, QuotaSnapshot, SessionDetail, SessionPhase,
+        SessionSummary, ToastAction, ToastRecord, ToastSeverity, UsedCategory, UsedItem,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::collections::BTreeMap;
 
     fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
@@ -69,6 +73,7 @@ mod tests {
                 ..Default::default()
             },
             last_message_preview: Some("Latest prose line".to_string()),
+            ..Default::default()
         }
     }
 
@@ -113,6 +118,8 @@ mod tests {
                 text: format!("UNIQUE_TRANSCRIPT_LINE_{i}"),
                 thought: None,
                 created_at_ms: 1_000,
+                tool_calls: Vec::new(),
+                is_recovered: false,
             })
             .collect();
         app.sessions = vec![s1.clone()];
@@ -128,13 +135,19 @@ mod tests {
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let screen = buffer_to_string(&term);
 
-        assert!(screen.contains("Jump to latest message · Ctrl+End"));
+        assert!(screen.contains("Jump to latest message"));
+        assert!(!screen.contains("Ctrl+"));
         assert!(screen.contains("UNIQUE_TRANSCRIPT_LINE_15"));
         let pill_line = screen
             .lines()
             .find(|l| l.contains("Jump to latest message"))
             .unwrap();
         assert!(!pill_line.contains("UNIQUE_TRANSCRIPT_LINE_"));
+
+        app.leader_pinned = true;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let leader_screen = buffer_to_string(&term);
+        assert!(leader_screen.contains("Ctrl+End"));
     }
 
     #[test]
@@ -185,8 +198,11 @@ mod tests {
                     text: "Side chat answer".into(),
                     thought: None,
                     created_at_ms: 1_000,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
                 }],
                 working: false,
+                queued_prompts: Vec::new(),
             }],
             active_btw_tab: Some("btw-1".into()),
         });
@@ -238,6 +254,7 @@ mod tests {
             supported_efforts: vec![EffortLevel::Medium, EffortLevel::High],
             quota_group_key: Some("gemini".into()),
             leaving_soon: false,
+            ..Default::default()
         }];
         app.active_toasts.push(ToastRecord {
             id: "t1".into(),
@@ -266,7 +283,8 @@ mod tests {
             .draw(|f| render::render(f, &app, 1_000_000))
             .unwrap();
         let short_screen = buffer_to_string(&short_term);
-        assert!(short_screen.contains("[1 alerts · Alt+I]"));
+        assert!(short_screen.contains("[1 alerts]"));
+        assert!(!short_screen.contains("Alt+I"));
 
         app.open_switcher("", 1_000_000);
         assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
@@ -284,5 +302,240 @@ mod tests {
         let picker_screen = buffer_to_string(&wide_term);
         assert!(picker_screen.contains("ACTIVE · Gemini"));
         assert!(picker_screen.contains("[█░░░░░░░░░]  18%"));
+    }
+
+    #[test]
+    fn default_workspace_screen_has_zero_visible_shortcuts_until_leader_or_focus() {
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        let mut s1 = sample_session("s1", 1, "Main", SessionPhase::Idle, None);
+        let mut used_details = BTreeMap::new();
+        used_details.insert(
+            "skills".to_string(),
+            UsedCategory {
+                count: 2,
+                agent_count: 1,
+                items: vec![
+                    UsedItem {
+                        name: "rust".to_string(),
+                        paste_path: Some("/skills/rust".to_string()),
+                    },
+                    UsedItem {
+                        name: "tui".to_string(),
+                        paste_path: None,
+                    },
+                ],
+            },
+        );
+        used_details.insert(
+            "files".to_string(),
+            UsedCategory {
+                count: 3,
+                agent_count: 0,
+                items: vec![UsedItem {
+                    name: "render.rs".to_string(),
+                    paste_path: None,
+                }],
+            },
+        );
+        s1.margin.used_details = used_details;
+        app.sessions = vec![s1.clone()];
+        app.quota = sample_quota();
+        app.active_toasts.push(ToastRecord {
+            id: "toast-1".into(),
+            dedupe_key: None,
+            session_id: Some("s1".into()),
+            severity: ToastSeverity::ActionRequired,
+            title: "Approval needed".into(),
+            body: "Run tests".into(),
+            progress_pct: None,
+            repeat_count: 1,
+            actions: vec![
+                ToastAction {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    hotkey_hint: Some("a".into()),
+                    dialog_request_id: None,
+                    undo_token: None,
+                },
+                ToastAction {
+                    id: "deny".into(),
+                    label: "Deny".into(),
+                    hotkey_hint: Some("d".into()),
+                    dialog_request_id: None,
+                    undo_token: None,
+                },
+            ],
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            expires_at_ms: None,
+            resolved: false,
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+        app.scroll_offset_from_bottom = 1;
+
+        let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let default_screen = buffer_to_string(&term);
+
+        assert!(!default_screen.contains("Alt+"));
+        assert!(!default_screen.contains("Ctrl+"));
+        for n in 1..=7 {
+            assert!(
+                !default_screen.contains(&format!("[{n}]")),
+                "unexpected [{n}] badge on default screen"
+            );
+        }
+        assert!(default_screen.contains("[Allow]"));
+        assert!(default_screen.contains("[Deny]"));
+        assert!(!default_screen.contains("[Allow:a]"));
+        assert!(!default_screen.contains("[Deny:d]"));
+
+        // Empty session screen also stays shortcut-free.
+        let empty_app = App::new("/tmp/gravityzilla".to_string());
+        term.draw(|f| render::render(f, &empty_app, 1_000_000))
+            .unwrap();
+        let empty_screen = buffer_to_string(&term);
+        assert!(empty_screen.contains("No active session"));
+        assert!(!empty_screen.contains("Alt+"));
+        assert!(!empty_screen.contains("Ctrl+"));
+
+        // Focusing RightDock Margin reveals [1]..[N] prefixes on USED rows.
+        app.focus = FocusPane::RightDock;
+        app.right_dock_mode = RightDockMode::Margin;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let focused_margin_screen = buffer_to_string(&term);
+        assert!(focused_margin_screen.contains("[1]"));
+        assert!(!focused_margin_screen.contains("Alt+"));
+
+        // Pinning leader reveals key hints on header, scroll pill, and toast actions.
+        app.focus = FocusPane::CenterComposer;
+        app.leader_pinned = true;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let leader_screen = buffer_to_string(&term);
+        assert!(leader_screen.contains("Alt+S"));
+        assert!(leader_screen.contains("Ctrl+End"));
+        assert!(leader_screen.contains("[Allow:a]"));
+    }
+
+    #[test]
+    fn margin_overview_slack_allocation_take_icons_and_new_modals() {
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        let mut s1 = sample_session("s1", 1, "Main", SessionPhase::Idle, None);
+        let mut used_details = BTreeMap::new();
+        used_details.insert(
+            "files".to_string(),
+            UsedCategory {
+                count: 1,
+                agent_count: 1,
+                items: vec![UsedItem {
+                    name: "rust".to_string(),
+                    paste_path: Some("/skills/rust".to_string()),
+                }],
+            },
+        );
+        s1.margin = MarginSummary {
+            topic: Some("Primary topic".to_string()),
+            topics: vec![
+                "Primary topic".to_string(),
+                "Secondary topic".to_string(),
+                "Third topic".to_string(),
+            ],
+            ask: Some("Audit margin layout".to_string()),
+            wants: Some("Zero shortcuts by default".to_string()),
+            take: Some(MarginTake {
+                stance: "pushback".to_string(),
+                label: "Keep strict caps".to_string(),
+                why: Some("Prevents clipping".to_string()),
+            }),
+            steps: vec![
+                PlanStep {
+                    text: "Inspect spec".to_string(),
+                    status: "done".to_string(),
+                },
+                PlanStep {
+                    text: "Render overview".to_string(),
+                    status: "doing".to_string(),
+                },
+                PlanStep {
+                    text: "Verify tests".to_string(),
+                    status: "pending".to_string(),
+                },
+            ],
+            outcome: Some(MarginOutcome {
+                kind: "done".to_string(),
+                mark: "✓".to_string(),
+                label: "Verified".to_string(),
+                summary: Some("All checks green".to_string()),
+                has_follow_up_pause: false,
+            }),
+            used_details,
+            diag_enabled: true,
+            diag_ok: false,
+            diag_errors: 1,
+            diag_items: vec![DiagAlert {
+                file: "render.rs".to_string(),
+                summary: "unused var".to_string(),
+            }],
+            watchdog_enabled: true,
+            watchdog_ok: false,
+            watchdog_status: Some("stalled".to_string()),
+            watchdog_alert: Some("idle > 60s".to_string()),
+            elapsed_ms: Some(12_000),
+            ..Default::default()
+        };
+        app.sessions = vec![s1.clone()];
+        app.quota = sample_quota();
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let screen = buffer_to_string(&term);
+
+        // Slack-allocated Margin labels & TAKE pushback icon.
+        assert!(screen.contains("TOPIC"));
+        assert!(screen.contains("ASK"));
+        assert!(screen.contains("TAKE"));
+        assert!(screen.contains("PLAN"));
+        assert!(screen.contains("RES"));
+        assert!(screen.contains("USED"));
+        assert!(screen.contains("show all"));
+        assert!(screen.contains("!") || screen.contains("Keep strict caps"));
+        assert!(screen.contains("Inspect spec"));
+        assert!(screen.contains("All checks green"));
+        assert!(screen.contains("render.rs"));
+
+        // Verify TopicsModal renders cleanly.
+        app.overlay = ActiveOverlay::TopicsModal;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let topics_screen = buffer_to_string(&term);
+        assert!(topics_screen.contains("Secondary topic"));
+
+        // Verify UsedModal renders cleanly.
+        app.overlay = ActiveOverlay::UsedModal;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let used_screen = buffer_to_string(&term);
+        assert!(used_screen.contains("rust"));
+
+        // Verify RenameModal renders cleanly.
+        app.overlay = ActiveOverlay::RenameModal;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let rename_screen = buffer_to_string(&term);
+        assert!(rename_screen.to_lowercase().contains("rename"));
+
+        // Verify ConfirmDeleteSession renders cleanly.
+        app.overlay = ActiveOverlay::ConfirmDeleteSession;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let del_screen = buffer_to_string(&term);
+        assert!(del_screen.to_lowercase().contains("delete"));
     }
 }
