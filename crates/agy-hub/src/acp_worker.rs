@@ -1583,13 +1583,51 @@ fn parse_mode(raw: &str) -> Option<PermissionMode> {
     }
 }
 
-fn parse_models(sv: &Value) -> Vec<ModelEntry> {
+fn classify_model_family(id: &str, name: &str) -> (String, Option<String>) {
+    let lower = format!("{id} {name}").to_ascii_lowercase();
+    if lower.contains("claude") {
+        ("Claude".into(), Some("claude".into()))
+    } else if lower.contains("gpt") || lower.contains("3p") || lower.contains("third") {
+        ("OpenAI".into(), Some("claude".into()))
+    } else {
+        ("Gemini".into(), Some("gemini".into()))
+    }
+}
+
+fn parse_effort_array(items: &[Value]) -> Vec<EffortLevel> {
     let mut out = Vec::new();
+    for item in items {
+        let raw = item
+            .as_str()
+            .or_else(|| item.get("value").and_then(Value::as_str))
+            .or_else(|| item.get("id").and_then(Value::as_str));
+        if let Some(level) = raw.and_then(parse_effort)
+            && !out.contains(&level)
+        {
+            out.push(level);
+        }
+    }
+    out
+}
+
+fn parse_models(sv: &Value) -> Vec<ModelEntry> {
+    let config_options = arr(sv, "configOptions");
+    let default_efforts = config_options
+        .iter()
+        .find(|o| {
+            let id = s(o, "id");
+            id == "thought_level" || id == "effort"
+        })
+        .map(|o| parse_effort_array(arr(o, "options")))
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]);
+
+    let mut out: Vec<ModelEntry> = Vec::new();
     let list = sv
         .pointer("/models/availableModels")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     for m in list {
         let Some(id) = m
             .get("modelId")
@@ -1603,17 +1641,19 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
             .and_then(Value::as_str)
             .unwrap_or(id)
             .to_string();
-        let lower = format!("{id} {name}").to_ascii_lowercase();
-        let (family, quota_group_key) = if lower.contains("claude") {
-            ("Claude".into(), Some("claude".into()))
-        } else {
-            ("Gemini".into(), Some("gemini".into()))
-        };
+        let supported_efforts = m
+            .get("supportedEfforts")
+            .or_else(|| m.get("efforts"))
+            .and_then(Value::as_array)
+            .map(|a| parse_effort_array(a))
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| default_efforts.clone());
+        let (family, quota_group_key) = classify_model_family(id, &name);
         out.push(ModelEntry {
             id: id.into(),
             name,
             family,
-            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+            supported_efforts,
             quota_group_key,
             leaving_soon: m
                 .get("leavingSoon")
@@ -1621,6 +1661,50 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
                 .unwrap_or(false),
             provider: ProviderKind::AntigravityAcp,
         });
+    }
+
+    for o in config_options {
+        if s(o, "id") != "model" {
+            continue;
+        }
+        for item in arr(o, "options") {
+            let Some(id) = item
+                .get("value")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if out.iter().any(|existing| existing.id == id) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let supported_efforts = item
+                .get("supportedEfforts")
+                .or_else(|| item.get("efforts"))
+                .and_then(Value::as_array)
+                .map(|a| parse_effort_array(a))
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| default_efforts.clone());
+            let (family, quota_group_key) = classify_model_family(id, &name);
+            out.push(ModelEntry {
+                id: id.into(),
+                name,
+                family,
+                supported_efforts,
+                quota_group_key,
+                leaving_soon: item
+                    .get("leavingSoon")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                provider: ProviderKind::AntigravityAcp,
+            });
+        }
     }
     out
 }
@@ -1844,6 +1928,7 @@ for raw in sys.stdin:
         let cfg = AutoCompactConfig {
             enabled: true,
             threshold_tokens: 300_000,
+            ..Default::default()
         };
         let user_job = AcpPromptJob {
             message_id: "u1".into(),
@@ -2081,6 +2166,74 @@ for raw in sys.stdin:
             handle_agent_req(&sh, "terminal/output", json!({"terminalId": "t-1"}))
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_models_reads_config_options_and_classifies_3p() {
+        let sv = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "claude-opus-4-6", "name": "Claude Opus 4.6" },
+                    { "modelId": "gpt-oss-120b", "name": "GPT-OSS 120B", "efforts": ["low", "high"] }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "thought_level",
+                    "options": [
+                        { "value": "off" },
+                        { "value": "low" },
+                        { "value": "medium" },
+                        { "value": "high" }
+                    ]
+                },
+                {
+                    "id": "model",
+                    "options": [
+                        { "value": "claude-opus-4-6", "name": "Duplicate Claude" },
+                        { "value": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" }
+                    ]
+                }
+            ]
+        });
+
+        let models = parse_models(&sv);
+        assert_eq!(models.len(), 3);
+
+        assert_eq!(models[0].id, "claude-opus-4-6");
+        assert_eq!(models[0].family, "Claude");
+        assert_eq!(models[0].quota_group_key.as_deref(), Some("claude"));
+        assert_eq!(
+            models[0].supported_efforts,
+            vec![
+                EffortLevel::Off,
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High
+            ]
+        );
+
+        assert_eq!(models[1].id, "gpt-oss-120b");
+        assert_eq!(models[1].family, "OpenAI");
+        assert_eq!(models[1].quota_group_key.as_deref(), Some("claude"));
+        assert_eq!(
+            models[1].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::High]
+        );
+
+        assert_eq!(models[2].id, "gemini-4-hydrogen");
+        assert_eq!(models[2].name, "Gemini 4 Hydrogen");
+        assert_eq!(models[2].family, "Gemini");
+        assert_eq!(models[2].quota_group_key.as_deref(), Some("gemini"));
+        assert_eq!(
+            models[2].supported_efforts,
+            vec![
+                EffortLevel::Off,
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High
+            ]
         );
     }
 }

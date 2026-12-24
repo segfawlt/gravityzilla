@@ -83,6 +83,15 @@ pub enum ProviderKind {
     GeminiWebTasks,
 }
 
+impl ProviderKind {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::AntigravityAcp => "antigravity",
+            Self::GeminiWebTasks => "gemini-web",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptDelivery {
@@ -108,6 +117,16 @@ pub struct ModelEntry {
     pub leaving_soon: bool,
     #[serde(default)]
     pub provider: ProviderKind,
+}
+
+impl ModelEntry {
+    pub fn provider_slug(&self) -> &'static str {
+        self.provider.slug()
+    }
+
+    pub fn canonical_key(&self) -> String {
+        format!("{}/{}", self.provider_slug(), self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,4 +729,28 @@ pub struct ActionReplyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogReplyRequest {
     pub choice: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_slug_and_canonical_key() {
+        let acp = ModelEntry {
+            id: "gemini-2.5-pro".to_string(),
+            provider: ProviderKind::AntigravityAcp,
+            ..Default::default()
+        };
+        assert_eq!(acp.provider_slug(), "antigravity");
+        assert_eq!(acp.canonical_key(), "antigravity/gemini-2.5-pro");
+
+        let gw = ModelEntry {
+            id: "carbon:tasks".to_string(),
+            provider: ProviderKind::GeminiWebTasks,
+            ..Default::default()
+        };
+        assert_eq!(gw.provider_slug(), "gemini-web");
+        assert_eq!(gw.canonical_key(), "gemini-web/carbon:tasks");
+    }
 }

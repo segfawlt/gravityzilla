@@ -24,6 +24,23 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn set_error(app: &mut App, err: impl std::fmt::Display) {
+    app.status_banner = Some(format!("Error: {err}"));
+}
+
+async fn fetch_and_apply_detail(client: &HubClient, app: &mut App, session_id: &str) {
+    app.pending_detail_session_id = Some(session_id.to_string());
+    match client.get_session(session_id).await {
+        Ok(det) => app.apply_session_detail(det),
+        Err(err) => {
+            if app.pending_detail_session_id.as_deref() == Some(session_id) {
+                app.pending_detail_session_id = None;
+            }
+            set_error(app, err);
+        }
+    }
+}
+
 async fn execute_hub_command(
     client: &HubClient,
     cmd: HubCommand,
@@ -32,87 +49,144 @@ async fn execute_hub_command(
 ) -> bool {
     match cmd {
         HubCommand::Quit => return true,
-        HubCommand::RequestBootstrap => {
-            if let Ok(boot) = client.bootstrap().await {
-                if let Ok(mut cur) = sse_cursor.lock() {
-                    *cur = Some((boot.hub_epoch, boot.snapshot_seq));
+        HubCommand::RequestBootstrap | HubCommand::ReloadConfig => {
+            let is_reload = matches!(cmd, HubCommand::ReloadConfig);
+            if is_reload {
+                let cfg_path = agy_core::pi_config::resolve_pi_agy_config_path();
+                match agy_core::pi_config::try_load_pi_agy_config_from_path(&cfg_path) {
+                    Ok(disk_cfg) => {
+                        if let Err(err) = client.update_config(&disk_cfg).await {
+                            set_error(app, err);
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        set_error(app, err);
+                        return false;
+                    }
                 }
-                app.apply_bootstrap(boot);
-                if let Some(active_id) = app.active_session_id.clone()
-                    && let Ok(det) = client.get_session(&active_id).await
-                {
-                    app.apply_session_detail(det);
+            }
+            match client.bootstrap().await {
+                Ok(boot) => {
+                    if let Ok(mut cur) = sse_cursor.lock() {
+                        *cur = Some((boot.hub_epoch, boot.snapshot_seq));
+                    }
+                    app.apply_bootstrap(boot);
+                    if let Some(active_id) = app.active_session_id.clone() {
+                        fetch_and_apply_detail(client, app, &active_id).await;
+                    }
+                    if is_reload && !app.status_banner.as_deref().is_some_and(|b| b.starts_with("Error:")) {
+                        app.status_banner = Some("Configuration reloaded.".to_string());
+                    }
                 }
+                Err(err) => set_error(app, err),
             }
         }
         HubCommand::LoadSessionDetail(id) => {
-            if let Ok(det) = client.get_session(&id).await {
-                app.apply_session_detail(det);
-            }
+            fetch_and_apply_detail(client, app, &id).await;
         }
         HubCommand::ActivateSession(id) => {
-            let _ = client.activate_session(&id).await;
-        }
-        HubCommand::CreateSession(req) => {
-            if let Ok(summary) = client.create_session(&req).await {
-                let _ = client.activate_session(&summary.id).await;
-                if let Ok(det) = client.get_session(&summary.id).await {
-                    app.apply_session_detail(det);
-                }
+            if let Err(err) = client.activate_session(&id).await {
+                set_error(app, err);
             }
         }
+        HubCommand::CreateSession(req) => match client.create_session(&req).await {
+            Ok(summary) => {
+                if let Err(err) = client.activate_session(&summary.id).await {
+                    set_error(app, err);
+                }
+                fetch_and_apply_detail(client, app, &summary.id).await;
+            }
+            Err(err) => set_error(app, err),
+        },
         HubCommand::ArchiveSession(id) => {
-            let _ = client.archive_session(&id).await;
+            if let Err(err) = client.archive_session(&id).await {
+                set_error(app, err);
+            }
         }
         HubCommand::DeleteSession(id) => {
-            let _ = client.delete_session(&id).await;
+            if let Err(err) = client.delete_session(&id).await {
+                set_error(app, err);
+            }
         }
         HubCommand::RenameSession { session_id, title } => {
-            let _ = client
+            if let Err(err) = client
                 .rename_session(&session_id, &RenameSessionRequest { title })
-                .await;
+                .await
+            {
+                set_error(app, err);
+            }
         }
         HubCommand::SendPrompt { session_id, req } => {
-            let _ = client.send_prompt(&session_id, &req).await;
+            if let Err(err) = client.send_prompt(&session_id, &req).await {
+                set_error(app, err);
+            }
         }
         HubCommand::CancelTurn(id) => {
-            let _ = client.cancel_turn(&id).await;
+            if let Err(err) = client.cancel_turn(&id).await {
+                set_error(app, err);
+            }
         }
         HubCommand::UpdateModel { session_id, req } => {
-            let _ = client.update_model(&session_id, &req).await;
+            if let Err(err) = client.update_model_strict(&session_id, &req).await {
+                set_error(app, err);
+            }
         }
         HubCommand::ReplyDialog { request_id, choice } => {
-            let _ = client
+            match client
                 .reply_dialog(&request_id, &DialogReplyRequest { choice })
-                .await;
+                .await
+            {
+                Ok(status) if !status.is_success() => {
+                    set_error(app, format!("Dialog reply failed ({status})"));
+                }
+                Err(err) => set_error(app, err),
+                Ok(_) => {}
+            }
         }
         HubCommand::ReplyElicitation { request_id, req } => {
-            let _ = client.reply_elicitation(&request_id, &req).await;
+            match client.reply_elicitation(&request_id, &req).await {
+                Ok(status) if !status.is_success() => {
+                    set_error(app, format!("Elicitation reply failed ({status})"));
+                }
+                Err(err) => set_error(app, err),
+                Ok(_) => {}
+            }
         }
         HubCommand::ReplyToastAction { toast_id, req } => {
-            let _ = client.reply_action(&toast_id, &req).await;
-        }
-        HubCommand::UpdateConfig(cfg) => {
-            if let Ok(saved) = client.update_config(&cfg).await {
-                app.config = saved;
-            }
-        }
-        HubCommand::BtwAction { session_id, req } => {
-            let _ = client.btw_action(&session_id, &req).await;
-        }
-        HubCommand::OpenWebChat(req) => {
-            if let Ok(summary) = client.open_web_chat(&req).await {
-                let _ = client.activate_session(&summary.id).await;
-                if let Ok(det) = client.get_session(&summary.id).await {
-                    app.apply_session_detail(det);
+            match client.reply_action(&toast_id, &req).await {
+                Ok(status) if !status.is_success() => {
+                    set_error(app, format!("Toast action failed ({status})"));
                 }
+                Err(err) => set_error(app, err),
+                Ok(_) => {}
             }
         }
-        HubCommand::WorkspaceAction(req) => {
-            let _ = client.workspace_action(&req).await;
+        HubCommand::UpdateConfig(cfg) => match client.update_config(&cfg).await {
+            Ok(saved) => app.config = saved,
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::BtwAction { session_id, req } => {
+            if let Err(err) = client.btw_action(&session_id, &req).await {
+                set_error(app, err);
+            }
         }
-        HubCommand::AgyCommand(req) => {
-            if let Ok(resp) = client.agy_command(&req).await {
+        HubCommand::OpenWebChat(req) => match client.open_web_chat(&req).await {
+            Ok(summary) => {
+                if let Err(err) = client.activate_session(&summary.id).await {
+                    set_error(app, err);
+                }
+                fetch_and_apply_detail(client, app, &summary.id).await;
+            }
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::WorkspaceAction(req) => {
+            if let Err(err) = client.workspace_action(&req).await {
+                set_error(app, err);
+            }
+        }
+        HubCommand::AgyCommand(req) => match client.agy_command(&req).await {
+            Ok(resp) => {
                 app.status_banner = Some(resp.message);
                 if !resp.saved_sessions.is_empty() {
                     app.saved_acp_sessions = resp.saved_sessions;
@@ -120,17 +194,21 @@ async fn execute_hub_command(
                     app.overlay = ActiveOverlay::SavedAcpSessions;
                 }
                 if let Some(s) = resp.loaded_session {
-                    let _ = client.activate_session(&s.id).await;
-                    if let Ok(det) = client.get_session(&s.id).await {
-                        app.apply_session_detail(det);
+                    if let Err(err) = client.activate_session(&s.id).await {
+                        set_error(app, err);
                     }
+                    fetch_and_apply_detail(client, app, &s.id).await;
                 }
             }
-        }
+            Err(err) => set_error(app, err),
+        },
         HubCommand::CopyOsc52(text) => {
             let mut stdout = io::stdout();
-            let _ = write_osc52_to(&mut stdout, &text);
-            app.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
+            if let Err(err) = write_osc52_to(&mut stdout, &text) {
+                set_error(app, err);
+            } else {
+                app.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
+            }
         }
     }
     false
@@ -153,8 +231,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
     app.apply_bootstrap(boot);
 
-    if app.sessions.iter().all(|s| s.archived)
-        && let Ok(created) = client
+    if app.sessions.iter().all(|s| s.archived) {
+        match client
             .create_session(&CreateSessionRequest {
                 cwd,
                 title: None,
@@ -163,27 +241,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model_id: None,
             })
             .await
-    {
-        app.active_session_id = Some(created.id);
+        {
+            Ok(created) => {
+                if let Err(err) = client.activate_session(&created.id).await {
+                    set_error(&mut app, err);
+                }
+                if !app.sessions.iter().any(|s| s.id == created.id) {
+                    app.sessions.push(created.clone());
+                    app.sessions.sort_by_key(|s| s.slot_number);
+                }
+                app.active_session_id = Some(created.id);
+            }
+            Err(err) => set_error(&mut app, err),
+        }
     }
 
-    if let Some(active_id) = app.active_session_id.clone()
-        && let Ok(det) = client.get_session(&active_id).await
-    {
-        app.apply_session_detail(det);
+    if let Some(active_id) = app.active_session_id.clone() {
+        fetch_and_apply_detail(&client, &mut app, &active_id).await;
     }
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<HubEnvelope>();
     let sse_client = client.clone();
     let sse_cursor_task = sse_cursor.clone();
     tokio::spawn(async move {
+        const MAX_SPAWN_FAILURES: u32 = 5;
+        let mut backoff_ms: u64 = 250;
+        let mut spawn_failures: u32 = 0;
         loop {
             let since = sse_cursor_task.lock().ok().and_then(|g| *g);
-            let _ = sse_client.stream_events(since, sse_tx.clone()).await;
+            let stream_res = sse_client.stream_events(since, sse_tx.clone()).await;
             if sse_tx.is_closed() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if stream_res.is_ok() {
+                backoff_ms = 250;
+                spawn_failures = 0;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            if spawn_failures < MAX_SPAWN_FAILURES {
+                if sse_client.ensure_hub_running().await.is_ok() {
+                    backoff_ms = 250;
+                    spawn_failures = 0;
+                } else {
+                    spawn_failures = spawn_failures.saturating_add(1);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
+                }
+            } else {
+                if sse_client.bootstrap().await.is_ok() {
+                    backoff_ms = 250;
+                    spawn_failures = 0;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
         }
     });
 
@@ -253,7 +365,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Some(env) = sse_rx.recv() => {
-                if let Ok(mut cur) = sse_cursor.lock() {
+                if (app.hub_epoch == 0 || env.hub_epoch == app.hub_epoch)
+                    && let Ok(mut cur) = sse_cursor.lock()
+                {
                     *cur = Some((env.hub_epoch, env.seq));
                 }
                 let cmds = app.apply_envelope(env, now_ms());

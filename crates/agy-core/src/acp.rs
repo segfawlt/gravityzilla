@@ -65,26 +65,45 @@ fn parse_version_segments(path: &Path) -> Vec<u64> {
 }
 
 pub fn resolve_agy_agent_command() -> Option<(PathBuf, Vec<String>)> {
-    if let Some(explicit) = std::env::var_os("AGY_AGENT_BIN") {
+    resolve_agy_agent_command_with_env(
+        std::env::var_os("AGY_AGENT_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+pub fn resolve_agy_agent_command_with_env(
+    agy_agent_bin: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, Vec<String>)> {
+    if let Some(explicit) = agy_agent_bin {
         let p = PathBuf::from(explicit);
         if is_exec(&p) {
             return Some((p, vec!["acp".into()]));
         }
     }
-    if let Some(pv) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&pv) {
+    if let Some(pv) = path_var {
+        for d in std::env::split_paths(pv) {
             let c = d.join("agy");
             if is_exec(&c) {
                 return Some((c, vec!["acp".into()]));
             }
         }
     }
-    let data = std::env::var_os("XDG_DATA_HOME")
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        let local_bin = PathBuf::from(h).join(".local/bin/agy");
+        if is_exec(&local_bin) {
+            return Some((local_bin, vec!["acp".into()]));
+        }
+    }
+    let data = xdg_data_home
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
+            home.filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })?;
     let reg_root = data.join("zed/external_agents/registry/antigravity-acp");
@@ -181,5 +200,25 @@ mod tests {
         assert_eq!(dirs[0], PathBuf::from("/r/v_2_0_0"));
         assert_eq!(dirs[1], PathBuf::from("/r/v_1_10_0"));
         assert_eq!(dirs[2], PathBuf::from("/r/v_1_9_0"));
+    }
+
+    #[test]
+    fn resolves_local_bin_agy_when_missing_from_path() {
+        let home = std::env::temp_dir().join(format!("agy_local_bin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let agy_bin = local_bin.join("agy");
+        fs::write(&agy_bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_agy_agent_command_with_env(
+            None,
+            Some(std::ffi::OsStr::new("/nonexistent/bin")),
+            Some(home.as_os_str()),
+            Some(home.join(".local/share").as_os_str()),
+        );
+        assert_eq!(resolved, Some((agy_bin, vec!["acp".into()])));
+        let _ = fs::remove_dir_all(&home);
     }
 }

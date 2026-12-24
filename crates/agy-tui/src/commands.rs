@@ -36,6 +36,24 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 23] = [
     SlashCommandSpec { name: "memory", usage: "/memory [status|sync]", summary: "Inspect or sync memory state" },
 ];
 
+pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
+    SlashCommandSpec { name: "model", usage: "/model [query]", summary: "Open model picker seeded with query" },
+    SlashCommandSpec { name: "new", usage: "/new [path] [-w <slug>]", summary: "Create a new session in cwd or worktree" },
+    SlashCommandSpec { name: "clear", usage: "/clear", summary: "Start a fresh session in current folder" },
+    SlashCommandSpec { name: "rename", usage: "/rename [title]", summary: "Rename active session" },
+    SlashCommandSpec { name: "archive", usage: "/archive", summary: "Soft-archive active session" },
+    SlashCommandSpec { name: "close", usage: "/close", summary: "Soft-archive active session" },
+    SlashCommandSpec { name: "delete", usage: "/delete", summary: "Delete active session after confirmation" },
+    SlashCommandSpec { name: "fork", usage: "/fork", summary: "Fork active session" },
+    SlashCommandSpec { name: "copy", usage: "/copy", summary: "Copy last reply to clipboard" },
+    SlashCommandSpec { name: "resume", usage: "/resume", summary: "Open session switcher" },
+    SlashCommandSpec { name: "reload", usage: "/reload", summary: "Reload config and bootstrap from hub" },
+    SlashCommandSpec { name: "help", usage: "/help", summary: "Open keymap help overlay" },
+    SlashCommandSpec { name: "hotkeys", usage: "/hotkeys", summary: "Open keymap help overlay" },
+    SlashCommandSpec { name: "quit", usage: "/quit", summary: "Quit agy-tui client" },
+    SlashCommandSpec { name: "exit", usage: "/exit", summary: "Quit agy-tui client" },
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyCmdAction {
     Status,
@@ -111,6 +129,7 @@ pub enum GwCmdAction {
     Status,
     Chats,
     Open(String),
+    OpenActive,
     Save,
     Config,
 }
@@ -137,6 +156,17 @@ pub enum SlashCommand {
     Sessions(Option<WorkspaceActionRequest>),
     Switch { query: String },
     Models { query: String },
+    NewSession {
+        path: Option<String>,
+        worktree_slug: Option<String>,
+    },
+    ClearSession,
+    Quit,
+    Rename { title: Option<String> },
+    ArchiveActive,
+    DeleteActive,
+    ForkActive,
+    Reload,
     Effort(Option<EffortLevel>),
     Margin(MarginCmdAction),
     Keys(KeysCmdAction),
@@ -191,6 +221,42 @@ pub fn autocomplete_slash_commands(
     matches
 }
 
+pub fn autocomplete_composer_slash_commands(
+    input: &str,
+    dynamic_acp_commands: &[String],
+) -> Vec<(String, String)> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let prefix = trimmed[1..].to_ascii_lowercase();
+    if prefix.contains('/') {
+        return Vec::new();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut matches: Vec<(String, String)> = Vec::new();
+
+    for spec in CORE_PI_COMMAND_SPECS.iter().chain(SLASH_COMMAND_SPECS.iter()) {
+        if spec.name.starts_with(prefix.as_str()) && seen.insert(spec.name.to_ascii_lowercase()) {
+            matches.push((spec.usage.to_string(), spec.summary.to_string()));
+        }
+    }
+
+    for raw_cmd in dynamic_acp_commands {
+        let name = raw_cmd.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(prefix.as_str()) && seen.insert(lower) {
+            matches.push((format!("/{name}"), "ACP command".to_string()));
+        }
+    }
+
+    matches
+}
+
 pub fn parse_slash_command(
     input: &str,
     dynamic_acp_commands: &[String],
@@ -220,9 +286,22 @@ pub fn parse_slash_command(
         "switch" => Ok(SlashCommand::Switch {
             query: rest.to_string(),
         }),
-        "models" => Ok(SlashCommand::Models {
+        "models" | "model" => Ok(SlashCommand::Models {
             query: rest.to_string(),
         }),
+        "new" => parse_new_session(rest),
+        "clear" => Ok(SlashCommand::ClearSession),
+        "quit" | "exit" => Ok(SlashCommand::Quit),
+        "help" | "hotkeys" => Ok(SlashCommand::Keys(KeysCmdAction::Open)),
+        "rename" => Ok(SlashCommand::Rename {
+            title: non_empty(rest),
+        }),
+        "archive" | "close" => Ok(SlashCommand::ArchiveActive),
+        "delete" => Ok(SlashCommand::DeleteActive),
+        "fork" => Ok(SlashCommand::ForkActive),
+        "copy" => Ok(SlashCommand::Clip(ClipTarget::LastReply)),
+        "resume" => Ok(SlashCommand::Sessions(None)),
+        "reload" => Ok(SlashCommand::Reload),
         "effort" => parse_effort(rest),
         "margin" => parse_margin(rest),
         "keys" => parse_keys(rest),
@@ -475,11 +554,40 @@ fn parse_orchestrator(kind: OrchestratorKind, rest: &str) -> Result<SlashCommand
     })
 }
 
+fn parse_new_session(rest: &str) -> Result<SlashCommand, String> {
+    const USAGE: &str = "Usage: /new [path] [-w <slug>]";
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut path: Option<String> = None;
+    let mut worktree_slug: Option<String> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-w" {
+            let Some(slug) = tokens.get(i + 1).copied().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                return Err(USAGE.to_string());
+            };
+            if worktree_slug.is_some() {
+                return Err(USAGE.to_string());
+            }
+            worktree_slug = Some(slug.to_string());
+            i += 2;
+        } else if path.is_none() {
+            path = Some(tokens[i].to_string());
+            i += 1;
+        } else {
+            return Err(USAGE.to_string());
+        }
+    }
+    Ok(SlashCommand::NewSession {
+        path,
+        worktree_slug,
+    })
+}
+
 fn parse_details(rest: &str) -> Result<SlashCommand, String> {
     let action = match rest.to_ascii_lowercase().as_str() {
-        "" | "toggle" => DetailsCmdAction::Toggle,
-        "expand" => DetailsCmdAction::ExpandAll,
-        "collapse" => DetailsCmdAction::CollapseAll,
+        "" | "toggle" | "latest" => DetailsCmdAction::Toggle,
+        "expand" | "open" | "all" => DetailsCmdAction::ExpandAll,
+        "collapse" | "close" | "none" => DetailsCmdAction::CollapseAll,
         _ => return Err("Usage: /details [expand|collapse|toggle]".to_string()),
     };
     Ok(SlashCommand::Details(action))
@@ -514,7 +622,7 @@ fn parse_attach(rest: &str) -> Result<SlashCommand, String> {
 fn parse_clip(rest: &str) -> Result<SlashCommand, String> {
     let lower = rest.to_ascii_lowercase();
     let target = match lower.as_str() {
-        "" | "last" => ClipTarget::LastReply,
+        "" | "last" | "latest" => ClipTarget::LastReply,
         "code" => ClipTarget::CodeBlock(None),
         _ => ClipTarget::CodeBlock(Some(parse_one_based_index(rest, "/clip [last|code|<n>]")?)),
     };
@@ -522,8 +630,9 @@ fn parse_clip(rest: &str) -> Result<SlashCommand, String> {
 }
 
 fn parse_view(rest: &str) -> Result<SlashCommand, String> {
-    if rest.is_empty() {
-        return Ok(SlashCommand::View(None));
+    match rest.to_ascii_lowercase().as_str() {
+        "" | "open" | "latest" => return Ok(SlashCommand::View(None)),
+        _ => {}
     }
     let idx = parse_one_based_index(rest, "/view [n]")?;
     Ok(SlashCommand::View(Some(idx)))
@@ -538,16 +647,17 @@ fn parse_gw(rest: &str) -> Result<SlashCommand, String> {
         None => (rest, ""),
     };
     let action = match head.to_ascii_lowercase().as_str() {
-        "reload" => GwCmdAction::Reload,
+        "reload" | "sync" => GwCmdAction::Reload,
         "status" => GwCmdAction::Status,
         "chats" => GwCmdAction::Chats,
         "save" => GwCmdAction::Save,
         "config" => GwCmdAction::Config,
         "open" => {
             if tail.is_empty() {
-                return Err("Usage: /gw open <cid>".to_string());
+                GwCmdAction::OpenActive
+            } else {
+                GwCmdAction::Open(tail.to_string())
             }
-            GwCmdAction::Open(tail.to_string())
         }
         _ => return Err("Usage: /gw [reload|status|chats|open <cid>|save|config]".to_string()),
     };
@@ -861,5 +971,85 @@ mod tests {
             );
         }
         assert!(command_drains_attachments(&p("/attach send hello")));
+    }
+
+    #[test]
+    fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 23);
+        assert_eq!(
+            p("/model gem"),
+            SlashCommand::Models {
+                query: "gem".into()
+            }
+        );
+        assert_eq!(
+            parse_slash_command("/new -w", &[]),
+            Some(Err("Usage: /new [path] [-w <slug>]".to_string()))
+        );
+        assert_eq!(
+            parse_slash_command("/new -w -x", &[]),
+            Some(Err("Usage: /new [path] [-w <slug>]".to_string()))
+        );
+        assert_eq!(
+            p("/new ./sub -w feat"),
+            SlashCommand::NewSession {
+                path: Some("./sub".into()),
+                worktree_slug: Some("feat".into()),
+            }
+        );
+        assert_eq!(p("/clear"), SlashCommand::ClearSession);
+        assert_eq!(p("/quit"), SlashCommand::Quit);
+        assert_eq!(p("/exit"), SlashCommand::Quit);
+        assert_eq!(p("/help"), SlashCommand::Keys(KeysCmdAction::Open));
+        assert_eq!(p("/hotkeys"), SlashCommand::Keys(KeysCmdAction::Open));
+        assert_eq!(p("/rename"), SlashCommand::Rename { title: None });
+        assert_eq!(
+            p("/rename Demo"),
+            SlashCommand::Rename {
+                title: Some("Demo".into())
+            }
+        );
+        assert_eq!(p("/archive"), SlashCommand::ArchiveActive);
+        assert_eq!(p("/close"), SlashCommand::ArchiveActive);
+        assert_eq!(p("/delete"), SlashCommand::DeleteActive);
+        assert_eq!(p("/fork"), SlashCommand::ForkActive);
+        assert_eq!(p("/copy"), SlashCommand::Clip(ClipTarget::LastReply));
+        assert_eq!(p("/resume"), SlashCommand::Sessions(None));
+        assert_eq!(p("/reload"), SlashCommand::Reload);
+        assert_eq!(
+            p("/details open"),
+            SlashCommand::Details(DetailsCmdAction::ExpandAll)
+        );
+        assert_eq!(
+            p("/details close"),
+            SlashCommand::Details(DetailsCmdAction::CollapseAll)
+        );
+        assert_eq!(
+            p("/details latest"),
+            SlashCommand::Details(DetailsCmdAction::Toggle)
+        );
+        assert_eq!(p("/clip latest"), SlashCommand::Clip(ClipTarget::LastReply));
+        assert_eq!(p("/view open"), SlashCommand::View(None));
+        assert_eq!(p("/view latest"), SlashCommand::View(None));
+        assert_eq!(p("/gw sync"), SlashCommand::Gw(GwCmdAction::Reload));
+        assert_eq!(p("/gw open"), SlashCommand::Gw(GwCmdAction::OpenActive));
+
+        assert_eq!(parse_slash_command("/tmp/image.png", &[]), None);
+        assert!(autocomplete_composer_slash_commands("/tmp/image.png", &[]).is_empty());
+
+        let mod_matches = autocomplete_composer_slash_commands("/mod", &[]);
+        assert_eq!(
+            mod_matches.first().map(|(u, _)| u.as_str()),
+            Some("/model [query]")
+        );
+        let dyn_cmds = vec!["/model".to_string(), "/custom-acp".to_string()];
+        let all = autocomplete_composer_slash_commands("/", &dyn_cmds);
+        assert_eq!(
+            all.iter()
+                .filter(|(u, _)| u.starts_with("/model ") || u == "/model")
+                .count(),
+            1
+        );
+        assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
     }
 }

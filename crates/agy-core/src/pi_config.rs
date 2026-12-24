@@ -1,5 +1,6 @@
 use crate::types::PermissionMode;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -20,6 +21,8 @@ static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct AutoCompactConfig {
     pub enabled: bool,
     pub threshold_tokens: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AutoCompactConfig {
@@ -27,6 +30,7 @@ impl Default for AutoCompactConfig {
         Self {
             enabled: true,
             threshold_tokens: AUTO_COMPACT_DEFAULT_TOKENS,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -35,18 +39,26 @@ impl Default for AutoCompactConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoModeConfig {
     pub lock: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<PermissionMode>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelEffortConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled_providers: Option<Vec<String>>,
     pub hidden_providers: Vec<String>,
     pub hidden_models: Vec<String>,
     pub shown_models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_order: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_order: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +69,8 @@ pub struct GeminiWebConfig {
     pub include_project_context: bool,
     pub custom_prompt: String,
     pub timeout_ms: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for GeminiWebConfig {
@@ -67,6 +81,7 @@ impl Default for GeminiWebConfig {
             include_project_context: false,
             custom_prompt: String::new(),
             timeout_ms: GEMINI_WEB_DEFAULT_TIMEOUT_MS,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -87,12 +102,16 @@ impl GeminiWebConfig {
 pub struct SessionMuxConfig {
     pub sidebar_hidden: bool,
     pub archived_sessions: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MarginOverviewConfig {
     pub sidebar_hidden: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +140,8 @@ pub struct PiKeymapsConfig {
     pub toast_undo: String,
     pub web_chats: String,
     pub model_lock: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for PiKeymapsConfig {
@@ -149,6 +170,7 @@ impl Default for PiKeymapsConfig {
             toast_undo: "alt+z".to_string(),
             web_chats: "alt+w".to_string(),
             model_lock: "alt+k".to_string(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -163,6 +185,20 @@ pub struct PiAgyConfig {
     pub session_mux: SessionMuxConfig,
     pub margin_overview: MarginOverviewConfig,
     pub keymaps: PiKeymapsConfig,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn normalize_dedup_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 impl PiAgyConfig {
@@ -172,6 +208,31 @@ impl PiAgyConfig {
             .threshold_tokens
             .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
         self.gemini_web.timeout_ms = self.gemini_web.timeout_ms.max(GEMINI_WEB_MIN_TIMEOUT_MS);
+        self.model_effort.hidden_providers =
+            normalize_dedup_list(std::mem::take(&mut self.model_effort.hidden_providers));
+        self.model_effort.hidden_models =
+            normalize_dedup_list(std::mem::take(&mut self.model_effort.hidden_models));
+        self.model_effort.shown_models =
+            normalize_dedup_list(std::mem::take(&mut self.model_effort.shown_models));
+        if let Some(enabled) = self.model_effort.enabled_providers.take() {
+            self.model_effort.enabled_providers = Some(normalize_dedup_list(enabled));
+        }
+        if let Some(order) = self.model_effort.model_order.take() {
+            let deduped = normalize_dedup_list(order);
+            self.model_effort.model_order = if deduped.is_empty() {
+                None
+            } else {
+                Some(deduped)
+            };
+        }
+        if let Some(order) = self.model_effort.provider_order.take() {
+            let deduped = normalize_dedup_list(order);
+            self.model_effort.provider_order = if deduped.is_empty() {
+                None
+            } else {
+                Some(deduped)
+            };
+        }
     }
 
     pub fn normalized(mut self) -> Self {
@@ -314,13 +375,19 @@ pub fn fallback_pi_agy_config_path() -> PathBuf {
     xdg_config.join("agy/pi-agy.json")
 }
 
-pub fn load_pi_agy_config_from_path(path: &Path) -> PiAgyConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return PiAgyConfig::default();
+pub fn try_load_pi_agy_config_from_path(path: &Path) -> Result<PiAgyConfig, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PiAgyConfig::default()),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
     serde_json::from_str::<PiAgyConfig>(&raw)
         .map(PiAgyConfig::normalized)
-        .unwrap_or_default()
+        .map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+pub fn load_pi_agy_config_from_path(path: &Path) -> PiAgyConfig {
+    try_load_pi_agy_config_from_path(path).unwrap_or_default()
 }
 
 pub fn load_pi_agy_config() -> PiAgyConfig {
@@ -340,6 +407,32 @@ pub fn save_pi_agy_config_to_path(path: &Path, config: &PiAgyConfig) -> io::Resu
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    match fs::read(path) {
+        Ok(existing) => {
+            let is_valid_object = serde_json::from_slice::<serde_json::Value>(&existing)
+                .is_ok_and(|val| val.is_object());
+            if !is_valid_object {
+                let corrupt_path = path.with_extension("json.corrupt");
+                match OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&corrupt_path)
+                {
+                    Ok(mut backup) => {
+                        backup.write_all(&existing)?;
+                        backup.sync_all()?;
+                        drop(backup);
+                        fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600))?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let mut payload = serde_json::to_vec_pretty(&normalized).map_err(io::Error::other)?;
     payload.push(b'\n');
@@ -468,5 +561,96 @@ mod tests {
         assert!(matches_keymap_str("Alt+P", true, false, false, ChordKey::Char('P')));
         assert!(!matches_keymap_str("alt+unknownkey", true, false, false, ChordKey::Char('u')));
         assert!(!matches_keymap_str("", false, false, false, ChordKey::Enter));
+    }
+
+    #[test]
+    fn lossless_extra_fields_list_normalization_and_skip_none() {
+        let dir = std::env::temp_dir().join(format!("agy_pi_extra_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pi-agy.json");
+
+        let raw = r#"{
+            "futureTop": { "a": 1 },
+            "autoCompact": { "enabled": true, "thresholdTokens": 300000, "extraCompact": "keep" },
+            "autoMode": { "lock": false, "extraMode": true },
+            "modelEffort": {
+                "enabledProviders": [" gemini-web ", "antigravity", "gemini-web"],
+                "hiddenProviders": ["  foo ", "foo", ""],
+                "hiddenModels": [" a/b ", "a/b"],
+                "shownModels": [" c/d ", " "],
+                "modelOrder": ["", " "],
+                "providerOrder": [],
+                "extraModelEffort": 42
+            },
+            "geminiWeb": { "serverUrl": "http://127.0.0.1:8787", "extraGw": "ok" },
+            "sessionMux": { "sidebarHidden": false, "extraMux": [1, 2] },
+            "marginOverview": { "sidebarHidden": false, "extraMargin": "yes" },
+            "keymaps": { "modelPicker": "alt+p", "extraKey": "alt+q" }
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let loaded = try_load_pi_agy_config_from_path(&path).unwrap();
+        assert_eq!(
+            loaded.model_effort.enabled_providers,
+            Some(vec!["gemini-web".to_string(), "antigravity".to_string()])
+        );
+        assert_eq!(loaded.model_effort.hidden_providers, vec!["foo"]);
+        assert_eq!(loaded.model_effort.hidden_models, vec!["a/b"]);
+        assert_eq!(loaded.model_effort.shown_models, vec!["c/d"]);
+        assert_eq!(loaded.model_effort.model_order, None);
+        assert_eq!(loaded.model_effort.provider_order, None);
+        assert_eq!(loaded.auto_mode.default_mode, None);
+
+        save_pi_agy_config_to_path(&path, &loaded).unwrap();
+        let saved_str = fs::read_to_string(&path).unwrap();
+        assert!(!saved_str.contains("null"), "serialized JSON must omit None fields: {saved_str}");
+        let val: serde_json::Value = serde_json::from_str(&saved_str).unwrap();
+        assert_eq!(val["futureTop"]["a"], 1);
+        assert_eq!(val["autoCompact"]["extraCompact"], "keep");
+        assert_eq!(val["autoMode"]["extraMode"], true);
+        assert_eq!(val["modelEffort"]["extraModelEffort"], 42);
+        assert_eq!(val["geminiWeb"]["extraGw"], "ok");
+        assert_eq!(val["sessionMux"]["extraMux"], serde_json::json!([1, 2]));
+        assert_eq!(val["marginOverview"]["extraMargin"], "yes");
+        assert_eq!(val["keymaps"]["extraKey"], "alt+q");
+
+        let whitespace_enabled = r#"{ "modelEffort": { "enabledProviders": ["  "] } }"#;
+        fs::write(&path, whitespace_enabled).unwrap();
+        let loaded_empty = try_load_pi_agy_config_from_path(&path).unwrap();
+        assert_eq!(loaded_empty.model_effort.enabled_providers, Some(vec![]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_errors_and_corrupt_backup_preserved_once() {
+        let dir = std::env::temp_dir().join(format!("agy_pi_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pi-agy.json");
+        let corrupt_path = path.with_extension("json.corrupt");
+
+        assert_eq!(
+            try_load_pi_agy_config_from_path(&path).unwrap(),
+            PiAgyConfig::default()
+        );
+
+        let first_bad = "{not valid json";
+        fs::write(&path, first_bad).unwrap();
+        assert!(try_load_pi_agy_config_from_path(&path).is_err());
+
+        save_pi_agy_config_to_path(&path, &PiAgyConfig::default()).unwrap();
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), first_bad);
+        let corrupt_mode = fs::metadata(&corrupt_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(corrupt_mode, 0o600);
+        assert!(try_load_pi_agy_config_from_path(&path).is_ok());
+
+        let second_bad = "[1, 2, 3]";
+        fs::write(&path, second_bad).unwrap();
+        save_pi_agy_config_to_path(&path, &PiAgyConfig::default()).unwrap();
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), first_bad);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

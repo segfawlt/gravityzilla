@@ -19,6 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{
     ActiveOverlay, App, DisplaySwitcherItem, FocusPane, PickerRow, RightDockMode, RightDockTabHit,
 };
+use crate::commands::autocomplete_composer_slash_commands;
 use crate::theme::{ThemeStyles, to_ratatui_color};
 
 const LABEL_COL: usize = 6;
@@ -1099,9 +1100,25 @@ fn render_center_chat(
     let show_keys = app.shortcuts_visible();
     let short_mode = area.height < 14;
 
+    let slash_hints = if app.focus == FocusPane::CenterComposer
+        && app.editor.vim_mode() == VimMode::Insert
+    {
+        let trimmed = app.composer.trim_start();
+        if trimmed.starts_with('/')
+            && !trimmed.contains(char::is_whitespace)
+            && !trimmed[1..].contains('/')
+        {
+            autocomplete_composer_slash_commands(trimmed, &app.available_commands)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let status_chips_h = u16::from(
         app.status_banner.is_some()
             || !app.queued_attachments.is_empty()
+            || !slash_hints.is_empty()
             || app
                 .active_summary()
                 .is_some_and(|s| !s.queued_prompts.is_empty() || s.gw_status.is_some()),
@@ -1388,7 +1405,33 @@ fn render_center_chat(
             ));
         }
         if let Some(ref banner) = app.status_banner {
-            chip_spans.push(Span::styled(strip_ansi_and_controls(banner), th.muted_style()));
+            let clean = strip_ansi_and_controls(banner);
+            let st = if clean.starts_with("Error:") {
+                Style::default().fg(to_ratatui_color(p.alert_red))
+            } else {
+                th.muted_style()
+            };
+            chip_spans.push(Span::styled(clean, st));
+            if !slash_hints.is_empty() {
+                chip_spans.push(Span::raw("  "));
+            }
+        }
+        if !slash_hints.is_empty() {
+            let preview: Vec<String> = slash_hints
+                .iter()
+                .take(4)
+                .map(|(cmd, hint)| {
+                    if hint.is_empty() {
+                        cmd.clone()
+                    } else {
+                        format!("{cmd} {hint}")
+                    }
+                })
+                .collect();
+            chip_spans.push(Span::styled(
+                preview.join(" · "),
+                Style::default().fg(to_ratatui_color(p.accent_primary)),
+            ));
         }
         frame.render_widget(Paragraph::new(Line::from(chip_spans)).style(th.canvas_style()), chips_inner);
     }
@@ -2360,7 +2403,7 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
             let keys: Vec<String> = rows
                 .iter()
                 .map(|rw| match rw {
-                    PickerRow::Model { model, .. } => model.id.clone(),
+                    PickerRow::Model { model, .. } => model.canonical_key(),
                     _ => String::new(),
                 })
                 .collect();
@@ -2387,7 +2430,12 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
                         sel_line_idx = lines.len();
                     }
                     let pin_mark = if *pinned { "★ " } else { "  " };
-                    let hidden_tag = if app.is_model_hidden(&model.id) { " [hidden]" } else { "" };
+                    let is_hidden = if app.picker_config_mode {
+                        app.is_model_effectively_hidden(model)
+                    } else {
+                        app.is_model_hidden(&model.id)
+                    };
+                    let hidden_tag = if is_hidden { " [hidden]" } else { "" };
                     let clamped = app.preview_clamped_effort(model);
                     let quota_spans = if let Some(ref gk) = model.quota_group_key
                         && let Some((pct, reset_ms)) = primary_remaining_pct(&app.quota, gk)
@@ -2421,11 +2469,21 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
             }
         }
     }
+    if lines.is_empty() {
+        let diag = if app.models.is_empty() {
+            "  No models loaded from hub."
+        } else if !app.picker.query.is_empty() {
+            "  No models match current filter."
+        } else {
+            "  No visible entries (press c to configure)."
+        };
+        lines.push(Line::from(Span::styled(diag, th.modal_muted_style())));
+    }
     let (_, visible_slice) = slice_visible_window(&lines, sel_line_idx, chunks[3].height as usize);
     frame.render_widget(Paragraph::new(visible_slice.to_vec()).style(th.modal_style()), chunks[3]);
 
     let footer = if app.picker_config_mode {
-        "CONFIG: Tab models/providers · h hide/show · Enter done · Esc exit"
+        "CONFIG: Tab/h/l models/providers · Space hide/show · J/K move · R reset · Enter done"
     } else if is_working {
         "Working: Enter queue next · Shift+Enter interrupt · ←/→ effort · c config · f pin"
     } else {

@@ -22,6 +22,26 @@ use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn resolve_hub_binary_path(current_exe: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(sibling) = current_exe
+        .and_then(|p| p.parent().map(|d| d.join("agy-hub")))
+        .filter(|p| p.is_file())
+    {
+        return sibling;
+    }
+    if let Some(home_bin) = home
+        .map(|h| h.join(".local/bin/agy-hub"))
+        .filter(|p| p.is_file())
+    {
+        return home_bin;
+    }
+    PathBuf::from("agy-hub")
+}
+
 #[derive(Debug, Clone)]
 pub enum Transport {
     Unix(PathBuf),
@@ -105,11 +125,9 @@ impl HubClient {
                 return Ok(());
             }
 
-            let home_bin = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|h| h.join(".local/bin/agy-hub"))
-                .filter(|p| p.is_file());
-            let bin = home_bin.unwrap_or_else(|| PathBuf::from("agy-hub"));
+            let current_exe = std::env::current_exe().ok();
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let bin = resolve_hub_binary_path(current_exe.as_deref(), home.as_deref());
             let _ = std::process::Command::new(bin)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -132,6 +150,17 @@ impl HubClient {
         path_and_query: &str,
         body_bytes: Bytes,
     ) -> Result<(StatusCode, Incoming), String> {
+        self.send_raw_with_timeout(method, path_and_query, body_bytes, REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn send_raw_with_timeout(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body_bytes: Bytes,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Incoming), String> {
         let req = Request::builder()
             .method(method)
             .uri(path_and_query)
@@ -140,42 +169,61 @@ impl HubClient {
             .body(Full::new(body_bytes))
             .map_err(|e| format!("request build error: {e}"))?;
 
-        match &self.transport {
-            Transport::Unix(sock) => {
-                let stream = UnixStream::connect(sock)
-                    .await
-                    .map_err(|e| format!("uds connect {}: {e}", sock.display()))?;
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let transport = &self.transport;
+        let send_fut = async move {
+            match transport {
+                Transport::Unix(sock) => {
+                    let stream = UnixStream::connect(sock)
                         .await
-                        .map_err(|e| format!("http1 uds handshake: {e}"))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("http1 uds request {path_and_query}: {e}"))?;
-                Ok((resp.status(), resp.into_body()))
-            }
-            Transport::Tcp(addr) => {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| format!("tcp connect {addr}: {e}"))?;
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                        .map_err(|e| format!("uds connect {}: {e}", sock.display()))?;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                            .await
+                            .map_err(|e| format!("http1 uds handshake: {e}"))?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let resp = sender
+                        .send_request(req)
                         .await
-                        .map_err(|e| format!("http1 tcp handshake: {e}"))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("http1 tcp request {path_and_query}: {e}"))?;
-                Ok((resp.status(), resp.into_body()))
+                        .map_err(|e| format!("http1 uds request {path_and_query}: {e}"))?;
+                    Ok((resp.status(), resp.into_body()))
+                }
+                Transport::Tcp(addr) => {
+                    let stream = TcpStream::connect(addr)
+                        .await
+                        .map_err(|e| format!("tcp connect {addr}: {e}"))?;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                            .await
+                            .map_err(|e| format!("http1 tcp handshake: {e}"))?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let resp = sender
+                        .send_request(req)
+                        .await
+                        .map_err(|e| format!("http1 tcp request {path_and_query}: {e}"))?;
+                    Ok((resp.status(), resp.into_body()))
+                }
             }
-        }
+        };
+
+        tokio::time::timeout(timeout, send_fut)
+            .await
+            .map_err(|_| format!("request {path_and_query} timed out after {timeout:?}"))?
+    }
+
+    async fn collect_body_with_timeout(
+        body: Incoming,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Bytes, String> {
+        let collected = tokio::time::timeout(timeout, body.collect())
+            .await
+            .map_err(|_| format!("{label}: body timed out after {timeout:?}"))?
+            .map_err(|e| format!("{label}: {e}"))?;
+        Ok(collected.to_bytes())
     }
 
     async fn request_json<T: DeserializeOwned>(
@@ -187,11 +235,9 @@ impl HubClient {
         let (status, body) = self
             .send_raw(method, path, payload.unwrap_or_default())
             .await?;
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| format!("read body {path}: {e}"))?
-            .to_bytes();
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
+                .await?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&collected);
             return Err(format!("HTTP {status} on {path}: {txt}"));
@@ -207,15 +253,20 @@ impl HubClient {
     }
 
     pub async fn health(&self) -> Result<(), String> {
-        let (status, body) = self
-            .send_raw(Method::GET, "/v1/health", Bytes::new())
-            .await?;
-        let _ = body.collect().await;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!("health check returned {status}"))
-        }
+        let probe = async {
+            let (status, body) = self
+                .send_raw_with_timeout(Method::GET, "/v1/health", Bytes::new(), HEALTH_TIMEOUT)
+                .await?;
+            let _ = body.collect().await;
+            if status.is_success() {
+                Ok(())
+            } else {
+                Err(format!("health check returned {status}"))
+            }
+        };
+        tokio::time::timeout(HEALTH_TIMEOUT, probe)
+            .await
+            .map_err(|_| format!("health check timed out after {HEALTH_TIMEOUT:?}"))?
     }
 
     pub async fn bootstrap(&self) -> Result<BootstrapResponse, String> {
@@ -283,11 +334,8 @@ impl HubClient {
                 Bytes::new(),
             )
             .await?;
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| format!("delete_session body: {e}"))?
-            .to_bytes();
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "delete_session body").await?;
         if status.is_success() {
             Ok(())
         } else {
@@ -332,11 +380,7 @@ impl HubClient {
                 Self::encode_body(req)?,
             )
             .await?;
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| format!("prompt body: {e}"))?
-            .to_bytes();
+        let collected = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "prompt body").await?;
         if status.is_success() {
             Ok(())
         } else {
@@ -359,17 +403,41 @@ impl HubClient {
                 Self::encode_body(req)?,
             )
             .await?;
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| format!("update_model body: {e}"))?
-            .to_bytes();
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "update_model body").await?;
         if status.is_success() {
             let summary = serde_json::from_slice::<SessionSummary>(&collected)
                 .map_err(|e| format!("decode update_model: {e}"))?;
             Ok(Some(summary))
         } else if status == StatusCode::CONFLICT {
             Ok(None)
+        } else {
+            Err(format!(
+                "update_model failed ({status}): {}",
+                String::from_utf8_lossy(&collected)
+            ))
+        }
+    }
+
+    pub async fn update_model_strict(
+        &self,
+        session_id: &str,
+        req: &UpdateModelRequest,
+    ) -> Result<SessionSummary, String> {
+        let (status, body) = self
+            .send_raw(
+                Method::POST,
+                &format!("/v1/sessions/{session_id}/model"),
+                Self::encode_body(req)?,
+            )
+            .await?;
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "update_model body").await?;
+        if status.is_success() {
+            serde_json::from_slice::<SessionSummary>(&collected)
+                .map_err(|e| format!("decode update_model: {e}"))
+        } else if status == StatusCode::CONFLICT {
+            Err(format_conflict_error(status, &collected))
         } else {
             Err(format!(
                 "update_model failed ({status}): {}",
@@ -390,7 +458,7 @@ impl HubClient {
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ = body.collect().await;
+        let _ = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_dialog body").await?;
         Ok(status)
     }
 
@@ -406,7 +474,8 @@ impl HubClient {
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ = body.collect().await;
+        let _ =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_elicitation body").await?;
         Ok(status)
     }
 
@@ -422,7 +491,7 @@ impl HubClient {
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ = body.collect().await;
+        let _ = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_action body").await?;
         Ok(status)
     }
 
@@ -531,13 +600,159 @@ pub fn parse_sse_envelope(raw_block: &str) -> Option<HubEnvelope> {
     serde_json::from_str::<HubEnvelope>(&joined).ok()
 }
 
+fn format_conflict_error(status: StatusCode, collected: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(collected) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reason = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (err, reason) {
+            (Some(e), Some(r)) if e != r => {
+                return format!("update_model conflict ({status}): {e}: {r}");
+            }
+            (Some(e), _) => return format!("update_model conflict ({status}): {e}"),
+            (None, Some(r)) => return format!("update_model conflict ({status}): {r}"),
+            (None, None) => {}
+        }
+    }
+    let txt = String::from_utf8_lossy(collected);
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        format!("update_model conflict ({status})")
+    } else {
+        format!("update_model conflict ({status}): {trimmed}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixListener};
 
     #[test]
     fn from_url_enforces_loopback_http() {
         assert!(HubClient::from_url("http://100.64.0.5:8788").is_err());
         assert!(HubClient::from_url("http://127.0.0.1:8788").is_ok());
+    }
+
+    #[test]
+    fn resolve_hub_binary_path_prefers_sibling_then_home_then_path() {
+        let root = std::env::temp_dir().join(format!(
+            "agy_client_bin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        let local_bin = home_dir.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let fake_exe = bin_dir.join("agy-tui");
+        let sibling_hub = bin_dir.join("agy-hub");
+        let home_hub = local_bin.join("agy-hub");
+
+        std::fs::write(&fake_exe, b"").unwrap();
+        assert_eq!(
+            resolve_hub_binary_path(Some(&fake_exe), Some(&home_dir)),
+            PathBuf::from("agy-hub")
+        );
+
+        std::fs::write(&home_hub, b"").unwrap();
+        assert_eq!(
+            resolve_hub_binary_path(Some(&fake_exe), Some(&home_dir)),
+            home_hub
+        );
+
+        std::fs::write(&sibling_hub, b"").unwrap();
+        assert_eq!(
+            resolve_hub_binary_path(Some(&fake_exe), Some(&home_dir)),
+            sibling_hub
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn health_times_out_on_stalled_uds_socket() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "agy_stalled_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(stream);
+            }
+        });
+
+        let client = HubClient::from_unix(&sock_path);
+        let start = std::time::Instant::now();
+        let res = client.health().await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "health() took {elapsed:?}"
+        );
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn update_model_strict_returns_conflict_err_while_update_model_returns_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":"locked","reason":"model locked by desktop"}"#;
+                let resp = format!(
+                    "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = HubClient::from_url(&format!("http://{addr}")).unwrap();
+        let req = UpdateModelRequest {
+            model_id: Some("gemini-2.5-pro".into()),
+            desired_effort: None,
+            mode: None,
+            toggle_lock: false,
+            toggle_pin_model_id: None,
+            force_interrupt_expected_seq: None,
+        };
+
+        let non_strict = client.update_model("s1", &req).await.unwrap();
+        assert!(non_strict.is_none());
+
+        let strict_err = client.update_model_strict("s1", &req).await.unwrap_err();
+        assert!(
+            strict_err.contains("locked") && strict_err.contains("model locked by desktop"),
+            "unexpected conflict error: {strict_err}"
+        );
+
+        server.await.unwrap();
     }
 }
