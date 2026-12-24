@@ -5,7 +5,8 @@ use std::path::Path;
 use agy_core::margin::CANONICAL_USED_CATEGORIES;
 use agy_core::pi_config::{ChordKey, PiAgyConfig, matches_keymap_str};
 use agy_core::picker_state::{
-    PickerConfigTab, clamp_effort, move_item_in_order, step_effort_in_list,
+    PickerConfigTab, clamp_effort, group_models_by_provider, matches_model_query,
+    move_item_in_order, move_within_group_order, snap_effort, step_effort_opt,
 };
 use agy_core::switcher_state::{SwitcherMode, SwitcherRow, SwitcherState, parse_switcher_query};
 use agy_core::types::{
@@ -106,10 +107,6 @@ pub enum PickerRow {
         model: ModelEntry,
         section: String,
         pinned: bool,
-    },
-    LeavingSoonToggle {
-        count: usize,
-        expanded: bool,
     },
 }
 
@@ -647,72 +644,82 @@ impl App {
         self.is_model_provider_hidden(m)
     }
 
-    pub fn is_provider_hidden(&self, family: &str) -> bool {
-        let fam_models: Vec<&ModelEntry> = self
+    pub fn is_provider_hidden(&self, slug: &str) -> bool {
+        let prov_models: Vec<&ModelEntry> = self
             .models
             .iter()
-            .filter(|m| m.family == family)
+            .filter(|m| m.provider_slug().eq_ignore_ascii_case(slug))
             .collect();
-        if !fam_models.is_empty() {
-            return fam_models.iter().all(|m| self.is_model_provider_hidden(m));
+        if !prov_models.is_empty() {
+            return prov_models.iter().all(|m| self.is_model_provider_hidden(m));
         }
         if self
             .config
             .model_effort
             .hidden_providers
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(family))
+            .any(|p| p.eq_ignore_ascii_case(slug))
         {
             return true;
         }
         if let Some(ref enabled) = self.config.model_effort.enabled_providers
-            && !enabled.iter().any(|p| p.eq_ignore_ascii_case(family))
+            && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
         {
             return true;
         }
         false
     }
 
-    fn provider_order_index(&self, order: &[String], family: &str) -> usize {
+    fn provider_order_index(&self, order: &[String], slug: &str) -> usize {
         order
             .iter()
-            .position(|token| {
-                token.eq_ignore_ascii_case(family)
-                    || self
-                        .models
-                        .iter()
-                        .any(|m| m.family == family && token.eq_ignore_ascii_case(m.provider_slug()))
-            })
-            .unwrap_or(usize::MAX)
-    }
-
-    fn model_order_index(&self, order: &[String], m: &ModelEntry) -> usize {
-        order
-            .iter()
-            .position(|token| Self::model_matches_token(m, token))
+            .position(|token| token.eq_ignore_ascii_case(slug))
             .unwrap_or(usize::MAX)
     }
 
     pub fn visible_providers(&self) -> Vec<(String, usize, bool)> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ranks: BTreeMap<String, u8> = BTreeMap::new();
         for m in &self.models {
-            *counts.entry(m.family.clone()).or_insert(0) += 1;
+            let slug = m.provider_slug().to_string();
+            *counts.entry(slug.clone()).or_insert(0) += 1;
+            let r = m.provider_source.rank();
+            ranks
+                .entry(slug)
+                .and_modify(|cur| *cur = (*cur).min(r))
+                .or_insert(r);
         }
         let show_hidden = self.picker_config_mode || self.picker.show_hidden_providers;
         let mut entries: Vec<(String, usize, bool)> = counts
             .into_iter()
-            .filter_map(|(family, count)| {
-                let hidden = self.is_provider_hidden(&family);
+            .filter_map(|(slug, count)| {
+                let hidden = self.is_provider_hidden(&slug);
                 if hidden && !show_hidden {
                     None
                 } else {
-                    Some((family, count, hidden))
+                    Some((slug, count, hidden))
                 }
             })
             .collect();
-        if let Some(ref order) = self.config.model_effort.provider_order {
-            entries.sort_by_key(|(fam, _, _)| self.provider_order_index(order, fam));
-        }
+        let prov_order = self.config.model_effort.provider_order.as_deref();
+        entries.sort_by(|(a, _, _), (b, _, _)| {
+            if let Some(order) = prov_order {
+                let ia = self.provider_order_index(order, a);
+                let ib = self.provider_order_index(order, b);
+                if ia != ib {
+                    return ia.cmp(&ib);
+                }
+            }
+            match (a == "antigravity", b == "antigravity") {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => {
+                    let ra = ranks.get(a).copied().unwrap_or(5);
+                    let rb = ranks.get(b).copied().unwrap_or(5);
+                    ra.cmp(&rb).then_with(|| a.cmp(b))
+                }
+            }
+        });
         entries
     }
 
@@ -949,6 +956,17 @@ impl App {
         self.pending_detail_session_id = None;
         self.switch_session_draft(next_active.as_deref());
         self.models = boot.models;
+        for (k, v) in boot.saved_model_efforts {
+            self.picker.model_efforts.entry(k).or_insert(v);
+        }
+        for m in &self.models {
+            if let Some(def) = m.default_effort {
+                self.picker
+                    .model_efforts
+                    .entry(m.canonical_key())
+                    .or_insert(def);
+            }
+        }
         self.pinned_model_ids = boot.pinned_model_ids;
         self.quota = boot.quota;
         self.active_toasts = boot.active_toasts;
@@ -1330,87 +1348,24 @@ impl App {
     }
 
     pub fn visible_models_with(&self, query: &str, config_mode: bool) -> Vec<PickerRow> {
-        let needle = query.trim().to_ascii_lowercase();
-        let fallback_all = !config_mode
-            && !self.models.is_empty()
-            && self
-                .models
-                .iter()
-                .all(|m| self.is_model_effectively_hidden(m));
-        let matches_query = |m: &ModelEntry| {
-            let visible = config_mode || fallback_all || !self.is_model_effectively_hidden(m);
-            visible
-                && (needle.is_empty()
-                    || m.name.to_ascii_lowercase().contains(&needle)
-                    || m.id.to_ascii_lowercase().contains(&needle)
-                    || m.family.to_ascii_lowercase().contains(&needle)
-                    || m.provider_slug().to_ascii_lowercase().contains(&needle))
-        };
-
+        let filtered: Vec<ModelEntry> = self
+            .models
+            .iter()
+            .filter(|m| matches_model_query(m, query))
+            .cloned()
+            .collect();
+        let groups = group_models_by_provider(&filtered, &self.config.model_effort, config_mode);
         let mut rows = Vec::new();
-        for pid in &self.pinned_model_ids {
-            if let Some(m) = self.models.iter().find(|m| Self::model_matches_token(m, pid))
-                && matches_query(m)
-            {
-                rows.push(PickerRow::Model {
-                    model: m.clone(),
-                    section: "PINNED".to_string(),
-                    pinned: true,
-                });
-            }
-        }
-
-        let mut by_family: BTreeMap<String, Vec<ModelEntry>> = BTreeMap::new();
-        let mut leaving: Vec<ModelEntry> = Vec::new();
-        for m in &self.models {
-            if self.is_model_pinned(m) || !matches_query(m) {
-                continue;
-            }
-            if m.leaving_soon {
-                leaving.push(m.clone());
-            } else {
-                by_family
-                    .entry(m.family.clone())
-                    .or_default()
-                    .push(m.clone());
-            }
-        }
-
-        let mut families: Vec<(String, Vec<ModelEntry>)> = by_family.into_iter().collect();
-        if let Some(ref prov_order) = self.config.model_effort.provider_order {
-            families.sort_by_key(|(fam, _)| self.provider_order_index(prov_order, fam));
-        }
-
-        let model_order = self.config.model_effort.model_order.as_deref();
-        for (family, mut list) in families {
-            if let Some(order) = model_order {
-                list.sort_by_key(|m| self.model_order_index(order, m));
-            }
-            for m in list {
+        for g in groups {
+            for m in g.models {
+                let pinned = self.is_model_pinned(&m);
                 rows.push(PickerRow::Model {
                     model: m,
-                    section: format!("ACTIVE · {family}"),
-                    pinned: false,
+                    section: g.provider.clone(),
+                    pinned,
                 });
             }
         }
-
-        if !leaving.is_empty() {
-            rows.push(PickerRow::LeavingSoonToggle {
-                count: leaving.len(),
-                expanded: self.picker.leaving_soon_expanded,
-            });
-            if self.picker.leaving_soon_expanded {
-                for m in leaving {
-                    rows.push(PickerRow::Model {
-                        model: m,
-                        section: "LEAVING SOON".to_string(),
-                        pinned: false,
-                    });
-                }
-            }
-        }
-
         rows
     }
 
@@ -1490,54 +1445,22 @@ impl App {
         }
     }
 
-    fn toggle_provider_visibility_in_config(&mut self, fam: &str) {
-        if self.is_provider_hidden(fam) {
-            let fam_slugs: Vec<String> = self
-                .models
-                .iter()
-                .filter(|m| m.family == fam)
-                .map(|m| m.provider_slug().to_string())
-                .collect();
+    fn toggle_provider_visibility_in_config(&mut self, slug: &str) {
+        if self.is_provider_hidden(slug) {
             self.config
                 .model_effort
                 .hidden_providers
-                .retain(|p| !p.eq_ignore_ascii_case(fam));
-            for slug in &fam_slugs {
-                let other_fam_still_hidden = self.models.iter().any(|m| {
-                    m.family != fam
-                        && m.provider_slug().eq_ignore_ascii_case(slug)
-                        && self
-                            .config
-                            .model_effort
-                            .hidden_providers
-                            .iter()
-                            .any(|p| p.eq_ignore_ascii_case(&m.family))
-                });
-                if !other_fam_still_hidden {
-                    self.config
-                        .model_effort
-                        .hidden_providers
-                        .retain(|p| !p.eq_ignore_ascii_case(slug));
-                }
-            }
-            if let Some(ref mut enabled) = self.config.model_effort.enabled_providers {
-                let has_match = enabled.iter().any(|p| {
-                    p.eq_ignore_ascii_case(fam)
-                        || fam_slugs.iter().any(|s| p.eq_ignore_ascii_case(s))
-                });
-                if !has_match {
-                    let canonical = fam_slugs
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| fam.to_string());
-                    enabled.push(canonical);
-                }
+                .retain(|p| !p.eq_ignore_ascii_case(slug));
+            if let Some(ref mut enabled) = self.config.model_effort.enabled_providers
+                && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
+            {
+                enabled.push(slug.to_string());
             }
         } else {
             self.config
                 .model_effort
                 .hidden_providers
-                .push(fam.to_string());
+                .push(slug.to_string());
         }
     }
 
@@ -3171,9 +3094,9 @@ impl App {
                     let model_rows: Vec<(usize, String)> = rows
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, r)| match r {
-                            PickerRow::Model { model, .. } => Some((i, model.canonical_key())),
-                            _ => None,
+                        .map(|(i, r)| {
+                            let PickerRow::Model { model, .. } = r;
+                            (i, model.canonical_key())
                         })
                         .collect();
                     if let (Some((_, first_id)), Some((last_idx, _))) =
@@ -3188,9 +3111,9 @@ impl App {
                     if self.visual_select.is_active() {
                         let keys: Vec<String> = rows
                             .iter()
-                            .map(|r| match r {
-                                PickerRow::Model { model, .. } => model.canonical_key(),
-                                _ => String::new(),
+                            .map(|r| {
+                                let PickerRow::Model { model, .. } = r;
+                                model.canonical_key()
                             })
                             .collect();
                         for i in self.visual_select.resolve_indices(&keys, idx) {
@@ -3211,8 +3134,8 @@ impl App {
                 }
                 KeyCode::Char('p') => {
                     if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                        let fam = model.family.clone();
-                        self.toggle_provider_visibility_in_config(&fam);
+                        let slug = model.provider_slug().to_string();
+                        self.toggle_provider_visibility_in_config(&slug);
                         return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
                     }
                     Vec::new()
@@ -3221,13 +3144,13 @@ impl App {
                     let Some(PickerRow::Model { model, .. }) = rows.get(idx) else {
                         return Vec::new();
                     };
-                    let fam = model.family.clone();
+                    let slug = model.provider_slug().to_string();
                     if let Some(ref mut order) = self.config.model_effort.model_order {
                         order.retain(|tok| {
                             !self
                                 .models
                                 .iter()
-                                .any(|m| m.family == fam && Self::model_matches_token(m, tok))
+                                .any(|m| m.provider_slug() == slug && Self::model_matches_token(m, tok))
                         });
                         if order.is_empty() {
                             self.config.model_effort.model_order = None;
@@ -3237,8 +3160,19 @@ impl App {
                 }
                 KeyCode::Char('J') | KeyCode::Char('K') => {
                     if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                        let all_ids: Vec<String> =
-                            self.models.iter().map(|m| m.canonical_key()).collect();
+                        let slug = model.provider_slug().to_string();
+                        let groups = group_models_by_provider(
+                            &self.models,
+                            &self.config.model_effort,
+                            self.picker_config_mode,
+                        );
+                        let prov_keys: Vec<String> = groups
+                            .into_iter()
+                            .find(|g| g.provider.eq_ignore_ascii_case(&slug))
+                            .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
+                            .unwrap_or_default();
+                        let target_key = model.canonical_key();
+                        let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
                         let order = self
                             .config
                             .model_effort
@@ -3252,9 +3186,14 @@ impl App {
                                 order[pos] = ck;
                             }
                         }
-                        let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
-                        move_item_in_order(order, &all_ids, &model.canonical_key(), delta);
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        if move_within_group_order(order, &prov_keys, &target_key, delta) {
+                            if let Some(new_idx) = self.visible_models().iter().position(|r| {
+                                matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == target_key)
+                            }) {
+                                self.picker.selected_idx = new_idx;
+                            }
+                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        }
                     }
                     Vec::new()
                 }
@@ -3403,8 +3342,40 @@ impl App {
                 self.picker.selected_idx = idx.saturating_sub(10);
                 Vec::new()
             }
-            KeyCode::Char('l') | KeyCode::Char('L') => self.toggle_active_lock(),
+            KeyCode::Char('J') | KeyCode::Char('K') => {
+                if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
+                    let slug = model.provider_slug().to_string();
+                    let groups = group_models_by_provider(
+                        &self.models,
+                        &self.config.model_effort,
+                        self.picker_config_mode,
+                    );
+                    let prov_keys: Vec<String> = groups
+                        .into_iter()
+                        .find(|g| g.provider.eq_ignore_ascii_case(&slug))
+                        .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
+                        .unwrap_or_default();
+                    let target_key = model.canonical_key();
+                    let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
+                    let order = self
+                        .config
+                        .model_effort
+                        .model_order
+                        .get_or_insert_with(Vec::new);
+                    if move_within_group_order(order, &prov_keys, &target_key, delta) {
+                        if let Some(new_idx) = self.visible_models().iter().position(|r| {
+                            matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == target_key)
+                        }) {
+                            self.picker.selected_idx = new_idx;
+                        }
+                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Char('L') => self.toggle_active_lock(),
             KeyCode::Char('h')
+            | KeyCode::Char('l')
             | KeyCode::Char('[')
             | KeyCode::Char(']')
             | KeyCode::Left
@@ -3420,18 +3391,26 @@ impl App {
                     1
                 };
                 if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
+                    if !model.has_reasoning() {
+                        return Vec::new();
+                    }
+                    let ck = model.canonical_key();
                     let cur = self
                         .picker
                         .model_efforts
-                        .get(&model.id)
+                        .get(&ck)
+                        .or_else(|| self.picker.model_efforts.get(&model.id))
                         .copied()
-                        .unwrap_or(self.picker.preview_effort);
-                    let next = step_effort_in_list(cur, &model.supported_efforts, delta);
-                    self.picker.model_efforts.insert(model.id.clone(), next);
+                        .or(model.default_effort)
+                        .or(Some(self.picker.preview_effort));
+                    if let Some(next) = step_effort_opt(cur, &model.supported_efforts, delta) {
+                        self.picker.model_efforts.insert(ck, next);
+                        self.picker.preview_effort = next;
+                    }
+                } else if let Some(next) =
+                    step_effort_opt(Some(self.picker.preview_effort), &EffortLevel::ALL, delta)
+                {
                     self.picker.preview_effort = next;
-                } else {
-                    self.picker.preview_effort =
-                        step_effort_in_list(self.picker.preview_effort, &[], delta);
                 }
                 Vec::new()
             }
@@ -3446,7 +3425,7 @@ impl App {
                             desired_effort: None,
                             mode: None,
                             toggle_lock: false,
-                            toggle_pin_model_id: Some(model.id.clone()),
+                            toggle_pin_model_id: Some(model.canonical_key()),
                             force_interrupt_expected_seq: None,
                         },
                     }];
@@ -3458,27 +3437,18 @@ impl App {
                     return Vec::new();
                 };
                 match row {
-                    PickerRow::LeavingSoonToggle { .. } => {
-                        self.picker.leaving_soon_expanded = !self.picker.leaving_soon_expanded;
-                        Vec::new()
-                    }
                     PickerRow::Model { model, .. } => {
                         let Some(sid) = self.active_session_id.clone() else {
                             return Vec::new();
                         };
-                        let eff = self
-                            .picker
-                            .model_efforts
-                            .get(&model.id)
-                            .copied()
-                            .unwrap_or(self.picker.preview_effort);
+                        let eff = self.preview_effort_opt(model);
                         let force_seq = shift.then_some(self.last_seq);
                         self.overlay = ActiveOverlay::None;
                         vec![HubCommand::UpdateModel {
                             session_id: sid,
                             req: UpdateModelRequest {
-                                model_id: Some(model.id.clone()),
-                                desired_effort: Some(clamp_effort(eff, &model.supported_efforts)),
+                                model_id: Some(model.canonical_key()),
+                                desired_effort: eff,
                                 mode: None,
                                 toggle_lock: false,
                                 toggle_pin_model_id: None,
@@ -4874,10 +4844,15 @@ impl App {
         let Some(active) = self.active_summary() else {
             return Vec::new();
         };
-        let supported: &[EffortLevel] = self
-            .models
-            .iter()
-            .find(|m| m.id == active.model_id)
+        let active_model = self.models.iter().find(|m| {
+            m.id == active.model_id && m.provider_slug() == active.effective_provider_slug()
+        }).or_else(|| self.models.iter().find(|m| m.id == active.model_id));
+        if let Some(m) = active_model
+            && !m.has_reasoning()
+        {
+            return Vec::new();
+        }
+        let supported: &[EffortLevel] = active_model
             .map(|m| m.supported_efforts.as_slice())
             .filter(|s| !s.is_empty())
             .unwrap_or(&EffortLevel::ALL);
@@ -4967,12 +4942,31 @@ impl App {
         Vec::new()
     }
 
-    pub fn preview_clamped_effort(&self, model: &ModelEntry) -> EffortLevel {
+    pub fn preview_effort_opt(&self, model: &ModelEntry) -> Option<EffortLevel> {
+        if !model.has_reasoning() {
+            return None;
+        }
+        let ck = model.canonical_key();
         let desired = self
             .picker
             .model_efforts
-            .get(&model.id)
+            .get(&ck)
+            .or_else(|| self.picker.model_efforts.get(&model.id))
             .copied()
+            .or(model.default_effort)
+            .or(Some(self.picker.preview_effort));
+        snap_effort(desired, &model.supported_efforts)
+    }
+
+    pub fn preview_clamped_effort(&self, model: &ModelEntry) -> EffortLevel {
+        let ck = model.canonical_key();
+        let desired = self
+            .picker
+            .model_efforts
+            .get(&ck)
+            .or_else(|| self.picker.model_efforts.get(&model.id))
+            .copied()
+            .or(model.default_effort)
             .unwrap_or(self.picker.preview_effort);
         clamp_effort(desired, &model.supported_efforts)
     }
@@ -5096,18 +5090,14 @@ mod tests {
 
         let rows = app.visible_models();
         assert_eq!(rows.len(), 2);
-        match &rows[0] {
-            PickerRow::Model {
-                model,
-                section,
-                pinned,
-            } => {
-                assert_eq!(model.id, "m-b");
-                assert_eq!(section, "ACTIVE · Gemini");
-                assert!(!pinned);
-            }
-            _ => panic!("expected model row"),
-        }
+        let PickerRow::Model {
+            model,
+            section,
+            pinned,
+        } = &rows[0];
+        assert_eq!(model.id, "m-b");
+        assert_eq!(section, "antigravity");
+        assert!(!pinned);
         assert_eq!(
             app.preview_clamped_effort(&app.models[0]),
             EffortLevel::Medium
@@ -5470,12 +5460,14 @@ mod tests {
                 id: "m-1".into(),
                 name: "Claude".into(),
                 family: "Claude".into(),
+                provider_slug: Some("antigravity".into()),
                 ..Default::default()
             },
             ModelEntry {
                 id: "m-2".into(),
                 name: "Gemini".into(),
                 family: "Gemini".into(),
+                provider_slug: Some("gemini-web".into()),
                 ..Default::default()
             },
         ];
@@ -5500,6 +5492,7 @@ mod tests {
                 name: "Gemini Pro".into(),
                 family: "Gemini".into(),
                 provider: agy_core::types::ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
                 supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
                 ..Default::default()
             },
@@ -5508,6 +5501,7 @@ mod tests {
                 name: "Claude Sonnet".into(),
                 family: "Claude".into(),
                 provider: agy_core::types::ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
                 supported_efforts: vec![EffortLevel::Medium],
                 ..Default::default()
             },
@@ -5527,9 +5521,9 @@ mod tests {
         let visible_rows = app.visible_models_with("", false);
         let ids: Vec<String> = visible_rows
             .into_iter()
-            .filter_map(|r| match r {
-                PickerRow::Model { model, .. } => Some(model.id),
-                _ => None,
+            .map(|r| {
+                let PickerRow::Model { model, .. } = r;
+                model.id
             })
             .collect();
         assert_eq!(ids, vec!["claude-s".to_string()]);
@@ -5538,14 +5532,14 @@ mod tests {
         app.picker_config_mode = true;
         app.picker.config_tab = PickerConfigTab::Providers;
         let provs = app.visible_providers();
-        assert_eq!(provs.len(), 2);
+        assert_eq!(provs.len(), 1);
         assert!(provs.iter().all(|(_, _, hidden)| *hidden));
+        assert_eq!(provs[0].0, "antigravity");
 
-        let target_idx = provs.iter().position(|(f, _, _)| f == "Gemini").unwrap();
-        app.picker.provider_cursor_idx = target_idx;
+        app.picker.provider_cursor_idx = 0;
         let cmds = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
         assert!(matches!(cmds.as_slice(), [HubCommand::UpdateConfig(_)]));
-        assert!(!app.is_provider_hidden("Gemini"));
+        assert!(!app.is_provider_hidden("antigravity"));
     }
 
     #[test]
@@ -5616,5 +5610,82 @@ mod tests {
         app.editor.enter_insert_mode();
         let quit_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 50);
         assert!(matches!(quit_cmds.as_slice(), [HubCommand::Quit]) || app.should_quit);
+    }
+
+    #[test]
+    fn rf4_picker_hl_jk_and_enter_respect_canonical_keys_and_non_reasoning_noop() {
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        app.models = vec![
+            ModelEntry {
+                id: "shared-id".into(),
+                name: "Shared Agy".into(),
+                family: "Gemini".into(),
+                supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: agy_core::types::ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: agy_core::types::ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "shared-id".into(),
+                name: "Shared Ext".into(),
+                family: "opencode-free".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: None,
+                leaving_soon: false,
+                provider: agy_core::types::ProviderKind::External,
+                provider_slug: Some("opencode-free".into()),
+                provider_source: agy_core::types::ProviderSourceKind::ModelsJson,
+                default_effort: None,
+            },
+        ];
+        app.config.model_effort.model_order = Some(vec![
+            "antigravity/shared-id".into(),
+            "opencode-free/shared-id".into(),
+        ]);
+        app.sessions.push(sample_session("s-1", 1, "Main"));
+        app.active_session_id = Some("s-1".into());
+        app.picker.model_efforts.insert("antigravity/shared-id".into(), EffortLevel::Low);
+        app.picker.model_efforts.insert("opencode-free/shared-id".into(), EffortLevel::High);
+
+        app.open_model_picker();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 10);
+        assert_eq!(
+            app.picker.model_efforts.get("antigravity/shared-id"),
+            Some(&EffortLevel::High)
+        );
+        assert_eq!(
+            app.picker.model_efforts.get("opencode-free/shared-id"),
+            Some(&EffortLevel::High)
+        );
+
+        let boundary_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), 15);
+        assert!(boundary_cmds.is_empty());
+        assert_eq!(
+            app.config.model_effort.model_order.as_deref(),
+            Some(
+                [
+                    "antigravity/shared-id".to_string(),
+                    "opencode-free/shared-id".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
+        let noop_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 30);
+        assert!(noop_cmds.is_empty());
+        assert_eq!(app.picker.model_efforts.get("opencode-free/shared-id"), Some(&EffortLevel::High));
+
+        let enter_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
+        assert!(matches!(
+            enter_cmds.as_slice(),
+            [HubCommand::UpdateModel { req, .. }]
+            if req.model_id.as_deref() == Some("opencode-free/shared-id")
+                && req.desired_effort.is_none()
+                && !req.toggle_lock
+        ));
     }
 }

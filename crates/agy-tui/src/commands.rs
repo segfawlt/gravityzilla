@@ -474,13 +474,8 @@ fn parse_effort(rest: &str) -> Result<SlashCommand, String> {
     if rest.is_empty() {
         return Ok(SlashCommand::Effort(None));
     }
-    let level = match rest.to_ascii_lowercase().as_str() {
-        "off" => EffortLevel::Off,
-        "low" => EffortLevel::Low,
-        "medium" | "med" => EffortLevel::Medium,
-        "high" => EffortLevel::High,
-        _ => return Err("Usage: /effort [off|low|medium|high]".to_string()),
-    };
+    let level = EffortLevel::parse_lossy(rest)
+        .ok_or_else(|| "Usage: /effort [off|minimal|low|medium|high|xhigh|max]".to_string())?;
     Ok(SlashCommand::Effort(Some(level)))
 }
 

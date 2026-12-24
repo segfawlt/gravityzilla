@@ -770,7 +770,9 @@ for line in sys.stdin:
     assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
     assert!(!app.picker.search_mode);
 
-    let lock_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1340);
+    let effort_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1335);
+    assert!(effort_cmds.is_empty());
+    let lock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1340);
     assert!(!lock_cmds.is_empty());
     let picker_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1350);
     assert_eq!(app.overlay, ActiveOverlay::None);

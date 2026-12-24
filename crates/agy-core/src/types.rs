@@ -39,25 +39,54 @@ impl PermissionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
     Off,
+    Minimal,
     Low,
     #[default]
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 impl EffortLevel {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "xh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
         }
     }
 
@@ -65,12 +94,65 @@ impl EffortLevel {
         match (self, active) {
             (Self::Off, true) => "OFF",
             (Self::Off, false) => "off",
+            (Self::Minimal, true) => "MIN",
+            (Self::Minimal, false) => "min",
             (Self::Low, true) => "LOW",
             (Self::Low, false) => "low",
             (Self::Medium, true) => "MED",
             (Self::Medium, false) => "med",
             (Self::High, true) => "HIGH",
             (Self::High, false) => "high",
+            (Self::Xhigh, true) => "XHIGH",
+            (Self::Xhigh, false) => "xhigh",
+            (Self::Max, true) => "MAX",
+            (Self::Max, false) => "max",
+        }
+    }
+
+    pub fn pill_label(self, compact: bool) -> &'static str {
+        if !compact {
+            return self.as_str();
+        }
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "min",
+            Self::Low => "low",
+            Self::Medium => "med",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum ProviderSourceKind {
+    #[serde(rename = "extension")]
+    Extension,
+    #[serde(rename = "models.json")]
+    ModelsJson,
+    #[serde(rename = "auth")]
+    Auth,
+    #[serde(rename = "env")]
+    Env,
+    #[serde(rename = "runtime")]
+    Runtime,
+    #[default]
+    #[serde(rename = "built-in")]
+    BuiltIn,
+}
+
+impl ProviderSourceKind {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Extension => 0,
+            Self::ModelsJson => 1,
+            Self::Auth => 2,
+            Self::Env => 3,
+            Self::Runtime => 4,
+            Self::BuiltIn => 5,
         }
     }
 }
@@ -81,6 +163,8 @@ pub enum ProviderKind {
     #[default]
     AntigravityAcp,
     GeminiWebTasks,
+    #[serde(other)]
+    External,
 }
 
 impl ProviderKind {
@@ -88,6 +172,7 @@ impl ProviderKind {
         match self {
             Self::AntigravityAcp => "antigravity",
             Self::GeminiWebTasks => "gemini-web",
+            Self::External => "external",
         }
     }
 }
@@ -112,20 +197,35 @@ pub struct ModelEntry {
     pub id: String,
     pub name: String,
     pub family: String,
+    #[serde(default)]
     pub supported_efforts: Vec<EffortLevel>,
     pub quota_group_key: Option<String>,
+    #[serde(default)]
     pub leaving_soon: bool,
     #[serde(default)]
     pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_slug: Option<String>,
+    #[serde(default)]
+    pub provider_source: ProviderSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<EffortLevel>,
 }
 
 impl ModelEntry {
-    pub fn provider_slug(&self) -> &'static str {
-        self.provider.slug()
+    pub fn provider_slug(&self) -> &str {
+        self.provider_slug
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.provider.slug())
     }
 
     pub fn canonical_key(&self) -> String {
         format!("{}/{}", self.provider_slug(), self.id)
+    }
+
+    pub fn has_reasoning(&self) -> bool {
+        !self.supported_efforts.is_empty()
     }
 }
 
@@ -396,6 +496,17 @@ pub struct SessionSummary {
     pub gw_status: Option<GeminiWebStatus>,
     #[serde(default)]
     pub busy_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_slug: Option<String>,
+}
+
+impl SessionSummary {
+    pub fn effective_provider_slug(&self) -> &str {
+        self.provider_slug
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.provider.slug())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,6 +799,8 @@ pub struct BootstrapResponse {
     pub pending_elicitations: Vec<ElicitationRequest>,
     #[serde(default)]
     pub available_commands: Vec<String>,
+    #[serde(default)]
+    pub saved_model_efforts: BTreeMap<String, EffortLevel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

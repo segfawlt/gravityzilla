@@ -1,11 +1,11 @@
 use agy_core::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
-use agy_core::picker_state::PickerConfigTab;
+use agy_core::picker_state::{PickerConfigTab, clean_model_name};
 use agy_core::quota::{
     format_quota_reset, primary_remaining_pct, quota_severity, render_quota_bar_10,
 };
 use agy_core::toast_state::MAX_VISIBLE_TOASTS;
 use agy_core::types::{
-    EffortLevel, ElicitFieldKind, MessageRole, SessionPhase, SessionSummary,
+    ElicitFieldKind, MessageRole, SessionPhase, SessionSummary,
     ToastRecord, ToastSeverity, ToolCallView,
 };
 use agy_core::word_edit::VimMode;
@@ -2326,149 +2326,348 @@ fn render_switcher_preview(frame: &mut Frame, area: Rect, selected: Option<&Disp
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(th.modal_style()), area);
 }
 
+fn truncate_chars(s: &str, max_w: usize) -> String {
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let limit = max_w - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn picker_model_scroll_slice<'a>(
+    lines: &'a [Line<'static>],
+    sel_line_idx: usize,
+    scroll_top_idx: usize,
+    viewport_h: usize,
+) -> &'a [Line<'static>] {
+    if viewport_h == 0 || lines.is_empty() {
+        return &[];
+    }
+    if lines.len() <= viewport_h {
+        return lines;
+    }
+    let mut start = if scroll_top_idx < sel_line_idx {
+        scroll_top_idx
+    } else {
+        sel_line_idx
+    };
+    if sel_line_idx >= start + viewport_h {
+        start = sel_line_idx + 1 - viewport_h;
+    }
+    if start + viewport_h > lines.len() {
+        start = lines.len() - viewport_h;
+    }
+    &lines[start..start + viewport_h]
+}
+
 fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
     let th = &app.theme;
     let p = &th.palette;
-    let modal = centered_rect(area, 74, 72, 48, 12);
-    let inner = render_rounded_modal_frame(frame, modal, "Model Picker", th, true);
-    if inner.height < 5 || inner.width < 12 {
+    let usage_h = if area.height >= 24 {
+        5u16
+    } else if area.height >= 16 {
+        2u16
+    } else {
+        0u16
+    };
+    let modal_w = ((area.width as usize * 76) / 100)
+        .clamp(52, 74)
+        .min(area.width as usize) as u16;
+    let max_picker_h = area.height.saturating_sub(usage_h).max(10);
+    let picker_h = ((area.height as usize * 68) / 100)
+        .max(11)
+        .min(max_picker_h as usize) as u16;
+    let total_h = (picker_h + usage_h).min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(total_h) / 2;
+    let modal = Rect::new(x, y, modal_w, picker_h.min(area.height));
+    let usage_rect = if usage_h > 0 && modal.bottom() < area.bottom() {
+        Some(Rect::new(
+            x,
+            modal.bottom(),
+            modal_w,
+            usage_h.min(area.bottom() - modal.bottom()),
+        ))
+    } else {
+        None
+    };
+
+    let inner = render_rounded_modal_frame(frame, modal, "", th, true);
+    if inner.height < 6 || inner.width < 12 {
         return;
     }
-    let search_h = if modal.height >= 14 { 3u16 } else { 1u16 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(search_h), Constraint::Length(1), Constraint::Min(2), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
         .split(inner);
 
-    let (mode_str, lock_str, is_working) = if let Some(s) = app.active_summary() {
-        let l = match s.model_locked_by.as_deref() {
-            Some(who) => format!("LOCKED({who})"),
-            None => "unlocked".to_string(),
-        };
-        (s.mode.as_str(), l, s.phase == SessionPhase::Working)
+    let rows = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+        Vec::new()
     } else {
-        ("default", "unlocked".to_string(), false)
+        app.visible_models()
     };
-    let effort_strip = EffortLevel::ALL.iter().map(|e| e.short_label(*e == app.picker.preview_effort)).collect::<Vec<_>>().join(" · ");
-    let mut top_spans = vec![
-        Span::styled("Mode: ", th.modal_muted_style()),
-        Span::styled(format!("[{mode_str}]"), th.repo_header_style()),
-        Span::styled(" (^M) · Lock: ", th.modal_muted_style()),
-        Span::styled(lock_str, th.modal_heading_style()),
-        Span::styled(format!(" (l) · [{effort_strip}]"), th.modal_muted_style()),
-    ];
-    if app.picker_config_mode {
+    let filtered_count = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+        app.visible_providers().len()
+    } else {
+        rows.iter()
+            .filter(|r| matches!(r, PickerRow::Model { .. }))
+            .count()
+    };
+    let total_count = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+        app.visible_providers().len()
+    } else {
+        app.models.len()
+    };
+
+    let title_base = if app.picker_config_mode {
         let tab_label = match app.picker.config_tab {
             PickerConfigTab::Models => "Models",
             PickerConfigTab::Providers => "Providers",
         };
-        top_spans.push(Span::styled(format!(" · [CONFIG:{tab_label}]"), Style::default().fg(to_ratatui_color(p.alert_amber)).add_modifier(Modifier::BOLD)));
-    }
-    frame.render_widget(Paragraph::new(Line::from(top_spans)).style(th.modal_style()), chunks[0]);
-
-    let q_txt = if app.picker.query.is_empty() { "Filter models…".to_string() } else { app.picker.query.clone() };
-    if search_h == 3 {
-        let sb_inner = render_rounded_modal_frame(frame, chunks[1], "", th, app.picker.search_mode);
-        frame.render_widget(Paragraph::new(Line::from(vec![Span::styled("⌕ ", th.active_bar_style()), Span::raw(q_txt)])).style(th.modal_style()), sb_inner);
-        if app.picker.search_mode || !app.picker.query.is_empty() {
-            let cx = sb_inner.x + 2 + (app.picker.query.width() as u16).min(sb_inner.width.saturating_sub(3));
-            frame.set_cursor_position((cx, sb_inner.y));
-        }
+        format!("Model & Reasoning Effort · CONFIG:{tab_label}")
     } else {
-        frame.render_widget(Paragraph::new(Line::from(vec![Span::styled("⌕ ", th.active_bar_style()), Span::raw(q_txt)])).style(th.modal_style()), chunks[1]);
-        if app.picker.search_mode || !app.picker.query.is_empty() {
-            let cx = chunks[1].x + 2 + (app.picker.query.width() as u16).min(chunks[1].width.saturating_sub(3));
-            frame.set_cursor_position((cx, chunks[1].y));
-        }
-    }
+        "Model & Reasoning Effort".to_string()
+    };
+    let count_str = format!("{filtered_count}/{total_count}");
+    let avail_title_w = (chunks[0].width as usize).saturating_sub(count_str.width() + 1);
+    let title_disp = truncate_chars(&title_base, avail_title_w);
+    let gap_w = (chunks[0].width as usize).saturating_sub(title_disp.width() + count_str.width());
+    let header_line = Line::from(vec![
+        Span::styled(title_disp, th.modal_heading_style()),
+        Span::raw(" ".repeat(gap_w)),
+        Span::styled(count_str, th.modal_muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(header_line).style(th.modal_style()), chunks[0]);
+
+    let search_line = if app.picker.search_mode {
+        Line::from(vec![
+            Span::styled("/ ", th.active_bar_style()),
+            Span::raw(app.picker.query.clone()),
+            Span::styled("_", th.active_bar_style()),
+        ])
+    } else if !app.picker.query.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", th.modal_muted_style()),
+            Span::raw(app.picker.query.clone()),
+            Span::styled("  (/ edit · Esc clear)", th.modal_muted_style()),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Search: press / to filter",
+            th.modal_muted_style(),
+        ))
+    };
+    frame.render_widget(Paragraph::new(search_line).style(th.modal_style()), chunks[1]);
     render_modal_divider(frame, modal, chunks[2].y, th);
 
+    let inner_w = chunks[3].width as usize;
+    let compact_pills = inner_w < 74;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut sel_line_idx = 0usize;
+    let mut scroll_top_idx = 0usize;
+
     if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
         let provs = app.visible_providers();
         let sel = app.picker.provider_cursor_idx.min(provs.len().saturating_sub(1));
         sel_line_idx = sel;
-        for (i, (family, count, hidden)) in provs.iter().enumerate() {
+        scroll_top_idx = sel;
+        for (i, (slug, count, hidden)) in provs.iter().enumerate() {
             let st = if i == sel { th.selected_style() } else { th.modal_style() };
-            let bar = if i == sel { Span::styled("▎", th.active_bar_style()) } else { Span::raw(" ") };
-            let tag = if *hidden || app.is_provider_hidden(family) { " [hidden]" } else { "" };
-            lines.push(Line::from(vec![bar, Span::raw(format!(" {family:<18} ({count})")), Span::styled(tag, Style::default().fg(to_ratatui_color(p.alert_amber)))]).style(st));
+            let prefix = if i == sel {
+                Span::styled("› ", th.active_bar_style())
+            } else {
+                Span::raw("  ")
+            };
+            let tag = if *hidden || app.is_provider_hidden(slug) {
+                " [hidden]"
+            } else {
+                ""
+            };
+            lines.push(
+                Line::from(vec![
+                    prefix,
+                    Span::raw(format!("{slug} ({count})")),
+                    Span::styled(
+                        tag,
+                        Style::default().fg(to_ratatui_color(p.alert_amber)),
+                    ),
+                ])
+                .style(st),
+            );
         }
     } else {
-        let rows = app.visible_models();
         let sel_idx = app.picker.selected_idx.min(rows.len().saturating_sub(1));
-        let mut vis_set = std::collections::BTreeSet::new();
-        if let Some(anchor) = app.visual_select.anchor_key() {
-            let keys: Vec<String> = rows
-                .iter()
-                .map(|rw| match rw {
-                    PickerRow::Model { model, .. } => model.canonical_key(),
-                    _ => String::new(),
-                })
-                .collect();
-            if let Some(a_idx) = keys.iter().position(|k| !k.is_empty() && k == anchor) {
-                let (lo, hi) = if a_idx <= sel_idx { (a_idx, sel_idx) } else { (sel_idx, a_idx) };
-                for (k, key) in keys.iter().enumerate().take(hi + 1).skip(lo) {
-                    if !key.is_empty() {
-                        vis_set.insert(k);
-                    }
-                }
-            }
+        let active_model_id = app
+            .active_summary()
+            .map(|s| s.model_id.as_str())
+            .unwrap_or("");
+        let active_provider_slug = app
+            .active_summary()
+            .map(|s| s.effective_provider_slug())
+            .unwrap_or("");
+
+        let mut provider_totals: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for m in &app.models {
+            *provider_totals
+                .entry(m.provider_slug().to_string())
+                .or_insert(0) += 1;
         }
+        let mut provider_shown: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for r in &rows {
+            let PickerRow::Model { model, .. } = r;
+            *provider_shown
+                .entry(model.provider_slug().to_string())
+                .or_insert(0) += 1;
+        }
+
         let mut last_section = String::new();
+        let mut last_header_line: Option<usize> = None;
+        let mut is_first_under_header = false;
         for (idx, row) in rows.iter().enumerate() {
-            let selected = idx == sel_idx || vis_set.contains(&idx);
+            let selected = idx == sel_idx;
             let st = if selected { th.selected_style() } else { th.modal_style() };
             match row {
                 PickerRow::Model { model, section, pinned } => {
                     if *section != last_section {
                         last_section = section.clone();
-                        lines.push(Line::from(Span::styled(section.clone(), th.repo_header_style())));
+                        let slug = model.provider_slug();
+                        let shown = provider_shown.get(slug).copied().unwrap_or(0);
+                        let total = provider_totals.get(slug).copied().unwrap_or(shown);
+                        let header_text = if app.picker_config_mode {
+                            format!("{slug} ({shown}/{total})")
+                        } else {
+                            format!("{slug} ({shown})")
+                        };
+                        last_header_line = Some(lines.len());
+                        is_first_under_header = true;
+                        lines.push(Line::from(Span::styled(header_text, th.repo_header_style())));
                     }
                     if selected {
                         sel_line_idx = lines.len();
+                        scroll_top_idx = if is_first_under_header {
+                            last_header_line.unwrap_or(sel_line_idx)
+                        } else {
+                            sel_line_idx
+                        };
                     }
-                    let pin_mark = if *pinned { "★ " } else { "  " };
+                    is_first_under_header = false;
+
+                    let is_active = model.id == active_model_id
+                        && (active_provider_slug.is_empty()
+                            || model.provider_slug().eq_ignore_ascii_case(active_provider_slug));
+                    let prefix_span = if selected {
+                        Span::styled("› ", th.active_bar_style())
+                    } else if is_active {
+                        Span::styled("▌ ", th.active_bar_style())
+                    } else if *pinned {
+                        Span::styled("● ", th.active_bar_style())
+                    } else {
+                        Span::raw("  ")
+                    };
+
                     let is_hidden = if app.picker_config_mode {
                         app.is_model_effectively_hidden(model)
                     } else {
-                        app.is_model_hidden(&model.id)
+                        app.is_model_hidden(&model.canonical_key())
                     };
                     let hidden_tag = if is_hidden { " [hidden]" } else { "" };
-                    let clamped = app.preview_clamped_effort(model);
-                    let quota_spans = if let Some(ref gk) = model.quota_group_key
-                        && let Some((pct, reset_ms)) = primary_remaining_pct(&app.quota, gk)
-                    {
-                        let bar = render_quota_bar_10(pct);
-                        let sev = quota_severity(pct);
-                        let rst = format_quota_reset(reset_ms, pct, now_ms, true);
-                        vec![
-                            Span::styled(format!(" {bar} {pct:>3}%"), Style::default().fg(th.quota_color(sev))),
-                            Span::styled(if rst.is_empty() { String::new() } else { format!(" {rst}") }, th.modal_muted_style()),
-                        ]
+                    let effort_opt = app.preview_effort_opt(model);
+
+                    let right_spans: Vec<Span<'static>> = if let Some(eff) = effort_opt {
+                        if selected {
+                            let padded_w: usize = model
+                                .supported_efforts
+                                .iter()
+                                .enumerate()
+                                .map(|(ei, e)| {
+                                    (if ei > 0 { 1 } else { 0 })
+                                        + e.pill_label(compact_pills).width()
+                                        + 2
+                                })
+                                .sum();
+                            let use_padded = model.supported_efforts.len() <= 4
+                                || inner_w.saturating_sub(2 + hidden_tag.width() + padded_w + 2)
+                                    >= 16;
+                            let mut spans = Vec::new();
+                            for (ei, e) in model.supported_efforts.iter().enumerate() {
+                                if ei > 0 {
+                                    spans.push(Span::raw(" "));
+                                }
+                                let lbl = e.pill_label(compact_pills);
+                                let chip = if use_padded {
+                                    format!(" {lbl} ")
+                                } else {
+                                    lbl.to_string()
+                                };
+                                if *e == eff {
+                                    spans.push(Span::styled(
+                                        chip,
+                                        th.active_bar_style()
+                                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                    ));
+                                } else {
+                                    spans.push(Span::styled(chip, th.modal_muted_style()));
+                                }
+                            }
+                            spans
+                        } else {
+                            vec![Span::styled(
+                                format!("[{}]", eff.as_str()),
+                                th.modal_muted_style(),
+                            )]
+                        }
                     } else {
-                        vec![Span::styled(" [--]", th.modal_muted_style())]
+                        vec![Span::styled("—", th.modal_muted_style())]
                     };
+                    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+                    let label_budget = inner_w
+                        .saturating_sub(2 + hidden_tag.width() + right_w + 2);
+                    let model_label = truncate_chars(&clean_model_name(model), label_budget);
+                    let used_w = 2 + model_label.width() + hidden_tag.width() + right_w;
+                    let pad_w = inner_w.saturating_sub(used_w);
+
                     let mut line_spans = vec![
-                        if selected { Span::styled("▎", th.active_bar_style()) } else { Span::raw(" ") },
-                        Span::raw(format!("{pin_mark}{:<22}", model.name)),
-                        Span::styled(hidden_tag.to_string(), Style::default().fg(to_ratatui_color(p.alert_amber))),
-                        Span::styled(format!(" ({})", clamped.as_str()), th.modal_muted_style()),
+                        prefix_span,
+                        Span::raw(model_label),
+                        Span::styled(
+                            hidden_tag.to_string(),
+                            Style::default().fg(to_ratatui_color(p.alert_amber)),
+                        ),
+                        Span::raw(" ".repeat(pad_w)),
                     ];
-                    line_spans.extend(quota_spans);
+                    line_spans.extend(right_spans);
                     lines.push(Line::from(line_spans).style(st));
-                }
-                PickerRow::LeavingSoonToggle { count, expanded } => {
-                    if selected {
-                        sel_line_idx = lines.len();
-                    }
-                    let arrow = if *expanded { "▾" } else { "▸" };
-                    lines.push(Line::from(Span::styled(format!(" {arrow} Leaving soon ({count}) (^L)"), th.modal_muted_style())).style(st));
                 }
             }
         }
     }
+
     if lines.is_empty() {
         let diag = if app.models.is_empty() {
             "  No models loaded from hub."
@@ -2479,17 +2678,57 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
         };
         lines.push(Line::from(Span::styled(diag, th.modal_muted_style())));
     }
-    let (_, visible_slice) = slice_visible_window(&lines, sel_line_idx, chunks[3].height as usize);
-    frame.render_widget(Paragraph::new(visible_slice.to_vec()).style(th.modal_style()), chunks[3]);
 
-    let footer = if app.picker_config_mode {
+    let visible_slice = picker_model_scroll_slice(
+        &lines,
+        sel_line_idx,
+        scroll_top_idx,
+        chunks[3].height as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(visible_slice.to_vec()).style(th.modal_style()),
+        chunks[3],
+    );
+
+    render_modal_divider(frame, modal, chunks[4].y, th);
+
+    let footer_raw = if app.picker_config_mode {
         "CONFIG: Tab/h/l models/providers · Space hide/show · J/K move · R reset · Enter done"
-    } else if is_working {
-        "Working: Enter queue next · Shift+Enter interrupt · ←/→ effort · c config · f pin"
     } else {
-        "Enter apply · ←/→ effort · f pin · l lock · c config · ^M mode · ^L leaving soon"
+        "j/k nav  J/K order  h/l effort  / find  c cfg  Enter  q"
     };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(footer, th.modal_muted_style()))).style(th.modal_style()), chunks[4]);
+    let footer = truncate_chars(footer_raw, chunks[5].width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(footer, th.modal_muted_style())))
+            .style(th.modal_style()),
+        chunks[5],
+    );
+
+    if let Some(u_rect) = usage_rect {
+        let gemini_line = quota_hud_line(app, "gemini", "Gemini", now_ms);
+        let claude_line = quota_hud_line(app, "claude", "Claude", now_ms);
+        if u_rect.height >= 5 {
+            let u_inner = render_rounded_modal_frame(frame, u_rect, "Usage", th, false);
+            let clock = format_hhmm(now_ms);
+            let status_line = Line::from(vec![
+                Span::styled("Status ", th.modal_muted_style()),
+                Span::styled(
+                    format!("{} session(s) · {clock}", app.sessions.len()),
+                    th.modal_muted_style(),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(vec![gemini_line, claude_line, status_line]).style(th.modal_style()),
+                u_inner,
+            );
+        } else if u_rect.height >= 2 {
+            frame.render_widget(ratatui::widgets::Clear, u_rect);
+            frame.render_widget(
+                Paragraph::new(vec![gemini_line, claude_line]).style(th.modal_style()),
+                u_rect,
+            );
+        }
+    }
 }
 
 fn render_inbox_overlay(frame: &mut Frame, area: Rect, app: &App) {

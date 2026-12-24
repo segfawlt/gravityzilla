@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_core::pi_config::GeminiWebConfig;
 use agy_core::types::{
-    AttachmentPayload, ChatMessage, EffortLevel, GeminiWebStatus, MessageRole, ModelEntry,
-    ProviderKind, SessionPhase, SubagentStatus, ToastSeverity, WebChatImportEntry,
+    AttachmentPayload, ChatMessage, GeminiWebStatus, MessageRole, ModelEntry,
+    ProviderKind, ProviderSourceKind, SessionPhase, SubagentStatus, ToastSeverity,
+    WebChatImportEntry,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -269,12 +270,18 @@ async fn read_body_bytes(
 
 fn friendly_tasks_name(id: &str) -> String {
     let stem = id.strip_suffix(":tasks").unwrap_or(id);
+    match stem.to_ascii_lowercase().as_str() {
+        "carbon" => return "Gemini 4 Carbon (Tasks)".to_string(),
+        "neon" => return "Gemini 4 Neon (Tasks)".to_string(),
+        "helium" => return "Gemini Helium (Tasks)".to_string(),
+        _ => {}
+    }
     let mut ch = stem.chars();
     let cap = match ch.next() {
         Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
         None => stem.to_string(),
     };
-    format!("Gemini {cap} (Web Tasks)")
+    format!("Gemini {cap} (Tasks)")
 }
 
 fn tasks_model_entry(id: String, name: Option<String>) -> ModelEntry {
@@ -285,25 +292,22 @@ fn tasks_model_entry(id: String, name: Option<String>) -> ModelEntry {
     ModelEntry {
         id,
         name,
-        family: "Gemini Web".into(),
-        supported_efforts: vec![EffortLevel::Medium, EffortLevel::High],
+        family: "gemini-web".into(),
+        supported_efforts: Vec::new(),
         quota_group_key: Some("gemini".into()),
         leaving_soon: false,
         provider: ProviderKind::GeminiWebTasks,
+        provider_slug: Some("gemini-web".into()),
+        provider_source: ProviderSourceKind::Extension,
+        default_effort: None,
     }
 }
 
 pub fn fallback_tasks_models() -> Vec<ModelEntry> {
     vec![
-        tasks_model_entry(
-            "carbon:tasks".into(),
-            Some("Gemini Carbon (Web Tasks)".into()),
-        ),
-        tasks_model_entry("neon:tasks".into(), Some("Gemini Neon (Web Tasks)".into())),
-        tasks_model_entry(
-            "helium:tasks".into(),
-            Some("Gemini Helium (Web Tasks)".into()),
-        ),
+        tasks_model_entry("carbon:tasks".into(), Some("Gemini 4 Carbon (Tasks)".into())),
+        tasks_model_entry("neon:tasks".into(), Some("Gemini 4 Neon (Tasks)".into())),
+        tasks_model_entry("helium:tasks".into(), Some("Gemini Helium (Tasks)".into())),
     ]
 }
 

@@ -300,8 +300,9 @@ mod tests {
             .draw(|f| render::render(f, &app, 1_000_000))
             .unwrap();
         let picker_screen = buffer_to_string(&wide_term);
-        assert!(picker_screen.contains("ACTIVE · Gemini"));
-        assert!(picker_screen.contains("[█░░░░░░░░░]  18%"));
+        assert!(picker_screen.contains("Model & Reasoning Effort"));
+        assert!(picker_screen.contains("Usage"));
+        assert!(picker_screen.contains("18%"));
     }
 
     #[test]
@@ -587,6 +588,7 @@ mod tests {
             web_chats: Vec::new(),
             available_commands: Vec::new(),
             config: agy_core::pi_config::PiAgyConfig::default(),
+            saved_model_efforts: Default::default(),
         });
         app.apply_session_detail(SessionDetail {
             summary: s1,
@@ -644,16 +646,17 @@ mod tests {
         app.open_model_picker();
         terminal.draw(|f| render::render(f, &app, 230)).unwrap();
         let picker_screen = render_to_string(&terminal);
-        assert!(picker_screen.contains("╭─ Model Picker"));
+        assert!(picker_screen.contains("Model & Reasoning Effort"));
+        assert!(picker_screen.contains("Search: press / to filter"));
+        assert!(picker_screen.contains('╭'));
         assert!(picker_screen.contains('├'));
         assert!(picker_screen.contains('┤'));
         assert!(picker_screen.contains('╰'));
         assert!(picker_screen.contains('╯'));
-        assert!(picker_screen.contains('⌕'));
 
         let mut small_term = Terminal::new(TestBackend::new(90, 12)).unwrap();
         small_term.draw(|f| render::render(f, &app, 240)).unwrap();
-        assert!(render_to_string(&small_term).contains('⌕'));
+        assert!(render_to_string(&small_term).contains("Search: press / to filter"));
 
         app.handle_key(key_ev(KeyCode::Esc, KeyModifiers::NONE), 250);
         let mut short_term = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -697,6 +700,7 @@ mod tests {
             web_chats: Vec::new(),
             available_commands: Vec::new(),
             config: agy_core::pi_config::PiAgyConfig::default(),
+            saved_model_efforts: Default::default(),
         });
         app.apply_session_detail(SessionDetail {
             summary: s1,
@@ -861,6 +865,7 @@ mod tests {
             web_chats: Vec::new(),
             available_commands: Vec::new(),
             config: agy_core::pi_config::PiAgyConfig::default(),
+            saved_model_efforts: Default::default(),
         });
         app.apply_session_detail(SessionDetail {
             summary: s_active,
@@ -988,6 +993,7 @@ mod tests {
             web_chats: Vec::new(),
             available_commands: Vec::new(),
             config: agy_core::pi_config::PiAgyConfig::default(),
+            saved_model_efforts: Default::default(),
         });
         app.apply_session_detail(SessionDetail {
             summary: s1,
@@ -1027,5 +1033,169 @@ mod tests {
         assert_eq!(buf[(fr_rule.x, 1)].symbol(), "│");
         assert_eq!(buf[(fr.x, 1)].symbol(), "─");
         assert_eq!(buf[(fr.x + fr.width - 1, 1)].symbol(), "─");
+    }
+
+    #[test]
+    fn rf5_model_picker_pi_parity_and_3_tier_below_picker_usage_across_viewports() {
+        use agy_core::types::{ProviderKind, ProviderSourceKind};
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        let mut s1 = sample_session("s1", 1, "Main", SessionPhase::Idle, None);
+        s1.model_id = "gemini-helium".into();
+        s1.provider_slug = Some("antigravity".into());
+        s1.desired_effort = EffortLevel::High;
+        s1.effective_effort = EffortLevel::High;
+        app.sessions.push(s1);
+        app.active_session_id = Some("s1".into());
+        app.quota = sample_quota();
+        app.models = vec![
+            ModelEntry {
+                id: "gemini-helium".into(),
+                name: "Gemini Helium".into(),
+                family: "Gemini".into(),
+                supported_efforts: vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Xhigh,
+                ],
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "gemini-pro-orchestrator-neon".into(),
+                name: "Orchestrator (Neon)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "gemini-pro-orchestrator".into(),
+                name: "Orchestrator (Carbon)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "gemini-4-carbon".into(),
+                name: "Gemini 4 Carbon (Tasks)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: None,
+                leaving_soon: false,
+                provider: ProviderKind::GeminiWebTasks,
+                provider_slug: Some("gemini-web".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon (Tasks)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: None,
+                leaving_soon: false,
+                provider: ProviderKind::GeminiWebTasks,
+                provider_slug: Some("gemini-web".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "gemini-helium".into(),
+                name: "Gemini Helium (Tasks)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: None,
+                leaving_soon: false,
+                provider: ProviderKind::GeminiWebTasks,
+                provider_slug: Some("gemini-web".into()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+            ModelEntry {
+                id: "deepseek-v4.1-flash-1214-free".into(),
+                name: "DeepSeek V4.1 Flash 1214 Free".into(),
+                family: "opencode-free".into(),
+                supported_efforts: vec![
+                    EffortLevel::Minimal,
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                ],
+                quota_group_key: None,
+                leaving_soon: false,
+                provider: ProviderKind::External,
+                provider_slug: Some("opencode-free".into()),
+                provider_source: ProviderSourceKind::ModelsJson,
+                default_effort: Some(EffortLevel::Minimal),
+            },
+        ];
+        app.picker
+            .model_efforts
+            .insert("antigravity/gemini-helium".into(), EffortLevel::High);
+        app.picker.model_efforts.insert(
+            "opencode-free/deepseek-v4.1-flash-1214-free".into(),
+            EffortLevel::Minimal,
+        );
+        app.open_model_picker();
+
+        let render_at = |w: u16, h: u16| -> String {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+            buffer_to_string(&t)
+        };
+
+        let s_120x36 = render_at(120, 36);
+        assert!(s_120x36.contains("Model & Reasoning Effort"));
+        assert!(s_120x36.contains("7/7"));
+        assert!(s_120x36.contains("Search: press / to filter"));
+        assert!(s_120x36.contains("antigravity (3)"));
+        assert!(s_120x36.contains("gemini-web (3)"));
+        assert!(s_120x36.contains("opencode-free (1)"));
+        assert!(s_120x36.contains("low"));
+        assert!(s_120x36.contains("med"));
+        assert!(!s_120x36.contains("medium"));
+        assert!(s_120x36.contains("high"));
+        assert!(s_120x36.contains("xhigh"));
+        assert!(s_120x36.contains("—"));
+        assert!(s_120x36.contains("[minimal]"));
+        assert!(s_120x36.contains("j/k nav  J/K order  h/l effort  / find  c cfg  Enter  q"));
+        assert!(s_120x36.contains("Usage"));
+        assert!(s_120x36.contains("18%"));
+        assert!(
+            !s_120x36
+                .lines()
+                .filter(|l| l.contains("Orchestrator") || l.contains("DeepSeek"))
+                .any(|l| l.contains("18%") || l.contains("100%")),
+            "per-row quota text leaked into picker rows"
+        );
+
+        let s_80x24 = render_at(80, 24);
+        assert!(s_80x24.contains("Usage"));
+        assert!(s_80x24.contains("18%"));
+
+        let s_80x18 = render_at(80, 18);
+        assert!(!s_80x18.contains("╭Usage") && !s_80x18.contains("╭─ Usage"));
+        assert!(s_80x18.contains("18%"));
+
+        let s_50x24 = render_at(50, 24);
+        assert!(s_50x24.contains('…'));
+
+        let s_90x12 = render_at(90, 12);
+        assert!(!s_90x12.contains("Usage"));
+        assert!(!s_90x12.contains("18%"));
     }
 }

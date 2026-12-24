@@ -1,4 +1,5 @@
-use crate::types::PermissionMode;
+use crate::picker_state::clean_antigravity_model_name;
+use crate::types::{EffortLevel, ModelEntry, PermissionMode, ProviderKind, ProviderSourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -201,6 +202,12 @@ fn normalize_dedup_list(items: Vec<String>) -> Vec<String> {
     out
 }
 
+fn normalize_sorted_dedup_list(items: Vec<String>) -> Vec<String> {
+    let mut out = normalize_dedup_list(items);
+    out.sort();
+    out
+}
+
 impl PiAgyConfig {
     pub fn normalize(&mut self) {
         self.auto_compact.threshold_tokens = self
@@ -209,13 +216,13 @@ impl PiAgyConfig {
             .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
         self.gemini_web.timeout_ms = self.gemini_web.timeout_ms.max(GEMINI_WEB_MIN_TIMEOUT_MS);
         self.model_effort.hidden_providers =
-            normalize_dedup_list(std::mem::take(&mut self.model_effort.hidden_providers));
+            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.hidden_providers));
         self.model_effort.hidden_models =
-            normalize_dedup_list(std::mem::take(&mut self.model_effort.hidden_models));
+            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.hidden_models));
         self.model_effort.shown_models =
-            normalize_dedup_list(std::mem::take(&mut self.model_effort.shown_models));
+            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.shown_models));
         if let Some(enabled) = self.model_effort.enabled_providers.take() {
-            self.model_effort.enabled_providers = Some(normalize_dedup_list(enabled));
+            self.model_effort.enabled_providers = Some(normalize_sorted_dedup_list(enabled));
         }
         if let Some(order) = self.model_effort.model_order.take() {
             let deduped = normalize_dedup_list(order);
@@ -384,6 +391,285 @@ pub fn try_load_pi_agy_config_from_path(path: &Path) -> Result<PiAgyConfig, Stri
     serde_json::from_str::<PiAgyConfig>(&raw)
         .map(PiAgyConfig::normalized)
         .map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+pub fn resolve_pi_agent_dir() -> PathBuf {
+    if let Some(dir) = non_empty_env_path("PI_CODING_AGENT_DIR") {
+        return dir;
+    }
+    let home = non_empty_env_path("HOME").unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join(".pi/agent")
+}
+
+pub fn load_pi_agy_config_strict(path: &Path) -> Result<Option<PiAgyConfig>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    if !val.is_object() {
+        return Err(format!("parse {}: expected JSON object", path.display()));
+    }
+    serde_json::from_value::<PiAgyConfig>(val)
+        .map(|cfg| Some(cfg.normalized()))
+        .map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+fn classify_family_and_quota(id: &str, name: &str) -> (String, Option<String>) {
+    let lower = format!("{id} {name}").to_ascii_lowercase();
+    if lower.contains("claude") {
+        ("Claude".into(), Some("claude".into()))
+    } else if lower.contains("gpt") || lower.contains("3p") || lower.contains("third") {
+        ("OpenAI".into(), Some("claude".into()))
+    } else {
+        ("Gemini".into(), Some("gemini".into()))
+    }
+}
+
+pub fn load_antigravity_catalog_strict(path: &Path) -> Result<Option<Vec<ModelEntry>>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!("parse {}: expected JSON object", path.display()));
+    };
+    let Some(raw_models) = obj.get("models").and_then(serde_json::Value::as_array) else {
+        return Err(format!("parse {}: missing models array", path.display()));
+    };
+    if obj
+        .get("modes")
+        .is_some_and(|v| !v.is_array() && !v.is_null())
+    {
+        return Err(format!("parse {}: invalid modes field", path.display()));
+    }
+    let mut out = Vec::with_capacity(raw_models.len());
+    for item in raw_models {
+        let Some(id) = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!("parse {}: invalid model id", path.display()));
+        };
+        let raw_name = match item.get("name") {
+            None | Some(serde_json::Value::Null) => id,
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => s,
+                Some(_) => id,
+                None => return Err(format!("parse {}: invalid model name", path.display())),
+            },
+        };
+        let raw_efforts: &[serde_json::Value] = match item.get("efforts") {
+            None | Some(serde_json::Value::Null) => &[],
+            Some(v) => match v.as_array() {
+                Some(arr) => arr.as_slice(),
+                None => return Err(format!("parse {}: invalid model efforts", path.display())),
+            },
+        };
+        let mut supported_efforts = Vec::new();
+        for eff in raw_efforts {
+            let Some(eff_str) = eff.as_str() else {
+                return Err(format!("parse {}: non-string effort", path.display()));
+            };
+            if let Some(level) = EffortLevel::parse_lossy(eff_str)
+                && !supported_efforts.contains(&level)
+            {
+                supported_efforts.push(level);
+            }
+        }
+        let name = clean_antigravity_model_name(id, raw_name);
+        let (family, quota_group_key) = classify_family_and_quota(id, &name);
+        out.push(ModelEntry {
+            id: id.to_string(),
+            name,
+            family,
+            supported_efforts,
+            quota_group_key,
+            leaving_soon: item
+                .get("leavingSoon")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".to_string()),
+            provider_source: ProviderSourceKind::Extension,
+            default_effort: None,
+        });
+    }
+    Ok(Some(out))
+}
+
+fn parse_models_json_efforts(item: &serde_json::Value) -> (Vec<EffortLevel>, Option<EffortLevel>) {
+    let default_effort = item
+        .get("defaultEffort")
+        .or_else(|| {
+            item.get("thinking")
+                .and_then(|t| t.get("defaultEffort"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .and_then(EffortLevel::parse_lossy);
+
+    if let Some(map) = item
+        .get("thinkingLevelMap")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut supported = Vec::new();
+        for level in EffortLevel::ALL {
+            if map
+                .get(level.as_str())
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                supported.push(level);
+            }
+        }
+        return (supported, default_effort);
+    }
+
+    if let Some(eff_arr) = item
+        .get("thinking")
+        .and_then(|t| t.get("efforts"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut supported = Vec::new();
+        for e in eff_arr {
+            if let Some(level) = e.as_str().and_then(EffortLevel::parse_lossy)
+                && !supported.contains(&level)
+            {
+                supported.push(level);
+            }
+        }
+        return (supported, default_effort);
+    }
+
+    let enabled = item
+        .get("reasoning")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || item
+            .get("thinking")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        || item
+            .get("thinking")
+            .and_then(|t| t.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let supported = if enabled {
+        EffortLevel::ALL.to_vec()
+    } else {
+        Vec::new()
+    };
+    (supported, default_effort)
+}
+
+pub fn load_models_json_strict(path: &Path) -> Result<Option<Vec<ModelEntry>>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    let Some(providers) = val.get("providers").and_then(serde_json::Value::as_object) else {
+        return Err(format!("parse {}: missing providers object", path.display()));
+    };
+    let mut out = Vec::new();
+    for (prov_slug, prov_val) in providers {
+        let slug = prov_slug.trim();
+        if slug.is_empty() || !prov_val.is_object() {
+            continue;
+        }
+        let Some(models_val) = prov_val.get("models") else {
+            continue;
+        };
+        let mut push_item = |fallback_id: Option<&str>, item: &serde_json::Value| {
+            let Some(id) = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_id.map(str::trim).filter(|s| !s.is_empty()))
+            else {
+                return;
+            };
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let (supported_efforts, default_effort) = parse_models_json_efforts(item);
+            let (provider, provider_source) = match slug {
+                "antigravity" => (ProviderKind::AntigravityAcp, ProviderSourceKind::ModelsJson),
+                "gemini-web" => (ProviderKind::GeminiWebTasks, ProviderSourceKind::ModelsJson),
+                _ => (ProviderKind::External, ProviderSourceKind::ModelsJson),
+            };
+            out.push(ModelEntry {
+                id: id.to_string(),
+                name,
+                family: slug.to_string(),
+                supported_efforts,
+                quota_group_key: None,
+                leaving_soon: false,
+                provider,
+                provider_slug: Some(slug.to_string()),
+                provider_source,
+                default_effort,
+            });
+        };
+        if let Some(arr) = models_val.as_array() {
+            for item in arr {
+                if item.is_object() {
+                    push_item(None, item);
+                }
+            }
+        } else if let Some(map) = models_val.as_object() {
+            for (k, item) in map {
+                if item.is_object() {
+                    push_item(Some(k), item);
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+pub fn load_saved_model_efforts_strict(
+    path: &Path,
+) -> Result<Option<BTreeMap<String, EffortLevel>>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    if !val.is_object() {
+        return Err(format!("parse {}: expected JSON object", path.display()));
+    }
+    let mut out = BTreeMap::new();
+    let map = val
+        .get("modelThinkingLevels")
+        .or_else(|| val.get("thinkingLevels"))
+        .and_then(serde_json::Value::as_object);
+    if let Some(entries) = map {
+        for (key, level_val) in entries {
+            if let Some(level) = level_val
+                .as_str()
+                .and_then(EffortLevel::parse_lossy)
+            {
+                out.insert(key.clone(), level);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 pub fn load_pi_agy_config_from_path(path: &Path) -> PiAgyConfig {
@@ -593,7 +879,7 @@ mod tests {
         let loaded = try_load_pi_agy_config_from_path(&path).unwrap();
         assert_eq!(
             loaded.model_effort.enabled_providers,
-            Some(vec!["gemini-web".to_string(), "antigravity".to_string()])
+            Some(vec!["antigravity".to_string(), "gemini-web".to_string()])
         );
         assert_eq!(loaded.model_effort.hidden_providers, vec!["foo"]);
         assert_eq!(loaded.model_effort.hidden_models, vec!["a/b"]);
@@ -650,6 +936,81 @@ mod tests {
         fs::write(&path, second_bad).unwrap();
         save_pi_agy_config_to_path(&path, &PiAgyConfig::default()).unwrap();
         assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), first_bad);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_pi_loaders_parse_variants_and_reject_corrupt() {
+        let dir = std::env::temp_dir().join(format!("agy_pi_strict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat = dir.join("catalog.json");
+        assert!(load_antigravity_catalog_strict(&cat).unwrap().is_none());
+        fs::write(
+            &cat,
+            r#"{"models":[{"id":"gemini-4-hydrogen","name":"Hydrogen","efforts":["minimal","high","xhigh"]},{"id":"gemini-pro-orchestrator-neon","name":"Neon","efforts":[]}],"modes":[]}"#,
+        )
+        .unwrap();
+        let parsed_cat = load_antigravity_catalog_strict(&cat).unwrap().unwrap();
+        assert_eq!(parsed_cat.len(), 2);
+        assert_eq!(parsed_cat[0].name, "Gemini 4 Hydrogen");
+        assert_eq!(
+            parsed_cat[0].supported_efforts,
+            vec![EffortLevel::Minimal, EffortLevel::High, EffortLevel::Xhigh]
+        );
+        assert_eq!(parsed_cat[1].name, "Orchestrator (Neon)");
+        assert!(parsed_cat[1].supported_efforts.is_empty());
+        fs::write(&cat, r#"{"models":[{"id":"gemini-4-neon"}]}"#).unwrap();
+        let minimal_cat = load_antigravity_catalog_strict(&cat).unwrap().unwrap();
+        assert_eq!(minimal_cat.len(), 1);
+        assert_eq!(minimal_cat[0].name, "Gemini 4 Neon");
+        assert!(minimal_cat[0].supported_efforts.is_empty());
+        fs::write(&cat, r#"{"models":"bad"}"#).unwrap();
+        assert!(load_antigravity_catalog_strict(&cat).is_err());
+        fs::write(&cat, r#"{"models":[{"id":123}]}"#).unwrap();
+        assert!(load_antigravity_catalog_strict(&cat).is_err());
+        fs::write(&cat, r#"{"models":[],"modes":"bad"}"#).unwrap();
+        assert!(load_antigravity_catalog_strict(&cat).is_err());
+
+        let models_path = dir.join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers":{
+                "opencode-free":{"apiKey":"secret-do-not-store","models":[{"id":"deepseek-v4.1-flash-1214-free","name":"DeepSeek Flash","thinkingLevelMap":{"low":"low","high":"high","max":null},"defaultEffort":"high"}]},
+                "map-prov":{"models":{"m-obj":{"reasoning":true,"thinking":{"efforts":["minimal","med"]}},"m-plain":{"reasoning":false}}}
+            }}"#,
+        )
+        .unwrap();
+        let parsed_models = load_models_json_strict(&models_path).unwrap().unwrap();
+        assert_eq!(parsed_models.len(), 3);
+        let ds = parsed_models.iter().find(|m| m.id == "deepseek-v4.1-flash-1214-free").unwrap();
+        assert_eq!(ds.provider, ProviderKind::External);
+        assert_eq!(ds.provider_slug(), "opencode-free");
+        assert_eq!(ds.provider_source, ProviderSourceKind::ModelsJson);
+        assert_eq!(ds.supported_efforts, vec![EffortLevel::Low, EffortLevel::High]);
+        assert_eq!(ds.default_effort, Some(EffortLevel::High));
+        assert!(!format!("{ds:?}").contains("secret-do-not-store"));
+        let m_obj = parsed_models.iter().find(|m| m.id == "m-obj").unwrap();
+        assert_eq!(m_obj.supported_efforts, vec![EffortLevel::Minimal, EffortLevel::Medium]);
+        let m_plain = parsed_models.iter().find(|m| m.id == "m-plain").unwrap();
+        assert!(m_plain.supported_efforts.is_empty());
+
+        let settings_path = dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            r#"{"modelThinkingLevels":{"antigravity/gemini-4-hydrogen":"xhigh","bad/key":"bogus"}}"#,
+        )
+        .unwrap();
+        let saved = load_saved_model_efforts_strict(&settings_path).unwrap().unwrap();
+        assert_eq!(saved.get("antigravity/gemini-4-hydrogen"), Some(&EffortLevel::Xhigh));
+        assert!(!saved.contains_key("bad/key"));
+
+        let cfg_path = dir.join("pi-agy.json");
+        assert!(load_pi_agy_config_strict(&cfg_path).unwrap().is_none());
+        fs::write(&cfg_path, "[]").unwrap();
+        assert!(load_pi_agy_config_strict(&cfg_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

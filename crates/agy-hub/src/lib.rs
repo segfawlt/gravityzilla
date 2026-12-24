@@ -25,7 +25,9 @@ use agy_core::types::DialogRequest;
 use agy_core::margin::{find_brain_dir, read_full_margin_and_tasks};
 use agy_core::pi_config::{
     AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, PiAgyConfig,
-    load_pi_agy_config_from_path, resolve_pi_agy_config_path, save_pi_agy_config_to_path,
+    load_antigravity_catalog_strict, load_models_json_strict, load_pi_agy_config_from_path,
+    load_pi_agy_config_strict, load_saved_model_efforts_strict, resolve_pi_agent_dir,
+    resolve_pi_agy_config_path, save_pi_agy_config_to_path,
 };
 use crate::acp_worker::{
     AcpPromptJob, AcpSessionInit, AcpWorkerEvent, AcpWorkerManager, AutoCompactGate,
@@ -35,7 +37,7 @@ use crate::gemini_web::{
     GeminiWebEngine, GwChatBinding, GwEvent, fallback_tasks_models,
     fetch_web_chat_messages, list_web_chats, load_chat_bindings, save_chat_bindings_0600,
 };
-use agy_core::picker_state::{SwitchDecision, evaluate_model_switch};
+use agy_core::picker_state::{SwitchDecision, evaluate_model_switch, group_models_by_provider};
 use agy_core::quota::{parse_agy_usage_json, primary_remaining_pct};
 use agy_core::security::{validate_worktree_slug, verify_tailscale_http_auth};
 use agy_core::switcher_state::should_auto_reap_on_switch_away;
@@ -176,19 +178,25 @@ fn load_pinned_models(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn load_catalog(path: &Path) -> Vec<ModelEntry> {
-    let parsed = fs::read_to_string(path)
+fn load_state_catalog(path: &Path) -> Vec<ModelEntry> {
+    fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<ModelEntry>>(&raw).ok())
-        .filter(|ms| !ms.is_empty());
-    match parsed {
-        Some(mut models) => {
-            models.retain(|m| m.provider != ProviderKind::GeminiWebTasks);
-            models.extend(fallback_tasks_models());
-            models
-        }
-        None => default_models(),
-    }
+        .map(|ms| {
+            ms.into_iter()
+                .filter(|m| m.provider == ProviderKind::AntigravityAcp)
+                .map(|mut m| {
+                    if m.provider_slug.is_none() {
+                        m.provider_slug = Some("antigravity".to_string());
+                    }
+                    if m.provider_source == agy_core::types::ProviderSourceKind::BuiltIn {
+                        m.provider_source = agy_core::types::ProviderSourceKind::Extension;
+                    }
+                    m
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn load_persisted_sessions(path: &Path) -> Option<PersistedSessionsFile> {
@@ -492,6 +500,8 @@ pub struct HubState {
     elicitation_waiters: BTreeMap<String, oneshot::Sender<ElicitationReplyRequest>>,
     config: PiAgyConfig,
     cfg_path: PathBuf,
+    agent_dir: PathBuf,
+    catalog_slices: CatalogSlices,
     state_dir: PathBuf,
     workspaces_path: PathBuf,
     available_commands: Vec<String>,
@@ -501,6 +511,50 @@ pub struct HubState {
     tx: broadcast::Sender<HubEnvelope>,
     inbox_path: PathBuf,
     idle_notify: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogSlices {
+    pub antigravity: Vec<ModelEntry>,
+    pub gemini_web: Vec<ModelEntry>,
+    pub custom_models_json: Vec<ModelEntry>,
+    pub saved_model_efforts: BTreeMap<String, EffortLevel>,
+    pub has_live_acp: bool,
+}
+
+impl CatalogSlices {
+    pub fn merge_sorted(&self, cfg: &agy_core::pi_config::ModelEffortConfig) -> Vec<ModelEntry> {
+        let mut combined: Vec<ModelEntry> = Vec::new();
+        let agy_src = if self.antigravity.is_empty() {
+            default_antigravity_models()
+        } else {
+            self.antigravity.clone()
+        };
+        let mut push_dedup = |m: ModelEntry| {
+            let key = m.canonical_key();
+            if !combined.iter().any(|existing| existing.canonical_key() == key) {
+                combined.push(m);
+            }
+        };
+        for m in agy_src {
+            push_dedup(m);
+        }
+        let gw_src = if self.gemini_web.is_empty() {
+            fallback_tasks_models()
+        } else {
+            self.gemini_web.clone()
+        };
+        for m in gw_src {
+            push_dedup(m);
+        }
+        for m in &self.custom_models_json {
+            push_dedup(m.clone());
+        }
+        group_models_by_provider(&combined, cfg, true)
+            .into_iter()
+            .flat_map(|g| g.models)
+            .collect()
+    }
 }
 
 fn resolve_cfg_path(paths: &AgyHubPaths) -> PathBuf {
@@ -513,50 +567,77 @@ fn resolve_cfg_path(paths: &AgyHubPaths) -> PathBuf {
     }
 }
 
-pub fn default_models() -> Vec<ModelEntry> {
-    let mut models = vec![
+fn resolve_hub_agent_dir(paths: &AgyHubPaths) -> PathBuf {
+    if cfg!(test) && paths.state_dir.starts_with(std::env::temp_dir()) {
+        paths.state_dir.clone()
+    } else {
+        resolve_pi_agent_dir()
+    }
+}
+
+pub fn default_antigravity_models() -> Vec<ModelEntry> {
+    vec![
         ModelEntry {
-            id: "orchestrator-carbon".into(),
-            name: "Orchestrator (Carbon)".into(),
+            id: "gemini-helium".into(),
+            name: "Gemini Helium".into(),
             family: "Gemini".into(),
-            supported_efforts: vec![EffortLevel::Medium, EffortLevel::High],
-            quota_group_key: Some("gemini".into()),
-            leaving_soon: false,
-            ..Default::default()
-        },
-        ModelEntry {
-            id: "gemini-2.5-pro".into(),
-            name: "Gemini 2.5 Pro".into(),
-            family: "Gemini".into(),
-            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
-            quota_group_key: Some("gemini".into()),
-            leaving_soon: false,
-            ..Default::default()
-        },
-        ModelEntry {
-            id: "claude-opus-4.6".into(),
-            name: "Claude Opus 4.6".into(),
-            family: "Claude".into(),
-            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
-            quota_group_key: Some("claude".into()),
-            leaving_soon: false,
-            ..Default::default()
-        },
-        ModelEntry {
-            id: "claude-sonnet-4".into(),
-            name: "Claude Sonnet 4".into(),
-            family: "Claude".into(),
             supported_efforts: vec![
-                EffortLevel::Off,
                 EffortLevel::Low,
                 EffortLevel::Medium,
                 EffortLevel::High,
+                EffortLevel::Xhigh,
             ],
-            quota_group_key: Some("claude".into()),
+            quota_group_key: Some("gemini".into()),
             leaving_soon: false,
-            ..Default::default()
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_core::types::ProviderSourceKind::Extension,
+            default_effort: None,
         },
-    ];
+        ModelEntry {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator (Neon)".into(),
+            family: "Gemini".into(),
+            supported_efforts: Vec::new(),
+            quota_group_key: Some("gemini".into()),
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_core::types::ProviderSourceKind::Extension,
+            default_effort: None,
+        },
+        ModelEntry {
+            id: "gemini-pro-orchestrator".into(),
+            name: "Orchestrator (Carbon)".into(),
+            family: "Gemini".into(),
+            supported_efforts: Vec::new(),
+            quota_group_key: Some("gemini".into()),
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_core::types::ProviderSourceKind::Extension,
+            default_effort: None,
+        },
+    ]
+}
+
+fn default_fallback_model() -> ModelEntry {
+    default_antigravity_models()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ModelEntry {
+            id: "gemini-helium".into(),
+            name: "Gemini Helium".into(),
+            family: "Gemini".into(),
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_core::types::ProviderSourceKind::Extension,
+            ..Default::default()
+        })
+}
+
+pub fn default_models() -> Vec<ModelEntry> {
+    let mut models = default_antigravity_models();
     models.extend(fallback_tasks_models());
     models
 }
@@ -569,8 +650,34 @@ impl HubState {
         let mut toast_engine = ToastEngine::new();
         toast_engine.restore_persisted_inbox(load_toast_inbox(&paths.inbox_path));
         let cfg_path = resolve_cfg_path(paths);
+        let agent_dir = resolve_hub_agent_dir(paths);
         let mut config = load_pi_agy_config_from_path(&cfg_path);
-        let models = load_catalog(&paths.state_dir.join("catalog.json"));
+        let state_agy = load_state_catalog(&paths.state_dir.join("catalog.json"));
+        let disk_agy = load_antigravity_catalog_strict(&agent_dir.join("antigravity/catalog.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let antigravity = if !disk_agy.is_empty() {
+            disk_agy
+        } else {
+            state_agy
+        };
+        let custom_models_json = load_models_json_strict(&agent_dir.join("models.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let saved_model_efforts = load_saved_model_efforts_strict(&agent_dir.join("settings.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let catalog_slices = CatalogSlices {
+            antigravity,
+            gemini_web: fallback_tasks_models(),
+            custom_models_json,
+            saved_model_efforts,
+            has_live_acp: false,
+        };
+        let models = catalog_slices.merge_sorted(&config.model_effort);
         let pinned_model_ids = load_pinned_models(&paths.state_dir.join("pinned_models.json"));
         let mut sessions: BTreeMap<String, SessionRecord> = BTreeMap::new();
         let mut next_slot: usize = 1;
@@ -654,6 +761,8 @@ impl HubState {
             elicitation_waiters: BTreeMap::new(),
             config,
             cfg_path,
+            agent_dir,
+            catalog_slices,
             state_dir: paths.state_dir.clone(),
             workspaces_path: paths.state_dir.join("workspaces.json"),
             available_commands: Vec::new(),
@@ -706,9 +815,62 @@ impl HubState {
     }
 
     pub fn persist_catalog(&self) {
-        if let Ok(bytes) = serde_json::to_vec(&self.models) {
+        let agy_only: Vec<&ModelEntry> = self
+            .catalog_slices
+            .antigravity
+            .iter()
+            .filter(|m| m.provider == ProviderKind::AntigravityAcp)
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&agy_only) {
             let _ = atomic_write_0600(&self.state_dir.join("catalog.json"), &bytes);
         }
+    }
+
+    pub fn reload_disk_slices(&mut self) -> bool {
+        let mut changed = false;
+        if let Ok(Some(cfg)) = load_pi_agy_config_strict(&self.cfg_path)
+            && cfg != self.config
+        {
+            self.config = cfg;
+            changed = true;
+        }
+        if !self.catalog_slices.has_live_acp
+            && let Ok(Some(agy)) =
+                load_antigravity_catalog_strict(&self.agent_dir.join("antigravity/catalog.json"))
+            && !agy.is_empty()
+            && agy != self.catalog_slices.antigravity
+        {
+            self.catalog_slices.antigravity = agy;
+            changed = true;
+        }
+        match load_models_json_strict(&self.agent_dir.join("models.json")) {
+            Ok(Some(custom)) if custom != self.catalog_slices.custom_models_json => {
+                self.catalog_slices.custom_models_json = custom;
+                changed = true;
+            }
+            Ok(None) if !self.catalog_slices.custom_models_json.is_empty() => {
+                self.catalog_slices.custom_models_json.clear();
+                changed = true;
+            }
+            _ => {}
+        }
+        match load_saved_model_efforts_strict(&self.agent_dir.join("settings.json")) {
+            Ok(Some(efforts)) if efforts != self.catalog_slices.saved_model_efforts => {
+                self.catalog_slices.saved_model_efforts = efforts;
+                changed = true;
+            }
+            Ok(None) if !self.catalog_slices.saved_model_efforts.is_empty() => {
+                self.catalog_slices.saved_model_efforts.clear();
+                changed = true;
+            }
+            _ => {}
+        }
+        let merged = self.catalog_slices.merge_sorted(&self.config.model_effort);
+        if merged != self.models {
+            self.models = merged;
+            changed = true;
+        }
+        changed
     }
 
     pub fn persist_sessions(&self) {
@@ -777,12 +939,17 @@ impl HubState {
     }
 
     fn find_model(&self, model_id: &str) -> Option<ModelEntry> {
-        self.models.iter().find(|m| m.id == model_id).cloned()
+        self.models
+            .iter()
+            .find(|m| m.canonical_key() == model_id)
+            .or_else(|| self.models.iter().find(|m| m.id == model_id))
+            .cloned()
     }
 
     fn resolve_model(&self, model_id: &str) -> ModelEntry {
         self.find_model(model_id)
-            .unwrap_or_else(|| self.models[0].clone())
+            .or_else(|| self.models.first().cloned())
+            .unwrap_or_else(default_fallback_model)
     }
 
     fn emit_toast_event(&mut self, ev: ToastEvent) {
@@ -1192,7 +1359,8 @@ async fn health(State(ctx): State<AppContext>) -> Json<serde_json::Value> {
 }
 
 async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
-    let st = ctx.state.lock().await;
+    let mut st = ctx.state.lock().await;
+    let _ = st.reload_disk_slices();
     let now = now_ms();
     let sessions = st
         .sessions
@@ -1214,6 +1382,7 @@ async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
         config: st.config.clone(),
         pending_elicitations: st.toast_engine.pending_elicitations(),
         available_commands: st.available_commands.clone(),
+        saved_model_efforts: st.catalog_slices.saved_model_efforts.clone(),
     })
 }
 
@@ -1418,7 +1587,12 @@ async fn create_session(
         parent_detail
             .as_ref()
             .map(|p| p.summary.model_id.clone())
-            .unwrap_or_else(|| st.models[0].id.clone())
+            .unwrap_or_else(|| {
+                st.models
+                    .first()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| default_fallback_model().id)
+            })
     });
     let model = st.resolve_model(&model_id);
     let now = now_ms();
@@ -1456,6 +1630,7 @@ async fn create_session(
                 PermissionMode::Default,
             ),
         };
+    let model_provider_slug = model.provider_slug().to_string();
     let summary = SessionSummary {
         id: id.clone(),
         slot_number: slot,
@@ -1487,6 +1662,7 @@ async fn create_session(
         margin: MarginSummary::default(),
         last_message_preview: messages.iter().rev().find(|m| !m.text.is_empty()).map(|m| m.text.clone()),
         provider: model.provider,
+        provider_slug: Some(model_provider_slug),
         ..Default::default()
     };
     let detail = SessionDetail {
@@ -1591,14 +1767,55 @@ async fn send_prompt(
 ) -> Response {
     let mut st = ctx.state.lock().await;
     let now = now_ms();
-    let Some(cur_model_id) = st.sessions.get(&id).map(|r| r.detail.summary.model_id.clone()) else {
+    let Some(cur_summary) = st.sessions.get(&id).map(|r| r.detail.summary.clone()) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "not found" })),
         )
             .into_response();
     };
-    let model = st.resolve_model(&cur_model_id);
+    let cur_slug = cur_summary.effective_provider_slug().to_string();
+    let cur_canonical = format!("{cur_slug}/{}", cur_summary.model_id);
+    let model = if st
+        .models
+        .iter()
+        .any(|m| m.canonical_key().eq_ignore_ascii_case(&cur_canonical))
+    {
+        st.resolve_model(&cur_canonical)
+    } else {
+        st.resolve_model(&cur_summary.model_id)
+    };
+    if cur_summary.provider == ProviderKind::External || model.provider == ProviderKind::External {
+        let slug = if cur_summary.provider == ProviderKind::External {
+            cur_slug
+        } else {
+            model.provider_slug().to_string()
+        };
+        let tid = st.alloc_id("tst");
+        st.emit_toast(ToastRecord {
+            id: tid,
+            dedupe_key: Some(format!("ext-unsupported:{slug}")),
+            session_id: Some(id),
+            severity: ToastSeverity::Warning,
+            title: format!("Provider '{slug}' unsupported in agy-hub"),
+            body: "Switch to an Antigravity or Gemini Web model to send prompts.".into(),
+            progress_pct: None,
+            repeat_count: 1,
+            actions: Vec::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            expires_at_ms: Some(now + 5_000),
+            resolved: false,
+        });
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "external_provider_unsupported",
+                "provider": slug,
+            })),
+        )
+            .into_response();
+    }
     if let Some(ref gk) = model.quota_group_key
         && let Some((0, _)) = primary_remaining_pct(&st.quota, gk)
     {
@@ -2128,6 +2345,34 @@ async fn handle_acp_send_prompt_error(
     st.idle_notify.notify_waiters();
 }
 
+fn apply_promoted_switch(st: &mut HubState, session_id: &str, q: agy_core::types::QueuedModelSwitch, now: u64) {
+    let model = st.resolve_model(&q.model_id);
+    if let Some(rec) = st.sessions.get_mut(session_id) {
+        rec.detail.summary.model_id = model.id.clone();
+        rec.detail.summary.model_name = model.name.clone();
+        rec.detail.summary.provider = model.provider;
+        rec.detail.summary.provider_slug = Some(model.provider_slug().to_string());
+        rec.detail.summary.desired_effort = q.desired_effort;
+        rec.detail.summary.effective_effort = q.effective_effort;
+    }
+    let tid = st.alloc_id("tst");
+    st.emit_toast(ToastRecord {
+        id: tid,
+        dedupe_key: Some(format!("model-switch:{session_id}")),
+        session_id: Some(session_id.to_string()),
+        severity: ToastSeverity::Info,
+        title: format!("Switched to {}", model.name),
+        body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
+        progress_pct: None,
+        repeat_count: 1,
+        actions: Vec::new(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        expires_at_ms: Some(now + 4_000),
+        resolved: false,
+    });
+}
+
 async fn run_session_turn(state: Arc<Mutex<HubState>>, session_id: String) {
     tokio::time::sleep(Duration::from_millis(80)).await;
     complete_turn(state, session_id).await;
@@ -2167,29 +2412,7 @@ async fn complete_turn(state: Arc<Mutex<HubState>>, session_id: String) {
     cleanup_session_dialogs(&mut st, &session_id, now);
 
     if let Some(q) = promoted {
-        let model = st.resolve_model(&q.model_id);
-        if let Some(rec) = st.sessions.get_mut(&session_id) {
-            rec.detail.summary.model_id = model.id.clone();
-            rec.detail.summary.model_name = model.name.clone();
-            rec.detail.summary.desired_effort = q.desired_effort;
-            rec.detail.summary.effective_effort = q.effective_effort;
-        }
-        let tid = st.alloc_id("tst");
-        st.emit_toast(ToastRecord {
-            id: tid,
-            dedupe_key: Some(format!("model-switch:{session_id}")),
-            session_id: Some(session_id.clone()),
-            severity: ToastSeverity::Info,
-            title: format!("Switched to {}", model.name),
-            body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
-            progress_pct: None,
-            repeat_count: 1,
-            actions: Vec::new(),
-            created_at_ms: now,
-            updated_at_ms: now,
-            expires_at_ms: Some(now + 4_000),
-            resolved: false,
-        });
+        apply_promoted_switch(&mut st, &session_id, q, now);
     }
 
     if let Some(summary) = st.sessions.get(&session_id).map(|r| r.detail.summary.clone()) {
@@ -2344,10 +2567,14 @@ async fn update_model(
         cur_summary.model_locked_by.clone()
     };
 
-    let wants_model_change = req
-        .model_id
-        .as_deref()
-        .is_some_and(|mid| mid != cur_summary.model_id);
+    let wants_model_change = req.model_id.as_deref().is_some_and(|mid| {
+        if let Some(target) = st.find_model(mid) {
+            target.id != cur_summary.model_id
+                || target.provider_slug() != cur_summary.effective_provider_slug()
+        } else {
+            mid != cur_summary.model_id
+        }
+    });
     let wants_effort_change = req
         .desired_effort
         .is_some_and(|eff| eff != cur_summary.desired_effort);
@@ -2360,10 +2587,13 @@ async fn update_model(
         if req.toggle_lock {
             eval_summary.model_locked_by = None;
         }
-        let target_id = req
-            .model_id
-            .clone()
-            .unwrap_or_else(|| cur_summary.model_id.clone());
+        let target_id = req.model_id.clone().unwrap_or_else(|| {
+            format!(
+                "{}/{}",
+                cur_summary.effective_provider_slug(),
+                cur_summary.model_id
+            )
+        });
         let target_model = st.resolve_model(&target_id);
         let desired_effort = req.desired_effort.unwrap_or(cur_summary.desired_effort);
         let quota_clone = st.quota.clone();
@@ -2443,7 +2673,8 @@ async fn update_model(
                 )
                     .into_response();
             }
-            SwitchDecision::QueuedNextTurn(queued) => {
+            SwitchDecision::QueuedNextTurn(mut queued) => {
+                queued.model_id = target_model.canonical_key();
                 let rec = st.sessions.get_mut(&id).unwrap();
                 rec.detail.summary.desired_effort = desired_effort;
                 rec.detail.summary.queued_switch = Some(queued);
@@ -2466,10 +2697,12 @@ async fn update_model(
                         mgr.cancel_or_steer(&sid_c).await;
                     });
                 }
+                let target_provider_slug = target_model.provider_slug().to_string();
                 let rec = st.sessions.get_mut(&id).unwrap();
                 rec.detail.summary.model_id = model_id;
                 rec.detail.summary.model_name = target_model.name;
                 rec.detail.summary.provider = target_model.provider;
+                rec.detail.summary.provider_slug = Some(target_provider_slug);
                 rec.detail.summary.desired_effort = desired_effort;
                 rec.detail.summary.effective_effort = effective_effort;
                 rec.detail.summary.queued_switch = None;
@@ -2494,7 +2727,7 @@ async fn update_model(
     st.idle_notify.notify_waiters();
     drop(st);
     let mgr = ctx.acp_manager();
-    if mgr.handle(&id).is_some() {
+    if summary.provider == ProviderKind::AntigravityAcp && mgr.handle(&id).is_some() {
         let sid_cfg = id;
         let mid = summary.model_id.clone();
         let eff = summary.effective_effort;
@@ -2694,8 +2927,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                 let now = now_ms();
                 match ev {
                     AcpWorkerEvent::CatalogDiscovered { models } => {
-                        st.models.retain(|m| m.provider != ProviderKind::AntigravityAcp);
-                        st.models.extend(models);
+                        st.catalog_slices.antigravity = models;
+                        st.catalog_slices.has_live_acp = true;
+                        st.models = st.catalog_slices.merge_sorted(&st.config.model_effort);
                         st.persist_catalog();
                         let (ms, pins) = (st.models.clone(), st.pinned_model_ids.clone());
                         st.emit(HubPayload::CatalogUpdated {
@@ -2938,30 +3172,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             .get_mut(&session_id)
                             .and_then(|r| r.detail.summary.queued_switch.take());
                         if let Some(q) = promoted {
-                            let model = st.resolve_model(&q.model_id);
-                            if let Some(r) = st.sessions.get_mut(&session_id) {
-                                r.detail.summary.model_id = model.id.clone();
-                                r.detail.summary.model_name = model.name.clone();
-                                r.detail.summary.provider = model.provider;
-                                r.detail.summary.desired_effort = q.desired_effort;
-                                r.detail.summary.effective_effort = q.effective_effort;
-                            }
-                            let tid = st.alloc_id("tst");
-                            st.emit_toast(ToastRecord {
-                                id: tid,
-                                dedupe_key: Some(format!("model-switch:{session_id}")),
-                                session_id: Some(session_id.clone()),
-                                severity: ToastSeverity::Info,
-                                title: format!("Switched to {}", model.name),
-                                body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
-                                progress_pct: None,
-                                repeat_count: 1,
-                                actions: Vec::new(),
-                                created_at_ms: now,
-                                updated_at_ms: now,
-                                expires_at_ms: Some(now + 4_000),
-                                resolved: false,
-                            });
+                            apply_promoted_switch(&mut st, &session_id, q, now);
                         }
                         if let Some(r) = st.sessions.get(&session_id) {
                             let summary = r.detail.summary.clone();
@@ -3179,30 +3390,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             None
                         };
                         if let Some(q) = promoted {
-                            let model = st.resolve_model(&q.model_id);
-                            if let Some(r) = st.sessions.get_mut(&session_id) {
-                                r.detail.summary.model_id = model.id.clone();
-                                r.detail.summary.model_name = model.name.clone();
-                                r.detail.summary.provider = model.provider;
-                                r.detail.summary.desired_effort = q.desired_effort;
-                                r.detail.summary.effective_effort = q.effective_effort;
-                            }
-                            let tid = st.alloc_id("tst");
-                            st.emit_toast(ToastRecord {
-                                id: tid,
-                                dedupe_key: Some(format!("model-switch:{session_id}")),
-                                session_id: Some(session_id.clone()),
-                                severity: ToastSeverity::Info,
-                                title: format!("Switched to {}", model.name),
-                                body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
-                                progress_pct: None,
-                                repeat_count: 1,
-                                actions: Vec::new(),
-                                created_at_ms: now,
-                                updated_at_ms: now,
-                                expires_at_ms: Some(now + 4_000),
-                                resolved: false,
-                            });
+                            apply_promoted_switch(&mut st, &session_id, q, now);
                         }
                         if let Some(summary) = st.sessions.get(&session_id).map(|r| r.detail.summary.clone()) {
                             st.emit(HubPayload::SessionUpsert { session: summary });
@@ -3270,6 +3458,14 @@ async fn update_config(State(ctx): State<AppContext>, Json(mut cfg): Json<PiAgyC
     match save_pi_agy_config_to_path(&st.cfg_path, &cfg) {
         Ok(saved) => {
             st.config = saved.clone();
+            let catalog_changed = st.reload_disk_slices();
+            if catalog_changed {
+                let (ms, pins) = (st.models.clone(), st.pinned_model_ids.clone());
+                st.emit(HubPayload::CatalogUpdated {
+                    models: ms,
+                    pinned_model_ids: pins,
+                });
+            }
             st.emit(HubPayload::ConfigUpdated {
                 config: saved.clone(),
             });
@@ -3857,7 +4053,7 @@ async fn agy_command(
             .and_then(|s| s.to_str())
             .unwrap_or("default")
             .to_string();
-        let model = st.resolve_model("orchestrator-carbon");
+        let model = st.resolve_model("gemini-pro-orchestrator");
         let summary = SessionSummary {
             id: sid.clone(),
             slot_number: slot,
@@ -4011,9 +4207,8 @@ pub async fn run_daemon() -> io::Result<()> {
             && !fetched.is_empty()
         {
             let mut st = gw_refresh_ctx.state.lock().await;
-            st.models
-                .retain(|m| m.provider != ProviderKind::GeminiWebTasks);
-            st.models.extend(fetched);
+            st.catalog_slices.gemini_web = fetched;
+            st.models = st.catalog_slices.merge_sorted(&st.config.model_effort);
             let (models, pinned_model_ids) = (st.models.clone(), st.pinned_model_ids.clone());
             st.emit(HubPayload::CatalogUpdated {
                 models,
@@ -4492,7 +4687,7 @@ mod tests {
         let (q_code, q_body) = raw_http_post(
             addr,
             &format!("/v1/sessions/{}/model", s2.id),
-            r#"{"model_id":"claude-sonnet-4","desired_effort":"high","toggle_lock":false}"#,
+            r#"{"model_id":"gemini-helium","desired_effort":"high","toggle_lock":false}"#,
             &hdrs,
         )
         .await;
@@ -4508,7 +4703,7 @@ mod tests {
             addr,
             &format!("/v1/sessions/{}/model", s2.id),
             &format!(
-                r#"{{"model_id":"claude-sonnet-4","desired_effort":"low","toggle_lock":false,"force_interrupt_expected_seq":{}}}"#,
+                r#"{{"model_id":"gemini-helium","desired_effort":"low","toggle_lock":false,"force_interrupt_expected_seq":{}}}"#,
                 cur_seq.saturating_sub(1)
             ),
             &hdrs,
@@ -4521,7 +4716,7 @@ mod tests {
             let st = ctx.state.lock().await;
             let after = &st.sessions[&s2.id].detail.summary;
             assert_eq!(after.phase, SessionPhase::Idle);
-            assert_eq!(after.model_id, "claude-sonnet-4");
+            assert_eq!(after.model_id, "gemini-helium");
             assert!(after.queued_switch.is_none());
         }
 
@@ -4538,7 +4733,7 @@ mod tests {
             addr,
             &format!("/v1/sessions/{}/model", s2.id),
             &format!(
-                r#"{{"model_id":"gemini-2.5-pro","desired_effort":"medium","toggle_lock":false,"force_interrupt_expected_seq":{latest_seq}}}"#
+                r#"{{"model_id":"gemini-pro-orchestrator-neon","desired_effort":"medium","toggle_lock":false,"force_interrupt_expected_seq":{latest_seq}}}"#
             ),
             &hdrs,
         )
@@ -4546,7 +4741,7 @@ mod tests {
         assert_eq!(f_code, 200);
         let f_sess: SessionSummary = serde_json::from_str(&f_body).unwrap();
         assert_eq!(f_sess.phase, SessionPhase::Aborted);
-        assert_eq!(f_sess.model_id, "gemini-2.5-pro");
+        assert_eq!(f_sess.model_id, "gemini-pro-orchestrator-neon");
     }
 
     #[tokio::test]
@@ -4741,7 +4936,7 @@ mod tests {
         let (b_code, _) = raw_http_post(
             addr,
             &format!("/v1/sessions/{}/model", sess.id),
-            r#"{"model_id":"claude-sonnet-4","toggle_lock":false}"#,
+            r#"{"model_id":"gemini-pro-orchestrator-neon","toggle_lock":false}"#,
             &hdrs,
         )
         .await;
@@ -5269,7 +5464,7 @@ for line in sys.stdin:
                 provider: ProviderKind::AntigravityAcp,
                 ..Default::default()
             };
-            st.models.push(custom_model);
+            st.catalog_slices.antigravity.push(custom_model);
             st.persist_catalog();
             if let Some(rec) = st.sessions.get_mut(&s1.id) {
                 rec.detail.summary.phase = SessionPhase::Working;
@@ -5524,7 +5719,7 @@ for line in sys.stdin:
         let (_, created) = raw_http_post(
             addr,
             "/v1/sessions",
-            &serde_json::json!({ "cwd": cwd, "title": "Origin", "model_id": "claude-opus-4.6" })
+            &serde_json::json!({ "cwd": cwd, "title": "Origin", "model_id": "gemini-helium" })
                 .to_string(),
             &[("Tailscale-User-Login", "owner@example.com")],
         )
@@ -5567,7 +5762,7 @@ for line in sys.stdin:
         assert_eq!(st_fork, 201);
         let fork: SessionSummary = serde_json::from_str(&fork_body).unwrap();
         assert_eq!(fork.title, "Origin (fork)");
-        assert_eq!(fork.model_id, "claude-opus-4.6");
+        assert_eq!(fork.model_id, "gemini-helium");
         assert_eq!(fork.desired_effort, EffortLevel::High);
         assert_eq!(fork.effective_effort, EffortLevel::High);
         assert_eq!(fork.mode, PermissionMode::Auto);
@@ -5706,5 +5901,178 @@ for line in sys.stdin:
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         (code, body.to_string())
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[tokio::test]
+    async fn corrupt_reload_preserves_last_good_slices_and_redacts_secrets() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = temp_paths("rf1");
+        let agent = paths.state_dir.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        let models_path = agent.join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers":{"opencode-free":{"apiKey":"sk-super-secret-rf1","models":[{"id":"deepseek-v4.1-flash-1214-free","name":"DeepSeek","reasoning":true}]}}}"#,
+        )
+        .unwrap();
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale { login: Some("owner@example.com".into()) }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        {
+            let mut st = ctx.state.lock().await;
+            st.agent_dir = agent.clone();
+            assert!(st.reload_disk_slices());
+            assert!(st.models.iter().any(|m| m.canonical_key() == "opencode-free/deepseek-v4.1-flash-1214-free"));
+            fs::write(&models_path, r#"{"providers": "sk-super-secret-rf1-broken""#).unwrap();
+            let _ = st.reload_disk_slices();
+            assert!(st.models.iter().any(|m| m.canonical_key() == "opencode-free/deepseek-v4.1-flash-1214-free"));
+            assert!(!format!("{:?}", st.models).contains("sk-super-secret-rf1"));
+            assert!(!format!("{:?}", st.toast_engine).contains("sk-super-secret-rf1"));
+        }
+        let _ = fs::remove_dir_all(&paths.state_dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_slices_isolate_refreshes_and_do_not_resurrect_deleted_external_providers() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = temp_paths("rf2");
+        let agent = paths.state_dir.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        let models_path = agent.join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers":{"opencode-free":{"models":[{"id":"ds-1","name":"DS1"}]}}}"#,
+        )
+        .unwrap();
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale { login: Some("owner@example.com".into()) }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        {
+            let mut st = ctx.state.lock().await;
+            st.agent_dir = agent.clone();
+            assert!(st.reload_disk_slices());
+            st.catalog_slices.antigravity.push(ModelEntry {
+                id: "acp-fresh".into(),
+                name: "ACP Fresh".into(),
+                family: "Gemini".into(),
+                supported_efforts: vec![EffortLevel::High],
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: agy_core::types::ProviderSourceKind::Extension,
+                default_effort: None,
+            });
+            st.models = st.catalog_slices.merge_sorted(&st.config.model_effort);
+            st.persist_catalog();
+            assert!(st.models.iter().any(|m| m.canonical_key() == "opencode-free/ds-1"));
+            assert!(st.models.iter().any(|m| m.id == "acp-fresh"));
+
+            fs::remove_file(&models_path).unwrap();
+            assert!(st.reload_disk_slices());
+            assert!(!st.models.iter().any(|m| m.provider_slug() == "opencode-free"));
+            assert!(st.models.iter().any(|m| m.id == "acp-fresh"));
+        }
+        let persisted = fs::read_to_string(paths.state_dir.join("catalog.json")).unwrap();
+        assert!(!persisted.contains("opencode-free"));
+        let _ = fs::remove_dir_all(&paths.state_dir);
+    }
+
+    #[tokio::test]
+    async fn external_provider_selection_persists_slug_skips_acp_config_and_blocks_prompt_cleanly() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = temp_paths("rf3");
+        let agent = paths.state_dir.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("models.json"),
+            r#"{"providers":{"opencode-free":{"models":[{"id":"deepseek-v4.1-flash-1214-free","name":"DeepSeek","reasoning":true},{"id":"gemini-helium","name":"Helium External","reasoning":true}]}}}"#,
+        )
+        .unwrap();
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale { login: Some("owner@example.com".into()) }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        {
+            let mut st = ctx.state.lock().await;
+            st.agent_dir = agent;
+            let _ = st.reload_disk_slices();
+        }
+        let addr = spawn_tcp(ctx.clone()).await;
+        let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+        let (_, created) = raw_http_post(
+            addr,
+            "/v1/sessions",
+            &serde_json::json!({ "cwd": paths.state_dir.display().to_string(), "title": "Ext" }).to_string(),
+            &hdrs,
+        )
+        .await;
+        let sess: SessionSummary = serde_json::from_str(&created).unwrap();
+        let (m_code, m_body) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/model", sess.id),
+            r#"{"model_id":"opencode-free/deepseek-v4.1-flash-1214-free","desired_effort":"high","toggle_lock":false}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(m_code, 200, "model body: {m_body}");
+        let updated: SessionSummary = serde_json::from_str(&m_body).unwrap();
+        assert_eq!(updated.provider, ProviderKind::External);
+        assert_eq!(updated.provider_slug.as_deref(), Some("opencode-free"));
+
+        let (p_code, p_body) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/prompt", sess.id),
+            r#"{"text":"hello external"}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(p_code, 400, "prompt body: {p_body}");
+        assert!(p_body.contains("external_provider_unsupported"));
+
+        // Colliding bare ID ("gemini-helium" shared with antigravity)
+        let (c_code, c_body) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/model", sess.id),
+            r#"{"model_id":"opencode-free/gemini-helium","desired_effort":"high","toggle_lock":false}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(c_code, 200, "collide model body: {c_body}");
+        let (e_code, e_body) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/model", sess.id),
+            r#"{"desired_effort":"low","toggle_lock":false}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(e_code, 200, "effort-only body: {e_body}");
+        let eff_updated: SessionSummary = serde_json::from_str(&e_body).unwrap();
+        assert_eq!(eff_updated.provider, ProviderKind::External);
+        assert_eq!(eff_updated.provider_slug.as_deref(), Some("opencode-free"));
+
+        let (cp_code, cp_body) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/prompt", sess.id),
+            r#"{"text":"hello colliding external"}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(cp_code, 400, "collide prompt body: {cp_body}");
+        assert!(cp_body.contains("external_provider_unsupported"));
+        let _ = fs::remove_dir_all(&paths.state_dir);
     }
 }

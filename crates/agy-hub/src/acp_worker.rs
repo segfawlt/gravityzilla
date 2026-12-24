@@ -4,6 +4,7 @@ use agy_core::{
         resolve_agy_agent_command,
     },
     pi_config::AutoCompactConfig,
+    picker_state::clean_antigravity_model_name,
     security::{read_regular_file_nofollow, write_regular_file_nofollow},
     types::*,
 };
@@ -1565,13 +1566,7 @@ fn parse_auth(iv: &Value) -> Vec<String> {
 }
 
 fn parse_effort(raw: &str) -> Option<EffortLevel> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(EffortLevel::Off),
-        "low" => Some(EffortLevel::Low),
-        "medium" | "med" => Some(EffortLevel::Medium),
-        "high" => Some(EffortLevel::High),
-        _ => None,
-    }
+    EffortLevel::parse_lossy(raw)
 }
 
 fn parse_mode(raw: &str) -> Option<PermissionMode> {
@@ -1610,6 +1605,30 @@ fn parse_effort_array(items: &[Value]) -> Vec<EffortLevel> {
     out
 }
 
+fn levels_by_model_from_variants(variants: &[String]) -> std::collections::BTreeMap<String, Vec<EffortLevel>> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<EffortLevel>> =
+        std::collections::BTreeMap::new();
+    for variant in variants {
+        if let Some(cut) = variant.rfind('-')
+            && let Some(level) = parse_effort(&variant[cut + 1..])
+        {
+            let base = variant[..cut].to_string();
+            let list = grouped.entry(base).or_default();
+            if !list.contains(&level) {
+                list.push(level);
+            }
+        }
+    }
+    for list in grouped.values_mut() {
+        list.sort();
+    }
+    grouped
+}
+
+fn is_non_reasoning_orchestrator(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("orchestrator")
+}
+
 fn parse_models(sv: &Value) -> Vec<ModelEntry> {
     let config_options = arr(sv, "configOptions");
     let default_efforts = config_options
@@ -1620,14 +1639,30 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
         })
         .map(|o| parse_effort_array(arr(o, "options")))
         .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]);
+        .unwrap_or_default();
 
-    let mut out: Vec<ModelEntry> = Vec::new();
     let list = sv
         .pointer("/models/availableModels")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let variant_ids: Vec<String> = list
+        .iter()
+        .filter_map(|m| {
+            m.get("modelId")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    let listed_levels = levels_by_model_from_variants(&variant_ids);
+    let current_model = config_options
+        .iter()
+        .find(|o| s(o, "id") == "model")
+        .map(|o| s(o, "currentValue"))
+        .filter(|v| !v.is_empty());
+
+    let mut out: Vec<ModelEntry> = Vec::new();
     for m in list {
         let Some(id) = m
             .get("modelId")
@@ -1636,18 +1671,24 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
         else {
             continue;
         };
-        let name = m
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(id)
-            .to_string();
+        let raw_name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+        let name = clean_antigravity_model_name(id, raw_name);
         let supported_efforts = m
             .get("supportedEfforts")
             .or_else(|| m.get("efforts"))
             .and_then(Value::as_array)
             .map(|a| parse_effort_array(a))
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| default_efforts.clone());
+            .unwrap_or_else(|| {
+                if let Some(levels) = listed_levels.get(id) {
+                    levels.clone()
+                } else if current_model == Some(id) && !default_efforts.is_empty() {
+                    default_efforts.clone()
+                } else if is_non_reasoning_orchestrator(id) || !listed_levels.is_empty() {
+                    Vec::new()
+                } else {
+                    default_efforts.clone()
+                }
+            });
         let (family, quota_group_key) = classify_model_family(id, &name);
         out.push(ModelEntry {
             id: id.into(),
@@ -1660,6 +1701,9 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".to_string()),
+            provider_source: ProviderSourceKind::Extension,
+            default_effort: None,
         });
     }
 
@@ -1678,19 +1722,28 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
             if out.iter().any(|existing| existing.id == id) {
                 continue;
             }
-            let name = item
+            let raw_name = item
                 .get("name")
                 .or_else(|| item.get("label"))
                 .and_then(Value::as_str)
-                .unwrap_or(id)
-                .to_string();
+                .unwrap_or(id);
+            let name = clean_antigravity_model_name(id, raw_name);
             let supported_efforts = item
                 .get("supportedEfforts")
                 .or_else(|| item.get("efforts"))
                 .and_then(Value::as_array)
                 .map(|a| parse_effort_array(a))
-                .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| default_efforts.clone());
+                .unwrap_or_else(|| {
+                    if let Some(levels) = listed_levels.get(id) {
+                        levels.clone()
+                    } else if current_model == Some(id) && !default_efforts.is_empty() {
+                        default_efforts.clone()
+                    } else if is_non_reasoning_orchestrator(id) || !listed_levels.is_empty() {
+                        Vec::new()
+                    } else {
+                        default_efforts.clone()
+                    }
+                });
             let (family, quota_group_key) = classify_model_family(id, &name);
             out.push(ModelEntry {
                 id: id.into(),
@@ -1703,6 +1756,9 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".to_string()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
             });
         }
     }
