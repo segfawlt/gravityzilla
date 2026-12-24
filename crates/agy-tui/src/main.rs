@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agy_core::config::resolve_hub_paths;
-use agy_core::types::{CreateSessionRequest, DialogReplyRequest, HubEnvelope, RenameSessionRequest};
+use agy_core::dms_theme::live_theme_fingerprint;
+use agy_core::types::{
+    CreateSessionRequest, DialogReplyRequest, HubEnvelope, RenameSessionRequest,
+};
 use agy_tui::app::{ActiveOverlay, App, HubCommand};
 use agy_tui::client::HubClient;
 use agy_tui::render;
@@ -193,11 +196,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
+    app.set_kitty_enhanced(guard.caps.kitty_keyboard);
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut theme_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut last_theme_fp = live_theme_fingerprint();
 
     loop {
         terminal.draw(|f| render::render(f, &app, now_ms()))?;
@@ -212,7 +217,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             _ = theme_tick.tick() => {
-                app.theme = ThemeStyles::load_live();
+                let next_fp = live_theme_fingerprint();
+                if next_fp != last_theme_fp {
+                    last_theme_fp = next_fp;
+                    app.theme = ThemeStyles::load_live();
+                }
             }
             Some(ev) = term_rx.recv() => {
                 match ev {

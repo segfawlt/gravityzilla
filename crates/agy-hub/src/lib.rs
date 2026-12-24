@@ -1321,7 +1321,9 @@ async fn activate_session(
         let reap = st
             .sessions
             .get(&prev_id)
-            .map(|r| should_auto_reap_on_switch_away(&r.detail.summary))
+            .map(|r| {
+                !r.detail.summary.archived && should_auto_reap_on_switch_away(&r.detail.summary)
+            })
             .unwrap_or(false);
         if reap {
             st.sessions.remove(&prev_id);
@@ -1331,7 +1333,16 @@ async fn activate_session(
         }
     }
     st.active_session_id = Some(id.clone());
-    let summary = st.sessions[&id].detail.summary.clone();
+    st.config
+        .session_mux
+        .archived_sessions
+        .retain(|sid| sid != &id);
+    let summary = {
+        let rec = st.sessions.get_mut(&id).unwrap();
+        rec.detail.summary.unread_done = false;
+        rec.detail.summary.archived = false;
+        rec.detail.summary.clone()
+    };
     st.emit(HubPayload::SessionUpsert {
         session: summary.clone(),
     });
@@ -1686,22 +1697,18 @@ async fn send_prompt(
             .into_response();
     }
 
+    let _ = (
+        &assistant_msg_id,
+        &session_cwd,
+        &turn_model_id,
+        &turn_effort,
+        &turn_mode,
+        &prior_history,
+        &prompt_text,
+    );
     let state_clone = ctx.state.clone();
-    let bin_override = ctx.acp_bin_override.clone();
     let task = tokio::spawn(async move {
-        run_session_turn(
-            state_clone,
-            bin_override,
-            session_id,
-            assistant_msg_id,
-            session_cwd,
-            turn_model_id,
-            turn_effort,
-            turn_mode,
-            prior_history,
-            prompt_text,
-        )
-        .await;
+        run_session_turn(state_clone, session_id).await;
     });
     rec.active_turn = Some(ActiveTurn {
         abort_handle: task.abort_handle(),
@@ -1723,19 +1730,7 @@ async fn send_prompt(
         .into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_session_turn(
-    state: Arc<Mutex<HubState>>,
-    _bin_override: Option<PathBuf>,
-    session_id: String,
-    _assistant_msg_id: String,
-    _session_cwd: String,
-    _model_id: String,
-    _effort: EffortLevel,
-    _mode: PermissionMode,
-    _prior_history: Vec<(String, String)>,
-    _prompt_text: String,
-) {
+async fn run_session_turn(state: Arc<Mutex<HubState>>, session_id: String) {
     tokio::time::sleep(Duration::from_millis(80)).await;
     complete_turn(state, session_id).await;
 }
@@ -1872,6 +1867,7 @@ async fn archive_session(
             .into_response();
     };
     rec.detail.summary.archived = true;
+    rec.detail.summary.touched = true;
     rec.detail.summary.updated_at_ms = now;
     let summary = rec.detail.summary.clone();
     let ev = st.toast_engine.register_undo_archive(
@@ -2900,6 +2896,7 @@ async fn rename_session(
         return StatusCode::NOT_FOUND.into_response();
     };
     rec.detail.summary.title = req.title.trim().to_string();
+    rec.detail.summary.touched = true;
     rec.detail.summary.updated_at_ms = now_ms();
     let summary = rec.detail.summary.clone();
     st.emit(HubPayload::SessionUpsert {
@@ -3042,6 +3039,14 @@ async fn btw_action(
                     .collect::<Vec<_>>()
                     .join(" | "),
             );
+        }
+        BtwActionRequest::AbortTab { tab_id } => {
+            let rec = st.sessions.get_mut(&id).unwrap();
+            let Some(t) = rec.detail.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            t.working = false;
+            t.queued_prompts.clear();
         }
     }
     let rec = st.sessions.get(&id).unwrap();
@@ -3309,6 +3314,86 @@ async fn agy_command(
     State(ctx): State<AppContext>,
     Json(req): Json<AgyCommandRequest>,
 ) -> Response {
+    match req {
+        AgyCommandRequest::GwReload => {
+            let cfg = ctx.state.lock().await.config.gemini_web.clone();
+            let message = match list_web_chats(&cfg).await {
+                Ok(list) => {
+                    let count = list.len();
+                    let mut st = ctx.state.lock().await;
+                    st.web_chats = list.clone();
+                    st.emit(HubPayload::WebChatsUpdated { web_chats: list });
+                    format!("Reloaded {count} Gemini Web chats")
+                }
+                Err(e) => {
+                    let cached_len = ctx.state.lock().await.web_chats.len();
+                    format!("Gemini Web reload offline ({cached_len} cached): {e}")
+                }
+            };
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message,
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::GwSave => {
+            let st = ctx.state.lock().await;
+            if let Err(e) = save_chat_bindings_0600(&st.state_dir, &st.chat_bindings) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!("Saved {} Gemini Web bindings", st.chat_bindings.len()),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::MemoryStatus => {
+            let st = ctx.state.lock().await;
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!(
+                        "Memory status: {} sessions, {} web bindings",
+                        st.sessions.len(),
+                        st.chat_bindings.len()
+                    ),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::MemorySync => {
+            let st = ctx.state.lock().await;
+            let _ = save_chat_bindings_0600(&st.state_dir, &st.chat_bindings);
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!("Memory synced ({} sessions)", st.sessions.len()),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
     if let AgyCommandRequest::LoadSavedSession {
         ref acp_session_id,
         ref cwd,
@@ -4536,6 +4621,111 @@ for line in sys.stdin:
             let st = ctx.state.lock().await;
             assert_eq!(st.sessions.get(&sid).unwrap().queued_prompts.len(), 1);
         }
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn activate_clears_archived_and_unread_done_and_btw_abort_and_agy_commands() {
+        let dir = std::env::temp_dir().join(format!("agy-hub-b1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = agy_core::config::resolve_hub_paths_from_env(
+            Some(&dir.join("run")),
+            Some(&dir.join("state")),
+            Some(&dir.join("data")),
+            &dir,
+        );
+        let ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale {
+                login: Some("owner@example.com".into()),
+            }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_api_router(ctx.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (st_c, body_c) = tcp_req_json(
+            addr,
+            "POST",
+            "/v1/sessions",
+            Some(serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st_c, 201);
+        let sid = body_c["id"].as_str().unwrap().to_string();
+
+        let tab_id = "btw-1".to_string();
+        {
+            let mut st = ctx.state.lock().await;
+            st.config.session_mux.archived_sessions.push(sid.clone());
+            let rec = st.sessions.get_mut(&sid).unwrap();
+            rec.detail.summary.unread_done = true;
+            rec.detail.summary.archived = true;
+            rec.detail.btw_tabs.push(BtwTab {
+                id: tab_id.clone(),
+                index: 1,
+                model_name: "Test".into(),
+                messages: Vec::new(),
+                working: true,
+                queued_prompts: vec!["queued-1".into()],
+            });
+        }
+
+        let (st_a, body_a) =
+            tcp_req_json(addr, "POST", &format!("/v1/sessions/{sid}/activate"), None).await;
+        assert_eq!(st_a, 200);
+        assert_eq!(body_a["unread_done"], false);
+        assert_eq!(body_a["archived"], false);
+        {
+            let st = ctx.state.lock().await;
+            assert!(!st.config.session_mux.archived_sessions.contains(&sid));
+        }
+
+        let (st_b, _) = tcp_req_json(
+            addr,
+            "POST",
+            &format!("/v1/sessions/{sid}/btw"),
+            Some(serde_json::json!({ "action": "abort_tab", "tab_id": tab_id })),
+        )
+        .await;
+        assert_eq!(st_b, 200);
+        {
+            let st = ctx.state.lock().await;
+            let tab = st.sessions[&sid]
+                .detail
+                .btw_tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .unwrap();
+            assert!(!tab.working);
+            assert!(tab.queued_prompts.is_empty());
+        }
+
+        for req in [
+            AgyCommandRequest::GwReload,
+            AgyCommandRequest::GwSave,
+            AgyCommandRequest::MemoryStatus,
+            AgyCommandRequest::MemorySync,
+        ] {
+            let (st_cmd, body_cmd) = tcp_req_json(
+                addr,
+                "POST",
+                "/v1/agy/command",
+                Some(serde_json::to_value(req).unwrap()),
+            )
+            .await;
+            assert_eq!(st_cmd, 200);
+            assert!(body_cmd["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }

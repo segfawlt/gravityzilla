@@ -385,14 +385,12 @@ for raw in sys.stdin:
     let det = client.get_session(&summary.id).await.unwrap();
     app.apply_session_detail(det);
 
-    // Default workspace screen must expose zero shortcut badges.
     let mut term = Terminal::new(TestBackend::new(130, 30)).unwrap();
     term.draw(|f| render::render(f, &app, 1_000)).unwrap();
     let initial_screen = screen_text(&term);
     assert!(!initial_screen.contains("Alt+"));
     assert!(!initial_screen.contains("Ctrl+"));
 
-    // Send Turn 1.
     for ch in "start turn 1".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_000);
     }
@@ -402,7 +400,6 @@ for raw in sys.stdin:
         }
     }
 
-    // Wait for elicitation/create over SSE to auto-open ElicitationModal.
     let elicit_deadline = Instant::now() + Duration::from_secs(5);
     while app.pending_elicitations.is_empty() {
         assert!(
@@ -417,7 +414,6 @@ for raw in sys.stdin:
     }
     assert_eq!(app.overlay, ActiveOverlay::ElicitationModal);
 
-    // Queue Turn 2 mid-turn while Turn 1 is still active.
     let turn2_req = agy_core::types::SendPromptRequest {
         text: "queued turn 2".to_string(),
         btw_tab_id: None,
@@ -426,12 +422,10 @@ for raw in sys.stdin:
     };
     client.send_prompt(&summary.id, &turn2_req).await.unwrap();
 
-    // Render and confirm ElicitationModal content is visible.
     term.draw(|f| render::render(f, &app, 2_000)).unwrap();
     let modal_screen = screen_text(&term);
     assert!(modal_screen.contains("Enter target branch"));
 
-    // Type branch value into elicitation modal and submit with Enter.
     for ch in "main".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 2_200);
     }
@@ -449,7 +443,6 @@ for raw in sys.stdin:
         .unwrap();
     assert_eq!(status.as_u16(), 200);
 
-    // Wait for both Turn 1 and auto-drained Turn 2 replies over SSE.
     let done_deadline = Instant::now() + Duration::from_secs(6);
     let (mut pid1, mut pid2) = (None, None);
     loop {
@@ -488,4 +481,306 @@ for raw in sys.stdin:
     sse_task.abort();
     server_task.abort();
     let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn full_stack_uds_vim_composer_picker_search_lock_and_switcher_unarchive() {
+    let root: PathBuf = std::env::temp_dir().join(format!(
+        "agy-vim-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock_py = root.join("mock_acp.py");
+    fs::write(
+        &mock_py,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    meth = msg.get("method", "")
+    if meth == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
+    elif meth == "session/new":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-mock-1"}}
+    elif meth == "session/prompt":
+        prompt = msg.get("params", {}).get("prompt", [])
+        text = "".join(p.get("text", "") for p in prompt if isinstance(p, dict))
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-mock-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ECHO:{text}"}
+                }
+            }
+        }
+        sys.stdout.write(json.dumps(notif) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = resolve_hub_paths_from_env(
+        Some(&root.join("run")),
+        Some(&root.join("state")),
+        Some(&root.join("data")),
+        &root,
+    );
+    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
+    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(StaticTailscaleProvider),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(mock_py);
+
+    let router = build_api_router(ctx);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(uds_listener, router).await;
+    });
+
+    let client = HubClient::from_unix(&paths.sock_path);
+    let health_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if client.health().await.is_ok() {
+            break;
+        }
+        assert!(Instant::now() < health_deadline, "hub UDS health timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let mut app = App::new(root.to_string_lossy().into_owned());
+    app.apply_bootstrap(boot);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<agy_core::types::HubEnvelope>();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    let s1 = client
+        .create_session(&CreateSessionRequest {
+            cwd: root.to_string_lossy().into_owned(),
+            title: Some("Alpha".to_string()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+        })
+        .await
+        .unwrap();
+    client
+        .rename_session(
+            &s1.id,
+            &agy_core::types::RenameSessionRequest {
+                title: "Alpha".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = client
+        .create_session(&CreateSessionRequest {
+            cwd: root.to_string_lossy().into_owned(),
+            title: Some("Beta".to_string()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+        })
+        .await
+        .unwrap();
+
+    async fn drain_until(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<agy_core::types::HubEnvelope>,
+        pred: impl Fn(&App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pred(app) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for SSE predicate");
+            let env = tokio::time::timeout(rem, rx.recv())
+                .await
+                .expect("SSE timeout")
+                .expect("SSE closed");
+            let _ = app.apply_envelope(env, 1000);
+        }
+    }
+
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.sessions.iter().any(|s| s.id == s1.id) && a.sessions.iter().any(|s| s.id == s2.id)
+    })
+    .await;
+
+    client.archive_session(&s2.id).await.unwrap();
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.sessions.iter().any(|s| s.id == s2.id && s.archived)
+    })
+    .await;
+
+    let key = |code, mods| KeyEvent::new(code, mods);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::ALT), 1000);
+    assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+    assert!(!app.switcher_search_mode);
+
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1010);
+    while let Some(idx) = app
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s2.id)
+        && app.switcher.selected_idx != idx
+    {
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1020);
+    }
+    let cmds = app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1030);
+    for cmd in cmds {
+        match cmd {
+            HubCommand::ActivateSession(id) => {
+                let _ = client.activate_session(&id).await.unwrap();
+            }
+            HubCommand::LoadSessionDetail(id) => {
+                let detail = client.get_session(&id).await.unwrap();
+                app.apply_session_detail(detail);
+            }
+            _ => {}
+        }
+    }
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.sessions
+            .iter()
+            .any(|s| s.id == s2.id && !s.archived && !s.unread_done)
+    })
+    .await;
+    assert_eq!(app.active_session_id.as_deref(), Some(s2.id.as_str()));
+
+    for ch in "draft beta wrong".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), 1100);
+    }
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1110);
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE), 1120);
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE), 1130);
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::NONE), 1140);
+    assert_eq!(app.editor.text().trim_end(), "draft beta");
+
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1150);
+    assert_eq!(app.editor.text(), "draft beta wrong");
+
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), 1160);
+    assert_eq!(app.editor.text().trim_end(), "draft beta");
+
+    app.open_switcher("", 1170);
+    assert!(app.switcher.visible_rows().0.iter().any(|r| r.session_id == s1.id));
+    while let Some(idx) = app
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s1.id)
+        && app.switcher.selected_idx != idx
+    {
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1180);
+    }
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1190) {
+        match cmd {
+            HubCommand::ActivateSession(id) => {
+                let _ = client.activate_session(&id).await.unwrap();
+            }
+            HubCommand::LoadSessionDetail(id) => {
+                let detail = client.get_session(&id).await.unwrap();
+                app.apply_session_detail(detail);
+            }
+            _ => {}
+        }
+    }
+    assert!(app.editor.text().is_empty());
+
+    app.open_switcher("", 1200);
+    while let Some(idx) = app
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s2.id)
+        && app.switcher.selected_idx != idx
+    {
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1210);
+    }
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1220) {
+        match cmd {
+            HubCommand::ActivateSession(id) => {
+                let _ = client.activate_session(&id).await.unwrap();
+            }
+            HubCommand::LoadSessionDetail(id) => {
+                let detail = client.get_session(&id).await.unwrap();
+                app.apply_session_detail(detail);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(app.editor.text().trim_end(), "draft beta");
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1225);
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE), 1228);
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1230);
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE), 1240);
+    let send_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1250);
+    for cmd in send_cmds {
+        if let HubCommand::SendPrompt { session_id, req } = cmd {
+            client.send_prompt(&session_id, &req).await.unwrap();
+        }
+    }
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.active_messages()
+            .iter()
+            .any(|m| m.text.contains("ECHO:draft beta!"))
+    })
+    .await;
+
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::ALT), 1300);
+    assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE), 1310);
+    assert!(app.picker.search_mode);
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), 1320);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1330);
+    assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
+    assert!(!app.picker.search_mode);
+
+    let lock_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1340);
+    assert!(!lock_cmds.is_empty());
+    let picker_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1350);
+    assert_eq!(app.overlay, ActiveOverlay::None);
+    for cmd in picker_cmds {
+        if let HubCommand::UpdateModel { session_id, req } = cmd {
+            client.update_model(&session_id, &req).await.unwrap();
+        }
+    }
+
+    sse_task.abort();
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
 }

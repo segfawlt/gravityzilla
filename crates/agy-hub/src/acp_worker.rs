@@ -696,6 +696,15 @@ impl AcpWorkerManager {
                 saved_sessions: vec![],
                 loaded_session: None,
             }),
+            AgyCommandRequest::GwReload
+            | AgyCommandRequest::GwSave
+            | AgyCommandRequest::MemoryStatus
+            | AgyCommandRequest::MemorySync => Ok(AgyCommandResponse {
+                message: "Handled by hub".to_string(),
+                auth_methods: vec![],
+                saved_sessions: vec![],
+                loaded_session: None,
+            }),
         }
     }
 }

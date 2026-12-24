@@ -7,9 +7,17 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const BG_TASK_STALE_MS: u64 = 30 * 60 * 1000;
+pub const MAX_MARGIN_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub const CANONICAL_USED_CATEGORIES: [&str; 7] = [
-    "files", "edits", "shell", "search", "web", "mcp", "agents",
+    "files",
+    "memory",
+    "learnings",
+    "skills",
+    "shell",
+    "web",
+    "agents",
 ];
+const LEGACY_TRANSCRIPT_CATEGORIES: [&str; 3] = ["edits", "search", "mcp"];
 
 pub fn is_valid_cid(cid: &str) -> bool {
     (4..=128).contains(&cid.len())
@@ -57,30 +65,50 @@ pub fn read_full_margin_and_tasks(
     let sys_margin = brain_dir.join(".system_generated/margin");
 
     for base in [&sys_margin, brain_dir] {
-        if let Some(v) = read_json(base.join("intent.json")) {
+        if let Some(v) = read_json_under(brain_dir, base.join("intent.json")) {
             apply_intent(&mut m, &v);
         }
-        if let Some(v) = read_json(base.join("topics.json")) {
+        if let Some(v) = read_json_under(brain_dir, base.join("topics.json")) {
             apply_topics(&mut m, &v);
         }
-        if let Some(v) = read_json(base.join("outcome.json")) {
+        if let Some(v) = read_json_under(brain_dir, base.join("outcome.json")) {
             apply_outcome(&mut m, &v);
         }
-        if let Some(v) = read_json(base.join("used.json")) {
+        if let Some(v) = read_json_under(brain_dir, base.join("used.json")) {
             merge_used_object(&mut m, &v);
+            merge_used_new_map(&mut m, &v);
         }
     }
-    scan_transcript_used(brain_dir.join("transcript.jsonl"), &mut m);
+    scan_transcript_used(brain_dir, brain_dir.join("transcript.jsonl"), &mut m);
 
     for (k, c) in m.used_counts.clone() {
         let e = m.used_details.entry(k).or_default();
         e.count = e.count.max(c);
     }
 
+    if let Some(h) = home {
+        m.playwright_enabled = detect_playwright_enabled(h);
+    }
+
+    if let (Some(h), Some(id)) = (home, cid)
+        && is_valid_cid(id)
+        && let Some(v) = read_json_under(
+            h,
+            h.join(".gemini/diagnostics/sessions")
+                .join(format!("{id}.json")),
+        )
+    {
+        apply_session_diagnostics(&mut m, &v);
+    }
+
     let mut fully_idle = None;
     if let (Some(h), Some(id)) = (home, cid)
         && is_valid_cid(id)
-        && let Some(v) = read_json(h.join(".gemini/watchdog/sessions").join(format!("{id}.json")))
+        && let Some(v) = read_json_under(
+            h,
+            h.join(".gemini/watchdog/sessions")
+                .join(format!("{id}.json")),
+        )
     {
         m.watchdog_enabled = true;
         m.watchdog_status = get_str(&v, &["status"]).map(str::to_string);
@@ -95,15 +123,99 @@ pub fn read_full_margin_and_tasks(
             .and_then(Value::as_bool);
     }
 
-    let tasks = scan_bg_tasks(&brain_dir.join(".system_generated/tasks"), fully_idle, now_ms);
+    let tasks = scan_bg_tasks(
+        brain_dir,
+        &brain_dir.join(".system_generated/tasks"),
+        fully_idle,
+        now_ms,
+    );
     (m, tasks, fully_idle)
 }
 
-fn read_json(path: PathBuf) -> Option<Value> {
-    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
-        return None;
+fn read_bounded_under_root(root: &Path, path: &Path, max_bytes: usize) -> Option<String> {
+    crate::security::read_regular_file_nofollow(path, &[root.to_path_buf()], max_bytes).ok()
+}
+
+fn read_json_under(root: &Path, path: PathBuf) -> Option<Value> {
+    let raw = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES)?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn detect_playwright_enabled(home: &Path) -> bool {
+    let Some(v) = read_json_under(home, home.join(".gemini/mcp_config.json")) else {
+        return false;
+    };
+    let Some(servers) = v.get("mcpServers").and_then(Value::as_object) else {
+        return false;
+    };
+    for key in ["playwright", "playwright-mcp"] {
+        if let Some(entry) = servers.get(key).and_then(Value::as_object) {
+            let disabled = entry
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = entry
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !disabled && enabled {
+                return true;
+            }
+        }
     }
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    false
+}
+
+fn apply_session_diagnostics(m: &mut MarginSummary, v: &Value) {
+    let has_explicit_outcome_failure = !m.diag_ok && !m.diag_items.is_empty();
+    if has_explicit_outcome_failure {
+        return;
+    }
+    if let Some(en) = v
+        .get("diag_enabled")
+        .or_else(|| v.get("enabled"))
+        .or_else(|| v.get("diagnostics").and_then(|d| d.get("enabled")))
+        .and_then(Value::as_bool)
+    {
+        m.diag_enabled = en;
+    } else {
+        m.diag_enabled = true;
+    }
+    if m.diag_items.is_empty()
+        && let Some(arr) = v
+            .get("diag_items")
+            .or_else(|| v.get("items"))
+            .or_else(|| v.get("diagnostics").and_then(|d| d.get("items")))
+            .and_then(Value::as_array)
+    {
+        m.diag_items = arr
+            .iter()
+            .filter_map(|it| {
+                Some(DiagAlert {
+                    file: get_str(it, &["file", "path"])?.into(),
+                    summary: get_str(it, &["summary", "message"]).unwrap_or("").into(),
+                })
+            })
+            .collect();
+    }
+    if let Some(errs) = v
+        .get("diag_errors")
+        .or_else(|| v.get("errors"))
+        .and_then(Value::as_u64)
+    {
+        m.diag_errors = m.diag_errors.max(errs as u32);
+    } else if !m.diag_items.is_empty() {
+        m.diag_errors = m.diag_errors.max(m.diag_items.len() as u32);
+    }
+    if let Some(ok) = v
+        .get("diag_ok")
+        .or_else(|| v.get("ok"))
+        .and_then(Value::as_bool)
+    {
+        m.diag_ok = m.diag_ok && ok;
+    } else if m.diag_errors > 0 || !m.diag_items.is_empty() {
+        m.diag_ok = false;
+    }
 }
 
 fn get_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -182,6 +294,7 @@ fn apply_intent(m: &mut MarginSummary, v: &Value) {
     if let Some(d) = v.get("used_details").or_else(|| v.get("used")) {
         merge_used_object(m, d);
     }
+    merge_used_new_map(m, v);
 }
 
 fn apply_topics(m: &mut MarginSummary, v: &Value) {
@@ -295,6 +408,7 @@ fn apply_outcome(m: &mut MarginSummary, v: &Value) {
     if let Some(d) = v.get("used_details").or_else(|| v.get("used")) {
         merge_used_object(m, d);
     }
+    merge_used_new_map(m, v);
 }
 
 fn merge_used_counts(m: &mut MarginSummary, v: &Value) {
@@ -308,8 +422,44 @@ fn merge_used_counts(m: &mut MarginSummary, v: &Value) {
     }
 }
 
+fn push_used_new_item(m: &mut MarginSummary, cat: &str, name: String) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let list = m.used_new_items.entry(cat.into()).or_default();
+    if !list.iter().any(|s| s == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn merge_used_new_map(m: &mut MarginSummary, v: &Value) {
+    for key in ["used_new", "new_items", "added"] {
+        if let Some(obj) = v.get(key).and_then(Value::as_object) {
+            for (cat, val) in obj {
+                if let Some(arr) = val.as_array() {
+                    for it in arr {
+                        let name = match it {
+                            Value::String(s) if !s.trim().is_empty() => Some(s.trim()),
+                            Value::Object(_) => get_str(it, &["name", "path", "cmd", "query"]),
+                            _ => None,
+                        };
+                        if let Some(n) = name {
+                            push_used_new_item(m, cat, n.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_pasteable_category(cat: &str) -> bool {
+    matches!(cat, "files" | "edits" | "memory" | "learnings" | "skills")
+}
+
 fn push_used_item(m: &mut MarginSummary, cat: &str, name: String) {
-    let paste_path = matches!(cat, "files" | "edits").then(|| name.clone());
+    let paste_path = is_pasteable_category(cat).then(|| name.clone());
     let c = m.used_details.entry(cat.into()).or_default();
     if !c.items.iter().any(|i| i.name == name) {
         c.items.push(UsedItem { name, paste_path });
@@ -324,6 +474,9 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
         return;
     };
     for (cat, val) in obj {
+        if matches!(cat.as_str(), "used_new" | "new_items" | "added") {
+            continue;
+        }
         match val {
             Value::Array(arr) => {
                 for it in arr {
@@ -334,6 +487,14 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
                     };
                     if let Some(n) = name {
                         push_used_item(m, cat, n.into());
+                        let is_new = it
+                            .get("is_new")
+                            .or_else(|| it.get("new"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_new {
+                            push_used_new_item(m, cat, n.into());
+                        }
                     }
                 }
             }
@@ -345,6 +506,7 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
                 if let Some(n) = co.get("agent_count").and_then(Value::as_u64) {
                     c.agent_count = c.agent_count.max(n as u32);
                 }
+                let mut newly_flagged = Vec::new();
                 if let Some(arr) = co.get("items").and_then(Value::as_array) {
                     for it in arr {
                         let name = match it {
@@ -359,21 +521,52 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
                                 .get("paste_path")
                                 .and_then(Value::as_str)
                                 .map(Into::into)
-                                .or_else(|| {
-                                    matches!(cat.as_str(), "files" | "edits").then(|| n.clone())
-                                });
+                                .or_else(|| is_pasteable_category(cat.as_str()).then(|| n.clone()));
                             if !c.items.iter().any(|i| i.name == n) {
                                 c.items.push(UsedItem {
-                                    name: n,
+                                    name: n.clone(),
                                     paste_path,
                                 });
+                            }
+                            let is_new = it
+                                .get("is_new")
+                                .or_else(|| it.get("new"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if is_new {
+                                newly_flagged.push(n);
                             }
                         }
                     }
                     c.count = c.count.max(c.items.len() as u32);
                 }
+                for key in ["new", "new_items", "added"] {
+                    if let Some(arr) = co.get(key).and_then(Value::as_array) {
+                        for it in arr {
+                            let name = match it {
+                                Value::String(s) if !s.trim().is_empty() => Some(s.trim()),
+                                Value::Object(_) => {
+                                    get_str(it, &["name", "path", "cmd", "query"])
+                                }
+                                _ => None,
+                            };
+                            if let Some(n) = name {
+                                newly_flagged.push(n.to_string());
+                            }
+                        }
+                    }
+                }
+                if newly_flagged.is_empty() && co.get("new").is_some() {
+                    let take_n = c.items.len().min(2);
+                    for it in c.items.iter().rev().take(take_n) {
+                        newly_flagged.push(it.name.clone());
+                    }
+                }
                 let cnt = m.used_counts.entry(cat.clone()).or_insert(0);
                 *cnt = (*cnt).max(c.count);
+                for n in newly_flagged {
+                    push_used_new_item(m, cat, n);
+                }
             }
             Value::Number(n) => {
                 if let Some(u) = n.as_u64() {
@@ -386,27 +579,41 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
     }
 }
 
-fn scan_transcript_used(path: PathBuf, m: &mut MarginSummary) {
-    if !fs::symlink_metadata(&path).is_ok_and(|mt| mt.file_type().is_file()) {
-        return;
-    }
-    let Ok(raw) = fs::read_to_string(path) else {
+fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
+    let Some(raw) = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES) else {
         return;
     };
     for line in raw.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if let Some(cat) = get_str(&v, &["category", "used_category"])
-            && CANONICAL_USED_CATEGORIES.contains(&cat)
-            && let Some(name) = get_str(&v, &["name", "path", "target", "cmd"])
-        {
-            push_used_item(m, cat, name.into());
+        if let Some(raw_cat) = get_str(&v, &["category", "used_category"]) {
+            let mapped_cat = if CANONICAL_USED_CATEGORIES.contains(&raw_cat) {
+                Some(raw_cat)
+            } else if LEGACY_TRANSCRIPT_CATEGORIES.contains(&raw_cat) {
+                match raw_cat {
+                    "edits" | "search" => Some("files"),
+                    "mcp" => Some("web"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(cat) = mapped_cat
+                && let Some(name) = get_str(&v, &["name", "path", "target", "cmd"])
+            {
+                push_used_item(m, cat, name.into());
+            }
         }
     }
 }
 
-fn scan_bg_tasks(dir: &Path, fully_idle: Option<bool>, now_ms: u64) -> Vec<BgTaskInfo> {
+fn scan_bg_tasks(
+    root: &Path,
+    dir: &Path,
+    fully_idle: Option<bool>,
+    now_ms: u64,
+) -> Vec<BgTaskInfo> {
     if fully_idle == Some(true) {
         return Vec::new();
     }
@@ -441,8 +648,7 @@ fn scan_bg_tasks(dir: &Path, fully_idle: Option<bool>, now_ms: u64) -> Vec<BgTas
         if now_ms > 0 && now_ms.saturating_sub(updated_at_ms) > BG_TASK_STALE_MS {
             continue;
         }
-        let description = fs::read_to_string(&path)
-            .ok()
+        let description = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES)
             .and_then(|s| {
                 s.lines()
                     .map(|l| {
@@ -605,5 +811,88 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_symlink_and_oversize_json_and_detects_playwright_and_canonical_categories() {
+        let root = tmp_dir("sec");
+        let cid = "cid-sec-1";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let margin_dir = brain.join(".system_generated/margin");
+        fs::create_dir_all(&margin_dir).unwrap();
+
+        let secret = root.join("secret.json");
+        fs::write(&secret, r#"{"ask":"should-not-read"}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, margin_dir.join("intent.json")).unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        #[cfg(unix)]
+        assert!(m.ask.is_none());
+
+        let _ = fs::remove_file(margin_dir.join("intent.json"));
+        let huge = format!(r#"{{"ask":"{}"}}"#, "x".repeat(MAX_MARGIN_JSON_BYTES + 128));
+        fs::write(margin_dir.join("intent.json"), huge).unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        assert!(m.ask.is_none());
+
+        fs::write(
+            root.join(".gemini/mcp_config.json"),
+            r#"{"mcpServers":{"playwright":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        assert!(m.playwright_enabled);
+
+        fs::write(
+            root.join(".gemini/mcp_config.json"),
+            r#"{"mcpServers":{"playwright":{"command":"npx","disabled":true}}}"#,
+        )
+        .unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        assert!(!m.playwright_enabled);
+
+        assert_eq!(
+            CANONICAL_USED_CATEGORIES,
+            [
+                "files",
+                "memory",
+                "learnings",
+                "skills",
+                "shell",
+                "web",
+                "agents"
+            ]
+        );
+        fs::write(
+            margin_dir.join("used.json"),
+            r#"{"edits":["src/app.rs"],"skills":[{"name":"rust","is_new":true}]}"#,
+        )
+        .unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        assert_eq!(
+            m.used_details["edits"].items[0].paste_path.as_deref(),
+            Some("src/app.rs")
+        );
+        assert_eq!(m.used_new_items["skills"], vec!["rust".to_string()]);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_intermediate_symlinked_system_generated_dir() {
+        let root = tmp_dir("inter_sym");
+        let outside = tmp_dir("outside");
+        let outside_margin = outside.join("margin");
+        fs::create_dir_all(&outside_margin).unwrap();
+        fs::write(outside_margin.join("intent.json"), r#"{"ask":"escaped"}"#).unwrap();
+        let brain = root.join(".gemini/antigravity/brain/cid-sym");
+        fs::create_dir_all(&brain).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, brain.join(".system_generated")).unwrap();
+        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some("cid-sym"), 1_000);
+        #[cfg(unix)]
+        assert!(m.ask.is_none());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

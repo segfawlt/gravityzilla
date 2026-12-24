@@ -53,6 +53,7 @@ pub struct SwitcherState {
     pub query: String,
     pub selected_idx: usize,
     pub empty_expanded: bool,
+    pub show_archived: bool,
     pub preview_expanded_narrow: bool,
     rows: Vec<SwitcherRow>,
     hidden_empty_count: usize,
@@ -67,6 +68,7 @@ impl std::fmt::Debug for SwitcherState {
             .field("query", &self.query)
             .field("selected_idx", &self.selected_idx)
             .field("empty_expanded", &self.empty_expanded)
+            .field("show_archived", &self.show_archived)
             .field("preview_expanded_narrow", &self.preview_expanded_narrow)
             .field("rows", &self.rows)
             .field("hidden_empty_count", &self.hidden_empty_count)
@@ -80,6 +82,7 @@ impl Clone for SwitcherState {
             query: self.query.clone(),
             selected_idx: self.selected_idx,
             empty_expanded: self.empty_expanded,
+            show_archived: self.show_archived,
             preview_expanded_narrow: self.preview_expanded_narrow,
             rows: self.rows.clone(),
             hidden_empty_count: self.hidden_empty_count,
@@ -102,6 +105,7 @@ impl SwitcherState {
             query: String::new(),
             selected_idx: 0,
             empty_expanded: false,
+            show_archived: false,
             preview_expanded_narrow: false,
             rows: Vec::new(),
             hidden_empty_count: 0,
@@ -114,6 +118,7 @@ impl SwitcherState {
     pub fn open_with_seed(&mut self, seed: &str, sessions: &[SessionSummary], now_ms: u64) {
         self.query = seed.to_string();
         self.selected_idx = 0;
+        self.show_archived = false;
         self.pending_sessions = None;
         self.last_interaction_ms = Some(now_ms);
         self.rebuild(sessions);
@@ -136,9 +141,39 @@ impl SwitcherState {
             self.selected_idx = 0;
             return;
         }
-        let max_idx = (self.rows.len() - 1) as isize;
-        let next = (self.selected_idx as isize + delta).clamp(0, max_idx);
-        self.selected_idx = next as usize;
+        self.selected_idx =
+            (self.selected_idx as isize + delta).clamp(0, (self.rows.len() - 1) as isize) as usize;
+    }
+
+    pub fn jump_repo_section(&mut self, delta: isize, sessions: &[SessionSummary], now_ms: u64) {
+        self.last_interaction_ms = Some(now_ms);
+        if self.rows.is_empty() {
+            self.selected_idx = 0;
+            return;
+        }
+        let mut section_starts = Vec::new();
+        let mut prev_group: Option<&str> = None;
+        for (idx, row) in self.rows.iter().enumerate() {
+            let group = sessions
+                .iter()
+                .find(|s| s.id == row.session_id)
+                .map(|s| s.repo_group.as_str())
+                .unwrap_or("");
+            if prev_group != Some(group) {
+                section_starts.push(idx);
+                prev_group = Some(group);
+            }
+        }
+        if section_starts.len() <= 1 {
+            self.selected_idx = section_starts[0];
+            return;
+        }
+        let cur_sec = section_starts
+            .iter()
+            .rposition(|&start| start <= self.selected_idx)
+            .unwrap_or(0);
+        let next_sec = (cur_sec as isize + delta).rem_euclid(section_starts.len() as isize) as usize;
+        self.selected_idx = section_starts[next_sec];
     }
 
     pub fn is_frozen(&self, now_ms: u64) -> bool {
@@ -154,7 +189,7 @@ impl SwitcherState {
         if self.is_frozen(now_ms) {
             let live_ids: HashSet<&str> = sessions
                 .iter()
-                .filter(|s| !s.archived)
+                .filter(|s| self.show_archived || !s.archived)
                 .map(|s| s.id.as_str())
                 .collect();
             for row in &mut self.rows {
@@ -187,6 +222,12 @@ impl SwitcherState {
         self.rebuild(sessions);
     }
 
+    pub fn toggle_show_archived(&mut self, sessions: &[SessionSummary]) {
+        self.show_archived = !self.show_archived;
+        self.selected_idx = 0;
+        self.rebuild(sessions);
+    }
+
     pub fn visible_rows(&self) -> (&[SwitcherRow], usize) {
         (&self.rows, self.hidden_empty_count)
     }
@@ -201,33 +242,28 @@ impl SwitcherState {
         }
         sessions
             .iter()
-            .find(|s| !s.archived && s.slot_number == slot)
+            .find(|s| (self.show_archived || !s.archived) && s.slot_number == slot)
             .map(|s| s.id.clone())
     }
 
     fn rebuild(&mut self, sessions: &[SessionSummary]) {
         let mode = parse_switcher_query(&self.query);
-        let mut needle_buf = Vec::new();
-        let mut hay_buf = Vec::new();
-        let mut hidden_empty = 0usize;
-        let mut rows = Vec::new();
-
+        let (mut needle_buf, mut hay_buf) = (Vec::new(), Vec::new());
+        let (mut hidden_empty, mut rows) = (0usize, Vec::new());
         let (needle, tag_filter) = match &mode {
             SwitcherMode::Sessions { query } => (query.as_str(), None),
             SwitcherMode::StatusFilter { tag } => ("", Some(tag.to_ascii_lowercase())),
             _ => ("", None),
         };
-
         for s in sessions {
-            if s.archived {
+            if s.archived && !self.show_archived {
                 continue;
             }
-            let is_empty = should_auto_reap_on_switch_away(s);
+            let is_empty = !s.archived && should_auto_reap_on_switch_away(s);
             if is_empty && !self.empty_expanded && needle.is_empty() && tag_filter.is_none() {
                 hidden_empty += 1;
                 continue;
             }
-
             if let Some(ref tag) = tag_filter {
                 let phase_str = match s.phase {
                     SessionPhase::Idle => "idle",
@@ -236,12 +272,10 @@ impl SwitcherState {
                     SessionPhase::Aborted => "aborted",
                     SessionPhase::Failed => "failed error",
                 };
-                let matches_empty = tag == "empty" && is_empty;
-                if !matches_empty && !phase_str.contains(tag.as_str()) {
+                if !(tag == "empty" && is_empty) && !phase_str.contains(tag.as_str()) {
                     continue;
                 }
             }
-
             let score = if needle.is_empty() {
                 0
             } else {
@@ -252,14 +286,14 @@ impl SwitcherState {
                     s.cwd,
                     s.git.branch.as_deref().unwrap_or("")
                 );
-                let hay_u32 = Utf32Str::new(&hay, &mut hay_buf);
-                let needle_u32 = Utf32Str::new(needle, &mut needle_buf);
-                let Some(sc) = self.matcher.fuzzy_match(hay_u32, needle_u32) else {
+                let Some(sc) = self.matcher.fuzzy_match(
+                    Utf32Str::new(&hay, &mut hay_buf),
+                    Utf32Str::new(needle, &mut needle_buf),
+                ) else {
                     continue;
                 };
                 u32::from(sc)
             };
-
             rows.push(SwitcherRow {
                 session_id: s.id.clone(),
                 indent_fork: s.parent_id.is_some(),
@@ -267,11 +301,9 @@ impl SwitcherState {
                 score,
             });
         }
-
         if !needle.is_empty() {
             rows.sort_by_key(|a| std::cmp::Reverse(a.score));
         }
-
         self.rows = rows;
         self.hidden_empty_count = hidden_empty;
         if self.selected_idx >= self.rows.len() {
@@ -349,21 +381,20 @@ mod tests {
         );
         assert_eq!(
             parse_switcher_query(">new"),
-            SwitcherMode::ActionCommand { cmd: "new".into() }
+            SwitcherMode::ActionCommand {
+                cmd: "new".into()
+            }
         );
-
         let empty = make_session("e", 1, "(empty)", 0, SessionPhase::Idle);
         let busy = make_session("b", 2, "busy", 0, SessionPhase::Working);
         let used = make_session("u", 3, "used", 2, SessionPhase::Idle);
         assert!(should_auto_reap_on_switch_away(&empty));
         assert!(!should_auto_reap_on_switch_away(&busy));
         assert!(!should_auto_reap_on_switch_away(&used));
-
         let mut st = SwitcherState::new();
-        st.open_with_seed("#empty", &[empty.clone(), used.clone()], 100);
-        let (rows, _) = st.visible_rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].session_id, "e");
+        st.open_with_seed("#empty", &[empty, used], 100);
+        assert_eq!(st.visible_rows().0.len(), 1);
+        assert_eq!(st.visible_rows().0[0].session_id, "e");
     }
 
     #[test]
@@ -372,21 +403,61 @@ mod tests {
         let s1 = make_session("s1", 1, "Alpha", 2, SessionPhase::Idle);
         let s2 = make_session("s2", 2, "Beta", 2, SessionPhase::Idle);
         let empty = make_session("e1", 3, "(empty)", 0, SessionPhase::Idle);
-
-        st.open_with_seed("", &[s1.clone(), s2.clone(), empty], 1_000);
-        let (rows, hidden) = st.visible_rows();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(hidden, 1);
-
-        st.ingest_live_sessions(vec![s1.clone()], 1_500);
-        let (rows, _) = st.visible_rows();
-        assert_eq!(rows.len(), 2);
-        assert!(!rows[0].tombstoned);
-        assert!(rows[1].tombstoned);
-
+        st.open_with_seed("", &[s1.clone(), s2, empty], 1_000);
+        assert_eq!(st.visible_rows().0.len(), 2);
+        assert_eq!(st.visible_rows().1, 1);
+        st.ingest_live_sessions(vec![s1], 1_500);
+        assert_eq!(st.visible_rows().0.len(), 2);
+        assert!(!st.visible_rows().0[0].tombstoned);
+        assert!(st.visible_rows().0[1].tombstoned);
         st.flush_pending(3_000);
-        let (rows, _) = st.visible_rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].session_id, "s1");
+        assert_eq!(st.visible_rows().0.len(), 1);
+        assert_eq!(st.visible_rows().0[0].session_id, "s1");
+    }
+
+    #[test]
+    fn toggle_show_archived_includes_and_resets_on_open() {
+        let s1 = make_session("s1", 1, "Active", 2, SessionPhase::Idle);
+        let mut arch = make_session("s2", 2, "Archived", 2, SessionPhase::Idle);
+        arch.archived = true;
+        let sessions = vec![s1, arch];
+        let mut st = SwitcherState::new();
+        st.open_with_seed("", &sessions, 100);
+        assert!(!st.show_archived);
+        assert_eq!(st.visible_rows().0.len(), 1);
+        assert_eq!(st.try_digit_jump('2', &sessions), None);
+        st.toggle_show_archived(&sessions);
+        assert!(st.show_archived);
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(st.visible_rows().0.len(), 2);
+        assert_eq!(st.try_digit_jump('2', &sessions), Some("s2".to_string()));
+        st.open_with_seed("", &sessions, 200);
+        assert!(!st.show_archived);
+        assert_eq!(st.visible_rows().0.len(), 1);
+    }
+
+    #[test]
+    fn jump_repo_section_wraps_across_groups() {
+        let (mut a1, mut a2, mut b1, mut c1) = (
+            make_session("a1", 1, "A1", 2, SessionPhase::Idle),
+            make_session("a2", 2, "A2", 2, SessionPhase::Idle),
+            make_session("b1", 3, "B1", 2, SessionPhase::Idle),
+            make_session("c1", 4, "C1", 2, SessionPhase::Idle),
+        );
+        a1.repo_group = "alpha".into();
+        a2.repo_group = "alpha".into();
+        b1.repo_group = "beta".into();
+        c1.repo_group = "gamma".into();
+        let sessions = vec![a1, a2, b1, c1];
+        let mut st = SwitcherState::new();
+        st.open_with_seed("", &sessions, 100);
+        st.jump_repo_section(1, &sessions, 200);
+        assert_eq!(st.selected_idx, 2);
+        st.jump_repo_section(1, &sessions, 300);
+        assert_eq!(st.selected_idx, 3);
+        st.jump_repo_section(1, &sessions, 400);
+        assert_eq!(st.selected_idx, 0);
+        st.jump_repo_section(-1, &sessions, 500);
+        assert_eq!(st.selected_idx, 3);
     }
 }

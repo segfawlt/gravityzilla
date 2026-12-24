@@ -264,6 +264,24 @@ impl KeyChord {
             key,
         })
     }
+
+    pub fn matches_key_parts(&self, alt: bool, ctrl: bool, shift: bool, key: ChordKey) -> bool {
+        let norm_key = match key {
+            ChordKey::Char(c) => ChordKey::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
+        self.alt == alt && self.ctrl == ctrl && self.shift == shift && self.key == norm_key
+    }
+}
+
+pub fn matches_keymap_str(
+    spec: &str,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    key: ChordKey,
+) -> bool {
+    KeyChord::parse(spec).is_some_and(|chord| chord.matches_key_parts(alt, ctrl, shift, key))
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -437,5 +455,18 @@ mod tests {
         );
         assert_eq!(KeyChord::parse(""), None);
         assert_eq!(KeyChord::parse("alt+unknownkey"), None);
+    }
+
+    #[test]
+    fn matches_key_parts_and_keymap_str() {
+        let chord = KeyChord::parse("Ctrl+Shift+S").unwrap();
+        assert!(chord.matches_key_parts(false, true, true, ChordKey::Char('s')));
+        assert!(chord.matches_key_parts(false, true, true, ChordKey::Char('S')));
+        assert!(!chord.matches_key_parts(true, true, true, ChordKey::Char('s')));
+        assert!(!chord.matches_key_parts(false, true, false, ChordKey::Char('s')));
+        assert!(matches_keymap_str("alt+space", true, false, false, ChordKey::Space));
+        assert!(matches_keymap_str("Alt+P", true, false, false, ChordKey::Char('P')));
+        assert!(!matches_keymap_str("alt+unknownkey", true, false, false, ChordKey::Char('u')));
+        assert!(!matches_keymap_str("", false, false, false, ChordKey::Enter));
     }
 }

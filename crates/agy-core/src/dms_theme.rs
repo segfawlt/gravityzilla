@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const REQUIRED_COLOR_KEYS: [&str; 13] = [
     "surface",
@@ -314,6 +314,16 @@ pub fn palette_from_dms(input: &DmsPaletteInput, source: Option<String>, no_bg: 
     } else {
         input.surface_container_low
     };
+    let toast_bg = if input.surface_container_highest != input.surface_container_high {
+        input.surface_container_highest
+    } else {
+        input.surface_container_high.mix(input.primary, 0.14)
+    };
+    let user_msg_bg = if input.surface_container != input.surface_container_high {
+        input.surface_container
+    } else {
+        input.surface_container_low
+    };
     let tint_weight = if input.mode == ThemeMode::Dark {
         0.18
     } else {
@@ -327,8 +337,8 @@ pub fn palette_from_dms(input: &DmsPaletteInput, source: Option<String>, no_bg: 
         canvas_bg: input.surface,
         modal_bg,
         selected_bg: input.surface_container_high,
-        toast_bg: input.surface_container_high,
-        user_msg_bg: input.surface_container,
+        toast_bg,
+        user_msg_bg,
         rule_fg: input.outline_variant,
         focus_rule_fg: input.primary,
         accent_primary: input.primary,
@@ -359,7 +369,7 @@ pub fn default_ghostty_fallback_palette(no_bg: bool) -> UiPalette {
         canvas_bg: RgbColor::new(11, 12, 15),
         modal_bg,
         selected_bg: RgbColor::new(20, 29, 43),
-        toast_bg: RgbColor::new(20, 29, 43),
+        toast_bg: RgbColor::new(24, 34, 52),
         user_msg_bg: RgbColor::new(17, 20, 28),
         rule_fg: RgbColor::new(36, 41, 54),
         focus_rule_fg: RgbColor::new(108, 168, 255),
@@ -414,6 +424,58 @@ pub fn default_theme_candidate_paths() -> (Vec<PathBuf>, PathBuf) {
     (dms_paths, ghostty_path)
 }
 
+pub fn theme_fingerprint_from_paths(
+    dms_paths: &[PathBuf],
+    ghostty_path: &Path,
+) -> Option<(String, u128)> {
+    let mut best_dms: Option<(u128, String)> = None;
+
+    for path in dms_paths {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let nanos = mtime
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let replace = match &best_dms {
+            None => true,
+            Some((best_nanos, _)) => nanos > *best_nanos,
+        };
+        if replace {
+            best_dms = Some((nanos, path.to_string_lossy().into_owned()));
+        }
+    }
+
+    if let Some((nanos, path_str)) = best_dms {
+        return Some((path_str, nanos));
+    }
+
+    if let Ok(meta) = fs::metadata(ghostty_path)
+        && meta.is_file()
+        && let Ok(mtime) = meta.modified()
+    {
+        let nanos = mtime
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        return Some((ghostty_path.to_string_lossy().into_owned(), nanos));
+    }
+
+    None
+}
+
+pub fn live_theme_fingerprint() -> Option<(String, u128)> {
+    let (dms_paths, ghostty_path) = default_theme_candidate_paths();
+    theme_fingerprint_from_paths(&dms_paths, &ghostty_path)
+}
+
 pub fn load_live_palette_from_paths(
     dms_paths: &[PathBuf],
     ghostty_path: &Path,
@@ -431,7 +493,7 @@ pub fn load_live_palette_from_paths(
         let Ok(mtime) = meta.modified() else {
             continue;
         };
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_theme_file_bounded(path) else {
             continue;
         };
         let Some(parsed) = parse_dms_colors_json(&raw, None) else {
@@ -450,7 +512,7 @@ pub fn load_live_palette_from_paths(
         return palette_from_dms(&parsed, Some(path.to_string_lossy().into_owned()), no_bg);
     }
 
-    if let Ok(raw) = fs::read_to_string(ghostty_path)
+    if let Some(raw) = read_theme_file_bounded(ghostty_path)
         && let Some(parsed) = parse_ghostty_theme(&raw)
     {
         return palette_from_dms(
@@ -461,6 +523,32 @@ pub fn load_live_palette_from_paths(
     }
 
     default_ghostty_fallback_palette(no_bg)
+}
+
+const MAX_THEME_FILE_BYTES: usize = 256 * 1024;
+
+fn read_theme_file_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_THEME_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(MAX_THEME_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_THEME_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 pub fn load_live_palette() -> UiPalette {
@@ -585,6 +673,55 @@ palette = 6=#22d3ee
     }
 
     #[test]
+    fn toast_and_user_msg_bg_avoid_selected_bg_collision() {
+        let raw = sample_dms_json("dark", "#232836", "#232836", "#141720");
+        let mut parsed = parse_dms_colors_json(&raw, None).expect("parsed");
+        parsed.surface_container_highest = parsed.surface_container_high;
+
+        let pal = palette_from_dms(&parsed, None, false);
+        assert_ne!(pal.toast_bg, pal.selected_bg);
+        assert_ne!(pal.user_msg_bg, pal.selected_bg);
+        assert_eq!(
+            pal.toast_bg,
+            parsed.surface_container_high.mix(parsed.primary, 0.14)
+        );
+        assert_eq!(pal.user_msg_bg, parsed.surface_container_low);
+
+        let fallback = default_ghostty_fallback_palette(false);
+        assert_ne!(fallback.toast_bg, fallback.selected_bg);
+    }
+
+    #[test]
+    fn theme_fingerprint_from_paths_tracks_newest_without_reading() {
+        let dir = std::env::temp_dir().join(format!("agy-dms-fp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_missing = dir.join("missing.json");
+        let g_path = dir.join("dankcolors");
+        assert_eq!(
+            theme_fingerprint_from_paths(std::slice::from_ref(&p_missing), &g_path),
+            None
+        );
+
+        fs::write(&g_path, "not even read").unwrap();
+        let fp_ghostty = theme_fingerprint_from_paths(&[p_missing], &g_path).expect("ghostty fp");
+        assert_eq!(fp_ghostty.0, g_path.to_string_lossy());
+
+        let p_old = dir.join("old.json");
+        let p_new = dir.join("new.json");
+        fs::write(&p_old, "{invalid json}").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&p_new, "{still not parsed}").unwrap();
+
+        let fp_dms = theme_fingerprint_from_paths(&[p_old, p_new.clone()], &g_path).expect("dms fp");
+        assert_eq!(fp_dms.0, p_new.to_string_lossy());
+        assert!(fp_dms.1 >= fp_ghostty.1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mtime_precedence_and_fallback() {
         let dir = std::env::temp_dir().join(format!("agy-dms-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -608,5 +745,29 @@ palette = 6=#22d3ee
         assert_eq!(loaded.source, Some(p_new.to_string_lossy().into_owned()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_live_palette_ignores_named_fifo_without_blocking() {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let dir = std::env::temp_dir().join(format!(
+                "agy-theme-fifo-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let fifo = dir.join("colors.json");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0);
+            let p = load_live_palette_from_paths(std::slice::from_ref(&fifo), &fifo, false);
+            assert_eq!(p, default_ghostty_fallback_palette(false));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

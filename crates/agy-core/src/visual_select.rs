@@ -22,6 +22,10 @@ impl VisualRangeSelection {
         self.anchor_key = Some(anchor_key.into());
     }
 
+    pub fn select_all(&mut self, first_key: impl Into<String>) {
+        self.anchor_key = Some(first_key.into());
+    }
+
     pub fn toggle(&mut self, anchor_key: impl Into<String>) -> bool {
         if self.anchor_key.is_some() {
             self.anchor_key = None;
@@ -114,5 +118,19 @@ mod tests {
         let items = vec![("s1", 10), ("s2", 20), ("s3", 30)];
         let picked = sel.resolve_items(&items, |(k, _)| (*k).to_string(), 1);
         assert_eq!(picked, vec![&("s2", 20), &("s3", 30)]);
+    }
+
+    #[test]
+    fn select_all_anchors_first_key_for_full_range() {
+        let keys: Vec<String> = ["first", "mid", "last"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut sel = VisualRangeSelection::new();
+        sel.select_all(&keys[0]);
+        assert!(sel.is_active());
+        assert_eq!(sel.anchor_key(), Some("first"));
+        let full = sel.resolve_indices(&keys, keys.len() - 1);
+        assert_eq!(full.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
     }
 }

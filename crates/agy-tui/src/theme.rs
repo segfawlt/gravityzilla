@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 pub const CANVAS_BG: Color = Color::Rgb(11, 12, 15);
 pub const MODAL_BG: Color = Color::Rgb(15, 17, 23);
 pub const SELECTED_BG: Color = Color::Rgb(20, 29, 43);
-pub const TOAST_BG: Color = Color::Rgb(20, 29, 43);
+pub const TOAST_BG: Color = Color::Rgb(24, 34, 52);
 pub const RULE_FG: Color = Color::Rgb(36, 41, 54);
 pub const ACCENT_LAVENDER: Color = Color::Rgb(183, 148, 244);
 pub const ACCENT_BLUE: Color = Color::Rgb(108, 168, 255);
@@ -72,6 +72,15 @@ impl ThemeStyles {
         }
     }
 
+    pub fn active_card_style(&self) -> Style {
+        let s = Style::default().fg(to_ratatui_color(self.palette.text_primary));
+        if self.palette.no_bg {
+            s.add_modifier(Modifier::BOLD)
+        } else {
+            s.bg(to_ratatui_color(self.palette.user_msg_bg))
+        }
+    }
+
     pub fn user_msg_style(&self) -> Style {
         let s = Style::default().fg(to_ratatui_color(self.palette.text_primary));
         if self.palette.no_bg {
@@ -96,6 +105,68 @@ impl ThemeStyles {
         }
     }
 
+    pub fn border_style(&self, focused: bool, on_modal: bool) -> Style {
+        let fg = if focused {
+            self.palette.focus_rule_fg
+        } else {
+            self.palette.rule_fg
+        };
+        let s = Style::default().fg(to_ratatui_color(fg));
+        if self.palette.no_bg {
+            s
+        } else {
+            let bg = if on_modal {
+                self.palette.modal_bg
+            } else {
+                self.palette.canvas_bg
+            };
+            s.bg(to_ratatui_color(bg))
+        }
+    }
+
+    pub fn toast_border_style(&self, severity: ToastSeverity) -> Style {
+        let s = Style::default().fg(self.toast_color(severity));
+        if self.palette.no_bg {
+            s.add_modifier(Modifier::REVERSED)
+        } else {
+            s.bg(to_ratatui_color(self.palette.toast_bg))
+        }
+    }
+
+    pub fn code_block_style(&self) -> Style {
+        let s = Style::default().fg(to_ratatui_color(self.palette.text_primary));
+        if self.palette.no_bg {
+            s
+        } else {
+            s.bg(to_ratatui_color(self.palette.modal_bg))
+        }
+    }
+
+    pub fn inline_code_style(&self) -> Style {
+        let s = Style::default().fg(to_ratatui_color(self.palette.accent_primary));
+        if self.palette.no_bg {
+            s.add_modifier(Modifier::BOLD)
+        } else {
+            s.bg(to_ratatui_color(self.palette.modal_bg))
+        }
+    }
+
+    pub fn divider_style(&self, on_modal: bool) -> Style {
+        let s = Style::default()
+            .fg(to_ratatui_color(self.palette.rule_fg))
+            .add_modifier(Modifier::DIM);
+        if self.palette.no_bg {
+            s
+        } else {
+            let bg = if on_modal {
+                self.palette.modal_bg
+            } else {
+                self.palette.canvas_bg
+            };
+            s.bg(to_ratatui_color(bg))
+        }
+    }
+
     pub fn rule_style(&self, focused: bool) -> Style {
         let fg = if focused {
             self.palette.focus_rule_fg
@@ -112,6 +183,26 @@ impl ThemeStyles {
 
     pub fn modal_rule_style(&self) -> Style {
         let s = Style::default().fg(to_ratatui_color(self.palette.rule_fg));
+        if self.palette.no_bg {
+            s
+        } else {
+            s.bg(to_ratatui_color(self.palette.modal_bg))
+        }
+    }
+
+    pub fn modal_muted_style(&self) -> Style {
+        let s = Style::default().fg(to_ratatui_color(self.palette.text_muted));
+        if self.palette.no_bg {
+            s
+        } else {
+            s.bg(to_ratatui_color(self.palette.modal_bg))
+        }
+    }
+
+    pub fn modal_heading_style(&self) -> Style {
+        let s = Style::default()
+            .fg(to_ratatui_color(self.palette.text_primary))
+            .add_modifier(Modifier::BOLD);
         if self.palette.no_bg {
             s
         } else {
@@ -219,11 +310,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn toast_bg_distinct_from_selected_bg() {
+        assert_ne!(TOAST_BG, SELECTED_BG);
+        assert_eq!(TOAST_BG, Color::Rgb(24, 34, 52));
+    }
+
+    #[test]
     fn no_bg_mode_omits_bg_and_uses_reversed_selection() {
         let p = default_ghostty_fallback_palette(true);
         let styles = ThemeStyles::from_palette(p);
         assert_eq!(styles.canvas_style().bg, None);
         assert_eq!(styles.modal_style().bg, None);
+        assert_eq!(styles.user_msg_style().bg, None);
+        assert_eq!(styles.code_block_style().bg, None);
+        assert_eq!(styles.inline_code_style().bg, None);
+        assert_eq!(styles.border_style(false, false).bg, None);
+        assert_eq!(styles.border_style(true, true).bg, None);
+        assert_eq!(styles.toast_border_style(ToastSeverity::Info).bg, None);
+        assert_eq!(styles.divider_style(true).bg, None);
+        assert_eq!(styles.modal_muted_style().bg, None);
+        assert_eq!(styles.modal_heading_style().bg, None);
+        assert_eq!(styles.active_card_style().bg, None);
         assert_eq!(styles.rule_style(true).bg, None);
         assert!(
             styles
@@ -231,5 +338,52 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::REVERSED)
         );
+        assert!(
+            styles
+                .toast_border_style(ToastSeverity::Warning)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            styles
+                .inline_code_style()
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn dark_palette_sets_distinct_elevated_backgrounds() {
+        let p = default_ghostty_fallback_palette(false);
+        let styles = ThemeStyles::from_palette(p.clone());
+        let canvas = to_ratatui_color(p.canvas_bg);
+        let modal = to_ratatui_color(p.modal_bg);
+        let user_bg = to_ratatui_color(p.user_msg_bg);
+        let selected = to_ratatui_color(p.selected_bg);
+        let toast = to_ratatui_color(p.toast_bg);
+
+        assert_eq!(styles.border_style(false, false).bg, Some(canvas));
+        assert_eq!(styles.border_style(true, true).bg, Some(modal));
+        assert_eq!(
+            styles.border_style(true, false).fg,
+            Some(to_ratatui_color(p.focus_rule_fg))
+        );
+        assert_eq!(
+            styles.border_style(false, false).fg,
+            Some(to_ratatui_color(p.rule_fg))
+        );
+        assert_eq!(
+            styles.toast_border_style(ToastSeverity::Error).bg,
+            Some(toast)
+        );
+        assert_eq!(styles.code_block_style().bg, Some(modal));
+        assert_eq!(styles.inline_code_style().bg, Some(modal));
+        assert_eq!(styles.divider_style(false).bg, Some(canvas));
+        assert_eq!(styles.divider_style(true).bg, Some(modal));
+        assert!(styles.divider_style(false).add_modifier.contains(Modifier::DIM));
+        assert_eq!(styles.modal_muted_style().bg, Some(modal));
+        assert_eq!(styles.modal_heading_style().bg, Some(modal));
+        assert_eq!(styles.active_card_style().bg, Some(user_bg));
+        assert_eq!(styles.selected_style().bg, Some(selected));
     }
 }

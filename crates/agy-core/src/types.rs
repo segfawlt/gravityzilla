@@ -168,15 +168,27 @@ pub struct DiagAlert {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarginSummary {
+    #[serde(default)]
     pub topic: Option<String>,
+    #[serde(default)]
     pub ask: Option<String>,
+    #[serde(default)]
     pub take_label: Option<String>,
+    #[serde(default = "default_true")]
     pub take_ok: bool,
+    #[serde(default)]
     pub outcome_label: Option<String>,
+    #[serde(default = "default_true")]
     pub diag_ok: bool,
+    #[serde(default = "default_true")]
     pub watchdog_ok: bool,
+    #[serde(default)]
     pub used_counts: BTreeMap<String, u32>,
     #[serde(default)]
     pub sess_summary: Option<String>,
@@ -208,6 +220,42 @@ pub struct MarginSummary {
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
     pub last_step_at_ms: Option<u64>,
+    #[serde(default)]
+    pub playwright_enabled: bool,
+    #[serde(default)]
+    pub used_new_items: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for MarginSummary {
+    fn default() -> Self {
+        Self {
+            topic: None,
+            ask: None,
+            take_label: None,
+            take_ok: true,
+            outcome_label: None,
+            diag_ok: true,
+            watchdog_ok: true,
+            used_counts: BTreeMap::new(),
+            sess_summary: None,
+            topics: Vec::new(),
+            wants: None,
+            take: None,
+            steps: Vec::new(),
+            outcome: None,
+            used_details: BTreeMap::new(),
+            diag_enabled: false,
+            diag_errors: 0,
+            diag_items: Vec::new(),
+            watchdog_enabled: false,
+            watchdog_status: None,
+            watchdog_alert: None,
+            elapsed_ms: None,
+            last_step_at_ms: None,
+            playwright_enabled: false,
+            used_new_items: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -505,6 +553,7 @@ pub enum BtwActionRequest {
     ClearTab { tab_id: String },
     PromoteTab { tab_id: String },
     SummarizeTab { tab_id: String },
+    AbortTab { tab_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +593,10 @@ pub enum AgyCommandRequest {
     LoadSavedSession { acp_session_id: String, cwd: String },
     AuthStatus,
     Logout,
+    GwReload,
+    GwSave,
+    MemoryStatus,
+    MemorySync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

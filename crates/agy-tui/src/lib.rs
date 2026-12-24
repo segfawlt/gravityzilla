@@ -395,7 +395,6 @@ mod tests {
         assert!(!default_screen.contains("[Allow:a]"));
         assert!(!default_screen.contains("[Deny:d]"));
 
-        // Empty session screen also stays shortcut-free.
         let empty_app = App::new("/tmp/gravityzilla".to_string());
         term.draw(|f| render::render(f, &empty_app, 1_000_000))
             .unwrap();
@@ -404,7 +403,6 @@ mod tests {
         assert!(!empty_screen.contains("Alt+"));
         assert!(!empty_screen.contains("Ctrl+"));
 
-        // Focusing RightDock Margin reveals [1]..[N] prefixes on USED rows.
         app.focus = FocusPane::RightDock;
         app.right_dock_mode = RightDockMode::Margin;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
@@ -412,7 +410,6 @@ mod tests {
         assert!(focused_margin_screen.contains("[1]"));
         assert!(!focused_margin_screen.contains("Alt+"));
 
-        // Pinning leader reveals key hints on header, scroll pill, and toast actions.
         app.focus = FocusPane::CenterComposer;
         app.leader_pinned = true;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
@@ -501,7 +498,6 @@ mod tests {
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let screen = buffer_to_string(&term);
 
-        // Slack-allocated Margin labels & TAKE pushback icon.
         assert!(screen.contains("TOPIC"));
         assert!(screen.contains("ASK"));
         assert!(screen.contains("TAKE"));
@@ -514,28 +510,522 @@ mod tests {
         assert!(screen.contains("All checks green"));
         assert!(screen.contains("render.rs"));
 
-        // Verify TopicsModal renders cleanly.
         app.overlay = ActiveOverlay::TopicsModal;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let topics_screen = buffer_to_string(&term);
         assert!(topics_screen.contains("Secondary topic"));
 
-        // Verify UsedModal renders cleanly.
         app.overlay = ActiveOverlay::UsedModal;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let used_screen = buffer_to_string(&term);
         assert!(used_screen.contains("rust"));
 
-        // Verify RenameModal renders cleanly.
         app.overlay = ActiveOverlay::RenameModal;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let rename_screen = buffer_to_string(&term);
         assert!(rename_screen.to_lowercase().contains("rename"));
 
-        // Verify ConfirmDeleteSession renders cleanly.
         app.overlay = ActiveOverlay::ConfirmDeleteSession;
         term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
         let del_screen = buffer_to_string(&term);
         assert!(del_screen.to_lowercase().contains("delete"));
+    }
+
+    fn render_to_string(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            if y + 1 < buf.area.height {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rounded_modal_and_toast_borders_composer_frame_and_two_line_statusline() {
+        use agy_core::types::BootstrapResponse;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let key_ev = |code, modifiers| KeyEvent::new(code, modifiers);
+        let mut app = App::new("/tmp".to_string());
+        let mut s1 = sample_session("s-1", 1, "Alpha", SessionPhase::Idle, None);
+        s1.margin.playwright_enabled = true;
+        s1.model_locked_by = Some("user".to_string());
+
+        let toast = ToastRecord {
+            id: "t-1".to_string(),
+            dedupe_key: None,
+            session_id: Some("s-1".to_string()),
+            severity: ToastSeverity::Info,
+            title: "Build ready".to_string(),
+            body: "All checks green".to_string(),
+            progress_pct: None,
+            repeat_count: 1,
+            actions: Vec::new(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            expires_at_ms: None,
+            resolved: false,
+        };
+
+        app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            sessions: vec![s1.clone()],
+            active_session_id: Some("s-1".to_string()),
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: QuotaSnapshot::default(),
+            active_toasts: vec![toast],
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            config: agy_core::pi_config::PiAgyConfig::default(),
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let backend = TestBackend::new(120, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::render(f, &app, 150)).unwrap();
+
+        let screen = render_to_string(&terminal);
+        assert!(screen.contains("╭─"), "expected rounded toast top border");
+        assert!(screen.contains('╰'), "expected rounded toast bottom-left corner");
+        assert!(screen.contains('╯'), "expected rounded toast bottom-right corner");
+
+        let buf = terminal.backend().buffer();
+        let transcript_y = app.ui_cache.borrow().pane_rects[1].y;
+        let toast_title_y = (0..buf.area.height)
+            .find(|&y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Build ready")
+            })
+            .expect("toast title must be rendered");
+        assert!(
+            toast_title_y > transcript_y,
+            "toast must be inset below transcript top edge"
+        );
+
+        let rows: Vec<String> = screen.lines().map(str::to_string).collect();
+        let status_tail = rows[rows.len() - 2..].join("\n");
+        assert!(status_tail.contains("? for shortcuts"));
+        assert!(status_tail.contains("│ pw: ON"));
+        assert!(!status_tail.contains("Alt+"));
+        assert!(!status_tail.contains("Ctrl+"));
+        assert!(
+            rows.iter().filter(|r| r.contains("────")).count() >= 2,
+            "expected top and bottom composer rules"
+        );
+
+        for ch in "hello world".chars() {
+            app.handle_key(key_ev(KeyCode::Char(ch), KeyModifiers::NONE), 200);
+        }
+        app.handle_key(key_ev(KeyCode::Esc, KeyModifiers::NONE), 210);
+        terminal.draw(|f| render::render(f, &app, 210)).unwrap();
+        assert!(render_to_string(&terminal).contains("[NORMAL]"));
+
+        app.handle_key(key_ev(KeyCode::Char('v'), KeyModifiers::NONE), 220);
+        terminal.draw(|f| render::render(f, &app, 220)).unwrap();
+        assert!(render_to_string(&terminal).contains("[VISUAL]"));
+
+        app.open_model_picker();
+        terminal.draw(|f| render::render(f, &app, 230)).unwrap();
+        let picker_screen = render_to_string(&terminal);
+        assert!(picker_screen.contains("╭─ Model Picker"));
+        assert!(picker_screen.contains('├'));
+        assert!(picker_screen.contains('┤'));
+        assert!(picker_screen.contains('╰'));
+        assert!(picker_screen.contains('╯'));
+        assert!(picker_screen.contains('⌕'));
+
+        let mut small_term = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        small_term.draw(|f| render::render(f, &app, 240)).unwrap();
+        assert!(render_to_string(&small_term).contains('⌕'));
+
+        app.handle_key(key_ev(KeyCode::Esc, KeyModifiers::NONE), 250);
+        let mut short_term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        short_term.draw(|f| render::render(f, &app, 250)).unwrap();
+        let short_rows: Vec<String> = render_to_string(&short_term)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(short_rows.last().unwrap().contains("? for shortcuts"));
+    }
+
+    #[test]
+    fn inner_margins_keep_sgr_drag_copy_code_copy_details_and_dock_tabs_aligned() {
+        use super::app::{HubCommand, RightDockTabHit};
+        use agy_core::types::{BootstrapResponse, BtwActionRequest};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = App::new("/tmp".to_string());
+        let s1 = sample_session("s-1", 1, "Alpha", SessionPhase::Idle, None);
+        let msg = ChatMessage {
+            id: "m-1".to_string(),
+            role: MessageRole::Assistant,
+            text: "Intro\n```rust\nlet x = 42;\n```\n<details><summary>Trace log</summary>\nhidden detail payload\n</details>".to_string(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        };
+        app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            sessions: vec![s1.clone()],
+            active_session_id: Some("s-1".to_string()),
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: QuotaSnapshot::default(),
+            active_toasts: Vec::new(),
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            config: agy_core::pi_config::PiAgyConfig::default(),
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: vec![msg],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(130, 30)).unwrap();
+        terminal.draw(|f| render::render(f, &app, 200)).unwrap();
+
+        let slots = render::split_workspace_v6(
+            ratatui::layout::Rect::new(0, 0, 130, 30),
+            app.show_left_sidebar,
+            app.show_right_dock,
+            app.right_dock_mode,
+            false,
+        );
+        let cache = app.ui_cache.borrow().clone();
+        assert_eq!(cache.pane_rects[0].x, 1);
+        assert_eq!(cache.pane_rects[1].x, slots.center.x + 1);
+        assert_eq!(cache.pane_rects[2].x, slots.right.unwrap().x + 1);
+
+        let (code_hb, _) = cache.code_copy_hitboxes[0].clone();
+        let copy_cmds = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: code_hb.x,
+            row: code_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            copy_cmds,
+            vec![HubCommand::CopyOsc52("let x = 42;".to_string())]
+        );
+
+        let (det_hb, _, _) = cache.details_hitboxes[0].clone();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: det_hb.x,
+            row: det_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|f| render::render(f, &app, 210)).unwrap();
+        assert!(render_to_string(&terminal).contains("hidden detail payload"));
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: det_hb.x,
+            row: det_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|f| render::render(f, &app, 220)).unwrap();
+        assert!(!render_to_string(&terminal).contains("hidden detail payload"));
+
+        let center = app.ui_cache.borrow().pane_rects[1];
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: center.x,
+            row: center.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: center.x + 10,
+            row: center.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let drag_cmds = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: center.x + 10,
+            row: center.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            matches!(drag_cmds.as_slice(), [HubCommand::CopyOsc52(s)] if !s.is_empty() && !s.contains('│'))
+        );
+
+        let dock_hits = app.ui_cache.borrow().dock_tab_hitboxes.clone();
+        assert!(dock_hits
+            .iter()
+            .any(|(_, h)| matches!(h, RightDockTabHit::Overview)));
+        assert!(dock_hits
+            .iter()
+            .any(|(_, h)| matches!(h, RightDockTabHit::Btw)));
+        let (new_tab_hb, _) = dock_hits
+            .iter()
+            .find(|(_, h)| matches!(h, RightDockTabHit::NewBtwTab))
+            .expect("missing [+] NewBtwTab hitbox")
+            .clone();
+        let tab_cmds = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: new_tab_hb.x,
+            row: new_tab_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.right_dock_mode, RightDockMode::Btw);
+        assert!(tab_cmds.iter().any(|c| matches!(
+            c,
+            HubCommand::BtwAction {
+                req: BtwActionRequest::NewTab { model_id: None },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn responsive_v6_layout_leader_rail_btw_equal_split_inline_quota_and_card_tints() {
+        use agy_core::types::BootstrapResponse;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+
+        let key_ev = |code, modifiers| KeyEvent::new(code, modifiers);
+        let base_area = Rect::new(0, 0, 120, 28);
+        let legacy = render::split_workspace(base_area, true, true);
+        let v6 = render::split_workspace_v6(base_area, true, true, RightDockMode::Margin, false);
+        assert_eq!(legacy.left, v6.left);
+        assert_eq!(legacy.left_rule, v6.left_rule);
+        assert_eq!(legacy.center, v6.center);
+        assert_eq!(legacy.right_rule, v6.right_rule);
+        assert_eq!(legacy.right, v6.right);
+
+        let btw_slots = render::split_workspace_v6(
+            Rect::new(0, 0, 140, 28),
+            true,
+            true,
+            RightDockMode::Btw,
+            false,
+        );
+        assert!(
+            (btw_slots.center.width as i16 - btw_slots.right.unwrap().width as i16).abs() <= 1
+        );
+
+        let mut app = App::new("/tmp".to_string());
+        let mut s_active = sample_session("s-1", 1, "Active", SessionPhase::Idle, None);
+        s_active.unread_done = true;
+        s_active.margin.used_details.insert(
+            "edits".to_string(),
+            UsedCategory {
+                count: 3,
+                agent_count: 0,
+                items: vec![UsedItem {
+                    name: "main.rs".to_string(),
+                    paste_path: Some("main.rs".to_string()),
+                }],
+            },
+        );
+        let mut s_inactive = sample_session("s-2", 2, "DoneBg", SessionPhase::Idle, None);
+        s_inactive.unread_done = true;
+
+        app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            sessions: vec![s_active.clone(), s_inactive],
+            active_session_id: Some("s-1".to_string()),
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: sample_quota(),
+            active_toasts: Vec::new(),
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            config: agy_core::pi_config::PiAgyConfig::default(),
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s_active,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let (cat, count, _, _) = app.canonical_used_row_summary(0);
+        assert_eq!(cat, "files");
+        assert!(count >= 3);
+
+        let mut wide_term = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        wide_term.draw(|f| render::render(f, &app, 200)).unwrap();
+        let active_hb = app
+            .ui_cache
+            .borrow()
+            .left_card_hitboxes
+            .iter()
+            .find(|(_, idx)| *idx == 0)
+            .unwrap()
+            .0;
+        let inactive_hb = app
+            .ui_cache
+            .borrow()
+            .left_card_hitboxes
+            .iter()
+            .find(|(_, idx)| *idx == 1)
+            .unwrap()
+            .0;
+        assert_eq!(
+            wide_term.backend().buffer()[(active_hb.x, active_hb.y)].bg,
+            app.theme.active_card_style().bg.unwrap()
+        );
+        assert_eq!(
+            wide_term.backend().buffer()[(inactive_hb.x, inactive_hb.y)].bg,
+            app.theme
+                .card_tint_style(Some(ToastSeverity::Success))
+                .bg
+                .unwrap()
+        );
+
+        app.handle_key(key_ev(KeyCode::Char(' '), KeyModifiers::ALT), 210);
+        assert_eq!(app.overlay, ActiveOverlay::Leader);
+        let leader_slots = render::split_workspace_v6(
+            Rect::new(0, 0, 140, 28),
+            true,
+            true,
+            app.right_dock_mode,
+            true,
+        );
+        assert!(leader_slots.far_right.is_some());
+        assert!(app.show_left_sidebar);
+        wide_term.draw(|f| render::render(f, &app, 210)).unwrap();
+        assert!(render_to_string(&wide_term).contains("LEADER"));
+
+        let mut narrow_leader = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let narrow_slots = render::split_workspace_v6(
+            Rect::new(0, 0, 90, 24),
+            true,
+            true,
+            app.right_dock_mode,
+            true,
+        );
+        assert!(narrow_slots.far_right.is_none());
+        narrow_leader.draw(|f| render::render(f, &app, 220)).unwrap();
+        assert!(render_to_string(&narrow_leader).contains("Leader (Alt+Space)"));
+
+        app.handle_key(key_ev(KeyCode::Char('?'), KeyModifiers::NONE), 230);
+        assert!(app.leader_pinned);
+        assert_eq!(app.overlay, ActiveOverlay::None);
+        for ch in ['s', 'p', '1'] {
+            app.handle_key(key_ev(KeyCode::Char(ch), KeyModifiers::NONE), 240);
+        }
+        assert_eq!(app.editor.text(), "sp1");
+
+        let mut quota_tall = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        quota_tall.draw(|f| render::render(f, &app, 250)).unwrap();
+        assert!(render_to_string(&quota_tall).contains("18%"));
+
+        let mut quota_short = Terminal::new(TestBackend::new(72, 14)).unwrap();
+        quota_short.draw(|f| render::render(f, &app, 250)).unwrap();
+        assert!(!render_to_string(&quota_short).contains("18%"));
+    }
+
+    #[test]
+    fn strips_ansi_in_titles_and_toasts_fits_center_header_and_aligns_leader_rule() {
+        use agy_core::types::BootstrapResponse;
+        use ratatui::layout::Rect;
+
+        let mut app = App::new("/tmp".to_string());
+        let long_title = format!(
+            "\x1b[31m\x1b]0;INJECTED_OSC\x07{}\x1b[0m",
+            "VeryLongSessionTitleSegment".repeat(4)
+        );
+        let mut s1 = sample_session("s-1", 1, &long_title, SessionPhase::Idle, None);
+        s1.margin.topic = Some("\x1b[32mCleanTopic\x1b[0m".to_string());
+        let toast = ToastRecord {
+            id: "t-ansi".to_string(),
+            dedupe_key: None,
+            session_id: Some("s-1".to_string()),
+            severity: ToastSeverity::Warning,
+            title: "\x1b[33mAlertTitle\x1b[0m".to_string(),
+            body: "\x1b[2JBodyPayload".to_string(),
+            progress_pct: None,
+            repeat_count: 1,
+            actions: Vec::new(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            expires_at_ms: None,
+            resolved: false,
+        };
+        app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            sessions: vec![s1.clone()],
+            active_session_id: Some("s-1".to_string()),
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: QuotaSnapshot::default(),
+            active_toasts: vec![toast],
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            config: agy_core::pi_config::PiAgyConfig::default(),
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+        app.leader_pinned = true;
+
+        let mut term = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        term.draw(|f| render::render(f, &app, 300)).unwrap();
+        let screen = render_to_string(&term);
+        assert!(!screen.contains('\x1b'));
+        assert!(!screen.contains("INJECTED_OSC"));
+        assert!(screen.contains("CleanTopic"));
+        assert!(screen.contains("AlertTitle"));
+        assert!(screen.contains("BodyPayload"));
+
+        let slots = render::split_workspace_v6(
+            Rect::new(0, 0, 140, 28),
+            app.show_left_sidebar,
+            app.show_right_dock,
+            app.right_dock_mode,
+            true,
+        );
+        let buf = term.backend().buffer();
+        let center_header: String = (slots.center.x..slots.center.x + slots.center.width)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect();
+        assert!(
+            center_header.contains("(high)"),
+            "center header clipped effort suffix: {center_header}"
+        );
+
+        let fr_rule = slots.far_right_rule.expect("expected far_right_rule");
+        let fr = slots.far_right.expect("expected far_right");
+        assert_eq!(buf[(fr_rule.x, 1)].symbol(), "│");
+        assert_eq!(buf[(fr.x, 1)].symbol(), "─");
+        assert_eq!(buf[(fr.x + fr.width - 1, 1)].symbol(), "─");
     }
 }
