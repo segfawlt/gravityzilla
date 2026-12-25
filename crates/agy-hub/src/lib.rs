@@ -3079,7 +3079,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                         r.detail.summary.provider = m.provider;
                                     }
                                 }
-                                if let Some(ef) = effort {
+                                if let Some(ef) = effort
+                                    && !is_non_reasoning_orchestrator_id(&r.detail.summary.model_id)
+                                {
                                     r.detail.summary.effective_effort = ef;
                                 }
                             }
@@ -3137,17 +3139,20 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 }
                                 None
                             } else {
-                                let msg = ChatMessage {
+                                let placeholder = ChatMessage {
                                     id: message_id.clone(),
                                     role: MessageRole::Assistant,
-                                    text: text_delta.clone(),
-                                    thought: thought_delta.clone(),
+                                    text: String::new(),
+                                    thought: None,
                                     created_at_ms: now,
                                     tool_calls: Vec::new(),
                                     is_recovered: false,
                                 };
-                                r.detail.messages.push(msg.clone());
-                                Some(msg)
+                                let mut stored = placeholder.clone();
+                                stored.text = text_delta.clone();
+                                stored.thought = thought_delta.clone();
+                                r.detail.messages.push(stored);
+                                Some(placeholder)
                             }
                         } else {
                             None

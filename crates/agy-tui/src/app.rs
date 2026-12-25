@@ -39,8 +39,7 @@ use crate::commands::{
 };
 use crate::terminal_io::{
     BareAltDetector, ClipboardPaste, PaneDragSelection, PaneId, PasteOutcome,
-    classify_bracketed_paste_in_cwd, load_attachment_from_path_str, probe_system_clipboard,
-    read_system_clipboard_media,
+    classify_bracketed_paste_in_cwd, load_attachment_from_path_str,
 };
 use crate::theme::ThemeStyles;
 
@@ -223,6 +222,11 @@ pub enum HubCommand {
     WorkspaceAction(WorkspaceActionRequest),
     AgyCommand(AgyCommandRequest),
     CopyOsc52(String),
+    ReadClipboard {
+        cwd: Option<PathBuf>,
+        into_btw: bool,
+        media_only: bool,
+    },
     ReloadConfig,
     Quit,
 }
@@ -1369,18 +1373,26 @@ impl App {
                 cmds.push(HubCommand::RequestBootstrap);
             }
             HubPayload::SessionUpsert { session } => {
-                if let Some(pos) = self.sessions.iter().position(|s| s.id == session.id) {
-                    self.sessions[pos] = session.clone();
-                } else {
-                    self.sessions.push(session.clone());
-                    self.sessions.sort_by_key(|s| s.slot_number);
+                let is_stale_active = self
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|det| det.summary.id == session.id)
+                    && self.is_stale_detail_event(env.hub_epoch, env.seq);
+                if !is_stale_active {
+                    if let Some(pos) = self.sessions.iter().position(|s| s.id == session.id) {
+                        self.sessions[pos] = session.clone();
+                    } else {
+                        self.sessions.push(session.clone());
+                        self.sessions.sort_by_key(|s| s.slot_number);
+                    }
+                    if let Some(ref mut det) = self.active_detail
+                        && det.summary.id == session.id
+                    {
+                        det.summary = session.clone();
+                    }
                 }
-                if let Some(ref mut det) = self.active_detail
-                    && det.summary.id == session.id
-                {
-                    det.summary = session.clone();
-                }
-                if self.active_session_id.as_deref() == Some(session.id.as_str())
+                if !is_stale_active
+                    && self.active_session_id.as_deref() == Some(session.id.as_str())
                     && session.phase != SessionPhase::Working
                 {
                     self.live_thinking_msg_id = None;
@@ -1459,13 +1471,11 @@ impl App {
                 session_id,
                 message,
             } => {
+                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
                 {
-                    if self
-                        .active_detail_snapshot_seq
-                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
-                    {
+                    if is_stale {
                         return cmds;
                     }
                     if let Some(existing) = det.messages.iter_mut().find(|m| m.id == message.id) {
@@ -1500,13 +1510,11 @@ impl App {
                 text_delta,
                 thought_delta,
             } => {
+                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
                 {
-                    if self
-                        .active_detail_snapshot_seq
-                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
-                    {
+                    if is_stale {
                         return cmds;
                     }
                     if thought_delta.as_deref().is_some_and(|t| !t.is_empty())
@@ -1547,13 +1555,11 @@ impl App {
                 tabs,
                 active_tab,
             } => {
+                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
                 {
-                    if self
-                        .active_detail_snapshot_seq
-                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
-                    {
+                    if is_stale {
                         return cmds;
                     }
                     det.btw_tabs = tabs;
@@ -1982,9 +1988,18 @@ impl App {
         }
     }
 
-    fn paste_from_clipboard(&mut self, into_btw: bool) {
-        let cwd = self.active_attachment_cwd();
-        match probe_system_clipboard(cwd.as_deref()) {
+    fn is_stale_detail_event(&self, hub_epoch: u64, seq: u64) -> bool {
+        self.active_detail_snapshot_seq
+            .is_some_and(|(ep, sq)| hub_epoch == ep && seq <= sq)
+    }
+
+    pub fn apply_clipboard_result(
+        &mut self,
+        into_btw: bool,
+        media_only: bool,
+        res: Result<ClipboardPaste, String>,
+    ) {
+        match res {
             Ok(ClipboardPaste::Media(atts)) => {
                 self.queue_media_attachments(atts);
                 if into_btw {
@@ -1993,6 +2008,10 @@ impl App {
                         self.status_banner.as_deref().unwrap_or("Attached media")
                     ));
                 }
+            }
+            Ok(ClipboardPaste::Text(_)) if media_only => {
+                self.status_banner =
+                    Some("Error: No image found on system clipboard.".to_string());
             }
             Ok(ClipboardPaste::Text(text)) => {
                 if into_btw {
@@ -2009,6 +2028,14 @@ impl App {
                 self.status_banner = Some(format!("Error: {err}"));
             }
         }
+    }
+
+    fn read_clipboard_cmd(&self, into_btw: bool, media_only: bool) -> Vec<HubCommand> {
+        vec![HubCommand::ReadClipboard {
+            cwd: self.active_attachment_cwd(),
+            into_btw,
+            media_only,
+        }]
     }
 
     pub fn handle_paste(&mut self, raw: &str) {
@@ -5389,8 +5416,7 @@ impl App {
                 KeyCode::Char('v') | KeyCode::Char('V')
                     if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    self.paste_from_clipboard(true);
-                    Vec::new()
+                    self.read_clipboard_cmd(true, false)
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
                     self.btw_editor.insert_newline();
@@ -5899,14 +5925,7 @@ impl App {
                     ));
                     Vec::new()
                 }
-                AttachCmd::Clipboard => {
-                    let cwd = self.active_attachment_cwd();
-                    match read_system_clipboard_media(cwd.as_deref()) {
-                        Ok(atts) => self.queue_media_attachments(atts),
-                        Err(err) => self.status_banner = Some(format!("Error: {err}")),
-                    }
-                    Vec::new()
-                }
+                AttachCmd::Clipboard => self.read_clipboard_cmd(false, true),
                 AttachCmd::QueuePath(path) => {
                     let cwd = self.active_attachment_cwd();
                     match load_attachment_from_path_str(&path, cwd.as_deref()) {
@@ -6222,8 +6241,7 @@ impl App {
                 KeyCode::Char('v') | KeyCode::Char('V')
                     if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    self.paste_from_clipboard(false);
-                    Vec::new()
+                    self.read_clipboard_cmd(false, false)
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
                     self.editor.insert_newline();

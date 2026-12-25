@@ -342,16 +342,20 @@ pub fn is_protected_attachment_path(path: &Path, home: Option<&Path>) -> bool {
         }
     }
 
+    let mut prev_lower = String::new();
     for comp in norm.components() {
         let seg = comp.as_os_str().to_string_lossy();
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube" | ".docker" | ".git-credentials"
-        ) || lower.contains("credentials")
+        if (prev_lower == ".config" && lower == "gcloud")
+            || matches!(
+                lower.as_str(),
+                ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube" | ".docker" | ".git-credentials"
+            )
+            || lower.contains("credentials")
         {
             return true;
         }
+        prev_lower = lower;
     }
 
     if let Some(name) = norm.file_name().and_then(|n| n.to_str()) {
@@ -404,6 +408,19 @@ fn attach_mime_for_path(path: &Path) -> Option<&'static str> {
 enum ReadFileErr {
     SizeOutOfBounds,
     Other(String),
+}
+
+fn has_protected_canonical_parent(path: &Path, home: Option<&Path>) -> bool {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Ok(real_parent) = fs::canonicalize(parent) else {
+        return false;
+    };
+    is_protected_attachment_path(&real_parent.join(file_name), home)
 }
 
 fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadFileErr> {
@@ -586,8 +603,10 @@ pub fn classify_bracketed_paste_in_cwd(raw: &str, cwd: Option<&Path>) -> PasteOu
         let Some(mime_type) = media_mime_for_path(&path) else {
             return PasteOutcome::PlainText(raw.to_string());
         };
-        // Run lexical secret-path guard before open()/fstat().
-        if is_protected_attachment_path(&path, home.as_deref()) {
+        // Run lexical secret-path guard before canonicalizing parent or open()/fstat().
+        if is_protected_attachment_path(&path, home.as_deref())
+            || has_protected_canonical_parent(&path, home.as_deref())
+        {
             return PasteOutcome::Rejected("Blocked protected path in paste.".to_string());
         }
         match read_regular_nofollow_bytes(&path, MAX_ATTACHMENT_BYTES) {
@@ -625,6 +644,9 @@ pub fn load_attachment_from_path(path: &Path) -> Result<AttachmentPayload, Strin
     }
     let mime_type =
         attach_mime_for_path(path).ok_or_else(|| "unsupported attachment extension".to_string())?;
+    if has_protected_canonical_parent(path, home.as_deref()) {
+        return Err("Refusing to attach protected path.".to_string());
+    }
     let bytes = read_regular_nofollow_bytes(path, MAX_ATTACHMENT_BYTES).map_err(|e| match e {
         ReadFileErr::SizeOutOfBounds => "file size out of bounds".to_string(),
         ReadFileErr::Other(msg) => msg,
@@ -766,9 +788,24 @@ fn run_clipboard_cmd_with_env(
             }
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("{program} wait failed: {e}"))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() <= timeout => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("clipboard read timed out".to_string());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} wait failed: {e}"));
+            }
+        }
+    };
     if !status.success() || data.is_empty() {
         return Err(format!("{program} returned no data"));
     }
@@ -1031,6 +1068,27 @@ mod tests {
             Path::new("/tmp/.env.example"),
             None
         ));
+        assert!(is_protected_attachment_path(
+            Path::new("/other/.config/gcloud/token.png"),
+            None
+        ));
+        let symlink_parent = dir.join("sym-parent");
+        let ssh_like = dir.join(".ssh");
+        fs::create_dir_all(&ssh_like).expect("mkdir .ssh");
+        let hidden_png = ssh_like.join("key.png");
+        fs::write(&hidden_png, b"\x89PNG\r\n\x1a\n").expect("write hidden png");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ssh_like, &symlink_parent).expect("symlink parent");
+            assert!(matches!(
+                classify_bracketed_paste_in_cwd(
+                    symlink_parent.join("key.png").to_str().expect("utf8"),
+                    None
+                ),
+                PasteOutcome::Rejected(_)
+            ));
+            assert!(load_attachment_from_path(&symlink_parent.join("key.png")).is_err());
+        }
         assert!(matches!(
             classify_bracketed_paste_in_cwd("~/.ssh/id_rsa.png", None),
             PasteOutcome::Rejected(_)

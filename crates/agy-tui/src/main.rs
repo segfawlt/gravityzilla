@@ -13,7 +13,7 @@ use agy_core::types::{
 use agy_tui::app::{ActiveOverlay, App, HubCommand};
 use agy_tui::client::HubClient;
 use agy_tui::render;
-use agy_tui::terminal_io::{TerminalGuard, write_osc52_to};
+use agy_tui::terminal_io::{ClipboardPaste, TerminalGuard, probe_system_clipboard, write_osc52_to};
 use agy_tui::theme::ThemeStyles;
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::Terminal;
@@ -49,6 +49,7 @@ async fn execute_hub_command(
     cmd: HubCommand,
     app: &mut App,
     sse_cursor: &Arc<Mutex<Option<(u64, u64)>>>,
+    clip_tx: &mpsc::UnboundedSender<(bool, bool, Result<ClipboardPaste, String>)>,
 ) -> bool {
     match cmd {
         HubCommand::Quit => return true,
@@ -220,6 +221,17 @@ async fn execute_hub_command(
                 app.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
             }
         }
+        HubCommand::ReadClipboard {
+            cwd,
+            into_btw,
+            media_only,
+        } => {
+            let tx = clip_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = probe_system_clipboard(cwd.as_deref());
+                let _ = tx.send((into_btw, media_only, res));
+            });
+        }
     }
     false
 }
@@ -344,6 +356,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let (clip_tx, mut clip_rx) =
+        mpsc::unbounded_channel::<(bool, bool, Result<ClipboardPaste, String>)>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -369,6 +383,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.theme = ThemeStyles::load_live();
                 }
             }
+            Some((into_btw, media_only, res)) = clip_rx.recv() => {
+                app.apply_clipboard_result(into_btw, media_only, res);
+            }
             Some(ev) = term_rx.recv() => {
                 match ev {
                     Event::Key(key)
@@ -379,7 +396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let cmds = app.handle_key(key, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
                                 return Ok(());
                             }
                         }
@@ -390,7 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Event::Mouse(mouse) => {
                         let cmds = app.handle_mouse_at(mouse, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
                                 return Ok(());
                             }
                         }
@@ -410,9 +427,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let env_ep = env.hub_epoch;
                     let env_seq = env.seq;
+                    let epoch_mismatch = app.hub_epoch != 0 && env_ep != app.hub_epoch;
                     batch_cmds.extend(app.apply_envelope(env, now));
-                    if !is_snap_req
-                        && app.hub_epoch != 0
+                    if is_snap_req || epoch_mismatch {
+                        break;
+                    }
+                    if app.hub_epoch != 0
                         && env_ep == app.hub_epoch
                         && env_seq == app.last_seq
                         && let Ok(mut cur) = sse_cursor.lock()
@@ -434,7 +454,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
+                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {
                         return Ok(());
                     }
                 }
