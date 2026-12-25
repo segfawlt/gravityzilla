@@ -1,4 +1,8 @@
+use crate::folders::normalize_clean_path;
 use crate::types::{SessionPhase, SessionSummary};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::Path;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::HashSet;
 
@@ -55,6 +59,7 @@ pub struct SwitcherState {
     pub empty_expanded: bool,
     pub show_archived: bool,
     pub preview_expanded_narrow: bool,
+    pub active_session_id: Option<String>,
     rows: Vec<SwitcherRow>,
     hidden_empty_count: usize,
     last_interaction_ms: Option<u64>,
@@ -84,6 +89,7 @@ impl Clone for SwitcherState {
             empty_expanded: self.empty_expanded,
             show_archived: self.show_archived,
             preview_expanded_narrow: self.preview_expanded_narrow,
+            active_session_id: self.active_session_id.clone(),
             rows: self.rows.clone(),
             hidden_empty_count: self.hidden_empty_count,
             last_interaction_ms: self.last_interaction_ms,
@@ -107,6 +113,7 @@ impl SwitcherState {
             empty_expanded: false,
             show_archived: false,
             preview_expanded_narrow: false,
+            active_session_id: None,
             rows: Vec::new(),
             hidden_empty_count: 0,
             last_interaction_ms: None,
@@ -255,12 +262,19 @@ impl SwitcherState {
             SwitcherMode::StatusFilter { tag } => ("", Some(tag.to_ascii_lowercase())),
             _ => ("", None),
         };
+        let active_id = self.active_session_id.as_deref();
         for s in sessions {
             if s.archived && !self.show_archived {
                 continue;
             }
+            let is_active = active_id == Some(s.id.as_str());
             let is_empty = !s.archived && should_auto_reap_on_switch_away(s);
-            if is_empty && !self.empty_expanded && needle.is_empty() && tag_filter.is_none() {
+            if is_empty
+                && !is_active
+                && !self.empty_expanded
+                && needle.is_empty()
+                && tag_filter.is_none()
+            {
                 hidden_empty += 1;
                 continue;
             }
@@ -276,7 +290,8 @@ impl SwitcherState {
                     continue;
                 }
             }
-            let score = if needle.is_empty() {
+            let needle_lc = needle.to_lowercase();
+            let score = if needle_lc.is_empty() {
                 0
             } else {
                 let hay = format!(
@@ -288,7 +303,7 @@ impl SwitcherState {
                 );
                 let Some(sc) = self.matcher.fuzzy_match(
                     Utf32Str::new(&hay, &mut hay_buf),
-                    Utf32Str::new(needle, &mut needle_buf),
+                    Utf32Str::new(&needle_lc, &mut needle_buf),
                 ) else {
                     continue;
                 };
@@ -302,7 +317,45 @@ impl SwitcherState {
             });
         }
         if !needle.is_empty() {
-            rows.sort_by_key(|a| std::cmp::Reverse(a.score));
+            rows.sort_by_key(|a| Reverse(a.score));
+        } else if tag_filter.is_none()
+            && !self.show_archived
+            && let Some(aid) = active_id
+        {
+            let by_id: HashMap<&str, &SessionSummary> =
+                sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+            let active_cwd_norm = by_id
+                .get(aid)
+                .map(|s| normalize_clean_path(Path::new(&s.cwd)));
+            let mut folder_max: HashMap<std::path::PathBuf, u64> = HashMap::new();
+            for r in &rows {
+                if let Some(s) = by_id.get(r.session_id.as_str()) {
+                    let norm = normalize_clean_path(Path::new(&s.cwd));
+                    folder_max
+                        .entry(norm)
+                        .and_modify(|m| *m = (*m).max(s.updated_at_ms))
+                        .or_insert(s.updated_at_ms);
+                }
+            }
+            rows.sort_by_key(|r| {
+                let Some(s) = by_id.get(r.session_id.as_str()) else {
+                    return (3u8, 0u8, Reverse(0u64), String::new());
+                };
+                if s.id == aid
+                    || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+                {
+                    let sub = u8::from(s.id != aid);
+                    (0u8, sub, Reverse(u64::MAX), String::new())
+                } else {
+                    let norm = normalize_clean_path(Path::new(&s.cwd));
+                    if active_cwd_norm.as_ref().is_some_and(|ac| *ac == norm) {
+                        (1u8, 0u8, Reverse(u64::MAX), norm.display().to_string())
+                    } else {
+                        let gmax = folder_max.get(&norm).copied().unwrap_or(0);
+                        (2u8, 0u8, Reverse(gmax), norm.display().to_string())
+                    }
+                }
+            });
         }
         self.rows = rows;
         self.hidden_empty_count = hidden_empty;

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod client;
 pub mod commands;
+pub mod markdown;
 pub mod render;
 pub mod terminal_io;
 pub mod theme;
@@ -1197,5 +1198,303 @@ mod tests {
         let s_90x12 = render_at(90, 12);
         assert!(!s_90x12.contains("Usage"));
         assert!(!s_90x12.contains("18%"));
+    }
+
+    #[test]
+    fn rf4_all_nine_surfaces_fill_right_edge_without_copy_spaces() {
+        use agy_core::picker_state::PickerConfigTab;
+        use agy_core::types::{ElicitField, ElicitFieldKind, ElicitationRequest, SavedAcpSessionEntry};
+
+        let mut app = App::with_home_dir("/tmp".to_string(), Some(std::path::PathBuf::from("/tmp")));
+        let mut s1 = sample_session("s1", 1, "Short", SessionPhase::Idle, None);
+        s1.cwd = "/tmp".to_string();
+        s1.margin.topics = vec!["Topic A".into(), "Topic B".into()];
+        s1.margin.used_details.insert(
+            "files".to_string(),
+            UsedCategory {
+                count: 2,
+                agent_count: 0,
+                items: vec![UsedItem {
+                    name: "app.rs".into(),
+                    paste_path: Some("crates/agy-tui/src/app.rs".into()),
+                }],
+            },
+        );
+        app.sessions = vec![s1.clone()];
+        app.active_session_id = Some("s1".into());
+        app.models = vec![ModelEntry {
+            id: "m1".into(),
+            name: "Carbon".into(),
+            family: "Gemini".into(),
+            provider_slug: Some("antigravity".into()),
+            ..Default::default()
+        }];
+        app.toast_inbox.push(ToastRecord {
+            id: "ti1".into(),
+            dedupe_key: None,
+            session_id: Some("s1".into()),
+            severity: ToastSeverity::Info,
+            title: "Toast".into(),
+            body: "Body".into(),
+            progress_pct: None,
+            repeat_count: 1,
+            actions: Vec::new(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            expires_at_ms: None,
+            resolved: false,
+        });
+        app.pending_elicitations.push(ElicitationRequest {
+            request_id: "el1".into(),
+            session_id: "s1".into(),
+            toast_id: "t-el1".into(),
+            title: "Input".into(),
+            message: "Provide name".into(),
+            is_url: false,
+            url: None,
+            fields: vec![ElicitField {
+                name: "user".into(),
+                label: "User".into(),
+                required: true,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            }],
+            created_at_ms: 100,
+        });
+        app.saved_acp_sessions.push(SavedAcpSessionEntry {
+            acp_session_id: "acp1".into(),
+            title: "Saved".into(),
+            cwd: "/tmp/proj".into(),
+            updated_at: Some("now".into()),
+        });
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let sel_bg = app.theme.selected_style().bg.unwrap();
+        let mut term = Terminal::new(TestBackend::new(130, 34)).unwrap();
+
+        // 1. LeftSessions + 4. Margin USED row
+        app.focus = FocusPane::LeftSessions;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        {
+            let cache = app.ui_cache.borrow();
+            assert!(
+                cache.pane_lines[0].iter().all(|s| !s.ends_with(' ')),
+                "left pane_lines leaked trailing spaces"
+            );
+            let hb = cache.left_card_hitboxes[0].0;
+            assert_eq!(term.backend().buffer()[(hb.x + hb.width - 1, hb.y)].bg, sel_bg);
+        }
+
+        app.focus = FocusPane::RightDock;
+        app.right_dock_mode = RightDockMode::Margin;
+        app.used_cursor_idx = 0;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        {
+            let cache = app.ui_cache.borrow();
+            assert!(
+                cache.pane_lines[2].iter().all(|s| !s.ends_with(' ')),
+                "margin pane_lines leaked trailing spaces"
+            );
+            let r_rect = cache.pane_rects[2];
+            let used_y = (r_rect.y..r_rect.y + r_rect.height)
+                .find(|&y| {
+                    (r_rect.x..r_rect.x + r_rect.width)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains("USED")
+                })
+                .expect("expected USED row");
+            assert_eq!(
+                term.backend().buffer()[(r_rect.x + r_rect.width - 1, used_y)].bg,
+                sel_bg
+            );
+        }
+
+        // 2. SessionSwitcher & PickFolder
+        app.open_switcher("", 1_000_000);
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let sw_hb = app.ui_cache.borrow().switcher_row_hitboxes[0].0;
+        assert_eq!(term.backend().buffer()[(sw_hb.x + sw_hb.width - 1, sw_hb.y)].bg, sel_bg);
+
+        // 3. ModelPicker (Models & Providers tabs)
+        app.open_model_picker();
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let mp_hb = app.ui_cache.borrow().picker_row_hitboxes[0].0;
+        assert_eq!(term.backend().buffer()[(mp_hb.x + mp_hb.width - 1, mp_hb.y)].bg, sel_bg);
+
+        app.picker_config_mode = true;
+        app.picker.config_tab = PickerConfigTab::Providers;
+        term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+        let pv_hb = app.ui_cache.borrow().picker_row_hitboxes[0].0;
+        assert_eq!(term.backend().buffer()[(pv_hb.x + pv_hb.width - 1, pv_hb.y)].bg, sel_bg);
+
+        // 5..9: ToastInbox, ElicitationModal + HomeDirGuard, TopicsModal, UsedModal, SavedAcpSessions
+        for ov in [
+            ActiveOverlay::ToastInbox,
+            ActiveOverlay::ElicitationModal,
+            ActiveOverlay::HomeDirGuard,
+            ActiveOverlay::TopicsModal,
+            ActiveOverlay::UsedModal,
+            ActiveOverlay::SavedAcpSessions,
+        ] {
+            app.overlay = ov;
+            term.draw(|f| render::render(f, &app, 1_000_000)).unwrap();
+            let buf = term.backend().buffer();
+            let has_full_sel = (0..buf.area.height).any(|y| {
+                let sel_cols = (0..buf.area.width).filter(|&x| buf[(x, y)].bg == sel_bg).count();
+                sel_cols >= 32
+            });
+            assert!(has_full_sel, "overlay {ov:?} did not render full-width selected row");
+        }
+    }
+
+    #[test]
+    fn rf5_opencode_chat_and_modals_render_parity() {
+        use super::app::HubCommand;
+        use agy_core::types::ToolCallView;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = App::with_home_dir(
+            "/tmp/home".to_string(),
+            Some(std::path::PathBuf::from("/tmp/home")),
+        );
+        let mut s_empty = sample_session("s-cur", 1, "", SessionPhase::Idle, None);
+        s_empty.cwd = "/tmp/home".to_string();
+        s_empty.message_count = 0;
+        s_empty.touched = false;
+
+        let mut s_done = sample_session("s-done", 2, "Design sandboxed agent", SessionPhase::Idle, None);
+        s_done.cwd = "/tmp/home".to_string();
+        s_done.updated_at_ms = 10_000_000 - 30 * 60_000;
+        s_done.margin.steps = (0..6)
+            .map(|i| PlanStep {
+                text: format!("Step {i}"),
+                status: "done".into(),
+            })
+            .collect();
+
+        let mut s_abort = sample_session("s-ab", 3, "/q", SessionPhase::Aborted, None);
+        s_abort.cwd = "/tmp/home".to_string();
+        s_abort.updated_at_ms = 10_000_000 - 3_600_000;
+
+        app.sessions = vec![s_empty.clone(), s_done, s_abort];
+        app.active_session_id = Some("s-cur".into());
+        app.apply_session_detail(SessionDetail {
+            summary: s_empty.clone(),
+            messages: vec![
+                ChatMessage {
+                    id: "u1".into(),
+                    role: MessageRole::User,
+                    text: "Refactor **TUI** chat".into(),
+                    thought: None,
+                    created_at_ms: 900_000,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                },
+                ChatMessage {
+                    id: "a1".into(),
+                    role: MessageRole::Assistant,
+                    text: "## Plan
+- First bullet
+```日本語
+let ok = true;
+```".into(),
+                    thought: Some("**Inspecting layout**
+Checking margins.".into()),
+                    created_at_ms: 910_000,
+                    tool_calls: vec![ToolCallView {
+                        id: "tc1".into(),
+                        kind: "bash".into(),
+                        verb_done: "Ran".into(),
+                        verb_active: "Running".into(),
+                        badge_glyph: "sh".into(),
+                        badge_role: String::new(),
+                        target: "cargo test".into(),
+                        line_range: None,
+                        added: 4,
+                        removed: 1,
+                        status: "failed".into(),
+                        error_preview: Some("compile failed on line 9".into()),
+                        raw_output: None,
+                        expanded: false,
+                    }],
+                    is_recovered: false,
+                },
+            ],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        app.leader_pinned = true;
+        let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        term.draw(|f| render::render(f, &app, 10_000_000)).unwrap();
+        let screen = buffer_to_string(&term);
+
+        // OpenCode chat elements + KEYS wide rail
+        assert!(screen.contains("┃"));
+        assert!(screen.contains("+ Thought: Inspecting layout"));
+        assert!(screen.contains("✗ Ran [sh] cargo test"));
+        assert!(screen.contains("compile failed on line 9"));
+        assert!(screen.contains("▣ Default · Orchestrator (Carbon)"));
+        assert!(screen.contains("KEYS · LEADER [PIN]"));
+        assert!(screen.contains("ACP & MODEL"));
+        assert!(screen.contains("y Copy/Clip"));
+        assert!(screen.contains("v View media"));
+        let p_hb = app
+            .ui_cache
+            .borrow()
+            .leader_hitboxes
+            .iter()
+            .find(|(_, ch)| *ch == 'p')
+            .expect("missing 'p' hitbox in rendered KEYS rail")
+            .0;
+        let _ = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: p_hb.x,
+            row: p_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
+        app.overlay = ActiveOverlay::None;
+
+        // CJK code fence [copy] click copies exact payload
+        let copy_hb = app.ui_cache.borrow().code_copy_hitboxes[0].0;
+        let cmds = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy_hb.x + 1,
+            row: copy_hb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(cmds, vec![HubCommand::CopyOsc52("let ok = true;".into())]);
+
+        // 14-row compact viewport uses 0-row User padding without clipping
+        let mut short_term = Terminal::new(TestBackend::new(90, 14)).unwrap();
+        short_term.draw(|f| render::render(f, &app, 10_000_000)).unwrap();
+        assert!(buffer_to_string(&short_term).contains("? for shortcuts"));
+
+        app.open_switcher("", 10_000_000);
+        term.draw(|f| render::render(f, &app, 10_000_000)).unwrap();
+        let sw_screen = buffer_to_string(&term);
+        assert!(sw_screen.contains("Sessions"));
+        assert!(sw_screen.contains("⚠ in ~"));
+        assert!(sw_screen.contains("Search: press / to filter"));
+        assert!(sw_screen.contains("Opened (1)"));
+        assert!(sw_screen.contains("(empty session)"));
+        assert!(sw_screen.contains("current"));
+        assert!(sw_screen.contains("current folder"));
+        assert!(sw_screen.contains("6/6"));
+        assert!(sw_screen.contains("30m"));
+        assert!(sw_screen.contains("aborted"));
+        assert!(sw_screen.contains("Goal"));
+        assert!(sw_screen.contains("Tasks"));
+        assert!(sw_screen.contains("No Antigravity task data."));
+        assert!(sw_screen.contains("o folder"));
     }
 }

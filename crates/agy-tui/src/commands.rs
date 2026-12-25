@@ -1,3 +1,4 @@
+use agy_core::folders::parse_folder_input;
 use agy_core::pi_config::{
     AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, GEMINI_WEB_MIN_TIMEOUT_MS,
 };
@@ -38,6 +39,8 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 23] = [
 
 pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "model", usage: "/model [query]", summary: "Open model picker seeded with query" },
+    SlashCommandSpec { name: "folder", usage: "/folder [path] [-w <slug>]", summary: "Open project folder picker or create session in path" },
+    SlashCommandSpec { name: "cd", usage: "/cd [path] [-w <slug>]", summary: "Open project folder picker or create session in path" },
     SlashCommandSpec { name: "new", usage: "/new [path] [-w <slug>]", summary: "Create a new session in cwd or worktree" },
     SlashCommandSpec { name: "clear", usage: "/clear", summary: "Start a fresh session in current folder" },
     SlashCommandSpec { name: "rename", usage: "/rename [title]", summary: "Rename active session" },
@@ -156,6 +159,10 @@ pub enum SlashCommand {
     Sessions(Option<WorkspaceActionRequest>),
     Switch { query: String },
     Models { query: String },
+    OpenFolder {
+        path: Option<String>,
+        worktree_slug: Option<String>,
+    },
     NewSession {
         path: Option<String>,
         worktree_slug: Option<String>,
@@ -289,6 +296,7 @@ pub fn parse_slash_command(
         "models" | "model" => Ok(SlashCommand::Models {
             query: rest.to_string(),
         }),
+        "folder" | "cd" => Ok(parse_open_folder(rest)),
         "new" => parse_new_session(rest),
         "clear" => Ok(SlashCommand::ClearSession),
         "quit" | "exit" => Ok(SlashCommand::Quit),
@@ -429,15 +437,30 @@ fn parse_agy(rest: &str) -> Result<SlashCommand, String> {
     }
 }
 
+fn parse_open_folder(rest: &str) -> SlashCommand {
+    let parsed = parse_folder_input(rest);
+    SlashCommand::OpenFolder {
+        path: non_empty(&parsed.path_query),
+        worktree_slug: parsed.worktree_slug,
+    }
+}
+
 fn parse_sessions(rest: &str) -> Result<SlashCommand, String> {
     if rest.is_empty() {
         return Ok(SlashCommand::Sessions(None));
     }
     let mut parts = rest.split_whitespace();
     let first = parts.next().unwrap_or("").to_ascii_lowercase();
+    if matches!(first.as_str(), "dir" | "folder") {
+        let tail = rest
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or("");
+        return Ok(parse_open_folder(tail));
+    }
     if first != "workspace" {
         return Err(
-            "Usage: /sessions [workspace setup|save [name]|restore [name]|clear|status]"
+            "Usage: /sessions [dir|folder [path]|workspace setup|save [name]|restore [name]|clear|status]"
                 .to_string(),
         );
     }

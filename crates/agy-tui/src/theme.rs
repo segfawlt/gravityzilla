@@ -1,7 +1,7 @@
 use agy_core::dms_theme::{
     RgbColor, UiPalette, default_ghostty_fallback_palette, load_live_palette,
 };
-use agy_core::types::{QuotaSeverity, ToastSeverity};
+use agy_core::types::{QuotaSeverity, PermissionMode, ToastSeverity};
 use ratatui::style::{Color, Modifier, Style};
 
 pub const CANVAS_BG: Color = Color::Rgb(11, 12, 15);
@@ -254,6 +254,39 @@ impl ThemeStyles {
             ToastSeverity::ActionRequired => to_ratatui_color(self.palette.accent_secondary),
             ToastSeverity::Error => to_ratatui_color(self.palette.alert_red),
         }
+    }
+
+    pub fn user_bar_style(&self, mode: Option<PermissionMode>, is_recovered: bool) -> Style {
+        let fg = if is_recovered {
+            self.palette.rule_fg
+        } else {
+            match mode {
+                Some(PermissionMode::Auto) => self.palette.accent_primary,
+                Some(PermissionMode::Plan) => self.palette.alert_amber,
+                _ => self.palette.accent_secondary,
+            }
+        };
+        let mut style = Style::default()
+            .fg(to_ratatui_color(fg))
+            .add_modifier(Modifier::BOLD);
+        if !self.palette.no_bg {
+            style = style.bg(to_ratatui_color(self.palette.user_msg_bg));
+        }
+        style
+    }
+
+    pub fn thought_header_style(&self, is_active_thinking: bool) -> Style {
+        if is_active_thinking {
+            Style::default()
+                .fg(to_ratatui_color(self.palette.alert_amber))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            self.muted_style()
+        }
+    }
+
+    pub fn quote_bar_style(&self) -> Style {
+        Style::default().fg(to_ratatui_color(self.palette.rule_fg))
     }
 }
 

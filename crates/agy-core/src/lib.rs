@@ -2,6 +2,7 @@ pub mod acp;
 pub mod config;
 pub mod details_parser;
 pub mod dms_theme;
+pub mod folders;
 pub mod margin;
 pub mod pi_config;
 pub mod picker_state;

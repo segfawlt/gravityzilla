@@ -1,7 +1,12 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
+use agy_core::folders::{
+    FolderCandidate, discover_project_folders, expand_folder_query_path,
+    filter_and_augment_folders, format_display_path, is_home_dir, normalize_clean_path,
+    parse_folder_input,
+};
 use agy_core::margin::CANONICAL_USED_CATEGORIES;
 use agy_core::pi_config::{ChordKey, PiAgyConfig, matches_keymap_str};
 use agy_core::picker_state::{
@@ -13,7 +18,7 @@ use agy_core::types::{
     ActionReplyRequest, AgyCommandRequest, AttachmentPayload, BootstrapResponse, BtwActionRequest,
     ChatMessage, CreateSessionRequest, DialogRequest, EffortLevel, ElicitFieldKind,
     ElicitationReplyAction, ElicitationReplyRequest, ElicitationRequest, HubEnvelope, HubPayload,
-    ModelEntry, OpenWebChatRequest, PermissionMode, PromptDelivery, QuotaSnapshot,
+    ModelEntry, OpenWebChatRequest, PermissionMode, PromptDelivery, ProviderKind, QuotaSnapshot,
     SavedAcpSessionEntry, SendPromptRequest, SessionDetail, SessionPhase, SessionSummary,
     ToastEvent, ToastRecord, UpdateModelRequest, WebChatImportEntry, WorkspaceActionRequest,
 };
@@ -70,6 +75,25 @@ pub enum ActiveOverlay {
     RenameModal,
     AttachmentPreview,
     SavedAcpSessions,
+    HomeDirGuard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderPickerState {
+    pub candidates: Vec<FolderCandidate>,
+    pub filtered: Vec<FolderCandidate>,
+    pub query: String,
+    pub selected_idx: usize,
+    pub started_in_folder_mode: bool,
+    pub return_to_web_chat: bool,
+    pub last_click: Option<(usize, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFolderDraft {
+    pub target_cwd: PathBuf,
+    pub text: String,
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +172,10 @@ pub struct UiHitCache {
     pub details_hitboxes: Vec<(Rect, String, bool)>,
     pub left_card_hitboxes: Vec<(Rect, usize)>,
     pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
+    pub leader_hitboxes: Vec<(Rect, char)>,
+    pub switcher_row_hitboxes: Vec<(Rect, usize)>,
+    pub picker_row_hitboxes: Vec<(Rect, usize)>,
+    pub home_guard_hitboxes: Vec<(Rect, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +288,17 @@ pub struct App {
     pub session_drafts: HashMap<String, (String, usize)>,
     pub kitty_enhanced: bool,
     pub default_cwd: String,
+    pub home_dir: Option<PathBuf>,
+    pub folder_picker: Option<FolderPickerState>,
+    pub home_guard_selected_idx: usize,
+    pub home_guard_approved_sessions: HashSet<String>,
+    pub pending_folder_draft: Option<PendingFolderDraft>,
+    pub web_chat_target_cwd: Option<String>,
+    pub switcher_notice: Option<String>,
+    pub entered_web_from_sessions: bool,
+    pub details_force_collapsed: bool,
+    pub last_switcher_click: Option<(usize, u64)>,
+    pub last_picker_click: Option<(usize, u64)>,
     pub should_quit: bool,
 }
 
@@ -468,6 +507,10 @@ fn canonical_used_source_keys(cat: &'static str) -> &'static [&'static str] {
 
 impl App {
     pub fn new(default_cwd: String) -> Self {
+        Self::with_home_dir(default_cwd, None)
+    }
+
+    pub fn with_home_dir(default_cwd: String, home_dir: Option<PathBuf>) -> Self {
         Self {
             hub_epoch: 0,
             last_seq: 0,
@@ -532,6 +575,17 @@ impl App {
             session_drafts: HashMap::new(),
             kitty_enhanced: false,
             default_cwd,
+            home_dir,
+            folder_picker: None,
+            home_guard_selected_idx: 0,
+            home_guard_approved_sessions: HashSet::new(),
+            pending_folder_draft: None,
+            web_chat_target_cwd: None,
+            switcher_notice: None,
+            entered_web_from_sessions: false,
+            details_force_collapsed: false,
+            last_switcher_click: None,
+            last_picker_click: None,
             should_quit: false,
         }
     }
@@ -561,10 +615,194 @@ impl App {
     }
 
     pub fn is_detail_open(&self, key: &str, default_open: bool) -> bool {
-        self.details_overrides
-            .get(key)
-            .copied()
-            .unwrap_or(self.details_expanded || default_open)
+        self.details_overrides.get(key).copied().unwrap_or(!self.details_force_collapsed && (self.details_expanded || default_open))
+    }
+
+    pub fn is_active_cwd_home(&self) -> bool {
+        let cwd = self
+            .active_summary()
+            .map(|s| s.cwd.as_str())
+            .unwrap_or(self.default_cwd.as_str());
+        is_home_dir(Path::new(cwd), self.home_dir.as_deref())
+    }
+
+    pub fn is_active_session_gw(&self) -> bool {
+        let Some(active) = self.active_summary() else {
+            return false;
+        };
+        active.provider == ProviderKind::GeminiWebTasks
+            || active.model_id.starts_with("gemini-web/")
+            || self
+                .models
+                .iter()
+                .find(|m| m.canonical_key() == active.model_id || m.id == active.model_id)
+                .is_some_and(|m| m.provider_slug() == "gemini-web")
+    }
+
+    pub fn switcher_section_label(&self, s: &SessionSummary) -> String {
+        if self.active_session_id.as_deref() == Some(s.id.as_str())
+            || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+        {
+            return "Opened".to_string();
+        }
+        let dp = format_display_path(&s.cwd, self.home_dir.as_deref());
+        if dp.is_empty() {
+            s.repo_group.clone()
+        } else {
+            dp
+        }
+    }
+
+    pub fn jump_switcher_display_section(&mut self, delta: isize, now_ms: u64) {
+        let items = self.build_switcher_items();
+        let mut starts: Vec<usize> = Vec::new();
+        let mut prev: Option<String> = None;
+        for (i, it) in items.iter().enumerate() {
+            let DisplaySwitcherItem::Session {
+                summary: Some(s), ..
+            } = it
+            else {
+                continue;
+            };
+            let lbl = self.switcher_section_label(s);
+            if prev.as_deref() != Some(lbl.as_str()) {
+                starts.push(i);
+                prev = Some(lbl);
+            }
+        }
+        if starts.len() <= 1 {
+            self.switcher.jump_repo_section(delta, &self.sessions, now_ms);
+            return;
+        }
+        let cur = self.switcher.selected_idx;
+        let target = if delta >= 0 {
+            starts
+                .iter()
+                .copied()
+                .find(|&i| i > cur)
+                .unwrap_or(starts[0])
+        } else {
+            starts
+                .iter()
+                .rev()
+                .copied()
+                .find(|&i| i < cur)
+                .unwrap_or(*starts.last().unwrap_or(&0))
+        };
+        self.switcher.touch_interaction(now_ms);
+        self.switcher.selected_idx = target;
+    }
+
+    pub fn open_folder_picker(
+        &mut self,
+        started_in_folder_mode: bool,
+        return_to_web_chat: bool,
+        _now_ms: u64,
+    ) {
+        let cur_cwd = self
+            .active_summary()
+            .map(|s| s.cwd.as_str())
+            .unwrap_or(self.default_cwd.as_str());
+        let candidates =
+            discover_project_folders(cur_cwd, &self.sessions, self.home_dir.as_deref());
+        self.overlay = ActiveOverlay::SessionSwitcher;
+        self.visual_select.clear();
+        self.switcher_notice = None;
+        self.switcher_search_mode = false;
+        self.folder_picker = Some(FolderPickerState {
+            filtered: candidates.clone(),
+            candidates,
+            query: String::new(),
+            selected_idx: 0,
+            started_in_folder_mode,
+            return_to_web_chat,
+            last_click: None,
+        });
+    }
+
+    pub fn restore_pending_folder_draft_on_error(&mut self) {
+        let Some(pending) = self.pending_folder_draft.take() else {
+            return;
+        };
+        self.restore_carried_draft(Some((pending.text, pending.attachments)));
+        self.status_banner = Some("Folder create failed; draft restored.".to_string());
+    }
+
+    fn take_pending_draft_for_session(&mut self, summary: &SessionSummary) {
+        if summary.message_count > 0 {
+            return;
+        }
+        let matches = self
+            .pending_folder_draft
+            .as_ref()
+            .is_some_and(|p| normalize_clean_path(Path::new(&summary.cwd)) == p.target_cwd);
+        if matches && let Some(pending) = self.pending_folder_draft.take() {
+            self.restore_carried_draft(Some((pending.text, pending.attachments)));
+        }
+    }
+
+    fn restore_carried_draft(&mut self, carried: Option<(String, Vec<AttachmentPayload>)>) {
+        let Some((text, atts)) = carried else {
+            return;
+        };
+        if self.editor.text.is_empty() && !text.is_empty() {
+            self.editor.set_text(text);
+            self.editor.cursor = self.editor.text.len();
+            self.editor.enter_insert_mode();
+            self.sync_composer_from_editor();
+        }
+        if !atts.is_empty() {
+            self.queued_attachments.extend(atts);
+        }
+    }
+
+    fn stage_pending_folder_draft(&mut self, target_cwd: PathBuf) {
+        if let Some((text, attachments)) = self.take_unsent_home_draft_if_any() {
+            if let Some(ref mut existing) = self.pending_folder_draft {
+                existing.target_cwd = target_cwd;
+                if existing.text.is_empty() {
+                    existing.text = text;
+                }
+                existing.attachments.extend(attachments);
+            } else {
+                self.pending_folder_draft = Some(PendingFolderDraft {
+                    target_cwd,
+                    text,
+                    attachments,
+                });
+            }
+        } else if let Some(ref mut existing) = self.pending_folder_draft {
+            existing.target_cwd = target_cwd;
+        }
+    }
+
+    fn is_untouched_home_session(&self, s: &SessionSummary) -> bool {
+        is_home_dir(Path::new(&s.cwd), self.home_dir.as_deref())
+            && s.message_count == 0
+            && !s.touched
+            && !self.home_guard_approved_sessions.contains(&s.id)
+    }
+
+    fn take_unsent_home_draft_if_any(&mut self) -> Option<(String, Vec<AttachmentPayload>)> {
+        let is_home_empty = self
+            .active_summary()
+            .is_some_and(|s| self.is_untouched_home_session(s));
+        if !is_home_empty {
+            return None;
+        }
+        self.sync_editor_from_composer();
+        if self.editor.text.is_empty() && self.queued_attachments.is_empty() {
+            return None;
+        }
+        if let Some(old_id) = self.active_session_id.clone() {
+            self.session_drafts.remove(&old_id);
+        }
+        let text = self.editor.text.clone();
+        self.editor.clear();
+        self.editor.enter_insert_mode();
+        self.composer.clear();
+        let attachments = std::mem::take(&mut self.queued_attachments);
+        Some((text, attachments))
     }
 
     pub fn toggle_detail(&mut self, key: &str, default_open: bool) {
@@ -690,15 +928,33 @@ impl App {
                 .or_insert(r);
         }
         let show_hidden = self.picker_config_mode || self.picker.show_hidden_providers;
+        let q_tokens: Vec<String> = self
+            .picker
+            .query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
         let mut entries: Vec<(String, usize, bool)> = counts
             .into_iter()
             .filter_map(|(slug, count)| {
                 let hidden = self.is_provider_hidden(&slug);
                 if hidden && !show_hidden {
-                    None
-                } else {
-                    Some((slug, count, hidden))
+                    return None;
                 }
+                if !q_tokens.is_empty() {
+                    let slug_lc = slug.to_ascii_lowercase();
+                    let matches_all = q_tokens.iter().all(|tok| {
+                        slug_lc.contains(tok.as_str())
+                            || self.models.iter().any(|m| {
+                                m.provider_slug() == slug
+                                    && m.family.to_ascii_lowercase().contains(tok.as_str())
+                            })
+                    });
+                    if !matches_all {
+                        return None;
+                    }
+                }
+                Some((slug, count, hidden))
             })
             .collect();
         let prov_order = self.config.model_effort.provider_order.as_deref();
@@ -976,6 +1232,7 @@ impl App {
         self.web_chats = boot.web_chats;
         self.available_commands = boot.available_commands;
         self.config = boot.config;
+        self.switcher.active_session_id = self.active_session_id.clone();
         if self.overlay == ActiveOverlay::SessionSwitcher {
             self.switcher.force_refresh(&self.sessions);
         }
@@ -994,6 +1251,7 @@ impl App {
         }
         let switched = self.active_session_id.as_deref() != Some(detail.summary.id.as_str());
         self.switch_session_draft(Some(&detail.summary.id));
+        self.take_pending_draft_for_session(&detail.summary);
         if switched {
             self.scroll_offset_from_bottom = 0;
             self.margin_scroll = 0;
@@ -1037,6 +1295,7 @@ impl App {
                 }
                 if self.active_session_id.is_none() && !session.archived {
                     self.switch_session_draft(Some(&session.id));
+                    self.take_pending_draft_for_session(&session);
                     cmds.push(HubCommand::LoadSessionDetail(session.id.clone()));
                 } else if self.active_session_id.as_deref() == Some(session.id.as_str())
                     && session.archived
@@ -1053,6 +1312,7 @@ impl App {
                         self.active_detail = None;
                     }
                 }
+                self.switcher.active_session_id = self.active_session_id.clone();
                 if self.overlay == ActiveOverlay::SessionSwitcher {
                     self.switcher
                         .ingest_live_sessions(self.sessions.clone(), now_ms);
@@ -1272,20 +1532,40 @@ impl App {
         let mode = parse_switcher_query(&self.switcher.query);
         match mode {
             SwitcherMode::FolderWorktree { path_query } => {
-                let trimmed = path_query.trim();
-                let (raw_path, slug) = if let Some((p, s)) = trimmed.split_once(" -w ") {
-                    (p.trim(), Some(s.trim().to_string()).filter(|x| !x.is_empty()))
-                } else if let Some((p, s)) = trimmed.split_once(" @") {
-                    (p.trim(), Some(s.trim().to_string()).filter(|x| !x.is_empty()))
-                } else {
-                    (trimmed, None)
-                };
+                let parsed = parse_folder_input(&path_query);
                 let base_cwd = self
                     .active_summary()
                     .map(|s| s.cwd.as_str())
                     .unwrap_or(self.default_cwd.as_str());
-                let cwd = Self::resolve_folder_path(base_cwd, raw_path);
-                vec![DisplaySwitcherItem::CreateWorktree { cwd, slug }]
+                let candidates =
+                    discover_project_folders(base_cwd, &self.sessions, self.home_dir.as_deref());
+                let filtered = filter_and_augment_folders(
+                    &candidates,
+                    &path_query,
+                    base_cwd,
+                    self.home_dir.as_deref(),
+                );
+                let mut out: Vec<DisplaySwitcherItem> = filtered
+                    .into_iter()
+                    .map(|c| DisplaySwitcherItem::CreateWorktree {
+                        cwd: c.cwd,
+                        slug: parsed.worktree_slug.clone(),
+                    })
+                    .collect();
+                if out.is_empty() {
+                    let cwd = expand_folder_query_path(
+                        parsed.path_query.trim(),
+                        base_cwd,
+                        self.home_dir.as_deref(),
+                    )
+                    .display()
+                    .to_string();
+                    out.push(DisplaySwitcherItem::CreateWorktree {
+                        cwd,
+                        slug: parsed.worktree_slug,
+                    });
+                }
+                out
             }
             SwitcherMode::WebChats { query } => {
                 let needle = query.trim().to_ascii_lowercase();
@@ -1300,6 +1580,7 @@ impl App {
                 let needle = cmd.trim().to_ascii_lowercase();
                 let actions = [
                     ("new", "New session in current folder"),
+                    ("folder", "Pick a project folder for a new session"),
                     ("btw", "Toggle /btw side-chat dock"),
                     ("model", "Open quota-aware Model Picker"),
                     ("inbox", "Open persistent Toast Inbox"),
@@ -1371,8 +1652,13 @@ impl App {
 
     pub fn open_switcher(&mut self, seed: &str, now_ms: u64) {
         self.overlay = ActiveOverlay::SessionSwitcher;
+        self.folder_picker = None;
+        self.switcher_notice = None;
+        self.entered_web_from_sessions = false;
+        self.last_switcher_click = None;
         self.switcher_search_mode = !seed.is_empty();
         self.visual_select.clear();
+        self.switcher.active_session_id = self.active_session_id.clone();
         self.switcher.open_with_seed(seed, &self.sessions, now_ms);
     }
 
@@ -1384,6 +1670,7 @@ impl App {
         self.picker.provider_cursor_idx = 0;
         self.picker.query.clear();
         self.picker.selected_idx = 0;
+        self.last_picker_click = None;
         self.visual_select.clear();
         if let Some((desired, active_model_id)) = self
             .active_summary()
@@ -1531,11 +1818,20 @@ impl App {
                 }
             }
             ActiveOverlay::SessionSwitcher => {
-                let len = self.build_switcher_items().len();
-                if len > 0 {
-                    let next = (self.switcher.selected_idx as isize + delta)
-                        .clamp(0, (len - 1) as isize);
-                    self.switcher.selected_idx = next as usize;
+                if let Some(ref mut fp) = self.folder_picker {
+                    let len = fp.filtered.len();
+                    if len > 0 {
+                        let next =
+                            (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize);
+                        fp.selected_idx = next as usize;
+                    }
+                } else {
+                    let len = self.build_switcher_items().len();
+                    if len > 0 {
+                        let next = (self.switcher.selected_idx as isize + delta)
+                            .clamp(0, (len - 1) as isize);
+                        self.switcher.selected_idx = next as usize;
+                    }
                 }
             }
             ActiveOverlay::TopicsModal => {
@@ -1612,10 +1908,126 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<HubCommand> {
+        self.handle_mouse_at(mouse, 0)
+    }
+
+    pub fn handle_mouse_at(&mut self, mouse: MouseEvent, now_ms: u64) -> Vec<HubCommand> {
         let col = mouse.column;
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.overlay != ActiveOverlay::None {
+                    match self.overlay {
+                        ActiveOverlay::Leader => {
+                            let hit = self
+                                .ui_cache
+                                .borrow()
+                                .leader_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, ch)| *ch);
+                            if let Some(ch) = hit {
+                                return self.handle_leader_key(
+                                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                                    now_ms,
+                                );
+                            }
+                        }
+                        ActiveOverlay::HomeDirGuard => {
+                            let hit = self
+                                .ui_cache
+                                .borrow()
+                                .home_guard_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, idx)| *idx);
+                            if let Some(idx) = hit {
+                                self.home_guard_selected_idx = idx;
+                                return self.confirm_home_dir_guard_choice(idx, now_ms);
+                            }
+                        }
+                        ActiveOverlay::SessionSwitcher => {
+                            let hit = self
+                                .ui_cache
+                                .borrow()
+                                .switcher_row_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, idx)| *idx);
+                            if let Some(idx) = hit {
+                                if let Some(ref mut fp) = self.folder_picker {
+                                    let is_dbl = fp.last_click.is_some_and(|(pi, pt)| {
+                                        pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                                    });
+                                    fp.selected_idx = idx;
+                                    fp.last_click = Some((idx, now_ms));
+                                    if is_dbl {
+                                        return self.confirm_selected_folder_picker(now_ms);
+                                    }
+                                } else {
+                                    let is_dbl =
+                                        self.last_switcher_click.is_some_and(|(pi, pt)| {
+                                            pi == idx
+                                                && now_ms > 0
+                                                && now_ms.saturating_sub(pt) <= 450
+                                        });
+                                    self.switcher.selected_idx = idx;
+                                    self.last_switcher_click = Some((idx, now_ms));
+                                    if is_dbl {
+                                        let items = self.build_switcher_items();
+                                        return self.activate_selected_switcher_item(&items);
+                                    }
+                                }
+                            }
+                        }
+                        ActiveOverlay::ModelPicker => {
+                            let hit = self
+                                .ui_cache
+                                .borrow()
+                                .picker_row_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, idx)| *idx);
+                            if let Some(idx) = hit {
+                                let is_dbl = self.last_picker_click.is_some_and(|(pi, pt)| {
+                                    pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                                });
+                                self.last_picker_click = Some((idx, now_ms));
+                                if self.picker_config_mode
+                                    && self.picker.config_tab == PickerConfigTab::Providers
+                                {
+                                    self.picker.provider_cursor_idx = idx;
+                                } else {
+                                    self.picker.selected_idx = idx;
+                                    if is_dbl && !self.picker_config_mode {
+                                        return self.handle_picker_key(KeyEvent::new(
+                                            KeyCode::Enter,
+                                            KeyModifiers::NONE,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Vec::new();
+                }
+
+                if self.leader_pinned {
+                    let rail_hit = self
+                        .ui_cache
+                        .borrow()
+                        .leader_hitboxes
+                        .iter()
+                        .find(|(r, _)| rect_contains(*r, col, row))
+                        .map(|(_, ch)| *ch);
+                    if let Some(ch) = rail_hit {
+                        return self.handle_leader_key(
+                            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                            now_ms,
+                        );
+                    }
+                }
                 let (pill, code_hit, detail_hit, dock_hit, left_hit, pane_info) = {
                     let cache = self.ui_cache.borrow();
                     let pill = cache
@@ -1732,6 +2144,9 @@ impl App {
                 Vec::new()
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.overlay != ActiveOverlay::None {
+                    return Vec::new();
+                }
                 if self.drag_selection.active {
                     let _ = self.drag_selection.update_drag(col, row);
                 }
@@ -1793,6 +2208,8 @@ impl App {
             if self.overlay != ActiveOverlay::None {
                 let was_elic = self.overlay == ActiveOverlay::ElicitationModal;
                 self.overlay = ActiveOverlay::None;
+                self.folder_picker = None;
+                self.switcher_notice = None;
                 self.visual_select.clear();
                 self.confirm_delete_targets.clear();
                 self.confirm_delete_target = None;
@@ -1862,7 +2279,7 @@ impl App {
                     {
                         return self.toggle_active_lock();
                     }
-                    if key_matches(&key, &km.toast_allow) {
+                    if key_matches(&key, &km.toast_allow) && !self.pending_dialogs.is_empty() {
                         return self.reply_newest_dialog(0);
                     }
                     if key_matches(&key, &km.toast_deny) && !self.pending_dialogs.is_empty() {
@@ -1875,10 +2292,48 @@ impl App {
                 }
                 ActiveOverlay::SessionSwitcher => {
                     if key_matches(&key, &km.switch_sessions) {
+                        self.folder_picker = None;
                         self.overlay = ActiveOverlay::None;
                         return Vec::new();
                     }
-                    if key_matches(&key, &km.close_session) {
+                    if key_matches(&key, &km.open_folder) {
+                        if self.folder_picker.is_some() {
+                            self.folder_picker = None;
+                            self.overlay = ActiveOverlay::None;
+                        } else {
+                            let from_web = matches!(
+                                parse_switcher_query(&self.switcher.query),
+                                SwitcherMode::WebChats { .. }
+                            );
+                            self.open_folder_picker(false, from_web, now_ms);
+                        }
+                        return Vec::new();
+                    }
+                    if key_matches(&key, &km.web_chats) {
+                        if self.folder_picker.is_none()
+                            && matches!(
+                                parse_switcher_query(&self.switcher.query),
+                                SwitcherMode::WebChats { .. }
+                            )
+                        {
+                            self.overlay = ActiveOverlay::None;
+                        } else {
+                            self.open_switcher("@", now_ms);
+                        }
+                        return Vec::new();
+                    }
+                    if key_matches(&key, &km.new_session) {
+                        let items = self.build_switcher_items();
+                        let cwd = self
+                            .selected_switcher_session(&items)
+                            .and_then(|(id, _)| self.sessions.iter().find(|s| s.id == id))
+                            .map(|s| s.cwd.clone())
+                            .or_else(|| self.active_summary().map(|s| s.cwd.clone()))
+                            .unwrap_or_else(|| self.default_cwd.clone());
+                        self.folder_picker = None;
+                        return self.create_new_session_in_cwd(cwd, None);
+                    }
+                    if key_matches(&key, &km.close_session) && self.folder_picker.is_none() {
                         return self.archive_selected_switcher_session();
                     }
                     self.handle_switcher_key(key, now_ms)
@@ -1904,6 +2359,7 @@ impl App {
                 ActiveOverlay::RenameModal => self.handle_rename_key(key),
                 ActiveOverlay::AttachmentPreview => self.handle_attachment_preview_key(key),
                 ActiveOverlay::SavedAcpSessions => self.handle_saved_sessions_key(key),
+                ActiveOverlay::HomeDirGuard => self.handle_home_dir_guard_key(key, now_ms),
                 ActiveOverlay::None => unreachable!(),
             };
         }
@@ -1922,6 +2378,7 @@ impl App {
         }
         if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
             self.details_expanded = !self.details_expanded;
+            self.details_force_collapsed = !self.details_expanded;
             self.details_overrides.clear();
             return Vec::new();
         }
@@ -1965,8 +2422,16 @@ impl App {
             self.overlay = ActiveOverlay::ToastInbox;
             return Vec::new();
         }
-        if alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-            return self.cycle_active_mode();
+        if key_matches(&key, &km.open_folder) {
+            self.open_folder_picker(true, false, now_ms);
+            return Vec::new();
+        }
+        if key_matches(&key, &km.gw_action_bar) {
+            if self.is_active_session_gw() {
+                return self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms);
+            }
+            self.overlay = ActiveOverlay::KeymapHelp;
+            return Vec::new();
         }
         if key_matches(&key, &km.toggle_sessions_sidebar) {
             self.show_left_sidebar = !self.show_left_sidebar;
@@ -2051,7 +2516,7 @@ impl App {
                 .map(|id| vec![HubCommand::ArchiveSession(id)])
                 .unwrap_or_default();
         }
-        if key_matches(&key, &km.toast_allow) {
+        if key_matches(&key, &km.toast_allow) && !self.pending_dialogs.is_empty() {
             return self.reply_newest_dialog(0);
         }
         if key_matches(&key, &km.toast_deny) && !self.pending_dialogs.is_empty() {
@@ -2394,6 +2859,66 @@ impl App {
         }
     }
 
+    fn handle_home_dir_guard_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = ActiveOverlay::None;
+                Vec::new()
+            }
+            KeyCode::Char('j' | 'J') if ctrl => {
+                self.home_guard_selected_idx = (self.home_guard_selected_idx + 1).min(2);
+                Vec::new()
+            }
+            KeyCode::Char('k' | 'K') if ctrl => {
+                self.home_guard_selected_idx = self.home_guard_selected_idx.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.home_guard_selected_idx = (self.home_guard_selected_idx + 1).min(2);
+                Vec::new()
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.home_guard_selected_idx = self.home_guard_selected_idx.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Char('1') => {
+                self.home_guard_selected_idx = 0;
+                self.confirm_home_dir_guard_choice(0, now_ms)
+            }
+            KeyCode::Char('2') => {
+                self.home_guard_selected_idx = 1;
+                self.confirm_home_dir_guard_choice(1, now_ms)
+            }
+            KeyCode::Char('3') => {
+                self.home_guard_selected_idx = 2;
+                self.confirm_home_dir_guard_choice(2, now_ms)
+            }
+            KeyCode::Enter => self.confirm_home_dir_guard_choice(self.home_guard_selected_idx, now_ms),
+            _ => Vec::new(),
+        }
+    }
+
+    fn confirm_home_dir_guard_choice(&mut self, choice: usize, now_ms: u64) -> Vec<HubCommand> {
+        match choice {
+            0 => {
+                self.open_folder_picker(true, false, now_ms);
+                Vec::new()
+            }
+            1 => {
+                self.open_switcher("", now_ms);
+                Vec::new()
+            }
+            _ => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.home_guard_approved_sessions.insert(sid);
+                }
+                self.overlay = ActiveOverlay::None;
+                self.submit_composer(PromptDelivery::ImmediateOrQueue, now_ms)
+            }
+        }
+    }
+
     fn handle_leader_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
         match key.code {
             KeyCode::Char('?') => {
@@ -2401,27 +2926,21 @@ impl App {
                 self.overlay = ActiveOverlay::None;
                 return Vec::new();
             }
-            KeyCode::Char('1') => {
-                self.leader_group_filter = if self.leader_group_filter == Some(1) {
-                    None
-                } else {
-                    Some(1)
+            KeyCode::Tab => {
+                self.leader_group_filter = match self.leader_group_filter {
+                    None => Some(1),
+                    Some(1) => Some(2),
+                    Some(2) => Some(3),
+                    _ => None,
                 };
                 return Vec::new();
             }
-            KeyCode::Char('2') => {
-                self.leader_group_filter = if self.leader_group_filter == Some(2) {
-                    None
-                } else {
-                    Some(2)
-                };
-                return Vec::new();
-            }
-            KeyCode::Char('3') => {
-                self.leader_group_filter = if self.leader_group_filter == Some(3) {
-                    None
-                } else {
-                    Some(3)
+            KeyCode::BackTab => {
+                self.leader_group_filter = match self.leader_group_filter {
+                    None => Some(3),
+                    Some(3) => Some(2),
+                    Some(2) => Some(1),
+                    _ => None,
                 };
                 return Vec::new();
             }
@@ -2432,8 +2951,21 @@ impl App {
             _ => {}
         }
 
+        let is_gw = self.is_active_session_gw();
         self.overlay = ActiveOverlay::None;
         match key.code {
+            KeyCode::Char('1') => self.dispatch_slash_command(
+                SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Auto)),
+                now_ms,
+            ),
+            KeyCode::Char('2') => self.dispatch_slash_command(
+                SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Plan)),
+                now_ms,
+            ),
+            KeyCode::Char('3') => self.dispatch_slash_command(
+                SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Default)),
+                now_ms,
+            ),
             KeyCode::Char('s') => {
                 self.open_switcher("", now_ms);
                 Vec::new()
@@ -2445,9 +2977,38 @@ impl App {
                     .unwrap_or_else(|| self.default_cwd.clone());
                 self.create_new_session_in_cwd(cwd, None)
             }
+            KeyCode::Char('r') if is_gw => {
+                self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms)
+            }
+            KeyCode::Char('t') if is_gw => {
+                self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Status), now_ms)
+            }
+            KeyCode::Char('e') if is_gw => {
+                self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Save), now_ms)
+            }
             KeyCode::Char('w') => {
-                self.open_switcher("@", now_ms);
-                Vec::new()
+                if is_gw {
+                    self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Chats), now_ms)
+                } else {
+                    self.open_switcher("@", now_ms);
+                    Vec::new()
+                }
+            }
+            KeyCode::Char('o') => {
+                if is_gw {
+                    self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::OpenActive), now_ms)
+                } else {
+                    self.open_folder_picker(true, false, now_ms);
+                    Vec::new()
+                }
+            }
+            KeyCode::Char('g') => {
+                if is_gw {
+                    self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Config), now_ms)
+                } else {
+                    self.overlay = ActiveOverlay::KeymapHelp;
+                    Vec::new()
+                }
             }
             KeyCode::Char('p') => {
                 self.open_model_picker();
@@ -2460,11 +3021,14 @@ impl App {
             }
             KeyCode::Char('j') => self.cycle_session(1),
             KeyCode::Char('k') => self.cycle_session(-1),
-            KeyCode::Char('K') => self.toggle_active_lock(),
+            KeyCode::Char('K') => {
+                self.overlay = ActiveOverlay::KeymapHelp;
+                Vec::new()
+            }
+            KeyCode::Char('L') => self.toggle_active_lock(),
             KeyCode::Char(']') => self.cycle_model(1),
             KeyCode::Char('[') => self.cycle_model(-1),
             KeyCode::Char('m') => self.cycle_active_effort(),
-            KeyCode::Char('o') => self.cycle_active_mode(),
             KeyCode::Char(',') => {
                 self.show_left_sidebar = !self.show_left_sidebar;
                 if !self.show_left_sidebar && self.focus == FocusPane::LeftSessions {
@@ -2513,7 +3077,22 @@ impl App {
                 .clone()
                 .map(|id| vec![HubCommand::ArchiveSession(id)])
                 .unwrap_or_default(),
-            KeyCode::Char('a') => self.reply_newest_dialog(0),
+            KeyCode::Char('y') => {
+                self.dispatch_slash_command(SlashCommand::Clip(ClipTarget::LastReply), now_ms)
+            }
+            KeyCode::Char('v') => self.dispatch_slash_command(SlashCommand::View(None), now_ms),
+            KeyCode::Char('a') => {
+                if !self.pending_dialogs.is_empty() {
+                    self.reply_newest_dialog(0)
+                } else {
+                    self.set_focus(FocusPane::CenterComposer);
+                    self.editor.set_text("/attach ".to_string());
+                    self.editor.cursor = self.editor.text.len();
+                    self.editor.enter_insert_mode();
+                    self.sync_composer_from_editor();
+                    Vec::new()
+                }
+            }
             KeyCode::Char('d') => {
                 if !self.pending_dialogs.is_empty() {
                     return self.reply_newest_dialog(1);
@@ -2524,10 +3103,6 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('z') => self.trigger_newest_undo(),
-            KeyCode::Char('g') => {
-                self.overlay = ActiveOverlay::KeymapHelp;
-                Vec::new()
-            }
             KeyCode::Char('q') => {
                 self.should_quit = true;
                 vec![HubCommand::Quit]
@@ -2588,14 +3163,373 @@ impl App {
         self.selected_switcher_session(items).into_iter().collect()
     }
 
+    fn refilter_folder_picker(&mut self) {
+        let cur_cwd = self
+            .active_summary()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.default_cwd.clone());
+        let home = self.home_dir.clone();
+        if let Some(ref mut fp) = self.folder_picker {
+            fp.filtered = filter_and_augment_folders(&fp.candidates, &fp.query, &cur_cwd, home.as_deref());
+            if fp.filtered.is_empty() {
+                fp.selected_idx = 0;
+            } else if fp.selected_idx >= fp.filtered.len() {
+                fp.selected_idx = fp.filtered.len() - 1;
+            }
+        }
+    }
+
+    fn exit_folder_picker(&mut self, now_ms: u64) {
+        let (return_to_web, started_in_folder) = self
+            .folder_picker
+            .as_ref()
+            .map(|fp| (fp.return_to_web_chat, fp.started_in_folder_mode))
+            .unwrap_or((false, true));
+        self.folder_picker = None;
+        self.switcher_notice = None;
+        self.switcher_search_mode = false;
+        if return_to_web {
+            self.switcher.set_query("@".to_string(), &self.sessions, now_ms);
+        } else if started_in_folder {
+            self.overlay = ActiveOverlay::None;
+        }
+    }
+
+    fn confirm_selected_folder_picker(&mut self, now_ms: u64) -> Vec<HubCommand> {
+        let cur_cwd = self
+            .active_summary()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.default_cwd.clone());
+        let Some((query, sel_cand, return_to_web)) = self.folder_picker.as_ref().map(|fp| {
+            (
+                fp.query.clone(),
+                fp.filtered.get(fp.selected_idx).cloned(),
+                fp.return_to_web_chat,
+            )
+        }) else {
+            return Vec::new();
+        };
+        let parsed = parse_folder_input(&query);
+        let raw_trimmed = parsed.path_query.trim();
+        let exact_typed = if raw_trimmed.is_empty() {
+            None
+        } else {
+            let exp = expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref());
+            exp.is_dir().then(|| exp.display().to_string())
+        };
+        let resolved_cwd = sel_cand
+            .map(|c| c.cwd)
+            .or(exact_typed)
+            .unwrap_or_else(|| {
+                if raw_trimmed.is_empty() {
+                    String::new()
+                } else {
+                    expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref())
+                        .display()
+                        .to_string()
+                }
+            });
+
+        if resolved_cwd.is_empty() || !Path::new(&resolved_cwd).is_dir() {
+            let shown = if raw_trimmed.is_empty() {
+                resolved_cwd.as_str()
+            } else {
+                raw_trimmed
+            };
+            self.switcher_notice = Some(format!("Folder not found: {shown}"));
+            return Vec::new();
+        }
+
+        self.folder_picker = None;
+        self.switcher_notice = None;
+        self.switcher_search_mode = false;
+        if return_to_web {
+            self.web_chat_target_cwd = Some(resolved_cwd);
+            self.switcher
+                .set_query("@".to_string(), &self.sessions, now_ms);
+            return Vec::new();
+        }
+
+        self.stage_pending_folder_draft(normalize_clean_path(Path::new(&resolved_cwd)));
+        self.create_new_session_in_cwd(resolved_cwd, parsed.worktree_slug)
+    }
+
+    fn handle_folder_picker_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let flen = self.folder_picker.as_ref().map(|fp| fp.filtered.len()).unwrap_or(0);
+
+        match key.code {
+            KeyCode::Up => {
+                if let Some(ref mut fp) = self.folder_picker {
+                    fp.selected_idx = fp.selected_idx.saturating_sub(1);
+                }
+                return Vec::new();
+            }
+            KeyCode::Down => {
+                if let Some(ref mut fp) = self.folder_picker
+                    && flen > 0
+                {
+                    fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('k' | 'K') if ctrl => {
+                if let Some(ref mut fp) = self.folder_picker {
+                    fp.selected_idx = fp.selected_idx.saturating_sub(1);
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('j' | 'J') if ctrl => {
+                if let Some(ref mut fp) = self.folder_picker
+                    && flen > 0
+                {
+                    fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
+                }
+                return Vec::new();
+            }
+            KeyCode::PageUp => {
+                if let Some(ref mut fp) = self.folder_picker {
+                    fp.selected_idx = fp.selected_idx.saturating_sub(6);
+                }
+                return Vec::new();
+            }
+            KeyCode::PageDown => {
+                if let Some(ref mut fp) = self.folder_picker
+                    && flen > 0
+                {
+                    fp.selected_idx = (fp.selected_idx + 6).min(flen - 1);
+                }
+                return Vec::new();
+            }
+            KeyCode::Tab => {
+                let drill = self
+                    .folder_picker
+                    .as_ref()
+                    .and_then(|fp| fp.filtered.get(fp.selected_idx))
+                    .map(|c| format!("{}/", c.display_path.trim_end_matches('/')));
+                if let Some(q) = drill {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.query = q;
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_search_mode = true;
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
+
+        if self.switcher_search_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.switcher_search_mode = false;
+                    let had_query = self
+                        .folder_picker
+                        .as_ref()
+                        .is_some_and(|fp| !fp.query.is_empty());
+                    if had_query {
+                        if let Some(ref mut fp) = self.folder_picker {
+                            fp.query.clear();
+                            fp.selected_idx = 0;
+                        }
+                        self.refilter_folder_picker();
+                    }
+                    self.switcher_notice = None;
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let cur_cwd = self
+                        .active_summary()
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|| self.default_cwd.clone());
+                    let q = self
+                        .folder_picker
+                        .as_ref()
+                        .map(|fp| fp.query.clone())
+                        .unwrap_or_default();
+                    let parsed = parse_folder_input(&q);
+                    let raw_trimmed = parsed.path_query.trim();
+                    let exact = !raw_trimmed.is_empty()
+                        && expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref())
+                            .is_dir();
+                    if flen == 1 || exact {
+                        self.confirm_selected_folder_picker(now_ms)
+                    } else {
+                        self.switcher_search_mode = false;
+                        Vec::new()
+                    }
+                }
+                KeyCode::Char('u' | 'U') if ctrl => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.query.clear();
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                    Vec::new()
+                }
+                KeyCode::Char('w' | 'W') if ctrl => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        let mut ed = TextEditor::with_text(fp.query.clone());
+                        ed.delete_word_back();
+                        fp.query = ed.text;
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                    Vec::new()
+                }
+                KeyCode::Char('h' | 'H') if ctrl => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        if self.kitty_enhanced {
+                            let mut ed = TextEditor::with_text(fp.query.clone());
+                            ed.delete_word_back();
+                            fp.query = ed.text;
+                        } else {
+                            fp.query.pop();
+                        }
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                    Vec::new()
+                }
+                KeyCode::Backspace => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        if ctrl || alt {
+                            let mut ed = TextEditor::with_text(fp.query.clone());
+                            ed.delete_word_back();
+                            fp.query = ed.text;
+                        } else {
+                            fp.query.pop();
+                        }
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                    Vec::new()
+                }
+                KeyCode::Char(ch) if !ctrl && !alt => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.query.push(ch);
+                        fp.selected_idx = 0;
+                    }
+                    self.switcher_notice = None;
+                    self.refilter_folder_picker();
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            match key.code {
+                KeyCode::Char('/') => {
+                    self.switcher_search_mode = true;
+                    self.switcher_notice = None;
+                    Vec::new()
+                }
+                KeyCode::Char('j') => {
+                    if let Some(ref mut fp) = self.folder_picker
+                        && flen > 0
+                    {
+                        fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('k') => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.selected_idx = fp.selected_idx.saturating_sub(1);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('g') => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.selected_idx = 0;
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('G') => {
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.selected_idx = flen.saturating_sub(1);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('o' | 'O') => {
+                    self.exit_folder_picker(now_ms);
+                    Vec::new()
+                }
+                KeyCode::Char('q') => {
+                    self.folder_picker = None;
+                    self.switcher_notice = None;
+                    self.overlay = ActiveOverlay::None;
+                    Vec::new()
+                }
+                KeyCode::Esc => {
+                    let had_query = self
+                        .folder_picker
+                        .as_ref()
+                        .is_some_and(|fp| !fp.query.is_empty());
+                    if had_query {
+                        if let Some(ref mut fp) = self.folder_picker {
+                            fp.query.clear();
+                            fp.selected_idx = 0;
+                        }
+                        self.switcher_notice = None;
+                        self.refilter_folder_picker();
+                    } else {
+                        self.exit_folder_picker(now_ms);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Enter => self.confirm_selected_folder_picker(now_ms),
+                _ => Vec::new(),
+            }
+        }
+    }
+
     fn handle_switcher_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+        if self.folder_picker.is_some() {
+            return self.handle_folder_picker_key(key, now_ms);
+        }
+
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let items = self.build_switcher_items();
         let item_len = items.len();
 
+        if matches!(key.code, KeyCode::Tab) {
+            self.jump_switcher_display_section(1, now_ms);
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::BackTab) {
+            self.jump_switcher_display_section(-1, now_ms);
+            return Vec::new();
+        }
+
         if ctrl {
             match key.code {
+                KeyCode::Char('j' | 'J') => {
+                    self.switcher.touch_interaction(now_ms);
+                    if item_len > 0 {
+                        self.switcher.selected_idx =
+                            (self.switcher.selected_idx + 1).min(item_len - 1);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('k' | 'K') => {
+                    self.switcher.touch_interaction(now_ms);
+                    self.switcher.selected_idx = if item_len == 0 {
+                        0
+                    } else {
+                        self.switcher
+                            .selected_idx
+                            .min(item_len - 1)
+                            .saturating_sub(1)
+                    };
+                    return Vec::new();
+                }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.switcher.flush_pending(now_ms);
                     return Vec::new();
@@ -2695,6 +3629,17 @@ impl App {
                     }
                     Vec::new()
                 }
+                KeyCode::PageUp => {
+                    self.switcher.selected_idx = self.switcher.selected_idx.saturating_sub(6);
+                    Vec::new()
+                }
+                KeyCode::PageDown => {
+                    if item_len > 0 {
+                        self.switcher.selected_idx =
+                            (self.switcher.selected_idx + 6).min(item_len - 1);
+                    }
+                    Vec::new()
+                }
                 KeyCode::Backspace => {
                     let mut q = self.switcher.query.clone();
                     if ctrl || alt {
@@ -2707,7 +3652,20 @@ impl App {
                     self.switcher.set_query(q, &self.sessions, now_ms);
                     Vec::new()
                 }
-                KeyCode::Enter => self.activate_selected_switcher_item(&items),
+                KeyCode::Enter => {
+                    let mode = parse_switcher_query(&self.switcher.query);
+                    let lock_filter = match mode {
+                        SwitcherMode::Sessions { ref query } => !query.trim().is_empty(),
+                        SwitcherMode::StatusFilter { .. } => true,
+                        _ => false,
+                    };
+                    if lock_filter {
+                        self.switcher_search_mode = false;
+                        Vec::new()
+                    } else {
+                        self.activate_selected_switcher_item(&items)
+                    }
+                }
                 KeyCode::Char(ch) if !ctrl => {
                     let mut q = self.switcher.query.clone();
                     q.push(ch);
@@ -2721,6 +3679,21 @@ impl App {
                 KeyCode::Esc => {
                     if self.visual_select.is_active() {
                         self.visual_select.clear();
+                        self.switcher_notice = None;
+                    } else if self.entered_web_from_sessions
+                        && matches!(
+                            parse_switcher_query(&self.switcher.query),
+                            SwitcherMode::WebChats { .. }
+                        )
+                    {
+                        self.entered_web_from_sessions = false;
+                        self.switcher
+                            .set_query(String::new(), &self.sessions, now_ms);
+                    } else if !self.switcher.query.is_empty() {
+                        self.switcher
+                            .set_query(String::new(), &self.sessions, now_ms);
+                    } else if self.switcher.show_archived {
+                        self.switcher.toggle_show_archived(&self.sessions);
                     } else {
                         self.overlay = ActiveOverlay::None;
                     }
@@ -2738,14 +3711,6 @@ impl App {
                 KeyCode::Char('A') => {
                     self.visual_select.clear();
                     self.switcher.toggle_show_archived(&self.sessions);
-                    Vec::new()
-                }
-                KeyCode::Tab => {
-                    self.switcher.jump_repo_section(1, &self.sessions, now_ms);
-                    Vec::new()
-                }
-                KeyCode::BackTab => {
-                    self.switcher.jump_repo_section(-1, &self.sessions, now_ms);
                     Vec::new()
                 }
                 KeyCode::Char('v') => {
@@ -2778,12 +3743,12 @@ impl App {
                 KeyCode::PageDown => {
                     if item_len > 0 {
                         self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 10).min(item_len - 1);
+                            (self.switcher.selected_idx + 6).min(item_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    self.switcher.selected_idx = self.switcher.selected_idx.saturating_sub(10);
+                    self.switcher.selected_idx = self.switcher.selected_idx.saturating_sub(6);
                     Vec::new()
                 }
                 KeyCode::Char('g') => {
@@ -2798,7 +3763,23 @@ impl App {
                     self.switcher.preview_expanded_narrow = !self.switcher.preview_expanded_narrow;
                     Vec::new()
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Char('o' | 'O') => {
+                    let from_web = matches!(
+                        parse_switcher_query(&self.switcher.query),
+                        SwitcherMode::WebChats { .. }
+                    );
+                    self.open_folder_picker(false, from_web, now_ms);
+                    Vec::new()
+                }
+                KeyCode::Char('w' | 'W') => {
+                    self.visual_select.clear();
+                    self.switcher_notice = None;
+                    self.entered_web_from_sessions = true;
+                    self.switcher
+                        .set_query("@".to_string(), &self.sessions, now_ms);
+                    Vec::new()
+                }
+                KeyCode::Char('n' | 'N') => {
                     let cwd = self
                         .selected_switcher_session(&items)
                         .and_then(|(id, _)| self.sessions.iter().find(|s| s.id == id))
@@ -2825,14 +3806,28 @@ impl App {
                         model_id: self.active_summary().map(|s| s.model_id.clone()),
                     })]
                 }
-                KeyCode::Char('r') => {
+                KeyCode::Char('r' | 'R') => {
+                    if matches!(
+                        parse_switcher_query(&self.switcher.query),
+                        SwitcherMode::WebChats { .. }
+                    ) {
+                        return self
+                            .dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms);
+                    }
                     if let Some((sid, title)) = self.selected_switcher_session(&items) {
                         self.open_rename_modal(sid, title);
                     }
                     Vec::new()
                 }
-                KeyCode::Char('x') => self.archive_selected_switcher_session(),
-                KeyCode::Char('D') => {
+                KeyCode::Char('x' | 'X') => self.archive_selected_switcher_session(),
+                KeyCode::Char('a') => {
+                    if self.switcher.show_archived {
+                        self.activate_selected_switcher_item(&items)
+                    } else {
+                        self.archive_selected_switcher_session()
+                    }
+                }
+                KeyCode::Char('d' | 'D') => {
                     let targets = self.selected_switcher_targets(&items);
                     self.visual_select.clear();
                     self.open_confirm_delete_many(targets);
@@ -2841,9 +3836,11 @@ impl App {
                 KeyCode::Enter => self.activate_selected_switcher_item(&items),
                 KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
                     if let Some(target_id) = self.switcher.try_digit_jump(ch, &self.sessions) {
+                        let carried = self.take_unsent_home_draft_if_any();
                         self.visual_select.clear();
                         self.overlay = ActiveOverlay::None;
                         self.switch_session_draft(Some(&target_id));
+                        self.restore_carried_draft(carried);
                         self.scroll_offset_from_bottom = 0;
                         return vec![
                             HubCommand::ActivateSession(target_id.clone()),
@@ -2873,9 +3870,16 @@ impl App {
                 if row.tombstoned {
                     return Vec::new();
                 }
+                let carried = if self.active_session_id.as_deref() != Some(row.session_id.as_str())
+                {
+                    self.take_unsent_home_draft_if_any()
+                } else {
+                    None
+                };
                 self.visual_select.clear();
                 self.overlay = ActiveOverlay::None;
                 self.switch_session_draft(Some(&row.session_id));
+                self.restore_carried_draft(carried);
                 self.scroll_offset_from_bottom = 0;
                 vec![
                     HubCommand::ActivateSession(row.session_id.clone()),
@@ -2894,9 +3898,18 @@ impl App {
             }
             DisplaySwitcherItem::WebChat(entry) => {
                 self.overlay = ActiveOverlay::None;
+                let cwd = self
+                    .web_chat_target_cwd
+                    .clone()
+                    .or_else(|| {
+                        self.active_summary()
+                            .filter(|s| !is_home_dir(Path::new(&s.cwd), self.home_dir.as_deref()))
+                            .map(|s| s.cwd.clone())
+                    })
+                    .unwrap_or_else(|| self.default_cwd.clone());
                 vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                     cid: entry.id.clone(),
-                    cwd: self.default_cwd.clone(),
+                    cwd,
                 })]
             }
             DisplaySwitcherItem::ActionCmd { id, .. } => {
@@ -2909,6 +3922,10 @@ impl App {
                         parent_id: None,
                         model_id: None,
                     })],
+                    "folder" => {
+                        self.open_folder_picker(true, false, 0);
+                        Vec::new()
+                    }
                     "btw" => {
                         self.right_dock_mode = match self.right_dock_mode {
                             RightDockMode::Margin => RightDockMode::Btw,
@@ -2958,6 +3975,85 @@ impl App {
             .collect()
     }
 
+    fn reorder_models_in_picker(&mut self, rows: &[PickerRow], idx: usize, delta: isize) -> Vec<HubCommand> {
+        let Some(PickerRow::Model { model, .. }) = rows.get(idx) else {
+            return Vec::new();
+        };
+        let slug = model.provider_slug().to_string();
+        let groups = group_models_by_provider(
+            &self.models,
+            &self.config.model_effort,
+            self.picker_config_mode,
+        );
+        let prov_keys: Vec<String> = groups
+            .into_iter()
+            .find(|g| g.provider.eq_ignore_ascii_case(&slug))
+            .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
+            .unwrap_or_default();
+
+        let targets: Vec<String> = if self.picker_config_mode && self.visual_select.is_active() {
+            let row_keys: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    let PickerRow::Model { model: m, .. } = r;
+                    m.canonical_key()
+                })
+                .collect();
+            let mut sel: Vec<String> = self
+                .visual_select
+                .resolve_indices(&row_keys, idx)
+                .into_iter()
+                .filter_map(|i| rows.get(i))
+                .filter_map(|r| {
+                    let PickerRow::Model { model: m, .. } = r;
+                    m.provider_slug()
+                        .eq_ignore_ascii_case(&slug)
+                        .then(|| m.canonical_key())
+                })
+                .collect();
+            if delta > 0 {
+                sel.reverse();
+            }
+            if sel.is_empty() {
+                vec![model.canonical_key()]
+            } else {
+                sel
+            }
+        } else {
+            vec![model.canonical_key()]
+        };
+
+        let cursor_key = model.canonical_key();
+        let order = self
+            .config
+            .model_effort
+            .model_order
+            .get_or_insert_with(Vec::new);
+        for m in &self.models {
+            let ck = m.canonical_key();
+            if ck != m.id
+                && let Some(pos) = order.iter().position(|t| t == &m.id)
+            {
+                order[pos] = ck;
+            }
+        }
+        let mut moved = false;
+        for t in &targets {
+            if move_within_group_order(order, &prov_keys, t, delta) {
+                moved = true;
+            }
+        }
+        if moved {
+            if let Some(new_idx) = self.visible_models().iter().position(|r| {
+                matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == cursor_key)
+            }) {
+                self.picker.selected_idx = new_idx;
+            }
+            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+        }
+        Vec::new()
+    }
+
     fn handle_picker_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2966,6 +4062,162 @@ impl App {
         let row_len = rows.len();
         let idx = self.picker.selected_idx.min(row_len.saturating_sub(1));
 
+        if self.picker.search_mode {
+            let on_provs =
+                self.picker_config_mode && self.picker.config_tab == PickerConfigTab::Providers;
+            let plen = if on_provs {
+                self.visible_providers().len()
+            } else {
+                row_len
+            };
+            let cur = if on_provs {
+                self.picker.provider_cursor_idx.min(plen.saturating_sub(1))
+            } else {
+                idx
+            };
+            return match key.code {
+                KeyCode::Esc => {
+                    self.picker.search_mode = false;
+                    if !self.picker.query.is_empty() {
+                        self.picker.query.clear();
+                        self.picker.selected_idx = 0;
+                        self.picker.provider_cursor_idx = 0;
+                    }
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    self.picker.search_mode = false;
+                    Vec::new()
+                }
+                KeyCode::Up => {
+                    if plen > 0 {
+                        let next = (cur + plen - 1) % plen;
+                        if on_provs {
+                            self.picker.provider_cursor_idx = next;
+                        } else {
+                            self.picker.selected_idx = next;
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::Down => {
+                    if plen > 0 {
+                        let next = (cur + 1) % plen;
+                        if on_provs {
+                            self.picker.provider_cursor_idx = next;
+                        } else {
+                            self.picker.selected_idx = next;
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('k' | 'K') if ctrl => {
+                    if plen > 0 {
+                        let next = (cur + plen - 1) % plen;
+                        if on_provs {
+                            self.picker.provider_cursor_idx = next;
+                        } else {
+                            self.picker.selected_idx = next;
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('j' | 'J') if ctrl => {
+                    if plen > 0 {
+                        let next = (cur + 1) % plen;
+                        if on_provs {
+                            self.picker.provider_cursor_idx = next;
+                        } else {
+                            self.picker.selected_idx = next;
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::PageUp => {
+                    let next = cur.saturating_sub(6);
+                    if on_provs {
+                        self.picker.provider_cursor_idx = next;
+                    } else {
+                        self.picker.selected_idx = next;
+                    }
+                    Vec::new()
+                }
+                KeyCode::PageDown => {
+                    if plen > 0 {
+                        let next = (cur + 6).min(plen - 1);
+                        if on_provs {
+                            self.picker.provider_cursor_idx = next;
+                        } else {
+                            self.picker.selected_idx = next;
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::Backspace => {
+                    if ctrl || alt {
+                        let mut ed = TextEditor::with_text(self.picker.query.clone());
+                        ed.delete_word_back();
+                        self.picker.query = ed.text;
+                    } else {
+                        self.picker.query.pop();
+                    }
+                    self.picker.selected_idx = 0;
+                    self.picker.provider_cursor_idx = 0;
+                    Vec::new()
+                }
+                KeyCode::Char('h' | 'H') if ctrl => {
+                    if self.kitty_enhanced {
+                        let mut ed = TextEditor::with_text(self.picker.query.clone());
+                        ed.delete_word_back();
+                        self.picker.query = ed.text;
+                    } else {
+                        self.picker.query.pop();
+                    }
+                    self.picker.selected_idx = 0;
+                    self.picker.provider_cursor_idx = 0;
+                    Vec::new()
+                }
+                KeyCode::Char('w' | 'W') if ctrl => {
+                    let mut ed = TextEditor::with_text(self.picker.query.clone());
+                    ed.delete_word_back();
+                    self.picker.query = ed.text;
+                    self.picker.selected_idx = 0;
+                    self.picker.provider_cursor_idx = 0;
+                    Vec::new()
+                }
+                KeyCode::Char('u' | 'U') if ctrl => {
+                    self.picker.query.clear();
+                    self.picker.selected_idx = 0;
+                    self.picker.provider_cursor_idx = 0;
+                    Vec::new()
+                }
+                KeyCode::Char(ch) if !ctrl && !alt => {
+                    self.picker.query.push(ch);
+                    self.picker.selected_idx = 0;
+                    self.picker.provider_cursor_idx = 0;
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+
+        let reorder_delta: Option<isize> = if key.code == KeyCode::Char('J')
+            || ((shift || alt) && key.code == KeyCode::Down)
+        {
+            Some(1)
+        } else if key.code == KeyCode::Char('K')
+            || ((shift || alt) && key.code == KeyCode::Up)
+        {
+            Some(-1)
+        } else {
+            None
+        };
+
+        let is_nav_down = (ctrl && matches!(key.code, KeyCode::Char('j' | 'J')))
+            || (!ctrl && !shift && !alt && matches!(key.code, KeyCode::Char('j') | KeyCode::Down));
+        let is_nav_up = (ctrl && matches!(key.code, KeyCode::Char('k' | 'K')))
+            || (!ctrl && !shift && !alt && matches!(key.code, KeyCode::Char('k') | KeyCode::Up));
+
         if self.picker_config_mode {
             match key.code {
                 KeyCode::Esc => {
@@ -2973,10 +4225,27 @@ impl App {
                         self.visual_select.clear();
                         return Vec::new();
                     }
+                    if !self.picker.query.is_empty() {
+                        self.picker.query.clear();
+                        self.picker.selected_idx = 0;
+                        self.picker.provider_cursor_idx = 0;
+                        return Vec::new();
+                    }
                     self.picker_config_mode = false;
                     return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
                 }
-                KeyCode::Enter | KeyCode::Char('c') => {
+                KeyCode::Char('q') if !ctrl => {
+                    self.visual_select.clear();
+                    self.picker_config_mode = false;
+                    self.overlay = ActiveOverlay::None;
+                    return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                }
+                KeyCode::Char('/') => {
+                    self.visual_select.clear();
+                    self.picker.search_mode = true;
+                    return Vec::new();
+                }
+                KeyCode::Enter | KeyCode::Char('c') if !ctrl => {
                     self.visual_select.clear();
                     self.picker_config_mode = false;
                     return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
@@ -2986,7 +4255,9 @@ impl App {
                 | KeyCode::Left
                 | KeyCode::Right
                 | KeyCode::Char('h')
-                | KeyCode::Char('l') => {
+                | KeyCode::Char('l')
+                    if !ctrl =>
+                {
                     self.visual_select.clear();
                     self.picker.config_tab = match self.picker.config_tab {
                         PickerConfigTab::Models => PickerConfigTab::Providers,
@@ -3008,15 +4279,74 @@ impl App {
                     .picker
                     .provider_cursor_idx
                     .min(plen.saturating_sub(1));
+                if let Some(delta) = reorder_delta {
+                    if let Some((cursor_fam, _, _)) = provs.get(pidx).cloned() {
+                        let all_fams: Vec<String> =
+                            provs.iter().map(|(f, _, _)| f.clone()).collect();
+                        let mut targets: Vec<String> = if self.visual_select.is_active() {
+                            self.visual_select
+                                .resolve_indices(&all_fams, pidx)
+                                .into_iter()
+                                .filter_map(|i| all_fams.get(i).cloned())
+                                .collect()
+                        } else {
+                            vec![cursor_fam.clone()]
+                        };
+                        if delta > 0 {
+                            targets.reverse();
+                        }
+                        let order = self
+                            .config
+                            .model_effort
+                            .provider_order
+                            .get_or_insert_with(Vec::new);
+                        let mut moved = false;
+                        for fam in &targets {
+                            if move_item_in_order(order, &all_fams, fam, delta) {
+                                moved = true;
+                            }
+                        }
+                        if moved
+                            && let Some(npos) = self
+                                .visible_providers()
+                                .iter()
+                                .position(|(f, _, _)| f == &cursor_fam)
+                        {
+                            self.picker.provider_cursor_idx = npos;
+                        }
+                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    }
+                    return Vec::new();
+                }
+                if is_nav_down {
+                    if plen > 0 {
+                        self.picker.provider_cursor_idx = if self.visual_select.is_active() {
+                            (pidx + 1).min(plen - 1)
+                        } else {
+                            (pidx + 1) % plen
+                        };
+                    }
+                    return Vec::new();
+                }
+                if is_nav_up {
+                    if plen > 0 {
+                        self.picker.provider_cursor_idx = if self.visual_select.is_active() {
+                            pidx.saturating_sub(1)
+                        } else {
+                            (pidx + plen - 1) % plen
+                        };
+                    }
+                    return Vec::new();
+                }
                 return match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
+                    KeyCode::PageDown => {
                         if plen > 0 {
-                            self.picker.provider_cursor_idx = (pidx + 1).min(plen - 1);
+                            self.picker.provider_cursor_idx = (pidx + 6).min(plen - 1);
                         }
                         Vec::new()
                     }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.picker.provider_cursor_idx = pidx.saturating_sub(1);
+                    KeyCode::PageUp => {
+                        self.picker.provider_cursor_idx = pidx.saturating_sub(6);
                         Vec::new()
                     }
                     KeyCode::Char('g') => {
@@ -3027,7 +4357,31 @@ impl App {
                         self.picker.provider_cursor_idx = plen.saturating_sub(1);
                         Vec::new()
                     }
+                    KeyCode::Char('v') => {
+                        if let Some((fam, _, _)) = provs.get(pidx) {
+                            self.visual_select.toggle(fam.clone());
+                        }
+                        Vec::new()
+                    }
+                    KeyCode::Char('a' | 'A') if ctrl => {
+                        if let Some((first_fam, _, _)) = provs.first() {
+                            self.visual_select.select_all(first_fam.clone());
+                            self.picker.provider_cursor_idx = plen.saturating_sub(1);
+                        }
+                        Vec::new()
+                    }
                     KeyCode::Char(' ') | KeyCode::Char('p') => {
+                        if self.visual_select.is_active() {
+                            let keys: Vec<String> =
+                                provs.iter().map(|(f, _, _)| f.clone()).collect();
+                            for i in self.visual_select.resolve_indices(&keys, pidx) {
+                                if let Some(fam) = keys.get(i) {
+                                    self.toggle_provider_visibility_in_config(fam);
+                                }
+                            }
+                            self.visual_select.clear();
+                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        }
                         if let Some((fam, _, _)) = provs.get(pidx) {
                             let fam = fam.clone();
                             self.toggle_provider_visibility_in_config(&fam);
@@ -3039,41 +4393,43 @@ impl App {
                         self.config.model_effort.provider_order = None;
                         vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
                     }
-                    KeyCode::Char('J') | KeyCode::Char('K') => {
-                        if let Some((fam, _, _)) = provs.get(pidx) {
-                            let all_fams: Vec<String> =
-                                provs.iter().map(|(f, _, _)| f.clone()).collect();
-                            let order = self
-                                .config
-                                .model_effort
-                                .provider_order
-                                .get_or_insert_with(Vec::new);
-                            let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
-                            if move_item_in_order(order, &all_fams, fam, delta) {
-                                let next_provs = self.visible_providers();
-                                if let Some(npos) =
-                                    next_provs.iter().position(|(f, _, _)| f == fam)
-                                {
-                                    self.picker.provider_cursor_idx = npos;
-                                }
-                            }
-                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
-                        }
-                        Vec::new()
-                    }
                     _ => Vec::new(),
                 };
             }
 
+            if let Some(delta) = reorder_delta {
+                return self.reorder_models_in_picker(&rows, idx, delta);
+            }
+            if is_nav_down {
+                if row_len > 0 {
+                    self.picker.selected_idx = if self.visual_select.is_active() {
+                        (idx + 1).min(row_len - 1)
+                    } else {
+                        (idx + 1) % row_len
+                    };
+                }
+                return Vec::new();
+            }
+            if is_nav_up {
+                if row_len > 0 {
+                    self.picker.selected_idx = if self.visual_select.is_active() {
+                        idx.saturating_sub(1)
+                    } else {
+                        (idx + row_len - 1) % row_len
+                    };
+                }
+                return Vec::new();
+            }
+
             return match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
+                KeyCode::PageDown => {
                     if row_len > 0 {
-                        self.picker.selected_idx = (idx + 1).min(row_len - 1);
+                        self.picker.selected_idx = (idx + 6).min(row_len - 1);
                     }
                     Vec::new()
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.picker.selected_idx = idx.saturating_sub(1);
+                KeyCode::PageUp => {
+                    self.picker.selected_idx = idx.saturating_sub(6);
                     Vec::new()
                 }
                 KeyCode::Char('g') => {
@@ -3147,10 +4503,9 @@ impl App {
                     let slug = model.provider_slug().to_string();
                     if let Some(ref mut order) = self.config.model_effort.model_order {
                         order.retain(|tok| {
-                            !self
-                                .models
-                                .iter()
-                                .any(|m| m.provider_slug() == slug && Self::model_matches_token(m, tok))
+                            !self.models.iter().any(|m| {
+                                m.provider_slug() == slug && Self::model_matches_token(m, tok)
+                            })
                         });
                         if order.is_empty() {
                             self.config.model_effort.model_order = None;
@@ -3158,115 +4513,32 @@ impl App {
                     }
                     vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
                 }
-                KeyCode::Char('J') | KeyCode::Char('K') => {
-                    if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                        let slug = model.provider_slug().to_string();
-                        let groups = group_models_by_provider(
-                            &self.models,
-                            &self.config.model_effort,
-                            self.picker_config_mode,
-                        );
-                        let prov_keys: Vec<String> = groups
-                            .into_iter()
-                            .find(|g| g.provider.eq_ignore_ascii_case(&slug))
-                            .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
-                            .unwrap_or_default();
-                        let target_key = model.canonical_key();
-                        let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
-                        let order = self
-                            .config
-                            .model_effort
-                            .model_order
-                            .get_or_insert_with(Vec::new);
-                        for m in &self.models {
-                            let ck = m.canonical_key();
-                            if ck != m.id
-                                && let Some(pos) = order.iter().position(|t| t == &m.id)
-                            {
-                                order[pos] = ck;
-                            }
-                        }
-                        if move_within_group_order(order, &prov_keys, &target_key, delta) {
-                            if let Some(new_idx) = self.visible_models().iter().position(|r| {
-                                matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == target_key)
-                            }) {
-                                self.picker.selected_idx = new_idx;
-                            }
-                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
-                        }
-                    }
-                    Vec::new()
-                }
                 _ => Vec::new(),
             };
         }
 
-        if self.picker.search_mode {
-            return match key.code {
-                KeyCode::Esc => {
-                    if !self.picker.query.is_empty() {
-                        self.picker.query.clear();
-                        self.picker.selected_idx = 0;
-                    } else {
-                        self.picker.search_mode = false;
-                    }
-                    Vec::new()
-                }
-                KeyCode::Enter => {
-                    self.picker.search_mode = false;
-                    Vec::new()
-                }
-                KeyCode::Up => {
-                    self.picker.selected_idx = idx.saturating_sub(1);
-                    Vec::new()
-                }
-                KeyCode::Down => {
-                    if row_len > 0 {
-                        self.picker.selected_idx = (idx + 1).min(row_len - 1);
-                    }
-                    Vec::new()
-                }
-                KeyCode::Backspace => {
-                    if ctrl || alt {
-                        let mut ed = TextEditor::with_text(self.picker.query.clone());
-                        ed.delete_word_back();
-                        self.picker.query = ed.text;
-                    } else {
-                        self.picker.query.pop();
-                    }
-                    self.picker.selected_idx = 0;
-                    Vec::new()
-                }
-                KeyCode::Char('h') | KeyCode::Char('H') if ctrl => {
-                    if self.kitty_enhanced {
-                        let mut ed = TextEditor::with_text(self.picker.query.clone());
-                        ed.delete_word_back();
-                        self.picker.query = ed.text;
-                    } else {
-                        self.picker.query.pop();
-                    }
-                    self.picker.selected_idx = 0;
-                    Vec::new()
-                }
-                KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
-                    let mut ed = TextEditor::with_text(self.picker.query.clone());
-                    ed.delete_word_back();
-                    self.picker.query = ed.text;
-                    self.picker.selected_idx = 0;
-                    Vec::new()
-                }
-                KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
-                    self.picker.query.clear();
-                    self.picker.selected_idx = 0;
-                    Vec::new()
-                }
-                KeyCode::Char(ch) if !ctrl => {
-                    self.picker.query.push(ch);
-                    self.picker.selected_idx = 0;
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            };
+        if let Some(delta) = reorder_delta {
+            return self.reorder_models_in_picker(&rows, idx, delta);
+        }
+        if is_nav_down {
+            if row_len > 0 {
+                self.picker.selected_idx = if self.visual_select.is_active() {
+                    (idx + 1).min(row_len - 1)
+                } else {
+                    (idx + 1) % row_len
+                };
+            }
+            return Vec::new();
+        }
+        if is_nav_up {
+            if row_len > 0 {
+                self.picker.selected_idx = if self.visual_select.is_active() {
+                    idx.saturating_sub(1)
+                } else {
+                    (idx + row_len - 1) % row_len
+                };
+            }
+            return Vec::new();
         }
 
         if ctrl {
@@ -3314,16 +4586,6 @@ impl App {
                 self.picker_config_mode = true;
                 Vec::new()
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if row_len > 0 {
-                    self.picker.selected_idx = (idx + 1).min(row_len - 1);
-                }
-                Vec::new()
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.picker.selected_idx = idx.saturating_sub(1);
-                Vec::new()
-            }
             KeyCode::Char('g') => {
                 self.picker.selected_idx = 0;
                 Vec::new()
@@ -3334,43 +4596,12 @@ impl App {
             }
             KeyCode::PageDown => {
                 if row_len > 0 {
-                    self.picker.selected_idx = (idx + 10).min(row_len - 1);
+                    self.picker.selected_idx = (idx + 6).min(row_len - 1);
                 }
                 Vec::new()
             }
             KeyCode::PageUp => {
-                self.picker.selected_idx = idx.saturating_sub(10);
-                Vec::new()
-            }
-            KeyCode::Char('J') | KeyCode::Char('K') => {
-                if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                    let slug = model.provider_slug().to_string();
-                    let groups = group_models_by_provider(
-                        &self.models,
-                        &self.config.model_effort,
-                        self.picker_config_mode,
-                    );
-                    let prov_keys: Vec<String> = groups
-                        .into_iter()
-                        .find(|g| g.provider.eq_ignore_ascii_case(&slug))
-                        .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
-                        .unwrap_or_default();
-                    let target_key = model.canonical_key();
-                    let delta = if key.code == KeyCode::Char('J') { 1 } else { -1 };
-                    let order = self
-                        .config
-                        .model_effort
-                        .model_order
-                        .get_or_insert_with(Vec::new);
-                    if move_within_group_order(order, &prov_keys, &target_key, delta) {
-                        if let Some(new_idx) = self.visible_models().iter().position(|r| {
-                            matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == target_key)
-                        }) {
-                            self.picker.selected_idx = new_idx;
-                        }
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
-                    }
-                }
+                self.picker.selected_idx = idx.saturating_sub(6);
                 Vec::new()
             }
             KeyCode::Char('L') => self.toggle_active_lock(),
@@ -3510,7 +4741,7 @@ impl App {
         }
     }
 
-    fn handle_left_sidebar_key(&mut self, key: KeyEvent, _now_ms: u64) -> Vec<HubCommand> {
+    fn handle_left_sidebar_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let live: Vec<(String, String, String)> = self
             .sessions
@@ -3524,12 +4755,27 @@ impl App {
         } else {
             self.left_cursor_idx.min(len - 1)
         };
-        if ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
-            if let (Some((first_id, _, _)), Some(_)) = (live.first(), live.last()) {
-                self.visual_select.select_all(first_id.clone());
-                self.left_cursor_idx = len - 1;
+        if ctrl {
+            match key.code {
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    if let (Some((first_id, _, _)), Some(_)) = (live.first(), live.last()) {
+                        self.visual_select.select_all(first_id.clone());
+                        self.left_cursor_idx = len - 1;
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('j' | 'J') => {
+                    if len > 0 {
+                        self.left_cursor_idx = (clamped + 1).min(len - 1);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('k' | 'K') => {
+                    self.left_cursor_idx = clamped.saturating_sub(1);
+                    return Vec::new();
+                }
+                _ => {}
             }
-            return Vec::new();
         }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
@@ -3540,6 +4786,16 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.left_cursor_idx = clamped.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.left_cursor_idx = (clamped + 6).min(len - 1);
+                }
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                self.left_cursor_idx = clamped.saturating_sub(6);
                 Vec::new()
             }
             KeyCode::Char('g') => {
@@ -3556,7 +4812,23 @@ impl App {
                 }
                 Vec::new()
             }
+            KeyCode::Char(ch @ '1'..='9') => {
+                let target_idx = (ch as usize) - ('1' as usize);
+                self.visual_select.clear();
+                self.set_focus(FocusPane::CenterComposer);
+                if let Some((id, _, _)) = live.get(target_idx) {
+                    self.left_cursor_idx = target_idx;
+                    self.switch_session_draft(Some(id));
+                    self.scroll_offset_from_bottom = 0;
+                    return vec![
+                        HubCommand::ActivateSession(id.clone()),
+                        HubCommand::LoadSessionDetail(id.clone()),
+                    ];
+                }
+                Vec::new()
+            }
             KeyCode::Enter | KeyCode::Char('l') => {
+                self.visual_select.clear();
                 self.set_focus(FocusPane::CenterComposer);
                 if let Some((id, _, _)) = live.get(clamped) {
                     self.switch_session_draft(Some(id));
@@ -3568,7 +4840,7 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Char('x') => {
+            KeyCode::Char('x' | 'X' | 'a') => {
                 if self.visual_select.is_active() {
                     let keys: Vec<String> = live.iter().map(|(id, _, _)| id.clone()).collect();
                     let cmds: Vec<HubCommand> = self
@@ -3585,7 +4857,7 @@ impl App {
                     .map(|(id, _, _)| vec![HubCommand::ArchiveSession(id.clone())])
                     .unwrap_or_default()
             }
-            KeyCode::Char('D') => {
+            KeyCode::Char('d' | 'D') => {
                 if self.visual_select.is_active() {
                     let keys: Vec<String> = live.iter().map(|(id, _, _)| id.clone()).collect();
                     let targets: Vec<(String, String)> = self
@@ -3603,19 +4875,31 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r' | 'R') => {
                 if let Some((id, title, _)) = live.get(clamped) {
                     self.open_rename_modal(id.clone(), title.clone());
                 }
                 Vec::new()
             }
-            KeyCode::Char('n') => {
+            KeyCode::Char('n' | 'N') => {
                 let cwd = live
                     .get(clamped)
                     .map(|(_, _, cwd)| cwd.clone())
                     .or_else(|| self.active_summary().map(|s| s.cwd.clone()))
                     .unwrap_or_else(|| self.default_cwd.clone());
                 self.create_new_session_in_cwd(cwd, None)
+            }
+            KeyCode::Char('s' | 'S') => {
+                self.visual_select.clear();
+                self.set_focus(FocusPane::CenterComposer);
+                self.open_switcher("", now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('o' | 'O') => {
+                self.visual_select.clear();
+                self.set_focus(FocusPane::CenterComposer);
+                self.open_folder_picker(true, false, now_ms);
+                Vec::new()
             }
             KeyCode::Char('f') => {
                 let (parent_id, cwd) = live
@@ -4036,6 +5320,34 @@ impl App {
                 self.picker.query = query;
                 Vec::new()
             }
+            SlashCommand::OpenFolder {
+                path,
+                worktree_slug,
+            } => {
+                let Some(raw) = path else {
+                    self.open_folder_picker(true, false, now_ms);
+                    return Vec::new();
+                };
+                let base_cwd = self
+                    .active_summary()
+                    .map(|s| s.cwd.clone())
+                    .unwrap_or_else(|| self.default_cwd.clone());
+                let expanded =
+                    expand_folder_query_path(raw.trim(), &base_cwd, self.home_dir.as_deref());
+                if expanded.is_dir() {
+                    let target_str = expanded.display().to_string();
+                    self.stage_pending_folder_draft(normalize_clean_path(&expanded));
+                    self.create_new_session_in_cwd(target_str, worktree_slug)
+                } else {
+                    self.open_folder_picker(true, false, now_ms);
+                    if let Some(ref mut fp) = self.folder_picker {
+                        fp.query = raw.clone();
+                    }
+                    self.refilter_folder_picker();
+                    self.switcher_notice = Some(format!("Folder not found: {raw}"));
+                    Vec::new()
+                }
+            }
             SlashCommand::NewSession {
                 path,
                 worktree_slug,
@@ -4321,6 +5633,7 @@ impl App {
                     DetailsCmdAction::ExpandAll => true,
                     DetailsCmdAction::CollapseAll => false,
                 };
+                self.details_force_collapsed = !self.details_expanded;
                 Vec::new()
             }
             SlashCommand::Attach(attach) => match attach {
@@ -4565,6 +5878,16 @@ impl App {
                 Some("Error: No active session. Press Alt+N or type /new.".to_string());
             return Vec::new();
         };
+        if !text.starts_with('/')
+            && !text.starts_with('!')
+            && self
+                .active_summary()
+                .is_some_and(|s| self.is_untouched_home_session(s))
+        {
+            self.home_guard_selected_idx = 0;
+            self.overlay = ActiveOverlay::HomeDirGuard;
+            return Vec::new();
+        }
         let _ = self.editor.take_submitted();
         self.editor.enter_insert_mode();
         self.composer.clear();
@@ -5687,5 +7010,327 @@ mod tests {
                 && req.desired_effort.is_none()
                 && !req.toggle_lock
         ));
+    }
+
+    #[test]
+    fn rf1_app_new_ignores_tmp_home_unless_explicitly_injected() {
+        let mut default_app = App::new("/tmp".to_string());
+        let mut s = sample_session("s1", 1, "(empty session)");
+        s.cwd = "/tmp".to_string();
+        s.message_count = 0;
+        s.touched = false;
+        default_app.sessions = vec![s.clone()];
+        default_app.active_session_id = Some("s1".to_string());
+        assert!(!default_app.is_active_cwd_home());
+        default_app.composer = "hello world".to_string();
+        let cmds = default_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
+        assert_eq!(default_app.overlay, ActiveOverlay::None);
+        assert!(matches!(cmds.as_slice(), [HubCommand::SendPrompt { .. }]));
+
+        let mut home_app = App::with_home_dir("/tmp".to_string(), Some(PathBuf::from("/tmp")));
+        home_app.sessions = vec![s];
+        home_app.active_session_id = Some("s1".to_string());
+        assert!(home_app.is_active_cwd_home());
+        home_app.composer = "hello world".to_string();
+        let blocked = home_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        assert!(blocked.is_empty());
+        assert_eq!(home_app.overlay, ActiveOverlay::HomeDirGuard);
+    }
+
+    #[test]
+    fn rf2_keys_leader_and_model_picker_full_use_case_parity() {
+        let mut app = App::new("/tmp".to_string());
+        let mut s1 = sample_session("s1", 1, "Alpha");
+        let s2 = sample_session("s2", 2, "Beta");
+        s1.mode = PermissionMode::Default;
+        app.sessions = vec![s1, s2];
+        app.active_session_id = Some("s1".to_string());
+        app.models = vec![
+            ModelEntry {
+                id: "m-1".into(),
+                name: "Carbon".into(),
+                family: "Gemini".into(),
+                supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+                provider_slug: Some("antigravity".into()),
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "m-2".into(),
+                name: "Sonnet".into(),
+                family: "Claude".into(),
+                supported_efforts: vec![EffortLevel::Medium],
+                provider_slug: Some("antigravity".into()),
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "gw-1".into(),
+                name: "GW Carbon".into(),
+                family: "Gemini".into(),
+                provider: ProviderKind::GeminiWebTasks,
+                provider_slug: Some("gemini-web".into()),
+                ..Default::default()
+            },
+        ];
+
+        // Legacy pi-agy.json with modelLock = "alt+k" must NOT steal Alt+K prev_session
+        app.config.keymaps.model_lock = "alt+k".to_string();
+        let prev_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT), 10);
+        assert!(matches!(
+            prev_cmds.as_slice(),
+            [HubCommand::ActivateSession(id), HubCommand::LoadSessionDetail(_)] if id == "s2"
+        ));
+        let lock_cmds = app.handle_key(
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            12,
+        );
+        assert!(matches!(lock_cmds.as_slice(), [HubCommand::UpdateModel { req, .. }] if req.toggle_lock));
+
+        // KEYS Leader: Tab cycles group filter, 1/2/3 set ACP PermissionMode, a pre-fills /attach
+        app.overlay = ActiveOverlay::Leader;
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
+        assert_eq!(app.leader_group_filter, Some(1));
+        assert_eq!(app.overlay, ActiveOverlay::Leader);
+        let mode_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 21);
+        assert_eq!(app.overlay, ActiveOverlay::None);
+        assert!(matches!(
+            mode_cmds.as_slice(),
+            [HubCommand::UpdateModel { req, .. }] if req.mode == Some(PermissionMode::Auto)
+        ));
+
+        app.overlay = ActiveOverlay::Leader;
+        let attach_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 22);
+        assert!(attach_cmds.is_empty());
+        assert_eq!(app.composer, "/attach ");
+        assert_eq!(app.editor.vim_mode(), VimMode::Insert);
+
+        app.open_model_picker();
+        app.picker.selected_idx = 0;
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 30);
+        assert_eq!(app.picker.selected_idx, 2);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 31);
+        assert_eq!(app.picker.selected_idx, 0);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), 32);
+        assert_eq!(
+            app.config.model_effort.model_order.as_ref().map(|v| v[0].as_str()),
+            Some("antigravity/m-2")
+        );
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 33);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 34);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 35);
+        assert!(app.picker.search_mode);
+        assert_eq!(app.picker.query, "gw");
+        // Single Esc clears query AND exits search_mode
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 36);
+        assert!(!app.picker.search_mode);
+        assert!(app.picker.query.is_empty());
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 37);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 38);
+        assert_eq!(app.picker.config_tab, PickerConfigTab::Providers);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 39);
+        for ch in ['w', 'e', 'b'] {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 40);
+        }
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 41);
+        let filtered_provs = app.visible_providers();
+        assert_eq!(filtered_provs.len(), 1);
+        assert_eq!(filtered_provs[0].0, "gemini-web");
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 42);
+        assert!(app.visual_select.is_active());
+    }
+
+    #[test]
+    fn rf3_sessions_active_empty_visible_search_lock_and_esc_unwind() {
+        let mut app = App::new("/tmp/proj".to_string());
+        let mut empty_active = sample_session("s-empty", 1, "(empty session)");
+        empty_active.cwd = "/tmp/proj".to_string();
+        empty_active.message_count = 0;
+        empty_active.touched = false;
+        let mut other_empty = sample_session("s-empty-2", 2, "(empty 2)");
+        other_empty.cwd = "/tmp/proj".to_string();
+        other_empty.message_count = 0;
+        other_empty.touched = false;
+        let mut populated = sample_session("s-pop", 3, "Design sandbox");
+        populated.cwd = "/tmp/proj".to_string();
+        populated.message_count = 4;
+
+        app.sessions = vec![empty_active, other_empty, populated];
+        app.active_session_id = Some("s-empty".to_string());
+
+        app.open_switcher("", 100);
+        let items = app.build_switcher_items();
+        assert!(matches!(
+            items.first(),
+            Some(DisplaySwitcherItem::Session { row, .. }) if row.session_id == "s-empty"
+        ));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            DisplaySwitcherItem::HiddenEmptyToggle { count: 1, .. }
+        )));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 110);
+        for ch in "Design".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 111);
+        }
+        let lock_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 112);
+        assert!(lock_cmds.is_empty());
+        assert!(!app.switcher_search_mode);
+        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+        assert_eq!(app.switcher.query, "Design");
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 113);
+        assert!(app.switcher.query.is_empty());
+        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 114);
+        assert_eq!(app.switcher.query, "@");
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 115);
+        assert!(app.switcher.query.is_empty());
+        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 116);
+        assert_eq!(app.overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn rf3_home_dir_guard_and_pick_folder_preserve_draft_and_attachments() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agy-rf3-home-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = tmp.join("home");
+        let proj = home.join("Projects").join("demo-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let mut app = App::with_home_dir(home.display().to_string(), Some(home.clone()));
+        let mut s_home = sample_session("s-home", 1, "(empty session)");
+        s_home.cwd = home.display().to_string();
+        s_home.message_count = 0;
+        s_home.touched = false;
+        app.sessions = vec![s_home];
+        app.active_session_id = Some("s-home".to_string());
+
+        app.editor.set_text("fix bug in main.rs".to_string());
+        app.sync_composer_from_editor();
+        app.queued_attachments.push(AttachmentPayload {
+            filename: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            base64_data: "AAAA".to_string(),
+        });
+
+        // First Enter in ~ triggers HomeDirGuard without losing draft or attachment
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
+        assert!(cmds.is_empty());
+        assert_eq!(app.overlay, ActiveOverlay::HomeDirGuard);
+        assert_eq!(app.composer, "fix bug in main.rs");
+        assert_eq!(app.queued_attachments.len(), 1);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 20);
+        assert!(app.folder_picker.is_some());
+        assert_eq!(app.composer, "fix bug in main.rs");
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 22);
+        assert!(app.folder_picker.is_none());
+        assert_eq!(app.overlay, ActiveOverlay::None);
+        assert_eq!(app.composer, "fix bug in main.rs");
+        assert_eq!(app.queued_attachments.len(), 1);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT), 25);
+        assert!(app.folder_picker.is_some());
+        let create_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 30);
+        assert!(matches!(
+            create_cmds.as_slice(),
+            [HubCommand::CreateSession(req)] if Path::new(&req.cwd) == proj
+        ));
+        assert!(app.pending_folder_draft.is_some());
+
+        let mut s_new = sample_session("s-new", 2, "(empty session)");
+        s_new.cwd = proj.display().to_string();
+        s_new.message_count = 0;
+        app.apply_session_detail(SessionDetail {
+            summary: s_new,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+        assert_eq!(app.active_session_id.as_deref(), Some("s-new"));
+        assert_eq!(app.composer, "fix bug in main.rs");
+        assert_eq!(app.queued_attachments.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rf5_modal_mouse_guard_blocks_click_through_and_handles_rail() {
+        let mut app = App::new("/tmp".to_string());
+        let s1 = sample_session("s1", 1, "One");
+        let s2 = sample_session("s2", 2, "Two");
+        app.sessions = vec![s1, s2];
+        app.active_session_id = Some("s1".to_string());
+        {
+            let mut cache = app.ui_cache.borrow_mut();
+            cache.left_card_hitboxes.push((Rect::new(0, 2, 20, 2), 1));
+            cache.switcher_row_hitboxes.push((Rect::new(30, 5, 40, 1), 1));
+            cache.leader_hitboxes.push((Rect::new(100, 4, 12, 1), 'p'));
+        }
+
+        // While SessionSwitcher modal is open, clicking left sidebar coordinates MUST NOT leak through!
+        app.open_switcher("", 100);
+        let leak_cmds = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            110,
+        );
+        assert!(leak_cmds.is_empty());
+        assert_eq!(app.active_session_id.as_deref(), Some("s1"));
+        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+
+        // Single click selects row 1, second click within 450ms activates it!
+        let c1 = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 35,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            200,
+        );
+        assert!(c1.is_empty());
+        assert_eq!(app.switcher.selected_idx, 1);
+        let c2 = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 35,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            400,
+        );
+        assert!(matches!(c2.as_slice(), [HubCommand::ActivateSession(id), HubCommand::LoadSessionDetail(_)] if id == "s2"));
+        assert_eq!(app.overlay, ActiveOverlay::None);
+
+        // When pinned KEYS rail is visible (overlay == None), clicking 'p' opens ModelPicker!
+        app.leader_pinned = true;
+        let rail_cmds = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 102,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            500,
+        );
+        assert!(rail_cmds.is_empty());
+        assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
     }
 }

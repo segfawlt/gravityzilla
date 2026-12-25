@@ -1,11 +1,15 @@
+use std::path::Path;
+
 use agy_core::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
+use agy_core::folders::{format_display_path, normalize_clean_path, parse_folder_input};
 use agy_core::picker_state::{PickerConfigTab, clean_model_name};
+use agy_core::switcher_state::{SwitcherMode, parse_switcher_query};
 use agy_core::quota::{
     format_quota_reset, primary_remaining_pct, quota_severity, render_quota_bar_10,
 };
 use agy_core::toast_state::MAX_VISIBLE_TOASTS;
 use agy_core::types::{
-    ElicitFieldKind, MessageRole, SessionPhase, SessionSummary,
+    ElicitFieldKind, MessageRole, PermissionMode, SessionPhase, SessionSummary,
     ToastRecord, ToastSeverity, ToolCallView,
 };
 use agy_core::word_edit::VimMode;
@@ -20,6 +24,11 @@ use crate::app::{
     ActiveOverlay, App, DisplaySwitcherItem, FocusPane, PickerRow, RightDockMode, RightDockTabHit,
 };
 use crate::commands::autocomplete_composer_slash_commands;
+use crate::markdown::{
+    FormattedBlock, extract_thought_summary, format_markdown_blocks, format_relative_age,
+    pad_line_full_width, parse_inline_md_v2, strip_ansi_clean, tool_call_glyph,
+    wrap_words_by_width,
+};
 use crate::theme::{ThemeStyles, to_ratatui_color};
 
 const LABEL_COL: usize = 6;
@@ -420,78 +429,6 @@ fn wrap_display_width(text: &str, width: usize, max_lines: usize) -> Vec<String>
     out
 }
 
-fn wrap_styled_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
-    let w = width.max(4);
-    let mut lines = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-
-    for sp in spans {
-        let style = sp.style;
-        let text = sp.content.into_owned();
-        let mut buf = String::new();
-        for ch in text.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cur_w > 0 && cur_w + cw > w {
-                if !buf.is_empty() {
-                    cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                lines.push(Line::from(std::mem::take(&mut cur_spans)));
-                cur_w = 0;
-            }
-            buf.push(ch);
-            cur_w += cw;
-        }
-        if !buf.is_empty() {
-            cur_spans.push(Span::styled(buf, style));
-        }
-    }
-    if !cur_spans.is_empty() || lines.is_empty() {
-        lines.push(Line::from(cur_spans));
-    }
-    lines
-}
-
-fn parse_inline_md(text: &str, base: Style, th: &ThemeStyles) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let next_code = rest.find('`');
-        let next_bold = rest.find("**");
-        if let Some(ci) = next_code
-            && next_bold.is_none_or(|b| ci < b)
-        {
-            if ci > 0 {
-                out.push(Span::styled(rest[..ci].to_string(), base));
-            }
-            let after = &rest[ci + 1..];
-            if let Some(end) = after.find('`') {
-                out.push(Span::styled(after[..end].to_string(), th.inline_code_style()));
-                rest = &after[end + 1..];
-            } else {
-                out.push(Span::styled(rest[ci..].to_string(), base));
-                break;
-            }
-        } else if let Some(bi) = next_bold {
-            if bi > 0 {
-                out.push(Span::styled(rest[..bi].to_string(), base));
-            }
-            let after = &rest[bi + 2..];
-            if let Some(end) = after.find("**") {
-                out.push(Span::styled(after[..end].to_string(), th.heading_style()));
-                rest = &after[end + 2..];
-            } else {
-                out.push(Span::styled(rest[bi..].to_string(), base));
-                break;
-            }
-        } else {
-            out.push(Span::styled(rest.to_string(), base));
-            break;
-        }
-    }
-    out
-}
-
 pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -507,6 +444,10 @@ pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
         cache.details_hitboxes.clear();
         cache.left_card_hitboxes.clear();
         cache.dock_tab_hitboxes.clear();
+        cache.leader_hitboxes.clear();
+        cache.switcher_row_hitboxes.clear();
+        cache.picker_row_hitboxes.clear();
+        cache.home_guard_hitboxes.clear();
     }
 
     frame.render_widget(Paragraph::new("").style(th.canvas_style()), area);
@@ -570,6 +511,7 @@ pub fn render(frame: &mut Frame, app: &App, now_ms: u64) {
         ActiveOverlay::RenameModal => render_rename_modal(frame, area, app),
         ActiveOverlay::AttachmentPreview => render_attachment_preview_modal(frame, area, app),
         ActiveOverlay::SavedAcpSessions => render_saved_acp_sessions_modal(frame, area, app),
+        ActiveOverlay::HomeDirGuard => render_home_dir_guard_modal(frame, area, app),
     }
 }
 
@@ -773,8 +715,10 @@ fn render_left_sessions(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
     let mut plain = Vec::with_capacity(end.saturating_sub(scroll));
     let mut hitboxes = Vec::new();
     for (rel_y, (line, sess_idx)) in rows[scroll..end].iter().enumerate() {
-        plain.push(line_plain_text(line));
         if let Some(si) = sess_idx {
+            let (padded, clean) =
+                pad_line_full_width(line.clone(), inner_w, line.style, p.no_bg, true);
+            plain.push(clean);
             hitboxes.push((
                 Rect {
                     x: body_inner.x,
@@ -784,8 +728,11 @@ fn render_left_sessions(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
                 },
                 *si,
             ));
+            out_lines.push(padded);
+        } else {
+            plain.push(line_plain_text(line).trim_end().to_string());
+            out_lines.push(line.clone());
         }
-        out_lines.push(line.clone());
     }
     {
         let mut cache = app.ui_cache.borrow_mut();
@@ -796,19 +743,25 @@ fn render_left_sessions(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
     frame.render_widget(Paragraph::new(out_lines).style(th.canvas_style()), body_inner);
 }
 
-fn tool_call_line(th: &ThemeStyles, tc: &ToolCallView) -> Line<'static> {
+fn tool_call_line(
+    th: &ThemeStyles,
+    tc: &ToolCallView,
+    gutter: &str,
+    now_ms: u64,
+    suffix: Option<&str>,
+) -> Line<'static> {
     let p = &th.palette;
-    let is_running = tc.status == "running" || tc.status == "pending" || tc.status == "in_progress";
-    let is_err = tc.status == "failed" || tc.status == "error";
-    let (icon, icon_color) = if is_err {
-        ("✗", to_ratatui_color(p.alert_red))
-    } else if is_running {
-        ("▸", to_ratatui_color(p.accent_primary))
-    } else {
-        ("✓", to_ratatui_color(p.alert_green))
-    };
+    let (glyph, g_style) = tool_call_glyph(tc, App::spinner_frame(now_ms), th);
+    let is_running = matches!(
+        tc.status.as_str(),
+        "running" | "pending" | "in_progress"
+    );
     let verb = if is_running {
-        if tc.verb_active.is_empty() { "Running" } else { &tc.verb_active }
+        if tc.verb_active.is_empty() {
+            "Running"
+        } else {
+            &tc.verb_active
+        }
     } else if tc.verb_done.is_empty() {
         "Ran"
     } else {
@@ -819,18 +772,35 @@ fn tool_call_line(th: &ThemeStyles, tc: &ToolCallView) -> Line<'static> {
     } else {
         format!(" [{}]", tc.badge_glyph)
     };
-    let lr = tc.line_range.as_deref().map(|r| format!("#{r}")).unwrap_or_default();
+    let lr = tc
+        .line_range
+        .as_deref()
+        .map(|r| format!("#{r}"))
+        .unwrap_or_default();
     let mut spans = vec![
-        Span::styled(format!(" {icon} "), Style::default().fg(icon_color)),
+        Span::raw(gutter.to_string()),
+        Span::styled(format!("{glyph} "), g_style),
         Span::styled(verb.to_string(), th.heading_style()),
-        Span::styled(badge, Style::default().fg(to_ratatui_color(p.accent_secondary))),
-        Span::raw(format!(" {}{lr}", tc.target)),
+        Span::styled(
+            badge,
+            Style::default().fg(to_ratatui_color(p.accent_secondary)),
+        ),
+        Span::raw(format!(" {}{lr}", strip_ansi_clean(&tc.target))),
     ];
     if tc.added > 0 {
-        spans.push(Span::styled(format!(" +{}", tc.added), Style::default().fg(to_ratatui_color(p.alert_green))));
+        spans.push(Span::styled(
+            format!(" +{}", tc.added),
+            Style::default().fg(to_ratatui_color(p.alert_green)),
+        ));
     }
     if tc.removed > 0 {
-        spans.push(Span::styled(format!(" -{}", tc.removed), Style::default().fg(to_ratatui_color(p.alert_red))));
+        spans.push(Span::styled(
+            format!(" -{}", tc.removed),
+            Style::default().fg(to_ratatui_color(p.alert_red)),
+        ));
+    }
+    if let Some(sfx) = suffix {
+        spans.push(Span::styled(sfx.to_string(), th.muted_style()));
     }
     Line::from(spans)
 }
@@ -838,117 +808,11 @@ fn tool_call_line(th: &ThemeStyles, tc: &ToolCallView) -> Line<'static> {
 #[derive(Clone)]
 struct RenderedTranscriptRow {
     line: Line<'static>,
+    plain: String,
     copy_code_payload: Option<String>,
+    copy_col_start: u16,
+    copy_width: u16,
     details_toggle: Option<(String, bool)>,
-}
-
-struct ProseBlockStyle<'a> {
-    prefix: &'a str,
-    prefix_style: Style,
-    body_style: Style,
-}
-
-fn push_prose_with_fences(
-    out: &mut Vec<RenderedTranscriptRow>,
-    prose: &str,
-    blk: ProseBlockStyle<'_>,
-    th: &ThemeStyles,
-    max_w: usize,
-    is_first_block: &mut bool,
-) {
-    let ProseBlockStyle {
-        prefix,
-        prefix_style,
-        body_style,
-    } = blk;
-    let p = &th.palette;
-    let code_style = th.code_block_style();
-    let mut in_fence = false;
-    let mut fence_buf: Vec<String> = Vec::new();
-    let mut fence_header_idx: Option<usize> = None;
-    let box_inner_w = max_w.saturating_sub(6).max(12);
-
-    for raw in prose.lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") {
-            if !in_fence {
-                in_fence = true;
-                let fence_lang = trimmed.trim_start_matches('`').trim();
-                fence_buf.clear();
-                let label = if fence_lang.is_empty() { "code" } else { fence_lang };
-                let head = format!("╭─ {label} ");
-                let copy_txt = "[copy]";
-                let dashes = box_inner_w.saturating_sub(head.width() + copy_txt.width() + 2);
-                fence_header_idx = Some(out.len());
-                out.push(RenderedTranscriptRow {
-                    line: Line::from(vec![
-                        Span::styled(format!("  {head}"), code_style),
-                        Span::styled("─".repeat(dashes), code_style),
-                        Span::styled(" ", code_style),
-                        Span::styled(
-                            copy_txt,
-                            Style::default()
-                                .fg(to_ratatui_color(p.accent_primary))
-                                .bg(code_style.bg.unwrap_or(Color::Reset))
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(" ─╮", code_style),
-                    ]),
-                    copy_code_payload: None,
-                    details_toggle: None,
-                });
-            } else {
-                in_fence = false;
-                if let Some(hidx) = fence_header_idx.take() {
-                    out[hidx].copy_code_payload = Some(fence_buf.join("\n"));
-                }
-                let bot_dashes = box_inner_w.saturating_sub(1);
-                out.push(RenderedTranscriptRow {
-                    line: Line::from(Span::styled(format!("  ╰{}╯", "─".repeat(bot_dashes)), code_style)),
-                    copy_code_payload: None,
-                    details_toggle: None,
-                });
-            }
-            continue;
-        }
-        if in_fence {
-            fence_buf.push(raw.to_string());
-            let clean = strip_ansi_and_controls(raw);
-            let content_w = box_inner_w.saturating_sub(3);
-            let clipped = trunc_to_width(&clean, content_w);
-            let pad = content_w.saturating_sub(clipped.width());
-            out.push(RenderedTranscriptRow {
-                line: Line::from(vec![
-                    Span::styled("  │ ", code_style),
-                    Span::styled(format!("{clipped}{}", " ".repeat(pad)), code_style),
-                    Span::styled(" │", code_style),
-                ]),
-                copy_code_payload: None,
-                details_toggle: None,
-            });
-            continue;
-        }
-
-        let clean = strip_ansi_and_controls(raw);
-        let lead_str = if *is_first_block {
-            *is_first_block = false;
-            prefix.to_string()
-        } else {
-            " ".repeat(prefix.width())
-        };
-        let mut spans = vec![Span::styled(lead_str.clone(), prefix_style)];
-        spans.extend(parse_inline_md(&clean, body_style, th));
-        for wrapped in wrap_styled_spans(spans, max_w) {
-            out.push(RenderedTranscriptRow {
-                line: wrapped.style(body_style),
-                copy_code_payload: None,
-                details_toggle: None,
-            });
-        }
-    }
-    if in_fence && let Some(hidx) = fence_header_idx.take() {
-        out[hidx].copy_code_payload = Some(fence_buf.join("\n"));
-    }
 }
 
 fn render_editor_lines_with_visual(
@@ -1204,54 +1068,284 @@ fn render_center_chat(
 
     let transcript_rect = inner_h_margin(chunks[2]);
     let t_w = transcript_rect.width as usize;
+    let gutter = if t_w < 20 { " " } else { "   " };
+    let user_pad_y = usize::from(area.height >= 16 && !p.no_bg);
+    let active_mode = app.active_summary().map(|s| s.mode);
+    let active_is_working = app.active_summary().is_some_and(|s| {
+        matches!(
+            s.phase,
+            SessionPhase::Working | SessionPhase::WaitingInput
+        )
+    });
     let mut rows: Vec<RenderedTranscriptRow> = Vec::new();
     let mut last_detail: Option<(String, bool)> = None;
+    let msgs = app.active_messages();
 
-    for (msg_idx, m) in app.active_messages().iter().enumerate() {
-        let (prefix, pstyle, bstyle) = match m.role {
-            MessageRole::User => ("you › ", th.user_msg_style().add_modifier(Modifier::BOLD), th.user_msg_style()),
-            MessageRole::Assistant => (
-                "agy › ",
-                Style::default().fg(to_ratatui_color(p.accent_secondary)).add_modifier(Modifier::BOLD),
-                th.canvas_style(),
-            ),
-            MessageRole::Tool => ("tool › ", th.muted_style(), th.canvas_style()),
-            MessageRole::System => ("sys › ", th.muted_style(), th.canvas_style()),
+    if msgs.is_empty() && app.is_active_cwd_home() {
+        let hint = if show_keys {
+            "   Working in ~ (no project rules loaded) · Press Alt+O or type /folder to pick a project folder"
+        } else {
+            "   Working in ~ (no project rules loaded) · Type /folder to pick a project folder"
         };
-        if let Some(ref thought) = m.thought && !thought.trim().is_empty() {
-            let first = strip_ansi_and_controls(thought.lines().next().unwrap_or(""));
-            for wl in wrap_styled_spans(vec![Span::styled(format!(" ∴ {first}"), th.muted_style())], t_w) {
+        let clipped = trunc_to_width(hint, t_w);
+        rows.push(RenderedTranscriptRow {
+            line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
+            plain: clipped,
+            copy_code_payload: None,
+            copy_col_start: 0,
+            copy_width: 0,
+            details_toggle: None,
+        });
+    }
+
+    for (msg_idx, m) in msgs.iter().enumerate() {
+        if msg_idx > 0
+            && (m.role == MessageRole::User || msgs[msg_idx - 1].role == MessageRole::User)
+        {
+            rows.push(RenderedTranscriptRow {
+                line: Line::from(""),
+                plain: String::new(),
+                copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
+                details_toggle: None,
+            });
+        }
+
+        if m.role == MessageRole::User {
+            let bar_st = th.user_bar_style(active_mode, m.is_recovered);
+            let card_st = th.user_msg_style();
+            let h_pad = if t_w < 30 { " " } else { "  " };
+            let body_w = t_w.saturating_sub(1 + h_pad.len() + 1).max(4);
+            if user_pad_y > 0 {
+                let (ln, pl) = pad_line_full_width(
+                    Line::from(vec![Span::styled("┃", bar_st)]),
+                    t_w,
+                    card_st,
+                    p.no_bg,
+                    false,
+                );
                 rows.push(RenderedTranscriptRow {
-                    line: wl,
+                    line: ln,
+                    plain: pl,
                     copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
+                    details_toggle: None,
+                });
+            }
+            let cleaned_user = strip_ansi_clean(&m.text);
+            let raw_lines: Vec<&str> = if cleaned_user.is_empty() {
+                vec![""]
+            } else {
+                cleaned_user.lines().collect()
+            };
+            for raw_ln in raw_lines {
+                for wl in wrap_words_by_width(raw_ln, body_w) {
+                    let mut sp = vec![Span::styled("┃", bar_st), Span::styled(h_pad, card_st)];
+                    sp.extend(parse_inline_md_v2(&wl, card_st, th));
+                    let (ln, pl) =
+                        pad_line_full_width(Line::from(sp), t_w, card_st, p.no_bg, false);
+                    rows.push(RenderedTranscriptRow {
+                        line: ln,
+                        plain: pl,
+                        copy_code_payload: None,
+                        copy_col_start: 0,
+                        copy_width: 0,
+                        details_toggle: None,
+                    });
+                }
+            }
+            if user_pad_y > 0 {
+                let (ln, pl) = pad_line_full_width(
+                    Line::from(vec![Span::styled("┃", bar_st)]),
+                    t_w,
+                    card_st,
+                    p.no_bg,
+                    false,
+                );
+                rows.push(RenderedTranscriptRow {
+                    line: ln,
+                    plain: pl,
+                    copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
+                    details_toggle: None,
+                });
+            }
+            continue;
+        }
+
+        if let Some(ref thought) = m.thought
+            && !thought.trim().is_empty()
+        {
+            let key = format!("thought:{msg_idx}");
+            let is_thinking_live =
+                msg_idx + 1 == msgs.len() && active_is_working && m.text.trim().is_empty();
+            let expanded = app.is_detail_open(&key, is_thinking_live);
+            last_detail = Some((key.clone(), is_thinking_live));
+            let hdr_txt = if expanded {
+                format!("{gutter}- Thought")
+            } else {
+                let sum = extract_thought_summary(
+                    thought,
+                    t_w.saturating_sub(gutter.len() + 14).max(8),
+                );
+                format!("{gutter}+ Thought: {sum}")
+            };
+            rows.push(RenderedTranscriptRow {
+                line: Line::from(Span::styled(
+                    hdr_txt.clone(),
+                    th.thought_header_style(is_thinking_live),
+                )),
+                plain: hdr_txt,
+                copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
+                details_toggle: Some((key, is_thinking_live)),
+            });
+            if expanded {
+                let bw = t_w.saturating_sub(gutter.len() + 2).max(4);
+                let body_st = th.muted_style().add_modifier(Modifier::ITALIC);
+                for raw_ln in strip_ansi_clean(thought).lines() {
+                    for wl in wrap_words_by_width(raw_ln, bw) {
+                        let pl = format!("{gutter}┃ {wl}");
+                        rows.push(RenderedTranscriptRow {
+                            line: Line::from(vec![
+                                Span::raw(gutter.to_string()),
+                                Span::styled("┃ ", th.quote_bar_style()),
+                                Span::styled(wl, body_st),
+                            ]),
+                            plain: pl,
+                            copy_code_payload: None,
+                            copy_col_start: 0,
+                            copy_width: 0,
+                            details_toggle: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (tc_idx, tc) in m.tool_calls.iter().enumerate() {
+            let payload = tc
+                .error_preview
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| tc.raw_output.as_deref().filter(|s| !s.trim().is_empty()));
+            if let Some(out_txt) = payload {
+                let is_err = matches!(tc.status.as_str(), "failed" | "error");
+                let default_open = is_err || tc.expanded;
+                let tkey = format!("tool:{msg_idx}:{tc_idx}:{}", tc.id);
+                let open = app.is_detail_open(&tkey, default_open);
+                last_detail = Some((tkey.clone(), default_open));
+                let sfx = if open { " [-]" } else { " [+]" };
+                let ln = tool_call_line(th, tc, gutter, now_ms, Some(sfx));
+                let pl = line_plain_text(&ln).trim_end().to_string();
+                rows.push(RenderedTranscriptRow {
+                    line: ln,
+                    plain: pl,
+                    copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
+                    details_toggle: Some((tkey, default_open)),
+                });
+                if open {
+                    let all_lns: Vec<String> =
+                        strip_ansi_clean(out_txt).lines().map(str::to_string).collect();
+                    let st = if is_err {
+                        Style::default().fg(to_ratatui_color(p.alert_red))
+                    } else {
+                        th.muted_style()
+                    };
+                    let bw = t_w.saturating_sub(gutter.len() + 4).max(4);
+                    for bl in all_lns.iter().take(16) {
+                        let clipped = trunc_to_width(bl, bw);
+                        let pl = format!("{gutter}  ┃ {clipped}");
+                        rows.push(RenderedTranscriptRow {
+                            line: Line::from(vec![
+                                Span::raw(format!("{gutter}  ")),
+                                Span::styled("┃ ", th.quote_bar_style()),
+                                Span::styled(clipped, st),
+                            ]),
+                            plain: pl,
+                            copy_code_payload: None,
+                            copy_col_start: 0,
+                            copy_width: 0,
+                            details_toggle: None,
+                        });
+                    }
+                    if all_lns.len() > 16 {
+                        let extra = format!("{gutter}  ┃ … ({} more lines)", all_lns.len() - 16);
+                        rows.push(RenderedTranscriptRow {
+                            line: Line::from(Span::styled(extra.clone(), th.muted_style())),
+                            plain: extra,
+                            copy_code_payload: None,
+                            copy_col_start: 0,
+                            copy_width: 0,
+                            details_toggle: None,
+                        });
+                    }
+                }
+            } else {
+                let ln = tool_call_line(th, tc, gutter, now_ms, None);
+                let pl = line_plain_text(&ln).trim_end().to_string();
+                rows.push(RenderedTranscriptRow {
+                    line: ln,
+                    plain: pl,
+                    copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
                     details_toggle: None,
                 });
             }
         }
-        for tc in &m.tool_calls {
-            rows.push(RenderedTranscriptRow {
-                line: tool_call_line(th, tc),
-                copy_code_payload: None,
-                details_toggle: None,
-            });
-        }
-        let mut first_block = true;
+
         let segments = parse_details_blocks(&m.text);
-        if segments.is_empty() {
+        if segments.is_empty() && m.thought.is_none() && m.tool_calls.is_empty() {
+            let pl = format!("{gutter}…");
             rows.push(RenderedTranscriptRow {
-                line: Line::from(vec![
-                    Span::styled(prefix, pstyle),
-                    Span::styled("…", th.muted_style()),
-                ])
-                .style(bstyle),
+                line: Line::from(Span::styled(pl.clone(), th.muted_style())),
+                plain: pl,
                 copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
                 details_toggle: None,
             });
         } else {
             for (seg_idx, seg) in segments.into_iter().enumerate() {
                 match seg {
                     MessageSegment::Prose(text) => {
-                        push_prose_with_fences(&mut rows, &text, ProseBlockStyle { prefix, prefix_style: pstyle, body_style: bstyle }, th, t_w, &mut first_block);
+                        for blk in format_markdown_blocks(&text, gutter, t_w, th) {
+                            match blk {
+                                FormattedBlock::Line(line, plain) => {
+                                    rows.push(RenderedTranscriptRow {
+                                        line,
+                                        plain,
+                                        copy_code_payload: None,
+                                        copy_col_start: 0,
+                                        copy_width: 0,
+                                        details_toggle: None,
+                                    });
+                                }
+                                FormattedBlock::CodeHeader {
+                                    line,
+                                    plain,
+                                    copy_payload,
+                                    copy_col_start,
+                                    copy_width,
+                                } => {
+                                    rows.push(RenderedTranscriptRow {
+                                        line,
+                                        plain,
+                                        copy_code_payload: Some(copy_payload),
+                                        copy_col_start,
+                                        copy_width,
+                                        details_toggle: None,
+                                    });
+                                }
+                            }
+                        }
                     }
                     MessageSegment::Details {
                         summary,
@@ -1264,24 +1358,35 @@ fn render_center_chat(
                         let expanded = app.is_detail_open(&key, default_open);
                         last_detail = Some((key.clone(), default_open));
                         let arrow = if expanded { "▾" } else { "▸" };
+                        let hdr = format!("{gutter}{arrow} {summary}");
                         rows.push(RenderedTranscriptRow {
                             line: Line::from(Span::styled(
-                                format!("  {arrow} {summary}"),
+                                hdr.clone(),
                                 Style::default()
                                     .fg(to_ratatui_color(p.accent_secondary))
                                     .add_modifier(Modifier::BOLD),
                             )),
+                            plain: hdr,
                             copy_code_payload: None,
+                            copy_col_start: 0,
+                            copy_width: 0,
                             details_toggle: Some((key, default_open)),
                         });
-                        first_block = false;
                         if expanded {
+                            let bw = t_w.saturating_sub(gutter.len() + 2).max(4);
                             for bl in body.lines() {
-                                let clean = strip_ansi_and_controls(bl);
-                                for wl in wrap_styled_spans(vec![Span::styled(format!("    {clean}"), th.muted_style())], t_w) {
+                                for wl in wrap_words_by_width(&strip_ansi_clean(bl), bw) {
+                                    let pl = format!("{gutter}┃ {wl}");
                                     rows.push(RenderedTranscriptRow {
-                                        line: wl,
+                                        line: Line::from(vec![
+                                            Span::raw(gutter.to_string()),
+                                            Span::styled("┃ ", th.quote_bar_style()),
+                                            Span::styled(wl, th.muted_style()),
+                                        ]),
+                                        plain: pl,
                                         copy_code_payload: None,
+                                        copy_col_start: 0,
+                                        copy_width: 0,
                                         details_toggle: None,
                                     });
                                 }
@@ -1291,6 +1396,64 @@ fn render_center_chat(
                 }
             }
         }
+
+        if m.role == MessageRole::Assistant && area.height >= 16 {
+            let next_is_user_or_end = msgs
+                .get(msg_idx + 1)
+                .is_none_or(|nm| nm.role == MessageRole::User);
+            let is_final_streaming = msg_idx + 1 == msgs.len() && active_is_working;
+            if next_is_user_or_end
+                && !is_final_streaming
+                && let Some(s) = app.active_summary()
+            {
+                let mode_title = match s.mode {
+                    PermissionMode::Auto => "Auto",
+                    PermissionMode::Plan => "Plan",
+                    PermissionMode::Default => "Default",
+                };
+                let bar_fg = th
+                    .user_bar_style(Some(s.mode), m.is_recovered)
+                    .fg
+                    .unwrap_or(Color::Reset);
+                let model_clean = strip_ansi_and_controls(&s.model_name);
+                let pl = format!("{gutter}▣ {mode_title} · {model_clean}");
+                rows.push(RenderedTranscriptRow {
+                    line: Line::from(vec![
+                        Span::raw(gutter.to_string()),
+                        Span::styled("▣ ", Style::default().fg(bar_fg)),
+                        Span::styled(format!("{mode_title} · {model_clean}"), th.muted_style()),
+                    ]),
+                    plain: pl,
+                    copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
+                    details_toggle: None,
+                });
+            }
+        }
+    }
+
+    if active_is_working {
+        let last_has_live = msgs.last().is_some_and(|m| {
+            m.role == MessageRole::Assistant
+                && (!m.text.trim().is_empty() || !m.tool_calls.is_empty())
+        });
+        if !last_has_live {
+            let pl = format!("{gutter}{} Thinking…", App::spinner_frame(now_ms));
+            rows.push(RenderedTranscriptRow {
+                line: Line::from(Span::styled(
+                    pl.clone(),
+                    Style::default()
+                        .fg(to_ratatui_color(p.accent_primary))
+                        .add_modifier(Modifier::BOLD),
+                )),
+                plain: pl,
+                copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
+                details_toggle: None,
+            });
+        }
     }
     *app.last_detail_key.borrow_mut() = last_detail;
 
@@ -1298,7 +1461,9 @@ fn render_center_chat(
     let total_lines = rows.len();
     let max_offset = total_lines.saturating_sub(visible_h);
     let clamped_offset = app.scroll_offset_from_bottom.min(max_offset);
-    let start_line = total_lines.saturating_sub(visible_h).saturating_sub(clamped_offset);
+    let start_line = total_lines
+        .saturating_sub(visible_h)
+        .saturating_sub(clamped_offset);
     let end_line = (start_line + visible_h).min(total_lines);
 
     let mut slice_lines = Vec::with_capacity(end_line.saturating_sub(start_line));
@@ -1307,22 +1472,21 @@ fn render_center_chat(
     let mut plain_lines = Vec::with_capacity(end_line.saturating_sub(start_line));
 
     for (rel_y, row) in rows[start_line..end_line].iter().enumerate() {
-        let plain = line_plain_text(&row.line);
         if let Some(ref payload) = row.copy_code_payload
-            && let Some(byte_pos) = plain.find("[copy]")
+            && row.copy_width > 0
+            && row.copy_col_start < transcript_rect.width
         {
-            let col_off = plain[..byte_pos].width() as u16;
-            if col_off < transcript_rect.width {
-                copy_hitboxes.push((
-                    Rect {
-                        x: transcript_rect.x + col_off,
-                        y: transcript_rect.y + rel_y as u16,
-                        width: 6u16.min(transcript_rect.width.saturating_sub(col_off)),
-                        height: 1,
-                    },
-                    payload.clone(),
-                ));
-            }
+            copy_hitboxes.push((
+                Rect {
+                    x: transcript_rect.x + row.copy_col_start,
+                    y: transcript_rect.y + rel_y as u16,
+                    width: row
+                        .copy_width
+                        .min(transcript_rect.width.saturating_sub(row.copy_col_start)),
+                    height: 1,
+                },
+                payload.clone(),
+            ));
         }
         if let Some((ref key, def_open)) = row.details_toggle {
             details_hitboxes.push((
@@ -1336,7 +1500,7 @@ fn render_center_chat(
                 def_open,
             ));
         }
-        plain_lines.push(plain);
+        plain_lines.push(row.plain.clone());
         slice_lines.push(row.line.clone());
     }
     {
@@ -1555,6 +1719,174 @@ fn render_footer_bar(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
     frame.render_widget(Paragraph::new(vec![line1, line2]).style(th.canvas_style()), area);
 }
 
+fn build_leader_lines(
+    app: &App,
+    g: Option<u8>,
+    body_area: Rect,
+    in_modal: bool,
+    hitboxes: &mut Vec<(Rect, char)>,
+) -> Vec<Line<'static>> {
+    let th = &app.theme;
+    let p = &th.palette;
+    let text_st = if in_modal {
+        th.modal_style()
+    } else {
+        th.canvas_style()
+    };
+    let sep_st = if in_modal {
+        th.modal_muted_style()
+    } else {
+        th.muted_style()
+    };
+    let mut key_st = Style::default()
+        .fg(to_ratatui_color(p.accent_primary))
+        .add_modifier(Modifier::BOLD);
+    if !p.no_bg
+        && let Some(bg) = text_st.bg
+    {
+        key_st = key_st.bg(bg);
+    }
+    let active_mode = app.active_summary().map(|s| s.mode);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let max_y = body_area.height as usize;
+
+    let push_pair = |lines: &mut Vec<Line<'static>>,
+                     hitboxes: &mut Vec<(Rect, char)>,
+                     k1: char,
+                     l1: &str,
+                     k2: Option<(char, &str)>| {
+        let row_idx = lines.len();
+        let left_txt = format!(" {l1}");
+        let left_w = (1 + left_txt.width()) as u16;
+        let mut sp = vec![
+            Span::styled(k1.to_string(), key_st),
+            Span::styled(left_txt, text_st),
+        ];
+        if row_idx < max_y {
+            let w1 = if k2.is_some() {
+                left_w.min(body_area.width)
+            } else {
+                body_area.width
+            };
+            hitboxes.push((
+                Rect {
+                    x: body_area.x,
+                    y: body_area.y + row_idx as u16,
+                    width: w1,
+                    height: 1,
+                },
+                k1,
+            ));
+        }
+        if let Some((k, l)) = k2 {
+            let sep = " · ";
+            let x2 = body_area
+                .x
+                .saturating_add(left_w)
+                .saturating_add(sep.width() as u16);
+            sp.push(Span::styled(sep, sep_st));
+            sp.push(Span::styled(k.to_string(), key_st));
+            sp.push(Span::styled(format!(" {l}"), text_st));
+            if row_idx < max_y && x2 < body_area.x + body_area.width {
+                hitboxes.push((
+                    Rect {
+                        x: x2,
+                        y: body_area.y + row_idx as u16,
+                        width: (body_area.x + body_area.width).saturating_sub(x2),
+                        height: 1,
+                    },
+                    k,
+                ));
+            }
+        }
+        lines.push(Line::from(sp));
+    };
+
+    if g.is_none() || g == Some(1) {
+        lines.push(Line::from(Span::styled("SESSIONS", th.repo_header_style())));
+        push_pair(&mut lines, hitboxes, 's', "Switch", Some(('n', "New")));
+        push_pair(&mut lines, hitboxes, 'x', "Close", Some(('d', "Delete")));
+        push_pair(&mut lines, hitboxes, 'j', "Next", Some(('k', "Prev")));
+        push_pair(&mut lines, hitboxes, ',', "Toggle left sidebar", None);
+        push_pair(&mut lines, hitboxes, 'h', "Focus left sidebar", None);
+        lines.push(Line::from(""));
+    }
+
+    if g.is_none() || g == Some(2) {
+        if !app.is_active_session_gw() {
+            lines.push(Line::from(Span::styled("ACP & MODEL", th.repo_header_style())));
+            push_pair(&mut lines, hitboxes, 'p', "Model picker", None);
+            push_pair(&mut lines, hitboxes, 'm', "Cycle effort", None);
+            push_pair(&mut lines, hitboxes, '[', "Prev", Some((']', "Next model")));
+            for (ch, pm, lbl) in [
+                ('1', PermissionMode::Auto, "auto"),
+                ('2', PermissionMode::Plan, "plan"),
+                ('3', PermissionMode::Default, "default"),
+            ] {
+                let row_idx = lines.len();
+                let is_cur = active_mode == Some(pm);
+                let l_txt = if is_cur {
+                    format!(" [{lbl}]")
+                } else {
+                    format!(" {lbl}")
+                };
+                let mut l_st = if is_cur {
+                    Style::default()
+                        .fg(to_ratatui_color(p.alert_green))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    text_st
+                };
+                if !p.no_bg
+                    && let Some(bg) = text_st.bg
+                {
+                    l_st = l_st.bg(bg);
+                }
+                if row_idx < max_y {
+                    hitboxes.push((
+                        Rect {
+                            x: body_area.x,
+                            y: body_area.y + row_idx as u16,
+                            width: body_area.width,
+                            height: 1,
+                        },
+                        ch,
+                    ));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(ch.to_string(), key_st),
+                    Span::styled(l_txt, l_st),
+                ]));
+            }
+        } else {
+            lines.push(Line::from(Span::styled("MODEL", th.repo_header_style())));
+            push_pair(&mut lines, hitboxes, 'p', "Model picker", None);
+            push_pair(&mut lines, hitboxes, '[', "Prev", Some((']', "Next model")));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("WEB TASK", th.repo_header_style())));
+            push_pair(&mut lines, hitboxes, 'r', "Reload", Some(('t', "Status")));
+            push_pair(&mut lines, hitboxes, 'w', "Chats", Some(('o', "Open")));
+            push_pair(&mut lines, hitboxes, 'e', "Save", Some(('g', "Config")));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if g.is_none() || g == Some(3) {
+        lines.push(Line::from(Span::styled("PANELS", th.repo_header_style())));
+        push_pair(&mut lines, hitboxes, 'b', "/btw chat", Some(('f', "Zoom /btw")));
+        push_pair(&mut lines, hitboxes, 'l', "Overview", Some(('.', "Hide right")));
+        push_pair(&mut lines, hitboxes, 'y', "Copy/Clip", Some(('a', "Attach")));
+        let pin_lbl = if app.leader_pinned { "Unpin" } else { "Pin" };
+        push_pair(&mut lines, hitboxes, 'v', "View media", Some(('?', pin_lbl)));
+    }
+    if !in_modal && g.is_none() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Alt+S · K Map · q", sep_st)));
+    }
+
+    lines
+}
+
 fn render_far_right_leader_rail(frame: &mut Frame, area: Rect, app: &App) {
     if area.width < 4 || area.height < 4 {
         return;
@@ -1568,42 +1900,21 @@ fn render_far_right_leader_rail(frame: &mut Frame, area: Rect, app: &App) {
             Constraint::Min(1),
         ])
         .split(area);
-    let pin = if app.leader_pinned { " [PIN]" } else { "" };
+    let hdr = if app.leader_pinned {
+        "KEYS · LEADER [PIN]"
+    } else {
+        "KEYS · LEADER"
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("LEADER{pin}"),
-            th.heading_style(),
-        )))
-        .style(th.canvas_style()),
+        Paragraph::new(Line::from(Span::styled(hdr, th.heading_style()))).style(th.canvas_style()),
         inner_h_margin(chunks[0]),
     );
     render_horizontal_rule(frame, chunks[1], th.rule_style(false));
-    let lines = vec![
-        Line::from(Span::styled("[1] SESSIONS", th.repo_header_style())),
-        Line::from("s Switcher  Alt+S"),
-        Line::from("n New       Alt+N"),
-        Line::from("w Web Chats Alt+W"),
-        Line::from("j/k Cycle   Alt+J/K"),
-        Line::from(""),
-        Line::from(Span::styled("[2] PANES", th.repo_header_style())),
-        Line::from("h Left      Alt+H"),
-        Line::from("l Margin    Alt+L"),
-        Line::from("b /btw      Alt+B"),
-        Line::from("f Full /btw Alt+F"),
-        Line::from(""),
-        Line::from(Span::styled("[3] ACTIONS", th.repo_header_style())),
-        Line::from("p Models    Alt+P"),
-        Line::from("i Inbox     Alt+I"),
-        Line::from("a Allow     Alt+A"),
-        Line::from("d Deny/Del  Alt+D"),
-        Line::from("z Undo      Alt+Z"),
-        Line::from(""),
-        Line::from(Span::styled("? Pin · K Map · q Quit", th.muted_style())),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines).style(th.canvas_style()),
-        inner_h_margin(chunks[2]),
-    );
+    let body_rect = inner_h_margin(chunks[2]);
+    let mut hits = Vec::new();
+    let lines = build_leader_lines(app, app.leader_group_filter, body_rect, false, &mut hits);
+    app.ui_cache.borrow_mut().leader_hitboxes = hits;
+    frame.render_widget(Paragraph::new(lines).style(th.canvas_style()), body_rect);
 }
 
 fn render_fullscreen_btw(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
@@ -1873,12 +2184,22 @@ fn render_margin_body(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 format!("{cat:<9} {cnt}{sub_tag}{new_tag}")
             };
-            let st = if app.focus == FocusPane::RightDock && app.right_dock_mode == RightDockMode::Margin && i == app.used_cursor_idx {
+            let is_sel_used = app.focus == FocusPane::RightDock
+                && app.right_dock_mode == RightDockMode::Margin
+                && i == app.used_cursor_idx;
+            let st = if is_sel_used {
                 th.selected_style()
             } else {
                 th.canvas_style()
             };
-            lines.push(margin_label_row(lbl, Span::styled(row_txt, st), th));
+            let val_w = (area.width as usize).saturating_sub(LABEL_COL);
+            let clipped = trunc_to_width(&row_txt, val_w);
+            let shown = if is_sel_used && clipped.width() < val_w {
+                format!("{clipped}{}", " ".repeat(val_w - clipped.width()))
+            } else {
+                clipped
+            };
+            lines.push(margin_label_row(lbl, Span::styled(shown, st), th));
         }
 
         if !m.diag_ok || !m.watchdog_ok {
@@ -1905,7 +2226,7 @@ fn render_margin_body(frame: &mut Frame, area: Rect, app: &App) {
     {
         let mut cache = app.ui_cache.borrow_mut();
         cache.pane_rects[2] = area;
-        cache.pane_lines[2] = visible.iter().map(line_plain_text).collect();
+        cache.pane_lines[2] = visible.iter().map(|l| line_plain_text(l).trim_end().to_string()).collect();
     }
     frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }).style(th.canvas_style()), area);
 }
@@ -2128,85 +2449,417 @@ fn centered_rect(area: Rect, pct_w: u16, pct_h: u16, min_w: u16, min_h: u16) -> 
 
 fn render_switcher_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
     let th = &app.theme;
-    let modal = centered_rect(area, 82, 74, 44, 12);
-    let inner = render_rounded_modal_frame(frame, modal, "Switch session", th, true);
-    if inner.height < 4 || inner.width < 10 {
+    let p = &th.palette;
+    let modal = centered_rect(area, 86, 78, 46, 12);
+    let frame_title = if app.folder_picker.is_some() {
+        "Project Folder · Switch session"
+    } else {
+        "Switch session"
+    };
+    let inner = render_rounded_modal_frame(frame, modal, frame_title, th, true);
+    if inner.height < 4 || inner.width < 12 {
         return;
     }
-    let v_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(2), Constraint::Length(1)])
-        .split(inner);
 
-    let mode_badge = if app.switcher_search_mode {
-        Span::styled(" / SEARCH ", th.selected_style())
+    let tall = inner.height >= 10;
+    let v_chunks = if tall {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(2),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner)
     } else {
-        Span::styled(" NORMAL ", th.repo_header_style())
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(inner)
     };
-    let pending_badge = if app.switcher.has_pending_updates() { " · ↻ updates (^R)" } else { "" };
-    let archived_badge = if app.switcher.show_archived { " · [archived]" } else { "" };
-    let prompt_text = if app.switcher.query.is_empty() {
-        "Switch session, /folder -w slug, @web, #status, >cmd…".to_string()
+
+    let mode = parse_switcher_query(&app.switcher.query);
+    let is_web_mode = app.folder_picker.is_none() && matches!(mode, SwitcherMode::WebChats { .. });
+    let left_title = if app.folder_picker.is_some() {
+        "New Session · Project Folder"
+    } else if is_web_mode {
+        "Gemini Web Chats"
+    } else if app.switcher.show_archived {
+        "Archived Sessions"
     } else {
-        app.switcher.query.clone()
+        "Sessions"
     };
+
+    let live_count = app.sessions.iter().filter(|s| !s.archived).count();
+    let arch_count = app.sessions.iter().filter(|s| s.archived).count();
+    let right_meta = if let Some(ref fp) = app.folder_picker {
+        format!("{}/{} folders", fp.filtered.len(), fp.candidates.len())
+    } else if is_web_mode {
+        let tgt = app
+            .web_chat_target_cwd
+            .as_deref()
+            .or_else(|| app.active_summary().map(|s| s.cwd.as_str()))
+            .unwrap_or(app.default_cwd.as_str());
+        let base = format_display_path(tgt, app.home_dir.as_deref());
+        format!("[folder: {base}] · {} chats", app.web_chats.len())
+    } else {
+        let mut s = format!("{live_count} opened");
+        if arch_count > 0 {
+            s.push_str(&format!(" · {arch_count} archived"));
+        }
+        if app.switcher.has_pending_updates() {
+            s.push_str(" · ↻ ^R");
+        }
+        s
+    };
+
+    let home_warn = if app.is_active_cwd_home() {
+        "⚠ in ~ · "
+    } else {
+        ""
+    };
+    let right_total_w = home_warn.width() + right_meta.width();
+    let title_disp = truncate_chars(
+        left_title,
+        (v_chunks[0].width as usize).saturating_sub(right_total_w + 1),
+    );
+    let gap_w = (v_chunks[0].width as usize).saturating_sub(title_disp.width() + right_total_w);
+    let mut hdr_spans = vec![
+        Span::styled(title_disp, th.modal_heading_style()),
+        Span::raw(" ".repeat(gap_w)),
+    ];
+    if !home_warn.is_empty() {
+        hdr_spans.push(Span::styled(
+            home_warn,
+            Style::default()
+                .fg(to_ratatui_color(p.alert_amber))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    hdr_spans.push(Span::styled(right_meta, th.modal_muted_style()));
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            mode_badge,
-            Span::styled(" ⌕ ", th.repo_header_style()),
-            Span::raw(prompt_text.clone()),
-            Span::styled(format!("{pending_badge}{archived_badge}"), th.modal_muted_style()),
-        ]))
-        .style(th.modal_style()),
+        Paragraph::new(Line::from(hdr_spans)).style(th.modal_style()),
         v_chunks[0],
     );
-    if app.switcher_search_mode {
-        let prefix_w = 13u16;
-        let cx = v_chunks[0].x + prefix_w + (app.switcher.query.width() as u16).min(v_chunks[0].width.saturating_sub(prefix_w + 1));
-        frame.set_cursor_position((cx, v_chunks[0].y));
-    }
-    render_modal_divider(frame, modal, v_chunks[1].y, th);
 
-    let items = app.build_switcher_items();
-    let sel_idx = app.switcher.selected_idx.min(items.len().saturating_sub(1));
-    let body = v_chunks[2];
-    if inner.width >= 90 {
+    let active_query = app
+        .folder_picker
+        .as_ref()
+        .map(|fp| fp.query.as_str())
+        .unwrap_or(app.switcher.query.as_str());
+    if let Some(ref notice) = app.switcher_notice {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                trunc_to_width(&strip_ansi_clean(notice), v_chunks[1].width as usize),
+                Style::default()
+                    .fg(to_ratatui_color(p.alert_amber))
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(th.modal_style()),
+            v_chunks[1],
+        );
+    } else if app.switcher_search_mode {
+        let search_line = Line::from(vec![
+            Span::styled("/ ", th.active_bar_style()),
+            Span::raw(active_query.to_string()),
+            Span::styled("_", th.active_bar_style()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(search_line).style(th.modal_style()),
+            v_chunks[1],
+        );
+        let cx = v_chunks[1].x
+            + 2
+            + (active_query.width() as u16).min(v_chunks[1].width.saturating_sub(3));
+        frame.set_cursor_position((cx, v_chunks[1].y));
+    } else if !active_query.is_empty() {
+        let mut filter_spans = vec![
+            Span::styled("Filter: ", th.modal_muted_style()),
+            Span::raw(active_query.to_string()),
+        ];
+        if app.folder_picker.is_some()
+            && let Some(slug) = parse_folder_input(active_query).worktree_slug
+        {
+            filter_spans.push(Span::styled(
+                format!(" [worktree: {slug}]"),
+                Style::default().fg(to_ratatui_color(p.accent_primary)),
+            ));
+        }
+        filter_spans.push(Span::styled("  (/ edit · Esc clear)", th.modal_muted_style()));
+        frame.render_widget(
+            Paragraph::new(Line::from(filter_spans)).style(th.modal_style()),
+            v_chunks[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Search: press / to filter",
+                th.modal_muted_style(),
+            )))
+            .style(th.modal_style()),
+            v_chunks[1],
+        );
+    }
+
+    let body_rect = if tall {
+        render_modal_divider(frame, modal, v_chunks[2].y, th);
+        render_modal_divider(frame, modal, v_chunks[4].y, th);
+        v_chunks[3]
+    } else {
+        v_chunks[2]
+    };
+    let footer_rect = *v_chunks.last().unwrap();
+
+    if let Some(ref fp) = app.folder_picker {
+        render_folder_picker_body(frame, body_rect, app, fp, now_ms);
+    } else {
+        let items = app.build_switcher_items();
+        let sel_idx = app.switcher.selected_idx.min(items.len().saturating_sub(1));
+        if inner.width >= 86 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(52),
+                    Constraint::Length(1),
+                    Constraint::Percentage(48),
+                ])
+                .split(body_rect);
+            let left_col = Rect {
+                width: cols[0].width.saturating_sub(1),
+                ..cols[0]
+            };
+            let right_col = Rect {
+                x: cols[2].x.saturating_add(1),
+                width: cols[2].width.saturating_sub(1),
+                ..cols[2]
+            };
+            render_switcher_list(frame, left_col, app, &items, sel_idx, now_ms);
+            render_vertical_rule(frame, cols[1], th.modal_rule_style());
+            render_switcher_preview(frame, right_col, &items, sel_idx, app, now_ms);
+        } else if inner.width >= 72 && body_rect.height >= 8 {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(56),
+                    Constraint::Length(1),
+                    Constraint::Percentage(44),
+                ])
+                .split(body_rect);
+            render_switcher_list(frame, rows[0], app, &items, sel_idx, now_ms);
+            render_horizontal_rule(frame, rows[1], th.modal_rule_style());
+            render_switcher_preview(frame, rows[2], &items, sel_idx, app, now_ms);
+        } else if app.switcher.preview_expanded_narrow {
+            render_switcher_preview(frame, body_rect, &items, sel_idx, app, now_ms);
+        } else {
+            render_switcher_list(frame, body_rect, app, &items, sel_idx, now_ms);
+        }
+    }
+
+    let footer_raw = if app.folder_picker.is_some() {
+        "j/k move  Tab open dir  / type path (-w slug)  Enter create  o sessions  Esc back"
+    } else if is_web_mode {
+        "j/k move  / search  o folder  r reload  Enter import  Esc back"
+    } else if app.visual_select.is_active() {
+        "j/k extend  ^A all  x/a archive  d delete  v/Esc clear"
+    } else if app.switcher.show_archived {
+        "j/k move  / search  Enter/a restore  d delete  A active  Esc back"
+    } else {
+        "j/k move  Tab section  / search  v select  n new  o folder  w web  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
+    };
+    let footer_fit = truncate_chars(footer_raw, footer_rect.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(footer_fit, th.modal_muted_style())))
+            .style(th.modal_style()),
+        footer_rect,
+    );
+}
+
+fn render_folder_picker_body(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    fp: &crate::app::FolderPickerState,
+    now_ms: u64,
+) {
+    let th = &app.theme;
+    let p = &th.palette;
+    let (list_rect, rule_rect, prev_rect) = if area.width >= 84 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Length(1), Constraint::Percentage(52)])
-            .split(body);
-        let left_col = Rect {
-            width: cols[0].width.saturating_sub(1),
-            ..cols[0]
-        };
-        let right_col = Rect {
-            x: cols[2].x.saturating_add(1),
-            width: cols[2].width.saturating_sub(1),
-            ..cols[2]
-        };
-        render_switcher_list(frame, left_col, app, &items, sel_idx, now_ms);
-        render_vertical_rule(frame, cols[1], th.modal_rule_style());
-        render_switcher_preview(frame, right_col, items.get(sel_idx), app);
-    } else if inner.width >= 72 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Length(1), Constraint::Percentage(45)])
-            .split(body);
-        render_switcher_list(frame, rows[0], app, &items, sel_idx, now_ms);
-        render_horizontal_rule(frame, rows[1], th.modal_rule_style());
-        render_switcher_preview(frame, rows[2], items.get(sel_idx), app);
-    } else if app.switcher.preview_expanded_narrow {
-        render_switcher_preview(frame, body, items.get(sel_idx), app);
+            .constraints([
+                Constraint::Percentage(52),
+                Constraint::Length(1),
+                Constraint::Percentage(48),
+            ])
+            .split(area);
+        (
+            Rect {
+                width: cols[0].width.saturating_sub(1),
+                ..cols[0]
+            },
+            Some(cols[1]),
+            Some(Rect {
+                x: cols[2].x.saturating_add(1),
+                width: cols[2].width.saturating_sub(1),
+                ..cols[2]
+            }),
+        )
     } else {
-        render_switcher_list(frame, body, app, &items, sel_idx, now_ms);
-    }
-
-    let hint = if inner.width < 72 {
-        "Enter open · / search · ^W archive · ^E empty · Esc"
-    } else {
-        "Enter open · 1-9 slot · / search · ^W archive · ^E empty · /worktree · @web"
+        (area, None, None)
     };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(hint, th.modal_muted_style()))).style(th.modal_style()), v_chunks[3]);
+
+    let sel = fp.selected_idx.min(fp.filtered.len().saturating_sub(1));
+    let (start, slice) = slice_visible_window(&fp.filtered, sel, list_rect.height as usize);
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let list_w = list_rect.width as usize;
+
+    for (off, cand) in slice.iter().enumerate() {
+        let idx = start + off;
+        let is_sel = idx == sel;
+        let st = if is_sel {
+            th.selected_style()
+        } else {
+            th.modal_style()
+        };
+        let pfx = if is_sel {
+            Span::styled("› ", th.active_bar_style())
+        } else {
+            Span::raw("  ")
+        };
+        let badge = if cand.session_count > 0 {
+            let age = format_relative_age(cand.last_modified_ms, now_ms);
+            if age.is_empty() {
+                format!("{}s", cand.session_count)
+            } else {
+                format!("{}s · {age}", cand.session_count)
+            }
+        } else if !cand.markers.is_empty() {
+            cand.markers.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+        } else {
+            String::new()
+        };
+        let path_budget = list_w.saturating_sub(2 + badge.width() + 2).max(6);
+        let disp = truncate_chars(&strip_ansi_clean(&cand.display_path), path_budget);
+        let gap = list_w.saturating_sub(2 + disp.width() + badge.width());
+        let raw_line = Line::from(vec![
+            pfx,
+            Span::raw(disp),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(badge, th.modal_muted_style()),
+        ]);
+        let (padded, _) = pad_line_full_width(raw_line, list_w, st, p.no_bg, true);
+        hits.push((
+            Rect {
+                x: list_rect.x,
+                y: list_rect.y + off as u16,
+                width: list_rect.width,
+                height: 1,
+            },
+            idx,
+        ));
+        lines.push(padded);
+    }
+    if lines.is_empty() {
+        let parsed = parse_folder_input(&fp.query);
+        let msg = if !parsed.path_query.trim().is_empty() {
+            format!("  Press Enter to open {}", strip_ansi_clean(parsed.path_query.trim()))
+        } else {
+            "  No project folders discovered (press / to type a path)".to_string()
+        };
+        lines.push(Line::from(Span::styled(msg, th.modal_muted_style())));
+    }
+    app.ui_cache.borrow_mut().switcher_row_hitboxes = hits;
+    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), list_rect);
+
+    if let Some(rr) = rule_rect {
+        render_vertical_rule(frame, rr, th.modal_rule_style());
+    }
+    if let Some(pr) = prev_rect {
+        let mut plines = Vec::new();
+        if let Some(c) = fp.filtered.get(sel) {
+            plines.push(Line::from(Span::styled(
+                strip_ansi_clean(&c.name),
+                th.modal_heading_style(),
+            )));
+            plines.push(Line::from(Span::styled(
+                strip_ansi_clean(&c.display_path),
+                th.modal_muted_style(),
+            )));
+            if !c.markers.is_empty() {
+                plines.push(Line::from(""));
+                plines.push(Line::from(vec![
+                    Span::styled("Markers  ", th.modal_muted_style()),
+                    Span::styled(
+                        c.markers.join(", "),
+                        Style::default().fg(to_ratatui_color(p.accent_primary)),
+                    ),
+                ]));
+            }
+            plines.push(Line::from(""));
+            plines.push(Line::from(Span::styled("Recent Sessions", th.modal_heading_style())));
+            if c.recent_titles.is_empty() {
+                plines.push(Line::from(Span::styled(
+                    "No prior sessions in this folder.",
+                    th.modal_muted_style(),
+                )));
+            } else {
+                for t in &c.recent_titles {
+                    plines.push(Line::from(format!("• {}", strip_ansi_clean(t))));
+                }
+            }
+            plines.push(Line::from(""));
+            plines.push(Line::from(Span::styled(
+                "Tip: append ' -w <slug>' in / search to create a git worktree.",
+                th.modal_muted_style(),
+            )));
+        } else {
+            plines.push(Line::from(Span::styled(
+                "Type a folder path with / and press Enter.",
+                th.modal_muted_style(),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(plines)
+                .wrap(Wrap { trim: false })
+                .style(th.modal_style()),
+            pr,
+        );
+    }
+}
+
+fn scroll_window_with_headers(
+    total_lines: usize,
+    sel_line_idx: usize,
+    scroll_top_idx: usize,
+    viewport_h: usize,
+) -> (usize, usize) {
+    if viewport_h == 0 || total_lines == 0 {
+        return (0, 0);
+    }
+    if total_lines <= viewport_h {
+        return (0, total_lines);
+    }
+    let mut start = if scroll_top_idx < sel_line_idx {
+        scroll_top_idx
+    } else {
+        sel_line_idx
+    };
+    if sel_line_idx >= start + viewport_h {
+        start = sel_line_idx + 1 - viewport_h;
+    }
+    if start + viewport_h > total_lines {
+        start = total_lines - viewport_h;
+    }
+    (start, start + viewport_h)
 }
 
 fn render_switcher_list(
@@ -2217,7 +2870,13 @@ fn render_switcher_list(
     selected_idx: usize,
     now_ms: u64,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let th = &app.theme;
+    let p = &th.palette;
+    let list_w = area.width as usize;
+
     let mut vis_set = std::collections::BTreeSet::new();
     if let Some(anchor) = app.visual_select.anchor_key() {
         let keys: Vec<String> = items
@@ -2229,7 +2888,11 @@ fn render_switcher_list(
             .collect();
         if let Some(a_idx) = keys.iter().position(|k| !k.is_empty() && k == anchor) {
             let clamped = selected_idx.min(keys.len().saturating_sub(1));
-            let (lo, hi) = if a_idx <= clamped { (a_idx, clamped) } else { (clamped, a_idx) };
+            let (lo, hi) = if a_idx <= clamped {
+                (a_idx, clamped)
+            } else {
+                (clamped, a_idx)
+            };
             for (k, key) in keys.iter().enumerate().take(hi + 1).skip(lo) {
                 if !key.is_empty() {
                     vis_set.insert(k);
@@ -2237,93 +2900,469 @@ fn render_switcher_list(
             }
         }
     }
-    let (start, slice) = slice_visible_window(items, selected_idx, area.height as usize);
-    let mut lines = Vec::new();
-    for (offset, item) in slice.iter().enumerate() {
-        let idx = start + offset;
-        let selected = idx == selected_idx || vis_set.contains(&idx);
-        let st = if selected { th.selected_style() } else { th.modal_style() };
-        let bar = if idx == selected_idx { Span::styled("▎", th.active_bar_style()) } else { Span::raw(" ") };
-        match item {
-            DisplaySwitcherItem::Session { row, summary } => {
-                if row.tombstoned || summary.is_none() {
-                    lines.push(Line::from(vec![bar, Span::styled(format!(" {} (archived)", strip_ansi_and_controls(&row.session_id)), th.modal_muted_style())]).style(st));
-                } else if let Some(s) = summary {
-                    let fork = if row.indent_fork { "└ " } else { "" };
-                    let arch_tag = if s.archived { " [archived]" } else { "" };
-                    let clean_title = strip_ansi_and_controls(&s.title);
-                    lines.push(Line::from(vec![bar, Span::styled(format!(" #{} [{}] ", s.slot_number, strip_ansi_and_controls(&s.repo_group)), th.modal_muted_style()), Span::raw(format!("{fork}{clean_title}{arch_tag} ")), phase_badge(th, s, now_ms)]).style(st));
-                }
-            }
-            DisplaySwitcherItem::CreateWorktree { cwd, slug } => {
-                let wt = slug.as_ref().map(|s| format!(" [worktree: {}]", strip_ansi_and_controls(s))).unwrap_or_default();
-                lines.push(Line::from(vec![bar, Span::raw(format!(" + Create in {}{wt}", strip_ansi_and_controls(cwd)))]).style(st));
-            }
-            DisplaySwitcherItem::WebChat(w) => {
-                lines.push(Line::from(vec![bar, Span::raw(format!(" @ {}", strip_ansi_and_controls(&w.title)))]).style(st));
-            }
-            DisplaySwitcherItem::ActionCmd { label, .. } => {
-                lines.push(Line::from(vec![bar, Span::raw(format!(" > {label}"))]).style(st));
-            }
-            DisplaySwitcherItem::HiddenEmptyToggle { count, expanded } => {
-                let arrow = if *expanded { "▾" } else { "▸" };
-                lines.push(Line::from(vec![bar, Span::styled(format!(" {arrow} {count} empty hidden (^E)"), th.modal_muted_style())]).style(st));
+
+    let grouped_default = matches!(
+        parse_switcher_query(&app.switcher.query),
+        SwitcherMode::Sessions { ref query } if query.trim().is_empty()
+    ) && !app.switcher.show_archived;
+
+    let active_cwd_norm = normalize_clean_path(Path::new(
+        app.active_summary()
+            .map(|s| s.cwd.as_str())
+            .unwrap_or(app.default_cwd.as_str()),
+    ));
+
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    if grouped_default {
+        for it in items {
+            if let DisplaySwitcherItem::Session {
+                summary: Some(s), ..
+            } = it
+            {
+                *group_counts
+                    .entry(app.switcher_section_label(s))
+                    .or_insert(0) += 1;
             }
         }
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled("No matching sessions", th.modal_muted_style())));
+
+    let mut display_rows: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+    let mut last_group: Option<String> = None;
+    let mut last_hdr_idx: Option<usize> = None;
+    let mut first_under_hdr = false;
+    let mut sel_line_idx = 0usize;
+    let mut scroll_top_idx = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        if grouped_default
+            && let DisplaySwitcherItem::Session {
+                summary: Some(s), ..
+            } = item
+        {
+            let grp = app.switcher_section_label(s);
+            if last_group.as_deref() != Some(grp.as_str()) {
+                let cnt = group_counts.get(&grp).copied().unwrap_or(1);
+                let is_cur_folder = grp != "Opened"
+                    && normalize_clean_path(Path::new(&s.cwd)) == active_cwd_norm;
+                let mut h_spans = vec![Span::styled(
+                    format!("{grp} ({cnt})"),
+                    th.modal_heading_style(),
+                )];
+                if is_cur_folder {
+                    h_spans.push(Span::styled(" · current folder", th.modal_muted_style()));
+                }
+                last_hdr_idx = Some(display_rows.len());
+                first_under_hdr = true;
+                display_rows.push((Line::from(h_spans), None));
+                last_group = Some(grp);
+            }
+        }
+
+        let is_cursor = idx == selected_idx;
+        let is_selected = is_cursor || vis_set.contains(&idx);
+        let st = if is_selected {
+            th.selected_style()
+        } else {
+            th.modal_style()
+        };
+        if is_cursor {
+            sel_line_idx = display_rows.len();
+            scroll_top_idx = if first_under_hdr {
+                last_hdr_idx.unwrap_or(sel_line_idx)
+            } else {
+                sel_line_idx
+            };
+        }
+        first_under_hdr = false;
+
+        let raw_line = match item {
+            DisplaySwitcherItem::Session { row, summary } => {
+                if row.tombstoned || summary.is_none() {
+                    let bar = if is_cursor {
+                        Span::styled("› ", th.active_bar_style())
+                    } else {
+                        Span::raw("  ")
+                    };
+                    Line::from(vec![
+                        bar,
+                        Span::styled(
+                            format!("{} (archived)", strip_ansi_and_controls(&row.session_id)),
+                            th.modal_muted_style(),
+                        ),
+                    ])
+                } else if let Some(s) = summary {
+                    let is_active = app.active_session_id.as_deref() == Some(s.id.as_str());
+                    let in_folder_grp =
+                        grouped_default && app.switcher_section_label(s) != "Opened";
+                    let pfx = if is_cursor && is_active {
+                        Span::styled("›● ", th.active_bar_style())
+                    } else if is_cursor {
+                        Span::styled(
+                            if in_folder_grp { "›  " } else { "› " },
+                            th.active_bar_style(),
+                        )
+                    } else if is_active {
+                        Span::styled(" ● ", th.active_bar_style())
+                    } else if in_folder_grp {
+                        Span::raw("   ")
+                    } else {
+                        Span::raw("  ")
+                    };
+                    let pfx_w = pfx.content.width();
+                    let fork = if row.indent_fork { "└ " } else { "" };
+                    let raw_title = strip_ansi_and_controls(&s.title);
+                    let title_base = if raw_title.trim().is_empty() {
+                        "(empty session)".to_string()
+                    } else {
+                        raw_title
+                    };
+                    let arch_tag = if s.archived { " [archived]" } else { "" };
+                    let full_title = format!("{fork}{title_base}{arch_tag}");
+
+                    let right_spans: Vec<Span<'static>> = if is_active {
+                        vec![Span::styled(
+                            "current",
+                            Style::default()
+                                .fg(to_ratatui_color(p.accent_primary))
+                                .add_modifier(Modifier::BOLD),
+                        )]
+                    } else {
+                        let age = format_relative_age(s.updated_at_ms, now_ms);
+                        let status_opt: Option<(String, Style)> = match s.phase {
+                            SessionPhase::Aborted => Some((
+                                "aborted".to_string(),
+                                Style::default().fg(to_ratatui_color(p.alert_red)),
+                            )),
+                            SessionPhase::Failed => Some((
+                                "failed".to_string(),
+                                Style::default().fg(to_ratatui_color(p.alert_red)),
+                            )),
+                            SessionPhase::Working => Some((
+                                format!("{} work", App::spinner_frame(now_ms)),
+                                Style::default().fg(to_ratatui_color(p.accent_primary)),
+                            )),
+                            SessionPhase::WaitingInput => Some((
+                                "input".to_string(),
+                                Style::default().fg(to_ratatui_color(p.accent_secondary)),
+                            )),
+                            SessionPhase::Idle if !s.margin.steps.is_empty() => {
+                                let done = s
+                                    .margin
+                                    .steps
+                                    .iter()
+                                    .filter(|st| matches!(st.status.as_str(), "done" | "completed"))
+                                    .count();
+                                Some((
+                                    format!("{done}/{}", s.margin.steps.len()),
+                                    Style::default().fg(to_ratatui_color(p.alert_green)),
+                                ))
+                            }
+                            _ => None,
+                        };
+                        let mut rs = Vec::new();
+                        if let Some((txt, col)) = status_opt {
+                            rs.push(Span::styled(txt, col));
+                            if !age.is_empty() {
+                                rs.push(Span::styled(" · ", th.modal_muted_style()));
+                            }
+                        }
+                        if !age.is_empty() {
+                            rs.push(Span::styled(age, th.modal_muted_style()));
+                        }
+                        rs
+                    };
+                    let right_w: usize = right_spans.iter().map(|sp| sp.content.width()).sum();
+                    let title_budget = list_w.saturating_sub(pfx_w + right_w + 2).max(4);
+                    let title_fit = truncate_chars(&full_title, title_budget);
+                    let gap = list_w.saturating_sub(pfx_w + title_fit.width() + right_w);
+                    let title_st = if is_active {
+                        Style::default()
+                            .fg(to_ratatui_color(p.accent_primary))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        th.modal_style()
+                    };
+                    let mut sp = vec![
+                        pfx,
+                        Span::styled(title_fit, title_st),
+                        Span::raw(" ".repeat(gap)),
+                    ];
+                    sp.extend(right_spans);
+                    Line::from(sp)
+                } else {
+                    Line::from("")
+                }
+            }
+            DisplaySwitcherItem::CreateWorktree { cwd, slug } => {
+                let pfx = if is_cursor {
+                    Span::styled("› ", th.active_bar_style())
+                } else {
+                    Span::raw("  ")
+                };
+                let wt = slug
+                    .as_ref()
+                    .map(|s| format!(" [worktree: {}]", strip_ansi_and_controls(s)))
+                    .unwrap_or_default();
+                let disp = format_display_path(cwd, app.home_dir.as_deref());
+                Line::from(vec![
+                    pfx,
+                    Span::raw(format!("+ Open {}{wt}", strip_ansi_and_controls(&disp))),
+                ])
+            }
+            DisplaySwitcherItem::WebChat(w) => {
+                let pfx = if is_cursor {
+                    Span::styled("› ", th.active_bar_style())
+                } else {
+                    Span::raw("  ")
+                };
+                Line::from(vec![
+                    pfx,
+                    Span::raw(format!("@ {}", strip_ansi_and_controls(&w.title))),
+                ])
+            }
+            DisplaySwitcherItem::ActionCmd { label, .. } => {
+                let pfx = if is_cursor {
+                    Span::styled("› ", th.active_bar_style())
+                } else {
+                    Span::raw("  ")
+                };
+                Line::from(vec![pfx, Span::raw(format!("> {label}"))])
+            }
+            DisplaySwitcherItem::HiddenEmptyToggle { count, expanded } => {
+                let pfx = if is_cursor {
+                    Span::styled("› ", th.active_bar_style())
+                } else {
+                    Span::raw("  ")
+                };
+                let arrow = if *expanded { "▾" } else { "▸" };
+                Line::from(vec![
+                    pfx,
+                    Span::styled(
+                        format!("{arrow} {count} empty hidden (^E)"),
+                        th.modal_muted_style(),
+                    ),
+                ])
+            }
+        };
+
+        let (padded, _) = pad_line_full_width(raw_line, list_w, st, p.no_bg, true);
+        display_rows.push((padded, Some(idx)));
     }
-    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), area);
+
+    if display_rows.is_empty() {
+        display_rows.push((
+            Line::from(Span::styled("No matching sessions", th.modal_muted_style())),
+            None,
+        ));
+    }
+
+    let (start, end) = scroll_window_with_headers(
+        display_rows.len(),
+        sel_line_idx,
+        scroll_top_idx,
+        area.height as usize,
+    );
+    let mut visible_lines = Vec::with_capacity(end.saturating_sub(start));
+    let mut hits = Vec::new();
+    for (rel_y, (ln, item_idx)) in display_rows[start..end].iter().enumerate() {
+        if let Some(i) = item_idx {
+            hits.push((
+                Rect {
+                    x: area.x,
+                    y: area.y + rel_y as u16,
+                    width: area.width,
+                    height: 1,
+                },
+                *i,
+            ));
+        }
+        visible_lines.push(ln.clone());
+    }
+    app.ui_cache.borrow_mut().switcher_row_hitboxes = hits;
+    frame.render_widget(Paragraph::new(visible_lines).style(th.modal_style()), area);
 }
 
-fn render_switcher_preview(frame: &mut Frame, area: Rect, selected: Option<&DisplaySwitcherItem>, app: &App) {
+fn render_switcher_preview(
+    frame: &mut Frame,
+    area: Rect,
+    items: &[DisplaySwitcherItem],
+    selected_idx: usize,
+    app: &App,
+    now_ms: u64,
+) {
     let th = &app.theme;
+    let p = &th.palette;
     let mut lines = Vec::new();
-    match selected {
-        Some(DisplaySwitcherItem::Session { summary: Some(s), .. }) => {
-            lines.push(Line::from(Span::styled(format!("#{} {}", s.slot_number, strip_ansi_and_controls(&s.title)), th.modal_heading_style())));
+
+    if app.visual_select.is_active() {
+        let keys: Vec<String> = items
+            .iter()
+            .map(|it| match it {
+                DisplaySwitcherItem::Session { row, .. } if !row.tombstoned => {
+                    row.session_id.clone()
+                }
+                _ => String::new(),
+            })
+            .collect();
+        let indices = app.visual_select.clone().resolve_indices(&keys, selected_idx);
+        if indices.len() >= 2 {
             lines.push(Line::from(Span::styled(
-                format!(
-                    "cwd: {} · model: {} ({})",
-                    strip_ansi_and_controls(&s.cwd),
-                    strip_ansi_and_controls(&s.model_name),
-                    s.effective_effort.as_str()
-                ),
+                format!("Visual Selection ({} sessions)", indices.len()),
+                th.modal_heading_style(),
+            )));
+            lines.push(Line::from(""));
+            for i in indices.iter().take(10) {
+                if let Some(DisplaySwitcherItem::Session {
+                    summary: Some(s), ..
+                }) = items.get(*i)
+                {
+                    let t = strip_ansi_and_controls(&s.title);
+                    let t = if t.trim().is_empty() {
+                        "(empty session)"
+                    } else {
+                        t.as_str()
+                    };
+                    lines.push(Line::from(format!("• {t}")));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "x/a archive · d delete · Esc clear selection",
                 th.modal_muted_style(),
             )));
-            if let Some(ref topic) = s.margin.topic {
-                lines.push(Line::from(format!(
-                    "topic: {}",
-                    strip_ansi_and_controls(topic)
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .style(th.modal_style()),
+                area,
+            );
+            return;
+        }
+    }
+
+    match items.get(selected_idx) {
+        Some(DisplaySwitcherItem::Session {
+            summary: Some(s), ..
+        }) => {
+            let raw_title = strip_ansi_and_controls(&s.title);
+            let title_disp = if raw_title.trim().is_empty() {
+                "(empty session)".to_string()
+            } else {
+                raw_title
+            };
+            lines.push(Line::from(Span::styled(
+                title_disp.clone(),
+                th.modal_heading_style(),
+            )));
+
+            let is_active = app.active_session_id.as_deref() == Some(s.id.as_str());
+            let (st_lbl, st_col) = if is_active {
+                ("Current", to_ratatui_color(p.accent_primary))
+            } else {
+                match s.phase {
+                    SessionPhase::Working => ("◐ Working", to_ratatui_color(p.accent_primary)),
+                    SessionPhase::WaitingInput => {
+                        ("◆ Waiting", to_ratatui_color(p.accent_secondary))
+                    }
+                    SessionPhase::Aborted => ("✗ Aborted", to_ratatui_color(p.alert_red)),
+                    SessionPhase::Failed => ("! Failed", to_ratatui_color(p.alert_red)),
+                    SessionPhase::Idle => ("○ Idle", to_ratatui_color(p.text_muted)),
+                }
+            };
+            let dp = format_display_path(&s.cwd, app.home_dir.as_deref());
+            let age = if is_active && s.message_count == 0 {
+                "now".to_string()
+            } else {
+                let a = format_relative_age(s.updated_at_ms, now_ms);
+                if a.is_empty() { "now".to_string() } else { a }
+            };
+            lines.push(Line::from(vec![
+                Span::styled(st_lbl, Style::default().fg(st_col)),
+                Span::styled(
+                    format!(" · {} · {age}", strip_ansi_and_controls(&dp)),
+                    th.modal_muted_style(),
+                ),
+            ]));
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Goal", th.modal_heading_style())));
+            let non_blank = |opt: Option<&str>| {
+                opt.map(strip_ansi_and_controls)
+                    .filter(|g| !g.trim().is_empty())
+            };
+            let goal = non_blank(s.margin.ask.as_deref())
+                .or_else(|| non_blank(s.margin.wants.as_deref()))
+                .or_else(|| non_blank(s.margin.topic.as_deref()))
+                .or_else(|| non_blank(s.last_message_preview.as_deref()))
+                .unwrap_or(title_disp);
+            lines.push(Line::from(goal));
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Tasks", th.modal_heading_style())));
+            if s.margin.steps.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No Antigravity task data.",
+                    th.modal_muted_style(),
                 )));
-            }
-            if let Some(ref prev) = s.last_message_preview {
-                lines.push(Line::from(""));
-                lines.push(Line::from(format!("› {}", strip_ansi_and_controls(prev))));
-            } else if Some(s.id.as_str()) == app.active_session_id.as_deref() {
-                for m in app.active_messages().iter().rev().take(4).rev() {
-                    lines.push(Line::from(format!(
-                        "› {}",
-                        strip_ansi_and_controls(&m.text)
-                    )));
+            } else {
+                for step in s.margin.steps.iter().take(12) {
+                    let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
+                        "done" | "completed" => ("✓", to_ratatui_color(p.alert_green)),
+                        "active" | "in_progress" | "running" | "doing" => {
+                            ("▸", to_ratatui_color(p.accent_primary))
+                        }
+                        _ => ("·", to_ratatui_color(p.text_muted)),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{mark} "), Style::default().fg(col)),
+                        Span::raw(strip_ansi_and_controls(&step.text)),
+                    ]));
                 }
             }
         }
         Some(DisplaySwitcherItem::CreateWorktree { cwd, slug }) => {
-            lines.push(Line::from(Span::styled("New Folder / Worktree Session", th.modal_heading_style())));
+            lines.push(Line::from(Span::styled(
+                "New Folder / Worktree Session",
+                th.modal_heading_style(),
+            )));
             lines.push(Line::from(format!("Base folder: {cwd}")));
             if let Some(sl) = slug {
                 lines.push(Line::from(format!("Auto git worktree branch: {sl}")));
             } else {
-                lines.push(Line::from(Span::styled("Tip: append ' -w <slug>' to create an isolated git worktree", th.modal_muted_style())));
+                lines.push(Line::from(Span::styled(
+                    "Tip: append ' -w <slug>' to create an isolated git worktree",
+                    th.modal_muted_style(),
+                )));
             }
         }
+        Some(DisplaySwitcherItem::WebChat(w)) => {
+            lines.push(Line::from(Span::styled(
+                strip_ansi_and_controls(&w.title),
+                th.modal_heading_style(),
+            )));
+            let tgt = app
+                .web_chat_target_cwd
+                .as_deref()
+                .unwrap_or(app.default_cwd.as_str());
+            lines.push(Line::from(Span::styled(
+                format!("Import into: {}", format_display_path(tgt, app.home_dir.as_deref())),
+                th.modal_muted_style(),
+            )));
+        }
         _ => {
-            lines.push(Line::from(Span::styled("Select an item to preview", th.modal_muted_style())));
+            lines.push(Line::from(Span::styled(
+                "Select an item to preview",
+                th.modal_muted_style(),
+            )));
         }
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(th.modal_style()), area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(th.modal_style()),
+        area,
+    );
 }
 
 fn truncate_chars(s: &str, max_w: usize) -> String {
@@ -2349,32 +3388,6 @@ fn truncate_chars(s: &str, max_w: usize) -> String {
     }
     out.push('…');
     out
-}
-
-fn picker_model_scroll_slice<'a>(
-    lines: &'a [Line<'static>],
-    sel_line_idx: usize,
-    scroll_top_idx: usize,
-    viewport_h: usize,
-) -> &'a [Line<'static>] {
-    if viewport_h == 0 || lines.is_empty() {
-        return &[];
-    }
-    if lines.len() <= viewport_h {
-        return lines;
-    }
-    let mut start = if scroll_top_idx < sel_line_idx {
-        scroll_top_idx
-    } else {
-        sel_line_idx
-    };
-    if sel_line_idx >= start + viewport_h {
-        start = sel_line_idx + 1 - viewport_h;
-    }
-    if start + viewport_h > lines.len() {
-        start = lines.len() - viewport_h;
-    }
-    &lines[start..start + viewport_h]
 }
 
 fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
@@ -2425,20 +3438,23 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
         ])
         .split(inner);
 
-    let rows = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+    let on_provs = app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers;
+    let rows = if on_provs {
         Vec::new()
     } else {
         app.visible_models()
     };
-    let filtered_count = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+    let filtered_count = if on_provs {
         app.visible_providers().len()
     } else {
-        rows.iter()
-            .filter(|r| matches!(r, PickerRow::Model { .. }))
-            .count()
+        rows.len()
     };
-    let total_count = if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
-        app.visible_providers().len()
+    let total_count = if on_provs {
+        let mut s = std::collections::BTreeSet::new();
+        for m in &app.models {
+            s.insert(m.provider_slug().to_string());
+        }
+        s.len().max(filtered_count)
     } else {
         app.models.len()
     };
@@ -2486,17 +3502,32 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
 
     let inner_w = chunks[3].width as usize;
     let compact_pills = inner_w < 74;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut display_rows: Vec<(Line<'static>, Option<usize>)> = Vec::new();
     let mut sel_line_idx = 0usize;
     let mut scroll_top_idx = 0usize;
 
-    if app.picker_config_mode && app.picker.config_tab == PickerConfigTab::Providers {
+    if on_provs {
         let provs = app.visible_providers();
-        let sel = app.picker.provider_cursor_idx.min(provs.len().saturating_sub(1));
+        let sel = app
+            .picker
+            .provider_cursor_idx
+            .min(provs.len().saturating_sub(1));
+        let mut vis_provs = std::collections::BTreeSet::new();
+        if app.visual_select.is_active() {
+            let keys: Vec<String> = provs.iter().map(|(f, _, _)| f.clone()).collect();
+            for vi in app.visual_select.clone().resolve_indices(&keys, sel) {
+                vis_provs.insert(vi);
+            }
+        }
         sel_line_idx = sel;
         scroll_top_idx = sel;
         for (i, (slug, count, hidden)) in provs.iter().enumerate() {
-            let st = if i == sel { th.selected_style() } else { th.modal_style() };
+            let is_sel = i == sel || vis_provs.contains(&i);
+            let st = if is_sel {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
             let prefix = if i == sel {
                 Span::styled("› ", th.active_bar_style())
             } else {
@@ -2507,20 +3538,29 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
             } else {
                 ""
             };
-            lines.push(
-                Line::from(vec![
-                    prefix,
-                    Span::raw(format!("{slug} ({count})")),
-                    Span::styled(
-                        tag,
-                        Style::default().fg(to_ratatui_color(p.alert_amber)),
-                    ),
-                ])
-                .style(st),
-            );
+            let raw = Line::from(vec![
+                prefix,
+                Span::raw(format!("{slug} ({count})")),
+                Span::styled(tag, Style::default().fg(to_ratatui_color(p.alert_amber))),
+            ]);
+            let (padded, _) = pad_line_full_width(raw, inner_w, st, p.no_bg, true);
+            display_rows.push((padded, Some(i)));
         }
     } else {
         let sel_idx = app.picker.selected_idx.min(rows.len().saturating_sub(1));
+        let mut vis_models = std::collections::BTreeSet::new();
+        if app.picker_config_mode && app.visual_select.is_active() {
+            let keys: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    let PickerRow::Model { model, .. } = r;
+                    model.canonical_key()
+                })
+                .collect();
+            for vi in app.visual_select.clone().resolve_indices(&keys, sel_idx) {
+                vis_models.insert(vi);
+            }
+        }
         let active_model_id = app
             .active_summary()
             .map(|s| s.model_id.as_str())
@@ -2550,125 +3590,134 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
         let mut last_header_line: Option<usize> = None;
         let mut is_first_under_header = false;
         for (idx, row) in rows.iter().enumerate() {
-            let selected = idx == sel_idx;
-            let st = if selected { th.selected_style() } else { th.modal_style() };
-            match row {
-                PickerRow::Model { model, section, pinned } => {
-                    if *section != last_section {
-                        last_section = section.clone();
-                        let slug = model.provider_slug();
-                        let shown = provider_shown.get(slug).copied().unwrap_or(0);
-                        let total = provider_totals.get(slug).copied().unwrap_or(shown);
-                        let header_text = if app.picker_config_mode {
-                            format!("{slug} ({shown}/{total})")
-                        } else {
-                            format!("{slug} ({shown})")
-                        };
-                        last_header_line = Some(lines.len());
-                        is_first_under_header = true;
-                        lines.push(Line::from(Span::styled(header_text, th.repo_header_style())));
-                    }
-                    if selected {
-                        sel_line_idx = lines.len();
-                        scroll_top_idx = if is_first_under_header {
-                            last_header_line.unwrap_or(sel_line_idx)
-                        } else {
-                            sel_line_idx
-                        };
-                    }
-                    is_first_under_header = false;
-
-                    let is_active = model.id == active_model_id
-                        && (active_provider_slug.is_empty()
-                            || model.provider_slug().eq_ignore_ascii_case(active_provider_slug));
-                    let prefix_span = if selected {
-                        Span::styled("› ", th.active_bar_style())
-                    } else if is_active {
-                        Span::styled("▌ ", th.active_bar_style())
-                    } else if *pinned {
-                        Span::styled("● ", th.active_bar_style())
-                    } else {
-                        Span::raw("  ")
-                    };
-
-                    let is_hidden = if app.picker_config_mode {
-                        app.is_model_effectively_hidden(model)
-                    } else {
-                        app.is_model_hidden(&model.canonical_key())
-                    };
-                    let hidden_tag = if is_hidden { " [hidden]" } else { "" };
-                    let effort_opt = app.preview_effort_opt(model);
-
-                    let right_spans: Vec<Span<'static>> = if let Some(eff) = effort_opt {
-                        if selected {
-                            let padded_w: usize = model
-                                .supported_efforts
-                                .iter()
-                                .enumerate()
-                                .map(|(ei, e)| {
-                                    (if ei > 0 { 1 } else { 0 })
-                                        + e.pill_label(compact_pills).width()
-                                        + 2
-                                })
-                                .sum();
-                            let use_padded = model.supported_efforts.len() <= 4
-                                || inner_w.saturating_sub(2 + hidden_tag.width() + padded_w + 2)
-                                    >= 16;
-                            let mut spans = Vec::new();
-                            for (ei, e) in model.supported_efforts.iter().enumerate() {
-                                if ei > 0 {
-                                    spans.push(Span::raw(" "));
-                                }
-                                let lbl = e.pill_label(compact_pills);
-                                let chip = if use_padded {
-                                    format!(" {lbl} ")
-                                } else {
-                                    lbl.to_string()
-                                };
-                                if *e == eff {
-                                    spans.push(Span::styled(
-                                        chip,
-                                        th.active_bar_style()
-                                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-                                    ));
-                                } else {
-                                    spans.push(Span::styled(chip, th.modal_muted_style()));
-                                }
-                            }
-                            spans
-                        } else {
-                            vec![Span::styled(
-                                format!("[{}]", eff.as_str()),
-                                th.modal_muted_style(),
-                            )]
-                        }
-                    } else {
-                        vec![Span::styled("—", th.modal_muted_style())]
-                    };
-                    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
-                    let label_budget = inner_w
-                        .saturating_sub(2 + hidden_tag.width() + right_w + 2);
-                    let model_label = truncate_chars(&clean_model_name(model), label_budget);
-                    let used_w = 2 + model_label.width() + hidden_tag.width() + right_w;
-                    let pad_w = inner_w.saturating_sub(used_w);
-
-                    let mut line_spans = vec![
-                        prefix_span,
-                        Span::raw(model_label),
-                        Span::styled(
-                            hidden_tag.to_string(),
-                            Style::default().fg(to_ratatui_color(p.alert_amber)),
-                        ),
-                        Span::raw(" ".repeat(pad_w)),
-                    ];
-                    line_spans.extend(right_spans);
-                    lines.push(Line::from(line_spans).style(st));
-                }
+            let is_cursor = idx == sel_idx;
+            let selected = is_cursor || vis_models.contains(&idx);
+            let st = if selected {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
+            let PickerRow::Model {
+                model,
+                section,
+                pinned,
+            } = row;
+            if *section != last_section {
+                last_section = section.clone();
+                let slug = model.provider_slug();
+                let shown = provider_shown.get(slug).copied().unwrap_or(0);
+                let total = provider_totals.get(slug).copied().unwrap_or(shown);
+                let header_text = if app.picker_config_mode {
+                    format!("{slug} ({shown}/{total})")
+                } else {
+                    format!("{slug} ({shown})")
+                };
+                last_header_line = Some(display_rows.len());
+                is_first_under_header = true;
+                display_rows.push((
+                    Line::from(Span::styled(header_text, th.repo_header_style())),
+                    None,
+                ));
             }
+            if is_cursor {
+                sel_line_idx = display_rows.len();
+                scroll_top_idx = if is_first_under_header {
+                    last_header_line.unwrap_or(sel_line_idx)
+                } else {
+                    sel_line_idx
+                };
+            }
+            is_first_under_header = false;
+
+            let is_active = model.id == active_model_id
+                && (active_provider_slug.is_empty()
+                    || model
+                        .provider_slug()
+                        .eq_ignore_ascii_case(active_provider_slug));
+            let prefix_span = if is_cursor {
+                Span::styled("› ", th.active_bar_style())
+            } else if is_active {
+                Span::styled("▌ ", th.active_bar_style())
+            } else if *pinned {
+                Span::styled("● ", th.active_bar_style())
+            } else {
+                Span::raw("  ")
+            };
+
+            let is_hidden = if app.picker_config_mode {
+                app.is_model_effectively_hidden(model)
+            } else {
+                app.is_model_hidden(&model.canonical_key())
+            };
+            let hidden_tag = if is_hidden { " [hidden]" } else { "" };
+            let effort_opt = app.preview_effort_opt(model);
+
+            let right_spans: Vec<Span<'static>> = if let Some(eff) = effort_opt {
+                if is_cursor {
+                    let padded_w: usize = model
+                        .supported_efforts
+                        .iter()
+                        .enumerate()
+                        .map(|(ei, e)| {
+                            (if ei > 0 { 1 } else { 0 }) + e.pill_label(compact_pills).width() + 2
+                        })
+                        .sum();
+                    let use_padded = model.supported_efforts.len() <= 4
+                        || inner_w.saturating_sub(2 + hidden_tag.width() + padded_w + 2) >= 16;
+                    let mut spans = Vec::new();
+                    for (ei, e) in model.supported_efforts.iter().enumerate() {
+                        if ei > 0 {
+                            spans.push(Span::raw(" "));
+                        }
+                        let lbl = e.pill_label(compact_pills);
+                        let chip = if use_padded {
+                            format!(" {lbl} ")
+                        } else {
+                            lbl.to_string()
+                        };
+                        if *e == eff {
+                            spans.push(Span::styled(
+                                chip,
+                                th.active_bar_style()
+                                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                            ));
+                        } else {
+                            spans.push(Span::styled(chip, th.modal_muted_style()));
+                        }
+                    }
+                    spans
+                } else {
+                    vec![Span::styled(
+                        format!("[{}]", eff.as_str()),
+                        th.modal_muted_style(),
+                    )]
+                }
+            } else {
+                vec![Span::styled("—", th.modal_muted_style())]
+            };
+            let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+            let label_budget = inner_w.saturating_sub(2 + hidden_tag.width() + right_w + 2);
+            let model_label = truncate_chars(&clean_model_name(model), label_budget);
+            let used_w = 2 + model_label.width() + hidden_tag.width() + right_w;
+            let pad_w = inner_w.saturating_sub(used_w);
+
+            let mut line_spans = vec![
+                prefix_span,
+                Span::raw(model_label),
+                Span::styled(
+                    hidden_tag.to_string(),
+                    Style::default().fg(to_ratatui_color(p.alert_amber)),
+                ),
+                Span::raw(" ".repeat(pad_w)),
+            ];
+            line_spans.extend(right_spans);
+            let (padded, _) =
+                pad_line_full_width(Line::from(line_spans), inner_w, st, p.no_bg, true);
+            display_rows.push((padded, Some(idx)));
         }
     }
 
-    if lines.is_empty() {
+    if display_rows.is_empty() {
         let diag = if app.models.is_empty() {
             "  No models loaded from hub."
         } else if !app.picker.query.is_empty() {
@@ -2676,24 +3725,42 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
         } else {
             "  No visible entries (press c to configure)."
         };
-        lines.push(Line::from(Span::styled(diag, th.modal_muted_style())));
+        display_rows.push((Line::from(Span::styled(diag, th.modal_muted_style())), None));
     }
 
-    let visible_slice = picker_model_scroll_slice(
-        &lines,
+    let (start, end) = scroll_window_with_headers(
+        display_rows.len(),
         sel_line_idx,
         scroll_top_idx,
         chunks[3].height as usize,
     );
+    let mut visible_lines = Vec::with_capacity(end.saturating_sub(start));
+    let mut picker_hits = Vec::new();
+    for (rel_y, (ln, item_idx)) in display_rows[start..end].iter().enumerate() {
+        if let Some(i) = item_idx {
+            picker_hits.push((
+                Rect {
+                    x: chunks[3].x,
+                    y: chunks[3].y + rel_y as u16,
+                    width: chunks[3].width,
+                    height: 1,
+                },
+                *i,
+            ));
+        }
+        visible_lines.push(ln.clone());
+    }
+    app.ui_cache.borrow_mut().picker_row_hitboxes = picker_hits;
+
     frame.render_widget(
-        Paragraph::new(visible_slice.to_vec()).style(th.modal_style()),
+        Paragraph::new(visible_lines).style(th.modal_style()),
         chunks[3],
     );
 
     render_modal_divider(frame, modal, chunks[4].y, th);
 
     let footer_raw = if app.picker_config_mode {
-        "CONFIG: Tab/h/l models/providers · Space hide/show · J/K move · R reset · Enter done"
+        "CONFIG: Tab/h/l models/providers · v/^A select · Space hide/show · J/K move · / find · Enter/q"
     } else {
         "j/k nav  J/K order  h/l effort  / find  c cfg  Enter  q"
     };
@@ -2718,7 +3785,8 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
                 ),
             ]);
             frame.render_widget(
-                Paragraph::new(vec![gemini_line, claude_line, status_line]).style(th.modal_style()),
+                Paragraph::new(vec![gemini_line, claude_line, status_line])
+                    .style(th.modal_style()),
                 u_inner,
             );
         } else if u_rect.height >= 2 {
@@ -2733,8 +3801,15 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
 
 fn render_inbox_overlay(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
+    let p = &th.palette;
     let modal = centered_rect(area, 68, 66, 42, 10);
-    let inner = render_rounded_modal_frame(frame, modal, &format!("Toast Inbox ({})", app.toast_inbox.len()), th, true);
+    let inner = render_rounded_modal_frame(
+        frame,
+        modal,
+        &format!("Toast Inbox ({})", app.toast_inbox.len()),
+        th,
+        true,
+    );
     if inner.height < 2 {
         return;
     }
@@ -2742,63 +3817,98 @@ fn render_inbox_overlay(frame: &mut Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
-    let sel = app.inbox_selected_idx.min(app.toast_inbox.len().saturating_sub(1));
+    let sel = app
+        .inbox_selected_idx
+        .min(app.toast_inbox.len().saturating_sub(1));
     let (start, slice) = slice_visible_window(&app.toast_inbox, sel, chunks[0].height as usize);
+    let row_w = chunks[0].width as usize;
     let mut lines = Vec::new();
     for (off, rec) in slice.iter().enumerate() {
         let idx = start + off;
-        let st = if idx == sel { th.selected_style() } else { th.modal_style() };
+        let st = if idx == sel {
+            th.selected_style()
+        } else {
+            th.modal_style()
+        };
         let status = if rec.resolved { "✓" } else { "●" };
-        lines.push(Line::from(vec![Span::styled("▎", Style::default().fg(th.toast_color(rec.severity))), Span::raw(format!(" {status} {} — {}", strip_ansi_and_controls(&rec.title), strip_ansi_and_controls(&rec.body)))]).style(st));
+        let body_txt = trunc_to_width(
+            &format!(
+                " {status} {} — {}",
+                strip_ansi_and_controls(&rec.title),
+                strip_ansi_and_controls(&rec.body)
+            ),
+            row_w.saturating_sub(1),
+        );
+        let raw = Line::from(vec![
+            Span::styled("▎", Style::default().fg(th.toast_color(rec.severity))),
+            Span::raw(body_txt),
+        ]);
+        let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+        lines.push(padded);
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled("Inbox empty", th.modal_muted_style())));
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled("Enter run action · Esc close", th.modal_muted_style()))).style(th.modal_style()), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Enter run action · Esc close",
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[1],
+    );
 }
 
 fn render_leader_overlay(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let modal = centered_rect(area, 58, 56, 44, 12);
+    let modal = centered_rect(area, 58, 72, 46, 16);
     let pin_badge = if app.leader_pinned { " [PINNED]" } else { "" };
-    let filter_tag = app.leader_group_filter.map(|g| format!(" · group {g}")).unwrap_or_default();
-    let inner = render_rounded_modal_frame(frame, modal, &format!("Leader (Alt+Space){pin_badge}{filter_tag}"), th, true);
-    let mut lines = vec![Line::from(Span::styled("1 Sessions · 2 Panes · 3 Actions · ? Pin", th.modal_muted_style())), Line::from("")];
-    let g = app.leader_group_filter;
-    if g.is_none() || g == Some(1) {
-        lines.push(Line::from(Span::styled("[1] SESSIONS", th.repo_header_style())));
-        lines.push(Line::from(" s  Session Switcher (Alt+S)   n  New Session (Alt+N)"));
-        lines.push(Line::from(" w  Web Chats (Alt+W)          j/k Cycle (Alt+J/K)"));
+    let filter_tag = app
+        .leader_group_filter
+        .map(|g| format!(" · group {g}"))
+        .unwrap_or_default();
+    let inner = render_rounded_modal_frame(
+        frame,
+        modal,
+        &format!("KEYS · Leader (Alt+Space){pin_badge}{filter_tag}"),
+        th,
+        true,
+    );
+    if inner.height < 3 || inner.width < 8 {
+        return;
     }
-    if g.is_none() || g == Some(2) {
-        lines.push(Line::from(Span::styled("[2] PANES", th.repo_header_style())));
-        lines.push(Line::from(" h  Focus Left (Alt+H)         l  Focus Margin (Alt+L)"));
-        lines.push(Line::from(" b  Toggle /btw (Alt+B)        f  Fullscreen /btw (Alt+F)"));
-    }
-    if g.is_none() || g == Some(3) {
-        lines.push(Line::from(Span::styled("[3] ACTIONS & WEB TASK", th.repo_header_style())));
-        lines.push(Line::from(" p  Model Picker (Alt+P)       i  Toast Inbox (Alt+I)"));
-        lines.push(Line::from(" a  Allow (Alt+A)   d  Deny/Del (Alt+D)   z  Undo (Alt+Z)"));
-    }
-    if g.is_none() {
-        lines.push(Line::from(Span::styled("[4] HELP", th.repo_header_style())));
-        lines.push(Line::from(" ?  Pin/Unpin hints            K  Keymap Reference   q Quit"));
-    }
-    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Tab Filter group · 0 All · K Full map · q Quit",
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[0],
+    );
+    let mut hits = Vec::new();
+    let lines = build_leader_lines(app, app.leader_group_filter, chunks[2], true, &mut hits);
+    app.ui_cache.borrow_mut().leader_hitboxes = hits;
+    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[2]);
 }
 
 fn render_keymap_help_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
-    let modal = centered_rect(area, 64, 62, 44, 12);
+    let modal = centered_rect(area, 64, 66, 46, 13);
     let inner = render_rounded_modal_frame(frame, modal, "Keymap Reference", th, true);
     let km = &app.config.keymaps;
     let lines = vec![
         Line::from(format!("Leader:       {}", km.leader_mode)),
         Line::from(format!("Switcher:     {}", km.switch_sessions)),
+        Line::from(format!("Open folder:  {}", km.open_folder)),
         Line::from(format!("Model picker: {}", km.model_picker)),
         Line::from(format!("New session:  {}", km.new_session)),
         Line::from(format!("Web chats:    {}", km.web_chats)),
+        Line::from(format!("GW action:    {}", km.gw_action_bar)),
         Line::from(format!("Toast inbox:  {}", km.toast_inbox)),
         Line::from(format!("Focus left:   {}", km.focus_sessions_sidebar)),
         Line::from(format!("Focus right:  {}", km.focus_margin_sidebar)),
@@ -2813,107 +3923,260 @@ fn render_elicitation_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let p = &th.palette;
     let modal = centered_rect(area, 68, 62, 44, 12);
-    let title = app.pending_elicitations.first().map(|r| r.title.as_str()).unwrap_or("Elicitation");
+    let title = app
+        .pending_elicitations
+        .first()
+        .map(|r| r.title.as_str())
+        .unwrap_or("Elicitation");
     let inner = render_rounded_modal_frame(frame, modal, title, th, true);
+    let row_w = inner.width as usize;
     let mut lines = Vec::new();
     let mut active_cursor: Option<(u16, u16)> = None;
     if let Some(req) = app.pending_elicitations.first() {
-        lines.push(Line::from(Span::styled(req.message.clone(), th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            req.message.clone(),
+            th.modal_muted_style(),
+        )));
         if let Some(ref url) = req.url {
-            lines.push(Line::from(Span::styled(format!("URL: {url}"), Style::default().fg(to_ratatui_color(p.accent_primary)))));
+            lines.push(Line::from(Span::styled(
+                format!("URL: {url}"),
+                Style::default().fg(to_ratatui_color(p.accent_primary)),
+            )));
         }
         lines.push(Line::from(""));
         for (idx, field) in req.fields.iter().enumerate() {
             let active = idx == app.elic_field_idx;
-            let st = if active { th.selected_style() } else { th.modal_style() };
+            let st = if active {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
             let req_mark = if field.required { "*" } else { "" };
             let val_str = match &field.kind {
                 ElicitFieldKind::Boolean => {
-                    let b = app.elic_values.get(&field.name).and_then(|v| v.as_bool()).unwrap_or(false);
-                    if b { "[x] true".into() } else { "[ ] false".into() }
+                    let b = app
+                        .elic_values
+                        .get(&field.name)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if b {
+                        "[x] true".into()
+                    } else {
+                        "[ ] false".into()
+                    }
                 }
                 ElicitFieldKind::Enum { options, .. } => {
-                    let cur = app.elic_values.get(&field.name).and_then(|v| v.as_str()).unwrap_or_else(|| options.first().map(String::as_str).unwrap_or(""));
+                    let cur = app
+                        .elic_values
+                        .get(&field.name)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| options.first().map(String::as_str).unwrap_or(""));
                     format!("< {cur} >")
                 }
                 _ => {
                     let shown = if active && !app.elic_text_editor.is_empty() {
                         app.elic_text_editor.text().to_string()
                     } else {
-                        app.elic_values.get(&field.name).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                        app.elic_values
+                            .get(&field.name)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
                     };
                     if active {
                         let label_part = format!("{}{} ({}): ", field.label, req_mark, field.name);
                         let row_y = inner.y + lines.len() as u16;
                         let col_x = inner.x + (label_part.width() + shown.width()) as u16;
-                        active_cursor = Some((col_x.min(inner.x + inner.width.saturating_sub(1)), row_y));
+                        active_cursor =
+                            Some((col_x.min(inner.x + inner.width.saturating_sub(1)), row_y));
                     }
                     shown
                 }
             };
-            lines.push(Line::from(format!("{}{} ({}): {val_str}", field.label, req_mark, field.name)).style(st));
+            let raw = Line::from(trunc_to_width(
+                &format!("{}{} ({}): {val_str}", field.label, req_mark, field.name),
+                row_w,
+            ));
+            let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+            lines.push(padded);
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Tab/↑↓ field · Space toggle · Enter submit · Esc cancel", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "Tab/↑↓ field · Space toggle · Enter submit · Esc cancel",
+            th.modal_muted_style(),
+        )));
     } else {
-        lines.push(Line::from(Span::styled("No pending elicitation", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "No pending elicitation",
+            th.modal_muted_style(),
+        )));
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
-    if let Some((cx, cy)) = active_cursor && cy < inner.y + inner.height {
+    if let Some((cx, cy)) = active_cursor
+        && cy < inner.y + inner.height
+    {
         frame.set_cursor_position((cx, cy));
     }
 }
 
+fn render_home_dir_guard_modal(frame: &mut Frame, area: Rect, app: &App) {
+    let th = &app.theme;
+    let p = &th.palette;
+    let modal = centered_rect(area, 66, 44, 48, 11);
+    let inner = render_rounded_modal_frame(frame, modal, "Working in Home Directory (~)", th, true);
+    if inner.height < 6 || inner.width < 12 {
+        return;
+    }
+    let row_w = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for wl in wrap_words_by_width(
+        "Current session is in ~ without project rules or git context. Your unsent prompt and attachments will be preserved.",
+        row_w,
+    ) {
+        lines.push(Line::from(Span::styled(wl, th.modal_muted_style())));
+    }
+    lines.push(Line::from(""));
+
+    let choices = [
+        "[1] Pick a project folder — recommended",
+        "[2] Switch to an existing session",
+        "[3] Continue in ~ for this session",
+    ];
+    let mut hits = Vec::new();
+    for (idx, label) in choices.iter().enumerate() {
+        let is_sel = idx == app.home_guard_selected_idx;
+        let st = if is_sel {
+            th.selected_style()
+        } else {
+            th.modal_style()
+        };
+        let pfx = if is_sel {
+            Span::styled("› ", th.active_bar_style())
+        } else {
+            Span::raw("  ")
+        };
+        let raw = Line::from(vec![pfx, Span::raw(trunc_to_width(label, row_w.saturating_sub(2)))]);
+        let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+        if lines.len() < inner.height as usize {
+            hits.push((
+                Rect {
+                    x: inner.x,
+                    y: inner.y + lines.len() as u16,
+                    width: inner.width,
+                    height: 1,
+                },
+                idx,
+            ));
+        }
+        lines.push(padded);
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        trunc_to_width("j/k move · 1-3 choose · Enter confirm · Esc edit draft", row_w),
+        th.modal_muted_style(),
+    )));
+    app.ui_cache.borrow_mut().home_guard_hitboxes = hits;
+    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
+}
+
 fn render_topics_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
+    let p = &th.palette;
     let modal = centered_rect(area, 60, 56, 40, 10);
     let inner = render_rounded_modal_frame(frame, modal, "Session Topics", th, true);
     if inner.height < 2 {
         return;
     }
-    let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-    let topics = app.active_summary().map(|s| s.margin.topics.as_slice()).unwrap_or(&[]);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let row_w = chunks[0].width as usize;
+    let topics = app
+        .active_summary()
+        .map(|s| s.margin.topics.as_slice())
+        .unwrap_or(&[]);
     let mut lines = Vec::new();
     if topics.is_empty() {
-        lines.push(Line::from(Span::styled("No topics recorded", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "No topics recorded",
+            th.modal_muted_style(),
+        )));
     } else {
         let sel = app.topics_cursor_idx.min(topics.len().saturating_sub(1));
         let (start, slice) = slice_visible_window(topics, sel, chunks[0].height as usize);
         for (off, t) in slice.iter().enumerate() {
             let i = start + off;
-            let st = if i == sel { th.selected_style() } else { th.modal_style() };
-            lines.push(Line::from(format!("{} {t}", if i == sel { "▸" } else { " " })).style(st));
+            let st = if i == sel {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
+            let raw = Line::from(trunc_to_width(
+                &format!("{} {}", if i == sel { "▸" } else { " " }, strip_ansi_and_controls(t)),
+                row_w,
+            ));
+            let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+            lines.push(padded);
         }
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled("Esc close", th.modal_muted_style()))).style(th.modal_style()), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("Esc close", th.modal_muted_style())))
+            .style(th.modal_style()),
+        chunks[1],
+    );
 }
 
 fn render_used_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
+    let p = &th.palette;
     let modal = centered_rect(area, 64, 60, 42, 10);
     let (cat, _cnt, _ag, _new) = app.canonical_used_row_summary(app.used_cursor_idx);
     let inner = render_rounded_modal_frame(frame, modal, &format!("Used · {cat}"), th, true);
     if inner.height < 2 {
         return;
     }
-    let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let row_w = chunks[0].width as usize;
     let items = app.active_used_items();
     let mut lines = Vec::new();
     if items.is_empty() {
-        lines.push(Line::from(Span::styled("No recorded items", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "No recorded items",
+            th.modal_muted_style(),
+        )));
     } else {
         let sel = app.used_item_cursor_idx.min(items.len().saturating_sub(1));
         let (start, slice) = slice_visible_window(&items, sel, chunks[0].height as usize);
         for (off, (name, path)) in slice.iter().enumerate() {
             let i = start + off;
-            let st = if i == sel { th.selected_style() } else { th.modal_style() };
+            let st = if i == sel {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
             let mark = if i == sel { "▸" } else { " " };
-            lines.push(Line::from(format!("{mark} {name}  ({path})")).style(st));
+            let raw = Line::from(trunc_to_width(
+                &format!("{mark} {name}  ({path})"),
+                row_w,
+            ));
+            let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+            lines.push(padded);
         }
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled("@ insert path · y copy path · Esc close", th.modal_muted_style()))).style(th.modal_style()), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "@ insert path · y copy path · Esc close",
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[1],
+    );
 }
 
 fn render_confirm_delete_modal(frame: &mut Frame, area: Rect, app: &App) {
@@ -2935,7 +4198,10 @@ fn render_confirm_delete_modal(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(""),
         Line::from(prompt),
         Line::from(""),
-        Line::from(Span::styled("[y] Delete   [n/Esc] Cancel", th.modal_muted_style())),
+        Line::from(Span::styled(
+            "[y] Delete   [n/Esc] Cancel",
+            th.modal_muted_style(),
+        )),
     ];
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
 }
@@ -2944,13 +4210,21 @@ fn render_rename_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let modal = centered_rect(area, 52, 26, 36, 6);
     let inner = render_rounded_modal_frame(frame, modal, "Rename Session", th, true);
-    let (ed_lines, _, ed_cur_col) = app.rename_editor.wrapped_lines((inner.width as usize).saturating_sub(2).max(4), 1);
+    let (ed_lines, _, ed_cur_col) = app
+        .rename_editor
+        .wrapped_lines((inner.width as usize).saturating_sub(2).max(4), 1);
     let shown = ed_lines.first().cloned().unwrap_or_default();
     let lines = vec![
         Line::from(""),
-        Line::from(vec![Span::styled("› ", th.active_bar_style()), Span::raw(shown)]),
+        Line::from(vec![
+            Span::styled("› ", th.active_bar_style()),
+            Span::raw(shown),
+        ]),
         Line::from(""),
-        Line::from(Span::styled("Enter save · Esc cancel", th.modal_muted_style())),
+        Line::from(Span::styled(
+            "Enter save · Esc cancel",
+            th.modal_muted_style(),
+        )),
     ];
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
     if inner.height >= 2 && inner.width > 3 {
@@ -2967,9 +4241,15 @@ fn render_attachment_preview_modal(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(att) = app.queued_attachments.get(app.preview_attachment_idx) {
         lines.push(Line::from(format!("File: {}", att.filename)));
         lines.push(Line::from(format!("MIME: {}", att.mime_type)));
-        lines.push(Line::from(format!("Size: {} b64 bytes", att.base64_data.len())));
+        lines.push(Line::from(format!(
+            "Size: {} b64 bytes",
+            att.base64_data.len()
+        )));
     } else {
-        lines.push(Line::from(Span::styled("No attachment selected", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "No attachment selected",
+            th.modal_muted_style(),
+        )));
     }
     lines.push(Line::from(Span::styled("Esc close", th.modal_muted_style())));
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
@@ -2977,24 +4257,56 @@ fn render_attachment_preview_modal(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_saved_acp_sessions_modal(frame: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
+    let p = &th.palette;
     let modal = centered_rect(area, 68, 56, 44, 10);
     let inner = render_rounded_modal_frame(frame, modal, "Saved ACP Sessions", th, true);
     if inner.height < 2 {
         return;
     }
-    let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let row_w = chunks[0].width as usize;
     let mut lines = Vec::new();
     if app.saved_acp_sessions.is_empty() {
-        lines.push(Line::from(Span::styled("No saved ACP sessions", th.modal_muted_style())));
+        lines.push(Line::from(Span::styled(
+            "No saved ACP sessions",
+            th.modal_muted_style(),
+        )));
     } else {
-        let sel = app.saved_sessions_cursor_idx.min(app.saved_acp_sessions.len().saturating_sub(1));
-        let (start, slice) = slice_visible_window(&app.saved_acp_sessions, sel, chunks[0].height as usize);
+        let sel = app
+            .saved_sessions_cursor_idx
+            .min(app.saved_acp_sessions.len().saturating_sub(1));
+        let (start, slice) =
+            slice_visible_window(&app.saved_acp_sessions, sel, chunks[0].height as usize);
         for (off, entry) in slice.iter().enumerate() {
             let i = start + off;
-            let st = if i == sel { th.selected_style() } else { th.modal_style() };
-            lines.push(Line::from(format!("{} {} ({})", if i == sel { "▸" } else { " " }, entry.title, entry.cwd)).style(st));
+            let st = if i == sel {
+                th.selected_style()
+            } else {
+                th.modal_style()
+            };
+            let raw = Line::from(trunc_to_width(
+                &format!(
+                    "{} {} ({})",
+                    if i == sel { "▸" } else { " " },
+                    strip_ansi_and_controls(&entry.title),
+                    strip_ansi_and_controls(&entry.cwd)
+                ),
+                row_w,
+            ));
+            let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+            lines.push(padded);
         }
     }
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled("Enter load · Esc close", th.modal_muted_style()))).style(th.modal_style()), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Enter load · Esc close",
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[1],
+    );
 }

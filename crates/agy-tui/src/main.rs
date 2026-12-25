@@ -2,7 +2,10 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::path::PathBuf;
+
 use agy_core::config::resolve_hub_paths;
+use agy_core::folders::{LaunchCwdAction, resolve_launch_cwd};
 use agy_core::dms_theme::live_theme_fingerprint;
 use agy_core::types::{
     CreateSessionRequest, DialogReplyRequest, HubEnvelope, RenameSessionRequest,
@@ -91,13 +94,17 @@ async fn execute_hub_command(
             }
         }
         HubCommand::CreateSession(req) => match client.create_session(&req).await {
-            Ok(summary) => {
-                if let Err(err) = client.activate_session(&summary.id).await {
+            Ok(summary) => match client.activate_session(&summary.id).await {
+                Ok(_) => fetch_and_apply_detail(client, app, &summary.id).await,
+                Err(err) => {
+                    app.restore_pending_folder_draft_on_error();
                     set_error(app, err);
                 }
-                fetch_and_apply_detail(client, app, &summary.id).await;
+            },
+            Err(err) => {
+                app.restore_pending_folder_draft_on_error();
+                set_error(app, err);
             }
-            Err(err) => set_error(app, err),
         },
         HubCommand::ArchiveSession(id) => {
             if let Err(err) = client.archive_session(&id).await {
@@ -224,35 +231,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "/tmp".to_string());
-    let mut app = App::new(cwd.clone());
+    let home_dir = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let mut app = App::with_home_dir(cwd.clone(), home_dir.clone());
 
     let boot = client.bootstrap().await.map_err(io::Error::other)?;
     let sse_cursor: Arc<Mutex<Option<(u64, u64)>>> =
         Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
     app.apply_bootstrap(boot);
 
-    if app.sessions.iter().all(|s| s.archived) {
-        match client
-            .create_session(&CreateSessionRequest {
-                cwd,
-                title: None,
-                auto_worktree_slug: None,
-                parent_id: None,
-                model_id: None,
-            })
-            .await
-        {
-            Ok(created) => {
-                if let Err(err) = client.activate_session(&created.id).await {
-                    set_error(&mut app, err);
-                }
-                if !app.sessions.iter().any(|s| s.id == created.id) {
-                    app.sessions.push(created.clone());
-                    app.sessions.sort_by_key(|s| s.slot_number);
-                }
-                app.active_session_id = Some(created.id);
+    match resolve_launch_cwd(
+        &cwd,
+        home_dir.as_deref(),
+        app.active_session_id.as_deref(),
+        &app.sessions,
+    ) {
+        LaunchCwdAction::KeepBootstrap => {}
+        LaunchCwdAction::ActivateExisting(id) => {
+            if let Err(err) = client.activate_session(&id).await {
+                set_error(&mut app, err);
+            } else {
+                app.switch_session_draft(Some(&id));
             }
-            Err(err) => set_error(&mut app, err),
+        }
+        LaunchCwdAction::CreateIn {
+            cwd: target_cwd,
+            archive_idle_home_id,
+        } => {
+            match client
+                .create_session(&CreateSessionRequest {
+                    cwd: target_cwd,
+                    title: None,
+                    auto_worktree_slug: None,
+                    parent_id: None,
+                    model_id: None,
+                })
+                .await
+            {
+                Ok(created) => {
+                    if let Err(err) = client.activate_session(&created.id).await {
+                        set_error(&mut app, err);
+                    }
+                    if !app.sessions.iter().any(|s| s.id == created.id) {
+                        app.sessions.push(created.clone());
+                        app.sessions.sort_by_key(|s| s.slot_number);
+                    }
+                    app.active_session_id = Some(created.id);
+                    if let Some(idle_id) = archive_idle_home_id {
+                        let _ = client.archive_session(&idle_id).await;
+                    }
+                }
+                Err(err) => set_error(&mut app, err),
+            }
         }
     }
 
@@ -354,7 +385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.handle_paste(&raw);
                     }
                     Event::Mouse(mouse) => {
-                        let cmds = app.handle_mouse(mouse);
+                        let cmds = app.handle_mouse_at(mouse, now_ms());
                         for cmd in cmds {
                             if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
                                 return Ok(());

@@ -141,8 +141,36 @@ pub struct PiKeymapsConfig {
     pub toast_undo: String,
     pub web_chats: String,
     pub model_lock: String,
+    #[serde(
+        default = "default_open_folder",
+        skip_serializing_if = "is_default_open_folder"
+    )]
+    pub open_folder: String,
+    #[serde(
+        default = "default_gw_action_bar",
+        skip_serializing_if = "is_default_gw_action_bar"
+    )]
+    pub gw_action_bar: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_open_folder() -> String {
+    "alt+o".to_string()
+}
+
+fn is_default_open_folder(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("alt+o")
+}
+
+fn default_gw_action_bar() -> String {
+    "alt+g".to_string()
+}
+
+fn is_default_gw_action_bar(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("alt+g")
 }
 
 impl Default for PiKeymapsConfig {
@@ -170,7 +198,9 @@ impl Default for PiKeymapsConfig {
             toast_deny: "alt+d".to_string(),
             toast_undo: "alt+z".to_string(),
             web_chats: "alt+w".to_string(),
-            model_lock: "alt+k".to_string(),
+            model_lock: "alt+shift+k".to_string(),
+            open_folder: default_open_folder(),
+            gw_action_bar: default_gw_action_bar(),
             extra: BTreeMap::new(),
         }
     }
@@ -240,6 +270,18 @@ impl PiAgyConfig {
                 Some(deduped)
             };
         }
+        let open_folder = self.keymaps.open_folder.trim();
+        self.keymaps.open_folder = if open_folder.is_empty() {
+            default_open_folder()
+        } else {
+            open_folder.to_string()
+        };
+        let gw_action_bar = self.keymaps.gw_action_bar.trim();
+        self.keymaps.gw_action_bar = if gw_action_bar.is_empty() {
+            default_gw_action_bar()
+        } else {
+            gw_action_bar.to_string()
+        };
     }
 
     pub fn normalized(mut self) -> Self {
@@ -1013,5 +1055,58 @@ mod tests {
         assert!(load_pi_agy_config_strict(&cfg_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rf2_open_folder_and_gw_keymaps_skip_default_on_save() {
+        let cfg = PiAgyConfig::default();
+        assert_eq!(cfg.keymaps.open_folder, "alt+o");
+        assert_eq!(cfg.keymaps.gw_action_bar, "alt+g");
+        assert_eq!(cfg.keymaps.model_lock, "alt+shift+k");
+        assert_eq!(
+            KeyChord::parse(&cfg.keymaps.model_lock),
+            Some(KeyChord {
+                alt: true,
+                ctrl: false,
+                shift: true,
+                key: ChordKey::Char('k'),
+            })
+        );
+
+        let default_json: serde_json::Value =
+            serde_json::to_value(&cfg).expect("serialize default PiAgyConfig");
+        assert!(default_json["keymaps"].get("openFolder").is_none());
+        assert!(default_json["keymaps"].get("gwActionBar").is_none());
+
+        let custom: PiAgyConfig = serde_json::from_str(
+            r#"{
+                "keymaps": {
+                    "openFolder": "ctrl+o",
+                    "gwActionBar": "ctrl+g"
+                }
+            }"#,
+        )
+        .expect("deserialize custom keymaps");
+        let custom_json: serde_json::Value =
+            serde_json::to_value(&custom).expect("serialize custom PiAgyConfig");
+        assert_eq!(custom_json["keymaps"]["openFolder"], "ctrl+o");
+        assert_eq!(custom_json["keymaps"]["gwActionBar"], "ctrl+g");
+        let reloaded: PiAgyConfig =
+            serde_json::from_value(custom_json).expect("reload custom PiAgyConfig");
+        assert_eq!(reloaded.keymaps.open_folder, "ctrl+o");
+        assert_eq!(reloaded.keymaps.gw_action_bar, "ctrl+g");
+
+        let mut blank: PiAgyConfig = serde_json::from_str(
+            r#"{
+                "keymaps": {
+                    "openFolder": "   ",
+                    "gwActionBar": "\t"
+                }
+            }"#,
+        )
+        .expect("deserialize blank keymaps");
+        blank.normalize();
+        assert_eq!(blank.keymaps.open_folder, "alt+o");
+        assert_eq!(blank.keymaps.gw_action_bar, "alt+g");
     }
 }
