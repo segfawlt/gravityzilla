@@ -27,7 +27,7 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 23] = [
     SlashCommandSpec { name: "boost", usage: "/boost <task>", summary: "Launch Boost orchestrator prompt" },
     SlashCommandSpec { name: "teamwork", usage: "/teamwork <task>", summary: "Launch teamwork orchestrator prompt" },
     SlashCommandSpec { name: "details", usage: "/details [expand|collapse|toggle]", summary: "Expand, collapse, or toggle tool details" },
-    SlashCommandSpec { name: "attach", usage: "/attach [path | send [caption] | clear | remove [index]]", summary: "Queue, inspect, remove, or send attachments" },
+    SlashCommandSpec { name: "attach", usage: "/attach [path | clipboard | send [caption] | clear | remove [index]]", summary: "Queue, inspect, remove, or send attachments" },
     SlashCommandSpec { name: "attachments", usage: "/attachments", summary: "List queued attachments" },
     SlashCommandSpec { name: "clip", usage: "/clip [last|code|<n>]", summary: "Copy last reply or fenced code block" },
     SlashCommandSpec { name: "view", usage: "/view [n]", summary: "Preview latest or indexed attachment" },
@@ -114,6 +114,7 @@ pub enum DetailsCmdAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachCmd {
     List,
+    Clipboard,
     QueuePath(String),
     Send { caption: Option<String> },
     Clear,
@@ -621,6 +622,7 @@ fn parse_attach(rest: &str) -> Result<SlashCommand, String> {
     };
     let cmd = match head.to_ascii_lowercase().as_str() {
         "clear" => AttachCmd::Clear,
+        "clipboard" | "paste" if tail.is_empty() => AttachCmd::Clipboard,
         "remove" => {
             let idx = if tail.is_empty() {
                 None

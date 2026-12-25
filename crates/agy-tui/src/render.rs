@@ -1033,7 +1033,11 @@ fn render_center_chat(
         let badge = phase_badge(th, s, now_ms);
         let badge_w = badge.content.width();
         let slot_prefix = format!("#{} ", s.slot_number);
-        let tail = format!("{lock_tag} ({}){queue_tag}", s.effective_effort.as_str());
+        let tail = if app.session_supports_reasoning(s) {
+            format!("{lock_tag} ({}){queue_tag}", s.effective_effort.as_str())
+        } else {
+            format!("{lock_tag}{queue_tag}")
+        };
         let rem_for_var =
             total_w.saturating_sub(slot_prefix.width() + 1 + badge_w + tail.width());
         let max_title = ((rem_for_var * 2) / 5).max(rem_for_var.min(8));
@@ -1671,13 +1675,17 @@ fn render_footer_bar(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             l1.push_str(&format!("[{b}] "));
         }
         l1.push_str("? for shortcuts");
-        let r1_full = format!(
-            "{} · {} · {}{}{q}",
-            s.mode.as_str(),
-            model_clean,
-            s.effective_effort.as_str(),
-            lock
-        );
+        let r1_full = if app.session_supports_reasoning(s) {
+            format!(
+                "{} · {} · {}{}{q}",
+                s.mode.as_str(),
+                model_clean,
+                s.effective_effort.as_str(),
+                lock
+            )
+        } else {
+            format!("{} · {}{lock}{q}", s.mode.as_str(), model_clean)
+        };
         let r1 = trunc_to_width(&r1_full, w.saturating_sub(l1.width() + 1));
         let used_k = s.context_tokens / 1000;
         let max_k = app.config.auto_compact.threshold_tokens / 1000;

@@ -37,13 +37,15 @@ use crate::gemini_web::{
     GeminiWebEngine, GwChatBinding, GwEvent, fallback_tasks_models,
     fetch_web_chat_messages, list_web_chats, load_chat_bindings, save_chat_bindings_0600,
 };
-use agy_core::picker_state::{SwitchDecision, evaluate_model_switch, group_models_by_provider};
+use agy_core::picker_state::{
+    SwitchDecision, evaluate_model_switch, group_models_by_provider,
+    is_non_reasoning_orchestrator_id, sanitize_antigravity_models,
+};
 use agy_core::quota::{parse_agy_usage_json, primary_remaining_pct};
 use agy_core::security::{validate_worktree_slug, verify_tailscale_http_auth};
-use agy_core::switcher_state::should_auto_reap_on_switch_away;
 use agy_core::toast_state::{ToastEngine, ToastSideEffect};
 use agy_core::types::{
-    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
+    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, AttachmentPayload, BootstrapResponse, BtwActionRequest,
     BtwActionResponse, BtwTab, CasOutcome, ChatMessage, CreateSessionRequest, DialogReplyRequest,
     EffortLevel, ElicitationReplyAction, ElicitationReplyRequest, GitSummary,
     HubEnvelope, HubPayload, MarginSummary, MessageRole, ModelEntry, OpenWebChatRequest,
@@ -72,7 +74,27 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_TAILSCALE_CACHE_SECS: u64 = 60;
 pub const SSE_KEEPALIVE_SECS: u64 = 15;
 
-pub fn now_ms() -> u64 {
+pub fn format_prompt_display_text(text: &str, attachments: &[AttachmentPayload]) -> (String, String) {
+    let att_label = if attachments.is_empty() {
+        String::new()
+    } else {
+        attachments
+            .iter()
+            .map(|a| format!("[attached: {}]", a.filename))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let display = if att_label.is_empty() {
+        text.to_string()
+    } else if text.trim().is_empty() {
+        att_label.clone()
+    } else {
+        format!("{att_label}\n{text}")
+    };
+    (att_label, display)
+}
+
+fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -183,7 +205,8 @@ fn load_state_catalog(path: &Path) -> Vec<ModelEntry> {
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<ModelEntry>>(&raw).ok())
         .map(|ms| {
-            ms.into_iter()
+            let filtered = ms
+                .into_iter()
                 .filter(|m| m.provider == ProviderKind::AntigravityAcp)
                 .map(|mut m| {
                     if m.provider_slug.is_none() {
@@ -194,7 +217,8 @@ fn load_state_catalog(path: &Path) -> Vec<ModelEntry> {
                     }
                     m
                 })
-                .collect()
+                .collect();
+            sanitize_antigravity_models(filtered)
         })
         .unwrap_or_default()
 }
@@ -1085,14 +1109,18 @@ impl AppContext {
             let Some(job) = rec.queued_prompts.pop_front() else {
                 return;
             };
-            rec.detail.summary.queued_prompts =
-                rec.queued_prompts.iter().map(|j| j.text.clone()).collect();
+            rec.detail.summary.queued_prompts = rec
+                .queued_prompts
+                .iter()
+                .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                .collect();
             let now = now_ms();
             let user_msg_id = format!("u-{}-{now}", rec.detail.messages.len() + 1);
+            let (_, display_text) = format_prompt_display_text(&job.text, &job.attachments);
             let user_msg = ChatMessage {
                 id: user_msg_id,
                 role: MessageRole::User,
-                text: job.text.clone(),
+                text: display_text.clone(),
                 thought: None,
                 created_at_ms: now,
                 tool_calls: Vec::new(),
@@ -1103,7 +1131,7 @@ impl AppContext {
             rec.detail.summary.phase = SessionPhase::Working;
             rec.detail.summary.started_work_at_ms = Some(now);
             rec.detail.summary.updated_at_ms = now;
-            rec.detail.summary.last_message_preview = Some(job.text.clone());
+            rec.detail.summary.last_message_preview = Some(display_text);
             let summary = rec.detail.summary.clone();
             let init = AcpSessionInit {
                 session_id: sid.clone(),
@@ -1728,23 +1756,6 @@ async fn activate_session(
         )
             .into_response();
     }
-    if let Some(prev_id) = st.active_session_id.clone()
-        && prev_id != id
-    {
-        let reap = st
-            .sessions
-            .get(&prev_id)
-            .map(|r| {
-                !r.detail.summary.archived && should_auto_reap_on_switch_away(&r.detail.summary)
-            })
-            .unwrap_or(false);
-        if reap {
-            st.sessions.remove(&prev_id);
-            st.emit(HubPayload::SessionRemoved {
-                session_id: prev_id,
-            });
-        }
-    }
     st.active_session_id = Some(id.clone());
     st.sync_archived_config(&id, false);
     let summary = {
@@ -1952,8 +1963,11 @@ async fn send_prompt(
                 attachments: req.attachments,
                 is_compact: false,
             });
-            rec.detail.summary.queued_prompts =
-                rec.queued_prompts.iter().map(|j| j.text.clone()).collect();
+            rec.detail.summary.queued_prompts = rec
+                .queued_prompts
+                .iter()
+                .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                .collect();
             let depth = rec.queued_prompts.len();
             let summary = rec.detail.summary.clone();
             st.emit(HubPayload::SessionUpsert {
@@ -1997,17 +2011,23 @@ async fn send_prompt(
             (role.to_string(), m.text.clone())
         })
         .collect();
+    let (att_label, display_text) = format_prompt_display_text(&req.text, &req.attachments);
     let user_msg = ChatMessage {
         id: msg_id,
         role: MessageRole::User,
-        text: req.text.clone(),
+        text: display_text.clone(),
         thought: None,
         created_at_ms: now,
         tool_calls: Vec::new(),
         is_recovered: false,
     };
     if !rec.detail.summary.touched {
-        rec.detail.summary.title = req.text.chars().take(48).collect();
+        let title_src = if req.text.trim().is_empty() && !att_label.is_empty() {
+            att_label.as_str()
+        } else {
+            req.text.as_str()
+        };
+        rec.detail.summary.title = title_src.chars().take(48).collect();
     }
     rec.detail.messages.push(user_msg.clone());
     rec.detail.summary.message_count += 1;
@@ -2015,7 +2035,7 @@ async fn send_prompt(
     rec.detail.summary.phase = SessionPhase::Working;
     rec.detail.summary.started_work_at_ms = Some(now);
     rec.detail.summary.updated_at_ms = now;
-    rec.detail.summary.last_message_preview = Some(req.text.clone());
+    rec.detail.summary.last_message_preview = Some(display_text);
 
     let session_id = id.clone();
     let prompt_text = req.text;
@@ -2347,6 +2367,7 @@ async fn handle_acp_send_prompt_error(
 
 fn apply_promoted_switch(st: &mut HubState, session_id: &str, q: agy_core::types::QueuedModelSwitch, now: u64) {
     let model = st.resolve_model(&q.model_id);
+    let has_reasoning = !is_non_reasoning_orchestrator_id(&model.id) && model.has_reasoning();
     if let Some(rec) = st.sessions.get_mut(session_id) {
         rec.detail.summary.model_id = model.id.clone();
         rec.detail.summary.model_name = model.name.clone();
@@ -2355,6 +2376,11 @@ fn apply_promoted_switch(st: &mut HubState, session_id: &str, q: agy_core::types
         rec.detail.summary.desired_effort = q.desired_effort;
         rec.detail.summary.effective_effort = q.effective_effort;
     }
+    let body = if has_reasoning {
+        format!("Queued model applied (effort: {})", q.effective_effort.as_str())
+    } else {
+        "Queued model applied".to_string()
+    };
     let tid = st.alloc_id("tst");
     st.emit_toast(ToastRecord {
         id: tid,
@@ -2362,7 +2388,7 @@ fn apply_promoted_switch(st: &mut HubState, session_id: &str, q: agy_core::types
         session_id: Some(session_id.to_string()),
         severity: ToastSeverity::Info,
         title: format!("Switched to {}", model.name),
-        body: format!("Queued model applied (effort: {})", q.effective_effort.as_str()),
+        body,
         progress_pct: None,
         repeat_count: 1,
         actions: Vec::new(),
@@ -2676,7 +2702,14 @@ async fn update_model(
             SwitchDecision::QueuedNextTurn(mut queued) => {
                 queued.model_id = target_model.canonical_key();
                 let rec = st.sessions.get_mut(&id).unwrap();
-                rec.detail.summary.desired_effort = desired_effort;
+                if target_model.has_reasoning()
+                    && !is_non_reasoning_orchestrator_id(&target_model.id)
+                {
+                    rec.detail.summary.desired_effort = desired_effort;
+                } else {
+                    queued.desired_effort = rec.detail.summary.desired_effort;
+                    queued.effective_effort = rec.detail.summary.effective_effort;
+                }
                 rec.detail.summary.queued_switch = Some(queued);
             }
             SwitchDecision::AppliedImmediate {
@@ -2698,13 +2731,17 @@ async fn update_model(
                     });
                 }
                 let target_provider_slug = target_model.provider_slug().to_string();
+                let target_has_reasoning =
+                    target_model.has_reasoning() && !is_non_reasoning_orchestrator_id(&model_id);
                 let rec = st.sessions.get_mut(&id).unwrap();
                 rec.detail.summary.model_id = model_id;
                 rec.detail.summary.model_name = target_model.name;
                 rec.detail.summary.provider = target_model.provider;
                 rec.detail.summary.provider_slug = Some(target_provider_slug);
-                rec.detail.summary.desired_effort = desired_effort;
-                rec.detail.summary.effective_effort = effective_effort;
+                if target_has_reasoning {
+                    rec.detail.summary.desired_effort = desired_effort;
+                    rec.detail.summary.effective_effort = effective_effort;
+                }
                 rec.detail.summary.queued_switch = None;
             }
         }
@@ -2720,6 +2757,15 @@ async fn update_model(
     }
 
     let summary = st.sessions[&id].detail.summary.clone();
+    let model_has_reasoning = !is_non_reasoning_orchestrator_id(&summary.model_id)
+        && st
+            .find_model(&format!(
+                "{}/{}",
+                summary.effective_provider_slug(),
+                summary.model_id
+            ))
+            .or_else(|| st.find_model(&summary.model_id))
+            .is_some_and(|m| m.has_reasoning());
     st.persist_sessions();
     st.emit(HubPayload::SessionUpsert {
         session: summary.clone(),
@@ -2735,9 +2781,11 @@ async fn update_model(
         tokio::spawn(async move {
             if push_model_and_effort {
                 let _ = mgr.set_config_option(&sid_cfg, "model", &mid).await;
-                let _ = mgr
-                    .set_config_option(&sid_cfg, "thought_level", eff.as_str())
-                    .await;
+                if model_has_reasoning {
+                    let _ = mgr
+                        .set_config_option(&sid_cfg, "thought_level", eff.as_str())
+                        .await;
+                }
             }
             if let Some(mode) = req_mode {
                 let _ = mgr
@@ -4651,7 +4699,7 @@ mod tests {
     #[tokio::test]
     async fn model_force_interrupt_cas_queued_promotion_and_auto_reap() {
         let paths = temp_paths("model");
-        let ctx = AppContext::new(
+        let mut ctx = AppContext::new(
             &paths,
             Arc::new(MockTailscale {
                 login: Some("owner@example.com".into()),
@@ -4660,6 +4708,7 @@ mod tests {
             false,
         )
         .unwrap();
+        ctx.acp_bin_override = Some(PathBuf::new());
         let addr = spawn_tcp(ctx.clone()).await;
         let hdrs = [("Tailscale-User-Login", "owner@example.com")];
 
@@ -4671,7 +4720,18 @@ mod tests {
         let (act_code, _) =
             raw_http_post(addr, &format!("/v1/sessions/{}/activate", s2.id), "{}", &hdrs).await;
         assert_eq!(act_code, 200);
-        assert!(!ctx.state.lock().await.sessions.contains_key(&empty_s1.id));
+        assert!(ctx.state.lock().await.sessions.contains_key(&empty_s1.id));
+
+        let (arch_code, _) =
+            raw_http_post(addr, &format!("/v1/sessions/{}/archive", empty_s1.id), "{}", &hdrs)
+                .await;
+        assert_eq!(arch_code, 200);
+        assert!(
+            ctx.state.lock().await.sessions[&empty_s1.id]
+                .detail
+                .summary
+                .archived
+        );
 
         let (p_code, p_body) = raw_http_post(
             addr,
@@ -4742,6 +4802,24 @@ mod tests {
         let f_sess: SessionSummary = serde_json::from_str(&f_body).unwrap();
         assert_eq!(f_sess.phase, SessionPhase::Aborted);
         assert_eq!(f_sess.model_id, "gemini-pro-orchestrator-neon");
+
+        // Image-only prompt with empty text labels both title and user message.
+        let (_, b3) = raw_http_post(addr, "/v1/sessions", r#"{"cwd":"/tmp"}"#, &hdrs).await;
+        let s3: SessionSummary = serde_json::from_str(&b3).unwrap();
+        let (img_code, _) = raw_http_post(
+            addr,
+            &format!("/v1/sessions/{}/prompt", s3.id),
+            r#"{"text":"","attachments":[{"filename":"shot.png","mime_type":"image/png","base64_data":"iVBORw0KGgo="}]}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(img_code, 202);
+        {
+            let st = ctx.state.lock().await;
+            let rec = &st.sessions[&s3.id];
+            assert_eq!(rec.detail.summary.title, "[attached: shot.png]");
+            assert_eq!(rec.detail.messages[0].text, "[attached: shot.png]");
+        }
     }
 
     #[tokio::test]

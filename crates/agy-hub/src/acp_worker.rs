@@ -4,7 +4,10 @@ use agy_core::{
         resolve_agy_agent_command,
     },
     pi_config::AutoCompactConfig,
-    picker_state::clean_antigravity_model_name,
+    picker_state::{
+        clean_antigravity_model_name, is_non_reasoning_orchestrator_id,
+        sanitize_antigravity_models, split_antigravity_effort_variant,
+    },
     security::{read_regular_file_nofollow, write_regular_file_nofollow},
     types::*,
 };
@@ -451,7 +454,10 @@ impl AcpWorkerManager {
         });
         loop {
             *h.shared.active_msg_id.lock().unwrap() = Some(job.message_id.clone());
-            let mut prompt = vec![json!({"type": "text", "text": job.text})];
+            let mut prompt = Vec::with_capacity(job.attachments.len() + 1);
+            if !job.text.is_empty() || job.attachments.is_empty() {
+                prompt.push(json!({"type": "text", "text": job.text}));
+            }
             for a in &job.attachments {
                 prompt.push(if a.mime_type.starts_with("image/") {
                     json!({"type": "image", "mimeType": a.mime_type, "data": a.base64_data})
@@ -900,6 +906,10 @@ async fn spawn_and_handshake(
     };
     *sh.acp_session_id.lock().unwrap() = Some(acp_sid.clone());
     let models = parse_models(&sv);
+    let target_model_efforts: Option<Vec<EffortLevel>> = models
+        .iter()
+        .find(|m| m.id == init.model_id)
+        .map(|m| m.supported_efforts.clone());
     if !models.is_empty() {
         sh.emit(E::CatalogDiscovered { models });
     }
@@ -908,20 +918,53 @@ async fn spawn_and_handshake(
         acp_session_id: acp_sid.clone(),
         reloaded,
     });
-    if sv.get("configOptions").is_some() {
-        for (k, v) in [
-            ("model", init.model_id.as_str()),
-            ("thought_level", init.effort.as_str()),
-            ("mode", init.mode.as_str()),
-        ] {
-            if !v.is_empty() {
+    if let Some(config_options) = sv.get("configOptions").and_then(Value::as_array) {
+        if !init.model_id.is_empty() {
+            let _ = sh
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId": acp_sid, "configId": "model", "value": init.model_id}),
+                )
+                .await;
+        }
+        let target_allows_effort = match target_model_efforts.as_deref() {
+            Some(effs) => effs.contains(&init.effort),
+            None => find_config_option(config_options, "model")
+                .is_some_and(|o| s(o, "currentValue") == init.model_id),
+        };
+        if !is_non_reasoning_orchestrator_id(&init.model_id)
+            && target_allows_effort
+            && let Some(thought_opt) = find_config_option(config_options, "thought_level")
+        {
+            let eff = init.effort.as_str();
+            let choices = flatten_config_choices(arr(thought_opt, "options"));
+            let allowed = choices.is_empty()
+                || choices.iter().any(|item| {
+                    item.get("value")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(eff)
+                });
+            if !eff.is_empty() && allowed {
+                let cfg_id = {
+                    let id = s(thought_opt, "id");
+                    if id.is_empty() { "thought_level" } else { id }
+                };
                 let _ = sh
                     .call(
                         "session/set_config_option",
-                        json!({"sessionId": acp_sid, "configId": k, "value": v}),
+                        json!({"sessionId": acp_sid, "configId": cfg_id, "value": eff}),
                     )
                     .await;
             }
+        }
+        if !init.mode.as_str().is_empty() {
+            let _ = sh
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId": acp_sid, "configId": "mode", "value": init.mode.as_str()}),
+                )
+                .await;
         }
     }
     Ok(AcpWorkerHandle { shared: sh })
@@ -1076,12 +1119,22 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
         "config_option_update" => {
             let (mut model_id, mut effort, mut mode) = (None, None, None);
             for o in arr(u, "configOptions") {
-                match s(o, "id") {
+                let key = {
+                    let cat = s(o, "category");
+                    if cat.is_empty() { s(o, "id") } else { cat }
+                };
+                match key {
                     "model" => model_id = Some(s(o, "currentValue").into()),
-                    "thought_level" => effort = parse_effort(s(o, "currentValue")),
+                    "thought_level" | "effort" => effort = parse_effort(s(o, "currentValue")),
                     "mode" => mode = parse_mode(s(o, "currentValue")),
                     _ => {}
                 }
+            }
+            if model_id
+                .as_deref()
+                .is_some_and(is_non_reasoning_orchestrator_id)
+            {
+                effort = None;
             }
             E::ConfigSynced {
                 session_id: sid,
@@ -1605,15 +1658,34 @@ fn parse_effort_array(items: &[Value]) -> Vec<EffortLevel> {
     out
 }
 
-fn levels_by_model_from_variants(variants: &[String]) -> std::collections::BTreeMap<String, Vec<EffortLevel>> {
+fn flatten_config_choices(items: &[Value]) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            out.extend(nested.iter());
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn find_config_option<'a>(config_options: &'a [Value], category: &str) -> Option<&'a Value> {
+    config_options.iter().find(|o| {
+        let cat = s(o, "category");
+        let id = s(o, "id");
+        cat == category || id == category || (category == "thought_level" && id == "effort")
+    })
+}
+
+fn levels_by_model_from_variants(
+    variants: &[String],
+) -> std::collections::BTreeMap<String, Vec<EffortLevel>> {
     let mut grouped: std::collections::BTreeMap<String, Vec<EffortLevel>> =
         std::collections::BTreeMap::new();
     for variant in variants {
-        if let Some(cut) = variant.rfind('-')
-            && let Some(level) = parse_effort(&variant[cut + 1..])
-        {
-            let base = variant[..cut].to_string();
-            let list = grouped.entry(base).or_default();
+        if let Some((base, level)) = split_antigravity_effort_variant(variant) {
+            let list = grouped.entry(base.to_string()).or_default();
             if !list.contains(&level) {
                 list.push(level);
             }
@@ -1625,19 +1697,16 @@ fn levels_by_model_from_variants(variants: &[String]) -> std::collections::BTree
     grouped
 }
 
-fn is_non_reasoning_orchestrator(id: &str) -> bool {
-    id.to_ascii_lowercase().contains("orchestrator")
-}
-
 fn parse_models(sv: &Value) -> Vec<ModelEntry> {
     let config_options = arr(sv, "configOptions");
-    let default_efforts = config_options
-        .iter()
-        .find(|o| {
-            let id = s(o, "id");
-            id == "thought_level" || id == "effort"
+    let default_efforts = find_config_option(config_options, "thought_level")
+        .map(|o| {
+            let choices: Vec<Value> = flatten_config_choices(arr(o, "options"))
+                .into_iter()
+                .cloned()
+                .collect();
+            parse_effort_array(&choices)
         })
-        .map(|o| parse_effort_array(arr(o, "options")))
         .filter(|e| !e.is_empty())
         .unwrap_or_default();
 
@@ -1646,23 +1715,106 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let variant_ids: Vec<String> = list
-        .iter()
-        .filter_map(|m| {
-            m.get("modelId")
-                .or_else(|| m.get("id"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .collect();
+    let mut variant_ids: Vec<String> = Vec::new();
+    let mut avail_explicit_efforts: BTreeMap<String, Vec<EffortLevel>> = BTreeMap::new();
+    let mut avail_leaving_soon: BTreeMap<String, bool> = BTreeMap::new();
+    for m in list {
+        let Some(id) = m
+            .get("modelId")
+            .or_else(|| m.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        variant_ids.push(id.to_owned());
+        if let Some(arr_e) = m
+            .get("supportedEfforts")
+            .or_else(|| m.get("efforts"))
+            .and_then(Value::as_array)
+        {
+            avail_explicit_efforts.insert(id.to_owned(), parse_effort_array(arr_e));
+        }
+        if let Some(leaving) = m.get("leavingSoon").and_then(Value::as_bool) {
+            avail_leaving_soon.insert(id.to_owned(), leaving);
+        }
+    }
     let listed_levels = levels_by_model_from_variants(&variant_ids);
-    let current_model = config_options
-        .iter()
-        .find(|o| s(o, "id") == "model")
+    let model_opt = find_config_option(config_options, "model");
+    let current_model = model_opt
         .map(|o| s(o, "currentValue"))
         .filter(|v| !v.is_empty());
 
+    let resolve_efforts = |id: &str, explicit: Option<&Vec<EffortLevel>>| -> Vec<EffortLevel> {
+        if is_non_reasoning_orchestrator_id(id) {
+            return Vec::new();
+        }
+        if let Some(effs) = explicit.or_else(|| avail_explicit_efforts.get(id)) {
+            return effs.clone();
+        }
+        if let Some(levels) = listed_levels.get(id) {
+            return levels.clone();
+        }
+        if current_model == Some(id) && !default_efforts.is_empty() {
+            return default_efforts.clone();
+        }
+        if !listed_levels.is_empty() {
+            Vec::new()
+        } else {
+            default_efforts.clone()
+        }
+    };
+
+    let model_choices: Vec<&Value> = model_opt
+        .map(|o| flatten_config_choices(arr(o, "options")))
+        .unwrap_or_default();
+
     let mut out: Vec<ModelEntry> = Vec::new();
+    if !model_choices.is_empty() {
+        for item in model_choices {
+            let Some(id) = item
+                .get("value")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if out.iter().any(|existing| existing.id == id) {
+                continue;
+            }
+            let raw_name = item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            let name = clean_antigravity_model_name(id, raw_name);
+            let explicit = item
+                .get("supportedEfforts")
+                .or_else(|| item.get("efforts"))
+                .and_then(Value::as_array)
+                .map(|a| parse_effort_array(a));
+            let supported_efforts = resolve_efforts(id, explicit.as_ref());
+            let (family, quota_group_key) = classify_model_family(id, &name);
+            let leaving_soon = item
+                .get("leavingSoon")
+                .and_then(Value::as_bool)
+                .or_else(|| avail_leaving_soon.get(id).copied())
+                .unwrap_or(false);
+            out.push(ModelEntry {
+                id: id.into(),
+                name,
+                family,
+                supported_efforts,
+                quota_group_key,
+                leaving_soon,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".to_string()),
+                provider_source: ProviderSourceKind::Extension,
+                default_effort: None,
+            });
+        }
+        return sanitize_antigravity_models(out);
+    }
+
     for m in list {
         let Some(id) = m
             .get("modelId")
@@ -1673,22 +1825,12 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
         };
         let raw_name = m.get("name").and_then(Value::as_str).unwrap_or(id);
         let name = clean_antigravity_model_name(id, raw_name);
-        let supported_efforts = m
+        let explicit = m
             .get("supportedEfforts")
             .or_else(|| m.get("efforts"))
             .and_then(Value::as_array)
-            .map(|a| parse_effort_array(a))
-            .unwrap_or_else(|| {
-                if let Some(levels) = listed_levels.get(id) {
-                    levels.clone()
-                } else if current_model == Some(id) && !default_efforts.is_empty() {
-                    default_efforts.clone()
-                } else if is_non_reasoning_orchestrator(id) || !listed_levels.is_empty() {
-                    Vec::new()
-                } else {
-                    default_efforts.clone()
-                }
-            });
+            .map(|a| parse_effort_array(a));
+        let supported_efforts = resolve_efforts(id, explicit.as_ref());
         let (family, quota_group_key) = classify_model_family(id, &name);
         out.push(ModelEntry {
             id: id.into(),
@@ -1706,63 +1848,7 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
             default_effort: None,
         });
     }
-
-    for o in config_options {
-        if s(o, "id") != "model" {
-            continue;
-        }
-        for item in arr(o, "options") {
-            let Some(id) = item
-                .get("value")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            if out.iter().any(|existing| existing.id == id) {
-                continue;
-            }
-            let raw_name = item
-                .get("name")
-                .or_else(|| item.get("label"))
-                .and_then(Value::as_str)
-                .unwrap_or(id);
-            let name = clean_antigravity_model_name(id, raw_name);
-            let supported_efforts = item
-                .get("supportedEfforts")
-                .or_else(|| item.get("efforts"))
-                .and_then(Value::as_array)
-                .map(|a| parse_effort_array(a))
-                .unwrap_or_else(|| {
-                    if let Some(levels) = listed_levels.get(id) {
-                        levels.clone()
-                    } else if current_model == Some(id) && !default_efforts.is_empty() {
-                        default_efforts.clone()
-                    } else if is_non_reasoning_orchestrator(id) || !listed_levels.is_empty() {
-                        Vec::new()
-                    } else {
-                        default_efforts.clone()
-                    }
-                });
-            let (family, quota_group_key) = classify_model_family(id, &name);
-            out.push(ModelEntry {
-                id: id.into(),
-                name,
-                family,
-                supported_efforts,
-                quota_group_key,
-                leaving_soon: item
-                    .get("leavingSoon")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                provider: ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".to_string()),
-                provider_source: ProviderSourceKind::Extension,
-                default_effort: None,
-            });
-        }
-    }
-    out
+    sanitize_antigravity_models(out)
 }
 
 fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
@@ -2243,53 +2329,89 @@ for raw in sys.stdin:
                         { "value": "medium" },
                         { "value": "high" }
                     ]
+                }
+            ]
+        });
+
+        let fallback_models = parse_models(&sv);
+        assert_eq!(fallback_models.len(), 2);
+        assert_eq!(fallback_models[0].id, "claude-opus-4-6");
+        assert_eq!(fallback_models[0].family, "Claude");
+        assert_eq!(fallback_models[0].quota_group_key.as_deref(), Some("claude"));
+        assert_eq!(
+            fallback_models[0].supported_efforts,
+            vec![
+                EffortLevel::Off,
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High
+            ]
+        );
+        assert_eq!(fallback_models[1].id, "gpt-oss-120b");
+        assert_eq!(fallback_models[1].family, "OpenAI");
+        assert_eq!(fallback_models[1].quota_group_key.as_deref(), Some("claude"));
+        assert_eq!(
+            fallback_models[1].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::High]
+        );
+
+        let sv_live = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" },
+                    { "modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)" },
+                    { "modelId": "gemini-4-neon-medium", "name": "Gemini Neon (Medium)" },
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)" },
+                    { "modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)" },
+                    { "modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)" },
+                    { "modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "thought_level",
+                    "options": [
+                        { "value": "low" },
+                        { "value": "medium" },
+                        { "value": "high" }
+                    ]
                 },
                 {
                     "id": "model",
+                    "currentValue": "gemini-pro-orchestrator",
                     "options": [
-                        { "value": "claude-opus-4-6", "name": "Duplicate Claude" },
-                        { "value": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" }
+                        { "value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" },
+                        {
+                            "group": "Gemini",
+                            "options": [
+                                { "value": "gemini-4-neon", "label": "Gemini Neon" },
+                                { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+                            ]
+                        }
                     ]
                 }
             ]
         });
 
-        let models = parse_models(&sv);
+        let models = parse_models(&sv_live);
         assert_eq!(models.len(), 3);
-
-        assert_eq!(models[0].id, "claude-opus-4-6");
-        assert_eq!(models[0].family, "Claude");
-        assert_eq!(models[0].quota_group_key.as_deref(), Some("claude"));
-        assert_eq!(
-            models[0].supported_efforts,
-            vec![
-                EffortLevel::Off,
-                EffortLevel::Low,
-                EffortLevel::Medium,
-                EffortLevel::High
-            ]
-        );
-
-        assert_eq!(models[1].id, "gpt-oss-120b");
-        assert_eq!(models[1].family, "OpenAI");
-        assert_eq!(models[1].quota_group_key.as_deref(), Some("claude"));
+        assert_eq!(models[0].id, "gemini-pro-orchestrator");
+        assert!(models[0].supported_efforts.is_empty());
+        assert_eq!(models[1].id, "gemini-4-neon");
+        assert_eq!(models[1].name, "Gemini 4 Neon");
         assert_eq!(
             models[1].supported_efforts,
-            vec![EffortLevel::Low, EffortLevel::High]
-        );
-
-        assert_eq!(models[2].id, "gemini-4-hydrogen");
-        assert_eq!(models[2].name, "Gemini 4 Hydrogen");
-        assert_eq!(models[2].family, "Gemini");
-        assert_eq!(models[2].quota_group_key.as_deref(), Some("gemini"));
-        assert_eq!(
-            models[2].supported_efforts,
             vec![
-                EffortLevel::Off,
                 EffortLevel::Low,
                 EffortLevel::Medium,
-                EffortLevel::High
+                EffortLevel::High,
+                EffortLevel::Xhigh
             ]
+        );
+        assert_eq!(models[2].id, "claude-opus-5-5");
+        assert_eq!(
+            models[2].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::Medium]
         );
     }
 }

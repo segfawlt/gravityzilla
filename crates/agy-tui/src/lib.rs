@@ -963,6 +963,8 @@ mod tests {
             "VeryLongSessionTitleSegment".repeat(4)
         );
         let mut s1 = sample_session("s-1", 1, &long_title, SessionPhase::Idle, None);
+        s1.model_id = "gemini-helium".to_string();
+        s1.model_name = "Gemini Helium".to_string();
         s1.margin.topic = Some("\x1b[32mCleanTopic\x1b[0m".to_string());
         let toast = ToastRecord {
             id: "t-ansi".to_string(),
@@ -1443,6 +1445,8 @@ Checking margins.".into()),
         assert!(screen.contains("✗ Ran [sh] cargo test"));
         assert!(screen.contains("compile failed on line 9"));
         assert!(screen.contains("▣ Default · Orchestrator (Carbon)"));
+        assert!(!screen.contains("Orchestrator (Carbon) (medium)"));
+        assert!(!screen.contains("Orchestrator (Carbon) · medium"));
         assert!(screen.contains("KEYS · LEADER [PIN]"));
         assert!(screen.contains("ACP & MODEL"));
         assert!(screen.contains("y Copy/Clip"));

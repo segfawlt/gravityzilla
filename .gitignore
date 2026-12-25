@@ -38,3 +38,4 @@ agy-autocompact.json
 model-effort.json
 session-mux-archive.json
 .pi-mux/
+/target/

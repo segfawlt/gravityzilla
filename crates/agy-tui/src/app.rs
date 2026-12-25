@@ -10,10 +10,12 @@ use agy_core::folders::{
 use agy_core::margin::CANONICAL_USED_CATEGORIES;
 use agy_core::pi_config::{ChordKey, PiAgyConfig, matches_keymap_str};
 use agy_core::picker_state::{
-    PickerConfigTab, clamp_effort, group_models_by_provider, matches_model_query,
-    move_item_in_order, move_within_group_order, snap_effort, step_effort_opt,
+    PickerConfigTab, clamp_effort, group_models_by_provider, is_non_reasoning_orchestrator_id,
+    matches_model_query, move_item_in_order, move_within_group_order, snap_effort, step_effort_opt,
 };
-use agy_core::switcher_state::{SwitcherMode, SwitcherRow, SwitcherState, parse_switcher_query};
+use agy_core::switcher_state::{
+    SwitcherMode, SwitcherRow, SwitcherState, parse_switcher_query, should_auto_reap_on_switch_away,
+};
 use agy_core::types::{
     ActionReplyRequest, AgyCommandRequest, AttachmentPayload, BootstrapResponse, BtwActionRequest,
     ChatMessage, CreateSessionRequest, DialogRequest, EffortLevel, ElicitFieldKind,
@@ -36,8 +38,9 @@ use crate::commands::{
     expand_orchestrator_prompt, parse_slash_command,
 };
 use crate::terminal_io::{
-    BareAltDetector, PaneDragSelection, PaneId, PasteOutcome, classify_bracketed_paste,
-    load_attachment_from_path,
+    BareAltDetector, ClipboardPaste, PaneDragSelection, PaneId, PasteOutcome,
+    classify_bracketed_paste_in_cwd, load_attachment_from_path_str, probe_system_clipboard,
+    read_system_clipboard_media,
 };
 use crate::theme::ThemeStyles;
 
@@ -286,6 +289,7 @@ pub struct App {
     pub drag_selection: PaneDragSelection,
     pub inbox_selected_idx: usize,
     pub session_drafts: HashMap<String, (String, usize)>,
+    pub session_attachment_drafts: HashMap<String, Vec<AttachmentPayload>>,
     pub kitty_enhanced: bool,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
@@ -573,6 +577,7 @@ impl App {
             drag_selection: empty_drag_selection(),
             inbox_selected_idx: 0,
             session_drafts: HashMap::new(),
+            session_attachment_drafts: HashMap::new(),
             kitty_enhanced: false,
             default_cwd,
             home_dir,
@@ -999,7 +1004,13 @@ impl App {
                 self.session_drafts.remove(&prev_id);
             } else {
                 self.session_drafts
-                    .insert(prev_id, (self.editor.text.clone(), self.editor.cursor));
+                    .insert(prev_id.clone(), (self.editor.text.clone(), self.editor.cursor));
+            }
+            if self.queued_attachments.is_empty() {
+                self.session_attachment_drafts.remove(&prev_id);
+            } else {
+                self.session_attachment_drafts
+                    .insert(prev_id, std::mem::take(&mut self.queued_attachments));
             }
         }
         self.editor.reset_transient_vim_state();
@@ -1012,6 +1023,9 @@ impl App {
         } else {
             self.editor.clear();
         }
+        self.queued_attachments = next_id
+            .and_then(|nid| self.session_attachment_drafts.remove(nid))
+            .unwrap_or_default();
         self.editor.enter_insert_mode();
         self.sync_composer_from_editor();
         self.active_session_id = next_id.map(str::to_string);
@@ -1320,6 +1334,7 @@ impl App {
             }
             HubPayload::SessionRemoved { session_id } => {
                 self.session_drafts.remove(&session_id);
+                self.session_attachment_drafts.remove(&session_id);
                 self.confirm_delete_targets
                     .retain(|(id, _)| id != &session_id);
                 if self
@@ -1339,6 +1354,7 @@ impl App {
                     self.active_session_id = None;
                     self.editor.clear();
                     self.composer.clear();
+                    self.queued_attachments.clear();
                     self.switch_session_draft(next.as_deref());
                     if let Some(nid) = next {
                         cmds.push(HubCommand::LoadSessionDetail(nid));
@@ -1613,7 +1629,12 @@ impl App {
                             .map(Box::new),
                     })
                     .collect();
-                if hidden_empty > 0 || self.switcher.empty_expanded {
+                let has_inactive_empty = self.sessions.iter().any(|s| {
+                    !s.archived
+                        && self.active_session_id.as_deref() != Some(s.id.as_str())
+                        && should_auto_reap_on_switch_away(s)
+                });
+                if hidden_empty > 0 || (self.switcher.empty_expanded && has_inactive_empty) {
                     out.push(DisplaySwitcherItem::HiddenEmptyToggle {
                         count: hidden_empty,
                         expanded: self.switcher.empty_expanded,
@@ -1772,14 +1793,95 @@ impl App {
         self.overlay = ActiveOverlay::ConfirmDeleteSession;
     }
 
+    fn active_attachment_cwd(&self) -> Option<PathBuf> {
+        self.active_summary()
+            .map(|s| PathBuf::from(&s.cwd))
+            .or_else(|| (!self.default_cwd.is_empty()).then(|| PathBuf::from(&self.default_cwd)))
+    }
+
+    pub fn session_supports_reasoning(&self, s: &SessionSummary) -> bool {
+        if is_non_reasoning_orchestrator_id(&s.model_id) {
+            return false;
+        }
+        self.models
+            .iter()
+            .find(|m| m.id == s.model_id && m.provider_slug() == s.effective_provider_slug())
+            .or_else(|| self.models.iter().find(|m| m.id == s.model_id))
+            .is_none_or(|m| m.has_reasoning())
+    }
+
+    fn queue_media_attachments(&mut self, incoming: Vec<AttachmentPayload>) {
+        if incoming.is_empty() {
+            return;
+        }
+        const MAX_COUNT: usize = 4;
+        const MAX_TOTAL_B64: usize = 14_000_000;
+        let mut total_b64: usize = self
+            .queued_attachments
+            .iter()
+            .map(|a| a.base64_data.len())
+            .sum();
+        let mut queued_any = false;
+        let mut last_name = String::new();
+        for att in incoming {
+            if self.queued_attachments.len() >= MAX_COUNT {
+                self.status_banner = Some("Error: Maximum 4 attachments queued.".to_string());
+                return;
+            }
+            if total_b64.saturating_add(att.base64_data.len()) > MAX_TOTAL_B64 {
+                self.status_banner = Some("Error: Attachments exceed 14MB limit.".to_string());
+                return;
+            }
+            total_b64 += att.base64_data.len();
+            last_name = att.filename.clone();
+            self.queued_attachments.push(att);
+            queued_any = true;
+        }
+        if queued_any {
+            self.status_banner = Some(format!(
+                "Attached {last_name} ({} queued) · Press Enter to send.",
+                self.queued_attachments.len()
+            ));
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, into_btw: bool) {
+        let cwd = self.active_attachment_cwd();
+        match probe_system_clipboard(cwd.as_deref()) {
+            Ok(ClipboardPaste::Media(atts)) => {
+                self.queue_media_attachments(atts);
+                if into_btw {
+                    self.status_banner = Some(format!(
+                        "{} (queued on main composer).",
+                        self.status_banner.as_deref().unwrap_or("Attached media")
+                    ));
+                }
+            }
+            Ok(ClipboardPaste::Text(text)) => {
+                if into_btw {
+                    self.btw_editor.push_undo();
+                    self.btw_editor.insert_str(&text);
+                } else {
+                    self.sync_editor_from_composer();
+                    self.editor.push_undo();
+                    self.editor.insert_str(&text);
+                    self.sync_composer_from_editor();
+                }
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Error: {err}"));
+            }
+        }
+    }
+
     pub fn handle_paste(&mut self, raw: &str) {
-        match classify_bracketed_paste(raw) {
-            PasteOutcome::MediaAttachment(att) => {
-                self.queued_attachments.push(att);
-                self.status_banner = Some(format!(
-                    "Queued attachment ({} total). Use /attach send.",
-                    self.queued_attachments.len()
-                ));
+        let cwd = self.active_attachment_cwd();
+        match classify_bracketed_paste_in_cwd(raw, cwd.as_deref()) {
+            PasteOutcome::MediaAttachments(atts) => {
+                self.queue_media_attachments(atts);
+            }
+            PasteOutcome::Rejected(err) => {
+                self.status_banner = Some(format!("Error: {err}"));
             }
             PasteOutcome::PlainText(text) => {
                 if self.fullscreen_btw
@@ -5145,6 +5247,12 @@ impl App {
                     self.btw_editor.enter_normal_mode();
                     Vec::new()
                 }
+                KeyCode::Char('v') | KeyCode::Char('V')
+                    if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.paste_from_clipboard(true);
+                    Vec::new()
+                }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
                     self.btw_editor.insert_newline();
                     Vec::new()
@@ -5438,23 +5546,29 @@ impl App {
                 self.status_banner = Some("Reloading configuration...".to_string());
                 vec![HubCommand::ReloadConfig]
             }
-            SlashCommand::Effort(Some(effort)) => self
-                .active_session_id
-                .clone()
-                .map(|sid| {
-                    vec![HubCommand::UpdateModel {
-                        session_id: sid,
-                        req: UpdateModelRequest {
-                            model_id: None,
-                            desired_effort: Some(effort),
-                            mode: None,
-                            toggle_lock: false,
-                            toggle_pin_model_id: None,
-                            force_interrupt_expected_seq: None,
-                        },
-                    }]
-                })
-                .unwrap_or_default(),
+            SlashCommand::Effort(Some(effort)) => {
+                let Some(active) = self.active_summary().cloned() else {
+                    return Vec::new();
+                };
+                if !self.session_supports_reasoning(&active) {
+                    self.status_banner = Some(format!(
+                        "{} does not support reasoning effort.",
+                        active.model_name
+                    ));
+                    return Vec::new();
+                }
+                vec![HubCommand::UpdateModel {
+                    session_id: active.id,
+                    req: UpdateModelRequest {
+                        model_id: None,
+                        desired_effort: Some(effort),
+                        mode: None,
+                        toggle_lock: false,
+                        toggle_pin_model_id: None,
+                        force_interrupt_expected_seq: None,
+                    },
+                }]
+            }
             SlashCommand::Effort(None) => self.cycle_active_effort(),
             SlashCommand::Margin(action) => {
                 match action {
@@ -5644,16 +5758,19 @@ impl App {
                     ));
                     Vec::new()
                 }
+                AttachCmd::Clipboard => {
+                    let cwd = self.active_attachment_cwd();
+                    match read_system_clipboard_media(cwd.as_deref()) {
+                        Ok(atts) => self.queue_media_attachments(atts),
+                        Err(err) => self.status_banner = Some(format!("Error: {err}")),
+                    }
+                    Vec::new()
+                }
                 AttachCmd::QueuePath(path) => {
-                    match load_attachment_from_path(Path::new(&path)) {
-                        Ok(att) => {
-                            self.queued_attachments.push(att);
-                            self.status_banner = Some(format!(
-                                "Queued {path} ({} total).",
-                                self.queued_attachments.len()
-                            ));
-                        }
-                        Err(e) => self.status_banner = Some(e),
+                    let cwd = self.active_attachment_cwd();
+                    match load_attachment_from_path_str(&path, cwd.as_deref()) {
+                        Ok(att) => self.queue_media_attachments(vec![att]),
+                        Err(e) => self.status_banner = Some(format!("Error: {e}")),
                     }
                     Vec::new()
                 }
@@ -5849,10 +5966,12 @@ impl App {
     fn submit_composer(&mut self, delivery: PromptDelivery, now_ms: u64) -> Vec<HubCommand> {
         self.sync_editor_from_composer();
         let text = self.composer.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.queued_attachments.is_empty() {
             return Vec::new();
         }
-        if let Some(parsed) = parse_slash_command(&text, &self.available_commands) {
+        if !text.is_empty()
+            && let Some(parsed) = parse_slash_command(&text, &self.available_commands)
+        {
             let _ = self.editor.take_submitted();
             self.editor.enter_insert_mode();
             self.composer.clear();
@@ -5958,6 +6077,12 @@ impl App {
                     cancel_id
                         .map(|id| vec![HubCommand::CancelTurn(id)])
                         .unwrap_or_default()
+                }
+                KeyCode::Char('v') | KeyCode::Char('V')
+                    if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.paste_from_clipboard(false);
+                    Vec::new()
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
                     self.editor.insert_newline();
@@ -6163,18 +6288,22 @@ impl App {
         }]
     }
 
-    fn cycle_active_effort(&self) -> Vec<HubCommand> {
-        let Some(active) = self.active_summary() else {
+    fn cycle_active_effort(&mut self) -> Vec<HubCommand> {
+        let Some(active) = self.active_summary().cloned() else {
             return Vec::new();
         };
-        let active_model = self.models.iter().find(|m| {
-            m.id == active.model_id && m.provider_slug() == active.effective_provider_slug()
-        }).or_else(|| self.models.iter().find(|m| m.id == active.model_id));
-        if let Some(m) = active_model
-            && !m.has_reasoning()
-        {
+        if !self.session_supports_reasoning(&active) {
+            self.status_banner = Some(format!(
+                "{} does not support reasoning effort.",
+                active.model_name
+            ));
             return Vec::new();
         }
+        let active_model = self
+            .models
+            .iter()
+            .find(|m| m.id == active.model_id && m.provider_slug() == active.effective_provider_slug())
+            .or_else(|| self.models.iter().find(|m| m.id == active.model_id));
         let supported: &[EffortLevel] = active_model
             .map(|m| m.supported_efforts.as_slice())
             .filter(|s| !s.is_empty())
@@ -6185,7 +6314,7 @@ impl App {
             .unwrap_or(0);
         let next = supported[(idx + 1) % supported.len()];
         vec![HubCommand::UpdateModel {
-            session_id: active.id.clone(),
+            session_id: active.id,
             req: UpdateModelRequest {
                 model_id: None,
                 desired_effort: Some(next),
@@ -7167,8 +7296,29 @@ mod tests {
         ));
         assert!(items.iter().any(|it| matches!(
             it,
-            DisplaySwitcherItem::HiddenEmptyToggle { count: 1, .. }
+            DisplaySwitcherItem::Session { row, .. } if row.session_id == "s-empty-2"
         )));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            DisplaySwitcherItem::HiddenEmptyToggle {
+                count: 0,
+                expanded: true
+            }
+        )));
+        app.switcher.toggle_empty_expanded(&app.sessions);
+        let collapsed_items = app.build_switcher_items();
+        assert!(collapsed_items.iter().any(|it| matches!(
+            it,
+            DisplaySwitcherItem::HiddenEmptyToggle {
+                count: 1,
+                expanded: false
+            }
+        )));
+        assert!(!collapsed_items.iter().any(|it| matches!(
+            it,
+            DisplaySwitcherItem::Session { row, .. } if row.session_id == "s-empty-2"
+        )));
+        app.switcher.toggle_empty_expanded(&app.sessions);
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 110);
         for ch in "Design".chars() {
@@ -7332,5 +7482,87 @@ mod tests {
         );
         assert!(rail_cmds.is_empty());
         assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
+    }
+
+    #[test]
+    fn empty_caption_enter_sends_attachments_and_orchestrator_blocks_effort() {
+        let mut app = App::new("/tmp/proj".to_string());
+        app.models = vec![
+            ModelEntry {
+                id: "gemini-pro-orchestrator".into(),
+                name: "Orchestrator (Carbon)".into(),
+                family: "Gemini".into(),
+                supported_efforts: Vec::new(),
+                quota_group_key: Some("gemini".into()),
+                leaving_soon: false,
+                provider: ProviderKind::AntigravityAcp,
+                provider_slug: Some("antigravity".into()),
+                provider_source: agy_core::types::ProviderSourceKind::Extension,
+                default_effort: None,
+            },
+        ];
+        app.sessions = vec![SessionSummary {
+            id: "s-orch".into(),
+            slot_number: 1,
+            title: "Orch chat".into(),
+            cwd: "/tmp/proj".into(),
+            model_id: "gemini-pro-orchestrator".into(),
+            model_name: "Orchestrator (Carbon)".into(),
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            desired_effort: EffortLevel::Medium,
+            effective_effort: EffortLevel::Medium,
+            touched: true,
+            message_count: 1,
+            ..Default::default()
+        }];
+        app.active_session_id = Some("s-orch".into());
+
+        // /effort high and Alt+M refuse cleanly on Orchestrator.
+        let slash_cmds = app.dispatch_slash_command(
+            SlashCommand::Effort(Some(EffortLevel::High)),
+            100,
+        );
+        assert!(slash_cmds.is_empty());
+        assert!(
+            app.status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("does not support reasoning effort"))
+        );
+        app.status_banner = None;
+        let alt_m_cmds = app.handle_key(
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+            200,
+        );
+        assert!(alt_m_cmds.is_empty());
+        assert!(
+            app.status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("does not support reasoning effort"))
+        );
+
+        // Pressing Enter with empty composer + 1 queued image sends SendPrompt directly.
+        app.queued_attachments.push(AttachmentPayload {
+            filename: "shot.png".into(),
+            mime_type: "image/png".into(),
+            base64_data: "iVBORw0KGgo=".into(),
+        });
+        // Switching sessions isolates queued attachments instead of leaking them.
+        app.switch_session_draft(Some("s-other"));
+        assert!(app.queued_attachments.is_empty());
+        app.switch_session_draft(Some("s-orch"));
+        assert_eq!(app.queued_attachments.len(), 1);
+        let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 300);
+        assert_eq!(send_cmds.len(), 1);
+        match &send_cmds[0] {
+            HubCommand::SendPrompt { session_id, req } => {
+                assert_eq!(session_id, "s-orch");
+                assert!(req.text.is_empty());
+                assert_eq!(req.attachments.len(), 1);
+                assert_eq!(req.attachments[0].filename, "shot.png");
+            }
+            other => panic!("expected SendPrompt, got {other:?}"),
+        }
+        assert!(app.queued_attachments.is_empty());
     }
 }

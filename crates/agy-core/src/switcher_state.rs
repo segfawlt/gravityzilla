@@ -110,7 +110,7 @@ impl SwitcherState {
         Self {
             query: String::new(),
             selected_idx: 0,
-            empty_expanded: false,
+            empty_expanded: true,
             show_archived: false,
             preview_expanded_narrow: false,
             active_session_id: None,
@@ -457,15 +457,34 @@ mod tests {
         let s2 = make_session("s2", 2, "Beta", 2, SessionPhase::Idle);
         let empty = make_session("e1", 3, "(empty)", 0, SessionPhase::Idle);
         st.open_with_seed("", &[s1.clone(), s2, empty], 1_000);
-        assert_eq!(st.visible_rows().0.len(), 2);
-        assert_eq!(st.visible_rows().1, 1);
+        assert_eq!(st.visible_rows().0.len(), 3);
+        assert_eq!(st.visible_rows().1, 0);
         st.ingest_live_sessions(vec![s1], 1_500);
-        assert_eq!(st.visible_rows().0.len(), 2);
+        assert_eq!(st.visible_rows().0.len(), 3);
         assert!(!st.visible_rows().0[0].tombstoned);
         assert!(st.visible_rows().0[1].tombstoned);
+        assert!(st.visible_rows().0[2].tombstoned);
         st.flush_pending(3_000);
         assert_eq!(st.visible_rows().0.len(), 1);
         assert_eq!(st.visible_rows().0[0].session_id, "s1");
+    }
+
+    #[test]
+    fn empty_expanded_defaults_true_and_toggle_collapses_empty_rows() {
+        let mut st = SwitcherState::new();
+        assert!(st.empty_expanded);
+        let active = make_session("s1", 1, "Active", 2, SessionPhase::Idle);
+        let empty = make_session("e1", 2, "(empty)", 0, SessionPhase::Idle);
+        let sessions = vec![active, empty];
+        st.active_session_id = Some("s1".into());
+        st.open_with_seed("", &sessions, 1_000);
+        assert_eq!(st.visible_rows().0.len(), 2);
+        assert_eq!(st.visible_rows().1, 0);
+        st.toggle_empty_expanded(&sessions);
+        assert!(!st.empty_expanded);
+        assert_eq!(st.visible_rows().0.len(), 1);
+        assert_eq!(st.visible_rows().0[0].session_id, "s1");
+        assert_eq!(st.visible_rows().1, 1);
     }
 
     #[test]

@@ -782,6 +782,41 @@ for line in sys.stdin:
         }
     }
 
+    // Creating a new blank session and switching back must NOT delete the blank session.
+    let blank = client
+        .create_session(&CreateSessionRequest {
+            cwd: root.to_string_lossy().to_string(),
+            title: None,
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+        })
+        .await
+        .unwrap();
+    let _ = client.activate_session(&blank.id).await.unwrap();
+    app.apply_session_detail(client.get_session(&blank.id).await.unwrap());
+    let _ = client.activate_session(&s1.id).await.unwrap();
+    app.apply_session_detail(client.get_session(&s1.id).await.unwrap());
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.sessions.iter().any(|s| s.id == blank.id)
+    })
+    .await;
+    // Also confirm the server bootstrap itself still lists the blank session.
+    let boot_after = client.bootstrap().await.unwrap();
+    assert!(boot_after.sessions.iter().any(|s| s.id == blank.id));
+    assert_eq!(boot_after.active_session_id.as_deref(), Some(s1.id.as_str()));
+    assert!(app.sessions.iter().any(|s| s.id == blank.id));
+    assert_eq!(app.active_session_id.as_deref(), Some(s1.id.as_str()));
+    app.open_switcher("", 1400);
+    assert!(
+        app.switcher
+            .visible_rows()
+            .0
+            .iter()
+            .any(|r| r.session_id == blank.id),
+        "new blank chat disappeared from switcher after switching back to old chat"
+    );
+
     sse_task.abort();
     srv.abort();
     let _ = fs::remove_dir_all(&root);

@@ -1,9 +1,10 @@
 use crate::pi_config::ModelEffortConfig;
 use crate::quota::primary_remaining_pct;
 use crate::types::{
-    EffortLevel, ModelEntry, QueuedModelSwitch, QuotaSnapshot, SessionPhase, SessionSummary,
+    EffortLevel, ModelEntry, ProviderKind, QueuedModelSwitch, QuotaSnapshot, SessionPhase,
+    SessionSummary,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const PREFERRED_ANTIGRAVITY_ORDER: &[&str] = &[
     "gemini-4-hydrogen",
@@ -29,6 +30,152 @@ pub const CLEAN_NAME_OVERRIDES: &[(&str, &str)] = &[
     ("claude-opus-5-5", "Claude Opus 5.5"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
 ];
+
+pub fn is_non_reasoning_orchestrator_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("orchestrator")
+}
+
+pub fn split_antigravity_effort_variant(id: &str) -> Option<(&str, EffortLevel)> {
+    let cut = id.rfind('-')?;
+    if cut == 0 {
+        return None;
+    }
+    let level = match id[cut + 1..].to_ascii_lowercase().as_str() {
+        "off" => EffortLevel::Off,
+        "minimal" => EffortLevel::Minimal,
+        "low" => EffortLevel::Low,
+        "medium" => EffortLevel::Medium,
+        "high" => EffortLevel::High,
+        "xhigh" => EffortLevel::Xhigh,
+        "max" => EffortLevel::Max,
+        _ => return None,
+    };
+    Some((&id[..cut], level))
+}
+
+fn is_known_antigravity_base(id: &str) -> bool {
+    PREFERRED_ANTIGRAVITY_ORDER.contains(&id) || CLEAN_NAME_OVERRIDES.iter().any(|(k, _)| *k == id)
+}
+
+pub fn sanitize_antigravity_models(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let mut base_ids: HashSet<String> = HashSet::new();
+    let mut variant_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        if entry.provider != ProviderKind::AntigravityAcp {
+            continue;
+        }
+        base_ids.insert(entry.id.clone());
+        if let Some((base, _)) = split_antigravity_effort_variant(&entry.id) {
+            *variant_counts.entry(base.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut out: Vec<ModelEntry> = Vec::with_capacity(entries.len());
+    let mut agy_index: HashMap<String, usize> = HashMap::new();
+
+    for mut entry in entries {
+        if entry.provider != ProviderKind::AntigravityAcp {
+            out.push(entry);
+            continue;
+        }
+        let collapse_target = split_antigravity_effort_variant(&entry.id).and_then(|(base, lvl)| {
+            let should_collapse = base_ids.contains(base)
+                || is_known_antigravity_base(base)
+                || variant_counts.get(base).copied().unwrap_or(0) >= 2;
+            should_collapse.then_some((base.to_string(), lvl))
+        });
+
+        if let Some((base_id, level)) = collapse_target {
+            let orch = is_non_reasoning_orchestrator_id(&base_id);
+            if let Some(&idx) = agy_index.get(&base_id) {
+                let target = &mut out[idx];
+                target.leaving_soon |= entry.leaving_soon;
+                if !orch {
+                    if !target.supported_efforts.contains(&level) {
+                        target.supported_efforts.push(level);
+                    }
+                    for eff in entry.supported_efforts {
+                        if !target.supported_efforts.contains(&eff) {
+                            target.supported_efforts.push(eff);
+                        }
+                    }
+                }
+            } else {
+                let mut efforts = Vec::new();
+                if !orch {
+                    efforts.push(level);
+                    for eff in entry.supported_efforts {
+                        if !efforts.contains(&eff) {
+                            efforts.push(eff);
+                        }
+                    }
+                }
+                let name = clean_antigravity_model_name(&base_id, &base_id);
+                let idx = out.len();
+                agy_index.insert(base_id.clone(), idx);
+                out.push(ModelEntry {
+                    id: base_id,
+                    name,
+                    family: entry.family,
+                    supported_efforts: efforts,
+                    quota_group_key: entry.quota_group_key,
+                    leaving_soon: entry.leaving_soon,
+                    provider: ProviderKind::AntigravityAcp,
+                    provider_slug: entry
+                        .provider_slug
+                        .or_else(|| Some("antigravity".to_string())),
+                    provider_source: entry.provider_source,
+                    default_effort: None,
+                });
+            }
+            continue;
+        }
+
+        let orch = is_non_reasoning_orchestrator_id(&entry.id);
+        if orch {
+            entry.supported_efforts.clear();
+            entry.default_effort = None;
+        }
+        if let Some(&idx) = agy_index.get(&entry.id) {
+            let target = &mut out[idx];
+            target.name = clean_antigravity_model_name(&entry.id, &entry.name);
+            target.leaving_soon |= entry.leaving_soon;
+            target.family = entry.family;
+            target.quota_group_key = entry.quota_group_key;
+            target.provider_slug = entry.provider_slug.or_else(|| target.provider_slug.take());
+            target.provider_source = entry.provider_source;
+            if orch {
+                target.supported_efforts.clear();
+                target.default_effort = None;
+            } else {
+                target.default_effort = entry.default_effort.or(target.default_effort);
+                for eff in entry.supported_efforts {
+                    if !target.supported_efforts.contains(&eff) {
+                        target.supported_efforts.push(eff);
+                    }
+                }
+            }
+        } else {
+            let idx = out.len();
+            agy_index.insert(entry.id.clone(), idx);
+            out.push(entry);
+        }
+    }
+
+    for entry in &mut out {
+        if entry.provider != ProviderKind::AntigravityAcp {
+            continue;
+        }
+        if is_non_reasoning_orchestrator_id(&entry.id) {
+            entry.supported_efforts.clear();
+            entry.default_effort = None;
+        } else {
+            entry.supported_efforts.sort();
+            entry.supported_efforts.dedup();
+        }
+    }
+    out
+}
 
 pub fn clean_antigravity_model_name(id: &str, raw_name: &str) -> String {
     if let Some((_, label)) = CLEAN_NAME_OVERRIDES.iter().find(|(k, _)| *k == id) {
@@ -598,6 +745,71 @@ mod tests {
         assert_eq!(
             snap_effort(Some(EffortLevel::Medium), &agy_shared.supported_efforts),
             Some(EffortLevel::Low)
+        );
+    }
+
+    #[test]
+    fn sanitize_antigravity_models_collapses_variants_and_strips_orchestrator_efforts() {
+        let mk = |id: &str, name: &str, efforts: Vec<EffortLevel>| ModelEntry {
+            id: id.into(),
+            name: name.into(),
+            family: "Gemini".into(),
+            supported_efforts: efforts,
+            quota_group_key: Some("gemini".into()),
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: crate::types::ProviderSourceKind::Extension,
+            default_effort: Some(EffortLevel::High),
+        };
+        let mut ext = mk("custom-low", "Custom Low", vec![EffortLevel::Low]);
+        ext.provider = ProviderKind::External;
+        ext.provider_slug = Some("custom".into());
+
+        let sanitized = sanitize_antigravity_models(vec![
+            mk(
+                "gemini-pro-orchestrator",
+                "Orchestrator (Carbon)",
+                vec![EffortLevel::Low, EffortLevel::Medium],
+            ),
+            mk("gemini-4-neon-high", "Gemini Neon (High)", Vec::new()),
+            mk("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", Vec::new()),
+            mk("gemini-4-neon-low", "Gemini Neon (Low)", Vec::new()),
+            mk("gemini-4-neon", "Gemini 4 Neon", Vec::new()),
+            mk("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", Vec::new()),
+            mk("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", Vec::new()),
+            mk("gemini-4-carbon-min", "Non Canonical", vec![EffortLevel::Minimal]),
+            ext,
+        ]);
+
+        let ids: Vec<&str> = sanitized.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-pro-orchestrator",
+                "gemini-4-neon",
+                "claude-opus-5-5",
+                "gemini-4-carbon-min",
+                "custom-low",
+            ]
+        );
+        assert!(sanitized[0].supported_efforts.is_empty());
+        assert_eq!(sanitized[0].default_effort, None);
+        assert_eq!(
+            sanitized[1].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::High, EffortLevel::Xhigh]
+        );
+        assert_eq!(sanitized[1].name, "Gemini 4 Neon");
+        assert_eq!(
+            sanitized[2].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::Medium]
+        );
+        assert_eq!(sanitized[2].name, "Claude Opus 5.5");
+        assert_eq!(sanitized[4].id, "custom-low");
+        assert_eq!(split_antigravity_effort_variant("gemini-4-neon-min"), None);
+        assert_eq!(
+            split_antigravity_effort_variant("gemini-4-neon-xhigh"),
+            Some(("gemini-4-neon", EffortLevel::Xhigh))
         );
     }
 }

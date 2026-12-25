@@ -12,15 +12,23 @@ use crossterm::terminal::{
     supports_keyboard_enhancement,
 };
 use ratatui::layout::Rect;
-use std::fs::File;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const BARE_ALT_MAX_MS: u64 = 250;
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIPBOARD_LIST_TIMEOUT: Duration = Duration::from_secs(1);
+const IMAGE_MIME_PRIORITY: &[(&str, &str)] = &[
+    ("image/png", "png"),
+    ("image/webp", "webp"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCaps {
@@ -278,8 +286,90 @@ pub fn write_osc52_to<W: Write>(out: &mut W, text: &str) -> io::Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteOutcome {
-    MediaAttachment(AttachmentPayload),
+    MediaAttachments(Vec<AttachmentPayload>),
+    Rejected(String),
     PlainText(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPaste {
+    Media(Vec<AttachmentPayload>),
+    Text(String),
+}
+
+fn env_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn is_protected_attachment_path(path: &Path, home: Option<&Path>) -> bool {
+    let norm = lexical_normalize(path);
+    if let Some(h) = home {
+        let h_norm = lexical_normalize(h);
+        for blocked in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".azure",
+            ".kube",
+            ".docker",
+            ".config/gcloud",
+            ".git-credentials",
+        ] {
+            let prefix = h_norm.join(blocked);
+            if norm.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+
+    for comp in norm.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube" | ".docker" | ".git-credentials"
+        ) || lower.contains("credentials")
+        {
+            return true;
+        }
+    }
+
+    if let Some(name) = norm.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(".env")
+            && !matches!(lower.as_str(), ".env.example" | ".env.sample" | ".env.template")
+        {
+            return true;
+        }
+        if lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".jks")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn media_mime_for_path(path: &Path) -> Option<&'static str> {
@@ -310,7 +400,13 @@ fn attach_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+#[derive(Debug)]
+enum ReadFileErr {
+    SizeOutOfBounds,
+    Other(String),
+}
+
+fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadFileErr> {
     #[cfg(unix)]
     let file = {
         use std::ffi::CString;
@@ -318,7 +414,7 @@ fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
         use std::os::unix::ffi::OsStrExt;
 
         let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| "path contains interior NUL".to_string())?;
+            .map_err(|_| ReadFileErr::Other("path contains interior NUL".to_string()))?;
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -326,78 +422,213 @@ fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
             )
         };
         if fd < 0 {
-            return Err(format!("open failed: {}", io::Error::last_os_error()));
+            return Err(ReadFileErr::Other(format!(
+                "open failed: {}",
+                io::Error::last_os_error()
+            )));
         }
         unsafe { File::from_raw_fd(fd) }
     };
     #[cfg(not(unix))]
-    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let file = File::open(path).map_err(|e| ReadFileErr::Other(format!("open failed: {e}")))?;
 
-    let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| ReadFileErr::Other(format!("fstat failed: {e}")))?;
     if !fmeta.is_file() {
-        return Err("target is not a regular file".to_string());
+        return Err(ReadFileErr::Other("target is not a regular file".to_string()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if fmeta.nlink() != 1 {
-            return Err("refusing hardlinked media file".to_string());
+            return Err(ReadFileErr::Other(
+                "refusing hardlinked media file".to_string(),
+            ));
         }
     }
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read failed: {e}"))?;
+        .map_err(|e| ReadFileErr::Other(format!("read failed: {e}")))?;
     if buf.is_empty() || buf.len() > max_bytes {
-        return Err("file size out of bounds".to_string());
+        return Err(ReadFileErr::SizeOutOfBounds);
     }
     Ok(buf)
 }
 
-fn candidate_paste_path(raw: &str) -> Option<PathBuf> {
-    if raw.contains('\n') || raw.contains('\r') {
-        return None;
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
     }
+    String::from_utf8(out).ok()
+}
+
+fn unescape_posix_token(raw: &str, double_quoted: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if !double_quoted || matches!(next, '"' | '\\' | ' ') {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_candidate_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<(PathBuf, bool)> {
     let mut s = raw.trim();
-    if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-    {
-        s = &s[1..s.len() - 1];
-    }
-    if let Some(rest) = s.strip_prefix("file://localhost") {
-        s = rest;
-    } else if let Some(rest) = s.strip_prefix("file://") {
-        s = rest;
-    }
-    if s.is_empty() || s.contains("://") {
+    if s.is_empty() {
         return None;
     }
-    Some(PathBuf::from(s))
+    let decoded = if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        s[1..s.len() - 1].to_string()
+    } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        unescape_posix_token(&s[1..s.len() - 1], true)
+    } else if s.starts_with("file://") {
+        let rest = s
+            .strip_prefix("file://localhost/")
+            .or_else(|| s.strip_prefix("file:///"))
+            .map(|r| format!("/{r}"))?;
+        percent_decode_utf8(&rest)?
+    } else {
+        if s.contains("://") {
+            return None;
+        }
+        unescape_posix_token(s, false)
+    };
+    s = decoded.trim();
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let looks_like_path = s.starts_with('/')
+        || s.starts_with("~/")
+        || s == "~"
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.contains('/')
+        || raw.trim().starts_with("file://");
+    let expanded = if s == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        home?.join(rest)
+    } else {
+        PathBuf::from(s)
+    };
+    let resolved = if expanded.is_relative() {
+        if let Some(dir) = cwd {
+            dir.join(expanded)
+        } else {
+            expanded
+        }
+    } else {
+        expanded
+    };
+    Some((resolved, looks_like_path))
+}
+
+pub fn classify_bracketed_paste_in_cwd(raw: &str, cwd: Option<&Path>) -> PasteOutcome {
+    let cleaned = raw
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return PasteOutcome::PlainText(raw.to_string());
+    }
+    let mut lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_file_uri = lines.iter().any(|l| l.starts_with("file://"));
+    if has_file_uri {
+        lines.retain(|l| !l.starts_with('#'));
+    }
+    if lines.is_empty() {
+        return PasteOutcome::PlainText(raw.to_string());
+    }
+
+    let home = env_home_dir();
+    let mut attachments = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some((path, _)) = decode_candidate_path(line, cwd, home.as_deref()) else {
+            return PasteOutcome::PlainText(raw.to_string());
+        };
+        let Some(mime_type) = media_mime_for_path(&path) else {
+            return PasteOutcome::PlainText(raw.to_string());
+        };
+        // Run lexical secret-path guard before open()/fstat().
+        if is_protected_attachment_path(&path, home.as_deref()) {
+            return PasteOutcome::Rejected("Blocked protected path in paste.".to_string());
+        }
+        match read_regular_nofollow_bytes(&path, MAX_ATTACHMENT_BYTES) {
+            Ok(bytes) => {
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                attachments.push(AttachmentPayload {
+                    filename,
+                    mime_type: mime_type.to_string(),
+                    base64_data: STANDARD.encode(&bytes),
+                });
+            }
+            Err(ReadFileErr::SizeOutOfBounds) => {
+                return PasteOutcome::Rejected("Media file exceeds 10 MiB or is empty.".to_string());
+            }
+            Err(ReadFileErr::Other(_)) => {
+                return PasteOutcome::PlainText(raw.to_string());
+            }
+        }
+    }
+    PasteOutcome::MediaAttachments(attachments)
 }
 
 pub fn classify_bracketed_paste(raw: &str) -> PasteOutcome {
-    if let Some(path) = candidate_paste_path(raw)
-        && let Some(mime_type) = media_mime_for_path(&path)
-        && let Ok(bytes) = read_regular_nofollow_bytes(&path, MAX_ATTACHMENT_BYTES)
-    {
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("attachment")
-            .to_string();
-        return PasteOutcome::MediaAttachment(AttachmentPayload {
-            filename,
-            mime_type: mime_type.to_string(),
-            base64_data: STANDARD.encode(&bytes),
-        });
-    }
-    PasteOutcome::PlainText(raw.to_string())
+    classify_bracketed_paste_in_cwd(raw, None)
 }
 
 pub fn load_attachment_from_path(path: &Path) -> Result<AttachmentPayload, String> {
+    let home = env_home_dir();
+    if is_protected_attachment_path(path, home.as_deref()) {
+        return Err("Refusing to attach protected path.".to_string());
+    }
     let mime_type =
         attach_mime_for_path(path).ok_or_else(|| "unsupported attachment extension".to_string())?;
-    let bytes = read_regular_nofollow_bytes(path, MAX_ATTACHMENT_BYTES)?;
+    let bytes = read_regular_nofollow_bytes(path, MAX_ATTACHMENT_BYTES).map_err(|e| match e {
+        ReadFileErr::SizeOutOfBounds => "file size out of bounds".to_string(),
+        ReadFileErr::Other(msg) => msg,
+    })?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -410,12 +641,86 @@ pub fn load_attachment_from_path(path: &Path) -> Result<AttachmentPayload, Strin
     })
 }
 
-fn run_clipboard_cmd(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
-        .args(args)
+pub fn load_attachment_from_path_str(raw: &str, cwd: Option<&Path>) -> Result<AttachmentPayload, String> {
+    let home = env_home_dir();
+    let (path, _) =
+        decode_candidate_path(raw, cwd, home.as_deref()).ok_or_else(|| "invalid attachment path".to_string())?;
+    load_attachment_from_path(&path)
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
+fn discover_wayland_display() -> Option<OsString> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    if let Some(val) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(&val);
+        let sock_path = if cand.is_absolute() {
+            Some(cand)
+        } else {
+            runtime_dir.as_ref().map(|d| d.join(&cand))
+        };
+        if sock_path.as_deref().is_some_and(is_unix_socket) {
+            return Some(val);
+        }
+    }
+    let runtime_dir = runtime_dir?;
+    let mut candidates: Vec<String> = fs::read_dir(runtime_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !entry.file_type().ok()?.is_socket() {
+                    return None;
+                }
+            }
+            Some(name)
+        })
+        .collect();
+    candidates.sort_by_key(|name| {
+        let rank = match name.as_str() {
+            "wayland-0" => 0u8,
+            "wayland-1" => 1u8,
+            _ => 2u8,
+        };
+        (rank, name.clone())
+    });
+    candidates.into_iter().next().map(OsString::from)
+}
+
+fn run_clipboard_cmd_with_env(
+    program: &str,
+    args: &[&str],
+    wayland_display: Option<&OsStr>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(wd) = wayland_display {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("{program} spawn failed: {e}"))?;
     let Some(mut stdout) = child.stdout.take() else {
@@ -423,49 +728,180 @@ fn run_clipboard_cmd(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
         let _ = child.wait();
         return Err("missing stdout pipe".to_string());
     };
+    #[cfg(unix)]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let fd = stdout.as_raw_fd();
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
     let start = Instant::now();
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        if start.elapsed() > CLIPBOARD_TIMEOUT {
+        if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             return Err("clipboard read timed out".to_string());
         }
-        let n = stdout
-            .read(&mut buf)
-            .map_err(|e| format!("clipboard read failed: {e}"))?;
-        if n == 0 {
-            break;
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if data.len().saturating_add(n) > MAX_ATTACHMENT_BYTES {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("clipboard image exceeds 10 MiB".to_string());
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("clipboard read failed: {e}"));
+            }
         }
-        if data.len().saturating_add(n) > MAX_ATTACHMENT_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("clipboard image exceeds 10 MiB".to_string());
-        }
-        data.extend_from_slice(&buf[..n]);
     }
     let status = child
         .wait()
         .map_err(|e| format!("{program} wait failed: {e}"))?;
     if !status.success() || data.is_empty() {
-        return Err(format!("{program} returned no image"));
+        return Err(format!("{program} returned no data"));
     }
     Ok(data)
 }
 
-pub fn read_system_clipboard_image() -> Result<AttachmentPayload, String> {
-    let bytes = run_clipboard_cmd("wl-paste", &["--type", "image/png"]).or_else(|_| {
-        run_clipboard_cmd(
-            "xclip",
-            &["-selection", "clipboard", "-t", "image/png", "-o"],
+pub fn probe_system_clipboard(cwd: Option<&Path>) -> Result<ClipboardPaste, String> {
+    let mut wayland_empty = false;
+    if let Some(wd) = discover_wayland_display()
+        && let Ok(raw_types) = run_clipboard_cmd_with_env(
+            "wl-paste",
+            &["--list-types"],
+            Some(wd.as_os_str()),
+            CLIPBOARD_LIST_TIMEOUT,
         )
-    })?;
-    Ok(AttachmentPayload {
-        filename: "clipboard.png".to_string(),
-        mime_type: "image/png".to_string(),
-        base64_data: STANDARD.encode(&bytes),
-    })
+    {
+        let type_str = String::from_utf8_lossy(&raw_types);
+        let types: Vec<String> = type_str
+            .lines()
+            .map(|t| {
+                t.split(';')
+                    .next()
+                    .unwrap_or(t)
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if types.iter().any(|t| t == "text/uri-list")
+            && let Ok(uri_bytes) = run_clipboard_cmd_with_env(
+                "wl-paste",
+                &["--type", "text/uri-list"],
+                Some(wd.as_os_str()),
+                CLIPBOARD_TIMEOUT,
+            )
+        {
+            let uri_txt = String::from_utf8_lossy(&uri_bytes);
+            match classify_bracketed_paste_in_cwd(&uri_txt, cwd) {
+                PasteOutcome::MediaAttachments(atts) => return Ok(ClipboardPaste::Media(atts)),
+                PasteOutcome::Rejected(msg) => return Err(msg),
+                PasteOutcome::PlainText(_) => {}
+            }
+        }
+        for &(mime, ext) in IMAGE_MIME_PRIORITY {
+            if types.iter().any(|t| t == mime)
+                && let Ok(bytes) = run_clipboard_cmd_with_env(
+                    "wl-paste",
+                    &["--type", mime],
+                    Some(wd.as_os_str()),
+                    CLIPBOARD_TIMEOUT,
+                )
+            {
+                return Ok(ClipboardPaste::Media(vec![AttachmentPayload {
+                    filename: format!("clipboard.{ext}"),
+                    mime_type: mime.to_string(),
+                    base64_data: STANDARD.encode(&bytes),
+                }]));
+            }
+        }
+        if types
+            .iter()
+            .any(|t| matches!(t.as_str(), "text/plain" | "utf8_string" | "string" | "text"))
+            && let Ok(bytes) = run_clipboard_cmd_with_env(
+                "wl-paste",
+                &["--no-newline"],
+                Some(wd.as_os_str()),
+                CLIPBOARD_TIMEOUT,
+            )
+        {
+            let txt = String::from_utf8_lossy(&bytes).into_owned();
+            return match classify_bracketed_paste_in_cwd(&txt, cwd) {
+                PasteOutcome::MediaAttachments(atts) => Ok(ClipboardPaste::Media(atts)),
+                PasteOutcome::Rejected(msg) => Err(msg),
+                PasteOutcome::PlainText(t) => Ok(ClipboardPaste::Text(t)),
+            };
+        }
+        wayland_empty = true;
+    }
+
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        if let Ok(uri_bytes) = run_clipboard_cmd_with_env(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list", "-o"],
+            None,
+            CLIPBOARD_TIMEOUT,
+        ) {
+            let uri_txt = String::from_utf8_lossy(&uri_bytes);
+            match classify_bracketed_paste_in_cwd(&uri_txt, cwd) {
+                PasteOutcome::MediaAttachments(atts) => return Ok(ClipboardPaste::Media(atts)),
+                PasteOutcome::Rejected(msg) => return Err(msg),
+                PasteOutcome::PlainText(_) => {}
+            }
+        }
+        for &(mime, ext) in IMAGE_MIME_PRIORITY {
+            if let Ok(bytes) = run_clipboard_cmd_with_env(
+                "xclip",
+                &["-selection", "clipboard", "-t", mime, "-o"],
+                None,
+                CLIPBOARD_TIMEOUT,
+            ) {
+                return Ok(ClipboardPaste::Media(vec![AttachmentPayload {
+                    filename: format!("clipboard.{ext}"),
+                    mime_type: mime.to_string(),
+                    base64_data: STANDARD.encode(&bytes),
+                }]));
+            }
+        }
+        if let Ok(bytes) = run_clipboard_cmd_with_env(
+            "xclip",
+            &["-selection", "clipboard", "-o"],
+            None,
+            CLIPBOARD_TIMEOUT,
+        ) {
+            let txt = String::from_utf8_lossy(&bytes).into_owned();
+            return match classify_bracketed_paste_in_cwd(&txt, cwd) {
+                PasteOutcome::MediaAttachments(atts) => Ok(ClipboardPaste::Media(atts)),
+                PasteOutcome::Rejected(msg) => Err(msg),
+                PasteOutcome::PlainText(t) => Ok(ClipboardPaste::Text(t)),
+            };
+        }
+    }
+    if wayland_empty {
+        Err("System clipboard is empty.".to_string())
+    } else {
+        Err("No supported clipboard content (install wl-clipboard or xclip).".to_string())
+    }
+}
+
+pub fn read_system_clipboard_media(cwd: Option<&Path>) -> Result<Vec<AttachmentPayload>, String> {
+    match probe_system_clipboard(cwd)? {
+        ClipboardPaste::Media(atts) => Ok(atts),
+        ClipboardPaste::Text(_) => Err("No image found on system clipboard.".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -550,12 +986,87 @@ mod tests {
         fs::write(&txt, b"plain").expect("write txt");
 
         match classify_bracketed_paste(png.to_str().expect("utf8")) {
-            PasteOutcome::MediaAttachment(att) => {
-                assert_eq!(att.mime_type, "image/png");
-                assert_eq!(att.filename, "shot.png");
+            PasteOutcome::MediaAttachments(atts) => {
+                assert_eq!(atts.len(), 1);
+                assert_eq!(atts[0].mime_type, "image/png");
+                assert_eq!(atts[0].filename, "shot.png");
             }
-            PasteOutcome::PlainText(_) => panic!("expected MediaAttachment"),
+            other => panic!("expected MediaAttachments, got {other:?}"),
         }
+
+        // Backslash-escaped spaces, percent-encoded file:// URI with CRLF, and ~/ expansion.
+        let spaced = dir.join("Screenshot from 2026-12-26 02-37-44.png");
+        fs::write(&spaced, b"\x89PNG\r\n\x1a\n").expect("write spaced png");
+        let escaped = spaced.to_string_lossy().replace(' ', "\\ ");
+        match classify_bracketed_paste_in_cwd(&escaped, None) {
+            PasteOutcome::MediaAttachments(atts) => {
+                assert_eq!(atts.len(), 1);
+                assert_eq!(atts[0].filename, "Screenshot from 2026-12-26 02-37-44.png");
+            }
+            other => panic!("expected escaped MediaAttachments, got {other:?}"),
+        }
+        let uri = format!(
+            "file://{}\r\n",
+            spaced.to_string_lossy().replace(' ', "%20")
+        );
+        match classify_bracketed_paste_in_cwd(&uri, None) {
+            PasteOutcome::MediaAttachments(atts) => {
+                assert_eq!(atts.len(), 1);
+                assert_eq!(atts[0].filename, "Screenshot from 2026-12-26 02-37-44.png");
+            }
+            other => panic!("expected file:// MediaAttachments, got {other:?}"),
+        }
+        // Lexical secret-path rejection runs before open()/fstat().
+        let fake_home = Path::new("/nonexistent-home-check");
+        assert!(is_protected_attachment_path(
+            &fake_home.join(".ssh/id_rsa.png"),
+            Some(fake_home)
+        ));
+        assert!(is_protected_attachment_path(Path::new("/tmp/.env.png"), None));
+        assert!(is_protected_attachment_path(
+            Path::new("/tmp/my_credentials.png"),
+            None
+        ));
+        assert!(!is_protected_attachment_path(
+            Path::new("/tmp/.env.example"),
+            None
+        ));
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("~/.ssh/id_rsa.png", None),
+            PasteOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("/tmp/.env.png", None),
+            PasteOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("my_credentials.png", None),
+            PasteOutcome::Rejected(_)
+        ));
+        assert!(load_attachment_from_path(Path::new("/tmp/.env.png")).is_err());
+
+        // Relative path resolution against active cwd.
+        match classify_bracketed_paste_in_cwd("shot.png", Some(&dir)) {
+            PasteOutcome::MediaAttachments(atts) => {
+                assert_eq!(atts.len(), 1);
+                assert_eq!(atts[0].filename, "shot.png");
+            }
+            other => panic!("expected cwd-relative MediaAttachments, got {other:?}"),
+        }
+
+        // Plain prose or code paths with secret-looking names stay plain text.
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("rotate credentials soon", Some(&dir)),
+            PasteOutcome::PlainText(_)
+        ));
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("src/auth/credentials.rs", Some(&dir)),
+            PasteOutcome::PlainText(_)
+        ));
+        assert!(matches!(
+            classify_bracketed_paste_in_cwd("config/.env", Some(&dir)),
+            PasteOutcome::PlainText(_)
+        ));
 
         #[cfg(unix)]
         {

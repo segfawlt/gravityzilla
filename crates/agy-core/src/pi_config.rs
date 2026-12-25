@@ -1,4 +1,6 @@
-use crate::picker_state::clean_antigravity_model_name;
+use crate::picker_state::{
+    clean_antigravity_model_name, is_non_reasoning_orchestrator_id, sanitize_antigravity_models,
+};
 use crate::types::{EffortLevel, ModelEntry, PermissionMode, ProviderKind, ProviderSourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -543,7 +545,7 @@ pub fn load_antigravity_catalog_strict(path: &Path) -> Result<Option<Vec<ModelEn
             default_effort: None,
         });
     }
-    Ok(Some(out))
+    Ok(Some(sanitize_antigravity_models(out)))
 }
 
 fn parse_models_json_efforts(item: &serde_json::Value) -> (Vec<EffortLevel>, Option<EffortLevel>) {
@@ -647,7 +649,12 @@ pub fn load_models_json_strict(path: &Path) -> Result<Option<Vec<ModelEntry>>, S
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_string();
-            let (supported_efforts, default_effort) = parse_models_json_efforts(item);
+            let (supported_efforts, default_effort) =
+                if slug == "antigravity" && is_non_reasoning_orchestrator_id(id) {
+                    (Vec::new(), None)
+                } else {
+                    parse_models_json_efforts(item)
+                };
             let (provider, provider_source) = match slug {
                 "antigravity" => (ProviderKind::AntigravityAcp, ProviderSourceKind::ModelsJson),
                 "gemini-web" => (ProviderKind::GeminiWebTasks, ProviderSourceKind::ModelsJson),
@@ -1108,5 +1115,37 @@ mod tests {
         blank.normalize();
         assert_eq!(blank.keymaps.open_folder, "alt+o");
         assert_eq!(blank.keymaps.gw_action_bar, "alt+g");
+    }
+
+    #[test]
+    fn load_antigravity_catalog_strict_collapses_variants_and_strips_orchestrator() {
+        let dir = std::env::temp_dir().join(format!("agy-cfg-cat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cat_path = dir.join("catalog.json");
+        fs::write(
+            &cat_path,
+            r#"{
+                "models": [
+                    {"id": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)", "efforts": ["low", "medium"]},
+                    {"id": "gemini-4-neon-high", "name": "Gemini Neon (High)", "efforts": []},
+                    {"id": "gemini-4-neon-low", "name": "Gemini Neon (Low)", "efforts": []},
+                    {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": []}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_antigravity_catalog_strict(&cat_path)
+            .unwrap()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "gemini-pro-orchestrator");
+        assert!(loaded[0].supported_efforts.is_empty());
+        assert_eq!(loaded[1].id, "gemini-4-neon");
+        assert_eq!(
+            loaded[1].supported_efforts,
+            vec![EffortLevel::Low, EffortLevel::High]
+        );
     }
 }

@@ -330,6 +330,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let guard = TerminalGuard::enter()?;
+    app.set_kitty_enhanced(guard.caps.kitty_keyboard);
+
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
@@ -338,9 +341,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-
-    let guard = TerminalGuard::enter()?;
-    app.set_kitty_enhanced(guard.caps.kitty_keyboard);
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
