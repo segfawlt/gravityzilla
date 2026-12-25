@@ -227,6 +227,41 @@ pub enum HubCommand {
     Quit,
 }
 
+pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
+    let mut has_bootstrap = false;
+    let mut truncated = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        let is_quit = matches!(cmd, HubCommand::Quit);
+        if matches!(cmd, HubCommand::RequestBootstrap) {
+            has_bootstrap = true;
+        }
+        truncated.push(cmd);
+        if is_quit {
+            break;
+        }
+    }
+    let mut emitted_bootstrap = false;
+    let mut seen_details = HashSet::new();
+    let mut out = Vec::with_capacity(truncated.len());
+    for cmd in truncated {
+        match cmd {
+            HubCommand::RequestBootstrap => {
+                if !emitted_bootstrap {
+                    emitted_bootstrap = true;
+                    out.push(cmd);
+                }
+            }
+            HubCommand::LoadSessionDetail(ref id) => {
+                if !has_bootstrap && seen_details.insert(id.clone()) {
+                    out.push(cmd);
+                }
+            }
+            _ => out.push(cmd),
+        }
+    }
+    out
+}
+
 pub struct App {
     pub hub_epoch: u64,
     pub last_seq: u64,
@@ -234,6 +269,8 @@ pub struct App {
     pub active_session_id: Option<String>,
     pub pending_detail_session_id: Option<String>,
     pub active_detail: Option<SessionDetail>,
+    pub active_detail_snapshot_seq: Option<(u64, u64)>,
+    pub live_thinking_msg_id: Option<String>,
     pub models: Vec<ModelEntry>,
     pub pinned_model_ids: Vec<String>,
     pub quota: QuotaSnapshot,
@@ -522,6 +559,8 @@ impl App {
             active_session_id: None,
             pending_detail_session_id: None,
             active_detail: None,
+            active_detail_snapshot_seq: None,
+            live_thinking_msg_id: None,
             models: Vec::new(),
             pinned_model_ids: Vec::new(),
             quota: QuotaSnapshot::default(),
@@ -1224,6 +1263,7 @@ impl App {
                     .map(|s| s.id.clone())
             });
         self.pending_detail_session_id = None;
+        self.active_detail_snapshot_seq = None;
         self.switch_session_draft(next_active.as_deref());
         self.models = boot.models;
         for (k, v) in boot.saved_model_efforts {
@@ -1256,7 +1296,28 @@ impl App {
         }
     }
 
+    fn ensure_active_detail_loaded(&mut self, session_id: &str, cmds: &mut Vec<HubCommand>) {
+        if self.active_session_id.as_deref() == Some(session_id)
+            && self
+                .active_detail
+                .as_ref()
+                .is_none_or(|d| d.summary.id != session_id)
+            && self.pending_detail_session_id.as_deref() != Some(session_id)
+        {
+            self.pending_detail_session_id = Some(session_id.to_string());
+            cmds.push(HubCommand::LoadSessionDetail(session_id.to_string()));
+        }
+    }
+
     pub fn apply_session_detail(&mut self, detail: SessionDetail) {
+        self.apply_session_detail_at(detail, None);
+    }
+
+    pub fn apply_session_detail_at(
+        &mut self,
+        detail: SessionDetail,
+        snapshot_seq: Option<(u64, u64)>,
+    ) {
         if let Some(ref pending) = self.pending_detail_session_id {
             if pending != &detail.summary.id {
                 return;
@@ -1271,6 +1332,9 @@ impl App {
             self.margin_scroll = 0;
             self.btw_scroll = 0;
         }
+        if switched || detail.summary.phase != SessionPhase::Working {
+            self.live_thinking_msg_id = None;
+        }
         if let Some(pos) = self.sessions.iter().position(|s| s.id == detail.summary.id) {
             self.sessions[pos] = detail.summary.clone();
         } else {
@@ -1278,15 +1342,24 @@ impl App {
             self.sessions.sort_by_key(|s| s.slot_number);
         }
         self.picker.preview_effort = detail.summary.desired_effort;
+        self.active_detail_snapshot_seq = snapshot_seq;
         self.active_detail = Some(detail);
     }
 
     pub fn apply_envelope(&mut self, env: HubEnvelope, now_ms: u64) -> Vec<HubCommand> {
+        let is_snapshot_required = matches!(env.payload, HubPayload::SnapshotRequired { .. });
         if self.hub_epoch != 0 && env.hub_epoch != self.hub_epoch {
             return vec![HubCommand::RequestBootstrap];
         }
+        if self.hub_epoch != 0
+            && env.hub_epoch == self.hub_epoch
+            && env.seq <= self.last_seq
+            && !is_snapshot_required
+        {
+            return Vec::new();
+        }
         self.hub_epoch = env.hub_epoch;
-        if env.seq > self.last_seq {
+        if !is_snapshot_required && env.seq > self.last_seq {
             self.last_seq = env.seq;
         }
         let mut cmds = Vec::new();
@@ -1307,6 +1380,11 @@ impl App {
                 {
                     det.summary = session.clone();
                 }
+                if self.active_session_id.as_deref() == Some(session.id.as_str())
+                    && session.phase != SessionPhase::Working
+                {
+                    self.live_thinking_msg_id = None;
+                }
                 if self.active_session_id.is_none() && !session.archived {
                     self.switch_session_draft(Some(&session.id));
                     self.take_pending_draft_for_session(&session);
@@ -1314,6 +1392,10 @@ impl App {
                 } else if self.active_session_id.as_deref() == Some(session.id.as_str())
                     && session.archived
                 {
+                    if self.pending_detail_session_id.as_deref() == Some(session.id.as_str()) {
+                        self.pending_detail_session_id = None;
+                    }
+                    self.active_detail_snapshot_seq = None;
                     let next = self
                         .sessions
                         .iter()
@@ -1325,6 +1407,8 @@ impl App {
                     } else {
                         self.active_detail = None;
                     }
+                } else if !session.archived {
+                    self.ensure_active_detail_loaded(&session.id, &mut cmds);
                 }
                 self.switcher.active_session_id = self.active_session_id.clone();
                 if self.overlay == ActiveOverlay::SessionSwitcher {
@@ -1345,7 +1429,11 @@ impl App {
                     self.confirm_delete_target = self.confirm_delete_targets.first().cloned();
                 }
                 self.sessions.retain(|s| s.id != session_id);
+                if self.pending_detail_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.pending_detail_session_id = None;
+                }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.active_detail_snapshot_seq = None;
                     let next = self
                         .sessions
                         .iter()
@@ -1373,13 +1461,37 @@ impl App {
             } => {
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
-                    && !det.messages.iter().any(|m| m.id == message.id)
                 {
-                    det.messages.push(message);
-                    if self.scroll_offset_from_bottom > 0 {
-                        self.scroll_offset_from_bottom =
-                            self.scroll_offset_from_bottom.saturating_add(1);
+                    if self
+                        .active_detail_snapshot_seq
+                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
+                    {
+                        return cmds;
                     }
+                    if let Some(existing) = det.messages.iter_mut().find(|m| m.id == message.id) {
+                        if message.text.len() >= existing.text.len() {
+                            existing.text = message.text;
+                        }
+                        match (existing.thought.as_mut(), message.thought) {
+                            (Some(cur), Some(inc)) => {
+                                if inc.len() >= cur.len() {
+                                    *cur = inc;
+                                }
+                            }
+                            (None, Some(inc)) => existing.thought = Some(inc),
+                            _ => {}
+                        }
+                        existing.tool_calls = message.tool_calls;
+                        existing.is_recovered = message.is_recovered;
+                    } else {
+                        det.messages.push(message);
+                        if self.scroll_offset_from_bottom > 0 {
+                            self.scroll_offset_from_bottom =
+                                self.scroll_offset_from_bottom.saturating_add(1);
+                        }
+                    }
+                } else {
+                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
                 }
             }
             HubPayload::TurnDelta {
@@ -1391,6 +1503,21 @@ impl App {
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
                 {
+                    if self
+                        .active_detail_snapshot_seq
+                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
+                    {
+                        return cmds;
+                    }
+                    if thought_delta.as_deref().is_some_and(|t| !t.is_empty())
+                        && text_delta.is_empty()
+                    {
+                        self.live_thinking_msg_id = Some(message_id.clone());
+                    } else if !text_delta.is_empty()
+                        && self.live_thinking_msg_id.as_deref() == Some(message_id.as_str())
+                    {
+                        self.live_thinking_msg_id = None;
+                    }
                     if let Some(msg) = det.messages.iter_mut().find(|m| m.id == message_id) {
                         msg.text.push_str(&text_delta);
                         if let Some(td) = thought_delta {
@@ -1411,6 +1538,8 @@ impl App {
                                 self.scroll_offset_from_bottom.saturating_add(1);
                         }
                     }
+                } else {
+                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
                 }
             }
             HubPayload::BtwUpdated {
@@ -1421,8 +1550,16 @@ impl App {
                 if let Some(ref mut det) = self.active_detail
                     && det.summary.id == session_id
                 {
+                    if self
+                        .active_detail_snapshot_seq
+                        .is_some_and(|(ep, sq)| env.hub_epoch == ep && env.seq <= sq)
+                    {
+                        return cmds;
+                    }
                     det.btw_tabs = tabs;
                     det.active_btw_tab = active_tab;
+                } else {
+                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
                 }
             }
             HubPayload::Toast { event } => match event {
@@ -5106,11 +5243,13 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Char('r') => self
-                .active_session_id
-                .clone()
-                .map(|id| vec![HubCommand::LoadSessionDetail(id)])
-                .unwrap_or_default(),
+            KeyCode::Char('r' | 'R') => {
+                let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
+                if let Some(id) = self.active_session_id.clone() {
+                    cmds.push(HubCommand::LoadSessionDetail(id));
+                }
+                cmds
+            }
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Char('q') => {
                 self.set_focus(FocusPane::CenterComposer);
                 Vec::new()
@@ -5598,9 +5737,11 @@ impl App {
                         }
                     }
                     MarginCmdAction::Refresh => {
+                        let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
                         if let Some(sid) = self.active_session_id.clone() {
-                            return vec![HubCommand::LoadSessionDetail(sid)];
+                            cmds.push(HubCommand::LoadSessionDetail(sid));
                         }
+                        return cmds;
                     }
                 }
                 Vec::new()

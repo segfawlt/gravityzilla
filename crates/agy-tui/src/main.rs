@@ -33,8 +33,8 @@ fn set_error(app: &mut App, err: impl std::fmt::Display) {
 
 async fn fetch_and_apply_detail(client: &HubClient, app: &mut App, session_id: &str) {
     app.pending_detail_session_id = Some(session_id.to_string());
-    match client.get_session(session_id).await {
-        Ok(det) => app.apply_session_detail(det),
+    match client.get_session_with_cursor(session_id).await {
+        Ok((det, snap_seq)) => app.apply_session_detail_at(det, snap_seq),
         Err(err) => {
             if app.pending_detail_session_id.as_deref() == Some(session_id) {
                 app.pending_detail_session_id = None;
@@ -82,7 +82,10 @@ async fn execute_hub_command(
                         app.status_banner = Some("Configuration reloaded.".to_string());
                     }
                 }
-                Err(err) => set_error(app, err),
+                Err(err) => {
+                    app.pending_detail_session_id = None;
+                    set_error(app, err);
+                }
             }
         }
         HubCommand::LoadSessionDetail(id) => {
@@ -395,14 +398,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
             }
-            Some(env) = sse_rx.recv() => {
-                if (app.hub_epoch == 0 || env.hub_epoch == app.hub_epoch)
-                    && let Ok(mut cur) = sse_cursor.lock()
-                {
-                    *cur = Some((env.hub_epoch, env.seq));
+            Some(first_env) = sse_rx.recv() => {
+                let now = now_ms();
+                let mut batch_cmds = Vec::new();
+                let mut cur_env = Some(first_env);
+                let mut drained = 0usize;
+                while let Some(env) = cur_env.take() {
+                    let is_snap_req = matches!(
+                        env.payload,
+                        agy_core::types::HubPayload::SnapshotRequired { .. }
+                    );
+                    let env_ep = env.hub_epoch;
+                    let env_seq = env.seq;
+                    batch_cmds.extend(app.apply_envelope(env, now));
+                    if !is_snap_req
+                        && app.hub_epoch != 0
+                        && env_ep == app.hub_epoch
+                        && env_seq == app.last_seq
+                        && let Ok(mut cur) = sse_cursor.lock()
+                    {
+                        *cur = Some((app.hub_epoch, app.last_seq));
+                    }
+                    drained += 1;
+                    if drained >= 512 {
+                        break;
+                    }
+                    cur_env = sse_rx.try_recv().ok();
                 }
-                let cmds = app.apply_envelope(env, now_ms());
-                for cmd in cmds {
+                for cmd in agy_tui::app::coalesce_batch_commands(batch_cmds) {
+                    if let HubCommand::LoadSessionDetail(ref id) = cmd
+                        && app.active_session_id.as_deref() != Some(id.as_str())
+                    {
+                        if app.pending_detail_session_id.as_deref() == Some(id.as_str()) {
+                            app.pending_detail_session_id = None;
+                        }
+                        continue;
+                    }
                     if execute_hub_command(&client, cmd, &mut app, &sse_cursor).await {
                         return Ok(());
                     }

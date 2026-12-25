@@ -13,7 +13,7 @@ use agy_core::types::{
     WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use bytes::Bytes;
-use http::{Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -150,8 +150,10 @@ impl HubClient {
         path_and_query: &str,
         body_bytes: Bytes,
     ) -> Result<(StatusCode, Incoming), String> {
-        self.send_raw_with_timeout(method, path_and_query, body_bytes, REQUEST_TIMEOUT)
-            .await
+        let (status, _headers, body) = self
+            .send_raw_with_headers(method, path_and_query, body_bytes, REQUEST_TIMEOUT)
+            .await?;
+        Ok((status, body))
     }
 
     async fn send_raw_with_timeout(
@@ -161,6 +163,19 @@ impl HubClient {
         body_bytes: Bytes,
         timeout: Duration,
     ) -> Result<(StatusCode, Incoming), String> {
+        let (status, _headers, body) = self
+            .send_raw_with_headers(method, path_and_query, body_bytes, timeout)
+            .await?;
+        Ok((status, body))
+    }
+
+    async fn send_raw_with_headers(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body_bytes: Bytes,
+        timeout: Duration,
+    ) -> Result<(StatusCode, HeaderMap, Incoming), String> {
         let req = Request::builder()
             .method(method)
             .uri(path_and_query)
@@ -187,7 +202,8 @@ impl HubClient {
                         .send_request(req)
                         .await
                         .map_err(|e| format!("http1 uds request {path_and_query}: {e}"))?;
-                    Ok((resp.status(), resp.into_body()))
+                    let (parts, body) = resp.into_parts();
+                    Ok((parts.status, parts.headers, body))
                 }
                 Transport::Tcp(addr) => {
                     let stream = TcpStream::connect(addr)
@@ -204,7 +220,8 @@ impl HubClient {
                         .send_request(req)
                         .await
                         .map_err(|e| format!("http1 tcp request {path_and_query}: {e}"))?;
-                    Ok((resp.status(), resp.into_body()))
+                    let (parts, body) = resp.into_parts();
+                    Ok((parts.status, parts.headers, body))
                 }
             }
         };
@@ -283,8 +300,33 @@ impl HubClient {
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<SessionDetail, String> {
-        self.request_json(Method::GET, &format!("/v1/sessions/{session_id}"), None)
-            .await
+        let (det, _) = self.get_session_with_cursor(session_id).await?;
+        Ok(det)
+    }
+
+    pub async fn get_session_with_cursor(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionDetail, Option<(u64, u64)>), String> {
+        let path = format!("/v1/sessions/{session_id}");
+        let (status, headers, body) = self
+            .send_raw_with_headers(Method::GET, &path, Bytes::new(), REQUEST_TIMEOUT)
+            .await?;
+        let cursor = headers
+            .get("x-agy-snapshot-seq")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split_once(':'))
+            .and_then(|(ep, sq)| Some((ep.parse().ok()?, sq.parse().ok()?)));
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
+                .await?;
+        if !status.is_success() {
+            let txt = String::from_utf8_lossy(&collected);
+            return Err(format!("HTTP {status} on {path}: {txt}"));
+        }
+        let det = serde_json::from_slice::<SessionDetail>(&collected)
+            .map_err(|e| format!("decode json {path}: {e}"))?;
+        Ok((det, cursor))
     }
 
     pub async fn activate_session(&self, session_id: &str) -> Result<SessionSummary, String> {
