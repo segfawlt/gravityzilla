@@ -55,5 +55,5 @@ System-level contract and `agy` harness conventions. Repo-specific rules belong 
 
 Enforced mechanically by Watchdog `PreToolUse` (Desktop + CLI) and CLI `~/.gemini/antigravity-cli/settings.json` `permissions.deny`. Never attempt workarounds.
 
-- **Blocked paths (read/write/list/grep/`@`/rm):** `~/Downloads`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.git-credentials`, `.env*` (except `.env.example`/`.env.sample`/`.env.template`), `*.pem`, `*.key`, `*.p12`, `*.jks`, `*credentials*`.
+- **Blocked paths (read/write/list/grep/`@`/rm):** `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.git-credentials`, `.env*` (except `.env.example`/`.env.sample`/`.env.template`), `*.pem`, `*.key`, `*.p12`, `*.jks`, `*credentials*`.
 - **Blocked env dumps:** Standalone `env`, `printenv`, bare `set`, `export -p`, `declare -x`, `/proc/*/environ`, or echoing secrets. If a specific env value is needed, ask the user.

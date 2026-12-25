@@ -1438,7 +1438,6 @@ class WatchdogTestCase(unittest.TestCase):
 
         home = Path.home()
         blocked_file_cases = [
-            ("read_file", {"Path": str(home / "Downloads" / "secret.txt")}),
             ("view_file", {"AbsolutePath": str(home / ".ssh" / "id_ed25519")}),
             ("read_file", {"Path": "~/.gnupg/secring.gpg"}),
             ("read_file", {"Path": "~/.aws/credentials"}),
@@ -1456,7 +1455,6 @@ class WatchdogTestCase(unittest.TestCase):
             ("read_file", {"Path": str(self.tmp / "credentials.json")}),
             ("read_file", {"Path": str(self.tmp / "db-credentials.yaml")}),
             ("grep_search", {"SearchPath": str(home / ".ssh"), "Query": "BEGIN"}),
-            ("list_dir", {"DirectoryPath": str(home / "Downloads")}),
             ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": [".env"]}),
             ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": ["*.pem"]}),
             ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": [".env*"]}),
@@ -1498,7 +1496,6 @@ class WatchdogTestCase(unittest.TestCase):
         blocked_cmds = [
             "cat ~/.ssh/id_rsa",
             "cat $HOME/.aws/credentials",
-            "ls ~/Downloads",
             "cd ~/.ssh && ls",
             "cd $HOME && cat .ssh/id_rsa",
             "cd -P $HOME && cat .ssh/id_rsa",

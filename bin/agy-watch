@@ -2259,7 +2259,6 @@ SECRET_PATH_ARG_KEYS = (
 SECRET_EXTS = frozenset({".pem", ".key", ".p12", ".jks"})
 PROTECTED_GLOB_SEGMENTS = frozenset(
     {
-        "Downloads",
         ".ssh",
         ".gnupg",
         ".aws",
@@ -2281,7 +2280,6 @@ SECRET_REDIRECT_PREFIX_RE = re.compile(r"^(?:[12]|&)?(?:>>?|<<?|<)")
 def _protected_home_paths() -> tuple[Path, ...]:
     home = Path.home()
     return (
-        home / "Downloads",
         home / ".ssh",
         home / ".gnupg",
         home / ".aws",
