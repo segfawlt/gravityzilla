@@ -821,3 +821,124 @@ for line in sys.stdin:
     srv.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
+    use agy_core::types::{ChatMessage, HubPayload, MessageRole};
+
+    let base = PathBuf::from(format!("/tmp/agy-e2e-burst-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let paths = resolve_hub_paths_from_env(
+        Some(&base.join("run")),
+        Some(&base.join("state")),
+        Some(&base.join("data")),
+        &base,
+    );
+    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
+    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(StaticTailscaleProvider),
+        Duration::from_secs(30),
+        false,
+    )
+    .unwrap();
+    let router = build_api_router(ctx.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(uds_listener, router).await;
+    });
+
+    let client = HubClient::from_unix(&paths.sock_path);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.health().await.is_err() {
+        assert!(Instant::now() < deadline, "hub UDS health timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let mut app = App::new(base.display().to_string());
+    app.apply_bootstrap(boot);
+
+    let summary = client
+        .create_session(&CreateSessionRequest {
+            cwd: base.display().to_string(),
+            title: Some("Burst".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+        })
+        .await
+        .unwrap();
+    let det = client.get_session(&summary.id).await.unwrap();
+    app.apply_session_detail(det);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    // Wait briefly so the SSE subscription attaches before emitting 1,200 events.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let mut st = ctx.state.lock().await;
+        st.emit(HubPayload::MessageAppended {
+            session_id: summary.id.clone(),
+            message: ChatMessage {
+                id: "burst-m1".into(),
+                role: MessageRole::Assistant,
+                text: String::new(),
+                thought: None,
+                created_at_ms: 1_000,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+        });
+        for i in 0..1_200u32 {
+            st.emit(HubPayload::TurnDelta {
+                session_id: summary.id.clone(),
+                message_id: "burst-m1".into(),
+                text_delta: format!("{i},"),
+                thought_delta: None,
+            });
+        }
+    }
+
+    let mut received_deltas = 0usize;
+    let mut saw_snapshot_required = false;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while received_deltas < 1_200 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out after {received_deltas}/1200 deltas (snapshot_required={saw_snapshot_required})"
+        );
+        if let Ok(Some(env)) =
+            tokio::time::timeout(Duration::from_millis(100), sse_rx.recv()).await
+        {
+            if matches!(env.payload, HubPayload::SnapshotRequired { .. }) {
+                saw_snapshot_required = true;
+            }
+            if matches!(env.payload, HubPayload::TurnDelta { .. }) {
+                received_deltas += 1;
+            }
+            let _ = app.apply_envelope(env, 2_000);
+        }
+    }
+
+    assert!(!saw_snapshot_required, "unexpected SnapshotRequired lag event");
+    let expected: String = (0..1_200u32).map(|i| format!("{i},")).collect();
+    let msg = app
+        .active_messages()
+        .iter()
+        .find(|m| m.id == "burst-m1")
+        .expect("missing burst-m1");
+    assert_eq!(msg.text, expected);
+
+    sse_task.abort();
+    server_task.abort();
+    let _ = fs::remove_dir_all(&base);
+}

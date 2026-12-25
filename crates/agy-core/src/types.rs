@@ -531,6 +531,8 @@ pub struct QuotaBucket {
     pub window: String,
     pub remaining_pct: u8,
     pub reset_at_ms: Option<u64>,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +729,7 @@ pub enum AgyCommandRequest {
     GwSave,
     MemoryStatus,
     MemorySync,
+    RefreshQuota,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

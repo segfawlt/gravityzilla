@@ -25,8 +25,11 @@ struct RawGroup {
 struct RawBucket {
     id: String,
     window: String,
-    remaining_fraction: f64,
+    #[serde(default)]
+    remaining_fraction: Option<f64>,
     reset_time: Option<String>,
+    #[serde(default)]
+    disabled: bool,
 }
 
 fn normalize_group(raw: &str) -> (String, String, String) {
@@ -128,16 +131,33 @@ pub fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<QuotaSnapshot> {
     }
     let mut groups: Vec<QuotaGroup> = Vec::new();
     for rg in p.command?.data?.groups {
-        if !rg.buckets.iter().all(|b| b.remaining_fraction.is_finite()) {
+        let (key, name, short_name) = normalize_group(&rg.name);
+        let mapped: Vec<QuotaBucket> = rg
+            .buckets
+            .into_iter()
+            .filter_map(|b| {
+                if b.disabled {
+                    return Some(QuotaBucket {
+                        id: b.id,
+                        window: b.window,
+                        remaining_pct: 0,
+                        reset_at_ms: None,
+                        disabled: true,
+                    });
+                }
+                let frac = b.remaining_fraction.filter(|f| f.is_finite())?;
+                Some(QuotaBucket {
+                    id: b.id,
+                    window: b.window,
+                    remaining_pct: (frac.clamp(0.0, 1.0) * 100.0).round() as u8,
+                    reset_at_ms: b.reset_time.as_deref().and_then(parse_reset_time_ms),
+                    disabled: false,
+                })
+            })
+            .collect();
+        if mapped.is_empty() {
             continue;
         }
-        let (key, name, short_name) = normalize_group(&rg.name);
-        let mapped = rg.buckets.into_iter().map(|b| QuotaBucket {
-            id: b.id,
-            window: b.window,
-            remaining_pct: (b.remaining_fraction.clamp(0.0, 1.0) * 100.0).round() as u8,
-            reset_at_ms: b.reset_time.as_deref().and_then(parse_reset_time_ms),
-        });
         if let Some(g) = groups.iter_mut().find(|g| g.key == key) {
             g.buckets.extend(mapped);
         } else {
@@ -145,7 +165,7 @@ pub fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<QuotaSnapshot> {
                 key,
                 name,
                 short_name,
-                buckets: mapped.collect(),
+                buckets: mapped,
             });
         }
     }
@@ -223,10 +243,39 @@ pub fn render_quota_bar_10(remaining_pct: u8) -> String {
     s
 }
 
+pub fn quota_window_label(window: &str) -> &str {
+    let trimmed = window.trim();
+    if trimmed.to_ascii_lowercase().contains("5h") {
+        "5h"
+    } else if trimmed.to_ascii_lowercase().contains("week") || trimmed.eq_ignore_ascii_case("wk") {
+        "wk"
+    } else {
+        trimmed
+    }
+}
+
+pub fn format_local_hhmm(epoch_ms: u64) -> String {
+    #[cfg(unix)]
+    {
+        let secs = (epoch_ms / 1_000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+        if !ptr.is_null() {
+            return format!(
+                "{:02}:{:02}",
+                tm.tm_hour.clamp(0, 23),
+                tm.tm_min.clamp(0, 59)
+            );
+        }
+    }
+    let total_mins = (epoch_ms / 60_000) % (24 * 60);
+    format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
+}
+
 pub fn primary_remaining_pct(quota: &QuotaSnapshot, group_key: &str) -> Option<(u8, Option<u64>)> {
     let target = group_key.trim().to_ascii_lowercase();
     let g = quota.groups.iter().find(|g| g.key.to_ascii_lowercase() == target)?;
-    let b = g.buckets.iter().min_by(|a, b| {
+    let b = g.buckets.iter().filter(|b| !b.disabled).min_by(|a, b| {
         a.remaining_pct
             .cmp(&b.remaining_pct)
             .then_with(|| window_rank(&a.window).cmp(&window_rank(&b.window)))
@@ -253,5 +302,64 @@ mod tests {
         assert_eq!(format_quota_reset(Some(500), 50, 1_000, false), "now");
         assert_eq!(format_quota_reset(Some(9_000), 100, 1_000, false), "");
         assert_eq!(format_quota_reset(Some(1_000 + 27 * 3_600_000), 50, 1_000, false), "1d3h");
+    }
+
+    #[test]
+    fn parses_disabled_buckets_without_false_blocking_and_formats_local_clock() {
+        let raw = r#"{
+            "status":"SUCCESS",
+            "command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.851587176322937,"reset_time":"2026-12-27T04:59:59Z"},
+                    {"id":"gemini-5h","window":"5h","remaining_fraction":0.7928107380867004,"reset_time":"2026-12-25T22:29:26Z"}
+                ]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-28T21:41:59Z"},
+                    {"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}
+                ]}
+            ]}}
+        }"#;
+        let snap = parse_agy_usage_json(raw, 1_798_228_105_000).unwrap();
+        let gem = snap.groups.iter().find(|g| g.key == "gemini").unwrap();
+        assert_eq!(gem.buckets[0].id, "gemini-5h");
+        assert_eq!(gem.buckets[0].remaining_pct, 79);
+        assert!(!gem.buckets[0].disabled);
+        assert_eq!(gem.buckets[1].id, "gemini-weekly");
+        assert_eq!(gem.buckets[1].remaining_pct, 85);
+        assert!(!gem.buckets[1].disabled);
+        assert_eq!(primary_remaining_pct(&snap, "gemini").unwrap().0, 79);
+
+        let cla = snap.groups.iter().find(|g| g.key == "claude").unwrap();
+        assert_eq!(cla.buckets[0].id, "3p-5h");
+        assert!(cla.buckets[0].disabled);
+        assert_eq!(cla.buckets[0].remaining_pct, 0);
+        assert_eq!(cla.buckets[0].reset_at_ms, None);
+        assert_eq!(cla.buckets[1].id, "3p-weekly");
+        assert!(!cla.buckets[1].disabled);
+        assert_eq!(cla.buckets[1].remaining_pct, 0);
+        assert_eq!(primary_remaining_pct(&snap, "claude").unwrap().0, 0);
+
+        let disabled_zero_raw = r#"{
+            "status":"SUCCESS",
+            "command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-27T04:59:59Z"},
+                    {"id":"gemini-5h","window":"5h","disabled":true,"remaining_fraction":0.0}
+                ]}
+            ]}}
+        }"#;
+        let snap2 = parse_agy_usage_json(disabled_zero_raw, 1_000).unwrap();
+        assert_eq!(primary_remaining_pct(&snap2, "gemini").unwrap().0, 80);
+
+        assert_eq!(quota_window_label("5h"), "5h");
+        assert_eq!(quota_window_label("weekly"), "wk");
+        assert_eq!(quota_window_label("daily"), "daily");
+
+        let clock = format_local_hhmm(1_798_228_105_000);
+        assert_eq!(clock.len(), 5);
+        assert_eq!(clock.as_bytes()[2], b':');
+        let hh: u8 = clock[0..2].parse().unwrap();
+        let mm: u8 = clock[3..5].parse().unwrap();
+        assert!(hh < 24 && mm < 60);
     }
 }

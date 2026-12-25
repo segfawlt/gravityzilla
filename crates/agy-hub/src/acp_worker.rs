@@ -706,7 +706,8 @@ impl AcpWorkerManager {
             AgyCommandRequest::GwReload
             | AgyCommandRequest::GwSave
             | AgyCommandRequest::MemoryStatus
-            | AgyCommandRequest::MemorySync => Ok(AgyCommandResponse {
+            | AgyCommandRequest::MemorySync
+            | AgyCommandRequest::RefreshQuota => Ok(AgyCommandResponse {
                 message: "Handled by hub".to_string(),
                 auth_methods: vec![],
                 saved_sessions: vec![],

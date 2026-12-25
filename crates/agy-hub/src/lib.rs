@@ -67,7 +67,8 @@ use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-pub const MAX_REPLAY_EVENTS: usize = 256;
+pub const MAX_REPLAY_EVENTS: usize = 4096;
+pub const QUOTA_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_TOAST_INBOX: usize = 200;
 pub const UNDO_ARCHIVE_TTL_MS: u64 = 8_000;
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
@@ -999,6 +1000,7 @@ pub struct AppContext {
     pub acp_bin_override: Option<PathBuf>,
     pub warn_missing_acp_bin: bool,
     pub shutdown_tx: watch::Sender<bool>,
+    quota_refresh_lock: Arc<Mutex<()>>,
     acp_mgr: Arc<std::sync::Mutex<Option<Arc<AcpWorkerManager>>>>,
     acp_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
     acp_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<AcpWorkerEvent>>>>,
@@ -1031,6 +1033,7 @@ impl AppContext {
             acp_bin_override: None,
             warn_missing_acp_bin: false,
             shutdown_tx,
+            quota_refresh_lock: Arc::new(Mutex::new(())),
             acp_mgr: Arc::new(std::sync::Mutex::new(None)),
             acp_tx,
             acp_rx: Arc::new(std::sync::Mutex::new(Some(acp_rx))),
@@ -1040,9 +1043,12 @@ impl AppContext {
         })
     }
 
-    pub async fn refresh_quota_from_cli(&self) {
+    pub async fn refresh_quota_from_cli(&self) -> bool {
+        let Ok(_refresh_guard) = self.quota_refresh_lock.try_lock() else {
+            return false;
+        };
         let Some((bin, _)) = resolve_agy_agent_command() else {
-            return;
+            return false;
         };
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(["usage", "--json"])
@@ -1051,22 +1057,41 @@ impl AppContext {
             .stderr(Stdio::null());
         configure_child_safety(&mut cmd);
         let Ok(mut child) = cmd.spawn() else {
-            return;
+            return false;
         };
+        let child_pid = child.id();
         let Some(stdout) = child.stdout.take() else {
-            return;
+            if let Some(pid) = child_pid {
+                kill_process_group(pid);
+            }
+            let _ = child.wait().await;
+            return false;
         };
-        let Ok(out) = read_pipe_draining(stdout, MAX_CHILD_PIPE_BYTES).await else {
-            return;
+        let res = tokio::time::timeout(QUOTA_CLI_TIMEOUT, async {
+            let out = read_pipe_draining(stdout, MAX_CHILD_PIPE_BYTES).await?;
+            let status = child.wait().await?;
+            Ok::<_, io::Error>((out, status))
+        })
+        .await;
+        let Ok(Ok((out, status))) = res else {
+            if let Some(pid) = child_pid {
+                kill_process_group(pid);
+            }
+            let _ = child.wait().await;
+            return false;
         };
-        let _ = child.wait().await;
+        if !status.success() {
+            return false;
+        }
         if let Ok(raw) = String::from_utf8(out.bytes)
             && let Some(snap) = parse_agy_usage_json(&raw, now_ms())
         {
             let mut st = self.state.lock().await;
             st.quota = snap.clone();
             st.emit(HubPayload::QuotaUpdated { quota: snap });
+            return true;
         }
+        false
     }
 
     fn acp_manager(&self) -> Arc<AcpWorkerManager> {
@@ -1151,6 +1176,16 @@ impl AppContext {
             let is_gw = summary.provider == ProviderKind::GeminiWebTasks;
             let hist = rec.detail.messages.clone();
             let asst_msg_id = job.message_id.clone();
+            let asst_msg = ChatMessage {
+                id: asst_msg_id.clone(),
+                role: MessageRole::Assistant,
+                text: String::new(),
+                thought: None,
+                created_at_ms: now,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            };
+            rec.detail.messages.push(asst_msg.clone());
             rec.active_prompt_msg_id = Some(asst_msg_id.clone());
             let gw_cfg = st.config.gemini_web.clone();
             let state_dir = st.state_dir.clone();
@@ -1158,6 +1193,10 @@ impl AppContext {
             st.emit(HubPayload::MessageAppended {
                 session_id: sid.clone(),
                 message: user_msg,
+            });
+            st.emit(HubPayload::MessageAppended {
+                session_id: sid.clone(),
+                message: asst_msg,
             });
             st.emit(HubPayload::SessionUpsert { session: summary });
             (is_gw, init, job, gw_cfg, state_dir, binding, hist, asst_msg_id)
@@ -1735,7 +1774,14 @@ async fn create_session(
 async fn get_session(State(ctx): State<AppContext>, AxumPath(id): AxumPath<String>) -> Response {
     let st = ctx.state.lock().await;
     match st.sessions.get(&id) {
-        Some(rec) => (StatusCode::OK, Json(rec.detail.clone())).into_response(),
+        Some(rec) => {
+            let cursor = format!("{}:{}", st.hub_epoch, st.seq);
+            let mut resp = (StatusCode::OK, Json(rec.detail.clone())).into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&cursor) {
+                resp.headers_mut().insert("x-agy-snapshot-seq", val);
+            }
+            resp
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "not found" })),
@@ -2128,8 +2174,9 @@ async fn send_prompt(
             rec.detail.summary.context_tokens,
             format!("cmp-{}", now),
         );
+        let active_asst_id = job.message_id.clone();
         let asst_msg = ChatMessage {
-            id: assistant_msg_id.clone(),
+            id: active_asst_id.clone(),
             role: MessageRole::Assistant,
             text: String::new(),
             thought: None,
@@ -2138,7 +2185,7 @@ async fn send_prompt(
             is_recovered: false,
         };
         rec.detail.messages.push(asst_msg.clone());
-        rec.active_prompt_msg_id = Some(assistant_msg_id.clone());
+        rec.active_prompt_msg_id = Some(active_asst_id.clone());
         let summary = rec.detail.summary.clone();
         let seq_now = st.seq;
         st.emit(HubPayload::MessageAppended {
@@ -2167,7 +2214,7 @@ async fn send_prompt(
         let mgr = ctx.acp_manager();
         let state_clone = ctx.state.clone();
         let sid_err = session_id;
-        let asst_err = assistant_msg_id;
+        let asst_err = active_asst_id;
         tokio::spawn(async move {
             if let Err(err) = mgr.send_prompt(init, job).await {
                 handle_acp_send_prompt_error(state_clone, sid_err, asst_err, err).await;
@@ -4084,6 +4131,22 @@ async fn agy_command(
             )
                 .into_response();
         }
+        AgyCommandRequest::RefreshQuota => {
+            let refresh_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let _ = refresh_ctx.refresh_quota_from_cli().await;
+            });
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: "Refreshing usage quota...".to_string(),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
         _ => {}
     }
     if let AgyCommandRequest::LoadSavedSession {
@@ -4612,7 +4675,7 @@ mod tests {
 
         {
             let mut st = ctx.state.lock().await;
-            for i in 0..300 {
+            for i in 0..(MAX_REPLAY_EVENTS + 44) {
                 st.emit(HubPayload::SessionRemoved {
                     session_id: format!("ov-{i}"),
                 });
@@ -6151,6 +6214,59 @@ for line in sys.stdin:
         .await;
         assert_eq!(cp_code, 400, "collide prompt body: {cp_body}");
         assert!(cp_body.contains("external_provider_unsupported"));
+        let _ = fs::remove_dir_all(&paths.state_dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_next_queued_emits_assistant_placeholder_message() {
+        let paths = temp_paths("queued-placeholder");
+        let mut ctx = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale { login: Some("owner@example.com".into()) }),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        ctx.acp_bin_override = Some(paths.state_dir.join("nonexistent-agy"));
+        let addr = spawn_tcp(ctx.clone()).await;
+        let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+        let (code, created) = raw_http_post(
+            addr,
+            "/v1/sessions",
+            &serde_json::json!({ "cwd": paths.state_dir.display().to_string(), "title": "Q" }).to_string(),
+            &hdrs,
+        )
+        .await;
+        assert_eq!(code, 201, "create body: {created}");
+        let sess: SessionSummary = serde_json::from_str(&created).unwrap();
+        {
+            let mut st = ctx.state.lock().await;
+            let rec = st.sessions.get_mut(&sess.id).unwrap();
+            rec.detail.summary.phase = SessionPhase::Idle;
+            rec.queued_prompts.push_back(AcpPromptJob {
+                message_id: "asst-q1".into(),
+                text: "run queued".into(),
+                attachments: Vec::new(),
+                is_compact: false,
+            });
+        }
+        ctx.dispatch_next_queued(sess.id.clone()).await;
+        let st = ctx.state.lock().await;
+        let rec = &st.sessions[&sess.id];
+        assert_eq!(rec.detail.messages.len(), 2);
+        assert_eq!(rec.detail.messages[0].role, MessageRole::User);
+        assert_eq!(rec.detail.messages[1].role, MessageRole::Assistant);
+        assert_eq!(rec.detail.messages[1].id, "asst-q1");
+        let appended_asst = st.replay.iter().any(|env| {
+            matches!(
+                &env.payload,
+                HubPayload::MessageAppended { session_id, message }
+                    if session_id == &sess.id && message.id == "asst-q1" && message.role == MessageRole::Assistant
+            )
+        });
+        assert!(appended_asst, "expected assistant placeholder MessageAppended in replay");
+        drop(st);
+        let _ = ctx.shutdown_tx.send(true);
         let _ = fs::remove_dir_all(&paths.state_dir);
     }
 }

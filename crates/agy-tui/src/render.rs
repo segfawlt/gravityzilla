@@ -5,7 +5,7 @@ use agy_core::folders::{format_display_path, normalize_clean_path, parse_folder_
 use agy_core::picker_state::{PickerConfigTab, clean_model_name};
 use agy_core::switcher_state::{SwitcherMode, parse_switcher_query};
 use agy_core::quota::{
-    format_quota_reset, primary_remaining_pct, quota_severity, render_quota_bar_10,
+    format_local_hhmm, format_quota_reset, quota_severity, quota_window_label, render_quota_bar_10,
 };
 use agy_core::toast_state::MAX_VISIBLE_TOASTS;
 use agy_core::types::{
@@ -368,9 +368,13 @@ fn format_elapsed(started_ms: Option<u64>, now_ms: u64) -> String {
     }
 }
 
-fn format_hhmm(now_ms: u64) -> String {
-    let total_mins = (now_ms / 60_000) % (24 * 60);
-    format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
+fn format_quota_clock(app: &App, now_ms: u64) -> String {
+    let ts = if app.quota.fetched_at_ms > 0 {
+        app.quota.fetched_at_ms
+    } else {
+        now_ms
+    };
+    format_local_hhmm(ts)
 }
 
 fn wrap_display_width(text: &str, width: usize, max_lines: usize) -> Vec<String> {
@@ -1184,8 +1188,10 @@ fn render_center_chat(
             && !thought.trim().is_empty()
         {
             let key = format!("thought:{msg_idx}");
-            let is_thinking_live =
-                msg_idx + 1 == msgs.len() && active_is_working && m.text.trim().is_empty();
+            let is_thinking_live = msg_idx + 1 == msgs.len()
+                && active_is_working
+                && (m.text.trim().is_empty()
+                    || app.live_thinking_msg_id.as_deref() == Some(m.id.as_str()));
             let expanded = app.is_detail_open(&key, is_thinking_live);
             last_detail = Some((key.clone(), is_thinking_live));
             let hdr_txt = if expanded {
@@ -2283,22 +2289,123 @@ fn render_btw_body(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(slice).style(th.canvas_style()), area);
 }
 
-fn quota_hud_line(app: &App, group_key: &str, label: &str, now_ms: u64) -> Line<'static> {
+fn quota_hud_line(
+    app: &App,
+    group_key: &str,
+    label: &str,
+    avail_width: u16,
+    now_ms: u64,
+) -> Line<'static> {
     let th = &app.theme;
-    if let Some((pct, reset_ms)) = primary_remaining_pct(&app.quota, group_key) {
-        let sev = quota_severity(pct);
-        let reset = format_quota_reset(reset_ms, pct, now_ms, true);
-        let reset_suffix = if reset.is_empty() { String::new() } else { format!(" {reset}") };
-        let bar = render_quota_bar_10(pct);
-        Line::from(vec![
-            Span::styled(format!("{label:<6} wk "), th.muted_style()),
-            Span::styled(format!("{pct:>3}%"), Style::default().fg(th.quota_color(sev)).add_modifier(Modifier::BOLD)),
-            Span::styled(reset_suffix, th.muted_style()),
-            Span::styled(format!(" {bar}"), Style::default().fg(th.quota_color(sev))),
-        ])
-    } else {
-        Line::from(Span::styled(format!("{label:<6} wk  --%"), th.muted_style()))
+    let Some(g) = app
+        .quota
+        .groups
+        .iter()
+        .find(|g| g.key.eq_ignore_ascii_case(group_key))
+    else {
+        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
+    };
+    if g.buckets.is_empty() {
+        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
     }
+    if g.buckets.len() == 1 {
+        let b = &g.buckets[0];
+        let win = quota_window_label(&b.window);
+        if b.disabled {
+            return Line::from(vec![
+                Span::styled(format!("{label:<6} {win} "), th.muted_style()),
+                Span::styled("off", th.muted_style()),
+            ]);
+        }
+        let sev = quota_severity(b.remaining_pct);
+        let compact_reset = avail_width > 0 && (avail_width as usize) < 18;
+        let reset = format_quota_reset(b.reset_at_ms, b.remaining_pct, now_ms, compact_reset);
+        let reset_suffix = if reset.is_empty() {
+            String::new()
+        } else {
+            format!(" {reset}")
+        };
+        let mut spans = vec![
+            Span::styled(format!("{label:<6} {win} "), th.muted_style()),
+            Span::styled(
+                format!("{:>3}%", b.remaining_pct),
+                Style::default()
+                    .fg(th.quota_color(sev))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(reset_suffix, th.muted_style()),
+        ];
+        let prefix_w: usize = spans.iter().map(|s| s.content.width()).sum();
+        if avail_width == 0 || prefix_w + 1 + 12 <= avail_width as usize {
+            let bar = render_quota_bar_10(b.remaining_pct);
+            spans.push(Span::styled(
+                format!(" {bar}"),
+                Style::default().fg(th.quota_color(sev)),
+            ));
+        }
+        return Line::from(spans);
+    }
+
+    let short_label = if group_key.eq_ignore_ascii_case("gemini") {
+        "Gem".to_string()
+    } else if group_key.eq_ignore_ascii_case("claude") {
+        "Cld".to_string()
+    } else {
+        trunc_to_width(label, 3)
+    };
+    let build_multi = |prefix_label: &str,
+                       pad_width: usize,
+                       compact_reset: bool,
+                       sep: &str|
+     -> (Line<'static>, usize) {
+        let mut spans = vec![Span::styled(
+            format!("{prefix_label:<pad_width$} "),
+            th.muted_style(),
+        )];
+        for (idx, b) in g.buckets.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(sep.to_string(), th.muted_style()));
+            }
+            let win = quota_window_label(&b.window);
+            if b.disabled {
+                spans.push(Span::styled(format!("{win} off"), th.muted_style()));
+            } else {
+                let sev = quota_severity(b.remaining_pct);
+                let reset =
+                    format_quota_reset(b.reset_at_ms, b.remaining_pct, now_ms, compact_reset);
+                spans.push(Span::styled(format!("{win} "), th.muted_style()));
+                spans.push(Span::styled(
+                    format!("{}%", b.remaining_pct),
+                    Style::default()
+                        .fg(th.quota_color(sev))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if !reset.is_empty() {
+                    spans.push(Span::styled(format!(" {reset}"), th.muted_style()));
+                }
+            }
+        }
+        let width = spans.iter().map(|s| s.content.width()).sum();
+        (Line::from(spans), width)
+    };
+    let (full_sep, full_sep_w) = build_multi(label, 6, false, " · ");
+    if avail_width == 0 || full_sep_w <= avail_width as usize {
+        return full_sep;
+    }
+    let (full_tight, full_tight_w) = build_multi(label, 6, false, " ");
+    if full_tight_w <= avail_width as usize {
+        return full_tight;
+    }
+    let (short_sep, short_sep_w) = build_multi(&short_label, 3, false, " · ");
+    if short_sep_w <= avail_width as usize {
+        return short_sep;
+    }
+    let (short_tight, short_tight_w) = build_multi(&short_label, 3, false, " ");
+    if short_tight_w <= avail_width as usize {
+        return short_tight;
+    }
+    let (compact_line, _) = build_multi(&short_label, 3, true, " ");
+    compact_line
 }
 
 fn render_pinned_quota_hud(frame: &mut Frame, area: Rect, app: &App, now_ms: u64) {
@@ -2307,8 +2414,8 @@ fn render_pinned_quota_hud(frame: &mut Frame, area: Rect, app: &App, now_ms: u64
     }
     let th = &app.theme;
     let p = &th.palette;
-    let gemini_line = quota_hud_line(app, "gemini", "Gemini", now_ms);
-    let claude_line = quota_hud_line(app, "claude", "Claude", now_ms);
+    let gemini_line = quota_hud_line(app, "gemini", "Gemini", area.width, now_ms);
+    let claude_line = quota_hud_line(app, "claude", "Claude", area.width, now_ms);
     let (diag_ok, watch_ok, done_steps, total_steps) = app
         .active_summary()
         .map(|s| {
@@ -2319,7 +2426,7 @@ fn render_pinned_quota_hud(frame: &mut Frame, area: Rect, app: &App, now_ms: u64
     let d_flag = if diag_ok { "d✓" } else { "d·" };
     let w_flag = if watch_ok { "w✓" } else { "w·" };
     let step_tag = if total_steps > 0 { format!(" {done_steps}/{total_steps}") } else { String::new() };
-    let clock = format_hhmm(now_ms);
+    let clock = format_quota_clock(app, now_ms);
     let status_line = if let Some(worker) = app.attributed_working_session() {
         let elapsed = format_elapsed(worker.started_work_at_ms, now_ms);
         Line::from(vec![
@@ -3780,11 +3887,18 @@ fn render_model_picker_modal(frame: &mut Frame, area: Rect, app: &App, now_ms: u
     );
 
     if let Some(u_rect) = usage_rect {
-        let gemini_line = quota_hud_line(app, "gemini", "Gemini", now_ms);
-        let claude_line = quota_hud_line(app, "claude", "Claude", now_ms);
+        let avail_w = if u_rect.height >= 5 {
+            u_rect
+                .width
+                .saturating_sub(if u_rect.width >= 6 { 4 } else { 2 })
+        } else {
+            u_rect.width
+        };
+        let gemini_line = quota_hud_line(app, "gemini", "Gemini", avail_w, now_ms);
+        let claude_line = quota_hud_line(app, "claude", "Claude", avail_w, now_ms);
         if u_rect.height >= 5 {
             let u_inner = render_rounded_modal_frame(frame, u_rect, "Usage", th, false);
-            let clock = format_hhmm(now_ms);
+            let clock = format_quota_clock(app, now_ms);
             let status_line = Line::from(vec![
                 Span::styled("Status ", th.modal_muted_style()),
                 Span::styled(

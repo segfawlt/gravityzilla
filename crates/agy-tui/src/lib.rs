@@ -90,6 +90,7 @@ mod tests {
                         window: "weekly".to_string(),
                         remaining_pct: 18,
                         reset_at_ms: Some(1_000_000 + 7_200_000),
+                        disabled: false,
                     }],
                 },
                 QuotaGroup {
@@ -101,6 +102,7 @@ mod tests {
                         window: "weekly".to_string(),
                         remaining_pct: 64,
                         reset_at_ms: Some(1_000_000 + 86_400_000),
+                        disabled: false,
                     }],
                 },
             ],
@@ -1500,5 +1502,346 @@ Checking margins.".into()),
         assert!(sw_screen.contains("Tasks"));
         assert!(sw_screen.contains("No Antigravity task data."));
         assert!(sw_screen.contains("o folder"));
+    }
+
+    #[test]
+    fn multi_window_quota_hud_shows_5h_wk_and_disabled_without_mislabeling() {
+        use agy_core::quota::parse_agy_usage_json;
+
+        let now = 1_798_228_066_000u64;
+        let raw = r#"{
+            "status":"SUCCESS",
+            "command":{"data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.851587176322937,"reset_time":"2026-12-27T04:59:59Z"},
+                    {"id":"gemini-5h","window":"5h","remaining_fraction":0.7928107380867004,"reset_time":"2026-12-25T22:29:26Z"}
+                ]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-28T21:41:59Z"},
+                    {"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}
+                ]}
+            ]}}
+        }"#;
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        let s1 = sample_session("s1", 1, "Main", SessionPhase::Idle, None);
+        app.sessions = vec![s1.clone()];
+        app.quota = parse_agy_usage_json(raw, now).unwrap();
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let mut wide = Terminal::new(TestBackend::new(160, 26)).unwrap();
+        wide.draw(|f| render::render(f, &app, now)).unwrap();
+        let wide_screen = buffer_to_string(&wide);
+        assert!(wide_screen.contains("5h 79% 2h41m"), "wide:\n{wide_screen}");
+        assert!(wide_screen.contains("wk 85% 1d9h"), "wide:\n{wide_screen}");
+        assert!(wide_screen.contains("5h off"), "wide:\n{wide_screen}");
+        assert!(wide_screen.contains("wk 0% 3d1h"), "wide:\n{wide_screen}");
+        assert!(!wide_screen.contains("Gemini wk  79%"));
+        assert!(!wide_screen.contains("Claude wk 100%"));
+        assert!(!wide_screen.contains("Claude wk  100%"));
+
+        let mut narrow = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        narrow.draw(|f| render::render(f, &app, now)).unwrap();
+        let narrow_screen = buffer_to_string(&narrow);
+        assert!(narrow_screen.contains("5h 79% 2h41m"), "narrow:\n{narrow_screen}");
+        assert!(narrow_screen.contains("wk 85% 1d9h"), "narrow:\n{narrow_screen}");
+        assert!(narrow_screen.contains("5h off"), "narrow:\n{narrow_screen}");
+        assert!(narrow_screen.contains("wk 0% 3d1h"), "narrow:\n{narrow_screen}");
+
+        let mut ultra_narrow = Terminal::new(TestBackend::new(84, 24)).unwrap();
+        ultra_narrow.draw(|f| render::render(f, &app, now)).unwrap();
+        let ultra_screen = buffer_to_string(&ultra_narrow);
+        assert!(ultra_screen.contains("5h 79% 2h"), "ultra:\n{ultra_screen}");
+        assert!(ultra_screen.contains("wk 85% 1d"), "ultra:\n{ultra_screen}");
+        assert!(ultra_screen.contains("5h off"), "ultra:\n{ultra_screen}");
+        assert!(!ultra_screen.contains("Claude wk 100%"), "ultra:\n{ultra_screen}");
+    }
+
+    #[test]
+    fn live_stream_upserts_tool_calls_reexpands_multi_step_thoughts_and_self_heals() {
+        use agy_core::types::ToolCallView;
+        use crate::app::{HubCommand, coalesce_batch_commands};
+
+        let mut app = App::new("/tmp/gravityzilla".to_string());
+        app.hub_epoch = 1;
+        let s1 = sample_session("s1", 1, "Main", SessionPhase::Working, None);
+        app.sessions = vec![s1.clone()];
+        app.apply_session_detail(SessionDetail {
+            summary: s1,
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 1,
+                payload: HubPayload::MessageAppended {
+                    session_id: "s1".into(),
+                    message: ChatMessage {
+                        id: "m1".into(),
+                        role: MessageRole::Assistant,
+                        text: String::new(),
+                        thought: None,
+                        created_at_ms: 1_000,
+                        tool_calls: Vec::new(),
+                        is_recovered: false,
+                    },
+                },
+            },
+            1_000,
+        );
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: String::new(),
+                    thought_delta: Some("Step 1 thinking".into()),
+                },
+            },
+            1_100,
+        );
+        term.draw(|f| render::render(f, &app, 1_100)).unwrap();
+        let s_step1 = buffer_to_string(&term);
+        assert!(s_step1.contains("- Thought"), "step1:\n{s_step1}");
+        assert!(s_step1.contains("Step 1 thinking"), "step1:\n{s_step1}");
+
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 3,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: "Checking files.".into(),
+                    thought_delta: None,
+                },
+            },
+            1_200,
+        );
+        term.draw(|f| render::render(f, &app, 1_200)).unwrap();
+        let s_text = buffer_to_string(&term);
+        assert!(s_text.contains("+ Thought:"), "text:\n{s_text}");
+        assert!(s_text.contains("Checking files."), "text:\n{s_text}");
+
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 4,
+                payload: HubPayload::MessageAppended {
+                    session_id: "s1".into(),
+                    message: ChatMessage {
+                        id: "m1".into(),
+                        role: MessageRole::Assistant,
+                        text: "Checking files.".into(),
+                        thought: Some("Step 1 thinking".into()),
+                        created_at_ms: 1_000,
+                        tool_calls: vec![ToolCallView {
+                            id: "tc-1".into(),
+                            kind: "read".into(),
+                            verb_done: "Read".into(),
+                            verb_active: "Reading".into(),
+                            badge_glyph: "R".into(),
+                            badge_role: "info".into(),
+                            target: "src/quota.rs".into(),
+                            line_range: None,
+                            added: 0,
+                            removed: 0,
+                            status: "in_progress".into(),
+                            error_preview: None,
+                            raw_output: Some("fn parse_live".into()),
+                            expanded: true,
+                        }],
+                        is_recovered: false,
+                    },
+                },
+            },
+            1_300,
+        );
+        term.draw(|f| render::render(f, &app, 1_300)).unwrap();
+        let s_tool = buffer_to_string(&term);
+        assert!(s_tool.contains("src/quota.rs"), "tool:\n{s_tool}");
+        assert!(s_tool.contains("fn parse_live"), "tool:\n{s_tool}");
+
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 5,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: String::new(),
+                    thought_delta: Some("\nStep 2 thinking".into()),
+                },
+            },
+            1_400,
+        );
+        term.draw(|f| render::render(f, &app, 1_400)).unwrap();
+        let s_step2 = buffer_to_string(&term);
+        assert!(s_step2.contains("- Thought"), "step2:\n{s_step2}");
+        assert!(s_step2.contains("Step 2 thinking"), "step2:\n{s_step2}");
+
+        // Self-heal missing active_detail once across burst of deltas
+        app.active_session_id = Some("s2".into());
+        app.pending_detail_session_id = None;
+        let mut cmds = Vec::new();
+        for i in 0..10u64 {
+            cmds.extend(app.apply_envelope(
+                HubEnvelope {
+                    hub_epoch: 1,
+                    seq: 10 + i,
+                    payload: HubPayload::TurnDelta {
+                        session_id: "s2".into(),
+                        message_id: "m2".into(),
+                        text_delta: "x".into(),
+                        thought_delta: None,
+                    },
+                },
+                2_000 + i,
+            ));
+        }
+        assert_eq!(cmds, vec![HubCommand::LoadSessionDetail("s2".into())]);
+
+        let coalesced = coalesce_batch_commands(vec![
+            HubCommand::LoadSessionDetail("s2".into()),
+            HubCommand::LoadSessionDetail("s2".into()),
+            HubCommand::RequestBootstrap,
+            HubCommand::RequestBootstrap,
+            HubCommand::LoadSessionDetail("s3".into()),
+        ]);
+        assert_eq!(coalesced, vec![HubCommand::RequestBootstrap]);
+
+        let detail_dedup = coalesce_batch_commands(vec![
+            HubCommand::LoadSessionDetail("s2".into()),
+            HubCommand::LoadSessionDetail("s2".into()),
+            HubCommand::LoadSessionDetail("s3".into()),
+        ]);
+        assert_eq!(
+            detail_dedup,
+            vec![
+                HubCommand::LoadSessionDetail("s2".into()),
+                HubCommand::LoadSessionDetail("s3".into()),
+            ]
+        );
+
+        let quit_trunc = coalesce_batch_commands(vec![
+            HubCommand::LoadSessionDetail("s2".into()),
+            HubCommand::Quit,
+            HubCommand::RequestBootstrap,
+        ]);
+        assert_eq!(
+            quit_trunc,
+            vec![HubCommand::LoadSessionDetail("s2".into()), HubCommand::Quit]
+        );
+
+        // Stale seq dedup + session snapshot seq prevents duplicate TurnDelta without blocking other payloads
+        let mut snap_app = App::new("/tmp/gravityzilla".to_string());
+        snap_app.hub_epoch = 1;
+        snap_app.last_seq = 5;
+        let s_snap = sample_session("s1", 1, "Main", SessionPhase::Working, None);
+        snap_app.sessions = vec![s_snap.clone()];
+        snap_app.apply_session_detail_at(
+            SessionDetail {
+                summary: s_snap,
+                messages: vec![ChatMessage {
+                    id: "m1".into(),
+                    role: MessageRole::Assistant,
+                    text: "AB".into(),
+                    thought: None,
+                    created_at_ms: 1_000,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                }],
+                btw_tabs: Vec::new(),
+                active_btw_tab: None,
+            },
+            Some((1, 10)),
+        );
+        let _ = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 5,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: "STALE".into(),
+                    thought_delta: None,
+                },
+            },
+            3_000,
+        );
+        let _ = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 8,
+                payload: HubPayload::QuotaUpdated {
+                    quota: sample_quota(),
+                },
+            },
+            3_001,
+        );
+        assert_eq!(snap_app.quota.fetched_at_ms, 1_000_000);
+        let _ = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 10,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: "DUP".into(),
+                    thought_delta: None,
+                },
+            },
+            3_002,
+        );
+        let _ = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 11,
+                payload: HubPayload::TurnDelta {
+                    session_id: "s1".into(),
+                    message_id: "m1".into(),
+                    text_delta: "C".into(),
+                    thought_delta: None,
+                },
+            },
+            3_003,
+        );
+        assert_eq!(snap_app.active_messages()[0].text, "ABC");
+        let snap_cmds = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 11,
+                payload: HubPayload::SnapshotRequired {
+                    hub_epoch: 1,
+                    latest_seq: 11,
+                },
+            },
+            3_004,
+        );
+        assert_eq!(snap_cmds, vec![HubCommand::RequestBootstrap]);
+
+        // Removing a pending detail session clears pending_detail_session_id
+        snap_app.pending_detail_session_id = Some("s-gone".into());
+        let _ = snap_app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 12,
+                payload: HubPayload::SessionRemoved {
+                    session_id: "s-gone".into(),
+                },
+            },
+            3_005,
+        );
+        assert_eq!(snap_app.pending_detail_session_id, None);
     }
 }

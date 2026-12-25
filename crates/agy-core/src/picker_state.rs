@@ -599,6 +599,7 @@ mod tests {
                     window: "weekly".to_string(),
                     remaining_pct: pct,
                     reset_at_ms: None,
+                    disabled: false,
                 }],
             }],
             fetched_at_ms: 0,
