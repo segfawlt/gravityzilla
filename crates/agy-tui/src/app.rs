@@ -1401,7 +1401,8 @@ impl App {
                     self.switch_session_draft(Some(&session.id));
                     self.take_pending_draft_for_session(&session);
                     cmds.push(HubCommand::LoadSessionDetail(session.id.clone()));
-                } else if self.active_session_id.as_deref() == Some(session.id.as_str())
+                } else if !is_stale_active
+                    && self.active_session_id.as_deref() == Some(session.id.as_str())
                     && session.archived
                 {
                     if self.pending_detail_session_id.as_deref() == Some(session.id.as_str()) {
