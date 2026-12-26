@@ -13,6 +13,7 @@ name = "agy-remote"
 path = "src/bin/agy_remote.rs"
 
 [dependencies]
+agy-protocol.workspace = true
 agy-core = { path = "../agy-core" }
 tokio.workspace = true
 futures-util.workspace = true
@@ -25,6 +26,8 @@ hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+ring.workspace = true
+base64.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true

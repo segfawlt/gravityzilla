@@ -1,0 +1,615 @@
+use crate::config_dto::PublicRuntimeConfig;
+use crate::session::{
+    AttachmentPayload, BtwTab, ChatMessage, DialogRequest, EffortLevel, ElicitationReplyAction,
+    ElicitationRequest, MarginSummary, ModelEntry, PermissionMode, PlanStep, PromptDelivery,
+    QuotaSnapshot, SessionId, SessionPhase, SessionSummaryLite, ToastEvent, ToastRecord,
+    WebChatImportEntry,
+};
+use crate::triage::TriageBucket;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSessionView {
+    pub id: SessionId,
+    pub acp_session_id: Option<String>,
+    pub is_self: bool,
+    pub title: String,
+    pub repo_group: String,
+    pub cwd: String,
+    pub phase: SessionPhase,
+    pub bucket: Option<TriageBucket>,
+    pub triage_rev: u64,
+    pub parked: bool,
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub waiting_on: BTreeSet<SessionId>,
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub dirty_files: Vec<String>,
+    pub margin_goal: Option<String>,
+    pub margin_stance: Option<String>,
+    pub margin_take_why: Option<String>,
+    #[serde(default)]
+    pub margin_steps: Vec<PlanStep>,
+    pub margin_outcome: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRunAnchor {
+    pub version: u8,
+    pub provider_chat_id: String,
+    pub request_id: Option<String>,
+    pub turn_index: u32,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSourceDto {
+    Current,
+    Session,
+    ProjectRoot,
+    Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderCandidateDto {
+    pub cwd: String,
+    pub display_path: String,
+    pub name: String,
+    pub source: FolderSourceDto,
+    pub session_count: usize,
+    pub last_modified_ms: u64,
+    #[serde(default)]
+    pub recent_titles: Vec<String>,
+    #[serde(default)]
+    pub markers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedFolderInput {
+    pub path_query: String,
+    pub worktree_slug: Option<String>,
+}
+
+pub fn is_valid_worktree_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !slug.contains('/')
+        && !slug.contains('\\')
+        && !slug.contains("..")
+}
+
+pub fn parse_folder_input(raw: &str) -> ParsedFolderInput {
+    let trimmed_end = raw.trim_end();
+    if let Some((before_last, last_tok)) = trimmed_end.rsplit_once(char::is_whitespace) {
+        if let Some(slug) = last_tok.strip_prefix('@')
+            && is_valid_worktree_slug(slug)
+        {
+            return ParsedFolderInput {
+                path_query: before_last.trim().to_string(),
+                worktree_slug: Some(slug.to_string()),
+            };
+        }
+
+        let before_trimmed = before_last.trim_end();
+        if is_valid_worktree_slug(last_tok)
+            && let Some((path_part, flag)) = before_trimmed.rsplit_once(char::is_whitespace)
+            && flag == "-w"
+        {
+            return ParsedFolderInput {
+                path_query: path_part.trim().to_string(),
+                worktree_slug: Some(last_tok.to_string()),
+            };
+        }
+    }
+
+    ParsedFolderInput {
+        path_query: raw.trim().to_string(),
+        worktree_slug: None,
+    }
+}
+
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp),
+            },
+            other => out.push(other),
+        }
+    }
+
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub fn format_display_path(cwd: &str, home: Option<&Path>) -> String {
+    let Some(h) = home else {
+        return cwd.to_string();
+    };
+    if cwd.is_empty() || h.as_os_str().is_empty() {
+        return cwd.to_string();
+    }
+
+    let p = Path::new(cwd);
+    if let Ok(rel) = p.strip_prefix(h) {
+        return if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+
+    let norm_p = normalize_lexical_path(p);
+    let norm_h = normalize_lexical_path(h);
+    if let Ok(rel) = norm_p.strip_prefix(&norm_h) {
+        return if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+
+    cwd.to_string()
+}
+
+pub fn expand_folder_query_path(
+    path_query: &str,
+    current_cwd: &str,
+    home: Option<&Path>,
+) -> PathBuf {
+    if path_query == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(current_cwd));
+    }
+    if let Some(rest) = path_query.strip_prefix("~/") {
+        return match home {
+            Some(h) => h.join(rest),
+            None => Path::new(current_cwd).join(path_query),
+        };
+    }
+    let p = Path::new(path_query);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(current_cwd).join(path_query)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveLaunchCwdRequest {
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchCwdAction {
+    KeepBootstrap,
+    ActivateExisting(String),
+    CreateIn {
+        cwd: String,
+        archive_idle_home_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub cwd: String,
+    pub title: Option<String>,
+    pub auto_worktree_slug: Option<String>,
+    pub parent_id: Option<String>,
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub organizer_triage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameSessionRequest {
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkReadRequest {
+    pub up_to_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SendPromptRequest {
+    #[serde(default)]
+    pub client_msg_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub delivery: PromptDelivery,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PatchSessionModelRequest {
+    #[serde(default)]
+    pub expected_rev: Option<u64>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub desired_effort: Option<EffortLevel>,
+    #[serde(default)]
+    pub mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub force_interrupt_expected_seq: Option<u64>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchTriageRequest {
+    pub expected_triage_rev: u64,
+    #[serde(default)]
+    pub parked: Option<bool>,
+    /// None = unchanged; Some(None) = clear cluster; Some(Some(slug)) = set cluster.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub cluster: Option<Option<String>>,
+    #[serde(default)]
+    pub waiting_on: Option<BTreeSet<SessionId>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCapabilitiesRequest {
+    pub organizer_triage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BtwActionRequest {
+    NewTab {
+        model_id: Option<String>,
+    },
+    CloseTab {
+        tab_id: String,
+    },
+    SelectTab {
+        tab_id: String,
+    },
+    ClearTab {
+        tab_id: String,
+    },
+    PromoteTab {
+        tab_id: String,
+    },
+    SummarizeTab {
+        tab_id: String,
+    },
+    AbortTab {
+        tab_id: String,
+    },
+    Prompt {
+        tab_id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<AttachmentPayload>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtwActionResponse {
+    pub tabs: Vec<BtwTab>,
+    pub active_tab: Option<String>,
+    pub promoted_session: Option<SessionSummaryLite>,
+    pub summary_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum AgyCommandRequest {
+    ListSavedSessions { cwd: String },
+    LoadSavedSession { acp_session_id: String, cwd: String },
+    AuthStatus,
+    Logout,
+    GwReload,
+    GwSave,
+    MemoryStatus,
+    MemorySync,
+    RefreshQuota,
+    RotatePeerKey,
+    ReloadConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAcpSessionEntry {
+    pub acp_session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyCommandResponse {
+    pub message: String,
+    pub auth_methods: Vec<String>,
+    pub saved_sessions: Vec<SavedAcpSessionEntry>,
+    pub loaded_session: Option<SessionSummaryLite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReplyRequest {
+    pub action_id: String,
+    pub undo_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogReplyRequest {
+    pub choice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WorkspaceActionRequest {
+    Save { name: Option<String> },
+    Restore { name: Option<String> },
+    Clear,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActionResponse {
+    pub saved_sessions: usize,
+    pub active_name: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWebChatRequest {
+    pub cid: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubPayload {
+    SessionUpsert {
+        session: SessionSummaryLite,
+    },
+    SessionRemoved {
+        session_id: String,
+    },
+    MessageAppended {
+        session_id: String,
+        message: ChatMessage,
+    },
+    TurnDelta {
+        session_id: String,
+        message_id: String,
+        text_delta: String,
+        thought_delta: Option<String>,
+    },
+    BtwUpdated {
+        session_id: String,
+        tabs: Vec<BtwTab>,
+        active_tab: Option<String>,
+    },
+    Toast {
+        event: ToastEvent,
+    },
+    DialogRequested {
+        dialog: DialogRequest,
+    },
+    DialogResolved {
+        request_id: String,
+        choice: String,
+    },
+    QuotaUpdated {
+        quota: QuotaSnapshot,
+    },
+    CatalogUpdated {
+        models: Vec<ModelEntry>,
+        pinned_model_ids: Vec<String>,
+    },
+    SnapshotRequired {
+        hub_epoch: u64,
+        latest_seq: u64,
+    },
+    ConfigUpdated {
+        config: PublicRuntimeConfig,
+    },
+    ElicitationRequested {
+        elicitation: ElicitationRequest,
+    },
+    ElicitationResolved {
+        request_id: String,
+        action: ElicitationReplyAction,
+    },
+    CommandsUpdated {
+        commands: Vec<String>,
+    },
+    WebChatsUpdated {
+        web_chats: Vec<WebChatImportEntry>,
+    },
+    MarginUpdated {
+        session_id: SessionId,
+        margin: MarginSummary,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubEnvelope {
+    pub hub_epoch: u64,
+    pub seq: u64,
+    pub payload: HubPayload,
+}
+
+impl HubEnvelope {
+    pub fn sse_id(&self) -> String {
+        format!("{}:{}", self.hub_epoch, self.seq)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapResponse {
+    pub hub_epoch: u64,
+    pub snapshot_seq: u64,
+    pub sessions: Vec<SessionSummaryLite>,
+    pub models: Vec<ModelEntry>,
+    pub pinned_model_ids: Vec<String>,
+    pub quota: QuotaSnapshot,
+    pub active_toasts: Vec<ToastRecord>,
+    pub toast_inbox: Vec<ToastRecord>,
+    pub pending_dialogs: Vec<DialogRequest>,
+    #[serde(default)]
+    pub pending_elicitations: Vec<ElicitationRequest>,
+    pub web_chats: Vec<WebChatImportEntry>,
+    #[serde(default)]
+    pub available_commands: Vec<String>,
+    #[serde(default)]
+    pub saved_model_efforts: BTreeMap<String, EffortLevel>,
+    #[serde(default)]
+    pub runtime_config: PublicRuntimeConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_triage_request_distinguishes_absent_null_and_some_cluster() {
+        let absent: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1}"#).unwrap();
+        assert_eq!(absent.cluster, None);
+
+        let cleared: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1,"cluster":null}"#).unwrap();
+        assert_eq!(cleared.cluster, Some(None));
+
+        let set: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1,"cluster":"auth"}"#).unwrap();
+        assert_eq!(set.cluster, Some(Some("auth".to_string())));
+
+        let re_absent = serde_json::to_string(&absent).unwrap();
+        assert!(!re_absent.contains("cluster"));
+        let re_cleared = serde_json::to_string(&cleared).unwrap();
+        assert!(re_cleared.contains(r#""cluster":null"#));
+        let re_set = serde_json::to_string(&set).unwrap();
+        assert!(re_set.contains(r#""cluster":"auth""#));
+    }
+
+    #[test]
+    fn launch_cwd_action_and_folder_helpers_roundtrip() {
+        for action in [
+            LaunchCwdAction::KeepBootstrap,
+            LaunchCwdAction::ActivateExisting("sess-2".into()),
+            LaunchCwdAction::CreateIn {
+                cwd: "/tmp/proj".into(),
+                archive_idle_home_id: Some("sess-1".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&action).unwrap();
+            let decoded: LaunchCwdAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, action);
+        }
+
+        let scoped = parse_folder_input("/tmp/node_modules/@scope/pkg");
+        assert_eq!(scoped.path_query, "/tmp/node_modules/@scope/pkg");
+        assert_eq!(scoped.worktree_slug, None);
+
+        let wt = parse_folder_input("~/code/app @feat-1");
+        assert_eq!(wt.path_query, "~/code/app");
+        assert_eq!(wt.worktree_slug.as_deref(), Some("feat-1"));
+
+        let flag_wt = parse_folder_input("~/code/app -w feat-2");
+        assert_eq!(flag_wt.path_query, "~/code/app");
+        assert_eq!(flag_wt.worktree_slug.as_deref(), Some("feat-2"));
+
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            format_display_path("/home/u/code/app", Some(Path::new("/home/u"))),
+            "~/code/app"
+        );
+        assert_eq!(
+            format_display_path("/home/u", Some(Path::new("/home/u"))),
+            "~"
+        );
+    }
+
+    #[test]
+    fn new_protocol_requests_and_payloads_roundtrip() {
+        let btw = BtwActionRequest::Prompt {
+            tab_id: "btw-1".into(),
+            text: "check this".into(),
+            attachments: vec![],
+        };
+        let btw_json = serde_json::to_string(&btw).unwrap();
+        assert!(btw_json.contains(r#""action":"prompt""#));
+        assert_eq!(serde_json::from_str::<BtwActionRequest>(&btw_json).unwrap(), btw);
+
+        let cmd = AgyCommandRequest::RotatePeerKey;
+        let cmd_json = serde_json::to_string(&cmd).unwrap();
+        assert!(cmd_json.contains(r#""command":"rotate_peer_key""#));
+        assert_eq!(
+            serde_json::from_str::<AgyCommandRequest>(&cmd_json).unwrap(),
+            cmd
+        );
+
+        let margin_ev = HubPayload::MarginUpdated {
+            session_id: SessionId::from("sess-7"),
+            margin: MarginSummary::default(),
+        };
+        let margin_json = serde_json::to_string(&margin_ev).unwrap();
+        assert!(margin_json.contains(r#""type":"margin_updated""#));
+        assert_eq!(
+            serde_json::from_str::<HubPayload>(&margin_json).unwrap(),
+            margin_ev
+        );
+
+        let boot = BootstrapResponse {
+            hub_epoch: 7,
+            snapshot_seq: 42,
+            sessions: vec![SessionSummaryLite::default()],
+            models: vec![],
+            pinned_model_ids: vec![],
+            quota: QuotaSnapshot::default(),
+            active_toasts: vec![],
+            toast_inbox: vec![],
+            pending_dialogs: vec![],
+            pending_elicitations: vec![],
+            web_chats: vec![],
+            available_commands: vec![],
+            saved_model_efforts: BTreeMap::new(),
+            runtime_config: PublicRuntimeConfig::default(),
+        };
+        let boot_json = serde_json::to_string(&boot).unwrap();
+        assert!(!boot_json.contains("active_session_id"));
+        assert!(boot_json.contains("runtime_config"));
+        assert_eq!(
+            serde_json::from_str::<BootstrapResponse>(&boot_json).unwrap(),
+            boot
+        );
+    }
+}

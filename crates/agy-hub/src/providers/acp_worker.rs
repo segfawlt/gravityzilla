@@ -1,16 +1,17 @@
-use agy_core::{
-    acp::{
-        MAX_CHILD_PIPE_BYTES, configure_child_safety, kill_process_group, read_pipe_draining,
-        resolve_agy_agent_command,
-    },
-    pi_config::AutoCompactConfig,
-    picker_state::{
-        clean_antigravity_model_name, is_non_reasoning_orchestrator_id,
-        sanitize_antigravity_models, split_antigravity_effort_variant,
-    },
-    security::{read_regular_file_nofollow, write_regular_file_nofollow},
-    types::*,
+use crate::domain::auth::PeerScope;
+use crate::providers::acp::{
+    MAX_CHILD_PIPE_BYTES, apply_clean_worker_env, apply_terminal_env_overrides,
+    configure_child_safety, kill_process_group, read_pipe_draining, read_proc_start_ticks,
+    resolve_agy_agent_command, terminate_process_group,
 };
+use agy_core::model_catalog::{
+    clean_antigravity_model_name, is_non_reasoning_orchestrator_id, sanitize_antigravity_models,
+    split_antigravity_effort_variant,
+};
+use agy_core::security::{read_regular_file_nofollow, write_regular_file_nofollow};
+use agy_core::server_config::AutoCompactConfig;
+use agy_protocol::session::*;
+use agy_protocol::wire::*;
 use serde_json::{self as sj, Value, json};
 use std::{
     collections::BTreeMap,
@@ -140,10 +141,12 @@ pub enum AcpWorkerEvent {
     },
     PermissionRequested {
         dialog: DialogRequest,
+        turn_message_id: Option<String>,
         responder: oneshot::Sender<String>,
     },
     ElicitationRequested {
         elicitation: ElicitationRequest,
+        turn_message_id: Option<String>,
         responder: oneshot::Sender<ElicitationReplyRequest>,
     },
     Toast {
@@ -157,15 +160,23 @@ pub enum AcpWorkerEvent {
         message: String,
         auth_methods: Vec<String>,
     },
+    WorkerStarted {
+        session_id: String,
+        pid: u32,
+        start_ticks: u64,
+    },
     WorkerExited {
         session_id: String,
+        pid: u32,
         unexpected: bool,
     },
 }
 
 use AcpWorkerEvent as E;
 
-#[derive(Debug, Clone)]
+pub type PeerAuthTag = (Option<PathBuf>, PeerScope, u64);
+
+#[derive(Debug, Clone, Default)]
 pub struct AcpSessionInit {
     pub session_id: String,
     pub cwd: PathBuf,
@@ -174,6 +185,9 @@ pub struct AcpSessionInit {
     pub model_id: String,
     pub effort: EffortLevel,
     pub mode: PermissionMode,
+    pub peers_sock_path: Option<PathBuf>,
+    pub peer_token: Option<String>,
+    pub peer_auth_tag: PeerAuthTag,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +275,22 @@ type PendingMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, JsonRpcE
 type TermMap = Arc<Mutex<BTreeMap<String, ManagedTerm>>>;
 type BgMap = Arc<Mutex<BTreeMap<String, BgTaskInfo>>>;
 type WorkerMap = Arc<Mutex<BTreeMap<String, AcpWorkerHandle>>>;
+type SpawnLockMap = Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type TurnCoordMap = Arc<Mutex<BTreeMap<String, Arc<SessionTurnCoord>>>>;
+
+struct SessionTurnCoord {
+    prompt_lock: tokio::sync::Mutex<()>,
+    cancel_lock: tokio::sync::Mutex<()>,
+}
+
+impl SessionTurnCoord {
+    fn new() -> Self {
+        Self {
+            prompt_lock: tokio::sync::Mutex::new(()),
+            cancel_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
 
 struct WorkerShared {
     session_id: String,
@@ -278,6 +308,12 @@ struct WorkerShared {
     dead: AtomicBool,
     closing: AtomicBool,
     pid: u32,
+    start_ticks: Option<u64>,
+    peers_sock_path: Option<PathBuf>,
+    peer_token: Option<String>,
+    peer_auth_tag: PeerAuthTag,
+    exit_notify: Arc<tokio::sync::Notify>,
+    idle_notify: Option<Arc<tokio::sync::Notify>>,
     event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
 }
 
@@ -308,6 +344,26 @@ impl WorkerShared {
         let _ = self.event_tx.send(ev);
     }
 
+    fn terminate_all(&self) {
+        let pids: Vec<u32> = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.pid)
+            .collect();
+        for p in pids {
+            terminate_process_group(p);
+        }
+        terminate_process_group(self.pid);
+    }
+
+    fn notify_idle(&self) {
+        if let Some(ref notify) = self.idle_notify {
+            notify.notify_one();
+        }
+    }
+
     fn kill_all(&self) {
         let pids: Vec<u32> = self
             .terminals
@@ -319,8 +375,46 @@ impl WorkerShared {
         for p in pids {
             kill_process_group(p);
         }
-        self.terminals.lock().unwrap().clear();
+        let had_terms = {
+            let mut guard = self.terminals.lock().unwrap();
+            let non_empty = !guard.is_empty();
+            guard.clear();
+            non_empty
+        };
+        if had_terms {
+            self.notify_idle();
+        }
         kill_process_group(self.pid);
+    }
+
+    async fn graceful_close(&self) {
+        self.closing.store(true, O::Release);
+        let acp_sid = self.acp_session_id.lock().unwrap().clone();
+        if let Some(a) = acp_sid
+            && !self.dead.load(O::Acquire)
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.call("session/close", json!({"sessionId": a})),
+            )
+            .await;
+        }
+        if !self.dead.load(O::Acquire) {
+            self.terminate_all();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !self.dead.load(O::Acquire) {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let _ = tokio::time::timeout(
+                    deadline.saturating_duration_since(now),
+                    self.exit_notify.notified(),
+                )
+                .await;
+            }
+        }
+        self.kill_all();
     }
 
     fn emit_bg(&self) {
@@ -350,8 +444,27 @@ impl AcpWorkerHandle {
         self.shared.pid
     }
 
+    pub fn proc_start_ticks(&self) -> Option<u64> {
+        self.shared.start_ticks
+    }
+
     pub fn is_dead(&self) -> bool {
         self.shared.dead.load(O::Acquire)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.is_dead()
+            && self.shared.active_msg_id.lock().unwrap().is_none()
+            && !self.has_running_terminals()
+    }
+
+    pub fn peer_auth_tag(&self) -> &PeerAuthTag {
+        &self.shared.peer_auth_tag
+    }
+
+    pub fn has_running_terminals(&self) -> bool {
+        let guard = self.shared.terminals.lock().unwrap();
+        guard.values().any(|t| t.exit_rx.borrow().is_none())
     }
 
     pub fn acp_session_id(&self) -> Option<String> {
@@ -385,7 +498,10 @@ impl AcpWorkerHandle {
 pub struct AcpWorkerManager {
     agent_override: Option<(PathBuf, Vec<String>)>,
     event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    idle_notify: Option<Arc<tokio::sync::Notify>>,
     workers: WorkerMap,
+    spawn_locks: SpawnLockMap,
+    turn_coords: TurnCoordMap,
 }
 
 impl AcpWorkerManager {
@@ -396,8 +512,16 @@ impl AcpWorkerManager {
         Self {
             agent_override,
             event_tx,
+            idle_notify: None,
             workers: Arc::new(Mutex::new(BTreeMap::new())),
+            spawn_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            turn_coords: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub fn with_idle_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.idle_notify = Some(notify);
+        self
     }
 
     pub fn handle(&self, sid: &str) -> Option<AcpWorkerHandle> {
@@ -413,6 +537,14 @@ impl AcpWorkerManager {
             .count()
     }
 
+    pub fn has_running_terminals(&self) -> bool {
+        let handles: Vec<AcpWorkerHandle> =
+            self.workers.lock().unwrap().values().cloned().collect();
+        handles
+            .into_iter()
+            .any(|h| !h.is_dead() && h.has_running_terminals())
+    }
+
     pub fn reap_stale_bg_tasks(&self, max_age: Duration) {
         let handles: Vec<AcpWorkerHandle> =
             self.workers.lock().unwrap().values().cloned().collect();
@@ -421,16 +553,47 @@ impl AcpWorkerManager {
         }
     }
 
+    fn session_spawn_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.spawn_locks
+            .lock()
+            .unwrap()
+            .entry(sid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn session_turn_coord(&self, sid: &str) -> Arc<SessionTurnCoord> {
+        self.turn_coords
+            .lock()
+            .unwrap()
+            .entry(sid.to_string())
+            .or_insert_with(|| Arc::new(SessionTurnCoord::new()))
+            .clone()
+    }
+
     pub async fn ensure_worker(&self, init: &AcpSessionInit) -> Result<AcpWorkerHandle, String> {
-        if let Some(h) = self.handle(&init.session_id)
-            && !h.is_dead()
-        {
-            return Ok(h);
+        let spawn_lock = self.session_spawn_lock(&init.session_id);
+        let _spawn_guard = spawn_lock.lock().await;
+
+        let mut prev_acp_sid = None;
+        if let Some(h) = self.handle(&init.session_id) {
+            prev_acp_sid = h.acp_session_id();
+            if !h.is_dead() {
+                if h.peer_auth_tag() == &init.peer_auth_tag {
+                    return Ok(h);
+                }
+                self.close_session(&init.session_id).await;
+            }
+        }
+        let mut effective_init = init.clone();
+        if effective_init.existing_acp_session_id.is_none() {
+            effective_init.existing_acp_session_id = prev_acp_sid;
         }
         let h = spawn_and_handshake(
             self.agent_override.clone(),
-            init,
+            &effective_init,
             self.event_tx.clone(),
+            self.idle_notify.clone(),
             self.workers.clone(),
         )
         .await?;
@@ -446,14 +609,46 @@ impl AcpWorkerManager {
         init: AcpSessionInit,
         job: AcpPromptJob,
     ) -> Result<(), String> {
+        self.send_prompt_if_active(init, job, || true).await
+    }
+
+    pub async fn send_prompt_if_active<F>(
+        &self,
+        init: AcpSessionInit,
+        job: AcpPromptJob,
+        is_still_active: F,
+    ) -> Result<(), String>
+    where
+        F: Fn() -> bool,
+    {
+        if !is_still_active() {
+            return Ok(());
+        }
+        let coord = self.session_turn_coord(&init.session_id);
+        let _prompt_guard = coord.prompt_lock.lock().await;
+        if !is_still_active() {
+            return Ok(());
+        }
         let (mut h, mut retried) = (self.ensure_worker(&init).await?, false);
+        if !is_still_active() {
+            return Ok(());
+        }
         let _ = self.event_tx.send(E::TurnStarted {
             session_id: init.session_id.clone(),
             message_id: job.message_id.clone(),
             is_compact: job.is_compact,
         });
         loop {
-            *h.shared.active_msg_id.lock().unwrap() = Some(job.message_id.clone());
+            if !is_still_active() {
+                return Ok(());
+            }
+            {
+                let mut active = h.shared.active_msg_id.lock().unwrap();
+                if !is_still_active() {
+                    return Ok(());
+                }
+                *active = Some(job.message_id.clone());
+            }
             let mut prompt = Vec::with_capacity(job.attachments.len() + 1);
             if !job.text.is_empty() || job.attachments.is_empty() {
                 prompt.push(json!({"type": "text", "text": job.text}));
@@ -497,8 +692,19 @@ impl AcpWorkerManager {
                     return Ok(());
                 }
                 Err(e) if e.code == -32099 && !retried && !h.shared.closing.load(O::Acquire) => {
+                    if !is_still_active() {
+                        return Ok(());
+                    }
                     retried = true;
-                    self.workers.lock().unwrap().remove(&init.session_id);
+                    {
+                        let mut guard = self.workers.lock().unwrap();
+                        if guard
+                            .get(&init.session_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur.shared, &h.shared))
+                        {
+                            guard.remove(&init.session_id);
+                        }
+                    }
                     match self.ensure_worker(&init).await {
                         Ok(next_h) => h = next_h,
                         Err(spawn_err) => {
@@ -535,27 +741,63 @@ impl AcpWorkerManager {
     }
 
     pub async fn cancel_or_steer(&self, sid: &str) {
-        let Some(h) = self.handle(sid) else {
-            return;
-        };
-        h.shared
-            .notify("session/cancel", json!({"sessionId": h.shared.acp_sid()}))
-            .await;
+        self.cancel_or_steer_if(sid, |_| true).await;
+    }
+
+    pub async fn cancel_or_steer_if<F>(&self, sid: &str, should_cancel: F)
+    where
+        F: Fn(Option<&str>) -> bool,
+    {
+        let coord = self.session_turn_coord(sid);
+        let _cancel_guard = coord.cancel_lock.lock().await;
         let dl = tokio::time::Instant::now() + STEER_CANCEL_TIMEOUT;
-        while tokio::time::Instant::now() < dl {
-            if h.shared.active_msg_id.lock().unwrap().is_none() || h.is_dead() {
+        let mut last_cancelled_msg: Option<String> = None;
+        let mut cancelled_handle: Option<AcpWorkerHandle> = None;
+
+        loop {
+            if let Ok(prompt_guard) = coord.prompt_lock.try_lock() {
+                drop(prompt_guard);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(h) = self.handle(sid) {
+                if h.is_dead() {
+                    return;
+                }
+                let active_id = h.shared.active_msg_id.lock().unwrap().clone();
+                if let Some(ref cur) = active_id {
+                    if !should_cancel(Some(cur.as_str())) {
+                        return;
+                    }
+                    if last_cancelled_msg.as_deref() != Some(cur.as_str()) {
+                        h.shared
+                            .notify("session/cancel", json!({"sessionId": h.shared.acp_sid()}))
+                            .await;
+                        last_cancelled_msg = Some(cur.clone());
+                        cancelled_handle = Some(h.clone());
+                    }
+                } else if !should_cancel(None) {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= dl {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        h.shared.closing.store(true, O::Release);
-        h.shared.kill_all();
-        let mut workers = self.workers.lock().unwrap();
-        if workers
-            .get(sid)
-            .is_some_and(|existing| Arc::ptr_eq(&existing.shared, &h.shared))
-        {
-            workers.remove(sid);
+
+        if let Some(h) = cancelled_handle.or_else(|| self.handle(sid)) {
+            let cur_id = h.shared.active_msg_id.lock().unwrap().clone();
+            if should_cancel(cur_id.as_deref()) {
+                h.shared.closing.store(true, O::Release);
+                h.shared.kill_all();
+                let mut workers = self.workers.lock().unwrap();
+                if workers
+                    .get(sid)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.shared, &h.shared))
+                {
+                    workers.remove(sid);
+                }
+            }
         }
     }
 
@@ -577,25 +819,57 @@ impl AcpWorkerManager {
     }
 
     pub async fn close_session(&self, sid: &str) {
+        self.spawn_locks.lock().unwrap().remove(sid);
+        self.turn_coords.lock().unwrap().remove(sid);
         let Some(h) = self.workers.lock().unwrap().remove(sid) else {
             return;
         };
-        h.shared.closing.store(true, O::Release);
-        if let Some(a) = h.acp_session_id() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                h.shared.call("session/close", json!({"sessionId": a})),
-            )
-            .await;
+        h.shared.graceful_close().await;
+    }
+
+    pub async fn close_idle_session(&self, sid: &str) {
+        let handle_opt = {
+            let mut guard = self.workers.lock().unwrap();
+            if guard.get(sid).is_some_and(AcpWorkerHandle::is_idle) {
+                guard.remove(sid)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = handle_opt {
+            h.shared.graceful_close().await;
         }
-        h.shared.kill_all();
+    }
+
+    pub async fn close_all_idle(&self) {
+        let handles: Vec<AcpWorkerHandle> = {
+            let mut guard = self.workers.lock().unwrap();
+            let idle_keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, h)| h.is_idle())
+                .map(|(k, _)| k.clone())
+                .collect();
+            idle_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        futures_util::future::join_all(handles.into_iter().map(|h| async move {
+            h.shared.graceful_close().await;
+        }))
+        .await;
     }
 
     pub async fn close_all(&self) {
-        let ids: Vec<String> = self.workers.lock().unwrap().keys().cloned().collect();
-        for sid in ids {
-            self.close_session(&sid).await;
-        }
+        let handles: Vec<AcpWorkerHandle> = {
+            let mut guard = self.workers.lock().unwrap();
+            let keys: Vec<String> = guard.keys().cloned().collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        futures_util::future::join_all(handles.into_iter().map(|h| async move {
+            h.shared.graceful_close().await;
+        }))
+        .await;
     }
 
     pub async fn run_agy_command(&self, req: &AgyCommandRequest) -> Result<AgyCommandResponse, String> {
@@ -608,6 +882,7 @@ impl AcpWorkerManager {
                     .or_else(resolve_agy_agent_command)
                     .ok_or_else(|| "agy agent binary not found".to_string())?;
                 let mut cmd = Command::new(bin);
+                apply_clean_worker_env(&mut cmd, None, None);
                 cmd.arg("logout")
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -634,6 +909,10 @@ impl AcpWorkerManager {
                     true,
                     tx,
                     None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
                 )?;
                 let iv = sh
                     .call("initialize", json!({"protocolVersion": 1}))
@@ -660,6 +939,10 @@ impl AcpWorkerManager {
                     true,
                     tx,
                     None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
                 )?;
                 let _ = sh.call("initialize", json!({"protocolVersion": 1})).await;
                 let res = sh.call("session/list", json!({"cwd": cwd})).await;
@@ -707,7 +990,9 @@ impl AcpWorkerManager {
             | AgyCommandRequest::GwSave
             | AgyCommandRequest::MemoryStatus
             | AgyCommandRequest::MemorySync
-            | AgyCommandRequest::RefreshQuota => Ok(AgyCommandResponse {
+            | AgyCommandRequest::RefreshQuota
+            | AgyCommandRequest::RotatePeerKey
+            | AgyCommandRequest::ReloadConfig => Ok(AgyCommandResponse {
                 message: "Handled by hub".to_string(),
                 auth_methods: vec![],
                 saved_sessions: vec![],
@@ -717,19 +1002,25 @@ impl AcpWorkerManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_child_io(
     ov: Option<(PathBuf, Vec<String>)>,
     sid: String,
     cwd: PathBuf,
     closing: bool,
     event_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    idle_notify: Option<Arc<tokio::sync::Notify>>,
     workers: Option<WorkerMap>,
+    peers_sock_path: Option<&Path>,
+    peer_token: Option<&str>,
+    peer_auth_tag: PeerAuthTag,
 ) -> Result<(Arc<WorkerShared>, Child), String> {
     let (bin, args) = match ov {
         Some(p) => p,
         None => resolve_agy_agent_command().ok_or_else(|| "agy agent binary not found".to_string())?,
     };
     let mut cmd = Command::new(bin);
+    apply_clean_worker_env(&mut cmd, peers_sock_path, peer_token);
     cmd.args(&args)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
@@ -738,6 +1029,7 @@ fn spawn_child_io(
     configure_child_safety(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
     let pid = child.id().unwrap_or(0);
+    let start_ticks = read_proc_start_ticks(pid);
     let (mut sin, sout, serr) = (
         child.stdin.take().ok_or("no stdin")?,
         child.stdout.take().ok_or("no stdout")?,
@@ -774,6 +1066,12 @@ fn spawn_child_io(
         dead: AtomicBool::new(false),
         closing: AtomicBool::new(closing),
         pid,
+        start_ticks,
+        peers_sock_path: peers_sock_path.map(Path::to_path_buf),
+        peer_token: peer_token.map(str::to_string),
+        peer_auth_tag,
+        exit_notify: Arc::new(tokio::sync::Notify::new()),
+        idle_notify,
         event_tx,
     });
     let rs = sh.clone();
@@ -785,6 +1083,7 @@ fn spawn_child_io(
             }
         }
         rs.dead.store(true, O::Release);
+        rs.exit_notify.notify_waiters();
         let unexpected = !rs.closing.load(O::Acquire);
         for (_, tx) in std::mem::take(&mut *rs.pending.lock().unwrap()) {
             let _ = tx.send(Err(je(-32099, "acp stdout EOF")));
@@ -792,12 +1091,22 @@ fn spawn_child_io(
         rs.kill_all();
         rs.bg_tasks.lock().unwrap().clear();
         if let Some(ws) = workers {
-            rs.emit_bg();
-            if unexpected {
-                ws.lock().unwrap().remove(&rs.session_id);
+            let was_current = {
+                let mut guard = ws.lock().unwrap();
+                let matches_self = guard
+                    .get(&rs.session_id)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.shared, &rs));
+                if unexpected && matches_self {
+                    guard.remove(&rs.session_id);
+                }
+                matches_self
+            };
+            if was_current {
+                rs.emit_bg();
             }
             rs.emit(E::WorkerExited {
                 session_id: rs.session_id.clone(),
+                pid: rs.pid,
                 unexpected,
             });
         }
@@ -809,6 +1118,7 @@ async fn spawn_and_handshake(
     ov: Option<(PathBuf, Vec<String>)>,
     init: &AcpSessionInit,
     tx: mpsc::UnboundedSender<AcpWorkerEvent>,
+    idle_notify: Option<Arc<tokio::sync::Notify>>,
     workers: WorkerMap,
 ) -> Result<AcpWorkerHandle, String> {
     let (sh, mut child) = spawn_child_io(
@@ -817,8 +1127,19 @@ async fn spawn_and_handshake(
         init.cwd.clone(),
         false,
         tx,
+        idle_notify,
         Some(workers),
+        init.peers_sock_path.as_deref(),
+        init.peer_token.as_deref(),
+        init.peer_auth_tag.clone(),
     )?;
+    if sh.pid > 0 {
+        sh.emit(E::WorkerStarted {
+            session_id: init.session_id.clone(),
+            pid: sh.pid,
+            start_ticks: sh.start_ticks.unwrap_or(0),
+        });
+    }
     tokio::spawn(async move {
         let _ = child.wait().await;
     });
@@ -1223,6 +1544,19 @@ async fn handle_agent_req(
             let cwd = validate_terminal_cwd(&sh.cwd, p.get("cwd").and_then(Value::as_str))
                 .map_err(|e| je(-32602, e))?;
             let mut cmd = Command::new(req_s(&p, "command")?);
+            let extra_env = arr(&p, "env").iter().filter_map(|item| {
+                Some((
+                    item.get("name").and_then(Value::as_str)?,
+                    item.get("value").and_then(Value::as_str)?,
+                ))
+            });
+            apply_terminal_env_overrides(
+                &mut cmd,
+                std::env::vars_os(),
+                extra_env,
+                sh.peers_sock_path.as_deref(),
+                sh.peer_token.as_deref(),
+            );
             cmd.args(arr(&p, "args").iter().filter_map(Value::as_str))
                 .current_dir(&cwd)
                 .stdin(Stdio::null())
@@ -1239,8 +1573,10 @@ async fn handle_agent_req(
             if let Some(e) = ch.stderr.take() {
                 tokio::spawn(drain_term(e, buf.clone()));
             }
+            let sh_term = sh.clone();
             tokio::spawn(async move {
                 let _ = etx.send(ch.wait().await.ok().and_then(|st| st.code()));
+                sh_term.notify_idle();
             });
             sh.terminals
                 .lock()
@@ -1289,6 +1625,7 @@ async fn handle_agent_req(
         "terminal/release" => {
             if let Some(t) = sh.terminals.lock().unwrap().remove(req_s(&p, "terminalId")?) {
                 kill_process_group(t.pid);
+                sh.notify_idle();
             }
             Ok(json!({}))
         }
@@ -1316,6 +1653,7 @@ async fn handle_agent_req(
                 option_map.push(("Deny".into(), "reject_once".into()));
             }
             let options: Vec<String> = option_map.iter().map(|(l, _)| l.clone()).collect();
+            let turn_message_id = sh.active_msg_id.lock().unwrap().clone();
             let (tx, rx) = oneshot::channel();
             sh.emit(E::PermissionRequested {
                 dialog: DialogRequest {
@@ -1327,6 +1665,7 @@ async fn handle_agent_req(
                     options,
                     created_at_ms: now_ms(),
                 },
+                turn_message_id,
                 responder: tx,
             });
             Ok(match rx.await {
@@ -1347,6 +1686,7 @@ async fn handle_agent_req(
         "elicitation/create" => {
             let id = format!("elicit-{}-{}", sh.session_id, sh.next_id.fetch_add(1, O::Relaxed));
             let mode = p.get("mode").and_then(Value::as_str).unwrap_or("form");
+            let turn_message_id = sh.active_msg_id.lock().unwrap().clone();
             let (tx, rx) = oneshot::channel();
             sh.emit(E::ElicitationRequested {
                 elicitation: ElicitationRequest {
@@ -1364,6 +1704,7 @@ async fn handle_agent_req(
                     fields: parse_elicit_fields(p.get("requestedSchema")),
                     created_at_ms: now_ms(),
                 },
+                turn_message_id,
                 responder: tx,
             });
             Ok(match rx.await {
@@ -2006,6 +2347,7 @@ for raw in sys.stdin:
             model_id: "orchestrator-carbon".into(),
             effort: EffortLevel::High,
             mode: PermissionMode::Default,
+            ..Default::default()
         };
 
         let mgr_c = mgr.clone();
@@ -2143,6 +2485,7 @@ for raw in sys.stdin:
             model_id: "m1".into(),
             effort: EffortLevel::Medium,
             mode: PermissionMode::Default,
+            ..Default::default()
         };
         let res = mgr
             .send_prompt(
@@ -2213,6 +2556,7 @@ for raw in sys.stdin:
             model_id: "m1".into(),
             effort: EffortLevel::Medium,
             mode: PermissionMode::Default,
+            ..Default::default()
         };
         let h = mgr.ensure_worker(&init).await.unwrap();
         assert_eq!(h.acp_session_id().as_deref(), Some("fresh-99"));
@@ -2250,6 +2594,12 @@ for raw in sys.stdin:
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             pid: 0,
+            start_ticks: None,
+            peers_sock_path: None,
+            peer_token: None,
+            peer_auth_tag: Default::default(),
+            exit_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_notify: None,
             event_tx,
         });
         handle_update(&sh, &json!({"update": {"sessionUpdate": "user_message_chunk"}}));
@@ -2281,9 +2631,15 @@ for raw in sys.stdin:
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             pid: 0,
+            start_ticks: None,
+            peers_sock_path: None,
+            peer_token: None,
+            peer_auth_tag: Default::default(),
+            exit_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_notify: None,
             event_tx,
         });
-        let (_etx, erx) = watch::channel(Some(0));
+        let (etx, erx) = watch::channel(None);
         sh.terminals.lock().unwrap().insert(
             "t-1".into(),
             ManagedTerm {
@@ -2295,6 +2651,10 @@ for raw in sys.stdin:
                 exit_rx: erx,
             },
         );
+        let h_term = AcpWorkerHandle { shared: sh.clone() };
+        assert!(h_term.has_running_terminals());
+        let _ = etx.send(Some(0));
+        assert!(!h_term.has_running_terminals());
         handle_agent_req(&sh, "terminal/kill", json!({"terminalId": "t-1"}))
             .await
             .unwrap();
@@ -2414,5 +2774,254 @@ for raw in sys.stdin:
             models[2].supported_efforts,
             vec![EffortLevel::Low, EffortLevel::Medium]
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_create_injects_peer_env_and_blocks_disallowed_overrides() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (event_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sh = Arc::new(WorkerShared {
+            session_id: "s-peer-term".into(),
+            cwd: PathBuf::from("/tmp"),
+            stdin_tx: tx,
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: AtomicU64::new(1),
+            terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            active_msg_id: Mutex::new(None),
+            replaying: AtomicBool::new(false),
+            in_replay_user_chunk: AtomicBool::new(false),
+            replayed_user_turns: AtomicU64::new(0),
+            acp_session_id: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pid: 0,
+            start_ticks: None,
+            peers_sock_path: Some(PathBuf::from("/run/user/1000/agy/peers.sock")),
+            peer_token: Some("v1.test.sig".into()),
+            peer_auth_tag: (
+                Some(PathBuf::from("/run/user/1000/agy/peers.sock")),
+                PeerScope::PeerRead,
+                1,
+            ),
+            exit_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_notify: None,
+            event_tx,
+        });
+
+        let created = handle_agent_req(
+            &sh,
+            "terminal/create",
+            json!({
+                "command": "/bin/sh",
+                "args": [
+                    "-c",
+                    "printf '%s|%s|%s|%s' \"$AGY_PEERS_SOCK\" \"$AGY_PEER_TOKEN\" \"$AGY_HUB_SOCK\" \"$GIT_AUTHOR_NAME\""
+                ],
+                "env": [
+                    {"name": "AGY_PEER_TOKEN", "value": "forged"},
+                    {"name": "AGY_HUB_SOCK", "value": "/tmp/pwn.sock"},
+                    {"name": "GIT_AUTHOR_NAME", "value": "AllowedGit"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let tid = created["terminalId"].as_str().unwrap();
+        let _ = handle_agent_req(&sh, "terminal/wait_for_exit", json!({"terminalId": tid}))
+            .await
+            .unwrap();
+        let out = handle_agent_req(&sh, "terminal/output", json!({"terminalId": tid}))
+            .await
+            .unwrap();
+        assert_eq!(
+            out["output"].as_str().unwrap(),
+            "/run/user/1000/agy/peers.sock|v1.test.sig||AllowedGit"
+        );
+        handle_agent_req(&sh, "terminal/release", json!({"terminalId": tid}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_worker_respawns_when_peer_auth_tag_changes() {
+        let dir = unique_dir("auth_tag");
+        let script = write_script(
+            &dir,
+            "tag-agy.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-tag-1"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let mut init = AcpSessionInit {
+            session_id: "s-tag".into(),
+            cwd: dir.clone(),
+            model_id: "m1".into(),
+            effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+            peer_auth_tag: (Some(dir.join("peers.sock")), PeerScope::PeerRead, 1),
+            ..Default::default()
+        };
+        let h1 = mgr.ensure_worker(&init).await.unwrap();
+        let pid1 = h1.pid();
+
+        // Same tag -> reuses exact same PID.
+        let h_same = mgr.ensure_worker(&init).await.unwrap();
+        assert_eq!(h_same.pid(), pid1);
+
+        // Capability or key generation change -> closes old worker and spawns fresh PID.
+        init.existing_acp_session_id = Some("acp-tag-1".into());
+        init.peer_auth_tag = (Some(dir.join("peers.sock")), PeerScope::OrganizerTriage, 1);
+        let h2 = mgr.ensure_worker(&init).await.unwrap();
+        assert_ne!(h2.pid(), pid1);
+
+        mgr.close_session("s-tag").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn steer_interrupt_completes_cancel_before_new_prompt_starts() {
+        let dir = unique_dir("steer_order");
+        let log_path = dir.join("rpc_order.log");
+        let script = write_script(
+            &dir,
+            "steer-order.py",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys, threading
+log = open({:?}, "a", buffering=1)
+cur_turn_id = None
+lock = threading.Lock()
+cancel_seen = threading.Event()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"acp-steer"}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        log.write(f"prompt:{{txt}}\n")
+        if txt == "turn1":
+            with lock:
+                cur_turn_id = mid
+            def finish_on_cancel(tid):
+                cancel_seen.wait(timeout=4.0)
+                log.write("cancelled:turn1\n")
+                sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":tid,"result":{{"stopReason":"cancelled"}}}}) + "\n")
+                sys.stdout.flush()
+            threading.Thread(target=finish_on_cancel, args=(mid,), daemon=True).start()
+        else:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+            sys.stdout.flush()
+    elif meth == "session/cancel":
+        log.write("cancel_rpc\n")
+        cancel_seen.set()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+                log_path.display().to_string()
+            ),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "s-steer".into(),
+            cwd: dir.clone(),
+            model_id: "m1".into(),
+            effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+            ..Default::default()
+        };
+
+        let active_id = Arc::new(Mutex::new("m1".to_string()));
+        let active_1 = active_id.clone();
+        let mgr_1 = mgr.clone();
+        let init_1 = init.clone();
+        let t1 = tokio::spawn(async move {
+            mgr_1
+                .send_prompt_if_active(
+                    init_1,
+                    AcpPromptJob {
+                        message_id: "m1".into(),
+                        text: "turn1".into(),
+                        attachments: vec![],
+                        is_compact: false,
+                    },
+                    move || active_1.lock().unwrap().as_str() == "m1",
+                )
+                .await
+        });
+
+        // Wait until turn1 is actually in flight on the worker.
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, E::TurnStarted { ref message_id, .. } if message_id == "m1") {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                break;
+            }
+        }
+
+        *active_id.lock().unwrap() = "m2".to_string();
+        mgr.cancel_or_steer_if("s-steer", |cur| cur != Some("m2"))
+            .await;
+        let active_2 = active_id.clone();
+        mgr.send_prompt_if_active(
+            init,
+            AcpPromptJob {
+                message_id: "m2".into(),
+                text: "turn2".into(),
+                attachments: vec![],
+                is_compact: false,
+            },
+            move || active_2.lock().unwrap().as_str() == "m2",
+        )
+        .await
+        .unwrap();
+        t1.await.unwrap().unwrap();
+
+        let lines: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["prompt:turn1", "cancel_rpc", "cancelled:turn1", "prompt:turn2"]
+        );
+
+        mgr.close_session("s-steer").await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

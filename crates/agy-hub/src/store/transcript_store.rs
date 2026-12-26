@@ -1,0 +1,857 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use agy_protocol::session::{
+    BgTaskInfo, BtwTab, ChatMessage, EffortLevel, GeminiWebStatus, GitSummary, LifecycleState,
+    MarginSummary, MessageRole, PermissionMode, ProviderKind, QueuedModelSwitch, SessionId,
+    SessionPhase, SessionSummaryLite, ToolCallView,
+};
+use agy_protocol::triage::TriageMeta;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+use crate::store::meta_store::{
+    MAX_SLOT_NUMBER, PersistedMetaFile, PersistedSessionMeta, SESSIONS_META_VERSION,
+};
+use crate::store::{atomic_write_0600, ensure_dir_0700};
+
+pub fn is_valid_session_filename(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionTranscript {
+    pub session_id: SessionId,
+    pub messages: Vec<ChatMessage>,
+    id_index: HashMap<String, usize>,
+}
+
+impl SessionTranscript {
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            messages: Vec::new(),
+            id_index: HashMap::new(),
+        }
+    }
+
+    pub fn from_messages(session_id: SessionId, messages: Vec<ChatMessage>) -> Self {
+        let mut out = Self::new(session_id);
+        for msg in messages {
+            out.fold_message(msg);
+        }
+        out
+    }
+
+    /// Last-write-wins by `ChatMessage.id` preserving first-seen insertion order.
+    pub fn fold_message(&mut self, msg: ChatMessage) {
+        if let Some(&idx) = self.id_index.get(&msg.id) {
+            self.messages[idx] = msg;
+        } else {
+            let idx = self.messages.len();
+            self.id_index.insert(msg.id.clone(), idx);
+            self.messages.push(msg);
+        }
+    }
+
+    pub fn apply_delta(
+        &mut self,
+        message_id: &str,
+        text_delta: &str,
+        thought_delta: Option<&str>,
+    ) -> Option<&ChatMessage> {
+        let &idx = self.id_index.get(message_id)?;
+        let msg = &mut self.messages[idx];
+        msg.text.push_str(text_delta);
+        if let Some(th) = thought_delta {
+            msg.thought.get_or_insert_with(String::new).push_str(th);
+        }
+        Some(msg)
+    }
+
+    pub fn upsert_tool_call(
+        &mut self,
+        message_id: &str,
+        tool_call: ToolCallView,
+        now_ms: u64,
+    ) -> ChatMessage {
+        if let Some(&idx) = self.id_index.get(message_id) {
+            let msg = &mut self.messages[idx];
+            if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tool_call.id) {
+                msg.tool_calls[pos] = tool_call;
+            } else {
+                msg.tool_calls.push(tool_call);
+            }
+            return msg.clone();
+        }
+        let msg = ChatMessage {
+            id: message_id.to_string(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: now_ms,
+            tool_calls: vec![tool_call],
+            is_recovered: false,
+        };
+        self.fold_message(msg.clone());
+        msg
+    }
+
+    pub fn find_message(&self, message_id: &str) -> Option<&ChatMessage> {
+        self.id_index
+            .get(message_id)
+            .and_then(|&idx| self.messages.get(idx))
+    }
+
+    pub fn snapshot_messages(&self) -> Vec<ChatMessage> {
+        self.messages.clone()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacySessionSummary {
+    id: String,
+    slot_number: usize,
+    title: String,
+    repo_group: String,
+    cwd: String,
+    parent_id: Option<String>,
+    phase: SessionPhase,
+    started_work_at_ms: Option<u64>,
+    updated_at_ms: u64,
+    message_count: usize,
+    touched: bool,
+    archived: bool,
+    model_id: String,
+    model_name: String,
+    desired_effort: EffortLevel,
+    effective_effort: EffortLevel,
+    mode: PermissionMode,
+    model_locked_by: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    queued_switch: Option<QueuedModelSwitch>,
+    context_tokens: u64,
+    max_context_tokens: u64,
+    #[serde(default)]
+    git: GitSummary,
+    #[serde(default)]
+    margin: MarginSummary,
+    last_message_preview: Option<String>,
+    #[serde(default)]
+    provider: ProviderKind,
+    #[serde(default)]
+    acp_session_id: Option<String>,
+    #[serde(default)]
+    bg_tasks: Vec<BgTaskInfo>,
+    #[serde(default)]
+    unread_done: bool,
+    #[serde(default)]
+    post_compact_stale: bool,
+    #[serde(default)]
+    gw_status: Option<GeminiWebStatus>,
+    #[serde(default)]
+    provider_slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacySessionDetail {
+    summary: LegacySessionSummary,
+    #[serde(default)]
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    btw_tabs: Vec<BtwTab>,
+    #[serde(default)]
+    active_btw_tab: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyPersistedSessionsFile {
+    #[allow(dead_code)]
+    active_session_id: Option<String>,
+    #[allow(dead_code)]
+    next_slot: usize,
+    next_id: u64,
+    sessions: Vec<LegacySessionDetail>,
+}
+
+pub struct TranscriptStore {
+    state_dir: PathBuf,
+    transcripts_dir: PathBuf,
+    sessions: RwLock<BTreeMap<SessionId, Arc<Mutex<SessionTranscript>>>>,
+}
+
+impl TranscriptStore {
+    pub fn new(state_dir: PathBuf) -> Self {
+        let transcripts_dir = state_dir.join("transcripts");
+        Self {
+            state_dir,
+            transcripts_dir,
+            sessions: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn meta_path(&self) -> PathBuf {
+        self.state_dir.join("sessions-meta.json")
+    }
+
+    pub fn legacy_sessions_path(&self) -> PathBuf {
+        self.state_dir.join("sessions.json")
+    }
+
+    pub fn transcript_path(&self, id: &SessionId) -> io::Result<PathBuf> {
+        if !is_valid_session_filename(id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid session id for transcript path: {}", id.as_str()),
+            ));
+        }
+        Ok(self.transcripts_dir.join(format!("{}.jsonl", id.as_str())))
+    }
+
+    pub fn init(&self) -> io::Result<PersistedMetaFile> {
+        ensure_dir_0700(&self.state_dir)?;
+        ensure_dir_0700(&self.transcripts_dir)?;
+
+        let meta_path = self.meta_path();
+        if meta_path.exists() {
+            let raw = fs::read_to_string(&meta_path)?;
+            let mut parsed: PersistedMetaFile =
+                serde_json::from_str(&raw).map_err(io::Error::other)?;
+            if parsed.version == 0 {
+                parsed.version = SESSIONS_META_VERSION;
+            }
+            return Ok(parsed);
+        }
+
+        let legacy_path = self.legacy_sessions_path();
+        if legacy_path.exists() {
+            return self.migrate_legacy_sessions(&legacy_path, &meta_path);
+        }
+
+        Ok(PersistedMetaFile::default())
+    }
+
+    fn migrate_legacy_sessions(
+        &self,
+        legacy_path: &Path,
+        meta_path: &Path,
+    ) -> io::Result<PersistedMetaFile> {
+        let raw = fs::read_to_string(legacy_path)?;
+        let legacy: LegacyPersistedSessionsFile =
+            serde_json::from_str(&raw).map_err(io::Error::other)?;
+
+        let mut used_slots = [false; (MAX_SLOT_NUMBER as usize) + 1];
+        let mut sessions = Vec::with_capacity(legacy.sessions.len());
+        let mut max_id = legacy.next_id.saturating_sub(1);
+
+        for detail in legacy.sessions {
+            let s = detail.summary;
+            let sid = SessionId::from(s.id.as_str());
+            if let Some(n) = s.id.strip_prefix("sess-").and_then(|v| v.parse::<u64>().ok()) {
+                max_id = max_id.max(n);
+            }
+
+            let lifecycle = if s.archived {
+                LifecycleState::Archived {
+                    archived_at_ms: s.updated_at_ms,
+                    parked_before_archive: false,
+                }
+            } else {
+                let preferred_slot = u16::try_from(s.slot_number)
+                    .ok()
+                    .filter(|&n| (1..=MAX_SLOT_NUMBER).contains(&n) && !used_slots[n as usize]);
+                let slot = preferred_slot.or_else(|| {
+                    (1..=MAX_SLOT_NUMBER).find(|&n| !used_slots[n as usize])
+                });
+                if let Some(n) = slot {
+                    used_slots[n as usize] = true;
+                }
+                LifecycleState::Active {
+                    slot_number: slot,
+                    parked: false,
+                }
+            };
+
+            let phase = if matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput) {
+                SessionPhase::Idle
+            } else {
+                s.phase
+            };
+            let started_work_at_ms = if phase == SessionPhase::Idle {
+                None
+            } else {
+                s.started_work_at_ms
+            };
+            let (last_completed_turn_seq, last_read_seq) = if s.unread_done {
+                (1, 0)
+            } else {
+                (0, 0)
+            };
+
+            // Write transcripts/<id>.jsonl (0600)
+            let t_path = self.transcript_path(&sid)?;
+            let mut buf = Vec::new();
+            for msg in &detail.messages {
+                serde_json::to_writer(&mut buf, msg).map_err(io::Error::other)?;
+                buf.push(b'\n');
+            }
+            atomic_write_0600(&t_path, &buf)?;
+
+            let mut folded = SessionTranscript::new(sid.clone());
+            for msg in detail.messages {
+                folded.fold_message(msg);
+            }
+            let message_count = folded.messages.len().max(s.message_count);
+
+            {
+                let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                map.insert(sid.clone(), Arc::new(Mutex::new(folded)));
+            }
+
+            let summary = SessionSummaryLite {
+                id: sid,
+                rev: 1,
+                title: s.title,
+                repo_group: s.repo_group,
+                cwd: s.cwd,
+                parent_id: s.parent_id.map(SessionId::from),
+                lifecycle,
+                phase,
+                triage: TriageMeta::default(),
+                bucket: None,
+                organizer_triage: false,
+                started_work_at_ms,
+                updated_at_ms: s.updated_at_ms,
+                message_count,
+                touched: s.touched,
+                last_completed_turn_seq,
+                last_read_seq,
+                unread_done: s.unread_done,
+                has_pending_prompt: false,
+                model_id: s.model_id,
+                model_name: s.model_name,
+                desired_effort: s.desired_effort,
+                effective_effort: s.effective_effort,
+                mode: s.mode,
+                model_locked_by: s.model_locked_by,
+                queued_switch: None,
+                context_tokens: s.context_tokens,
+                max_context_tokens: s.max_context_tokens,
+                git: s.git,
+                margin_preview: s.margin.to_preview(),
+                last_message_preview: s.last_message_preview,
+                provider: s.provider,
+                provider_slug: s.provider_slug,
+                acp_session_id: s.acp_session_id,
+                bg_tasks: s.bg_tasks,
+                queued_prompts: Vec::new(),
+                post_compact_stale: s.post_compact_stale,
+                gw_status: s.gw_status,
+                busy_step: None,
+            };
+
+            sessions.push(PersistedSessionMeta {
+                summary,
+                btw_tabs: detail.btw_tabs,
+                active_btw_tab: detail.active_btw_tab,
+                external_run_anchor: None,
+                active_worker_pid: None,
+            });
+        }
+
+        let meta_file = PersistedMetaFile {
+            version: SESSIONS_META_VERSION,
+            next_id: max_id.saturating_add(1).max(1),
+            sessions,
+        };
+        let bytes = serde_json::to_vec(&meta_file).map_err(io::Error::other)?;
+        atomic_write_0600(meta_path, &bytes)?;
+
+        let migrated_path = self.state_dir.join("sessions.json.migrated.v1");
+        fs::rename(legacy_path, migrated_path)?;
+        Ok(meta_file)
+    }
+
+    pub fn save_meta(&self, meta: &PersistedMetaFile) -> io::Result<()> {
+        let bytes = serde_json::to_vec(meta).map_err(io::Error::other)?;
+        atomic_write_0600(&self.meta_path(), &bytes)
+    }
+
+    fn load_transcript_from_disk(&self, id: &SessionId) -> io::Result<SessionTranscript> {
+        let path = self.transcript_path(id)?;
+        let raw = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(SessionTranscript::new(id.clone()));
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut transcript = SessionTranscript::new(id.clone());
+        let mut valid_end_offset: usize = 0;
+        let mut truncate_needed = false;
+        let mut pos: usize = 0;
+
+        while pos < raw.len() {
+            let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+                // Incomplete final tail line lacking '\n' -> truncate to last valid '\n' offset.
+                eprintln!(
+                    "warn: truncating incomplete tail line without trailing newline in {} at offset {}",
+                    path.display(),
+                    valid_end_offset
+                );
+                truncate_needed = true;
+                break;
+            };
+            let line_end = pos + rel_nl;
+            let next_pos = line_end + 1;
+            let mut slice = &raw[pos..line_end];
+            if slice.ends_with(b"\r") {
+                slice = &slice[..slice.len() - 1];
+            }
+            if slice.iter().all(|b| b.is_ascii_whitespace()) {
+                valid_end_offset = next_pos;
+                pos = next_pos;
+                continue;
+            }
+            match serde_json::from_slice::<ChatMessage>(slice) {
+                Ok(msg) => {
+                    transcript.fold_message(msg);
+                    valid_end_offset = next_pos;
+                    pos = next_pos;
+                }
+                Err(err) => {
+                    let rest_only_whitespace = raw[next_pos..]
+                        .iter()
+                        .all(|b| b.is_ascii_whitespace());
+                    if rest_only_whitespace {
+                        eprintln!(
+                            "warn: truncating corrupt JSON tail line in {} at offset {}: {}",
+                            path.display(),
+                            valid_end_offset,
+                            err
+                        );
+                        truncate_needed = true;
+                        break;
+                    }
+                    // Interior corrupt line: warn and skip without losing later valid lines.
+                    eprintln!(
+                        "warn: skipping corrupt interior JSONL line in {} at offset {}: {}",
+                        path.display(),
+                        pos,
+                        err
+                    );
+                    valid_end_offset = next_pos;
+                    pos = next_pos;
+                }
+            }
+        }
+
+        if truncate_needed {
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.set_len(valid_end_offset as u64)?;
+            file.sync_all()?;
+        }
+
+        Ok(transcript)
+    }
+
+    pub async fn get_or_load(&self, id: &SessionId) -> io::Result<Arc<Mutex<SessionTranscript>>> {
+        {
+            let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(arc) = map.get(id) {
+                return Ok(arc.clone());
+            }
+        }
+        let loaded = self.load_transcript_from_disk(id)?;
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let arc = map
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(loaded)))
+            .clone();
+        Ok(arc)
+    }
+
+    pub async fn snapshot_messages(&self, id: &SessionId) -> io::Result<Vec<ChatMessage>> {
+        let arc = self.get_or_load(id).await?;
+        let guard = arc.lock().await;
+        Ok(guard.snapshot_messages())
+    }
+
+    pub async fn append_messages(&self, id: &SessionId, msgs: &[ChatMessage]) -> io::Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        ensure_dir_0700(&self.transcripts_dir)?;
+        let path = self.transcript_path(id)?;
+        let arc = self.get_or_load(id).await?;
+        let mut guard = arc.lock().await;
+
+        let mut buf = Vec::new();
+        for msg in msgs {
+            serde_json::to_writer(&mut buf, msg).map_err(io::Error::other)?;
+            buf.push(b'\n');
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(&buf)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+        for msg in msgs {
+            guard.fold_message(msg.clone());
+        }
+        Ok(())
+    }
+
+    pub async fn remove_session_transcript(&self, id: &SessionId) -> io::Result<()> {
+        {
+            let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
+        }
+        let path = self.transcript_path(id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agy_transcript_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn msg(id: &str, role: MessageRole, text: &str, tools: Vec<ToolCallView>) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            role,
+            text: text.to_string(),
+            thought: None,
+            created_at_ms: 1_000,
+            tool_calls: tools,
+            is_recovered: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_isolation_and_jsonl_last_write_wins_folding() {
+        let dir = unique_dir("fold");
+        let store = TranscriptStore::new(dir.clone());
+        let meta = store.init().unwrap();
+        assert_eq!(meta.version, 2);
+
+        let sid = SessionId::from("sess-1");
+        let tc_running = ToolCallView {
+            id: "tc-1".into(),
+            status: "running".into(),
+            target: "main.rs".into(),
+            ..Default::default()
+        };
+        let tc_done = ToolCallView {
+            id: "tc-1".into(),
+            status: "done".into(),
+            target: "main.rs".into(),
+            ..Default::default()
+        };
+
+        // Append initial messages, then update a-1 in-place via append_messages, and insert u-2.
+        store
+            .append_messages(
+                &sid,
+                &[
+                    msg("u-1", MessageRole::User, "hello", vec![]),
+                    msg("a-1", MessageRole::Assistant, "working", vec![tc_running]),
+                    msg("u-2", MessageRole::User, "next", vec![]),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .append_messages(
+                &sid,
+                &[msg("a-1", MessageRole::Assistant, "finished", vec![tc_done])],
+            )
+            .await
+            .unwrap();
+
+        let t_path = store.transcript_path(&sid).unwrap();
+        assert_eq!(fs::metadata(&t_path).unwrap().mode() & 0o777, 0o600);
+
+        // Verify append-only: 4 JSONL lines on disk, folded to 3 messages preserving first-seen order.
+        let raw_lines: Vec<String> = fs::read_to_string(&t_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(raw_lines.len(), 4);
+
+        let snap = store.snapshot_messages(&sid).await.unwrap();
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0].id, "u-1");
+        assert_eq!(snap[1].id, "a-1");
+        assert_eq!(snap[1].text, "finished");
+        assert_eq!(snap[1].tool_calls[0].status, "done");
+        assert_eq!(snap[2].id, "u-2");
+
+        // Fresh TranscriptStore reloads from disk and folds identically.
+        let store2 = TranscriptStore::new(dir.clone());
+        let reloaded = store2.snapshot_messages(&sid).await.unwrap();
+        assert_eq!(reloaded, snap);
+
+        // Append corrupt/incomplete tail without trailing newline and verify truncation + clean load.
+        let valid_len = fs::metadata(&t_path).unwrap().len();
+        {
+            let mut f = OpenOptions::new().append(true).open(&t_path).unwrap();
+            f.write_all(b"{\"id\":\"a-2\",\"role\":\"assistant\"").unwrap();
+        }
+        let store3 = TranscriptStore::new(dir.clone());
+        let after_trunc = store3.snapshot_messages(&sid).await.unwrap();
+        assert_eq!(after_trunc, snap);
+        assert_eq!(fs::metadata(&t_path).unwrap().len(), valid_len);
+
+        // Append corrupt JSON line WITH trailing newline and verify truncation too.
+        {
+            let mut f = OpenOptions::new().append(true).open(&t_path).unwrap();
+            f.write_all(b"{corrupt json line\n").unwrap();
+        }
+        let store4 = TranscriptStore::new(dir.clone());
+        let after_trunc2 = store4.snapshot_messages(&sid).await.unwrap();
+        assert_eq!(after_trunc2, snap);
+        assert_eq!(fs::metadata(&t_path).unwrap().len(), valid_len);
+
+        // Triage / metadata persistence must NOT touch transcripts/<id>.jsonl mtime!
+        let mtime_before = (
+            fs::metadata(&t_path).unwrap().mtime(),
+            fs::metadata(&t_path).unwrap().mtime_nsec(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store
+            .save_meta(&PersistedMetaFile {
+                version: 2,
+                next_id: 2,
+                sessions: vec![],
+            })
+            .unwrap();
+        let mtime_after = (
+            fs::metadata(&t_path).unwrap().mtime(),
+            fs::metadata(&t_path).unwrap().mtime_nsec(),
+        );
+        assert_eq!(mtime_before, mtime_after);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_sessions_json_once_to_v2_and_jsonl() {
+        let dir = unique_dir("migrate");
+        let legacy_json = serde_json::json!({
+            "active_session_id": "sess-1",
+            "next_slot": 3,
+            "next_id": 5,
+            "sessions": [
+                {
+                    "summary": {
+                        "id": "sess-1",
+                        "slot_number": 1,
+                        "title": "Work",
+                        "repo_group": "repo",
+                        "cwd": "/tmp/repo",
+                        "parent_id": null,
+                        "phase": "working",
+                        "started_work_at_ms": 500,
+                        "updated_at_ms": 1000,
+                        "message_count": 2,
+                        "touched": true,
+                        "archived": false,
+                        "model_id": "gemini-helium",
+                        "model_name": "Gemini Helium",
+                        "desired_effort": "medium",
+                        "effective_effort": "medium",
+                        "mode": "default",
+                        "model_locked_by": null,
+                        "queued_switch": null,
+                        "context_tokens": 10,
+                        "max_context_tokens": 1000,
+                        "git": { "branch": "main", "added": 0, "modified": 0, "is_auto_worktree": false, "worktree_path": null },
+                        "margin": { "wants": "ship v2", "take_ok": true, "diag_ok": true, "watchdog_ok": true },
+                        "last_message_preview": "ok",
+                        "unread_done": true
+                    },
+                    "messages": [
+                        { "id": "m-1", "role": "user", "text": "hi", "thought": null, "created_at_ms": 100 },
+                        { "id": "m-2", "role": "assistant", "text": "ok", "thought": null, "created_at_ms": 200 }
+                    ],
+                    "btw_tabs": [],
+                    "active_btw_tab": null
+                },
+                {
+                    "summary": {
+                        "id": "sess-2",
+                        "slot_number": 2,
+                        "title": "Old",
+                        "repo_group": "repo",
+                        "cwd": "/tmp/repo",
+                        "parent_id": null,
+                        "phase": "idle",
+                        "started_work_at_ms": null,
+                        "updated_at_ms": 800,
+                        "message_count": 0,
+                        "touched": false,
+                        "archived": true,
+                        "model_id": "gemini-helium",
+                        "model_name": "Gemini Helium",
+                        "desired_effort": "medium",
+                        "effective_effort": "medium",
+                        "mode": "default",
+                        "model_locked_by": null,
+                        "queued_switch": null,
+                        "context_tokens": 0,
+                        "max_context_tokens": 1000,
+                        "git": { "branch": null, "added": 0, "modified": 0, "is_auto_worktree": false, "worktree_path": null },
+                        "margin": { "take_ok": true, "diag_ok": true, "watchdog_ok": true },
+                        "last_message_preview": null
+                    },
+                    "messages": [],
+                    "btw_tabs": [],
+                    "active_btw_tab": null
+                }
+            ]
+        });
+        fs::write(
+            dir.join("sessions.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let store = TranscriptStore::new(dir.clone());
+        let migrated = store.init().unwrap();
+        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.next_id, 5);
+        assert_eq!(migrated.sessions.len(), 2);
+
+        assert!(!dir.join("sessions.json").exists());
+        assert!(dir.join("sessions.json.migrated.v1").exists());
+        assert!(dir.join("sessions-meta.json").exists());
+        assert_eq!(
+            fs::metadata(dir.join("sessions-meta.json")).unwrap().mode() & 0o777,
+            0o600
+        );
+        let meta_raw = fs::read_to_string(dir.join("sessions-meta.json")).unwrap();
+        assert!(!meta_raw.contains("active_session_id"));
+
+        let s1 = &migrated.sessions[0].summary;
+        assert_eq!(s1.phase, SessionPhase::Idle);
+        assert_eq!(s1.lifecycle.slot_number(), Some(1));
+        assert!(s1.unread_done);
+        assert_eq!(s1.margin_preview.goal.as_deref(), Some("ship v2"));
+
+        let s2 = &migrated.sessions[1].summary;
+        assert!(s2.lifecycle.is_archived());
+        assert_eq!(s2.lifecycle.slot_number(), None);
+
+        let msgs = store.snapshot_messages(&SessionId::from("sess-1")).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "hi");
+        assert_eq!(msgs[1].text, "ok");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_transcript_to_meta_store_lock_order_produces_atomic_cut() {
+        use crate::store::meta_store::{MetaState, MetaStore, SessionMetaEntry};
+        use agy_core::server_config::PiAgyConfig;
+        use agy_protocol::wire::HubPayload;
+
+        let dir = unique_dir("lock_order");
+        let t_store = TranscriptStore::new(dir.clone());
+        t_store.init().unwrap();
+
+        let sid = SessionId::from("sess-1");
+        let mut meta_state = MetaState::new(3, PiAgyConfig::default(), 1_000);
+        meta_state.insert_session(SessionMetaEntry {
+            id: sid.clone(),
+            rev: 1,
+            title: "Cut test".into(),
+            repo_group: "repo".into(),
+            cwd: "/tmp/repo".into(),
+            ..Default::default()
+        });
+        let meta_store = MetaStore::new(meta_state);
+
+        t_store
+            .append_messages(&sid, &[msg("u-1", MessageRole::User, "hi", vec![])])
+            .await
+            .unwrap();
+
+        // SessionTranscript -> MetaStore lock order:
+        let transcript_arc = t_store.get_or_load(&sid).await.unwrap();
+        let (messages_cut, snapshot_seq, hub_epoch) = {
+            let mut t_guard = transcript_arc.lock().await;
+            let asst = msg("a-1", MessageRole::Assistant, "hello", vec![]);
+            t_guard.fold_message(asst.clone());
+            let msgs = t_guard.snapshot_messages();
+            let (seq, epoch) = meta_store.with_write(|m| {
+                let env = m.emit(HubPayload::MessageAppended {
+                    session_id: sid.0.clone(),
+                    message: asst,
+                });
+                if let Some(entry) = m.sessions.get_mut(&sid) {
+                    entry.message_count = msgs.len();
+                }
+                (env.seq, env.hub_epoch)
+            });
+            (msgs, seq, epoch)
+        };
+
+        assert_eq!(hub_epoch, 3);
+        assert_eq!(snapshot_seq, 1);
+        assert_eq!(messages_cut.len(), 2);
+        assert_eq!(
+            meta_store.with_read(|m| m.sessions[&sid].message_count),
+            2
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

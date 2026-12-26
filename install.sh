@@ -80,7 +80,7 @@ declare -A COMP_DESC=(
   [memory]="Cross-session memory & compound learnings (agent-memory, agy-compound)"
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
   [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
-  [agy-tui]="Pure-Rust Layer 2 daemon & custom TUI (agy-hub, agy-tui, agy-remote + systemd socket)"
+  [agy-tui]="Pure-Rust Layer 2 daemon, custom TUI, & peer CLI/MCP (agy-hub, agy-tui, agy-remote, agy-ctl + systemd socket)"
   [pi-setup]="Optional Pi TUI & agy acp package (installs this repo into Pi via pi install)"
 )
 
@@ -295,7 +295,7 @@ core_skills_list() {
   for d in "$SCRIPT_DIR/.agents/skills/"*; do
     [[ -d "$d" ]] || continue
     name="$(basename "$d")"
-    [[ "$name" == "ship" || "$name" == "stats" ]] && continue
+    [[ "$name" == "ship" || "$name" == "stats" || "$name" == "avoid-ai-design" || "$name" == "systematic-debugging" ]] && continue
     echo "$name"
   done
 }
@@ -454,7 +454,9 @@ probe_all_components() {
   COMP_DETECTED[agy-tui]="cargo: $cargo_ver"
   if [[ -e "$HOME/.local/bin/agy-hub" || -L "$HOME/.local/bin/agy-hub" ]] \
     && [[ -e "$HOME/.local/bin/agy-tui" || -L "$HOME/.local/bin/agy-tui" ]] \
-    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]]; then
+    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]] \
+    && [[ -e "$HOME/.local/bin/agy-ctl" || -L "$HOME/.local/bin/agy-ctl" ]] \
+    && is_link_or_copy_present "$HOME/.gemini/config/plugins/agy-ctl"; then
     COMP_INSTALLED[agy-tui]="installed"
   else
     COMP_INSTALLED[agy-tui]="not installed"
@@ -800,6 +802,35 @@ check_local_config() {
   fi
 }
 
+is_managed_retired_target() {
+  local dest="$1"
+  [[ -e "$dest" || -L "$dest" ]] || return 1
+  if [[ -L "$dest" ]]; then
+    local target
+    target="$(readlink -f "$dest" 2>/dev/null || readlink "$dest")"
+    [[ "$target" == "$REPO_REAL"* || "$target" == "$HOME/.agents/skills"* || "$target" == *"/gravityzilla/.agents/skills/"* ]] && return 0
+    return 1
+  fi
+  [[ -f "$MANIFEST_FILE" ]] && grep -qxF "$dest" "$MANIFEST_FILE" 2>/dev/null
+}
+
+check_retired_skill() {
+  local rname="$1"
+  local dest="$HOME/.agents/skills/$rname"
+  if is_managed_retired_target "$dest"; then
+    printf '  %b[DRIFT]%b   ~/.agents/skills/%s (retired skill still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST" "$rname"
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
+  fi
+  local disc_dir disc_lbl
+  for disc_dir in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    if [[ -d "$disc_dir" && ! -L "$disc_dir" ]] && is_managed_retired_target "$disc_dir/$rname"; then
+      disc_lbl="${disc_dir/#$HOME/\~}/$rname"
+      printf '  %b[DRIFT]%b   %s (retired skill link still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST" "$disc_lbl"
+      DRIFT_COUNT=$((DRIFT_COUNT + 1))
+    fi
+  done
+}
+
 check_skill_entry() {
   local src_dir="$1"
   local dest_dir="$2"
@@ -886,6 +917,9 @@ run_status_human() {
     if [[ -L "$HOME/.gemini/antigravity-cli/skills" ]]; then
       check_entry "$HOME/.agents/skills" "$HOME/.gemini/antigravity-cli/skills" "~/.gemini/antigravity-cli/skills" || true
     fi
+    check_retired_skill "avoid-ai-design"
+    check_retired_skill "stats"
+    check_retired_skill "systematic-debugging"
   fi
 
   if should_check_comp ship; then
@@ -909,8 +943,10 @@ run_status_human() {
     echo "-- [stats] (detected: ${COMP_DETECTED[stats]}):"
     check_entry "$SCRIPT_DIR/bin/agy-stats" "$HOME/.local/bin/agy-stats" "~/.local/bin/agy-stats" || true
     check_entry "$SCRIPT_DIR/config/plugins/stats" "$HOME/.gemini/config/plugins/stats" "~/.gemini/config/plugins/stats" || true
-    check_entry "$SCRIPT_DIR/.agents/skills/stats" "$HOME/.agents/skills/stats" "~/.agents/skills/stats" || true
     check_local_config "$HOME/.config/agy-stats/config.json" "~/.config/agy-stats/config.json"
+    if ! should_check_comp skills; then
+      check_retired_skill "stats"
+    fi
   fi
 
   if should_check_comp watchdog; then
@@ -940,7 +976,7 @@ run_status_human() {
 
   if should_check_comp agy-tui; then
     echo "-- [agy-tui] (detected: ${COMP_DETECTED[agy-tui]}):"
-    for b in agy-hub agy-tui agy-remote; do
+    for b in agy-hub agy-tui agy-remote agy-ctl; do
       if [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]]; then
         printf '  %b[OK]%b      ~/.local/bin/%s\n' "$C_GREEN" "$C_RST" "$b"
       else
@@ -948,6 +984,7 @@ run_status_human() {
         DRIFT_COUNT=$((DRIFT_COUNT + 1))
       fi
     done
+    check_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl" "~/.gemini/config/plugins/agy-ctl" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket" "~/.config/systemd/user/agy-hub.socket" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service" "~/.config/systemd/user/agy-hub.service" || true
   fi
@@ -998,6 +1035,17 @@ remove_target_if_managed() {
   fi
 }
 
+remove_retired_skill() {
+  local rname="$1"
+  local disc_dir
+  for disc_dir in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    if [[ -d "$disc_dir" && ! -L "$disc_dir" ]]; then
+      remove_target_if_managed "$disc_dir/$rname"
+    fi
+  done
+  remove_target_if_managed "$HOME/.agents/skills/$rname"
+}
+
 run_uninstall() {
   local -A rm_comp=()
   local c
@@ -1045,6 +1093,9 @@ run_uninstall() {
         remove_target_if_managed "$HOME/.gemini/config/skills/$sname"
         remove_target_if_managed "$HOME/.gemini/antigravity-cli/skills/$sname"
       done < <(core_skills_list)
+      remove_retired_skill "avoid-ai-design"
+      remove_retired_skill "stats"
+      remove_retired_skill "systematic-debugging"
     fi
   fi
 
@@ -1079,9 +1130,7 @@ run_uninstall() {
   if [[ "${rm_comp[stats]}" == true ]]; then
     remove_target_if_managed "$HOME/.local/bin/agy-stats"
     remove_target_if_managed "$HOME/.gemini/config/plugins/stats"
-    remove_target_if_managed "$HOME/.agents/skills/stats"
-    remove_target_if_managed "$HOME/.gemini/config/skills/stats"
-    remove_target_if_managed "$HOME/.gemini/antigravity-cli/skills/stats"
+    remove_retired_skill "stats"
   fi
 
   if [[ "${rm_comp[watchdog]}" == true ]]; then
@@ -1107,9 +1156,10 @@ run_uninstall() {
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user disable --now agy-hub.socket agy-hub.service 2>/dev/null || true
     fi
-    for b in agy-hub agy-tui agy-remote; do
+    for b in agy-hub agy-tui agy-remote agy-ctl; do
       remove_target_if_managed "$HOME/.local/bin/$b"
     done
+    remove_target_if_managed "$HOME/.gemini/config/plugins/agy-ctl"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.socket"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.service"
   fi
@@ -1325,11 +1375,8 @@ deploy_margin() {
 }
 
 deploy_agy_tui() {
-  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
-  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
-
   if ! command -v cargo >/dev/null 2>&1; then
-    printf '  %b[NOTICE]%b  cargo not found; skipped Rust build for agy-hub, agy-tui, and agy-remote.\n' "$C_YELLOW" "$C_RST"
+    printf '  %b[NOTICE]%b  cargo not found; skipped Rust build for agy-hub, agy-tui, agy-remote, and agy-ctl.\n' "$C_YELLOW" "$C_RST"
     return 0
   fi
 
@@ -1340,7 +1387,7 @@ deploy_agy_tui() {
   fi
 
   local b src target_base="${CARGO_TARGET_DIR:-$REPO_REAL/target}"
-  for b in agy-hub agy-tui agy-remote; do
+  for b in agy-hub agy-tui agy-remote agy-ctl; do
     src="$target_base/release/$b"
     if [[ -f "$src" ]]; then
       deploy_entry "$src" "$HOME/.local/bin/$b" "true"
@@ -1348,6 +1395,10 @@ deploy_agy_tui() {
       printf '  %b[NOTICE]%b  Expected binary missing: %s\n' "$C_YELLOW" "$C_RST" "$src"
     fi
   done
+
+  deploy_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl"
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
 
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     if systemctl --user daemon-reload && systemctl --user enable --now agy-hub.socket; then
@@ -1637,6 +1688,9 @@ fi
 
 if [[ "${COMP_SELECTED[skills]}" == true ]]; then
   printf '%b-- [skills]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[skills]}" "$C_RST"
+  remove_retired_skill "avoid-ai-design"
+  remove_retired_skill "stats"
+  remove_retired_skill "systematic-debugging"
   while IFS= read -r sname; do
     deploy_entry "$SCRIPT_DIR/.agents/skills/$sname" "$HOME/.agents/skills/$sname"
     ensure_skills_discovery_links "$sname"
@@ -1667,8 +1721,7 @@ if [[ "${COMP_SELECTED[stats]}" == true ]]; then
   mkdir -p "$HOME/.config/agy-stats"
   deploy_entry "$SCRIPT_DIR/bin/agy-stats" "$HOME/.local/bin/agy-stats" "true"
   deploy_entry "$SCRIPT_DIR/config/plugins/stats" "$HOME/.gemini/config/plugins/stats"
-  deploy_entry "$SCRIPT_DIR/.agents/skills/stats" "$HOME/.agents/skills/stats"
-  ensure_skills_discovery_links "stats"
+  remove_retired_skill "stats"
   if [[ -f "$SCRIPT_DIR/config-extra/agy-stats/config.json" ]]; then
     deploy_template "$SCRIPT_DIR/config-extra/agy-stats/config.json" "$HOME/.config/agy-stats/config.json" "~/.config/agy-stats/config.json"
   fi

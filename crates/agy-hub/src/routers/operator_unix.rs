@@ -1,0 +1,46 @@
+use axum::Router;
+use axum::routing::{get, patch, post, put};
+
+use crate::AppContext;
+use crate::routers::{
+    agy_command, archive_session, bootstrap, btw_action, cancel_turn, create_session_operator,
+    delete_session, events_sse, get_config, get_folders, get_peer_detail_operator,
+    get_peers_operator, get_session, get_session_margin, get_web_chats, health, mark_session_read,
+    open_web_chat, patch_model, patch_triage_operator, pin_model, rename_session,
+    reply_dialog, reply_elicitation, resolve_launch_cwd_handler, send_prompt, set_capabilities,
+    toast_action, unarchive_session, unpin_model, update_config, workspaces,
+};
+
+pub fn build_operator_unix_router(ctx: AppContext) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/bootstrap", get(bootstrap))
+        .route("/v1/events", get(events_sse))
+        .route("/v1/sessions", post(create_session_operator))
+        .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
+        .route("/v1/sessions/{id}/margin", get(get_session_margin))
+        .route("/v1/sessions/{id}/read", post(mark_session_read))
+        .route("/v1/sessions/{id}/rename", post(rename_session))
+        .route("/v1/sessions/{id}/archive", post(archive_session))
+        .route("/v1/sessions/{id}/unarchive", post(unarchive_session))
+        .route("/v1/sessions/{id}/prompt", post(send_prompt))
+        .route("/v1/sessions/{id}/cancel", post(cancel_turn))
+        .route("/v1/sessions/{id}/model", patch(patch_model))
+        .route("/v1/sessions/{id}/btw", post(btw_action))
+        .route("/v1/sessions/{id}/triage", patch(patch_triage_operator))
+        .route("/v1/sessions/{id}/capabilities", post(set_capabilities))
+        .route("/v1/catalog/pins/{*model_id}", put(pin_model).delete(unpin_model))
+        .route("/v1/folders", get(get_folders))
+        .route("/v1/folders/resolve-launch", post(resolve_launch_cwd_handler))
+        .route("/v1/dialogs/{request_id}/reply", post(reply_dialog))
+        .route("/v1/elicitations/{request_id}/reply", post(reply_elicitation))
+        .route("/v1/toasts/{toast_id}/action", post(toast_action))
+        .route("/v1/peers", get(get_peers_operator))
+        .route("/v1/peers/{id}", get(get_peer_detail_operator))
+        .route("/v1/config", get(get_config).post(update_config))
+        .route("/v1/workspaces", post(workspaces))
+        .route("/v1/agy/command", post(agy_command))
+        .route("/v1/web-chats", get(get_web_chats))
+        .route("/v1/web-chats/open", post(open_web_chat))
+        .with_state(ctx)
+}

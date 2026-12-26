@@ -1,8 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use crate::types::{SessionPhase, SessionSummary};
+use agy_protocol::session::{SessionPhase, SessionSummaryLite};
+pub use agy_protocol::wire::{
+    FolderCandidateDto as FolderCandidate, FolderSourceDto as FolderSource, LaunchCwdAction,
+    ParsedFolderInput, expand_folder_query_path, format_display_path as format_lexical_display_path,
+    normalize_lexical_path, parse_folder_input,
+};
 
 pub const DEFAULT_PROJECT_ROOT_NAMES: &[&str] = &[
     "Projects",
@@ -30,105 +35,11 @@ pub const PROJECT_MARKERS: &[&str] = &[
 const MAX_PATH_EXPAND_ENTRIES: usize = 50;
 const MAX_RECENT_TITLES: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FolderSource {
-    Current,
-    Session,
-    ProjectRoot,
-    Path,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FolderCandidate {
-    pub cwd: String,
-    pub display_path: String,
-    pub name: String,
-    pub source: FolderSource,
-    pub session_count: usize,
-    pub last_modified_ms: u64,
-    pub recent_titles: Vec<String>,
-    pub markers: Vec<&'static str>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedFolderInput {
-    pub path_query: String,
-    pub worktree_slug: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchCwdAction {
-    KeepBootstrap,
-    ActivateExisting(String),
-    CreateIn {
-        cwd: String,
-        archive_idle_home_id: Option<String>,
-    },
-}
-
-fn is_valid_worktree_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && !slug.chars().any(|c| c.is_whitespace() || c.is_control())
-        && !slug.contains('/')
-        && !slug.contains('\\')
-        && !slug.contains("..")
-}
-
-pub fn parse_folder_input(raw: &str) -> ParsedFolderInput {
-    let trimmed_end = raw.trim_end();
-    if let Some((before_last, last_tok)) = trimmed_end.rsplit_once(char::is_whitespace) {
-        if let Some(slug) = last_tok.strip_prefix('@')
-            && is_valid_worktree_slug(slug)
-        {
-            return ParsedFolderInput {
-                path_query: before_last.trim().to_string(),
-                worktree_slug: Some(slug.to_string()),
-            };
-        }
-
-        let before_trimmed = before_last.trim_end();
-        if is_valid_worktree_slug(last_tok)
-            && let Some((path_part, flag)) = before_trimmed.rsplit_once(char::is_whitespace)
-            && flag == "-w"
-        {
-            return ParsedFolderInput {
-                path_query: path_part.trim().to_string(),
-                worktree_slug: Some(last_tok.to_string()),
-            };
-        }
-    }
-
-    ParsedFolderInput {
-        path_query: raw.trim().to_string(),
-        worktree_slug: None,
-    }
-}
-
 pub fn normalize_clean_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(comp),
-            },
-            other => out.push(other),
-        }
-    }
-
-    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    normalize_lexical_path(path)
 }
 
 pub fn is_home_dir(path: &Path, home: Option<&Path>) -> bool {
@@ -171,31 +82,11 @@ pub fn format_display_path(cwd: &str, home: Option<&Path>) -> String {
     cwd.to_string()
 }
 
-pub fn expand_folder_query_path(path_query: &str, current_cwd: &str, home: Option<&Path>) -> PathBuf {
-    if path_query == "~" {
-        return home
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(current_cwd));
-    }
-    if let Some(rest) = path_query.strip_prefix("~/") {
-        return match home {
-            Some(h) => h.join(rest),
-            None => Path::new(current_cwd).join(path_query),
-        };
-    }
-    let p = Path::new(path_query);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(current_cwd).join(path_query)
-    }
-}
-
-pub fn detect_project_markers(dir: &Path) -> Vec<&'static str> {
+pub fn detect_project_markers(dir: &Path) -> Vec<String> {
     PROJECT_MARKERS
         .iter()
-        .copied()
         .filter(|marker| dir.join(marker).exists())
+        .map(|marker| (*marker).to_string())
         .collect()
 }
 
@@ -310,7 +201,7 @@ fn push_root_subdirs(
 
 pub fn discover_project_folders(
     current_cwd: &str,
-    sessions: &[SessionSummary],
+    sessions: &[SessionSummaryLite],
     home: Option<&Path>,
 ) -> Vec<FolderCandidate> {
     let mut stats_map: HashMap<PathBuf, SessionStats> = HashMap::new();
@@ -553,9 +444,12 @@ pub fn resolve_launch_cwd(
     launch_cwd: &str,
     home: Option<&Path>,
     boot_active_id: Option<&str>,
-    sessions: &[SessionSummary],
+    sessions: &[SessionSummaryLite],
 ) -> LaunchCwdAction {
-    let unarchived: Vec<&SessionSummary> = sessions.iter().filter(|s| !s.archived).collect();
+    let unarchived: Vec<&SessionSummaryLite> = sessions
+        .iter()
+        .filter(|s| !s.lifecycle.is_archived())
+        .collect();
     if unarchived.is_empty() {
         return LaunchCwdAction::CreateIn {
             cwd: launch_cwd.to_string(),
@@ -569,7 +463,7 @@ pub fn resolve_launch_cwd(
 
     let target = normalize_clean_path(Path::new(launch_cwd));
     if let Some(active_id) = boot_active_id
-        && let Some(active) = unarchived.iter().find(|s| s.id == active_id)
+        && let Some(active) = unarchived.iter().find(|s| s.id.as_str() == active_id)
         && normalize_clean_path(Path::new(&active.cwd)) == target
     {
         return LaunchCwdAction::KeepBootstrap;
@@ -578,9 +472,9 @@ pub fn resolve_launch_cwd(
     if let Some(existing) = unarchived
         .iter()
         .filter(|s| normalize_clean_path(Path::new(&s.cwd)) == target)
-        .max_by_key(|s| (s.updated_at_ms, s.slot_number))
+        .max_by_key(|s| (s.updated_at_ms, s.lifecycle.slot_number().unwrap_or(0)))
     {
-        return LaunchCwdAction::ActivateExisting(existing.id.clone());
+        return LaunchCwdAction::ActivateExisting(existing.id.0.clone());
     }
 
     let archive_idle_home_id = if unarchived.len() == 1 {
@@ -590,7 +484,7 @@ pub fn resolve_launch_cwd(
             && !sole.touched
             && sole.phase == SessionPhase::Idle
         {
-            Some(sole.id.clone())
+            Some(sole.id.0.clone())
         } else {
             None
         }
@@ -607,6 +501,7 @@ pub fn resolve_launch_cwd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agy_protocol::session::{LifecycleState, SessionId};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> PathBuf {
@@ -621,15 +516,18 @@ mod tests {
 
     fn make_session(
         id: &str,
-        slot_number: usize,
+        slot_number: u16,
         title: &str,
         cwd: &str,
         updated_at_ms: u64,
         message_count: usize,
-    ) -> SessionSummary {
-        SessionSummary {
-            id: id.to_string(),
-            slot_number,
+    ) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from(id),
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(slot_number),
+                parked: false,
+            },
             title: title.to_string(),
             cwd: cwd.to_string(),
             updated_at_ms,
@@ -675,7 +573,9 @@ mod tests {
         assert_eq!(bad_ctrl.worktree_slug, None);
 
         let discovered = discover_project_folders("", &[], Some(&home));
-        assert!(discovered.iter().any(|c| c.name == "alpha" && c.markers == vec!["Cargo.toml"]));
+        assert!(discovered
+            .iter()
+            .any(|c| c.name == "alpha" && c.markers == vec!["Cargo.toml"]));
         assert!(discovered.iter().any(|c| c.name == "beta"));
         assert!(!discovered.iter().any(|c| c.name == "dangling_link"));
 
@@ -683,7 +583,14 @@ mod tests {
         assert!(is_home_dir(&home, Some(&home)));
         assert!(!is_home_dir(&proj_a, Some(&home)));
 
-        let idle_home = make_session("s-home", 1, "(empty session)", &home.display().to_string(), 100, 0);
+        let idle_home = make_session(
+            "s-home",
+            1,
+            "(empty session)",
+            &home.display().to_string(),
+            100,
+            0,
+        );
         assert_eq!(
             resolve_launch_cwd(
                 &proj_a.display().to_string(),
@@ -697,7 +604,11 @@ mod tests {
             }
         );
 
-        let touched_home = { let mut s = make_session("s-home", 1, "notes", &home.display().to_string(), 100, 0); s.touched = true; s.archived = false; s };
+        let touched_home = {
+            let mut s = make_session("s-home", 1, "notes", &home.display().to_string(), 100, 0);
+            s.touched = true;
+            s
+        };
         assert_eq!(
             resolve_launch_cwd(
                 &proj_a.display().to_string(),
@@ -721,14 +632,32 @@ mod tests {
         let sub = home.join("code/app");
         fs::create_dir_all(&sub).unwrap();
 
-        assert_eq!(format_display_path(&home.display().to_string(), Some(&home)), "~");
-        assert_eq!(format_display_path(&sub.display().to_string(), Some(&home)), "~/code/app");
-        assert_eq!(format_display_path("/opt/other", Some(&home)), "/opt/other");
+        assert_eq!(
+            format_display_path(&home.display().to_string(), Some(&home)),
+            "~"
+        );
+        assert_eq!(
+            format_display_path(&sub.display().to_string(), Some(&home)),
+            "~/code/app"
+        );
+        assert_eq!(
+            format_display_path("/opt/other", Some(&home)),
+            "/opt/other"
+        );
 
         assert_eq!(expand_folder_query_path("~", "/tmp", Some(&home)), home);
-        assert_eq!(expand_folder_query_path("~/code/app", "/tmp", Some(&home)), sub);
-        assert_eq!(expand_folder_query_path("/abs/dir", "/tmp", Some(&home)), PathBuf::from("/abs/dir"));
-        assert_eq!(expand_folder_query_path("./rel", "/work", Some(&home)), PathBuf::from("/work/./rel"));
+        assert_eq!(
+            expand_folder_query_path("~/code/app", "/tmp", Some(&home)),
+            sub
+        );
+        assert_eq!(
+            expand_folder_query_path("/abs/dir", "/tmp", Some(&home)),
+            PathBuf::from("/abs/dir")
+        );
+        assert_eq!(
+            expand_folder_query_path("./rel", "/work", Some(&home)),
+            PathBuf::from("/work/./rel")
+        );
 
         let cleaned = normalize_clean_path(Path::new("/nonexistent/a/./b/../c"));
         assert_eq!(cleaned, PathBuf::from("/nonexistent/a/c"));
@@ -805,7 +734,15 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&proj).unwrap();
 
-        let archived = { let mut s = make_session("a", 1, "old", &proj.display().to_string(), 10, 1); s.touched = false; s.archived = true; s };
+        let archived = {
+            let mut s = make_session("a", 1, "old", &proj.display().to_string(), 10, 1);
+            s.touched = false;
+            s.lifecycle = LifecycleState::Archived {
+                archived_at_ms: 5,
+                parked_before_archive: false,
+            };
+            s
+        };
         assert_eq!(
             resolve_launch_cwd(&proj.display().to_string(), Some(&home), None, &[archived]),
             LaunchCwdAction::CreateIn {
@@ -816,19 +753,34 @@ mod tests {
 
         let s1 = make_session("s1", 1, "x", &proj.display().to_string(), 10, 1);
         assert_eq!(
-            resolve_launch_cwd(&home.display().to_string(), Some(&home), Some("s1"), std::slice::from_ref(&s1)),
+            resolve_launch_cwd(
+                &home.display().to_string(),
+                Some(&home),
+                Some("s1"),
+                std::slice::from_ref(&s1)
+            ),
             LaunchCwdAction::KeepBootstrap
         );
 
         assert_eq!(
-            resolve_launch_cwd(&proj.display().to_string(), Some(&home), Some("s1"), std::slice::from_ref(&s1)),
+            resolve_launch_cwd(
+                &proj.display().to_string(),
+                Some(&home),
+                Some("s1"),
+                std::slice::from_ref(&s1)
+            ),
             LaunchCwdAction::KeepBootstrap
         );
 
         let s2 = make_session("s2", 2, "y", &proj.display().to_string(), 20, 1);
         let s3 = make_session("s3", 3, "z", &proj.display().to_string(), 20, 1);
         assert_eq!(
-            resolve_launch_cwd(&proj.display().to_string(), Some(&home), Some("other"), &[s1, s2, s3]),
+            resolve_launch_cwd(
+                &proj.display().to_string(),
+                Some(&home),
+                Some("other"),
+                &[s1, s2, s3]
+            ),
             LaunchCwdAction::ActivateExisting("s3".to_string())
         );
 

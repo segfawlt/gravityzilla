@@ -1,4 +1,4 @@
-use agy_core::types::AttachmentPayload;
+use agy_protocol::session::AttachmentPayload;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use crossterm::event::{

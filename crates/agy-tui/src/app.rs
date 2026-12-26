@@ -1,31 +1,24 @@
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
-use agy_core::folders::{
-    FolderCandidate, discover_project_folders, expand_folder_query_path,
-    filter_and_augment_folders, format_display_path, is_home_dir, normalize_clean_path,
+use agy_protocol::config_dto::PiAgyConfig;
+use agy_protocol::session::{
+    AttachmentPayload, CANONICAL_USED_CATEGORIES, EffortLevel, ElicitFieldKind,
+    ElicitationReplyAction, ElicitationReplyRequest, ModelEntry, PermissionMode, PromptDelivery,
+    ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase, SessionSummaryLite,
+};
+use agy_protocol::triage::TriageBucket;
+use agy_protocol::wire::{
+    ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
+    CreateSessionRequest, FolderCandidateDto, FolderSourceDto, HubEnvelope, HubPayload,
+    OpenWebChatRequest, PatchSessionModelRequest, PatchTriageRequest, SendPromptRequest,
+    WorkspaceActionRequest, expand_folder_query_path, format_display_path, normalize_lexical_path,
     parse_folder_input,
 };
-use agy_core::margin::CANONICAL_USED_CATEGORIES;
-use agy_core::pi_config::{ChordKey, PiAgyConfig, matches_keymap_str};
-use agy_core::picker_state::{
-    PickerConfigTab, clamp_effort, group_models_by_provider, is_non_reasoning_orchestrator_id,
-    matches_model_query, move_item_in_order, move_within_group_order, snap_effort, step_effort_opt,
-};
-use agy_core::switcher_state::{
-    SwitcherMode, SwitcherRow, SwitcherState, parse_switcher_query, should_auto_reap_on_switch_away,
-};
-use agy_core::types::{
-    ActionReplyRequest, AgyCommandRequest, AttachmentPayload, BootstrapResponse, BtwActionRequest,
-    ChatMessage, CreateSessionRequest, DialogRequest, EffortLevel, ElicitFieldKind,
-    ElicitationReplyAction, ElicitationReplyRequest, ElicitationRequest, HubEnvelope, HubPayload,
-    ModelEntry, OpenWebChatRequest, PermissionMode, PromptDelivery, ProviderKind, QuotaSnapshot,
-    SavedAcpSessionEntry, SendPromptRequest, SessionDetail, SessionPhase, SessionSummary,
-    ToastEvent, ToastRecord, UpdateModelRequest, WebChatImportEntry, WorkspaceActionRequest,
-};
-use agy_core::visual_select::VisualRangeSelection;
-use agy_core::word_edit::{TextEditor, VimMode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -37,169 +30,121 @@ use crate::commands::{
     ModeCmdAction, SlashCommand, autocomplete_composer_slash_commands, command_drains_attachments,
     expand_orchestrator_prompt, parse_slash_command,
 };
-use crate::terminal_io::{
-    BareAltDetector, ClipboardPaste, PaneDragSelection, PaneId, PasteOutcome,
-    classify_bracketed_paste_in_cwd, load_attachment_from_path_str,
+use crate::state::modal::{
+    AppModal, FolderPickerState, ModelPickerState, PendingFolderDraft, TriageEditorField,
+    TriageEditorState,
 };
-use crate::theme::ThemeStyles;
+use crate::state::replica::{ReplicaEffect, ReplicaStore};
+use crate::state::view::{
+    ClientViewState, DisplaySwitcherItem, FocusPane, FrameOutput, PaneDragSelection, PaneId,
+    PickerRow, RightDockMode, RightDockTabHit, TriageEditorHit,
+};
+use crate::widgets::client_keymap::{ChordKey, matches_keymap_str};
+use crate::widgets::picker_state::{
+    PickerConfigTab, clamp_effort, group_models_by_provider, is_non_reasoning_orchestrator_id,
+    matches_model_query, move_item_in_order, move_within_group_order, snap_effort, step_effort_opt,
+};
+use crate::widgets::switcher_state::{
+    SwitcherMode, parse_switcher_query, should_auto_reap_on_switch_away,
+};
+use crate::widgets::word_edit::{TextEditor, VimMode};
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 pub fn spinner_frame(now_ms: u64) -> &'static str {
     SPINNER_FRAMES[((now_ms / 80) as usize) % SPINNER_FRAMES.len()]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RightDockMode {
-    Margin,
-    Btw,
+pub fn model_supports_reasoning(model: &ModelEntry) -> bool {
+    !is_non_reasoning_orchestrator_id(&model.id) && model.has_reasoning()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusPane {
-    LeftSessions,
-    CenterComposer,
-    RightDock,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveOverlay {
-    None,
-    Leader,
-    SessionSwitcher,
-    ModelPicker,
-    ToastInbox,
-    KeymapHelp,
-    ElicitationModal,
-    TopicsModal,
-    UsedModal,
-    ConfirmDeleteSession,
-    RenameModal,
-    AttachmentPreview,
-    SavedAcpSessions,
-    HomeDirGuard,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FolderPickerState {
-    pub candidates: Vec<FolderCandidate>,
-    pub filtered: Vec<FolderCandidate>,
-    pub query: String,
-    pub selected_idx: usize,
-    pub started_in_folder_mode: bool,
-    pub return_to_web_chat: bool,
-    pub last_click: Option<(usize, u64)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingFolderDraft {
-    pub target_cwd: PathBuf,
-    pub text: String,
-    pub attachments: Vec<AttachmentPayload>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RightDockTabHit {
-    Overview,
-    Btw,
-    NewBtwTab,
-    SelectBtwTab(usize),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DisplaySwitcherItem {
-    Session {
-        row: SwitcherRow,
-        summary: Option<Box<SessionSummary>>,
-    },
-    CreateWorktree {
-        cwd: String,
-        slug: Option<String>,
-    },
-    WebChat(WebChatImportEntry),
-    ActionCmd {
-        id: &'static str,
-        label: &'static str,
-    },
-    HiddenEmptyToggle {
-        count: usize,
-        expanded: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PickerRow {
-    Model {
-        model: ModelEntry,
-        section: String,
-        pinned: bool,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelPickerUiState {
-    pub query: String,
-    pub selected_idx: usize,
-    pub leaving_soon_expanded: bool,
-    pub preview_effort: EffortLevel,
-    pub search_mode: bool,
-    pub config_tab: PickerConfigTab,
-    pub provider_cursor_idx: usize,
-    pub show_hidden_providers: bool,
-    pub model_efforts: BTreeMap<String, EffortLevel>,
-}
-
-impl Default for ModelPickerUiState {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            selected_idx: 0,
-            leaving_soon_expanded: false,
-            preview_effort: EffortLevel::Medium,
-            search_mode: false,
-            config_tab: PickerConfigTab::Models,
-            provider_cursor_idx: 0,
-            show_hidden_providers: false,
-            model_efforts: BTreeMap::new(),
-        }
+pub fn resolve_session_supports_reasoning(
+    models: &[ModelEntry],
+    model_id: &str,
+    provider_slug: &str,
+) -> bool {
+    if is_non_reasoning_orchestrator_id(model_id) {
+        return false;
     }
+    models
+        .iter()
+        .find(|m| m.id == model_id && m.provider_slug() == provider_slug)
+        .or_else(|| models.iter().find(|m| m.id == model_id))
+        .is_none_or(model_supports_reasoning)
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct UiHitCache {
-    pub pane_rects: [Rect; 3],
-    pub pane_lines: [Vec<String>; 3],
-    pub code_copy_hitboxes: Vec<(Rect, String)>,
-    pub scroll_pill_rect: Option<Rect>,
-    pub details_hitboxes: Vec<(Rect, String, bool)>,
-    pub left_card_hitboxes: Vec<(Rect, usize)>,
-    pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
-    pub leader_hitboxes: Vec<(Rect, char)>,
-    pub switcher_row_hitboxes: Vec<(Rect, usize)>,
-    pub picker_row_hitboxes: Vec<(Rect, usize)>,
-    pub home_guard_hitboxes: Vec<(Rect, usize)>,
+pub fn resolve_preview_effort(
+    model_efforts: &BTreeMap<String, EffortLevel>,
+    model: &ModelEntry,
+    preview_effort: EffortLevel,
+) -> Option<EffortLevel> {
+    if !model_supports_reasoning(model) {
+        return None;
+    }
+    let ck = model.canonical_key();
+    let desired = model_efforts
+        .get(&ck)
+        .or_else(|| model_efforts.get(&model.id))
+        .copied()
+        .or(model.default_effort)
+        .or(Some(preview_effort));
+    snap_effort(desired, &model.supported_efforts)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPaste {
+    Media(Vec<AttachmentPayload>),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteOutcome {
+    MediaAttachments(Vec<AttachmentPayload>),
+    Rejected(String),
+    PlainText(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubCommand {
     RequestBootstrap,
-    LoadSessionDetail(String),
-    ActivateSession(String),
+    LoadSessionDetail(SessionId),
+    LoadSessionMargin(SessionId),
+    MarkRead {
+        session_id: SessionId,
+        up_to_seq: u64,
+    },
     CreateSession(CreateSessionRequest),
-    ArchiveSession(String),
-    DeleteSession(String),
+    ArchiveSession(SessionId),
+    UnarchiveSession(SessionId),
+    DeleteSessionCas {
+        session_id: SessionId,
+        expected_rev: Option<u64>,
+        only_if_empty: bool,
+    },
     RenameSession {
-        session_id: String,
+        session_id: SessionId,
         title: String,
     },
     SendPrompt {
-        session_id: String,
+        session_id: SessionId,
         req: SendPromptRequest,
     },
-    CancelTurn(String),
-    UpdateModel {
-        session_id: String,
-        req: UpdateModelRequest,
+    CancelTurn(SessionId),
+    PatchModel {
+        session_id: SessionId,
+        req: PatchSessionModelRequest,
+    },
+    PatchTriage {
+        session_id: SessionId,
+        req: PatchTriageRequest,
+    },
+    PinModel(String),
+    UnpinModel(String),
+    FetchFolders {
+        query: Option<String>,
+        cwd: Option<String>,
     },
     ReplyDialog {
         request_id: String,
@@ -213,9 +158,9 @@ pub enum HubCommand {
         toast_id: String,
         req: ActionReplyRequest,
     },
-    UpdateConfig(Box<PiAgyConfig>),
+    PostConfig(Box<PiAgyConfig>),
     BtwAction {
-        session_id: String,
+        session_id: SessionId,
         req: BtwActionRequest,
     },
     OpenWebChat(OpenWebChatRequest),
@@ -245,7 +190,21 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
         }
     }
     let mut emitted_bootstrap = false;
-    let mut seen_details = HashSet::new();
+    let mut seen_details: HashSet<SessionId> = HashSet::new();
+    let mut max_mark_read: HashMap<SessionId, u64> = HashMap::new();
+    for cmd in &truncated {
+        if let HubCommand::MarkRead {
+            session_id,
+            up_to_seq,
+        } = cmd
+        {
+            max_mark_read
+                .entry(session_id.clone())
+                .and_modify(|cur| *cur = (*cur).max(*up_to_seq))
+                .or_insert(*up_to_seq);
+        }
+    }
+    let mut emitted_mark_read: HashSet<SessionId> = HashSet::new();
     let mut out = Vec::with_capacity(truncated.len());
     for cmd in truncated {
         match cmd {
@@ -260,6 +219,21 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
                     out.push(cmd);
                 }
             }
+            HubCommand::MarkRead {
+                session_id,
+                up_to_seq,
+            } => {
+                if emitted_mark_read.insert(session_id.clone()) {
+                    let best = max_mark_read
+                        .get(&session_id)
+                        .copied()
+                        .unwrap_or(up_to_seq);
+                    out.push(HubCommand::MarkRead {
+                        session_id,
+                        up_to_seq: best,
+                    });
+                }
+            }
             _ => out.push(cmd),
         }
     }
@@ -267,84 +241,12 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
 }
 
 pub struct App {
-    pub hub_epoch: u64,
-    pub last_seq: u64,
-    pub sessions: Vec<SessionSummary>,
-    pub active_session_id: Option<String>,
-    pub pending_detail_session_id: Option<String>,
-    pub active_detail: Option<SessionDetail>,
-    pub active_detail_snapshot_seq: Option<(u64, u64)>,
-    pub live_thinking_msg_id: Option<String>,
-    pub models: Vec<ModelEntry>,
-    pub pinned_model_ids: Vec<String>,
-    pub quota: QuotaSnapshot,
-    pub active_toasts: Vec<ToastRecord>,
-    pub toast_inbox: Vec<ToastRecord>,
-    pub pending_dialogs: Vec<DialogRequest>,
-    pub pending_elicitations: Vec<ElicitationRequest>,
-    pub web_chats: Vec<WebChatImportEntry>,
-    pub available_commands: Vec<String>,
-    pub config: PiAgyConfig,
-    pub composer: String,
-    pub editor: TextEditor,
-    pub btw_editor: TextEditor,
-    pub visual_select: VisualRangeSelection,
-    pub queued_attachments: Vec<AttachmentPayload>,
-    pub bare_alt: BareAltDetector,
-    pub theme: ThemeStyles,
-    pub status_banner: Option<String>,
-    pub details_expanded: bool,
-    pub details_overrides: HashMap<String, bool>,
-    pub last_detail_key: RefCell<Option<(String, bool)>>,
-    pub scroll_offset_from_bottom: usize,
-    pub show_left_sidebar: bool,
-    pub show_right_dock: bool,
-    pub right_dock_mode: RightDockMode,
-    pub fullscreen_btw: bool,
-    pub focus: FocusPane,
-    pub overlay: ActiveOverlay,
-    pub leader_pinned: bool,
-    pub leader_group_filter: Option<u8>,
-    pub switcher: SwitcherState,
-    pub switcher_search_mode: bool,
-    pub picker: ModelPickerUiState,
-    pub picker_config_mode: bool,
-    pub left_cursor_idx: usize,
-    pub left_scroll: usize,
-    pub margin_scroll: usize,
-    pub btw_scroll: usize,
-    pub topics_cursor_idx: usize,
-    pub used_cursor_idx: usize,
-    pub used_item_cursor_idx: usize,
-    pub preview_attachment_idx: usize,
-    pub saved_sessions_cursor_idx: usize,
-    pub saved_acp_sessions: Vec<SavedAcpSessionEntry>,
-    pub confirm_delete_target: Option<(String, String)>,
-    pub confirm_delete_targets: Vec<(String, String)>,
-    pub rename_target_id: Option<String>,
-    pub rename_editor: TextEditor,
-    pub elic_field_idx: usize,
-    pub elic_values: BTreeMap<String, serde_json::Value>,
-    pub elic_text_editor: TextEditor,
-    pub ui_cache: RefCell<UiHitCache>,
-    pub drag_selection: PaneDragSelection,
-    pub inbox_selected_idx: usize,
-    pub session_drafts: HashMap<String, (String, usize)>,
-    pub session_attachment_drafts: HashMap<String, Vec<AttachmentPayload>>,
-    pub kitty_enhanced: bool,
-    pub default_cwd: String,
-    pub home_dir: Option<PathBuf>,
-    pub folder_picker: Option<FolderPickerState>,
-    pub home_guard_selected_idx: usize,
-    pub home_guard_approved_sessions: HashSet<String>,
-    pub pending_folder_draft: Option<PendingFolderDraft>,
-    pub web_chat_target_cwd: Option<String>,
-    pub switcher_notice: Option<String>,
-    pub entered_web_from_sessions: bool,
-    pub details_force_collapsed: bool,
-    pub last_switcher_click: Option<(usize, u64)>,
-    pub last_picker_click: Option<(usize, u64)>,
+    pub replica: ReplicaStore,
+    pub view: ClientViewState,
+    pub modal: AppModal,
     pub should_quit: bool,
+    next_client_msg_seq: u64,
+    last_triage_editor_focus: Option<(SessionId, TriageEditorField, usize)>,
 }
 
 impl Default for App {
@@ -357,18 +259,6 @@ impl Default for App {
     }
 }
 
-fn empty_drag_selection() -> PaneDragSelection {
-    PaneDragSelection {
-        pane: PaneId::CenterChat,
-        bounds: Rect::default(),
-        anchor_col: 0,
-        anchor_row: 0,
-        head_col: 0,
-        head_row: 0,
-        active: false,
-    }
-}
-
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     rect.width > 0
         && rect.height > 0
@@ -376,6 +266,36 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && col < rect.x.saturating_add(rect.width)
         && row >= rect.y
         && row < rect.y.saturating_add(rect.height)
+}
+
+fn normalize_clean_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    normalize_lexical_path(path)
+}
+
+fn is_home_dir(path: &Path, home: Option<&Path>) -> bool {
+    let Some(h) = home else {
+        return false;
+    };
+    if path.as_os_str().is_empty() || h.as_os_str().is_empty() {
+        return false;
+    }
+    normalize_clean_path(path) == normalize_clean_path(h)
+}
+
+fn is_blank_untitled(s: &SessionSummaryLite) -> bool {
+    s.message_count == 0 && !s.touched && s.phase == SessionPhase::Idle
+}
+
+fn triage_bucket_rank(bucket: Option<TriageBucket>) -> u8 {
+    match bucket {
+        Some(TriageBucket::NeedsDecision) => 0,
+        Some(TriageBucket::Running) => 1,
+        Some(TriageBucket::Parked) => 2,
+        Some(TriageBucket::Idle) | None => 3,
+    }
 }
 
 fn format_paste_path(raw: &str, cwd: &str) -> String {
@@ -550,6 +470,387 @@ fn canonical_used_source_keys(cat: &'static str) -> &'static [&'static str] {
     }
 }
 
+fn is_protected_attachment_path(path: &Path, home: Option<&Path>) -> bool {
+    let norm = normalize_lexical_path(path);
+    if let Some(h) = home {
+        let h_norm = normalize_lexical_path(h);
+        for blocked in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".azure",
+            ".kube",
+            ".docker",
+            ".config/gcloud",
+            ".git-credentials",
+        ] {
+            if norm.starts_with(h_norm.join(blocked)) {
+                return true;
+            }
+        }
+    }
+    let mut prev_lower = String::new();
+    for comp in norm.components() {
+        if let Component::Normal(os) = comp {
+            let lower = os.to_string_lossy().to_ascii_lowercase();
+            if (prev_lower == ".config" && lower == "gcloud")
+                || matches!(
+                    lower.as_str(),
+                    ".ssh"
+                        | ".gnupg"
+                        | ".aws"
+                        | ".azure"
+                        | ".kube"
+                        | ".docker"
+                        | ".git-credentials"
+                )
+                || lower.contains("credentials")
+            {
+                return true;
+            }
+            prev_lower = lower;
+        }
+    }
+    if let Some(name) = norm.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(".env")
+            && !matches!(lower.as_str(), ".env.example" | ".env.sample" | ".env.template")
+        {
+            return true;
+        }
+        if lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".jks")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_protected_canonical_parent(path: &Path, home: Option<&Path>) -> bool {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Ok(real_parent) = fs::canonicalize(parent) else {
+        return false;
+    };
+    is_protected_attachment_path(&real_parent.join(file_name), home)
+}
+
+fn media_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+fn attach_mime_for_path(path: &Path) -> Option<&'static str> {
+    if let Some(m) = media_mime_for_path(path) {
+        return Some(m);
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" | "md" => Some("text/plain"),
+        "json" => Some("application/json"),
+        "rs" => Some("text/x-rust"),
+        "ts" => Some("text/typescript"),
+        "py" => Some("text/x-python"),
+        _ => None,
+    }
+}
+
+fn read_regular_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "path contains interior NUL".to_string())?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!("open failed: {}", std::io::Error::last_os_error()));
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+
+    let fmeta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !fmeta.is_file() {
+        return Err("target is not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.nlink() != 1 {
+            return Err("refusing hardlinked media file".to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return Err("file size out of bounds".to_string());
+    }
+    Ok(buf)
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn unescape_posix_token(raw: &str, double_quoted: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if !double_quoted || matches!(next, '"' | '\\' | ' ') {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_candidate_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let decoded = if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        s[1..s.len() - 1].to_string()
+    } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        unescape_posix_token(&s[1..s.len() - 1], true)
+    } else if s.starts_with("file://") {
+        let rest = s
+            .strip_prefix("file://localhost/")
+            .or_else(|| s.strip_prefix("file:///"))
+            .map(|r| format!("/{r}"))?;
+        percent_decode_utf8(&rest)?
+    } else {
+        if s.contains("://") {
+            return None;
+        }
+        unescape_posix_token(s, false)
+    };
+    s = decoded.trim();
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let expanded = if s == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        home?.join(rest)
+    } else {
+        PathBuf::from(s)
+    };
+    Some(if expanded.is_relative() {
+        match cwd {
+            Some(dir) => dir.join(expanded),
+            None => expanded,
+        }
+    } else {
+        expanded
+    })
+}
+
+fn classify_paste_in_cwd(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> PasteOutcome {
+    let cleaned = raw.replace("\x1b[200~", "").replace("\x1b[201~", "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return PasteOutcome::PlainText(raw.to_string());
+    }
+    let mut lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.iter().any(|l| l.starts_with("file://")) {
+        lines.retain(|l| !l.starts_with('#'));
+    }
+    if lines.is_empty() {
+        return PasteOutcome::PlainText(raw.to_string());
+    }
+
+    let mut attachments = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some(path) = decode_candidate_path(line, cwd, home) else {
+            return PasteOutcome::PlainText(raw.to_string());
+        };
+        let Some(mime_type) = media_mime_for_path(&path) else {
+            return PasteOutcome::PlainText(raw.to_string());
+        };
+        if is_protected_attachment_path(&path, home)
+            || has_protected_canonical_parent(&path, home)
+        {
+            return PasteOutcome::Rejected("Blocked protected path in paste.".to_string());
+        }
+        match read_regular_nofollow_bytes(&path, MAX_ATTACHMENT_BYTES) {
+            Ok(bytes) => {
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                attachments.push(AttachmentPayload {
+                    filename,
+                    mime_type: mime_type.to_string(),
+                    base64_data: STANDARD.encode(&bytes),
+                });
+            }
+            Err(msg) if msg.contains("bounds") => {
+                return PasteOutcome::Rejected("Media file exceeds 10 MiB or is empty.".to_string());
+            }
+            Err(_) => {
+                return PasteOutcome::PlainText(raw.to_string());
+            }
+        }
+    }
+    PasteOutcome::MediaAttachments(attachments)
+}
+
+fn load_attachment_from_path_str(
+    raw: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<AttachmentPayload, String> {
+    let path =
+        decode_candidate_path(raw, cwd, home).ok_or_else(|| "invalid attachment path".to_string())?;
+    if is_protected_attachment_path(&path, home) || has_protected_canonical_parent(&path, home) {
+        return Err("Refusing to attach protected path.".to_string());
+    }
+    let mime_type =
+        attach_mime_for_path(&path).ok_or_else(|| "unsupported attachment extension".to_string())?;
+    let bytes = read_regular_nofollow_bytes(&path, MAX_ATTACHMENT_BYTES)?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid filename".to_string())?
+        .to_string();
+    Ok(AttachmentPayload {
+        filename,
+        mime_type: mime_type.to_string(),
+        base64_data: STANDARD.encode(&bytes),
+    })
+}
+
+fn fallback_folder_candidates(
+    current_cwd: &str,
+    sessions: &BTreeMap<SessionId, SessionSummaryLite>,
+    home: Option<&Path>,
+) -> Vec<FolderCandidateDto> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_dir = |cwd: &str, source: FolderSourceDto| {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            return;
+        }
+        let name = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
+        out.push(FolderCandidateDto {
+            cwd: trimmed.to_string(),
+            display_path: format_display_path(trimmed, home),
+            name,
+            source,
+            session_count: sessions
+                .values()
+                .filter(|s| s.lifecycle.is_active() && s.cwd == trimmed)
+                .count(),
+            last_modified_ms: sessions
+                .values()
+                .filter(|s| s.cwd == trimmed)
+                .map(|s| s.updated_at_ms)
+                .max()
+                .unwrap_or(0),
+            recent_titles: Vec::new(),
+            markers: Vec::new(),
+        });
+    };
+    if !current_cwd.is_empty() {
+        push_dir(current_cwd, FolderSourceDto::Current);
+    }
+    for s in sessions.values() {
+        if s.lifecycle.is_active() {
+            push_dir(&s.cwd, FolderSourceDto::Session);
+        }
+    }
+    out
+}
+
+fn filter_folder_candidates_local(
+    candidates: &[FolderCandidateDto],
+    raw_query: &str,
+) -> Vec<FolderCandidateDto> {
+    let parsed = parse_folder_input(raw_query);
+    let q = parsed.path_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return candidates.to_vec();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    candidates
+        .iter()
+        .filter(|c| {
+            let hay = format!("{} {} {}", c.name, c.display_path, c.cwd).to_ascii_lowercase();
+            tokens.iter().all(|t| hay.contains(t))
+        })
+        .cloned()
+        .collect()
+}
+
 impl App {
     pub fn new(default_cwd: String) -> Self {
         Self::with_home_dir(default_cwd, None)
@@ -557,84 +858,12 @@ impl App {
 
     pub fn with_home_dir(default_cwd: String, home_dir: Option<PathBuf>) -> Self {
         Self {
-            hub_epoch: 0,
-            last_seq: 0,
-            sessions: Vec::new(),
-            active_session_id: None,
-            pending_detail_session_id: None,
-            active_detail: None,
-            active_detail_snapshot_seq: None,
-            live_thinking_msg_id: None,
-            models: Vec::new(),
-            pinned_model_ids: Vec::new(),
-            quota: QuotaSnapshot::default(),
-            active_toasts: Vec::new(),
-            toast_inbox: Vec::new(),
-            pending_dialogs: Vec::new(),
-            pending_elicitations: Vec::new(),
-            web_chats: Vec::new(),
-            available_commands: Vec::new(),
-            config: PiAgyConfig::default(),
-            composer: String::new(),
-            editor: TextEditor::new(),
-            btw_editor: TextEditor::new(),
-            visual_select: VisualRangeSelection::new(),
-            queued_attachments: Vec::new(),
-            bare_alt: BareAltDetector::new(),
-            theme: ThemeStyles::load_live(),
-            status_banner: None,
-            details_expanded: false,
-            details_overrides: HashMap::new(),
-            last_detail_key: RefCell::new(None),
-            scroll_offset_from_bottom: 0,
-            show_left_sidebar: true,
-            show_right_dock: true,
-            right_dock_mode: RightDockMode::Margin,
-            fullscreen_btw: false,
-            focus: FocusPane::CenterComposer,
-            overlay: ActiveOverlay::None,
-            leader_pinned: false,
-            leader_group_filter: None,
-            switcher: SwitcherState::new(),
-            switcher_search_mode: false,
-            picker: ModelPickerUiState::default(),
-            picker_config_mode: false,
-            left_cursor_idx: 0,
-            left_scroll: 0,
-            margin_scroll: 0,
-            btw_scroll: 0,
-            topics_cursor_idx: 0,
-            used_cursor_idx: 0,
-            used_item_cursor_idx: 0,
-            preview_attachment_idx: 0,
-            saved_sessions_cursor_idx: 0,
-            saved_acp_sessions: Vec::new(),
-            confirm_delete_target: None,
-            confirm_delete_targets: Vec::new(),
-            rename_target_id: None,
-            rename_editor: TextEditor::new(),
-            elic_field_idx: 0,
-            elic_values: BTreeMap::new(),
-            elic_text_editor: TextEditor::new(),
-            ui_cache: RefCell::new(UiHitCache::default()),
-            drag_selection: empty_drag_selection(),
-            inbox_selected_idx: 0,
-            session_drafts: HashMap::new(),
-            session_attachment_drafts: HashMap::new(),
-            kitty_enhanced: false,
-            default_cwd,
-            home_dir,
-            folder_picker: None,
-            home_guard_selected_idx: 0,
-            home_guard_approved_sessions: HashSet::new(),
-            pending_folder_draft: None,
-            web_chat_target_cwd: None,
-            switcher_notice: None,
-            entered_web_from_sessions: false,
-            details_force_collapsed: false,
-            last_switcher_click: None,
-            last_picker_click: None,
+            replica: ReplicaStore::new(),
+            view: ClientViewState::new(default_cwd, home_dir),
+            modal: AppModal::None,
             should_quit: false,
+            next_client_msg_seq: 1,
+            last_triage_editor_focus: None,
         }
     }
 
@@ -643,35 +872,217 @@ impl App {
     }
 
     pub fn set_kitty_enhanced(&mut self, enabled: bool) {
-        self.kitty_enhanced = enabled;
+        self.view.kitty_enhanced = enabled;
+    }
+
+    pub fn apply_frame_output(&mut self, output: FrameOutput) {
+        self.view.last_detail_key = output.hit_map.last_detail_key.clone();
+        self.view.hit_map = output.hit_map;
+        if let Some(max) = output.margin_max_scroll {
+            self.view.last_margin_max_scroll = Some(max);
+            self.view.margin_scroll = self.view.margin_scroll.min(max);
+        }
+        if let Some(max) = output.btw_max_scroll {
+            self.view.last_btw_max_scroll = Some(max);
+            self.view.btw_scroll = self.view.btw_scroll.min(max);
+        }
+        if let Some(max) = output.left_max_scroll {
+            self.view.last_left_max_scroll = Some(max);
+            self.view.left_scroll = self.view.left_scroll.min(max);
+        }
+        if let Some(rows) = output.left_row_count {
+            self.clamp_left_cursor_len(rows);
+        }
+    }
+
+    fn clamp_left_cursor_len(&mut self, len: usize) {
+        if len == 0 {
+            self.view.left_cursor_idx = 0;
+        } else if self.view.left_cursor_idx >= len {
+            self.view.left_cursor_idx = len - 1;
+        }
+    }
+
+    fn clamp_left_cursor(&mut self, now_ms: u64) {
+        let len = self.sidebar_sessions(now_ms).len();
+        self.clamp_left_cursor_len(len);
+    }
+
+    pub fn next_client_msg_id(&mut self, now_ms: u64) -> String {
+        let seq = self.next_client_msg_seq;
+        self.next_client_msg_seq = self.next_client_msg_seq.saturating_add(1);
+        format!("cli-{seq}-{now_ms}")
     }
 
     pub fn set_focus(&mut self, next: FocusPane) {
-        if self.focus != next {
-            if self.focus == FocusPane::CenterComposer {
-                self.editor.reset_transient_vim_state();
+        if self.view.focus != next {
+            if self.view.focus == FocusPane::CenterComposer {
+                self.view.composer_editor.reset_transient_vim_state();
             }
-            if self.focus == FocusPane::RightDock {
-                self.btw_editor.reset_transient_vim_state();
+            if self.view.focus == FocusPane::RightDock {
+                self.view.btw_editor.reset_transient_vim_state();
             }
-            self.focus = next;
+            self.view.focus = next;
         }
     }
 
     pub fn shortcuts_visible(&self) -> bool {
-        self.overlay == ActiveOverlay::Leader || self.leader_pinned
+        self.modal.is_leader() || self.view.leader_pinned
     }
 
     pub fn is_detail_open(&self, key: &str, default_open: bool) -> bool {
-        self.details_overrides.get(key).copied().unwrap_or(!self.details_force_collapsed && (self.details_expanded || default_open))
+        self.view.details_overrides.get(key).copied().unwrap_or(
+            !self.view.details_force_collapsed && (self.view.details_expanded || default_open),
+        )
+    }
+
+    pub fn toggle_detail(&mut self, key: &str, default_open: bool) {
+        let next = !self.is_detail_open(key, default_open);
+        self.view.details_overrides.insert(key.to_string(), next);
+    }
+
+    pub fn active_summary(&self) -> Option<&SessionSummaryLite> {
+        let id = self.view.viewed_session_id.as_ref()?;
+        self.replica
+            .sessions
+            .get(id)
+            .filter(|s| s.lifecycle.is_active())
+            .or_else(|| {
+                self.replica
+                    .active_detail
+                    .as_ref()
+                    .map(|d| &d.summary)
+                    .filter(|s| &s.id == id)
+            })
+    }
+
+    pub fn active_messages(&self) -> &[agy_protocol::session::ChatMessage] {
+        self.replica
+            .active_detail
+            .as_ref()
+            .filter(|d| Some(&d.summary.id) == self.view.viewed_session_id.as_ref())
+            .map(|d| d.messages.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn attributed_working_session(&self) -> Option<&SessionSummaryLite> {
+        if let Some(active) = self.active_summary()
+            && active.phase == SessionPhase::Working
+        {
+            return Some(active);
+        }
+        self.replica
+            .sessions
+            .values()
+            .filter(|s| s.lifecycle.is_active() && s.phase == SessionPhase::Working)
+            .min_by_key(|s| (s.lifecycle.slot_number().unwrap_or(u16::MAX), &s.id))
+    }
+
+    pub fn triage_ordered_active_ids(&self) -> Vec<SessionId> {
+        let mut active: Vec<&SessionSummaryLite> = self
+            .replica
+            .sessions
+            .values()
+            .filter(|s| s.lifecycle.is_active())
+            .filter(|s| {
+                self.view
+                    .triage_bucket_filter
+                    .is_none_or(|b| s.bucket == Some(b))
+            })
+            .filter(|s| {
+                self.view
+                    .cluster_filter
+                    .as_deref()
+                    .is_none_or(|c| s.triage.cluster.as_deref() == Some(c))
+            })
+            .collect();
+        active.sort_by_key(|s| {
+            (
+                triage_bucket_rank(s.bucket),
+                s.lifecycle.slot_number().unwrap_or(u16::MAX),
+                &s.id,
+            )
+        });
+        active.into_iter().map(|s| s.id.clone()).collect()
+    }
+
+    pub fn sync_frozen_slots(&mut self, now_ms: u64) {
+        let ordered = self.triage_ordered_active_ids();
+        self.view
+            .frozen_slots
+            .sync_from_sessions(&self.replica.sessions, ordered, now_ms);
+        self.clamp_left_cursor(now_ms);
+    }
+
+    pub fn force_refresh_frozen_slots(&mut self, now_ms: u64) {
+        let ordered = self.triage_ordered_active_ids();
+        self.view
+            .frozen_slots
+            .force_refresh(&self.replica.sessions, ordered);
+        self.view.frozen_slots.freeze(now_ms);
+        self.clamp_left_cursor(now_ms);
+    }
+
+    fn distinct_active_clusters(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for s in self.replica.sessions.values() {
+            if s.lifecycle.is_active()
+                && let Some(c) = s
+                    .triage
+                    .cluster
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+            {
+                set.insert(c.to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn flush_expired_freezes(&mut self, now_ms: u64) {
+        let ordered = self.triage_ordered_active_ids();
+        self.view
+            .frozen_slots
+            .flush_if_expired(&self.replica.sessions, ordered, now_ms);
+        self.clamp_left_cursor(now_ms);
+        if self.modal.is_switcher()
+            && !self.view.switcher.is_frozen(now_ms)
+            && self.view.switcher.has_pending_updates()
+        {
+            self.view.switcher.flush_pending(now_ms);
+        }
+    }
+
+    pub fn sidebar_sessions(&self, now_ms: u64) -> Vec<&SessionSummaryLite> {
+        let ordered = self.view.frozen_slots.row_order();
+        if !ordered.is_empty() {
+            let is_frozen = self.view.frozen_slots.is_frozen(now_ms);
+            let mut out = Vec::with_capacity(ordered.len());
+            for id in ordered {
+                if let Some(s) = self.replica.sessions.get(id)
+                    && (s.lifecycle.is_active()
+                        || (is_frozen && self.view.frozen_slots.is_tombstoned(id)))
+                {
+                    out.push(s);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.triage_ordered_active_ids()
+            .into_iter()
+            .filter_map(|id| self.replica.sessions.get(&id))
+            .collect()
     }
 
     pub fn is_active_cwd_home(&self) -> bool {
         let cwd = self
             .active_summary()
             .map(|s| s.cwd.as_str())
-            .unwrap_or(self.default_cwd.as_str());
-        is_home_dir(Path::new(cwd), self.home_dir.as_deref())
+            .unwrap_or(self.view.default_cwd.as_str());
+        is_home_dir(Path::new(cwd), self.view.home_dir.as_deref())
     }
 
     pub fn is_active_session_gw(&self) -> bool {
@@ -681,154 +1092,18 @@ impl App {
         active.provider == ProviderKind::GeminiWebTasks
             || active.model_id.starts_with("gemini-web/")
             || self
+                .replica
                 .models
                 .iter()
                 .find(|m| m.canonical_key() == active.model_id || m.id == active.model_id)
                 .is_some_and(|m| m.provider_slug() == "gemini-web")
     }
 
-    pub fn switcher_section_label(&self, s: &SessionSummary) -> String {
-        if self.active_session_id.as_deref() == Some(s.id.as_str())
-            || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
-        {
-            return "Opened".to_string();
-        }
-        let dp = format_display_path(&s.cwd, self.home_dir.as_deref());
-        if dp.is_empty() {
-            s.repo_group.clone()
-        } else {
-            dp
-        }
-    }
-
-    pub fn jump_switcher_display_section(&mut self, delta: isize, now_ms: u64) {
-        let items = self.build_switcher_items();
-        let mut starts: Vec<usize> = Vec::new();
-        let mut prev: Option<String> = None;
-        for (i, it) in items.iter().enumerate() {
-            let DisplaySwitcherItem::Session {
-                summary: Some(s), ..
-            } = it
-            else {
-                continue;
-            };
-            let lbl = self.switcher_section_label(s);
-            if prev.as_deref() != Some(lbl.as_str()) {
-                starts.push(i);
-                prev = Some(lbl);
-            }
-        }
-        if starts.len() <= 1 {
-            self.switcher.jump_repo_section(delta, &self.sessions, now_ms);
-            return;
-        }
-        let cur = self.switcher.selected_idx;
-        let target = if delta >= 0 {
-            starts
-                .iter()
-                .copied()
-                .find(|&i| i > cur)
-                .unwrap_or(starts[0])
-        } else {
-            starts
-                .iter()
-                .rev()
-                .copied()
-                .find(|&i| i < cur)
-                .unwrap_or(*starts.last().unwrap_or(&0))
-        };
-        self.switcher.touch_interaction(now_ms);
-        self.switcher.selected_idx = target;
-    }
-
-    pub fn open_folder_picker(
-        &mut self,
-        started_in_folder_mode: bool,
-        return_to_web_chat: bool,
-        _now_ms: u64,
-    ) {
-        let cur_cwd = self
-            .active_summary()
-            .map(|s| s.cwd.as_str())
-            .unwrap_or(self.default_cwd.as_str());
-        let candidates =
-            discover_project_folders(cur_cwd, &self.sessions, self.home_dir.as_deref());
-        self.overlay = ActiveOverlay::SessionSwitcher;
-        self.visual_select.clear();
-        self.switcher_notice = None;
-        self.switcher_search_mode = false;
-        self.folder_picker = Some(FolderPickerState {
-            filtered: candidates.clone(),
-            candidates,
-            query: String::new(),
-            selected_idx: 0,
-            started_in_folder_mode,
-            return_to_web_chat,
-            last_click: None,
-        });
-    }
-
-    pub fn restore_pending_folder_draft_on_error(&mut self) {
-        let Some(pending) = self.pending_folder_draft.take() else {
-            return;
-        };
-        self.restore_carried_draft(Some((pending.text, pending.attachments)));
-        self.status_banner = Some("Folder create failed; draft restored.".to_string());
-    }
-
-    fn take_pending_draft_for_session(&mut self, summary: &SessionSummary) {
-        if summary.message_count > 0 {
-            return;
-        }
-        let matches = self
-            .pending_folder_draft
-            .as_ref()
-            .is_some_and(|p| normalize_clean_path(Path::new(&summary.cwd)) == p.target_cwd);
-        if matches && let Some(pending) = self.pending_folder_draft.take() {
-            self.restore_carried_draft(Some((pending.text, pending.attachments)));
-        }
-    }
-
-    fn restore_carried_draft(&mut self, carried: Option<(String, Vec<AttachmentPayload>)>) {
-        let Some((text, atts)) = carried else {
-            return;
-        };
-        if self.editor.text.is_empty() && !text.is_empty() {
-            self.editor.set_text(text);
-            self.editor.cursor = self.editor.text.len();
-            self.editor.enter_insert_mode();
-            self.sync_composer_from_editor();
-        }
-        if !atts.is_empty() {
-            self.queued_attachments.extend(atts);
-        }
-    }
-
-    fn stage_pending_folder_draft(&mut self, target_cwd: PathBuf) {
-        if let Some((text, attachments)) = self.take_unsent_home_draft_if_any() {
-            if let Some(ref mut existing) = self.pending_folder_draft {
-                existing.target_cwd = target_cwd;
-                if existing.text.is_empty() {
-                    existing.text = text;
-                }
-                existing.attachments.extend(attachments);
-            } else {
-                self.pending_folder_draft = Some(PendingFolderDraft {
-                    target_cwd,
-                    text,
-                    attachments,
-                });
-            }
-        } else if let Some(ref mut existing) = self.pending_folder_draft {
-            existing.target_cwd = target_cwd;
-        }
-    }
-
-    fn is_untouched_home_session(&self, s: &SessionSummary) -> bool {
-        is_home_dir(Path::new(&s.cwd), self.home_dir.as_deref())
+    fn is_untouched_home_session(&self, s: &SessionSummaryLite) -> bool {
+        is_home_dir(Path::new(&s.cwd), self.view.home_dir.as_deref())
             && s.message_count == 0
             && !s.touched
-            && !self.home_guard_approved_sessions.contains(&s.id)
+            && !self.view.home_guard_approved_sessions.contains(&s.id)
     }
 
     fn take_unsent_home_draft_if_any(&mut self) -> Option<(String, Vec<AttachmentPayload>)> {
@@ -838,24 +1113,544 @@ impl App {
         if !is_home_empty {
             return None;
         }
-        self.sync_editor_from_composer();
-        if self.editor.text.is_empty() && self.queued_attachments.is_empty() {
+        if self.view.composer_editor.text.is_empty() && self.view.queued_attachments.is_empty() {
             return None;
         }
-        if let Some(old_id) = self.active_session_id.clone() {
-            self.session_drafts.remove(&old_id);
+        if let Some(old_id) = self.view.viewed_session_id.clone() {
+            self.view.session_drafts.remove(&old_id);
         }
-        let text = self.editor.text.clone();
-        self.editor.clear();
-        self.editor.enter_insert_mode();
-        self.composer.clear();
-        let attachments = std::mem::take(&mut self.queued_attachments);
+        let text = self.view.composer_editor.text.clone();
+        self.view.composer_editor.clear();
+        self.view.composer_editor.enter_insert_mode();
+        let attachments = std::mem::take(&mut self.view.queued_attachments);
         Some((text, attachments))
     }
 
-    pub fn toggle_detail(&mut self, key: &str, default_open: bool) {
-        let next = !self.is_detail_open(key, default_open);
-        self.details_overrides.insert(key.to_string(), next);
+    fn restore_carried_draft(&mut self, carried: Option<(String, Vec<AttachmentPayload>)>) {
+        let Some((text, atts)) = carried else {
+            return;
+        };
+        if self.view.composer_editor.text.is_empty() && !text.is_empty() {
+            self.view.composer_editor.set_text(text);
+            self.view.composer_editor.cursor = self.view.composer_editor.text.len();
+            self.view.composer_editor.enter_insert_mode();
+        }
+        if !atts.is_empty() {
+            self.view.queued_attachments.extend(atts);
+        }
+    }
+
+    fn stage_pending_folder_draft(&mut self, target_cwd: PathBuf) {
+        if let Some((text, attachments)) = self.take_unsent_home_draft_if_any() {
+            if let Some(ref mut existing) = self.view.pending_folder_draft {
+                existing.target_cwd = target_cwd;
+                if existing.text.is_empty() {
+                    existing.text = text;
+                }
+                existing.attachments.extend(attachments);
+            } else {
+                self.view.pending_folder_draft = Some(PendingFolderDraft {
+                    target_cwd,
+                    text,
+                    attachments,
+                });
+            }
+        } else if let Some(ref mut existing) = self.view.pending_folder_draft {
+            existing.target_cwd = target_cwd;
+        }
+    }
+
+    pub fn restore_failed_prompt(
+        &mut self,
+        session_id: &SessionId,
+        text: String,
+        attachments: Vec<AttachmentPayload>,
+    ) {
+        if !self.replica.sessions.contains_key(session_id) {
+            return;
+        }
+        if self.view.viewed_session_id.as_ref() == Some(session_id) {
+            if self.view.composer_editor.text.is_empty() && !text.is_empty() {
+                let len = text.len();
+                self.view.composer_editor.set_text(text);
+                self.view.composer_editor.cursor = len;
+                self.view.composer_editor.enter_insert_mode();
+            }
+            if !attachments.is_empty() {
+                let mut restored = attachments;
+                restored.append(&mut self.view.queued_attachments);
+                self.view.queued_attachments = restored;
+            }
+        } else {
+            if !text.is_empty() {
+                let len = text.len();
+                self.view
+                    .session_drafts
+                    .entry(session_id.clone())
+                    .or_insert((text, len));
+            }
+            if !attachments.is_empty() {
+                self.view
+                    .attachment_drafts
+                    .entry(session_id.clone())
+                    .or_default()
+                    .extend(attachments);
+            }
+        }
+    }
+
+    pub fn dismiss_stale_elicitation(&mut self, request_id: &str) {
+        self.replica
+            .pending_elicitations
+            .retain(|e| e.request_id != request_id);
+        if matches!(
+            &self.modal,
+            AppModal::Elicitation {
+                request_id: cur_id,
+                ..
+            } if cur_id == request_id
+        ) {
+            if let Some(next_elic) = self.replica.pending_elicitations.first().cloned() {
+                self.open_elicitation_modal(&next_elic);
+            } else {
+                self.modal = AppModal::None;
+            }
+        }
+    }
+
+    pub fn restore_pending_folder_draft_on_error(&mut self) {
+        let Some(pending) = self.view.pending_folder_draft.take() else {
+            return;
+        };
+        self.restore_carried_draft(Some((pending.text, pending.attachments)));
+        self.view.status_banner = Some("Folder create failed; draft restored.".to_string());
+    }
+
+    fn take_pending_draft_for_session(&mut self, summary: &SessionSummaryLite) {
+        if summary.message_count > 0 {
+            return;
+        }
+        let matches = self
+            .view
+            .pending_folder_draft
+            .as_ref()
+            .is_some_and(|p| normalize_clean_path(Path::new(&summary.cwd)) == p.target_cwd);
+        if matches && let Some(pending) = self.view.pending_folder_draft.take() {
+            self.restore_carried_draft(Some((pending.text, pending.attachments)));
+        }
+    }
+
+    pub fn select_viewed_session(
+        &mut self,
+        session_id: &SessionId,
+        now_ms: u64,
+    ) -> Vec<HubCommand> {
+        let _ = now_ms;
+        // R3: Switching viewed session NEVER deletes blank sessions (`!touched && message_count == 0`).
+        self.view.switch_session_draft(Some(session_id));
+        self.view.scroll_offset_from_bottom = 0;
+        self.view.margin_scroll = 0;
+        self.view.btw_scroll = 0;
+        self.replica.begin_hydration(session_id.clone());
+        vec![HubCommand::LoadSessionDetail(session_id.clone())]
+    }
+
+    pub fn apply_bootstrap(&mut self, boot: BootstrapResponse) -> Vec<HubCommand> {
+        self.replica.apply_bootstrap(boot);
+        self.view
+            .session_drafts
+            .retain(|id, _| self.replica.sessions.contains_key(id));
+        self.view
+            .attachment_drafts
+            .retain(|id, _| self.replica.sessions.contains_key(id));
+        self.view
+            .btw_drafts
+            .retain(|id, _| self.replica.sessions.contains_key(id));
+        self.view
+            .home_guard_approved_sessions
+            .retain(|id| self.replica.sessions.contains_key(id));
+        for (k, v) in &self.replica.saved_model_efforts {
+            self.view.model_efforts.entry(k.clone()).or_insert(*v);
+        }
+        for m in &self.replica.models {
+            if let Some(def) = m.default_effort {
+                self.view
+                    .model_efforts
+                    .entry(m.canonical_key())
+                    .or_insert(def);
+            }
+        }
+        let ordered = self.triage_ordered_active_ids();
+        self.view
+            .frozen_slots
+            .force_refresh(&self.replica.sessions, ordered);
+        self.clamp_left_cursor(0);
+
+        let keep_viewed = self
+            .view
+            .viewed_session_id
+            .as_ref()
+            .filter(|id| {
+                self.replica
+                    .sessions
+                    .get(*id)
+                    .is_some_and(|s| s.lifecycle.is_active())
+            })
+            .cloned();
+        let next_viewed = keep_viewed.or_else(|| {
+            self.replica
+                .active_sessions_sorted()
+                .first()
+                .map(|s| s.id.clone())
+        });
+        let changed_viewed = self.view.viewed_session_id != next_viewed;
+        self.view.switch_session_draft(next_viewed.as_ref());
+        if changed_viewed && next_viewed.is_none() {
+            self.view.scroll_offset_from_bottom = 0;
+            self.view.margin_scroll = 0;
+            self.view.btw_scroll = 0;
+        }
+
+        if self.modal.is_switcher() {
+            let all = self.replica.all_sessions_sorted();
+            self.view.switcher.force_refresh(&all);
+        }
+        match &mut self.modal {
+            AppModal::ConfirmDelete { targets } => {
+                targets.retain(|(id, _, _)| self.replica.sessions.contains_key(id));
+                for (id, title, rev) in targets.iter_mut() {
+                    if let Some(fresh) = self.replica.sessions.get(id) {
+                        *title = fresh.title.clone();
+                        *rev = fresh.rev;
+                    }
+                }
+                if targets.is_empty() {
+                    self.modal = AppModal::None;
+                }
+            }
+            AppModal::Rename { session_id, .. } => {
+                if !self.replica.sessions.contains_key(session_id) {
+                    self.modal = AppModal::None;
+                }
+            }
+            AppModal::TriageEditor(state) => {
+                if let Some(fresh) = self
+                    .replica
+                    .sessions
+                    .get(&state.session_id)
+                    .filter(|s| s.lifecycle.is_active())
+                {
+                    let fresh_rev = fresh.triage.rev;
+                    let target_sid = state.session_id.clone();
+                    let kept_waiting: BTreeSet<SessionId> = state
+                        .waiting_on
+                        .iter()
+                        .filter(|id| {
+                            self.replica
+                                .sessions
+                                .get(*id)
+                                .is_some_and(|s| s.lifecycle.is_active())
+                        })
+                        .cloned()
+                        .collect();
+                    let candidates = self
+                        .replica
+                        .sessions
+                        .values()
+                        .filter(|s| {
+                            s.id != target_sid
+                                && (kept_waiting.contains(&s.id)
+                                    || (s.lifecycle.is_active()
+                                        && !matches!(
+                                            s.phase,
+                                            SessionPhase::Failed | SessionPhase::Aborted
+                                        )))
+                        })
+                        .map(|s| (s.id.clone(), s.title.clone()))
+                        .collect::<Vec<_>>();
+                    if let AppModal::TriageEditor(ref mut st) = self.modal {
+                        st.expected_triage_rev = fresh_rev;
+                        st.waiting_on = kept_waiting;
+                        st.candidate_sessions = candidates;
+                        if st.candidate_sessions.is_empty() {
+                            st.waiting_cursor_idx = 0;
+                        } else if st.waiting_cursor_idx >= st.candidate_sessions.len() {
+                            st.waiting_cursor_idx = st.candidate_sessions.len() - 1;
+                        }
+                    }
+                } else {
+                    self.modal = AppModal::None;
+                }
+            }
+            AppModal::Elicitation { request_id, .. } => {
+                let still_pending = self
+                    .replica
+                    .pending_elicitations
+                    .iter()
+                    .any(|e| &e.request_id == request_id);
+                if !still_pending {
+                    if let Some(next_elic) = self.replica.pending_elicitations.first().cloned() {
+                        self.open_elicitation_modal(&next_elic);
+                    } else {
+                        self.modal = AppModal::None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(first_elic) = self.replica.pending_elicitations.first().cloned()
+            && !self.modal.is_open()
+        {
+            self.open_elicitation_modal(&first_elic);
+        }
+
+        if let Some(vid) = self.view.viewed_session_id.clone() {
+            self.replica.begin_hydration(vid.clone());
+            vec![HubCommand::LoadSessionDetail(vid)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn apply_session_detail(
+        &mut self,
+        detail: SessionDetailEnvelope,
+        now_ms: u64,
+    ) -> Vec<HubCommand> {
+        let switched = self.view.viewed_session_id.as_ref() != Some(&detail.summary.id);
+        let summary_clone = detail.summary.clone();
+        let snapshot_seq = detail.snapshot_seq;
+        if !self.replica.finish_hydration(detail, now_ms) {
+            return Vec::new();
+        }
+        self.view.switch_session_draft(Some(&summary_clone.id));
+        self.take_pending_draft_for_session(&summary_clone);
+        if switched {
+            self.view.scroll_offset_from_bottom = 0;
+            self.view.margin_scroll = 0;
+            self.view.btw_scroll = 0;
+        }
+        self.sync_frozen_slots(now_ms);
+        if !summary_clone.lifecycle.is_archived()
+            && (summary_clone.unread_done
+                || summary_clone.last_completed_turn_seq > summary_clone.last_read_seq)
+        {
+            let up_to_seq = summary_clone.last_completed_turn_seq.max(snapshot_seq);
+            return vec![HubCommand::MarkRead {
+                session_id: summary_clone.id,
+                up_to_seq,
+            }];
+        }
+        Vec::new()
+    }
+
+    pub fn apply_envelope(&mut self, env: HubEnvelope, now_ms: u64) -> Vec<HubCommand> {
+        let env_epoch = env.hub_epoch;
+        let env_seq = env.seq;
+        let prev_epoch = self.replica.hub_epoch;
+        let prev_seq = self.replica.last_seq;
+        let upsert_prev = match &env.payload {
+            HubPayload::SessionUpsert { session } => {
+                let prev = self.replica.sessions.get(&session.id);
+                Some((
+                    session.id.clone(),
+                    prev.is_some_and(|s| s.unread_done),
+                    prev.map(|s| s.last_completed_turn_seq).unwrap_or(0),
+                ))
+            }
+            _ => None,
+        };
+        let effect = self.replica.apply_envelope(env, now_ms);
+        let mut cmds = Vec::new();
+
+        match effect {
+            ReplicaEffect::ResyncBootstrap => {
+                return vec![HubCommand::RequestBootstrap];
+            }
+            ReplicaEffect::SessionRemoved(removed_id) => {
+                self.view.remove_session_drafts(&removed_id);
+                if let AppModal::ConfirmDelete { ref mut targets } = self.modal {
+                    targets.retain(|(id, _, _)| id != &removed_id);
+                    if targets.is_empty() {
+                        self.modal = AppModal::None;
+                    }
+                }
+                if let AppModal::Rename { ref session_id, .. } = self.modal
+                    && session_id == &removed_id
+                {
+                    self.modal = AppModal::None;
+                }
+                if let AppModal::TriageEditor(ref mut state) = self.modal {
+                    if state.session_id == removed_id {
+                        self.modal = AppModal::None;
+                    } else {
+                        state.waiting_on.remove(&removed_id);
+                        state.candidate_sessions.retain(|(cid, _)| cid != &removed_id);
+                        if state.candidate_sessions.is_empty() {
+                            state.waiting_cursor_idx = 0;
+                        } else if state.waiting_cursor_idx >= state.candidate_sessions.len() {
+                            state.waiting_cursor_idx = state.candidate_sessions.len() - 1;
+                        }
+                    }
+                }
+                if self.view.viewed_session_id.as_ref() == Some(&removed_id) {
+                    self.replica.cancel_hydration_if(&removed_id);
+                    self.view.viewed_session_id = None;
+                    self.view.composer_editor.clear();
+                    self.view.btw_editor.clear();
+                    self.view.queued_attachments.clear();
+                    self.view.scroll_offset_from_bottom = 0;
+                    self.view.margin_scroll = 0;
+                    self.view.btw_scroll = 0;
+                    let next = self
+                        .replica
+                        .active_sessions_sorted()
+                        .first()
+                        .map(|s| s.id.clone());
+                    if let Some(nid) = next {
+                        cmds.extend(self.select_viewed_session(&nid, now_ms));
+                    } else {
+                        self.view.switch_session_draft(None);
+                        self.replica.active_detail = None;
+                        self.replica.live_thinking_msg_id = None;
+                    }
+                }
+            }
+            ReplicaEffect::ElicitationChanged => {
+                if self.replica.pending_elicitations.is_empty() {
+                    if matches!(self.modal, AppModal::Elicitation { .. }) {
+                        self.modal = AppModal::None;
+                    }
+                } else {
+                    let should_open = match &self.modal {
+                        AppModal::None => true,
+                        AppModal::Elicitation { request_id, .. } => !self
+                            .replica
+                            .pending_elicitations
+                            .iter()
+                            .any(|r| &r.request_id == request_id),
+                        _ => false,
+                    };
+                    if should_open {
+                        let first = self.replica.pending_elicitations[0].clone();
+                        self.open_elicitation_modal(&first);
+                    }
+                }
+            }
+            ReplicaEffect::None | ReplicaEffect::ToastUpdated | ReplicaEffect::DialogChanged => {}
+        }
+
+        if self.view.viewed_session_id.is_none()
+            && let Some(first) = self.replica.active_sessions_sorted().first()
+        {
+            let fid = first.id.clone();
+            cmds.extend(self.select_viewed_session(&fid, now_ms));
+        } else if let Some(ref vid) = self.view.viewed_session_id.clone() {
+            if let Some(s) = self.replica.sessions.get(vid)
+                && s.lifecycle.is_archived()
+            {
+                let archived_title = s.title.clone();
+                self.replica.cancel_hydration_if(vid);
+                let next = self
+                    .replica
+                    .active_sessions_sorted()
+                    .first()
+                    .map(|n| n.id.clone());
+                if let Some(nid) = next {
+                    cmds.extend(self.select_viewed_session(&nid, now_ms));
+                } else {
+                    self.view.switch_session_draft(None);
+                    self.view.scroll_offset_from_bottom = 0;
+                    self.view.margin_scroll = 0;
+                    self.view.btw_scroll = 0;
+                    self.replica.active_detail = None;
+                    self.replica.live_thinking_msg_id = None;
+                }
+                self.view.status_banner = Some(format!(
+                    "Viewed session \"{archived_title}\" was archived."
+                ));
+            } else if self
+                .replica
+                .active_detail
+                .as_ref()
+                .is_none_or(|d| &d.summary.id != vid)
+                && !self.replica.is_hydrating(vid)
+            {
+                self.replica.begin_hydration(vid.clone());
+                cmds.push(HubCommand::LoadSessionDetail(vid.clone()));
+            }
+        }
+
+        if let Some((upsert_sid, prev_unread, prev_completed)) = upsert_prev
+            && (prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq))
+            && self.view.viewed_session_id.as_ref() == Some(&upsert_sid)
+            && !self.replica.is_hydrating(&upsert_sid)
+            && self
+                .replica
+                .active_detail
+                .as_ref()
+                .is_some_and(|d| d.summary.id == upsert_sid && d.hub_epoch == env_epoch)
+            && let Some(s) = self.replica.sessions.get(&upsert_sid)
+            && !s.lifecycle.is_archived()
+        {
+            let became_unread = s.unread_done && !prev_unread;
+            let advanced_turn = s.last_completed_turn_seq > prev_completed.max(s.last_read_seq);
+            if became_unread || advanced_turn {
+                let up_to_seq = s.last_completed_turn_seq.max(env_seq);
+                cmds.push(HubCommand::MarkRead {
+                    session_id: upsert_sid,
+                    up_to_seq,
+                });
+            }
+        }
+
+        if let AppModal::TriageEditor(ref mut state) = self.modal {
+            if self
+                .replica
+                .sessions
+                .get(&state.session_id)
+                .is_none_or(|s| !s.lifecycle.is_active())
+            {
+                self.modal = AppModal::None;
+            } else {
+                state.candidate_sessions.retain(|(cid, _)| {
+                    self.replica
+                        .sessions
+                        .get(cid)
+                        .is_some_and(|s| s.lifecycle.is_active())
+                });
+                state.waiting_on.retain(|cid| {
+                    self.replica
+                        .sessions
+                        .get(cid)
+                        .is_some_and(|s| s.lifecycle.is_active())
+                });
+                if state.candidate_sessions.is_empty() {
+                    state.waiting_cursor_idx = 0;
+                } else if state.waiting_cursor_idx >= state.candidate_sessions.len() {
+                    state.waiting_cursor_idx = state.candidate_sessions.len() - 1;
+                }
+            }
+        }
+
+        self.sync_frozen_slots(now_ms);
+        if self.modal.is_switcher() {
+            let all = self.replica.all_sessions_sorted();
+            self.view.switcher.ingest_live_sessions(all, now_ms);
+        }
+        cmds
+    }
+
+    pub fn apply_folders_result(&mut self, candidates: Vec<FolderCandidateDto>) {
+        if let AppModal::FolderPicker(ref mut fp) = self.modal {
+            fp.candidates = candidates;
+            fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
+            if fp.filtered.is_empty() {
+                fp.selected_idx = 0;
+            } else if fp.selected_idx >= fp.filtered.len() {
+                fp.selected_idx = fp.filtered.len() - 1;
+            }
+        }
     }
 
     fn model_matches_token(m: &ModelEntry, token: &str) -> bool {
@@ -867,25 +1662,15 @@ impl App {
     }
 
     pub fn is_model_pinned(&self, m: &ModelEntry) -> bool {
-        self.pinned_model_ids
+        self.replica
+            .pinned_model_ids
             .iter()
             .any(|pid| Self::model_matches_token(m, pid))
     }
 
-    pub fn is_model_hidden(&self, id: &str) -> bool {
-        if let Some(m) = self.models.iter().find(|m| m.id == id || m.canonical_key() == id) {
-            return self
-                .config
-                .model_effort
-                .hidden_models
-                .iter()
-                .any(|h| Self::model_matches_token(m, h));
-        }
-        self.config.model_effort.hidden_models.iter().any(|h| h == id)
-    }
-
     pub fn is_model_explicitly_hidden(&self, m: &ModelEntry) -> bool {
-        self.config
+        self.view
+            .ui_config
             .model_effort
             .hidden_models
             .iter()
@@ -893,7 +1678,8 @@ impl App {
     }
 
     pub fn is_model_explicitly_shown(&self, m: &ModelEntry) -> bool {
-        self.config
+        self.view
+            .ui_config
             .model_effort
             .shown_models
             .iter()
@@ -902,7 +1688,8 @@ impl App {
 
     pub fn is_model_provider_hidden(&self, m: &ModelEntry) -> bool {
         if self
-            .config
+            .view
+            .ui_config
             .model_effort
             .hidden_providers
             .iter()
@@ -910,7 +1697,7 @@ impl App {
         {
             return true;
         }
-        if let Some(ref enabled) = self.config.model_effort.enabled_providers
+        if let Some(ref enabled) = self.view.ui_config.model_effort.enabled_providers
             && !enabled
                 .iter()
                 .any(|p| Self::provider_matches_token(m, p))
@@ -920,18 +1707,9 @@ impl App {
         false
     }
 
-    pub fn is_model_effectively_hidden(&self, m: &ModelEntry) -> bool {
-        if self.is_model_explicitly_hidden(m) {
-            return true;
-        }
-        if self.is_model_explicitly_shown(m) {
-            return false;
-        }
-        self.is_model_provider_hidden(m)
-    }
-
     pub fn is_provider_hidden(&self, slug: &str) -> bool {
         let prov_models: Vec<&ModelEntry> = self
+            .replica
             .models
             .iter()
             .filter(|m| m.provider_slug().eq_ignore_ascii_case(slug))
@@ -940,7 +1718,8 @@ impl App {
             return prov_models.iter().all(|m| self.is_model_provider_hidden(m));
         }
         if self
-            .config
+            .view
+            .ui_config
             .model_effort
             .hidden_providers
             .iter()
@@ -948,7 +1727,7 @@ impl App {
         {
             return true;
         }
-        if let Some(ref enabled) = self.config.model_effort.enabled_providers
+        if let Some(ref enabled) = self.view.ui_config.model_effort.enabled_providers
             && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
         {
             return true;
@@ -964,9 +1743,18 @@ impl App {
     }
 
     pub fn visible_providers(&self) -> Vec<(String, usize, bool)> {
+        let (query, config_mode, show_hidden_providers) = match &self.modal {
+            AppModal::ModelPicker(mp) => (
+                mp.query.as_str(),
+                mp.config_mode,
+                mp.config_mode || mp.show_hidden_providers,
+            ),
+            _ => ("", false, false),
+        };
+        let _ = config_mode;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut ranks: BTreeMap<String, u8> = BTreeMap::new();
-        for m in &self.models {
+        for m in &self.replica.models {
             let slug = m.provider_slug().to_string();
             *counts.entry(slug.clone()).or_insert(0) += 1;
             let r = m.provider_source.rank();
@@ -975,10 +1763,7 @@ impl App {
                 .and_modify(|cur| *cur = (*cur).min(r))
                 .or_insert(r);
         }
-        let show_hidden = self.picker_config_mode || self.picker.show_hidden_providers;
-        let q_tokens: Vec<String> = self
-            .picker
-            .query
+        let q_tokens: Vec<String> = query
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
             .collect();
@@ -986,14 +1771,14 @@ impl App {
             .into_iter()
             .filter_map(|(slug, count)| {
                 let hidden = self.is_provider_hidden(&slug);
-                if hidden && !show_hidden {
+                if hidden && !show_hidden_providers {
                     return None;
                 }
                 if !q_tokens.is_empty() {
                     let slug_lc = slug.to_ascii_lowercase();
                     let matches_all = q_tokens.iter().all(|tok| {
                         slug_lc.contains(tok.as_str())
-                            || self.models.iter().any(|m| {
+                            || self.replica.models.iter().any(|m| {
                                 m.provider_slug() == slug
                                     && m.family.to_ascii_lowercase().contains(tok.as_str())
                             })
@@ -1005,7 +1790,7 @@ impl App {
                 Some((slug, count, hidden))
             })
             .collect();
-        let prov_order = self.config.model_effort.provider_order.as_deref();
+        let prov_order = self.view.ui_config.model_effort.provider_order.as_deref();
         entries.sort_by(|(a, _, _), (b, _, _)| {
             if let Some(order) = prov_order {
                 let ia = self.provider_order_index(order, a);
@@ -1027,117 +1812,62 @@ impl App {
         entries
     }
 
-    pub fn sync_composer_from_editor(&mut self) {
-        self.composer = self.editor.text.clone();
-    }
-
-    pub fn sync_editor_from_composer(&mut self) {
-        if self.editor.text != self.composer {
-            self.editor.set_text(self.composer.clone());
+    pub fn visible_models(&self) -> Vec<PickerRow> {
+        match &self.modal {
+            AppModal::ModelPicker(mp) => self.visible_models_with(&mp.query, mp.config_mode),
+            _ => self.visible_models_with("", false),
         }
     }
 
-    pub fn switch_session_draft(&mut self, next_id: Option<&str>) {
-        self.sync_editor_from_composer();
-        if self.active_session_id.as_deref() == next_id {
-            return;
-        }
-        if let Some(prev_id) = self.active_session_id.clone() {
-            if self.editor.text.is_empty() {
-                self.session_drafts.remove(&prev_id);
-            } else {
-                self.session_drafts
-                    .insert(prev_id.clone(), (self.editor.text.clone(), self.editor.cursor));
-            }
-            if self.queued_attachments.is_empty() {
-                self.session_attachment_drafts.remove(&prev_id);
-            } else {
-                self.session_attachment_drafts
-                    .insert(prev_id, std::mem::take(&mut self.queued_attachments));
-            }
-        }
-        self.editor.reset_transient_vim_state();
-        self.btw_editor.reset_transient_vim_state();
-        if let Some(nid) = next_id
-            && let Some((txt, cur)) = self.session_drafts.get(nid).cloned()
-        {
-            self.editor.set_text(txt);
-            self.editor.cursor = cur.min(self.editor.text.len());
-        } else {
-            self.editor.clear();
-        }
-        self.queued_attachments = next_id
-            .and_then(|nid| self.session_attachment_drafts.remove(nid))
-            .unwrap_or_default();
-        self.editor.enter_insert_mode();
-        self.sync_composer_from_editor();
-        self.active_session_id = next_id.map(str::to_string);
-    }
-
-    pub fn active_summary(&self) -> Option<&SessionSummary> {
-        let id = self.active_session_id.as_deref()?;
-        self.sessions
+    pub fn visible_models_with(&self, query: &str, config_mode: bool) -> Vec<PickerRow> {
+        let filtered: Vec<ModelEntry> = self
+            .replica
+            .models
             .iter()
-            .find(|s| s.id == id && !s.archived)
-            .or_else(|| {
-                self.active_detail
-                    .as_ref()
-                    .map(|d| &d.summary)
-                    .filter(|s| s.id == id)
-            })
-    }
-
-    pub fn active_messages(&self) -> &[ChatMessage] {
-        self.active_detail
-            .as_ref()
-            .filter(|d| Some(d.summary.id.as_str()) == self.active_session_id.as_deref())
-            .map(|d| d.messages.as_slice())
-            .unwrap_or(&[])
-    }
-
-    pub fn attributed_working_session(&self) -> Option<&SessionSummary> {
-        if let Some(active) = self.active_summary()
-            && active.phase == SessionPhase::Working
-        {
-            return Some(active);
+            .filter(|m| matches_model_query(m, query))
+            .cloned()
+            .collect();
+        let groups =
+            group_models_by_provider(&filtered, &self.view.ui_config.model_effort, config_mode);
+        let mut rows = Vec::new();
+        for g in groups {
+            for m in g.models {
+                let pinned = self.is_model_pinned(&m);
+                rows.push(PickerRow::Model {
+                    model: m,
+                    section: g.provider.clone(),
+                    pinned,
+                });
+            }
         }
-        self.sessions
-            .iter()
-            .filter(|s| !s.archived && s.phase == SessionPhase::Working)
-            .min_by_key(|s| s.slot_number)
+        rows
     }
 
-    fn unarchived_sessions(&self) -> Vec<&SessionSummary> {
-        self.sessions.iter().filter(|s| !s.archived).collect()
-    }
-
-    pub fn canonical_used_row_summary(
-        &self,
-        idx: usize,
-    ) -> (&'static str, u32, u32, Vec<String>) {
+    pub fn canonical_used_row_summary(&self, idx: usize) -> (&'static str, u32, u32, Vec<String>) {
         let cat = CANONICAL_USED_CATEGORIES
             .get(idx)
             .copied()
             .unwrap_or("files");
-        let Some(summary) = self.active_summary() else {
+        let Some(detail) = self
+            .replica
+            .active_detail
+            .as_ref()
+            .filter(|d| Some(&d.summary.id) == self.view.viewed_session_id.as_ref())
+        else {
             return (cat, 0, 0, Vec::new());
         };
+        let margin = &detail.full_margin;
         let mut count = 0u32;
         let mut agent_count = 0u32;
         let mut new_items = Vec::new();
         for key in canonical_used_source_keys(cat) {
-            let det_cnt = summary
-                .margin
-                .used_details
-                .get(*key)
-                .map(|d| d.count)
-                .unwrap_or(0);
-            let raw_cnt = summary.margin.used_counts.get(*key).copied().unwrap_or(0);
+            let det_cnt = margin.used_details.get(*key).map(|d| d.count).unwrap_or(0);
+            let raw_cnt = margin.used_counts.get(*key).copied().unwrap_or(0);
             count = count.saturating_add(det_cnt.max(raw_cnt));
-            if let Some(det) = summary.margin.used_details.get(*key) {
+            if let Some(det) = margin.used_details.get(*key) {
                 agent_count = agent_count.saturating_add(det.agent_count);
             }
-            if let Some(items) = summary.margin.used_new_items.get(*key) {
+            if let Some(items) = margin.used_new_items.get(*key) {
                 for it in items {
                     if !new_items.contains(it) {
                         new_items.push(it.clone());
@@ -1154,18 +1884,23 @@ impl App {
             .collect()
     }
 
-    pub fn active_used_items(&self) -> Vec<(String, String)> {
-        let Some(summary) = self.active_summary() else {
+    pub fn active_used_items(&self, cat_idx: usize) -> Vec<(String, String)> {
+        let Some(detail) = self
+            .replica
+            .active_detail
+            .as_ref()
+            .filter(|d| Some(&d.summary.id) == self.view.viewed_session_id.as_ref())
+        else {
             return Vec::new();
         };
         let cat = CANONICAL_USED_CATEGORIES
-            .get(self.used_cursor_idx)
+            .get(cat_idx)
             .copied()
             .unwrap_or("files");
         let mut out = Vec::new();
         for key in canonical_used_source_keys(cat) {
-            if let Some(detail) = summary.margin.used_details.get(*key) {
-                for it in &detail.items {
+            if let Some(ud) = detail.full_margin.used_details.get(*key) {
+                for it in &ud.items {
                     let path = it.paste_path.clone().unwrap_or_else(|| it.name.clone());
                     let pair = (it.name.clone(), path);
                     if !out.contains(&pair) {
@@ -1177,534 +1912,21 @@ impl App {
         out
     }
 
-    pub fn init_elicitation_state(&mut self) {
-        self.elic_field_idx = 0;
-        self.elic_values.clear();
-        self.elic_text_editor.clear();
-        let Some(req) = self.pending_elicitations.first().cloned() else {
-            return;
-        };
-        for field in &req.fields {
-            let default_val = match &field.kind {
-                ElicitFieldKind::Boolean => serde_json::Value::Bool(false),
-                ElicitFieldKind::Enum { options, multi } => {
-                    if *multi {
-                        serde_json::Value::Array(Vec::new())
-                    } else {
-                        options
-                            .first()
-                            .cloned()
-                            .map(serde_json::Value::String)
-                            .unwrap_or(serde_json::Value::Null)
-                    }
-                }
-                ElicitFieldKind::Text { .. } | ElicitFieldKind::Number => {
-                    serde_json::Value::String(String::new())
-                }
-            };
-            self.elic_values.insert(field.name.clone(), default_val);
-        }
-        self.load_current_elic_editor();
-    }
-
-    fn load_current_elic_editor(&mut self) {
-        let Some(req) = self.pending_elicitations.first() else {
-            self.elic_text_editor.clear();
-            return;
-        };
-        let Some(field) = req.fields.get(self.elic_field_idx) else {
-            self.elic_text_editor.clear();
-            return;
-        };
-        let text = match self.elic_values.get(&field.name) {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
-        self.elic_text_editor.set_text(text);
-    }
-
-    fn commit_current_elic_editor(&mut self) {
-        let Some(req) = self.pending_elicitations.first() else {
-            return;
-        };
-        let Some(field) = req.fields.get(self.elic_field_idx) else {
-            return;
-        };
-        match field.kind {
-            ElicitFieldKind::Text { .. } => {
-                self.elic_values.insert(
-                    field.name.clone(),
-                    serde_json::Value::String(self.elic_text_editor.text.clone()),
-                );
-            }
-            ElicitFieldKind::Number => {
-                let raw = self.elic_text_editor.text.trim();
-                let val = raw
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or_else(|| serde_json::Value::String(raw.to_string()));
-                self.elic_values.insert(field.name.clone(), val);
-            }
-            ElicitFieldKind::Boolean | ElicitFieldKind::Enum { .. } => {}
-        }
-    }
-
-    pub fn apply_bootstrap(&mut self, boot: BootstrapResponse) {
-        self.hub_epoch = boot.hub_epoch;
-        self.last_seq = boot.snapshot_seq;
-        self.sessions = boot.sessions;
-        self.sessions.sort_by_key(|s| s.slot_number);
-        let next_active = boot
-            .active_session_id
-            .filter(|id| self.sessions.iter().any(|s| &s.id == id && !s.archived))
-            .or_else(|| {
-                self.sessions
-                    .iter()
-                    .find(|s| !s.archived)
-                    .map(|s| s.id.clone())
-            });
-        self.pending_detail_session_id = None;
-        self.active_detail_snapshot_seq = None;
-        self.switch_session_draft(next_active.as_deref());
-        self.models = boot.models;
-        for (k, v) in boot.saved_model_efforts {
-            self.picker.model_efforts.entry(k).or_insert(v);
-        }
-        for m in &self.models {
-            if let Some(def) = m.default_effort {
-                self.picker
-                    .model_efforts
-                    .entry(m.canonical_key())
-                    .or_insert(def);
-            }
-        }
-        self.pinned_model_ids = boot.pinned_model_ids;
-        self.quota = boot.quota;
-        self.active_toasts = boot.active_toasts;
-        self.toast_inbox = boot.toast_inbox;
-        self.pending_dialogs = boot.pending_dialogs;
-        self.pending_elicitations = boot.pending_elicitations;
-        self.web_chats = boot.web_chats;
-        self.available_commands = boot.available_commands;
-        self.config = boot.config;
-        self.switcher.active_session_id = self.active_session_id.clone();
-        if self.overlay == ActiveOverlay::SessionSwitcher {
-            self.switcher.force_refresh(&self.sessions);
-        }
-        if !self.pending_elicitations.is_empty() && self.overlay == ActiveOverlay::None {
-            self.overlay = ActiveOverlay::ElicitationModal;
-            self.init_elicitation_state();
-        }
-    }
-
-    fn ensure_active_detail_loaded(&mut self, session_id: &str, cmds: &mut Vec<HubCommand>) {
-        if self.active_session_id.as_deref() == Some(session_id)
-            && self
-                .active_detail
-                .as_ref()
-                .is_none_or(|d| d.summary.id != session_id)
-            && self.pending_detail_session_id.as_deref() != Some(session_id)
-        {
-            self.pending_detail_session_id = Some(session_id.to_string());
-            cmds.push(HubCommand::LoadSessionDetail(session_id.to_string()));
-        }
-    }
-
-    pub fn apply_session_detail(&mut self, detail: SessionDetail) {
-        self.apply_session_detail_at(detail, None);
-    }
-
-    pub fn apply_session_detail_at(
-        &mut self,
-        detail: SessionDetail,
-        snapshot_seq: Option<(u64, u64)>,
-    ) {
-        if let Some(ref pending) = self.pending_detail_session_id {
-            if pending != &detail.summary.id {
-                return;
-            }
-            self.pending_detail_session_id = None;
-        }
-        let switched = self.active_session_id.as_deref() != Some(detail.summary.id.as_str());
-        self.switch_session_draft(Some(&detail.summary.id));
-        self.take_pending_draft_for_session(&detail.summary);
-        if switched {
-            self.scroll_offset_from_bottom = 0;
-            self.margin_scroll = 0;
-            self.btw_scroll = 0;
-        }
-        if switched || detail.summary.phase != SessionPhase::Working {
-            self.live_thinking_msg_id = None;
-        }
-        if let Some(pos) = self.sessions.iter().position(|s| s.id == detail.summary.id) {
-            self.sessions[pos] = detail.summary.clone();
-        } else {
-            self.sessions.push(detail.summary.clone());
-            self.sessions.sort_by_key(|s| s.slot_number);
-        }
-        self.picker.preview_effort = detail.summary.desired_effort;
-        self.active_detail_snapshot_seq = snapshot_seq;
-        self.active_detail = Some(detail);
-    }
-
-    pub fn apply_envelope(&mut self, env: HubEnvelope, now_ms: u64) -> Vec<HubCommand> {
-        let is_snapshot_required = matches!(env.payload, HubPayload::SnapshotRequired { .. });
-        if self.hub_epoch != 0 && env.hub_epoch != self.hub_epoch {
-            return vec![HubCommand::RequestBootstrap];
-        }
-        if self.hub_epoch != 0
-            && env.hub_epoch == self.hub_epoch
-            && env.seq <= self.last_seq
-            && !is_snapshot_required
-        {
-            return Vec::new();
-        }
-        self.hub_epoch = env.hub_epoch;
-        if !is_snapshot_required && env.seq > self.last_seq {
-            self.last_seq = env.seq;
-        }
-        let mut cmds = Vec::new();
-
-        match env.payload {
-            HubPayload::SnapshotRequired { .. } => {
-                cmds.push(HubCommand::RequestBootstrap);
-            }
-            HubPayload::SessionUpsert { session } => {
-                let is_stale_active = self
-                    .active_detail
-                    .as_ref()
-                    .is_some_and(|det| det.summary.id == session.id)
-                    && self.is_stale_detail_event(env.hub_epoch, env.seq);
-                if !is_stale_active {
-                    if let Some(pos) = self.sessions.iter().position(|s| s.id == session.id) {
-                        self.sessions[pos] = session.clone();
-                    } else {
-                        self.sessions.push(session.clone());
-                        self.sessions.sort_by_key(|s| s.slot_number);
-                    }
-                    if let Some(ref mut det) = self.active_detail
-                        && det.summary.id == session.id
-                    {
-                        det.summary = session.clone();
-                    }
-                }
-                if !is_stale_active
-                    && self.active_session_id.as_deref() == Some(session.id.as_str())
-                    && session.phase != SessionPhase::Working
-                {
-                    self.live_thinking_msg_id = None;
-                }
-                if self.active_session_id.is_none() && !session.archived {
-                    self.switch_session_draft(Some(&session.id));
-                    self.take_pending_draft_for_session(&session);
-                    cmds.push(HubCommand::LoadSessionDetail(session.id.clone()));
-                } else if !is_stale_active
-                    && self.active_session_id.as_deref() == Some(session.id.as_str())
-                    && session.archived
-                {
-                    if self.pending_detail_session_id.as_deref() == Some(session.id.as_str()) {
-                        self.pending_detail_session_id = None;
-                    }
-                    self.active_detail_snapshot_seq = None;
-                    let next = self
-                        .sessions
-                        .iter()
-                        .find(|s| !s.archived)
-                        .map(|s| s.id.clone());
-                    self.switch_session_draft(next.as_deref());
-                    if let Some(nid) = next {
-                        cmds.push(HubCommand::LoadSessionDetail(nid));
-                    } else {
-                        self.active_detail = None;
-                    }
-                } else if !session.archived {
-                    self.ensure_active_detail_loaded(&session.id, &mut cmds);
-                }
-                self.switcher.active_session_id = self.active_session_id.clone();
-                if self.overlay == ActiveOverlay::SessionSwitcher {
-                    self.switcher
-                        .ingest_live_sessions(self.sessions.clone(), now_ms);
-                }
-            }
-            HubPayload::SessionRemoved { session_id } => {
-                self.session_drafts.remove(&session_id);
-                self.session_attachment_drafts.remove(&session_id);
-                self.confirm_delete_targets
-                    .retain(|(id, _)| id != &session_id);
-                if self
-                    .confirm_delete_target
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &session_id)
-                {
-                    self.confirm_delete_target = self.confirm_delete_targets.first().cloned();
-                }
-                self.sessions.retain(|s| s.id != session_id);
-                if self.pending_detail_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.pending_detail_session_id = None;
-                }
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.active_detail_snapshot_seq = None;
-                    let next = self
-                        .sessions
-                        .iter()
-                        .find(|s| !s.archived)
-                        .map(|s| s.id.clone());
-                    self.active_session_id = None;
-                    self.editor.clear();
-                    self.composer.clear();
-                    self.queued_attachments.clear();
-                    self.switch_session_draft(next.as_deref());
-                    if let Some(nid) = next {
-                        cmds.push(HubCommand::LoadSessionDetail(nid));
-                    } else {
-                        self.active_detail = None;
-                    }
-                }
-                if self.overlay == ActiveOverlay::SessionSwitcher {
-                    self.switcher
-                        .ingest_live_sessions(self.sessions.clone(), now_ms);
-                }
-            }
-            HubPayload::MessageAppended {
-                session_id,
-                message,
-            } => {
-                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
-                if let Some(ref mut det) = self.active_detail
-                    && det.summary.id == session_id
-                {
-                    if is_stale {
-                        return cmds;
-                    }
-                    if let Some(existing) = det.messages.iter_mut().find(|m| m.id == message.id) {
-                        if message.text.len() >= existing.text.len() {
-                            existing.text = message.text;
-                        }
-                        match (existing.thought.as_mut(), message.thought) {
-                            (Some(cur), Some(inc)) => {
-                                if inc.len() >= cur.len() {
-                                    *cur = inc;
-                                }
-                            }
-                            (None, Some(inc)) => existing.thought = Some(inc),
-                            _ => {}
-                        }
-                        existing.tool_calls = message.tool_calls;
-                        existing.is_recovered = message.is_recovered;
-                    } else {
-                        det.messages.push(message);
-                        if self.scroll_offset_from_bottom > 0 {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_add(1);
-                        }
-                    }
-                } else {
-                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
-                }
-            }
-            HubPayload::TurnDelta {
-                session_id,
-                message_id,
-                text_delta,
-                thought_delta,
-            } => {
-                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
-                if let Some(ref mut det) = self.active_detail
-                    && det.summary.id == session_id
-                {
-                    if is_stale {
-                        return cmds;
-                    }
-                    if thought_delta.as_deref().is_some_and(|t| !t.is_empty())
-                        && text_delta.is_empty()
-                    {
-                        self.live_thinking_msg_id = Some(message_id.clone());
-                    } else if !text_delta.is_empty()
-                        && self.live_thinking_msg_id.as_deref() == Some(message_id.as_str())
-                    {
-                        self.live_thinking_msg_id = None;
-                    }
-                    if let Some(msg) = det.messages.iter_mut().find(|m| m.id == message_id) {
-                        msg.text.push_str(&text_delta);
-                        if let Some(td) = thought_delta {
-                            msg.thought.get_or_insert_with(String::new).push_str(&td);
-                        }
-                    } else {
-                        det.messages.push(ChatMessage {
-                            id: message_id,
-                            role: agy_core::types::MessageRole::Assistant,
-                            text: text_delta,
-                            thought: thought_delta,
-                            created_at_ms: now_ms,
-                            tool_calls: Vec::new(),
-                            is_recovered: false,
-                        });
-                        if self.scroll_offset_from_bottom > 0 {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_add(1);
-                        }
-                    }
-                } else {
-                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
-                }
-            }
-            HubPayload::BtwUpdated {
-                session_id,
-                tabs,
-                active_tab,
-            } => {
-                let is_stale = self.is_stale_detail_event(env.hub_epoch, env.seq);
-                if let Some(ref mut det) = self.active_detail
-                    && det.summary.id == session_id
-                {
-                    if is_stale {
-                        return cmds;
-                    }
-                    det.btw_tabs = tabs;
-                    det.active_btw_tab = active_tab;
-                } else {
-                    self.ensure_active_detail_loaded(&session_id, &mut cmds);
-                }
-            }
-            HubPayload::Toast { event } => match event {
-                ToastEvent::Upsert { record } => {
-                    if record.resolved {
-                        self.active_toasts.retain(|t| t.id != record.id);
-                    } else if let Some(pos) = self.active_toasts.iter().position(|t| {
-                        t.id == record.id
-                            || (record.dedupe_key.is_some() && t.dedupe_key == record.dedupe_key)
-                    }) {
-                        self.active_toasts[pos] = record.clone();
-                    } else {
-                        self.active_toasts.push(record.clone());
-                    }
-                    if let Some(ipos) = self.toast_inbox.iter().position(|t| t.id == record.id) {
-                        self.toast_inbox[ipos] = record;
-                    } else {
-                        self.toast_inbox.insert(0, record);
-                        self.toast_inbox.truncate(200);
-                    }
-                }
-                ToastEvent::Resolve { toast_id, .. } => {
-                    self.active_toasts.retain(|t| t.id != toast_id);
-                    if let Some(rec) = self.toast_inbox.iter_mut().find(|t| t.id == toast_id) {
-                        rec.resolved = true;
-                    }
-                }
-                ToastEvent::Snapshot { active, inbox } => {
-                    self.active_toasts = active;
-                    self.toast_inbox = inbox;
-                }
-            },
-            HubPayload::DialogRequested { dialog } => {
-                if !self
-                    .pending_dialogs
-                    .iter()
-                    .any(|d| d.request_id == dialog.request_id)
-                {
-                    self.pending_dialogs.push(dialog);
-                }
-            }
-            HubPayload::DialogResolved { request_id, .. } => {
-                self.pending_dialogs.retain(|d| d.request_id != request_id);
-            }
-            HubPayload::ElicitationRequested { elicitation } => {
-                if !self
-                    .pending_elicitations
-                    .iter()
-                    .any(|e| e.request_id == elicitation.request_id)
-                {
-                    let was_empty = self.pending_elicitations.is_empty();
-                    self.pending_elicitations.push(elicitation);
-                    if was_empty && self.overlay == ActiveOverlay::None {
-                        self.overlay = ActiveOverlay::ElicitationModal;
-                        self.init_elicitation_state();
-                    }
-                }
-            }
-            HubPayload::ElicitationResolved { request_id, .. } => {
-                self.pending_elicitations
-                    .retain(|e| e.request_id != request_id);
-                if self.pending_elicitations.is_empty() {
-                    if self.overlay == ActiveOverlay::ElicitationModal {
-                        self.overlay = ActiveOverlay::None;
-                    }
-                } else if self.overlay == ActiveOverlay::ElicitationModal {
-                    self.init_elicitation_state();
-                }
-            }
-            HubPayload::QuotaUpdated { quota } => {
-                self.quota = quota;
-            }
-            HubPayload::CatalogUpdated {
-                models,
-                pinned_model_ids,
-            } => {
-                self.models = models;
-                self.pinned_model_ids = pinned_model_ids;
-            }
-            HubPayload::ConfigUpdated { config } => {
-                self.config = config;
-            }
-            HubPayload::CommandsUpdated { commands } => {
-                self.available_commands = commands;
-            }
-            HubPayload::WebChatsUpdated { web_chats } => {
-                self.web_chats = web_chats;
-            }
-        }
-        cmds
-    }
-
-    fn resolve_folder_path(base_cwd: &str, raw_path: &str) -> String {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
-            return base_cwd.to_string();
-        }
-        if trimmed == "~" {
-            return std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| h.to_string_lossy().into_owned())
-                .unwrap_or_else(|| base_cwd.to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            let home = std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| h.to_string_lossy().into_owned())
-                .unwrap_or_else(|| base_cwd.to_string());
-            return Path::new(&home).join(rest).to_string_lossy().into_owned();
-        }
-        if trimmed.starts_with('/') {
-            trimmed.to_string()
-        } else {
-            let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
-            Path::new(base_cwd)
-                .join(rel)
-                .to_string_lossy()
-                .into_owned()
-        }
-    }
-
     pub fn build_switcher_items(&self) -> Vec<DisplaySwitcherItem> {
-        let mode = parse_switcher_query(&self.switcher.query);
+        let mode = parse_switcher_query(&self.view.switcher.query);
         match mode {
             SwitcherMode::FolderWorktree { path_query } => {
                 let parsed = parse_folder_input(&path_query);
                 let base_cwd = self
                     .active_summary()
                     .map(|s| s.cwd.as_str())
-                    .unwrap_or(self.default_cwd.as_str());
-                let candidates =
-                    discover_project_folders(base_cwd, &self.sessions, self.home_dir.as_deref());
-                let filtered = filter_and_augment_folders(
-                    &candidates,
-                    &path_query,
+                    .unwrap_or(self.view.default_cwd.as_str());
+                let candidates = fallback_folder_candidates(
                     base_cwd,
-                    self.home_dir.as_deref(),
+                    &self.replica.sessions,
+                    self.view.home_dir.as_deref(),
                 );
+                let filtered = filter_folder_candidates_local(&candidates, &path_query);
                 let mut out: Vec<DisplaySwitcherItem> = filtered
                     .into_iter()
                     .map(|c| DisplaySwitcherItem::CreateWorktree {
@@ -1716,7 +1938,7 @@ impl App {
                     let cwd = expand_folder_query_path(
                         parsed.path_query.trim(),
                         base_cwd,
-                        self.home_dir.as_deref(),
+                        self.view.home_dir.as_deref(),
                     )
                     .display()
                     .to_string();
@@ -1729,7 +1951,8 @@ impl App {
             }
             SwitcherMode::WebChats { query } => {
                 let needle = query.trim().to_ascii_lowercase();
-                self.web_chats
+                self.replica
+                    .web_chats
                     .iter()
                     .filter(|w| needle.is_empty() || w.title.to_ascii_lowercase().contains(&needle))
                     .cloned()
@@ -1743,6 +1966,7 @@ impl App {
                     ("folder", "Pick a project folder for a new session"),
                     ("btw", "Toggle /btw side-chat dock"),
                     ("model", "Open quota-aware Model Picker"),
+                    ("triage", "Open Triage DAG editor"),
                     ("inbox", "Open persistent Toast Inbox"),
                     ("keys", "Open keymap help overlay"),
                     ("lock", "Toggle session model lock"),
@@ -1760,28 +1984,26 @@ impl App {
                     .collect()
             }
             SwitcherMode::Sessions { .. } | SwitcherMode::StatusFilter { .. } => {
-                let (rows, hidden_empty) = self.switcher.visible_rows();
+                let (rows, hidden_empty) = self.view.switcher.visible_rows();
                 let mut out: Vec<DisplaySwitcherItem> = rows
                     .iter()
-                    .map(|r| DisplaySwitcherItem::Session {
-                        row: r.clone(),
-                        summary: self
-                            .sessions
-                            .iter()
-                            .find(|s| s.id == r.session_id)
-                            .cloned()
-                            .map(Box::new),
+                    .map(|r| {
+                        let sid = SessionId::from(r.session_id.as_str());
+                        DisplaySwitcherItem::Session {
+                            row: r.clone(),
+                            summary: self.replica.sessions.get(&sid).cloned().map(Box::new),
+                        }
                     })
                     .collect();
-                let has_inactive_empty = self.sessions.iter().any(|s| {
-                    !s.archived
-                        && self.active_session_id.as_deref() != Some(s.id.as_str())
+                let has_inactive_empty = self.replica.sessions.values().any(|s| {
+                    s.lifecycle.is_active()
+                        && self.view.viewed_session_id.as_ref() != Some(&s.id)
                         && should_auto_reap_on_switch_away(s)
                 });
-                if hidden_empty > 0 || (self.switcher.empty_expanded && has_inactive_empty) {
+                if hidden_empty > 0 || (self.view.switcher.empty_expanded && has_inactive_empty) {
                     out.push(DisplaySwitcherItem::HiddenEmptyToggle {
                         count: hidden_empty,
-                        expanded: self.switcher.empty_expanded,
+                        expanded: self.view.switcher.empty_expanded,
                     });
                 }
                 out
@@ -1789,66 +2011,274 @@ impl App {
         }
     }
 
-    pub fn visible_models(&self) -> Vec<PickerRow> {
-        self.visible_models_with(&self.picker.query, self.picker_config_mode)
-    }
-
-    pub fn visible_models_with(&self, query: &str, config_mode: bool) -> Vec<PickerRow> {
-        let filtered: Vec<ModelEntry> = self
-            .models
-            .iter()
-            .filter(|m| matches_model_query(m, query))
-            .cloned()
-            .collect();
-        let groups = group_models_by_provider(&filtered, &self.config.model_effort, config_mode);
-        let mut rows = Vec::new();
-        for g in groups {
-            for m in g.models {
-                let pinned = self.is_model_pinned(&m);
-                rows.push(PickerRow::Model {
-                    model: m,
-                    section: g.provider.clone(),
-                    pinned,
-                });
-            }
-        }
-        rows
-    }
-
     pub fn open_switcher(&mut self, seed: &str, now_ms: u64) {
-        self.overlay = ActiveOverlay::SessionSwitcher;
-        self.folder_picker = None;
-        self.switcher_notice = None;
-        self.entered_web_from_sessions = false;
-        self.last_switcher_click = None;
-        self.switcher_search_mode = !seed.is_empty();
-        self.visual_select.clear();
-        self.switcher.active_session_id = self.active_session_id.clone();
-        self.switcher.open_with_seed(seed, &self.sessions, now_ms);
+        self.view.visual_select.clear();
+        self.view.switcher.active_session_id = self
+            .view
+            .viewed_session_id
+            .as_ref()
+            .map(|id| id.0.clone());
+        let all = self.replica.all_sessions_sorted();
+        self.view.switcher.open_with_seed(seed, &all, now_ms);
+        self.view.frozen_slots.freeze(now_ms);
+        self.modal = AppModal::SessionSwitcher {
+            search_mode: !seed.is_empty(),
+            notice: None,
+            entered_web_from_sessions: false,
+            web_chat_target_cwd: None,
+            last_click: None,
+        };
+    }
+
+    pub fn open_folder_picker(
+        &mut self,
+        started_in_folder_mode: bool,
+        return_to_web_chat: bool,
+        _now_ms: u64,
+    ) -> Vec<HubCommand> {
+        self.view.visual_select.clear();
+        let cur_cwd = self
+            .active_summary()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.view.default_cwd.clone());
+        let candidates = fallback_folder_candidates(
+            &cur_cwd,
+            &self.replica.sessions,
+            self.view.home_dir.as_deref(),
+        );
+        self.modal = AppModal::FolderPicker(FolderPickerState {
+            filtered: candidates.clone(),
+            candidates,
+            query: String::new(),
+            selected_idx: 0,
+            started_in_folder_mode,
+            return_to_web_chat,
+            last_click: None,
+        });
+        vec![HubCommand::FetchFolders {
+            query: None,
+            cwd: Some(cur_cwd),
+        }]
     }
 
     pub fn open_model_picker(&mut self) {
-        self.overlay = ActiveOverlay::ModelPicker;
-        self.picker_config_mode = false;
-        self.picker.search_mode = false;
-        self.picker.config_tab = PickerConfigTab::Models;
-        self.picker.provider_cursor_idx = 0;
-        self.picker.query.clear();
-        self.picker.selected_idx = 0;
-        self.last_picker_click = None;
-        self.visual_select.clear();
+        self.view.visual_select.clear();
+        let mut mp = ModelPickerState::default();
         if let Some((desired, active_model_id)) = self
             .active_summary()
             .map(|a| (a.desired_effort, a.model_id.clone()))
         {
-            self.picker.preview_effort = desired;
-            let rows = self.visible_models();
+            mp.preview_effort = desired;
+            let rows = self.visible_models_with("", false);
             if let Some(idx) = rows.iter().position(|r| {
                 matches!(r, PickerRow::Model { model, .. } if model.id == active_model_id)
             }) {
-                self.picker.selected_idx = idx;
+                mp.selected_idx = idx;
             }
         }
+        self.modal = AppModal::ModelPicker(mp);
+    }
+
+    fn triage_editor_candidates(
+        &self,
+        session_id: &SessionId,
+        current_waiting_on: &BTreeSet<SessionId>,
+    ) -> Vec<(SessionId, String)> {
+        self.replica
+            .sessions
+            .values()
+            .filter(|s| {
+                s.id != *session_id
+                    && (current_waiting_on.contains(&s.id)
+                        || (s.lifecycle.is_active()
+                            && !matches!(s.phase, SessionPhase::Failed | SessionPhase::Aborted)))
+            })
+            .map(|s| (s.id.clone(), s.title.clone()))
+            .collect()
+    }
+
+    pub fn open_triage_editor(&mut self, session_id: SessionId) {
+        self.open_triage_editor_with_field(session_id, TriageEditorField::Parked);
+    }
+
+    pub fn open_triage_editor_with_field(
+        &mut self,
+        session_id: SessionId,
+        active_field: TriageEditorField,
+    ) {
+        self.last_triage_editor_focus = None;
+        let Some(summary) = self
+            .replica
+            .sessions
+            .get(&session_id)
+            .filter(|s| s.lifecycle.is_active())
+            .cloned()
+        else {
+            return;
+        };
+        let candidates = self.triage_editor_candidates(&session_id, &summary.triage.waiting_on);
+        let cluster_editor =
+            TextEditor::with_text(summary.triage.cluster.clone().unwrap_or_default());
+        self.modal = AppModal::TriageEditor(TriageEditorState {
+            session_id,
+            expected_triage_rev: summary.triage.rev,
+            parked: summary.lifecycle.is_parked(),
+            cluster_editor,
+            waiting_on: summary.triage.waiting_on.clone(),
+            candidate_sessions: candidates,
+            waiting_cursor_idx: 0,
+            active_field,
+            error_notice: None,
+        });
+    }
+
+    pub fn clear_triage_editor_focus(&mut self, session_id: &SessionId) {
+        if self
+            .last_triage_editor_focus
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == session_id)
+        {
+            self.last_triage_editor_focus = None;
+        }
+    }
+
+    pub fn on_patch_triage_error(
+        &mut self,
+        session_id: &SessionId,
+        req: &PatchTriageRequest,
+        latest: Option<SessionSummaryLite>,
+        error_message: String,
+        now_ms: u64,
+    ) {
+        let saved_focus = self
+            .last_triage_editor_focus
+            .take()
+            .filter(|(id, _, _)| id == session_id)
+            .map(|(_, field, cursor)| (field, cursor));
+        if let Some(summary) = latest {
+            self.replica.update_summary(summary);
+            self.sync_frozen_slots(now_ms);
+        }
+        let is_full_editor_submit =
+            req.parked.is_some() && req.cluster.is_some() && req.waiting_on.is_some();
+        if is_full_editor_submit
+            && !self.modal.is_open()
+            && let Some(summary) = self
+                .replica
+                .sessions
+                .get(session_id)
+                .filter(|s| s.lifecycle.is_active())
+                .cloned()
+        {
+            let draft_waiting = req
+                .waiting_on
+                .clone()
+                .unwrap_or_else(|| summary.triage.waiting_on.clone());
+            let candidates = self.triage_editor_candidates(session_id, &draft_waiting);
+            let cluster_text = match &req.cluster {
+                Some(Some(c)) => c.clone(),
+                Some(None) => String::new(),
+                None => summary.triage.cluster.clone().unwrap_or_default(),
+            };
+            let (active_field, raw_cursor) =
+                saved_focus.unwrap_or((TriageEditorField::Parked, 0));
+            let waiting_cursor_idx = if candidates.is_empty() {
+                0
+            } else {
+                raw_cursor.min(candidates.len() - 1)
+            };
+            self.modal = AppModal::TriageEditor(TriageEditorState {
+                session_id: session_id.clone(),
+                expected_triage_rev: summary.triage.rev,
+                parked: req.parked.unwrap_or_else(|| summary.lifecycle.is_parked()),
+                cluster_editor: TextEditor::with_text(cluster_text),
+                waiting_on: draft_waiting,
+                candidate_sessions: candidates,
+                waiting_cursor_idx,
+                active_field,
+                error_notice: Some(error_message),
+            });
+            return;
+        }
+        self.view.status_banner = Some(format!("Error: {error_message}"));
+    }
+
+    fn open_elicitation_modal(&mut self, req: &agy_protocol::session::ElicitationRequest) {
+        let mut values = BTreeMap::new();
+        for field in &req.fields {
+            match &field.kind {
+                ElicitFieldKind::Boolean => {
+                    values.insert(field.name.clone(), serde_json::Value::Bool(false));
+                }
+                ElicitFieldKind::Enum { options, multi } => {
+                    let v = if *multi {
+                        serde_json::Value::Array(Vec::new())
+                    } else {
+                        options
+                            .first()
+                            .cloned()
+                            .map(serde_json::Value::String)
+                            .unwrap_or(serde_json::Value::Null)
+                    };
+                    values.insert(field.name.clone(), v);
+                }
+                ElicitFieldKind::Text { .. } => {
+                    values.insert(
+                        field.name.clone(),
+                        serde_json::Value::String(String::new()),
+                    );
+                }
+                ElicitFieldKind::Number => {}
+            }
+        }
+        let mut text_editor = TextEditor::new();
+        if let Some(first_field) = req.fields.first()
+            && let Some(serde_json::Value::String(s)) = values.get(&first_field.name)
+        {
+            text_editor.set_text(s.clone());
+        }
+        self.modal = AppModal::Elicitation {
+            request_id: req.request_id.clone(),
+            field_idx: 0,
+            values,
+            text_editor,
+        };
+    }
+
+    fn open_rename_modal(&mut self, session_id: SessionId, current_title: String) {
+        self.modal = AppModal::Rename {
+            session_id,
+            editor: TextEditor::with_text(current_title),
+        };
+    }
+
+    fn open_confirm_delete(&mut self, session_id: SessionId, title: String, rev: u64) {
+        self.modal = AppModal::ConfirmDelete {
+            targets: vec![(session_id, title, rev)],
+        };
+    }
+
+    fn open_confirm_delete_many(&mut self, targets: Vec<(SessionId, String, u64)>) {
+        if targets.is_empty() {
+            return;
+        }
+        self.modal = AppModal::ConfirmDelete { targets };
+    }
+
+    fn explicit_close_targets(&self, targets: Vec<SessionSummaryLite>) -> Vec<HubCommand> {
+        let mut cmds = Vec::new();
+        for s in targets {
+            if is_blank_untitled(&s) {
+                cmds.push(HubCommand::DeleteSessionCas {
+                    session_id: s.id,
+                    expected_rev: Some(s.rev),
+                    only_if_empty: true,
+                });
+            } else {
+                cmds.push(HubCommand::ArchiveSession(s.id));
+            }
+        }
+        cmds
     }
 
     fn create_new_session_in_cwd(
@@ -1857,101 +2287,42 @@ impl App {
         auto_worktree_slug: Option<String>,
     ) -> Vec<HubCommand> {
         let model_id = self.active_summary().map(|s| s.model_id.clone());
-        self.overlay = ActiveOverlay::None;
+        self.modal = AppModal::None;
         self.set_focus(FocusPane::CenterComposer);
-        self.editor.enter_insert_mode();
-        self.status_banner = None;
+        self.view.composer_editor.enter_insert_mode();
+        self.view.status_banner = None;
         vec![HubCommand::CreateSession(CreateSessionRequest {
             cwd,
             title: None,
             auto_worktree_slug,
             parent_id: None,
             model_id,
+            organizer_triage: false,
         })]
     }
 
-    fn toggle_model_visibility_in_config(&mut self, model: &ModelEntry) {
-        let was_hidden = self.is_model_explicitly_hidden(model);
-        let was_provider_hidden = self.is_model_provider_hidden(model);
-        if was_hidden {
-            self.config
-                .model_effort
-                .hidden_models
-                .retain(|k| !Self::model_matches_token(model, k));
-        } else if was_provider_hidden && !self.is_model_explicitly_shown(model) {
-            self.config.model_effort.shown_models.push(model.canonical_key());
-        } else if was_provider_hidden && self.is_model_explicitly_shown(model) {
-            self.config
-                .model_effort
-                .shown_models
-                .retain(|k| !Self::model_matches_token(model, k));
-        } else {
-            self.config
-                .model_effort
-                .shown_models
-                .retain(|k| !Self::model_matches_token(model, k));
-            self.config
-                .model_effort
-                .hidden_models
-                .push(model.canonical_key());
-        }
+    pub fn session_supports_reasoning(&self, s: &SessionSummaryLite) -> bool {
+        resolve_session_supports_reasoning(
+            &self.replica.models,
+            &s.model_id,
+            s.effective_provider_slug(),
+        )
     }
 
-    fn toggle_provider_visibility_in_config(&mut self, slug: &str) {
-        if self.is_provider_hidden(slug) {
-            self.config
-                .model_effort
-                .hidden_providers
-                .retain(|p| !p.eq_ignore_ascii_case(slug));
-            if let Some(ref mut enabled) = self.config.model_effort.enabled_providers
-                && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
-            {
-                enabled.push(slug.to_string());
-            }
-        } else {
-            self.config
-                .model_effort
-                .hidden_providers
-                .push(slug.to_string());
-        }
-    }
-
-    fn open_rename_modal(&mut self, session_id: String, current_title: String) {
-        self.rename_target_id = Some(session_id);
-        self.rename_editor.set_text(current_title);
-        self.overlay = ActiveOverlay::RenameModal;
-    }
-
-    fn open_confirm_delete(&mut self, session_id: String, title: String) {
-        self.confirm_delete_targets = vec![(session_id.clone(), title.clone())];
-        self.confirm_delete_target = Some((session_id, title));
-        self.overlay = ActiveOverlay::ConfirmDeleteSession;
-    }
-
-    fn open_confirm_delete_many(&mut self, targets: Vec<(String, String)>) {
-        if targets.is_empty() {
-            return;
-        }
-        self.confirm_delete_target = targets.first().cloned();
-        self.confirm_delete_targets = targets;
-        self.overlay = ActiveOverlay::ConfirmDeleteSession;
+    fn active_model_entry(&self, s: &SessionSummaryLite) -> Option<&ModelEntry> {
+        self.replica
+            .models
+            .iter()
+            .find(|m| m.id == s.model_id && m.provider_slug() == s.effective_provider_slug())
+            .or_else(|| self.replica.models.iter().find(|m| m.id == s.model_id))
     }
 
     fn active_attachment_cwd(&self) -> Option<PathBuf> {
         self.active_summary()
             .map(|s| PathBuf::from(&s.cwd))
-            .or_else(|| (!self.default_cwd.is_empty()).then(|| PathBuf::from(&self.default_cwd)))
-    }
-
-    pub fn session_supports_reasoning(&self, s: &SessionSummary) -> bool {
-        if is_non_reasoning_orchestrator_id(&s.model_id) {
-            return false;
-        }
-        self.models
-            .iter()
-            .find(|m| m.id == s.model_id && m.provider_slug() == s.effective_provider_slug())
-            .or_else(|| self.models.iter().find(|m| m.id == s.model_id))
-            .is_none_or(|m| m.has_reasoning())
+            .or_else(|| {
+                (!self.view.default_cwd.is_empty()).then(|| PathBuf::from(&self.view.default_cwd))
+            })
     }
 
     fn queue_media_attachments(&mut self, incoming: Vec<AttachmentPayload>) {
@@ -1961,6 +2332,7 @@ impl App {
         const MAX_COUNT: usize = 4;
         const MAX_TOTAL_B64: usize = 14_000_000;
         let mut total_b64: usize = self
+            .view
             .queued_attachments
             .iter()
             .map(|a| a.base64_data.len())
@@ -1968,30 +2340,26 @@ impl App {
         let mut queued_any = false;
         let mut last_name = String::new();
         for att in incoming {
-            if self.queued_attachments.len() >= MAX_COUNT {
-                self.status_banner = Some("Error: Maximum 4 attachments queued.".to_string());
+            if self.view.queued_attachments.len() >= MAX_COUNT {
+                self.view.status_banner = Some("Error: Maximum 4 attachments queued.".to_string());
                 return;
             }
             if total_b64.saturating_add(att.base64_data.len()) > MAX_TOTAL_B64 {
-                self.status_banner = Some("Error: Attachments exceed 14MB limit.".to_string());
+                self.view.status_banner =
+                    Some("Error: Attachments exceed 14MB limit.".to_string());
                 return;
             }
             total_b64 += att.base64_data.len();
             last_name = att.filename.clone();
-            self.queued_attachments.push(att);
+            self.view.queued_attachments.push(att);
             queued_any = true;
         }
         if queued_any {
-            self.status_banner = Some(format!(
+            self.view.status_banner = Some(format!(
                 "Attached {last_name} ({} queued) · Press Enter to send.",
-                self.queued_attachments.len()
+                self.view.queued_attachments.len()
             ));
         }
-    }
-
-    fn is_stale_detail_event(&self, hub_epoch: u64, seq: u64) -> bool {
-        self.active_detail_snapshot_seq
-            .is_some_and(|(ep, sq)| hub_epoch == ep && seq <= sq)
     }
 
     pub fn apply_clipboard_result(
@@ -2004,29 +2372,30 @@ impl App {
             Ok(ClipboardPaste::Media(atts)) => {
                 self.queue_media_attachments(atts);
                 if into_btw {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "{} (queued on main composer).",
-                        self.status_banner.as_deref().unwrap_or("Attached media")
+                        self.view
+                            .status_banner
+                            .as_deref()
+                            .unwrap_or("Attached media")
                     ));
                 }
             }
             Ok(ClipboardPaste::Text(_)) if media_only => {
-                self.status_banner =
+                self.view.status_banner =
                     Some("Error: No image found on system clipboard.".to_string());
             }
             Ok(ClipboardPaste::Text(text)) => {
                 if into_btw {
-                    self.btw_editor.push_undo();
-                    self.btw_editor.insert_str(&text);
+                    self.view.btw_editor.push_undo();
+                    self.view.btw_editor.insert_str(&text);
                 } else {
-                    self.sync_editor_from_composer();
-                    self.editor.push_undo();
-                    self.editor.insert_str(&text);
-                    self.sync_composer_from_editor();
+                    self.view.composer_editor.push_undo();
+                    self.view.composer_editor.insert_str(&text);
                 }
             }
             Err(err) => {
-                self.status_banner = Some(format!("Error: {err}"));
+                self.view.status_banner = Some(format!("Error: {err}"));
             }
         }
     }
@@ -2041,132 +2410,152 @@ impl App {
 
     pub fn handle_paste(&mut self, raw: &str) {
         let cwd = self.active_attachment_cwd();
-        match classify_bracketed_paste_in_cwd(raw, cwd.as_deref()) {
+        let home = self.view.home_dir.clone();
+        match classify_paste_in_cwd(raw, cwd.as_deref(), home.as_deref()) {
             PasteOutcome::MediaAttachments(atts) => {
                 self.queue_media_attachments(atts);
             }
             PasteOutcome::Rejected(err) => {
-                self.status_banner = Some(format!("Error: {err}"));
+                self.view.status_banner = Some(format!("Error: {err}"));
             }
             PasteOutcome::PlainText(text) => {
-                if self.fullscreen_btw
-                    || (self.focus == FocusPane::RightDock
-                        && self.right_dock_mode == RightDockMode::Btw)
+                if self.view.fullscreen_btw
+                    || (self.view.focus == FocusPane::RightDock
+                        && self.view.right_dock_mode == RightDockMode::Btw)
                 {
-                    self.btw_editor.push_undo();
-                    self.btw_editor.insert_str(&text);
+                    self.view.btw_editor.push_undo();
+                    self.view.btw_editor.insert_str(&text);
                 } else {
-                    self.sync_editor_from_composer();
-                    self.editor.push_undo();
-                    self.editor.insert_str(&text);
-                    self.sync_composer_from_editor();
+                    self.view.composer_editor.push_undo();
+                    self.view.composer_editor.insert_str(&text);
                 }
             }
         }
     }
 
     pub fn scroll_by(&mut self, delta: isize, col: u16, row: u16) {
-        match self.overlay {
-            ActiveOverlay::ModelPicker => {
-                if self.picker_config_mode && self.picker.config_tab == PickerConfigTab::Providers {
-                    let len = self.visible_providers().len();
-                    if len > 0 {
-                        let next = (self.picker.provider_cursor_idx as isize + delta)
-                            .clamp(0, (len - 1) as isize);
-                        self.picker.provider_cursor_idx = next as usize;
-                    }
+        if let AppModal::ModelPicker(ref mp) = self.modal {
+            let on_provs = mp.config_mode && mp.config_tab == PickerConfigTab::Providers;
+            let len = if on_provs {
+                self.visible_providers().len()
+            } else {
+                self.visible_models().len()
+            };
+            if len > 0
+                && let AppModal::ModelPicker(ref mut mp_mut) = self.modal
+            {
+                if on_provs {
+                    mp_mut.provider_cursor_idx = (mp_mut.provider_cursor_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize)
+                        as usize;
                 } else {
-                    let len = self.visible_models().len();
-                    if len > 0 {
-                        let next = (self.picker.selected_idx as isize + delta)
-                            .clamp(0, (len - 1) as isize);
-                        self.picker.selected_idx = next as usize;
-                    }
+                    mp_mut.selected_idx = (mp_mut.selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize)
+                        as usize;
                 }
             }
-            ActiveOverlay::SessionSwitcher => {
-                if let Some(ref mut fp) = self.folder_picker {
-                    let len = fp.filtered.len();
-                    if len > 0 {
-                        let next =
-                            (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize);
-                        fp.selected_idx = next as usize;
-                    }
-                } else {
-                    let len = self.build_switcher_items().len();
-                    if len > 0 {
-                        let next = (self.switcher.selected_idx as isize + delta)
-                            .clamp(0, (len - 1) as isize);
-                        self.switcher.selected_idx = next as usize;
-                    }
+            return;
+        }
+        if let AppModal::Used { cursor_idx, .. } = self.modal {
+            let len = self.active_used_items(cursor_idx).len();
+            if len > 0
+                && let AppModal::Used {
+                    ref mut item_cursor_idx,
+                    ..
+                } = self.modal
+            {
+                *item_cursor_idx =
+                    (*item_cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+            return;
+        }
+
+        match &mut self.modal {
+            AppModal::FolderPicker(fp) => {
+                let len = fp.filtered.len();
+                if len > 0 {
+                    fp.selected_idx =
+                        (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
-            ActiveOverlay::TopicsModal => {
+            AppModal::SessionSwitcher { .. } => {
+                let len = self.build_switcher_items().len();
+                if len > 0 {
+                    self.view.switcher.selected_idx = (self.view.switcher.selected_idx as isize
+                        + delta)
+                        .clamp(0, (len - 1) as isize)
+                        as usize;
+                }
+            }
+            AppModal::Topics { cursor_idx } => {
                 let len = self
-                    .active_summary()
-                    .map(|s| s.margin.topics.len())
+                    .replica
+                    .active_detail
+                    .as_ref()
+                    .map(|d| d.full_margin.topics.len())
                     .unwrap_or(0);
                 if len > 0 {
-                    let next =
-                        (self.topics_cursor_idx as isize + delta).clamp(0, (len - 1) as isize);
-                    self.topics_cursor_idx = next as usize;
+                    *cursor_idx =
+                        (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
-            ActiveOverlay::UsedModal => {
-                let len = self.active_used_items().len();
+            AppModal::ToastInbox { selected_idx } => {
+                let len = self.replica.toast_inbox.len();
                 if len > 0 {
-                    let next =
-                        (self.used_item_cursor_idx as isize + delta).clamp(0, (len - 1) as isize);
-                    self.used_item_cursor_idx = next as usize;
+                    *selected_idx =
+                        (*selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
-            ActiveOverlay::ToastInbox => {
-                let len = self.toast_inbox.len();
+            AppModal::SavedAcpSessions {
+                entries,
+                cursor_idx,
+            } => {
+                let len = entries.len();
                 if len > 0 {
-                    let next =
-                        (self.inbox_selected_idx as isize + delta).clamp(0, (len - 1) as isize);
-                    self.inbox_selected_idx = next as usize;
-                }
-            }
-            ActiveOverlay::SavedAcpSessions => {
-                let len = self.saved_acp_sessions.len();
-                if len > 0 {
-                    let next = (self.saved_sessions_cursor_idx as isize + delta)
-                        .clamp(0, (len - 1) as isize);
-                    self.saved_sessions_cursor_idx = next as usize;
+                    *cursor_idx =
+                        (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
             _ => {
-                let (over_left, over_right) = {
-                    let cache = self.ui_cache.borrow();
-                    (
-                        rect_contains(cache.pane_rects[0], col, row),
-                        rect_contains(cache.pane_rects[2], col, row),
-                    )
-                };
+                let over_left = rect_contains(self.view.hit_map.pane_rects[0], col, row);
+                let over_right = rect_contains(self.view.hit_map.pane_rects[2], col, row);
                 if over_left {
                     if delta < 0 {
-                        self.left_scroll = self.left_scroll.saturating_sub(delta.unsigned_abs());
+                        self.view.left_scroll =
+                            self.view.left_scroll.saturating_sub(delta.unsigned_abs());
                     } else {
-                        self.left_scroll = self.left_scroll.saturating_add(delta as usize);
+                        let next = self.view.left_scroll.saturating_add(delta as usize);
+                        self.view.left_scroll = match self.view.last_left_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
                     }
                 } else if over_right {
-                    let target = if self.right_dock_mode == RightDockMode::Btw {
-                        &mut self.btw_scroll
+                    let (target, max_opt) = if self.view.right_dock_mode == RightDockMode::Btw {
+                        (&mut self.view.btw_scroll, self.view.last_btw_max_scroll)
                     } else {
-                        &mut self.margin_scroll
+                        (
+                            &mut self.view.margin_scroll,
+                            self.view.last_margin_max_scroll,
+                        )
                     };
                     if delta < 0 {
                         *target = target.saturating_sub(delta.unsigned_abs());
                     } else {
-                        *target = target.saturating_add(delta as usize);
+                        let next = target.saturating_add(delta as usize);
+                        *target = match max_opt {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
                     }
                 } else if delta < 0 {
-                    self.scroll_offset_from_bottom = self
+                    self.view.scroll_offset_from_bottom = self
+                        .view
                         .scroll_offset_from_bottom
                         .saturating_add(delta.unsigned_abs());
                 } else {
-                    self.scroll_offset_from_bottom = self
+                    self.view.scroll_offset_from_bottom = self
+                        .view
                         .scroll_offset_from_bottom
                         .saturating_sub(delta as usize);
                 }
@@ -2183,12 +2572,12 @@ impl App {
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.overlay != ActiveOverlay::None {
-                    match self.overlay {
-                        ActiveOverlay::Leader => {
+                if self.modal.is_open() {
+                    match &mut self.modal {
+                        AppModal::Leader { .. } => {
                             let hit = self
-                                .ui_cache
-                                .borrow()
+                                .view
+                                .hit_map
                                 .leader_hitboxes
                                 .iter()
                                 .find(|(r, _)| rect_contains(*r, col, row))
@@ -2200,73 +2589,77 @@ impl App {
                                 );
                             }
                         }
-                        ActiveOverlay::HomeDirGuard => {
+                        AppModal::HomeDirGuard { selected_idx } => {
                             let hit = self
-                                .ui_cache
-                                .borrow()
+                                .view
+                                .hit_map
                                 .home_guard_hitboxes
                                 .iter()
                                 .find(|(r, _)| rect_contains(*r, col, row))
                                 .map(|(_, idx)| *idx);
                             if let Some(idx) = hit {
-                                self.home_guard_selected_idx = idx;
+                                *selected_idx = idx;
                                 return self.confirm_home_dir_guard_choice(idx, now_ms);
                             }
                         }
-                        ActiveOverlay::SessionSwitcher => {
+                        AppModal::FolderPicker(fp) => {
                             let hit = self
-                                .ui_cache
-                                .borrow()
+                                .view
+                                .hit_map
                                 .switcher_row_hitboxes
                                 .iter()
                                 .find(|(r, _)| rect_contains(*r, col, row))
                                 .map(|(_, idx)| *idx);
                             if let Some(idx) = hit {
-                                if let Some(ref mut fp) = self.folder_picker {
-                                    let is_dbl = fp.last_click.is_some_and(|(pi, pt)| {
-                                        pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
-                                    });
-                                    fp.selected_idx = idx;
-                                    fp.last_click = Some((idx, now_ms));
-                                    if is_dbl {
-                                        return self.confirm_selected_folder_picker(now_ms);
-                                    }
-                                } else {
-                                    let is_dbl =
-                                        self.last_switcher_click.is_some_and(|(pi, pt)| {
-                                            pi == idx
-                                                && now_ms > 0
-                                                && now_ms.saturating_sub(pt) <= 450
-                                        });
-                                    self.switcher.selected_idx = idx;
-                                    self.last_switcher_click = Some((idx, now_ms));
-                                    if is_dbl {
-                                        let items = self.build_switcher_items();
-                                        return self.activate_selected_switcher_item(&items);
-                                    }
+                                let is_dbl = fp.last_click.is_some_and(|(pi, pt)| {
+                                    pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                                });
+                                fp.selected_idx = idx;
+                                fp.last_click = Some((idx, now_ms));
+                                if is_dbl {
+                                    return self.confirm_selected_folder_picker(now_ms);
                                 }
                             }
                         }
-                        ActiveOverlay::ModelPicker => {
+                        AppModal::SessionSwitcher { last_click, .. } => {
                             let hit = self
-                                .ui_cache
-                                .borrow()
+                                .view
+                                .hit_map
+                                .switcher_row_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, idx)| *idx);
+                            if let Some(idx) = hit {
+                                let is_dbl = last_click.is_some_and(|(pi, pt)| {
+                                    pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                                });
+                                self.view.switcher.selected_idx = idx;
+                                *last_click = Some((idx, now_ms));
+                                if is_dbl {
+                                    let items = self.build_switcher_items();
+                                    return self.activate_selected_switcher_item(&items, now_ms);
+                                }
+                            }
+                        }
+                        AppModal::ModelPicker(mp) => {
+                            let hit = self
+                                .view
+                                .hit_map
                                 .picker_row_hitboxes
                                 .iter()
                                 .find(|(r, _)| rect_contains(*r, col, row))
                                 .map(|(_, idx)| *idx);
                             if let Some(idx) = hit {
-                                let is_dbl = self.last_picker_click.is_some_and(|(pi, pt)| {
+                                let is_dbl = mp.last_click.is_some_and(|(pi, pt)| {
                                     pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
                                 });
-                                self.last_picker_click = Some((idx, now_ms));
-                                if self.picker_config_mode
-                                    && self.picker.config_tab == PickerConfigTab::Providers
-                                {
-                                    self.picker.provider_cursor_idx = idx;
+                                mp.last_click = Some((idx, now_ms));
+                                if mp.config_mode && mp.config_tab == PickerConfigTab::Providers {
+                                    mp.provider_cursor_idx = idx;
                                 } else {
-                                    self.picker.selected_idx = idx;
-                                    if is_dbl && !self.picker_config_mode {
+                                    mp.selected_idx = idx;
+                                    let cm = mp.config_mode;
+                                    if is_dbl && !cm {
                                         return self.handle_picker_key(KeyEvent::new(
                                             KeyCode::Enter,
                                             KeyModifiers::NONE,
@@ -2275,15 +2668,47 @@ impl App {
                                 }
                             }
                         }
+                        AppModal::TriageEditor(te) => {
+                            let hit = self
+                                .view
+                                .hit_map
+                                .triage_editor_hitboxes
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, col, row))
+                                .map(|(_, h)| *h);
+                            match hit {
+                                Some(TriageEditorHit::Parked) => {
+                                    te.active_field = TriageEditorField::Parked;
+                                    te.parked = !te.parked;
+                                    te.error_notice = None;
+                                }
+                                Some(TriageEditorHit::Cluster) => {
+                                    te.active_field = TriageEditorField::Cluster;
+                                }
+                                Some(TriageEditorHit::WaitingRow(idx)) => {
+                                    te.active_field = TriageEditorField::WaitingOn;
+                                    if let Some((cid, _)) = te.candidate_sessions.get(idx) {
+                                        te.waiting_cursor_idx = idx;
+                                        if te.waiting_on.contains(cid) {
+                                            te.waiting_on.remove(cid);
+                                        } else {
+                                            te.waiting_on.insert(cid.clone());
+                                        }
+                                        te.error_notice = None;
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
                         _ => {}
                     }
                     return Vec::new();
                 }
 
-                if self.leader_pinned {
+                if self.view.leader_pinned {
                     let rail_hit = self
-                        .ui_cache
-                        .borrow()
+                        .view
+                        .hit_map
                         .leader_hitboxes
                         .iter()
                         .find(|(r, _)| rect_contains(*r, col, row))
@@ -2295,74 +2720,64 @@ impl App {
                         );
                     }
                 }
-                let (pill, code_hit, detail_hit, dock_hit, left_hit, pane_info) = {
-                    let cache = self.ui_cache.borrow();
-                    let pill = cache
-                        .scroll_pill_rect
-                        .is_some_and(|r| rect_contains(r, col, row));
-                    let code_hit = cache
-                        .code_copy_hitboxes
-                        .iter()
-                        .find(|(r, _)| rect_contains(*r, col, row))
-                        .map(|(_, text)| text.clone());
-                    let detail_hit = cache
-                        .details_hitboxes
-                        .iter()
-                        .find(|(r, _, _)| rect_contains(*r, col, row))
-                        .map(|(_, key, def_open)| (key.clone(), *def_open));
-                    let dock_hit = cache
-                        .dock_tab_hitboxes
-                        .iter()
-                        .find(|(r, _)| rect_contains(*r, col, row))
-                        .map(|(_, h)| h.clone());
-                    let left_hit = cache
-                        .left_card_hitboxes
-                        .iter()
-                        .find(|(r, _)| rect_contains(*r, col, row))
-                        .map(|(_, idx)| *idx);
-                    let pane_info = [
-                        (0usize, PaneId::LeftSessions, FocusPane::LeftSessions),
-                        (1usize, PaneId::CenterChat, FocusPane::CenterComposer),
-                        (2usize, PaneId::RightMargin, FocusPane::RightDock),
-                    ]
-                    .into_iter()
-                    .find_map(|(i, id, fp)| {
-                        let r = cache.pane_rects[i];
-                        rect_contains(r, col, row).then_some((id, r, fp))
-                    });
-                    (pill, code_hit, detail_hit, dock_hit, left_hit, pane_info)
-                };
-                if pill {
-                    self.scroll_offset_from_bottom = 0;
+
+                if self
+                    .view
+                    .hit_map
+                    .scroll_pill_rect
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.view.scroll_offset_from_bottom = 0;
                     return Vec::new();
                 }
-                if let Some(code) = code_hit {
-                    return vec![HubCommand::CopyOsc52(code)];
+                if let Some((_, code)) = self
+                    .view
+                    .hit_map
+                    .code_copy_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, col, row))
+                {
+                    return vec![HubCommand::CopyOsc52(code.clone())];
                 }
-                if let Some((key, def_open)) = detail_hit {
+                if let Some((_, key, def_open)) = self
+                    .view
+                    .hit_map
+                    .details_hitboxes
+                    .iter()
+                    .find(|(r, _, _)| rect_contains(*r, col, row))
+                    .cloned()
+                {
                     self.toggle_detail(&key, def_open);
                     return Vec::new();
                 }
-                if let Some(hit) = dock_hit {
+                if let Some((_, hit)) = self
+                    .view
+                    .hit_map
+                    .dock_tab_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, col, row))
+                    .cloned()
+                {
                     return match hit {
                         RightDockTabHit::Overview => {
-                            self.right_dock_mode = RightDockMode::Margin;
+                            self.view.right_dock_mode = RightDockMode::Margin;
                             self.set_focus(FocusPane::RightDock);
                             Vec::new()
                         }
                         RightDockTabHit::Btw => {
-                            self.right_dock_mode = RightDockMode::Btw;
+                            self.view.right_dock_mode = RightDockMode::Btw;
                             self.set_focus(FocusPane::RightDock);
                             Vec::new()
                         }
                         RightDockTabHit::SelectBtwTab(ti) => {
-                            self.right_dock_mode = RightDockMode::Btw;
+                            self.view.right_dock_mode = RightDockMode::Btw;
                             self.set_focus(FocusPane::RightDock);
                             if let Some(tab) = self
+                                .replica
                                 .active_detail
                                 .as_ref()
                                 .and_then(|d| d.btw_tabs.get(ti))
-                                && let Some(sid) = self.active_session_id.clone()
+                                && let Some(sid) = self.view.viewed_session_id.clone()
                             {
                                 return vec![HubCommand::BtwAction {
                                     session_id: sid,
@@ -2374,9 +2789,10 @@ impl App {
                             Vec::new()
                         }
                         RightDockTabHit::NewBtwTab => {
-                            self.right_dock_mode = RightDockMode::Btw;
+                            self.view.right_dock_mode = RightDockMode::Btw;
                             self.set_focus(FocusPane::RightDock);
-                            self.active_session_id
+                            self.view
+                                .viewed_session_id
                                 .clone()
                                 .map(|sid| {
                                     vec![HubCommand::BtwAction {
@@ -2388,50 +2804,70 @@ impl App {
                         }
                     };
                 }
-                if let Some(idx) = left_hit {
-                    self.left_cursor_idx = idx;
+                if let Some(target_sid) = self
+                    .view
+                    .hit_map
+                    .left_card_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, col, row))
+                    .map(|(_, sid)| sid.clone())
+                {
+                    if let Some(idx) = self
+                        .sidebar_sessions(now_ms)
+                        .iter()
+                        .position(|s| s.id == target_sid)
+                    {
+                        self.view.left_cursor_idx = idx;
+                    }
                     self.set_focus(FocusPane::LeftSessions);
-                    let target_id = self.unarchived_sessions().get(idx).map(|s| s.id.clone());
-                    if let Some(id) = target_id {
-                        self.switch_session_draft(Some(&id));
-                        self.scroll_offset_from_bottom = 0;
-                        return vec![
-                            HubCommand::ActivateSession(id.clone()),
-                            HubCommand::LoadSessionDetail(id),
-                        ];
+                    if self.replica.sessions.get(&target_sid).is_some_and(|s| {
+                        s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                    }) {
+                        return self.select_viewed_session(&target_sid, now_ms);
                     }
                     return Vec::new();
                 }
+
+                let pane_info = [
+                    (0usize, PaneId::LeftSessions, FocusPane::LeftSessions),
+                    (1usize, PaneId::CenterChat, FocusPane::CenterComposer),
+                    (2usize, PaneId::RightMargin, FocusPane::RightDock),
+                ]
+                .into_iter()
+                .find_map(|(i, id, fp)| {
+                    let r = self.view.hit_map.pane_rects[i];
+                    rect_contains(r, col, row).then_some((id, r, fp))
+                });
                 if let Some((pane_id, rect, fp)) = pane_info {
                     self.set_focus(fp);
                     if let Some(sel) = PaneDragSelection::begin(pane_id, rect, col, row) {
-                        self.drag_selection = sel;
+                        self.view.drag_selection = sel;
                     }
                 }
                 Vec::new()
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.overlay != ActiveOverlay::None {
+                if self.modal.is_open() {
                     return Vec::new();
                 }
-                if self.drag_selection.active {
-                    let _ = self.drag_selection.update_drag(col, row);
+                if self.view.drag_selection.active {
+                    let _ = self.view.drag_selection.update_drag(col, row);
                 }
                 Vec::new()
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if self.drag_selection.active {
-                    let _ = self.drag_selection.update_drag(col, row);
-                    let pane_idx = match self.drag_selection.pane {
+                if self.view.drag_selection.active {
+                    let _ = self.view.drag_selection.update_drag(col, row);
+                    let pane_idx = match self.view.drag_selection.pane {
                         PaneId::LeftSessions => 0,
                         PaneId::CenterChat | PaneId::ModalPreview => 1,
                         PaneId::RightMargin | PaneId::BtwPane => 2,
                     };
-                    let selected = {
-                        let cache = self.ui_cache.borrow();
-                        self.drag_selection.extract_text(&cache.pane_lines[pane_idx])
-                    };
-                    self.drag_selection.active = false;
+                    let selected = self
+                        .view
+                        .drag_selection
+                        .extract_text(&self.view.hit_map.pane_lines[pane_idx]);
+                    self.view.drag_selection.active = false;
                     if !selected.is_empty() {
                         return vec![HubCommand::CopyOsc52(selected)];
                     }
@@ -2451,11 +2887,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
-        if self.bare_alt.on_key_event(&key, now_ms) {
-            self.overlay = if self.overlay == ActiveOverlay::Leader {
-                ActiveOverlay::None
+        if self.view.bare_alt.on_key_event(&key, now_ms) {
+            self.modal = if self.modal.is_leader() {
+                AppModal::None
             } else {
-                ActiveOverlay::Leader
+                self.view.frozen_slots.freeze(now_ms);
+                AppModal::Leader { group_filter: None }
             };
             return Vec::new();
         }
@@ -2471,21 +2908,18 @@ impl App {
             self.should_quit = true;
             return vec![HubCommand::Quit];
         }
+
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-            if self.overlay != ActiveOverlay::None {
-                let was_elic = self.overlay == ActiveOverlay::ElicitationModal;
-                self.overlay = ActiveOverlay::None;
-                self.folder_picker = None;
-                self.switcher_notice = None;
-                self.visual_select.clear();
-                self.confirm_delete_targets.clear();
-                self.confirm_delete_target = None;
-                self.rename_target_id = None;
-                if was_elic
-                    && let Some(req) = self.pending_elicitations.first()
-                {
+            if self.modal.is_open() {
+                let elic_req_id = match &self.modal {
+                    AppModal::Elicitation { request_id, .. } => Some(request_id.clone()),
+                    _ => None,
+                };
+                self.modal = AppModal::None;
+                self.view.visual_select.clear();
+                if let Some(request_id) = elic_req_id {
                     return vec![HubCommand::ReplyElicitation {
-                        request_id: req.request_id.clone(),
+                        request_id,
                         req: ElicitationReplyRequest {
                             action: ElicitationReplyAction::Cancel,
                             values: BTreeMap::new(),
@@ -2494,27 +2928,25 @@ impl App {
                 }
                 return Vec::new();
             }
-            if self.fullscreen_btw {
-                self.fullscreen_btw = false;
+            if self.view.fullscreen_btw {
+                self.view.fullscreen_btw = false;
                 return Vec::new();
             }
-            if self.focus != FocusPane::CenterComposer {
+            if self.view.focus != FocusPane::CenterComposer {
                 self.set_focus(FocusPane::CenterComposer);
                 return Vec::new();
             }
-            self.sync_editor_from_composer();
             if matches!(
-                self.editor.vim_mode(),
+                self.view.composer_editor.vim_mode(),
                 VimMode::VisualChar | VimMode::VisualLine
             ) {
-                self.editor.enter_normal_mode();
+                self.view.composer_editor.enter_normal_mode();
                 return Vec::new();
             }
-            if !self.editor.is_empty() {
-                self.editor.push_undo();
-                self.editor.clear();
-                self.editor.enter_insert_mode();
-                self.sync_composer_from_editor();
+            if !self.view.composer_editor.is_empty() {
+                self.view.composer_editor.push_undo();
+                self.view.composer_editor.clear();
+                self.view.composer_editor.enter_insert_mode();
                 return Vec::new();
             }
             if let Some(active) = self.active_summary()
@@ -2529,16 +2961,16 @@ impl App {
             return vec![HubCommand::Quit];
         }
 
-        let km = self.config.keymaps.clone();
-        if self.overlay != ActiveOverlay::None {
-            if key_matches(&key, &km.leader_mode) && self.overlay == ActiveOverlay::Leader {
-                self.overlay = ActiveOverlay::None;
+        let km = self.view.ui_config.keymaps.clone();
+        if self.modal.is_open() {
+            if key_matches(&key, &km.leader_mode) && self.modal.is_leader() {
+                self.modal = AppModal::None;
                 return Vec::new();
             }
-            return match self.overlay {
-                ActiveOverlay::ModelPicker => {
+            return match &self.modal {
+                AppModal::ModelPicker(_) => {
                     if key_matches(&key, &km.model_picker) {
-                        self.overlay = ActiveOverlay::None;
+                        self.modal = AppModal::None;
                         return Vec::new();
                     }
                     if key_matches(&key, &km.model_lock)
@@ -2546,10 +2978,12 @@ impl App {
                     {
                         return self.toggle_active_lock();
                     }
-                    if key_matches(&key, &km.toast_allow) && !self.pending_dialogs.is_empty() {
+                    if key_matches(&key, &km.toast_allow) && !self.replica.pending_dialogs.is_empty()
+                    {
                         return self.reply_newest_dialog(0);
                     }
-                    if key_matches(&key, &km.toast_deny) && !self.pending_dialogs.is_empty() {
+                    if key_matches(&key, &km.toast_deny) && !self.replica.pending_dialogs.is_empty()
+                    {
                         return self.reply_newest_dialog(1);
                     }
                     if key_matches(&key, &km.toast_undo) {
@@ -2557,33 +2991,32 @@ impl App {
                     }
                     self.handle_picker_key(key)
                 }
-                ActiveOverlay::SessionSwitcher => {
+                AppModal::FolderPicker(_) => {
+                    if key_matches(&key, &km.switch_sessions) || key_matches(&key, &km.open_folder)
+                    {
+                        self.modal = AppModal::None;
+                        return Vec::new();
+                    }
+                    self.handle_folder_picker_key(key, now_ms)
+                }
+                AppModal::SessionSwitcher { .. } => {
                     if key_matches(&key, &km.switch_sessions) {
-                        self.folder_picker = None;
-                        self.overlay = ActiveOverlay::None;
+                        self.modal = AppModal::None;
                         return Vec::new();
                     }
                     if key_matches(&key, &km.open_folder) {
-                        if self.folder_picker.is_some() {
-                            self.folder_picker = None;
-                            self.overlay = ActiveOverlay::None;
-                        } else {
-                            let from_web = matches!(
-                                parse_switcher_query(&self.switcher.query),
-                                SwitcherMode::WebChats { .. }
-                            );
-                            self.open_folder_picker(false, from_web, now_ms);
-                        }
-                        return Vec::new();
+                        let from_web = matches!(
+                            parse_switcher_query(&self.view.switcher.query),
+                            SwitcherMode::WebChats { .. }
+                        );
+                        return self.open_folder_picker(false, from_web, now_ms);
                     }
                     if key_matches(&key, &km.web_chats) {
-                        if self.folder_picker.is_none()
-                            && matches!(
-                                parse_switcher_query(&self.switcher.query),
-                                SwitcherMode::WebChats { .. }
-                            )
-                        {
-                            self.overlay = ActiveOverlay::None;
+                        if matches!(
+                            parse_switcher_query(&self.view.switcher.query),
+                            SwitcherMode::WebChats { .. }
+                        ) {
+                            self.modal = AppModal::None;
                         } else {
                             self.open_switcher("@", now_ms);
                         }
@@ -2593,76 +3026,78 @@ impl App {
                         let items = self.build_switcher_items();
                         let cwd = self
                             .selected_switcher_session(&items)
-                            .and_then(|(id, _)| self.sessions.iter().find(|s| s.id == id))
+                            .and_then(|(id, _, _)| self.replica.sessions.get(&id))
                             .map(|s| s.cwd.clone())
                             .or_else(|| self.active_summary().map(|s| s.cwd.clone()))
-                            .unwrap_or_else(|| self.default_cwd.clone());
-                        self.folder_picker = None;
+                            .unwrap_or_else(|| self.view.default_cwd.clone());
                         return self.create_new_session_in_cwd(cwd, None);
                     }
-                    if key_matches(&key, &km.close_session) && self.folder_picker.is_none() {
-                        return self.archive_selected_switcher_session();
+                    if key_matches(&key, &km.close_session) {
+                        return self.close_selected_switcher_sessions();
                     }
                     self.handle_switcher_key(key, now_ms)
                 }
-                ActiveOverlay::ToastInbox => {
+                AppModal::TriageEditor(_) => self.handle_triage_editor_key(key),
+                AppModal::ToastInbox { .. } => {
                     if key_matches(&key, &km.toast_inbox) {
-                        self.overlay = ActiveOverlay::None;
+                        self.modal = AppModal::None;
                         return Vec::new();
                     }
                     self.handle_inbox_key(key)
                 }
-                ActiveOverlay::Leader => self.handle_leader_key(key, now_ms),
-                ActiveOverlay::KeymapHelp => {
+                AppModal::Leader { .. } => self.handle_leader_key(key, now_ms),
+                AppModal::KeymapHelp => {
                     if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
-                        self.overlay = ActiveOverlay::None;
+                        self.modal = AppModal::None;
                     }
                     Vec::new()
                 }
-                ActiveOverlay::ElicitationModal => self.handle_elicitation_key(key),
-                ActiveOverlay::TopicsModal => self.handle_topics_key(key),
-                ActiveOverlay::UsedModal => self.handle_used_key(key),
-                ActiveOverlay::ConfirmDeleteSession => self.handle_confirm_delete_key(key),
-                ActiveOverlay::RenameModal => self.handle_rename_key(key),
-                ActiveOverlay::AttachmentPreview => self.handle_attachment_preview_key(key),
-                ActiveOverlay::SavedAcpSessions => self.handle_saved_sessions_key(key),
-                ActiveOverlay::HomeDirGuard => self.handle_home_dir_guard_key(key, now_ms),
-                ActiveOverlay::None => unreachable!(),
+                AppModal::Elicitation { .. } => self.handle_elicitation_key(key),
+                AppModal::Topics { .. } => self.handle_topics_key(key),
+                AppModal::Used { .. } => self.handle_used_key(key),
+                AppModal::ConfirmDelete { .. } => self.handle_confirm_delete_key(key),
+                AppModal::Rename { .. } => self.handle_rename_key(key),
+                AppModal::AttachmentPreview { .. } => self.handle_attachment_preview_key(key),
+                AppModal::SavedAcpSessions { .. } => self.handle_saved_sessions_key(key),
+                AppModal::HomeDirGuard { .. } => self.handle_home_dir_guard_key(key, now_ms),
+                AppModal::None => unreachable!(),
             };
         }
 
-        if alt && matches!(key.code, KeyCode::Enter) && self.focus == FocusPane::CenterComposer {
+        if alt
+            && matches!(key.code, KeyCode::Enter)
+            && self.view.focus == FocusPane::CenterComposer
+        {
             return self.submit_composer(PromptDelivery::SteerInterrupt, now_ms);
         }
         if ctrl
             && matches!(key.code, KeyCode::Char('l' | 'L'))
-            && !(self.fullscreen_btw
-                || (self.focus == FocusPane::RightDock
-                    && self.right_dock_mode == RightDockMode::Btw))
+            && !(self.view.fullscreen_btw
+                || (self.view.focus == FocusPane::RightDock
+                    && self.view.right_dock_mode == RightDockMode::Btw))
         {
             self.open_model_picker();
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
-            self.details_expanded = !self.details_expanded;
-            self.details_force_collapsed = !self.details_expanded;
-            self.details_overrides.clear();
+            self.view.details_expanded = !self.view.details_expanded;
+            self.view.details_force_collapsed = !self.view.details_expanded;
+            self.view.details_overrides.clear();
             return Vec::new();
         }
         if ctrl
             && matches!(key.code, KeyCode::Char('d' | 'D'))
-            && !self.fullscreen_btw
-            && self.focus == FocusPane::CenterComposer
-            && self.editor.vim_mode() == VimMode::Insert
+            && !self.view.fullscreen_btw
+            && self.view.focus == FocusPane::CenterComposer
+            && self.view.composer_editor.vim_mode() == VimMode::Insert
+            && self.view.composer_editor.is_empty()
         {
-            self.sync_editor_from_composer();
-            if self.editor.is_empty() {
-                self.should_quit = true;
-                return vec![HubCommand::Quit];
-            }
+            self.should_quit = true;
+            return vec![HubCommand::Quit];
         }
         if key_matches(&key, &km.leader_mode) {
-            self.overlay = ActiveOverlay::Leader;
+            self.view.frozen_slots.freeze(now_ms);
+            self.modal = AppModal::Leader { group_filter: None };
             return Vec::new();
         }
         if key_matches(&key, &km.switch_sessions) {
@@ -2673,7 +3108,7 @@ impl App {
             let cwd = self
                 .active_summary()
                 .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| self.default_cwd.clone());
+                .unwrap_or_else(|| self.view.default_cwd.clone());
             return self.create_new_session_in_cwd(cwd, None);
         }
         if key_matches(&key, &km.web_chats) {
@@ -2685,73 +3120,72 @@ impl App {
             return Vec::new();
         }
         if key_matches(&key, &km.toast_inbox) {
-            self.inbox_selected_idx = 0;
-            self.overlay = ActiveOverlay::ToastInbox;
+            self.modal = AppModal::ToastInbox { selected_idx: 0 };
             return Vec::new();
         }
         if key_matches(&key, &km.open_folder) {
-            self.open_folder_picker(true, false, now_ms);
-            return Vec::new();
+            return self.open_folder_picker(true, false, now_ms);
         }
         if key_matches(&key, &km.gw_action_bar) {
             if self.is_active_session_gw() {
                 return self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms);
             }
-            self.overlay = ActiveOverlay::KeymapHelp;
+            self.modal = AppModal::KeymapHelp;
             return Vec::new();
         }
         if key_matches(&key, &km.toggle_sessions_sidebar) {
-            self.show_left_sidebar = !self.show_left_sidebar;
-            if !self.show_left_sidebar && self.focus == FocusPane::LeftSessions {
+            self.view.show_left_sidebar = !self.view.show_left_sidebar;
+            if !self.view.show_left_sidebar && self.view.focus == FocusPane::LeftSessions {
                 self.set_focus(FocusPane::CenterComposer);
-                self.visual_select.clear();
+                self.view.visual_select.clear();
             }
             return Vec::new();
         }
         if key_matches(&key, &km.toggle_margin_sidebar) {
-            self.show_right_dock = !self.show_right_dock;
-            if !self.show_right_dock
-                && (self.focus == FocusPane::RightDock || self.fullscreen_btw)
+            self.view.show_right_dock = !self.view.show_right_dock;
+            if !self.view.show_right_dock
+                && (self.view.focus == FocusPane::RightDock || self.view.fullscreen_btw)
             {
                 self.set_focus(FocusPane::CenterComposer);
-                self.fullscreen_btw = false;
+                self.view.fullscreen_btw = false;
             }
             return Vec::new();
         }
         if key_matches(&key, &km.focus_sessions_sidebar) {
-            if self.show_left_sidebar && self.focus == FocusPane::LeftSessions {
+            if self.view.show_left_sidebar && self.view.focus == FocusPane::LeftSessions {
                 self.set_focus(FocusPane::CenterComposer);
             } else {
-                self.show_left_sidebar = true;
+                self.view.show_left_sidebar = true;
                 self.set_focus(FocusPane::LeftSessions);
-                let live_len = self.unarchived_sessions().len();
-                if live_len > 0 && self.left_cursor_idx >= live_len {
-                    self.left_cursor_idx = live_len - 1;
+                self.view.frozen_slots.freeze(now_ms);
+                let live_len = self.sidebar_sessions(now_ms).len();
+                if live_len > 0 && self.view.left_cursor_idx >= live_len {
+                    self.view.left_cursor_idx = live_len - 1;
                 }
             }
             return Vec::new();
         }
         if key_matches(&key, &km.focus_margin_sidebar) {
-            if self.show_right_dock && self.focus == FocusPane::RightDock {
+            if self.view.show_right_dock && self.view.focus == FocusPane::RightDock {
                 self.set_focus(FocusPane::CenterComposer);
             } else {
-                self.show_right_dock = true;
+                self.view.show_right_dock = true;
                 self.set_focus(FocusPane::RightDock);
             }
             return Vec::new();
         }
         if key_matches(&key, &km.toggle_btw) {
-            self.show_right_dock = true;
-            self.right_dock_mode = match self.right_dock_mode {
+            self.view.show_right_dock = true;
+            self.view.right_dock_mode = match self.view.right_dock_mode {
                 RightDockMode::Margin => RightDockMode::Btw,
                 RightDockMode::Btw => RightDockMode::Margin,
             };
             return Vec::new();
         }
         if key_matches(&key, &km.fullscreen_btw) {
-            self.fullscreen_btw = !self.fullscreen_btw;
-            if self.fullscreen_btw {
-                self.right_dock_mode = RightDockMode::Btw;
+            self.view.fullscreen_btw = !self.view.fullscreen_btw;
+            if self.view.fullscreen_btw {
+                self.view.right_dock_mode = RightDockMode::Btw;
             }
             return Vec::new();
         }
@@ -2762,10 +3196,10 @@ impl App {
             return self.toggle_active_lock();
         }
         if key_matches(&key, &km.next_session) || (alt && matches!(key.code, KeyCode::Down)) {
-            return self.cycle_session(1);
+            return self.cycle_session(1, now_ms);
         }
         if key_matches(&key, &km.prev_session) || (alt && matches!(key.code, KeyCode::Up)) {
-            return self.cycle_session(-1);
+            return self.cycle_session(-1, now_ms);
         }
         if key_matches(&key, &km.next_model) {
             return self.cycle_model(1);
@@ -2777,24 +3211,23 @@ impl App {
             return self.cycle_active_effort();
         }
         if key_matches(&key, &km.close_session) {
-            return self
-                .active_session_id
-                .clone()
-                .map(|id| vec![HubCommand::ArchiveSession(id)])
-                .unwrap_or_default();
+            if let Some(active) = self.active_summary().cloned() {
+                return self.explicit_close_targets(vec![active]);
+            }
+            return Vec::new();
         }
-        if key_matches(&key, &km.toast_allow) && !self.pending_dialogs.is_empty() {
+        if key_matches(&key, &km.toast_allow) && !self.replica.pending_dialogs.is_empty() {
             return self.reply_newest_dialog(0);
         }
-        if key_matches(&key, &km.toast_deny) && !self.pending_dialogs.is_empty() {
+        if key_matches(&key, &km.toast_deny) && !self.replica.pending_dialogs.is_empty() {
             return self.reply_newest_dialog(1);
         }
         if key_matches(&key, &km.delete_session) {
-            if !self.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
+            if !self.replica.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
                 return self.reply_newest_dialog(1);
             }
             if let Some(active) = self.active_summary().cloned() {
-                self.open_confirm_delete(active.id, active.title);
+                self.open_confirm_delete(active.id, active.title, active.rev);
             }
             return Vec::new();
         }
@@ -2807,117 +3240,242 @@ impl App {
 
     fn handle_elicitation_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            if let Some(req) = self.pending_elicitations.first() {
-                return vec![HubCommand::ReplyElicitation {
-                    request_id: req.request_id.clone(),
-                    req: ElicitationReplyRequest {
-                        action: ElicitationReplyAction::Decline,
-                        values: BTreeMap::new(),
-                    },
-                }];
-            }
-            self.overlay = ActiveOverlay::None;
+        let AppModal::Elicitation {
+            request_id,
+            field_idx,
+            values,
+            text_editor,
+        } = &mut self.modal
+        else {
             return Vec::new();
-        }
-        let field_count = self
+        };
+        let req_id = request_id.clone();
+        let req_opt = self
+            .replica
             .pending_elicitations
-            .first()
-            .map(|r| r.fields.len())
-            .unwrap_or(0);
-        match key.code {
-            KeyCode::Esc => {
-                if let Some(req) = self.pending_elicitations.first() {
-                    return vec![HubCommand::ReplyElicitation {
-                        request_id: req.request_id.clone(),
-                        req: ElicitationReplyRequest {
-                            action: ElicitationReplyAction::Cancel,
-                            values: BTreeMap::new(),
-                        },
-                    }];
+            .iter()
+            .find(|r| r.request_id == req_id)
+            .cloned();
+        let field_count = req_opt.as_ref().map(|r| r.fields.len()).unwrap_or(0);
+
+        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+            return vec![HubCommand::ReplyElicitation {
+                request_id: req_id,
+                req: ElicitationReplyRequest {
+                    action: ElicitationReplyAction::Decline,
+                    values: BTreeMap::new(),
+                },
+            }];
+        }
+
+        let commit_editor = |fidx: usize,
+                             vals: &mut BTreeMap<String, serde_json::Value>,
+                             ed: &TextEditor| {
+            let Some(ref req) = req_opt else {
+                return;
+            };
+            let Some(field) = req.fields.get(fidx) else {
+                return;
+            };
+            match field.kind {
+                ElicitFieldKind::Text { .. } => {
+                    vals.insert(
+                        field.name.clone(),
+                        serde_json::Value::String(ed.text.clone()),
+                    );
                 }
-                self.overlay = ActiveOverlay::None;
-                Vec::new()
+                ElicitFieldKind::Number => {
+                    let raw = ed.text.trim();
+                    if raw.is_empty() {
+                        vals.remove(&field.name);
+                    } else if let Ok(int_val) = raw.parse::<i64>() {
+                        vals.insert(
+                            field.name.clone(),
+                            serde_json::Value::Number(serde_json::Number::from(int_val)),
+                        );
+                    } else {
+                        let val = raw
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(serde_json::Number::from_f64)
+                            .map(serde_json::Value::Number)
+                            .unwrap_or_else(|| serde_json::Value::String(raw.to_string()));
+                        vals.insert(field.name.clone(), val);
+                    }
+                }
+                ElicitFieldKind::Boolean | ElicitFieldKind::Enum { .. } => {}
             }
+        };
+
+        let load_editor = |fidx: usize,
+                           vals: &BTreeMap<String, serde_json::Value>,
+                           ed: &mut TextEditor| {
+            let Some(ref req) = req_opt else {
+                ed.clear();
+                return;
+            };
+            let Some(field) = req.fields.get(fidx) else {
+                ed.clear();
+                return;
+            };
+            let text = match vals.get(&field.name) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            ed.set_text(text);
+            if matches!(field.kind, ElicitFieldKind::Enum { multi: true, .. }) {
+                ed.cursor = 0;
+            }
+        };
+
+        match key.code {
+            KeyCode::Esc => vec![HubCommand::ReplyElicitation {
+                request_id: req_id,
+                req: ElicitationReplyRequest {
+                    action: ElicitationReplyAction::Cancel,
+                    values: BTreeMap::new(),
+                },
+            }],
             KeyCode::Tab | KeyCode::Down => {
-                self.commit_current_elic_editor();
+                commit_editor(*field_idx, values, text_editor);
                 if field_count > 0 {
-                    self.elic_field_idx = (self.elic_field_idx + 1) % field_count;
-                    self.load_current_elic_editor();
+                    *field_idx = (*field_idx + 1) % field_count;
+                    load_editor(*field_idx, values, text_editor);
                 }
                 Vec::new()
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.commit_current_elic_editor();
+                commit_editor(*field_idx, values, text_editor);
                 if field_count > 0 {
-                    self.elic_field_idx = (self.elic_field_idx + field_count - 1) % field_count;
-                    self.load_current_elic_editor();
+                    *field_idx = (*field_idx + field_count - 1) % field_count;
+                    load_editor(*field_idx, values, text_editor);
                 }
                 Vec::new()
             }
             KeyCode::Enter => {
-                self.commit_current_elic_editor();
-                if let Some(req) = self.pending_elicitations.first() {
-                    return vec![HubCommand::ReplyElicitation {
-                        request_id: req.request_id.clone(),
-                        req: ElicitationReplyRequest {
-                            action: ElicitationReplyAction::Accept,
-                            values: self.elic_values.clone(),
-                        },
-                    }];
-                }
-                self.overlay = ActiveOverlay::None;
-                Vec::new()
+                commit_editor(*field_idx, values, text_editor);
+                vec![HubCommand::ReplyElicitation {
+                    request_id: req_id,
+                    req: ElicitationReplyRequest {
+                        action: ElicitationReplyAction::Accept,
+                        values: values.clone(),
+                    },
+                }]
             }
             KeyCode::Char(' ') => {
-                if let Some(field) = self
-                    .pending_elicitations
-                    .first()
-                    .and_then(|r| r.fields.get(self.elic_field_idx))
-                    .cloned()
-                {
-                    match field.kind {
+                if let Some(field) = req_opt.as_ref().and_then(|r| r.fields.get(*field_idx)) {
+                    match &field.kind {
                         ElicitFieldKind::Boolean => {
-                            let cur = self
-                                .elic_values
+                            let cur = values
                                 .get(&field.name)
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false);
-                            self.elic_values
-                                .insert(field.name, serde_json::Value::Bool(!cur));
+                            values.insert(field.name.clone(), serde_json::Value::Bool(!cur));
                             return Vec::new();
                         }
                         ElicitFieldKind::Enum { options, multi } if !options.is_empty() => {
-                            if !multi {
-                                let cur = self
-                                    .elic_values
+                            if *multi {
+                                let opt_idx = text_editor.cursor % options.len();
+                                let target_opt = &options[opt_idx];
+                                let mut selected: BTreeSet<String> = values
+                                    .get(&field.name)
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !selected.remove(target_opt) {
+                                    selected.insert(target_opt.clone());
+                                }
+                                let ordered: Vec<serde_json::Value> = options
+                                    .iter()
+                                    .filter(|o| selected.contains(o.as_str()))
+                                    .cloned()
+                                    .map(serde_json::Value::String)
+                                    .collect();
+                                values
+                                    .insert(field.name.clone(), serde_json::Value::Array(ordered));
+                            } else {
+                                let cur = values
                                     .get(&field.name)
                                     .and_then(serde_json::Value::as_str)
                                     .unwrap_or("");
                                 let idx = options.iter().position(|o| o == cur).unwrap_or(0);
                                 let next = options[(idx + 1) % options.len()].clone();
-                                self.elic_values
-                                    .insert(field.name, serde_json::Value::String(next));
+                                values.insert(field.name.clone(), serde_json::Value::String(next));
                             }
                             return Vec::new();
                         }
                         _ => {}
                     }
                 }
-                self.elic_text_editor.insert_char(' ');
-                self.commit_current_elic_editor();
+                text_editor.insert_char(' ');
+                commit_editor(*field_idx, values, text_editor);
                 Vec::new()
             }
             _ => {
-                if apply_readline_key(&mut self.elic_text_editor, key, self.kitty_enhanced) {
-                    self.commit_current_elic_editor();
+                if let Some(ElicitFieldKind::Enum { options, multi }) = req_opt
+                    .as_ref()
+                    .and_then(|r| r.fields.get(*field_idx))
+                    .map(|f| &f.kind)
+                    && *multi
+                    && !options.is_empty()
+                {
+                    let field_name = req_opt.as_ref().unwrap().fields[*field_idx].name.clone();
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            let cur = text_editor.cursor % options.len();
+                            text_editor.cursor = (cur + options.len() - 1) % options.len();
+                            return Vec::new();
+                        }
+                        KeyCode::Right | KeyCode::Char('l') => {
+                            let cur = text_editor.cursor % options.len();
+                            text_editor.cursor = (cur + 1) % options.len();
+                            return Vec::new();
+                        }
+                        KeyCode::Char(ch @ '1'..='9') if !ctrl => {
+                            let idx = usize::from((ch as u8) - b'1');
+                            if let Some(target_opt) = options.get(idx) {
+                                text_editor.cursor = idx;
+                                let mut selected: BTreeSet<String> = values
+                                    .get(&field_name)
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !selected.remove(target_opt) {
+                                    selected.insert(target_opt.clone());
+                                }
+                                let ordered: Vec<serde_json::Value> = options
+                                    .iter()
+                                    .filter(|o| selected.contains(o.as_str()))
+                                    .cloned()
+                                    .map(serde_json::Value::String)
+                                    .collect();
+                                values.insert(field_name, serde_json::Value::Array(ordered));
+                            }
+                            return Vec::new();
+                        }
+                        _ => return Vec::new(),
+                    }
+                }
+                if apply_readline_key(text_editor, key, self.view.kitty_enhanced) {
+                    commit_editor(*field_idx, values, text_editor);
                     return Vec::new();
                 }
                 if let KeyCode::Char(ch) = key.code
                     && !ctrl
                 {
-                    self.elic_text_editor.insert_char(ch);
-                    self.commit_current_elic_editor();
+                    text_editor.insert_char(ch);
+                    commit_editor(*field_idx, values, text_editor);
                 }
                 Vec::new()
             }
@@ -2926,26 +3484,31 @@ impl App {
 
     fn handle_topics_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
         let len = self
-            .active_summary()
-            .map(|s| s.margin.topics.len())
+            .replica
+            .active_detail
+            .as_ref()
+            .map(|d| d.full_margin.topics.len())
             .unwrap_or(0);
+        let AppModal::Topics { cursor_idx } = &mut self.modal else {
+            return Vec::new();
+        };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if len > 0 {
-                    self.topics_cursor_idx = (self.topics_cursor_idx + 1).min(len - 1);
+                    *cursor_idx = (*cursor_idx + 1).min(len - 1);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.topics_cursor_idx = self.topics_cursor_idx.saturating_sub(1);
+                *cursor_idx = cursor_idx.saturating_sub(1);
             }
             KeyCode::Char('g') => {
-                self.topics_cursor_idx = 0;
+                *cursor_idx = 0;
             }
             KeyCode::Char('G') => {
-                self.topics_cursor_idx = len.saturating_sub(1);
+                *cursor_idx = len.saturating_sub(1);
             }
             _ => {}
         }
@@ -2953,50 +3516,81 @@ impl App {
     }
 
     fn handle_used_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
-        let items = self.active_used_items();
+        let cat_idx = match self.modal {
+            AppModal::Used { cursor_idx, .. } => cursor_idx,
+            _ => return Vec::new(),
+        };
+        let items = self.active_used_items(cat_idx);
         let len = items.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if len > 0 {
-                    self.used_item_cursor_idx = (self.used_item_cursor_idx + 1).min(len - 1);
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = &mut self.modal
+                    && len > 0
+                {
+                    *item_cursor_idx = (*item_cursor_idx + 1).min(len - 1);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.used_item_cursor_idx = self.used_item_cursor_idx.saturating_sub(1);
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = &mut self.modal
+                {
+                    *item_cursor_idx = item_cursor_idx.saturating_sub(1);
+                }
             }
             KeyCode::Char('g') => {
-                self.used_item_cursor_idx = 0;
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = &mut self.modal
+                {
+                    *item_cursor_idx = 0;
+                }
             }
             KeyCode::Char('G') => {
-                self.used_item_cursor_idx = len.saturating_sub(1);
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = &mut self.modal
+                {
+                    *item_cursor_idx = len.saturating_sub(1);
+                }
             }
             KeyCode::Char('y') => {
-                let idx = self.used_item_cursor_idx.min(len.saturating_sub(1));
-                if let Some((_, raw_path)) = items.get(idx) {
-                    let cwd = self
-                        .active_summary()
-                        .map(|s| s.cwd.as_str())
-                        .unwrap_or(self.default_cwd.as_str());
-                    return vec![HubCommand::CopyOsc52(format_paste_path(raw_path, cwd))];
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = self.modal
+                {
+                    let idx = item_cursor_idx.min(len.saturating_sub(1));
+                    if let Some((_, raw_path)) = items.get(idx) {
+                        let cwd = self
+                            .active_summary()
+                            .map(|s| s.cwd.as_str())
+                            .unwrap_or(self.view.default_cwd.as_str());
+                        return vec![HubCommand::CopyOsc52(format_paste_path(raw_path, cwd))];
+                    }
                 }
             }
             KeyCode::Char('@') | KeyCode::Enter => {
-                let idx = self.used_item_cursor_idx.min(len.saturating_sub(1));
-                if let Some((_, raw_path)) = items.get(idx) {
-                    let cwd = self
-                        .active_summary()
-                        .map(|s| s.cwd.as_str())
-                        .unwrap_or(self.default_cwd.as_str());
-                    let rel = format_paste_path(raw_path, cwd);
-                    self.sync_editor_from_composer();
-                    self.editor.push_undo();
-                    self.editor.insert_str(&format!("@{rel} "));
-                    self.sync_composer_from_editor();
+                if let AppModal::Used {
+                    item_cursor_idx, ..
+                } = self.modal
+                {
+                    let idx = item_cursor_idx.min(len.saturating_sub(1));
+                    if let Some((_, raw_path)) = items.get(idx) {
+                        let cwd = self
+                            .active_summary()
+                            .map(|s| s.cwd.as_str())
+                            .unwrap_or(self.view.default_cwd.as_str());
+                        let rel = format_paste_path(raw_path, cwd);
+                        self.view.composer_editor.push_undo();
+                        self.view.composer_editor.insert_str(&format!("@{rel} "));
+                    }
                 }
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 self.set_focus(FocusPane::CenterComposer);
             }
             _ => {}
@@ -3007,34 +3601,32 @@ impl App {
     fn handle_confirm_delete_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                self.overlay = ActiveOverlay::None;
-                let mut targets = std::mem::take(&mut self.confirm_delete_targets);
-                if targets.is_empty()
-                    && let Some(single) = self.confirm_delete_target.take()
-                {
-                    targets.push(single);
-                } else {
-                    self.confirm_delete_target = None;
-                }
-                let active = self.active_session_id.clone();
+                let targets = match std::mem::replace(&mut self.modal, AppModal::None) {
+                    AppModal::ConfirmDelete { targets } => targets,
+                    _ => Vec::new(),
+                };
+                let viewed = self.view.viewed_session_id.clone();
                 let mut rest = Vec::new();
-                let mut last_active = Vec::new();
-                for (sid, _) in targets {
-                    if self.sessions.iter().any(|s| s.id == sid) {
-                        if active.as_deref() == Some(sid.as_str()) {
-                            last_active.push(HubCommand::DeleteSession(sid));
+                let mut last_viewed = Vec::new();
+                for (sid, _, rev) in targets {
+                    if self.replica.sessions.contains_key(&sid) {
+                        let cmd = HubCommand::DeleteSessionCas {
+                            session_id: sid.clone(),
+                            expected_rev: Some(rev),
+                            only_if_empty: false,
+                        };
+                        if viewed.as_ref() == Some(&sid) {
+                            last_viewed.push(cmd);
                         } else {
-                            rest.push(HubCommand::DeleteSession(sid));
+                            rest.push(cmd);
                         }
                     }
                 }
-                rest.extend(last_active);
+                rest.extend(last_viewed);
                 rest
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.confirm_delete_targets.clear();
-                self.confirm_delete_target = None;
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             _ => Vec::new(),
@@ -3045,27 +3637,28 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                self.rename_target_id = None;
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             KeyCode::Enter => {
-                let title = self.rename_editor.text.trim().to_string();
-                let target = self.rename_target_id.take();
-                self.overlay = ActiveOverlay::None;
-                if let Some(session_id) = target
-                    && !title.is_empty()
-                {
+                let AppModal::Rename { session_id, editor } =
+                    std::mem::replace(&mut self.modal, AppModal::None)
+                else {
+                    return Vec::new();
+                };
+                let title = editor.text.trim().to_string();
+                if !title.is_empty() {
                     return vec![HubCommand::RenameSession { session_id, title }];
                 }
                 Vec::new()
             }
             _ => {
-                if !apply_readline_key(&mut self.rename_editor, key, self.kitty_enhanced)
+                if let AppModal::Rename { editor, .. } = &mut self.modal
+                    && !apply_readline_key(editor, key, self.view.kitty_enhanced)
                     && let KeyCode::Char(ch) = key.code
                     && !ctrl
                 {
-                    self.rename_editor.insert_char(ch);
+                    editor.insert_char(ch);
                 }
                 Vec::new()
             }
@@ -3073,18 +3666,21 @@ impl App {
     }
 
     fn handle_attachment_preview_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
-        let len = self.queued_attachments.len();
+        let len = self.view.queued_attachments.len();
+        let AppModal::AttachmentPreview { idx } = &mut self.modal else {
+            return Vec::new();
+        };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
             }
             KeyCode::Char('j') | KeyCode::Down | KeyCode::Right => {
                 if len > 0 {
-                    self.preview_attachment_idx = (self.preview_attachment_idx + 1).min(len - 1);
+                    *idx = (*idx + 1).min(len - 1);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up | KeyCode::Left => {
-                self.preview_attachment_idx = self.preview_attachment_idx.saturating_sub(1);
+                *idx = idx.saturating_sub(1);
             }
             _ => {}
         }
@@ -3092,31 +3688,38 @@ impl App {
     }
 
     fn handle_saved_sessions_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
-        let len = self.saved_acp_sessions.len();
+        let AppModal::SavedAcpSessions {
+            entries,
+            cursor_idx,
+        } = &mut self.modal
+        else {
+            return Vec::new();
+        };
+        let len = entries.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if len > 0 {
-                    self.saved_sessions_cursor_idx =
-                        (self.saved_sessions_cursor_idx + 1).min(len - 1);
+                    *cursor_idx = (*cursor_idx + 1).min(len - 1);
                 }
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.saved_sessions_cursor_idx = self.saved_sessions_cursor_idx.saturating_sub(1);
+                *cursor_idx = cursor_idx.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::Enter => {
-                let idx = self.saved_sessions_cursor_idx.min(len.saturating_sub(1));
-                self.overlay = ActiveOverlay::None;
-                if let Some(entry) = self.saved_acp_sessions.get(idx) {
+                let idx = (*cursor_idx).min(len.saturating_sub(1));
+                let entry_opt = entries.get(idx).cloned();
+                self.modal = AppModal::None;
+                if let Some(entry) = entry_opt {
                     return vec![HubCommand::AgyCommand(
                         AgyCommandRequest::LoadSavedSession {
-                            acp_session_id: entry.acp_session_id.clone(),
-                            cwd: entry.cwd.clone(),
+                            acp_session_id: entry.acp_session_id,
+                            cwd: entry.cwd,
                         },
                     )];
                 }
@@ -3128,98 +3731,200 @@ impl App {
 
     fn handle_home_dir_guard_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let AppModal::HomeDirGuard { selected_idx } = &mut self.modal else {
+            return Vec::new();
+        };
         match key.code {
             KeyCode::Esc => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             KeyCode::Char('j' | 'J') if ctrl => {
-                self.home_guard_selected_idx = (self.home_guard_selected_idx + 1).min(2);
+                *selected_idx = (*selected_idx + 1).min(2);
                 Vec::new()
             }
             KeyCode::Char('k' | 'K') if ctrl => {
-                self.home_guard_selected_idx = self.home_guard_selected_idx.saturating_sub(1);
+                *selected_idx = selected_idx.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.home_guard_selected_idx = (self.home_guard_selected_idx + 1).min(2);
+                *selected_idx = (*selected_idx + 1).min(2);
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.home_guard_selected_idx = self.home_guard_selected_idx.saturating_sub(1);
+                *selected_idx = selected_idx.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::Char('1') => {
-                self.home_guard_selected_idx = 0;
+                *selected_idx = 0;
                 self.confirm_home_dir_guard_choice(0, now_ms)
             }
             KeyCode::Char('2') => {
-                self.home_guard_selected_idx = 1;
+                *selected_idx = 1;
                 self.confirm_home_dir_guard_choice(1, now_ms)
             }
             KeyCode::Char('3') => {
-                self.home_guard_selected_idx = 2;
+                *selected_idx = 2;
                 self.confirm_home_dir_guard_choice(2, now_ms)
             }
-            KeyCode::Enter => self.confirm_home_dir_guard_choice(self.home_guard_selected_idx, now_ms),
+            KeyCode::Enter => {
+                let c = *selected_idx;
+                self.confirm_home_dir_guard_choice(c, now_ms)
+            }
             _ => Vec::new(),
         }
     }
 
     fn confirm_home_dir_guard_choice(&mut self, choice: usize, now_ms: u64) -> Vec<HubCommand> {
         match choice {
-            0 => {
-                self.open_folder_picker(true, false, now_ms);
-                Vec::new()
-            }
+            0 => self.open_folder_picker(true, false, now_ms),
             1 => {
                 self.open_switcher("", now_ms);
                 Vec::new()
             }
             _ => {
-                if let Some(sid) = self.active_session_id.clone() {
-                    self.home_guard_approved_sessions.insert(sid);
+                if let Some(sid) = self.view.viewed_session_id.clone() {
+                    self.view.home_guard_approved_sessions.insert(sid);
                 }
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 self.submit_composer(PromptDelivery::ImmediateOrQueue, now_ms)
             }
         }
     }
 
-    fn handle_leader_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    fn handle_triage_editor_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let AppModal::TriageEditor(ref mut te) = self.modal else {
+            return Vec::new();
+        };
         match key.code {
-            KeyCode::Char('?') => {
-                self.leader_pinned = !self.leader_pinned;
-                self.overlay = ActiveOverlay::None;
-                return Vec::new();
+            KeyCode::Esc => {
+                self.last_triage_editor_focus = None;
+                self.modal = AppModal::None;
+                Vec::new()
             }
             KeyCode::Tab => {
-                self.leader_group_filter = match self.leader_group_filter {
-                    None => Some(1),
-                    Some(1) => Some(2),
-                    Some(2) => Some(3),
-                    _ => None,
+                te.active_field = match te.active_field {
+                    TriageEditorField::Parked => TriageEditorField::Cluster,
+                    TriageEditorField::Cluster => TriageEditorField::WaitingOn,
+                    TriageEditorField::WaitingOn => TriageEditorField::Parked,
                 };
-                return Vec::new();
+                Vec::new()
             }
             KeyCode::BackTab => {
-                self.leader_group_filter = match self.leader_group_filter {
-                    None => Some(3),
-                    Some(3) => Some(2),
-                    Some(2) => Some(1),
-                    _ => None,
+                te.active_field = match te.active_field {
+                    TriageEditorField::Parked => TriageEditorField::WaitingOn,
+                    TriageEditorField::Cluster => TriageEditorField::Parked,
+                    TriageEditorField::WaitingOn => TriageEditorField::Cluster,
                 };
-                return Vec::new();
+                Vec::new()
             }
-            KeyCode::Char('0') => {
-                self.leader_group_filter = None;
-                return Vec::new();
+            KeyCode::Enter => {
+                let trimmed_cluster = te.cluster_editor.text.trim().to_string();
+                let cluster_opt = if trimmed_cluster.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed_cluster))
+                };
+                let focus = (te.session_id.clone(), te.active_field, te.waiting_cursor_idx);
+                let cmd = HubCommand::PatchTriage {
+                    session_id: te.session_id.clone(),
+                    req: PatchTriageRequest {
+                        expected_triage_rev: te.expected_triage_rev,
+                        parked: Some(te.parked),
+                        cluster: cluster_opt,
+                        waiting_on: Some(te.waiting_on.clone()),
+                    },
+                };
+                self.last_triage_editor_focus = Some(focus);
+                self.modal = AppModal::None;
+                vec![cmd]
             }
-            _ => {}
+            _ => match te.active_field {
+                TriageEditorField::Parked => {
+                    if matches!(key.code, KeyCode::Char(' ') | KeyCode::Char('p')) {
+                        te.parked = !te.parked;
+                        te.error_notice = None;
+                    }
+                    Vec::new()
+                }
+                TriageEditorField::Cluster => {
+                    let prev = te.cluster_editor.text.clone();
+                    if !apply_readline_key(&mut te.cluster_editor, key, self.view.kitty_enhanced)
+                        && let KeyCode::Char(ch) = key.code
+                        && !ctrl
+                    {
+                        te.cluster_editor.insert_char(ch);
+                    }
+                    if te.cluster_editor.text != prev {
+                        te.error_notice = None;
+                    }
+                    Vec::new()
+                }
+                TriageEditorField::WaitingOn => {
+                    let len = te.candidate_sessions.len();
+                    match key.code {
+                        KeyCode::Char('j') | KeyCode::Down if len > 0 => {
+                            te.waiting_cursor_idx = (te.waiting_cursor_idx + 1).min(len - 1);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            te.waiting_cursor_idx = te.waiting_cursor_idx.saturating_sub(1);
+                        }
+                        KeyCode::Char(' ') => {
+                            if let Some((cid, _)) = te.candidate_sessions.get(te.waiting_cursor_idx) {
+                                if te.waiting_on.contains(cid) {
+                                    te.waiting_on.remove(cid);
+                                } else {
+                                    te.waiting_on.insert(cid.clone());
+                                }
+                                te.error_notice = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    fn handle_leader_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+        self.view.frozen_slots.freeze(now_ms);
+        if let AppModal::Leader { group_filter } = &mut self.modal {
+            match key.code {
+                KeyCode::Char('?') => {
+                    self.view.leader_pinned = !self.view.leader_pinned;
+                    self.modal = AppModal::None;
+                    return Vec::new();
+                }
+                KeyCode::Tab => {
+                    *group_filter = match *group_filter {
+                        None => Some(1),
+                        Some(1) => Some(2),
+                        Some(2) => Some(3),
+                        _ => None,
+                    };
+                    return Vec::new();
+                }
+                KeyCode::BackTab => {
+                    *group_filter = match *group_filter {
+                        None => Some(3),
+                        Some(3) => Some(2),
+                        Some(2) => Some(1),
+                        _ => None,
+                    };
+                    return Vec::new();
+                }
+                KeyCode::Char('0') => {
+                    *group_filter = None;
+                    return Vec::new();
+                }
+                _ => {}
+            }
         }
 
         let is_gw = self.is_active_session_gw();
-        self.overlay = ActiveOverlay::None;
+        self.modal = AppModal::None;
         match key.code {
             KeyCode::Char('1') => self.dispatch_slash_command(
                 SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Auto)),
@@ -3241,14 +3946,21 @@ impl App {
                 let cwd = self
                     .active_summary()
                     .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 self.create_new_session_in_cwd(cwd, None)
             }
             KeyCode::Char('r') if is_gw => {
                 self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms)
             }
-            KeyCode::Char('t') if is_gw => {
-                self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Status), now_ms)
+            KeyCode::Char('t') => {
+                if is_gw {
+                    self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Status), now_ms)
+                } else {
+                    if let Some(sid) = self.view.viewed_session_id.clone() {
+                        self.open_triage_editor(sid);
+                    }
+                    Vec::new()
+                }
             }
             KeyCode::Char('e') if is_gw => {
                 self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Save), now_ms)
@@ -3265,15 +3977,14 @@ impl App {
                 if is_gw {
                     self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::OpenActive), now_ms)
                 } else {
-                    self.open_folder_picker(true, false, now_ms);
-                    Vec::new()
+                    self.open_folder_picker(true, false, now_ms)
                 }
             }
             KeyCode::Char('g') => {
                 if is_gw {
                     self.dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Config), now_ms)
                 } else {
-                    self.overlay = ActiveOverlay::KeymapHelp;
+                    self.modal = AppModal::KeymapHelp;
                     Vec::new()
                 }
             }
@@ -3282,14 +3993,13 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('i') => {
-                self.inbox_selected_idx = 0;
-                self.overlay = ActiveOverlay::ToastInbox;
+                self.modal = AppModal::ToastInbox { selected_idx: 0 };
                 Vec::new()
             }
-            KeyCode::Char('j') => self.cycle_session(1),
-            KeyCode::Char('k') => self.cycle_session(-1),
+            KeyCode::Char('j') => self.cycle_session(1, now_ms),
+            KeyCode::Char('k') => self.cycle_session(-1, now_ms),
             KeyCode::Char('K') => {
-                self.overlay = ActiveOverlay::KeymapHelp;
+                self.modal = AppModal::KeymapHelp;
                 Vec::new()
             }
             KeyCode::Char('L') => self.toggle_active_lock(),
@@ -3297,75 +4007,76 @@ impl App {
             KeyCode::Char('[') => self.cycle_model(-1),
             KeyCode::Char('m') => self.cycle_active_effort(),
             KeyCode::Char(',') => {
-                self.show_left_sidebar = !self.show_left_sidebar;
-                if !self.show_left_sidebar && self.focus == FocusPane::LeftSessions {
+                self.view.show_left_sidebar = !self.view.show_left_sidebar;
+                if !self.view.show_left_sidebar && self.view.focus == FocusPane::LeftSessions {
                     self.set_focus(FocusPane::CenterComposer);
-                    self.visual_select.clear();
+                    self.view.visual_select.clear();
                 }
                 Vec::new()
             }
             KeyCode::Char('.') => {
-                self.show_right_dock = !self.show_right_dock;
-                if !self.show_right_dock
-                    && (self.focus == FocusPane::RightDock || self.fullscreen_btw)
+                self.view.show_right_dock = !self.view.show_right_dock;
+                if !self.view.show_right_dock
+                    && (self.view.focus == FocusPane::RightDock || self.view.fullscreen_btw)
                 {
                     self.set_focus(FocusPane::CenterComposer);
-                    self.fullscreen_btw = false;
+                    self.view.fullscreen_btw = false;
                 }
                 Vec::new()
             }
             KeyCode::Char('h') => {
-                self.show_left_sidebar = true;
+                self.view.show_left_sidebar = true;
                 self.set_focus(FocusPane::LeftSessions);
                 Vec::new()
             }
             KeyCode::Char('l') => {
-                self.show_right_dock = true;
+                self.view.show_right_dock = true;
                 self.set_focus(FocusPane::RightDock);
                 Vec::new()
             }
             KeyCode::Char('b') => {
-                self.show_right_dock = true;
-                self.right_dock_mode = match self.right_dock_mode {
+                self.view.show_right_dock = true;
+                self.view.right_dock_mode = match self.view.right_dock_mode {
                     RightDockMode::Margin => RightDockMode::Btw,
                     RightDockMode::Btw => RightDockMode::Margin,
                 };
                 Vec::new()
             }
             KeyCode::Char('f') => {
-                self.fullscreen_btw = !self.fullscreen_btw;
-                if self.fullscreen_btw {
-                    self.right_dock_mode = RightDockMode::Btw;
+                self.view.fullscreen_btw = !self.view.fullscreen_btw;
+                if self.view.fullscreen_btw {
+                    self.view.right_dock_mode = RightDockMode::Btw;
                 }
                 Vec::new()
             }
-            KeyCode::Char('x') => self
-                .active_session_id
-                .clone()
-                .map(|id| vec![HubCommand::ArchiveSession(id)])
-                .unwrap_or_default(),
+            KeyCode::Char('x') => {
+                if let Some(active) = self.active_summary().cloned() {
+                    self.explicit_close_targets(vec![active])
+                } else {
+                    Vec::new()
+                }
+            }
             KeyCode::Char('y') => {
                 self.dispatch_slash_command(SlashCommand::Clip(ClipTarget::LastReply), now_ms)
             }
             KeyCode::Char('v') => self.dispatch_slash_command(SlashCommand::View(None), now_ms),
             KeyCode::Char('a') => {
-                if !self.pending_dialogs.is_empty() {
+                if !self.replica.pending_dialogs.is_empty() {
                     self.reply_newest_dialog(0)
                 } else {
                     self.set_focus(FocusPane::CenterComposer);
-                    self.editor.set_text("/attach ".to_string());
-                    self.editor.cursor = self.editor.text.len();
-                    self.editor.enter_insert_mode();
-                    self.sync_composer_from_editor();
+                    self.view.composer_editor.set_text("/attach ".to_string());
+                    self.view.composer_editor.cursor = self.view.composer_editor.text.len();
+                    self.view.composer_editor.enter_insert_mode();
                     Vec::new()
                 }
             }
             KeyCode::Char('d') => {
-                if !self.pending_dialogs.is_empty() {
+                if !self.replica.pending_dialogs.is_empty() {
                     return self.reply_newest_dialog(1);
                 }
                 if let Some(active) = self.active_summary().cloned() {
-                    self.open_confirm_delete(active.id, active.title);
+                    self.open_confirm_delete(active.id, active.title, active.rev);
                 }
                 Vec::new()
             }
@@ -3378,29 +4089,38 @@ impl App {
         }
     }
 
-    fn selected_switcher_session(&self, items: &[DisplaySwitcherItem]) -> Option<(String, String)> {
+    fn selected_switcher_session(
+        &self,
+        items: &[DisplaySwitcherItem],
+    ) -> Option<(SessionId, String, u64)> {
         let idx = self
+            .view
             .switcher
             .selected_idx
             .min(items.len().saturating_sub(1));
         match items.get(idx)? {
             DisplaySwitcherItem::Session { row, summary } if !row.tombstoned => {
-                let title = summary
+                let sid = SessionId::from(row.session_id.as_str());
+                let (title, rev) = summary
                     .as_ref()
-                    .map(|s| s.title.clone())
+                    .map(|s| (s.title.clone(), s.rev))
                     .unwrap_or_default();
-                Some((row.session_id.clone(), title))
+                Some((sid, title, rev))
             }
             _ => None,
         }
     }
 
-    fn selected_switcher_targets(&mut self, items: &[DisplaySwitcherItem]) -> Vec<(String, String)> {
+    fn selected_switcher_targets(
+        &mut self,
+        items: &[DisplaySwitcherItem],
+    ) -> Vec<(SessionId, String, u64)> {
         let idx = self
+            .view
             .switcher
             .selected_idx
             .min(items.len().saturating_sub(1));
-        if self.visual_select.is_active() {
+        if self.view.visual_select.is_active() {
             let keys: Vec<String> = items
                 .iter()
                 .map(|it| match it {
@@ -3410,17 +4130,18 @@ impl App {
                     _ => String::new(),
                 })
                 .collect();
-            let indices = self.visual_select.resolve_indices(&keys, idx);
+            let indices = self.view.visual_select.resolve_indices(&keys, idx);
             let mut out = Vec::new();
             for i in indices {
                 if let Some(DisplaySwitcherItem::Session { row, summary }) = items.get(i)
                     && !row.tombstoned
                 {
-                    let title = summary
+                    let sid = SessionId::from(row.session_id.as_str());
+                    let (title, rev) = summary
                         .as_ref()
-                        .map(|s| s.title.clone())
+                        .map(|s| (s.title.clone(), s.rev))
                         .unwrap_or_default();
-                    out.push((row.session_id.clone(), title));
+                    out.push((sid, title, rev));
                 }
             }
             if !out.is_empty() {
@@ -3430,58 +4151,36 @@ impl App {
         self.selected_switcher_session(items).into_iter().collect()
     }
 
-    fn refilter_folder_picker(&mut self) {
-        let cur_cwd = self
-            .active_summary()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.default_cwd.clone());
-        let home = self.home_dir.clone();
-        if let Some(ref mut fp) = self.folder_picker {
-            fp.filtered = filter_and_augment_folders(&fp.candidates, &fp.query, &cur_cwd, home.as_deref());
-            if fp.filtered.is_empty() {
-                fp.selected_idx = 0;
-            } else if fp.selected_idx >= fp.filtered.len() {
-                fp.selected_idx = fp.filtered.len() - 1;
-            }
-        }
-    }
-
-    fn exit_folder_picker(&mut self, now_ms: u64) {
-        let (return_to_web, started_in_folder) = self
-            .folder_picker
-            .as_ref()
-            .map(|fp| (fp.return_to_web_chat, fp.started_in_folder_mode))
-            .unwrap_or((false, true));
-        self.folder_picker = None;
-        self.switcher_notice = None;
-        self.switcher_search_mode = false;
-        if return_to_web {
-            self.switcher.set_query("@".to_string(), &self.sessions, now_ms);
-        } else if started_in_folder {
-            self.overlay = ActiveOverlay::None;
-        }
+    fn close_selected_switcher_sessions(&mut self) -> Vec<HubCommand> {
+        let items = self.build_switcher_items();
+        let targets = self.selected_switcher_targets(&items);
+        self.view.visual_select.clear();
+        let summaries: Vec<SessionSummaryLite> = targets
+            .into_iter()
+            .filter_map(|(sid, _, _)| self.replica.sessions.get(&sid).cloned())
+            .collect();
+        self.explicit_close_targets(summaries)
     }
 
     fn confirm_selected_folder_picker(&mut self, now_ms: u64) -> Vec<HubCommand> {
         let cur_cwd = self
             .active_summary()
             .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.default_cwd.clone());
-        let Some((query, sel_cand, return_to_web)) = self.folder_picker.as_ref().map(|fp| {
-            (
-                fp.query.clone(),
-                fp.filtered.get(fp.selected_idx).cloned(),
-                fp.return_to_web_chat,
-            )
-        }) else {
+            .unwrap_or_else(|| self.view.default_cwd.clone());
+        let AppModal::FolderPicker(ref fp) = self.modal else {
             return Vec::new();
         };
+        let query = fp.query.clone();
+        let sel_cand = fp.filtered.get(fp.selected_idx).cloned();
+        let return_to_web = fp.return_to_web_chat;
+
         let parsed = parse_folder_input(&query);
         let raw_trimmed = parsed.path_query.trim();
         let exact_typed = if raw_trimmed.is_empty() {
             None
         } else {
-            let exp = expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref());
+            let exp =
+                expand_folder_query_path(raw_trimmed, &cur_cwd, self.view.home_dir.as_deref());
             exp.is_dir().then(|| exp.display().to_string())
         };
         let resolved_cwd = sel_cand
@@ -3491,7 +4190,7 @@ impl App {
                 if raw_trimmed.is_empty() {
                     String::new()
                 } else {
-                    expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref())
+                    expand_folder_query_path(raw_trimmed, &cur_cwd, self.view.home_dir.as_deref())
                         .display()
                         .to_string()
                 }
@@ -3503,17 +4202,19 @@ impl App {
             } else {
                 raw_trimmed
             };
-            self.switcher_notice = Some(format!("Folder not found: {shown}"));
+            self.view.status_banner = Some(format!("Folder not found: {shown}"));
             return Vec::new();
         }
 
-        self.folder_picker = None;
-        self.switcher_notice = None;
-        self.switcher_search_mode = false;
         if return_to_web {
-            self.web_chat_target_cwd = Some(resolved_cwd);
-            self.switcher
-                .set_query("@".to_string(), &self.sessions, now_ms);
+            self.open_switcher("@", now_ms);
+            if let AppModal::SessionSwitcher {
+                ref mut web_chat_target_cwd,
+                ..
+            } = self.modal
+            {
+                *web_chat_target_cwd = Some(resolved_cwd);
+            }
             return Vec::new();
         }
 
@@ -3524,326 +4225,211 @@ impl App {
     fn handle_folder_picker_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let flen = self.folder_picker.as_ref().map(|fp| fp.filtered.len()).unwrap_or(0);
+        let cur_cwd = self
+            .active_summary()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.view.default_cwd.clone());
+        let AppModal::FolderPicker(ref mut fp) = self.modal else {
+            return Vec::new();
+        };
+        let flen = fp.filtered.len();
 
         match key.code {
             KeyCode::Up => {
-                if let Some(ref mut fp) = self.folder_picker {
-                    fp.selected_idx = fp.selected_idx.saturating_sub(1);
-                }
-                return Vec::new();
+                fp.selected_idx = fp.selected_idx.saturating_sub(1);
+                Vec::new()
             }
-            KeyCode::Down => {
-                if let Some(ref mut fp) = self.folder_picker
-                    && flen > 0
-                {
-                    fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
-                }
-                return Vec::new();
+            KeyCode::Down if flen > 0 => {
+                fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
+                Vec::new()
             }
             KeyCode::Char('k' | 'K') if ctrl => {
-                if let Some(ref mut fp) = self.folder_picker {
-                    fp.selected_idx = fp.selected_idx.saturating_sub(1);
-                }
-                return Vec::new();
+                fp.selected_idx = fp.selected_idx.saturating_sub(1);
+                Vec::new()
             }
-            KeyCode::Char('j' | 'J') if ctrl => {
-                if let Some(ref mut fp) = self.folder_picker
-                    && flen > 0
-                {
-                    fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
-                }
-                return Vec::new();
+            KeyCode::Char('j' | 'J') if ctrl && flen > 0 => {
+                fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
+                Vec::new()
             }
             KeyCode::PageUp => {
-                if let Some(ref mut fp) = self.folder_picker {
-                    fp.selected_idx = fp.selected_idx.saturating_sub(6);
-                }
-                return Vec::new();
+                fp.selected_idx = fp.selected_idx.saturating_sub(6);
+                Vec::new()
             }
-            KeyCode::PageDown => {
-                if let Some(ref mut fp) = self.folder_picker
-                    && flen > 0
-                {
-                    fp.selected_idx = (fp.selected_idx + 6).min(flen - 1);
-                }
-                return Vec::new();
+            KeyCode::PageDown if flen > 0 => {
+                fp.selected_idx = (fp.selected_idx + 6).min(flen - 1);
+                Vec::new()
             }
             KeyCode::Tab => {
-                let drill = self
-                    .folder_picker
-                    .as_ref()
-                    .and_then(|fp| fp.filtered.get(fp.selected_idx))
-                    .map(|c| format!("{}/", c.display_path.trim_end_matches('/')));
-                if let Some(q) = drill {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.query = q;
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_search_mode = true;
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
+                if let Some(c) = fp.filtered.get(fp.selected_idx) {
+                    let q = format!("{}/", c.display_path.trim_end_matches('/'));
+                    fp.query = q.clone();
+                    fp.selected_idx = 0;
+                    fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
+                    return vec![HubCommand::FetchFolders {
+                        query: Some(q),
+                        cwd: Some(cur_cwd),
+                    }];
                 }
-                return Vec::new();
+                Vec::new()
             }
-            _ => {}
-        }
-
-        if self.switcher_search_mode {
-            match key.code {
-                KeyCode::Esc => {
-                    self.switcher_search_mode = false;
-                    let had_query = self
-                        .folder_picker
-                        .as_ref()
-                        .is_some_and(|fp| !fp.query.is_empty());
-                    if had_query {
-                        if let Some(ref mut fp) = self.folder_picker {
-                            fp.query.clear();
-                            fp.selected_idx = 0;
-                        }
-                        self.refilter_folder_picker();
-                    }
-                    self.switcher_notice = None;
-                    Vec::new()
+            KeyCode::Enter => self.confirm_selected_folder_picker(now_ms),
+            KeyCode::Esc => {
+                if !fp.query.is_empty() {
+                    fp.query.clear();
+                    fp.selected_idx = 0;
+                    fp.filtered = fp.candidates.clone();
+                    return Vec::new();
                 }
-                KeyCode::Enter => {
-                    let cur_cwd = self
-                        .active_summary()
-                        .map(|s| s.cwd.clone())
-                        .unwrap_or_else(|| self.default_cwd.clone());
-                    let q = self
-                        .folder_picker
-                        .as_ref()
-                        .map(|fp| fp.query.clone())
-                        .unwrap_or_default();
-                    let parsed = parse_folder_input(&q);
-                    let raw_trimmed = parsed.path_query.trim();
-                    let exact = !raw_trimmed.is_empty()
-                        && expand_folder_query_path(raw_trimmed, &cur_cwd, self.home_dir.as_deref())
-                            .is_dir();
-                    if flen == 1 || exact {
-                        self.confirm_selected_folder_picker(now_ms)
-                    } else {
-                        self.switcher_search_mode = false;
-                        Vec::new()
-                    }
+                let return_to_web = fp.return_to_web_chat;
+                if return_to_web {
+                    self.open_switcher("@", now_ms);
+                } else {
+                    self.modal = AppModal::None;
                 }
-                KeyCode::Char('u' | 'U') if ctrl => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.query.clear();
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
-                    Vec::new()
-                }
-                KeyCode::Char('w' | 'W') if ctrl => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        let mut ed = TextEditor::with_text(fp.query.clone());
-                        ed.delete_word_back();
-                        fp.query = ed.text;
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
-                    Vec::new()
-                }
-                KeyCode::Char('h' | 'H') if ctrl => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        if self.kitty_enhanced {
-                            let mut ed = TextEditor::with_text(fp.query.clone());
-                            ed.delete_word_back();
-                            fp.query = ed.text;
-                        } else {
-                            fp.query.pop();
-                        }
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
-                    Vec::new()
-                }
-                KeyCode::Backspace => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        if ctrl || alt {
-                            let mut ed = TextEditor::with_text(fp.query.clone());
-                            ed.delete_word_back();
-                            fp.query = ed.text;
-                        } else {
-                            fp.query.pop();
-                        }
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
-                    Vec::new()
-                }
-                KeyCode::Char(ch) if !ctrl && !alt => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.query.push(ch);
-                        fp.selected_idx = 0;
-                    }
-                    self.switcher_notice = None;
-                    self.refilter_folder_picker();
-                    Vec::new()
-                }
-                _ => Vec::new(),
+                Vec::new()
             }
-        } else {
-            match key.code {
-                KeyCode::Char('/') => {
-                    self.switcher_search_mode = true;
-                    self.switcher_notice = None;
-                    Vec::new()
-                }
-                KeyCode::Char('j') => {
-                    if let Some(ref mut fp) = self.folder_picker
-                        && flen > 0
-                    {
-                        fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char('k') => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.selected_idx = fp.selected_idx.saturating_sub(1);
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char('g') => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.selected_idx = 0;
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char('G') => {
-                    if let Some(ref mut fp) = self.folder_picker {
-                        fp.selected_idx = flen.saturating_sub(1);
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char('o' | 'O') => {
-                    self.exit_folder_picker(now_ms);
-                    Vec::new()
-                }
-                KeyCode::Char('q') => {
-                    self.folder_picker = None;
-                    self.switcher_notice = None;
-                    self.overlay = ActiveOverlay::None;
-                    Vec::new()
-                }
-                KeyCode::Esc => {
-                    let had_query = self
-                        .folder_picker
-                        .as_ref()
-                        .is_some_and(|fp| !fp.query.is_empty());
-                    if had_query {
-                        if let Some(ref mut fp) = self.folder_picker {
-                            fp.query.clear();
-                            fp.selected_idx = 0;
-                        }
-                        self.switcher_notice = None;
-                        self.refilter_folder_picker();
-                    } else {
-                        self.exit_folder_picker(now_ms);
-                    }
-                    Vec::new()
-                }
-                KeyCode::Enter => self.confirm_selected_folder_picker(now_ms),
-                _ => Vec::new(),
+            KeyCode::Char('u' | 'U') if ctrl => {
+                fp.query.clear();
+                fp.selected_idx = 0;
+                fp.filtered = fp.candidates.clone();
+                Vec::new()
             }
+            KeyCode::Char('w' | 'W') if ctrl => {
+                let mut ed = TextEditor::with_text(fp.query.clone());
+                ed.delete_word_back();
+                fp.query = ed.text;
+                fp.selected_idx = 0;
+                fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
+                vec![HubCommand::FetchFolders {
+                    query: (!fp.query.is_empty()).then(|| fp.query.clone()),
+                    cwd: Some(cur_cwd),
+                }]
+            }
+            KeyCode::Backspace => {
+                if ctrl || alt {
+                    let mut ed = TextEditor::with_text(fp.query.clone());
+                    ed.delete_word_back();
+                    fp.query = ed.text;
+                } else {
+                    fp.query.pop();
+                }
+                fp.selected_idx = 0;
+                fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
+                vec![HubCommand::FetchFolders {
+                    query: (!fp.query.is_empty()).then(|| fp.query.clone()),
+                    cwd: Some(cur_cwd),
+                }]
+            }
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                fp.query.push(ch);
+                fp.selected_idx = 0;
+                fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
+                vec![HubCommand::FetchFolders {
+                    query: Some(fp.query.clone()),
+                    cwd: Some(cur_cwd),
+                }]
+            }
+            _ => Vec::new(),
         }
     }
 
     fn handle_switcher_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
-        if self.folder_picker.is_some() {
-            return self.handle_folder_picker_key(key, now_ms);
-        }
-
+        self.view.frozen_slots.freeze(now_ms);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let items = self.build_switcher_items();
         let item_len = items.len();
+        let all_sessions = self.replica.all_sessions_sorted();
+        let search_mode = matches!(
+            self.modal,
+            AppModal::SessionSwitcher {
+                search_mode: true,
+                ..
+            }
+        );
 
         if matches!(key.code, KeyCode::Tab) {
-            self.jump_switcher_display_section(1, now_ms);
+            self.view.switcher.jump_repo_section(1, &all_sessions, now_ms);
             return Vec::new();
         }
         if matches!(key.code, KeyCode::BackTab) {
-            self.jump_switcher_display_section(-1, now_ms);
+            self.view
+                .switcher
+                .jump_repo_section(-1, &all_sessions, now_ms);
             return Vec::new();
         }
 
         if ctrl {
             match key.code {
                 KeyCode::Char('j' | 'J') => {
-                    self.switcher.touch_interaction(now_ms);
+                    self.view.switcher.touch_interaction(now_ms);
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 1).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 1).min(item_len - 1);
                     }
                     return Vec::new();
                 }
                 KeyCode::Char('k' | 'K') => {
-                    self.switcher.touch_interaction(now_ms);
-                    self.switcher.selected_idx = if item_len == 0 {
+                    self.view.switcher.touch_interaction(now_ms);
+                    self.view.switcher.selected_idx = if item_len == 0 {
                         0
                     } else {
-                        self.switcher
+                        self.view
+                            .switcher
                             .selected_idx
                             .min(item_len - 1)
                             .saturating_sub(1)
                     };
                     return Vec::new();
                 }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    self.switcher.flush_pending(now_ms);
+                KeyCode::Char('r' | 'R') => {
+                    self.view.switcher.flush_pending(now_ms);
                     return Vec::new();
                 }
-                KeyCode::Char('e') | KeyCode::Char('E') => {
-                    self.switcher.toggle_empty_expanded(&self.sessions);
+                KeyCode::Char('e' | 'E') => {
+                    self.view.switcher.toggle_empty_expanded(&all_sessions);
                     return Vec::new();
                 }
-                KeyCode::Char('w') | KeyCode::Char('W') => {
-                    if self.switcher_search_mode {
-                        let mut ed = TextEditor::with_text(self.switcher.query.clone());
+                KeyCode::Char('w' | 'W') => {
+                    if search_mode {
+                        let mut ed = TextEditor::with_text(self.view.switcher.query.clone());
                         ed.delete_word_back();
-                        self.switcher.set_query(ed.text, &self.sessions, now_ms);
+                        self.view.switcher.set_query(ed.text, &all_sessions, now_ms);
                         return Vec::new();
                     }
-                    return self.archive_selected_switcher_session();
+                    return self.close_selected_switcher_sessions();
                 }
-                KeyCode::Char('h') | KeyCode::Char('H') if self.switcher_search_mode => {
-                    let mut q = self.switcher.query.clone();
-                    if self.kitty_enhanced {
+                KeyCode::Char('h' | 'H') if search_mode => {
+                    let mut q = self.view.switcher.query.clone();
+                    if self.view.kitty_enhanced {
                         let mut ed = TextEditor::with_text(q);
                         ed.delete_word_back();
                         q = ed.text;
                     } else {
                         q.pop();
                     }
-                    self.switcher.set_query(q, &self.sessions, now_ms);
+                    self.view.switcher.set_query(q, &all_sessions, now_ms);
                     return Vec::new();
                 }
-                KeyCode::Char('u') | KeyCode::Char('U') => {
-                    if self.switcher_search_mode {
-                        self.switcher
-                            .set_query(String::new(), &self.sessions, now_ms);
+                KeyCode::Char('u' | 'U') => {
+                    if search_mode {
+                        self.view
+                            .switcher
+                            .set_query(String::new(), &all_sessions, now_ms);
                     } else {
-                        self.switcher.selected_idx =
-                            self.switcher.selected_idx.saturating_sub(10);
+                        self.view.switcher.selected_idx =
+                            self.view.switcher.selected_idx.saturating_sub(10);
                     }
                     return Vec::new();
                 }
-                KeyCode::Char('d') | KeyCode::Char('D') if !self.switcher_search_mode => {
+                KeyCode::Char('d' | 'D') if !search_mode => {
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 10).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 10).min(item_len - 1);
                     }
                     return Vec::new();
                 }
-                KeyCode::Char('a') | KeyCode::Char('A') if !self.switcher_search_mode => {
+                KeyCode::Char('a' | 'A') if !search_mode => {
                     let session_rows: Vec<(usize, String)> = items
                         .iter()
                         .enumerate()
@@ -3857,8 +4443,8 @@ impl App {
                     if let (Some((_, first_id)), Some((last_idx, _))) =
                         (session_rows.first(), session_rows.last())
                     {
-                        self.visual_select.select_all(first_id.clone());
-                        self.switcher.selected_idx = *last_idx;
+                        self.view.visual_select.select_all(first_id.clone());
+                        self.view.switcher.selected_idx = *last_idx;
                     }
                     return Vec::new();
                 }
@@ -3866,22 +4452,30 @@ impl App {
             }
         }
 
-        if self.switcher_search_mode {
+        if search_mode {
             match key.code {
                 KeyCode::Esc => {
-                    if !self.switcher.query.is_empty() {
-                        self.switcher
-                            .set_query(String::new(), &self.sessions, now_ms);
+                    if !self.view.switcher.query.is_empty() {
+                        self.view
+                            .switcher
+                            .set_query(String::new(), &all_sessions, now_ms);
                     }
-                    self.switcher_search_mode = false;
+                    if let AppModal::SessionSwitcher {
+                        ref mut search_mode,
+                        ..
+                    } = self.modal
+                    {
+                        *search_mode = false;
+                    }
                     Vec::new()
                 }
                 KeyCode::Up => {
-                    self.switcher.touch_interaction(now_ms);
-                    self.switcher.selected_idx = if item_len == 0 {
+                    self.view.switcher.touch_interaction(now_ms);
+                    self.view.switcher.selected_idx = if item_len == 0 {
                         0
                     } else {
-                        self.switcher
+                        self.view
+                            .switcher
                             .selected_idx
                             .min(item_len - 1)
                             .saturating_sub(1)
@@ -3889,26 +4483,27 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Down => {
-                    self.switcher.touch_interaction(now_ms);
+                    self.view.switcher.touch_interaction(now_ms);
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 1).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 1).min(item_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    self.switcher.selected_idx = self.switcher.selected_idx.saturating_sub(6);
+                    self.view.switcher.selected_idx =
+                        self.view.switcher.selected_idx.saturating_sub(6);
                     Vec::new()
                 }
                 KeyCode::PageDown => {
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 6).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 6).min(item_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::Backspace => {
-                    let mut q = self.switcher.query.clone();
+                    let mut q = self.view.switcher.query.clone();
                     if ctrl || alt {
                         let mut ed = TextEditor::with_text(q);
                         ed.delete_word_back();
@@ -3916,27 +4511,33 @@ impl App {
                     } else {
                         q.pop();
                     }
-                    self.switcher.set_query(q, &self.sessions, now_ms);
+                    self.view.switcher.set_query(q, &all_sessions, now_ms);
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    let mode = parse_switcher_query(&self.switcher.query);
+                    let mode = parse_switcher_query(&self.view.switcher.query);
                     let lock_filter = match mode {
                         SwitcherMode::Sessions { ref query } => !query.trim().is_empty(),
                         SwitcherMode::StatusFilter { .. } => true,
                         _ => false,
                     };
                     if lock_filter {
-                        self.switcher_search_mode = false;
+                        if let AppModal::SessionSwitcher {
+                            ref mut search_mode,
+                            ..
+                        } = self.modal
+                        {
+                            *search_mode = false;
+                        }
                         Vec::new()
                     } else {
-                        self.activate_selected_switcher_item(&items)
+                        self.activate_selected_switcher_item(&items, now_ms)
                     }
                 }
                 KeyCode::Char(ch) if !ctrl => {
-                    let mut q = self.switcher.query.clone();
+                    let mut q = self.view.switcher.query.clone();
                     q.push(ch);
-                    self.switcher.set_query(q, &self.sessions, now_ms);
+                    self.view.switcher.set_query(q, &all_sessions, now_ms);
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -3944,63 +4545,95 @@ impl App {
         } else {
             match key.code {
                 KeyCode::Esc => {
-                    if self.visual_select.is_active() {
-                        self.visual_select.clear();
-                        self.switcher_notice = None;
-                    } else if self.entered_web_from_sessions
+                    let entered_web = matches!(
+                        self.modal,
+                        AppModal::SessionSwitcher {
+                            entered_web_from_sessions: true,
+                            ..
+                        }
+                    );
+                    if self.view.visual_select.is_active() {
+                        self.view.visual_select.clear();
+                    } else if entered_web
                         && matches!(
-                            parse_switcher_query(&self.switcher.query),
+                            parse_switcher_query(&self.view.switcher.query),
                             SwitcherMode::WebChats { .. }
                         )
                     {
-                        self.entered_web_from_sessions = false;
-                        self.switcher
-                            .set_query(String::new(), &self.sessions, now_ms);
-                    } else if !self.switcher.query.is_empty() {
-                        self.switcher
-                            .set_query(String::new(), &self.sessions, now_ms);
-                    } else if self.switcher.show_archived {
-                        self.switcher.toggle_show_archived(&self.sessions);
+                        if let AppModal::SessionSwitcher {
+                            ref mut entered_web_from_sessions,
+                            ..
+                        } = self.modal
+                        {
+                            *entered_web_from_sessions = false;
+                        }
+                        self.view
+                            .switcher
+                            .set_query(String::new(), &all_sessions, now_ms);
+                    } else if !self.view.switcher.query.is_empty() {
+                        self.view
+                            .switcher
+                            .set_query(String::new(), &all_sessions, now_ms);
+                    } else if self.view.switcher.show_archived {
+                        self.view.switcher.toggle_show_archived(&all_sessions);
                     } else {
-                        self.overlay = ActiveOverlay::None;
+                        self.modal = AppModal::None;
                     }
                     Vec::new()
                 }
                 KeyCode::Char('q') => {
-                    self.visual_select.clear();
-                    self.overlay = ActiveOverlay::None;
+                    self.view.visual_select.clear();
+                    self.modal = AppModal::None;
                     Vec::new()
                 }
                 KeyCode::Char('/') => {
-                    self.switcher_search_mode = true;
-                    Vec::new()
-                }
-                KeyCode::Char('A') => {
-                    self.visual_select.clear();
-                    self.switcher.toggle_show_archived(&self.sessions);
-                    Vec::new()
-                }
-                KeyCode::Char('v') => {
-                    if let Some((sid, _)) = self.selected_switcher_session(&items) {
-                        self.visual_select.toggle(sid);
+                    if let AppModal::SessionSwitcher {
+                        ref mut search_mode,
+                        ..
+                    } = self.modal
+                    {
+                        *search_mode = true;
                     }
                     Vec::new()
                 }
-                KeyCode::Char('u') => self.activate_selected_switcher_item(&items),
+                KeyCode::Char('A') => {
+                    self.view.visual_select.clear();
+                    self.view.switcher.toggle_show_archived(&all_sessions);
+                    Vec::new()
+                }
+                KeyCode::Char('v') => {
+                    if let Some((sid, _, _)) = self.selected_switcher_session(&items) {
+                        self.view.visual_select.toggle(sid.0);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('u') => {
+                    if let Some((sid, _, _)) = self.selected_switcher_session(&items)
+                        && self
+                            .replica
+                            .sessions
+                            .get(&sid)
+                            .is_some_and(|s| s.lifecycle.is_archived())
+                    {
+                        return vec![HubCommand::UnarchiveSession(sid)];
+                    }
+                    self.activate_selected_switcher_item(&items, now_ms)
+                }
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.switcher.touch_interaction(now_ms);
+                    self.view.switcher.touch_interaction(now_ms);
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 1).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 1).min(item_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    self.switcher.touch_interaction(now_ms);
-                    self.switcher.selected_idx = if item_len == 0 {
+                    self.view.switcher.touch_interaction(now_ms);
+                    self.view.switcher.selected_idx = if item_len == 0 {
                         0
                     } else {
-                        self.switcher
+                        self.view
+                            .switcher
                             .selected_idx
                             .min(item_len - 1)
                             .saturating_sub(1)
@@ -4009,110 +4642,137 @@ impl App {
                 }
                 KeyCode::PageDown => {
                     if item_len > 0 {
-                        self.switcher.selected_idx =
-                            (self.switcher.selected_idx + 6).min(item_len - 1);
+                        self.view.switcher.selected_idx =
+                            (self.view.switcher.selected_idx + 6).min(item_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    self.switcher.selected_idx = self.switcher.selected_idx.saturating_sub(6);
+                    self.view.switcher.selected_idx =
+                        self.view.switcher.selected_idx.saturating_sub(6);
                     Vec::new()
                 }
                 KeyCode::Char('g') => {
-                    self.switcher.selected_idx = 0;
+                    self.view.switcher.selected_idx = 0;
                     Vec::new()
                 }
                 KeyCode::Char('G') => {
-                    self.switcher.selected_idx = item_len.saturating_sub(1);
+                    self.view.switcher.selected_idx = item_len.saturating_sub(1);
                     Vec::new()
                 }
                 KeyCode::Char('p') => {
-                    self.switcher.preview_expanded_narrow = !self.switcher.preview_expanded_narrow;
+                    self.view.switcher.preview_expanded_narrow =
+                        !self.view.switcher.preview_expanded_narrow;
                     Vec::new()
                 }
                 KeyCode::Char('o' | 'O') => {
                     let from_web = matches!(
-                        parse_switcher_query(&self.switcher.query),
+                        parse_switcher_query(&self.view.switcher.query),
                         SwitcherMode::WebChats { .. }
                     );
-                    self.open_folder_picker(false, from_web, now_ms);
-                    Vec::new()
+                    self.open_folder_picker(false, from_web, now_ms)
                 }
                 KeyCode::Char('w' | 'W') => {
-                    self.visual_select.clear();
-                    self.switcher_notice = None;
-                    self.entered_web_from_sessions = true;
-                    self.switcher
-                        .set_query("@".to_string(), &self.sessions, now_ms);
+                    self.view.visual_select.clear();
+                    if let AppModal::SessionSwitcher {
+                        ref mut entered_web_from_sessions,
+                        ref mut notice,
+                        ..
+                    } = self.modal
+                    {
+                        *entered_web_from_sessions = true;
+                        *notice = None;
+                    }
+                    self.view
+                        .switcher
+                        .set_query("@".to_string(), &all_sessions, now_ms);
                     Vec::new()
                 }
                 KeyCode::Char('n' | 'N') => {
                     let cwd = self
                         .selected_switcher_session(&items)
-                        .and_then(|(id, _)| self.sessions.iter().find(|s| s.id == id))
+                        .and_then(|(id, _, _)| self.replica.sessions.get(&id))
                         .map(|s| s.cwd.clone())
                         .or_else(|| self.active_summary().map(|s| s.cwd.clone()))
-                        .unwrap_or_else(|| self.default_cwd.clone());
+                        .unwrap_or_else(|| self.view.default_cwd.clone());
                     self.create_new_session_in_cwd(cwd, None)
                 }
                 KeyCode::Char('f') => {
                     let parent_id = self
                         .selected_switcher_session(&items)
-                        .map(|(id, _)| id)
-                        .or_else(|| self.active_session_id.clone());
+                        .map(|(id, _, _)| id.0)
+                        .or_else(|| self.view.viewed_session_id.as_ref().map(|id| id.0.clone()));
                     let cwd = self
                         .active_summary()
                         .map(|s| s.cwd.clone())
-                        .unwrap_or_else(|| self.default_cwd.clone());
-                    self.overlay = ActiveOverlay::None;
+                        .unwrap_or_else(|| self.view.default_cwd.clone());
+                    self.modal = AppModal::None;
                     vec![HubCommand::CreateSession(CreateSessionRequest {
                         cwd,
                         title: None,
                         auto_worktree_slug: None,
                         parent_id,
                         model_id: self.active_summary().map(|s| s.model_id.clone()),
+                        organizer_triage: false,
                     })]
                 }
                 KeyCode::Char('r' | 'R') => {
                     if matches!(
-                        parse_switcher_query(&self.switcher.query),
+                        parse_switcher_query(&self.view.switcher.query),
                         SwitcherMode::WebChats { .. }
                     ) {
                         return self
                             .dispatch_slash_command(SlashCommand::Gw(GwCmdAction::Reload), now_ms);
                     }
-                    if let Some((sid, title)) = self.selected_switcher_session(&items) {
+                    if let Some((sid, title, _)) = self.selected_switcher_session(&items) {
                         self.open_rename_modal(sid, title);
                     }
                     Vec::new()
                 }
-                KeyCode::Char('x' | 'X') => self.archive_selected_switcher_session(),
+                KeyCode::Char('t') => {
+                    if let Some((sid, _, _)) = self.selected_switcher_session(&items) {
+                        self.open_triage_editor(sid);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('x' | 'X') => self.close_selected_switcher_sessions(),
                 KeyCode::Char('a') => {
-                    if self.switcher.show_archived {
-                        self.activate_selected_switcher_item(&items)
+                    if self.view.switcher.show_archived {
+                        self.activate_selected_switcher_item(&items, now_ms)
                     } else {
-                        self.archive_selected_switcher_session()
+                        self.close_selected_switcher_sessions()
                     }
                 }
                 KeyCode::Char('d' | 'D') => {
                     let targets = self.selected_switcher_targets(&items);
-                    self.visual_select.clear();
+                    self.view.visual_select.clear();
                     self.open_confirm_delete_many(targets);
                     Vec::new()
                 }
-                KeyCode::Enter => self.activate_selected_switcher_item(&items),
+                KeyCode::Enter => self.activate_selected_switcher_item(&items, now_ms),
                 KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
-                    if let Some(target_id) = self.switcher.try_digit_jump(ch, &self.sessions) {
-                        let carried = self.take_unsent_home_draft_if_any();
-                        self.visual_select.clear();
-                        self.overlay = ActiveOverlay::None;
-                        self.switch_session_draft(Some(&target_id));
-                        self.restore_carried_draft(carried);
-                        self.scroll_offset_from_bottom = 0;
-                        return vec![
-                            HubCommand::ActivateSession(target_id.clone()),
-                            HubCommand::LoadSessionDetail(target_id),
-                        ];
+                    if let Some(slot) = ch.to_digit(10).map(|d| d as u16) {
+                        let target_id = if self.view.frozen_slots.slot_map().contains_key(&slot) {
+                            self.view.frozen_slots.resolve_slot(slot).cloned()
+                        } else {
+                            self.view
+                                .switcher
+                                .try_digit_jump(ch, &all_sessions)
+                                .map(SessionId::from)
+                        };
+                        if let Some(target_id) = target_id
+                            && self.replica.sessions.get(&target_id).is_some_and(|s| {
+                                s.lifecycle.is_active()
+                                    && !self.view.frozen_slots.is_tombstoned(&s.id)
+                            })
+                        {
+                            let carried = self.take_unsent_home_draft_if_any();
+                            self.view.visual_select.clear();
+                            self.modal = AppModal::None;
+                            let cmds = self.select_viewed_session(&target_id, now_ms);
+                            self.restore_carried_draft(carried);
+                            return cmds;
+                        }
                     }
                     Vec::new()
                 }
@@ -4124,77 +4784,90 @@ impl App {
     fn activate_selected_switcher_item(
         &mut self,
         items: &[DisplaySwitcherItem],
+        now_ms: u64,
     ) -> Vec<HubCommand> {
         let idx = self
+            .view
             .switcher
             .selected_idx
             .min(items.len().saturating_sub(1));
         let Some(selected) = items.get(idx) else {
             return Vec::new();
         };
+        let web_target_cwd = match &self.modal {
+            AppModal::SessionSwitcher {
+                web_chat_target_cwd,
+                ..
+            } => web_chat_target_cwd.clone(),
+            _ => None,
+        };
         match selected {
             DisplaySwitcherItem::Session { row, .. } => {
                 if row.tombstoned {
                     return Vec::new();
                 }
-                let carried = if self.active_session_id.as_deref() != Some(row.session_id.as_str())
-                {
+                let sid = SessionId::from(row.session_id.as_str());
+                let is_archived = self
+                    .replica
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|s| s.lifecycle.is_archived());
+                let carried = if self.view.viewed_session_id.as_ref() != Some(&sid) {
                     self.take_unsent_home_draft_if_any()
                 } else {
                     None
                 };
-                self.visual_select.clear();
-                self.overlay = ActiveOverlay::None;
-                self.switch_session_draft(Some(&row.session_id));
+                self.view.visual_select.clear();
+                self.modal = AppModal::None;
+                let mut cmds = Vec::new();
+                if is_archived {
+                    cmds.push(HubCommand::UnarchiveSession(sid.clone()));
+                }
+                cmds.extend(self.select_viewed_session(&sid, now_ms));
                 self.restore_carried_draft(carried);
-                self.scroll_offset_from_bottom = 0;
-                vec![
-                    HubCommand::ActivateSession(row.session_id.clone()),
-                    HubCommand::LoadSessionDetail(row.session_id.clone()),
-                ]
+                cmds
             }
             DisplaySwitcherItem::CreateWorktree { cwd, slug } => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 vec![HubCommand::CreateSession(CreateSessionRequest {
                     cwd: cwd.clone(),
                     title: None,
                     auto_worktree_slug: slug.clone(),
                     parent_id: None,
                     model_id: self.active_summary().map(|s| s.model_id.clone()),
+                    organizer_triage: false,
                 })]
             }
             DisplaySwitcherItem::WebChat(entry) => {
-                self.overlay = ActiveOverlay::None;
-                let cwd = self
-                    .web_chat_target_cwd
-                    .clone()
+                self.modal = AppModal::None;
+                let cwd = web_target_cwd
                     .or_else(|| {
                         self.active_summary()
-                            .filter(|s| !is_home_dir(Path::new(&s.cwd), self.home_dir.as_deref()))
+                            .filter(|s| {
+                                !is_home_dir(Path::new(&s.cwd), self.view.home_dir.as_deref())
+                            })
                             .map(|s| s.cwd.clone())
                     })
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                     cid: entry.id.clone(),
                     cwd,
                 })]
             }
             DisplaySwitcherItem::ActionCmd { id, .. } => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 match *id {
                     "new" => vec![HubCommand::CreateSession(CreateSessionRequest {
-                        cwd: self.default_cwd.clone(),
+                        cwd: self.view.default_cwd.clone(),
                         title: None,
                         auto_worktree_slug: None,
                         parent_id: None,
                         model_id: None,
+                        organizer_triage: false,
                     })],
-                    "folder" => {
-                        self.open_folder_picker(true, false, 0);
-                        Vec::new()
-                    }
+                    "folder" => self.open_folder_picker(true, false, now_ms),
                     "btw" => {
-                        self.right_dock_mode = match self.right_dock_mode {
+                        self.view.right_dock_mode = match self.view.right_dock_mode {
                             RightDockMode::Margin => RightDockMode::Btw,
                             RightDockMode::Btw => RightDockMode::Margin,
                         };
@@ -4204,17 +4877,24 @@ impl App {
                         self.open_model_picker();
                         Vec::new()
                     }
+                    "triage" => {
+                        if let Some(sid) = self.view.viewed_session_id.clone() {
+                            self.open_triage_editor(sid);
+                        }
+                        Vec::new()
+                    }
                     "inbox" => {
-                        self.overlay = ActiveOverlay::ToastInbox;
+                        self.modal = AppModal::ToastInbox { selected_idx: 0 };
                         Vec::new()
                     }
                     "keys" => {
-                        self.overlay = ActiveOverlay::KeymapHelp;
+                        self.modal = AppModal::KeymapHelp;
                         Vec::new()
                     }
                     "lock" => self.toggle_active_lock(),
                     "archive" => self
-                        .active_session_id
+                        .view
+                        .viewed_session_id
                         .clone()
                         .map(|sid| vec![HubCommand::ArchiveSession(sid)])
                         .unwrap_or_default(),
@@ -4226,31 +4906,90 @@ impl App {
                 }
             }
             DisplaySwitcherItem::HiddenEmptyToggle { .. } => {
-                self.switcher.toggle_empty_expanded(&self.sessions);
+                let all = self.replica.all_sessions_sorted();
+                self.view.switcher.toggle_empty_expanded(&all);
                 Vec::new()
             }
         }
     }
 
-    fn archive_selected_switcher_session(&mut self) -> Vec<HubCommand> {
-        let items = self.build_switcher_items();
-        let targets = self.selected_switcher_targets(&items);
-        self.visual_select.clear();
-        targets
-            .into_iter()
-            .map(|(sid, _)| HubCommand::ArchiveSession(sid))
-            .collect()
+    fn toggle_model_visibility_in_config(&mut self, model: &ModelEntry) {
+        let was_hidden = self.is_model_explicitly_hidden(model);
+        let was_provider_hidden = self.is_model_provider_hidden(model);
+        if was_hidden {
+            self.view
+                .ui_config
+                .model_effort
+                .hidden_models
+                .retain(|k| !Self::model_matches_token(model, k));
+        } else if was_provider_hidden && !self.is_model_explicitly_shown(model) {
+            self.view
+                .ui_config
+                .model_effort
+                .shown_models
+                .push(model.canonical_key());
+        } else if was_provider_hidden && self.is_model_explicitly_shown(model) {
+            self.view
+                .ui_config
+                .model_effort
+                .shown_models
+                .retain(|k| !Self::model_matches_token(model, k));
+        } else {
+            self.view
+                .ui_config
+                .model_effort
+                .shown_models
+                .retain(|k| !Self::model_matches_token(model, k));
+            self.view
+                .ui_config
+                .model_effort
+                .hidden_models
+                .push(model.canonical_key());
+        }
     }
 
-    fn reorder_models_in_picker(&mut self, rows: &[PickerRow], idx: usize, delta: isize) -> Vec<HubCommand> {
+    fn toggle_provider_visibility_in_config(&mut self, slug: &str) {
+        if self.is_provider_hidden(slug) {
+            self.view
+                .ui_config
+                .model_effort
+                .hidden_providers
+                .retain(|p| !p.eq_ignore_ascii_case(slug));
+            if let Some(ref mut enabled) = self.view.ui_config.model_effort.enabled_providers
+                && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
+            {
+                enabled.push(slug.to_string());
+            }
+        } else {
+            self.view
+                .ui_config
+                .model_effort
+                .hidden_providers
+                .push(slug.to_string());
+        }
+    }
+
+    fn reorder_models_in_picker(
+        &mut self,
+        rows: &[PickerRow],
+        idx: usize,
+        delta: isize,
+    ) -> Vec<HubCommand> {
         let Some(PickerRow::Model { model, .. }) = rows.get(idx) else {
             return Vec::new();
         };
         let slug = model.provider_slug().to_string();
+        let config_mode = matches!(
+            self.modal,
+            AppModal::ModelPicker(ModelPickerState {
+                config_mode: true,
+                ..
+            })
+        );
         let groups = group_models_by_provider(
-            &self.models,
-            &self.config.model_effort,
-            self.picker_config_mode,
+            &self.replica.models,
+            &self.view.ui_config.model_effort,
+            config_mode,
         );
         let prov_keys: Vec<String> = groups
             .into_iter()
@@ -4258,7 +4997,7 @@ impl App {
             .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
             .unwrap_or_default();
 
-        let targets: Vec<String> = if self.picker_config_mode && self.visual_select.is_active() {
+        let targets: Vec<String> = if config_mode && self.view.visual_select.is_active() {
             let row_keys: Vec<String> = rows
                 .iter()
                 .map(|r| {
@@ -4267,6 +5006,7 @@ impl App {
                 })
                 .collect();
             let mut sel: Vec<String> = self
+                .view
                 .visual_select
                 .resolve_indices(&row_keys, idx)
                 .into_iter()
@@ -4292,11 +5032,12 @@ impl App {
 
         let cursor_key = model.canonical_key();
         let order = self
-            .config
+            .view
+            .ui_config
             .model_effort
             .model_order
             .get_or_insert_with(Vec::new);
-        for m in &self.models {
+        for m in &self.replica.models {
             let ck = m.canonical_key();
             if ck != m.id
                 && let Some(pos) = order.iter().position(|t| t == &m.id)
@@ -4313,10 +5054,11 @@ impl App {
         if moved {
             if let Some(new_idx) = self.visible_models().iter().position(|r| {
                 matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == cursor_key)
-            }) {
-                self.picker.selected_idx = new_idx;
+            }) && let AppModal::ModelPicker(ref mut mp) = self.modal
+            {
+                mp.selected_idx = new_idx;
             }
-            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+            return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
         }
         Vec::new()
     }
@@ -4327,42 +5069,56 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let rows = self.visible_models();
         let row_len = rows.len();
-        let idx = self.picker.selected_idx.min(row_len.saturating_sub(1));
 
-        if self.picker.search_mode {
-            let on_provs =
-                self.picker_config_mode && self.picker.config_tab == PickerConfigTab::Providers;
+        let (search_mode, config_mode, config_tab, sel_idx, prov_idx, preview_effort) =
+            match &self.modal {
+                AppModal::ModelPicker(mp) => (
+                    mp.search_mode,
+                    mp.config_mode,
+                    mp.config_tab,
+                    mp.selected_idx.min(row_len.saturating_sub(1)),
+                    mp.provider_cursor_idx,
+                    mp.preview_effort,
+                ),
+                _ => return Vec::new(),
+            };
+
+        if search_mode {
+            let on_provs = config_mode && config_tab == PickerConfigTab::Providers;
             let plen = if on_provs {
                 self.visible_providers().len()
             } else {
                 row_len
             };
             let cur = if on_provs {
-                self.picker.provider_cursor_idx.min(plen.saturating_sub(1))
+                prov_idx.min(plen.saturating_sub(1))
             } else {
-                idx
+                sel_idx
+            };
+            let AppModal::ModelPicker(ref mut mp) = self.modal else {
+                return Vec::new();
             };
             return match key.code {
                 KeyCode::Esc => {
-                    self.picker.search_mode = false;
-                    if !self.picker.query.is_empty() {
-                        self.picker.query.clear();
-                        self.picker.selected_idx = 0;
-                        self.picker.provider_cursor_idx = 0;
+                    mp.search_mode = false;
+                    if !mp.query.is_empty() {
+                        mp.query.clear();
+                        mp.selected_idx = 0;
+                        mp.provider_cursor_idx = 0;
                     }
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    self.picker.search_mode = false;
+                    mp.search_mode = false;
                     Vec::new()
                 }
                 KeyCode::Up => {
                     if plen > 0 {
                         let next = (cur + plen - 1) % plen;
                         if on_provs {
-                            self.picker.provider_cursor_idx = next;
+                            mp.provider_cursor_idx = next;
                         } else {
-                            self.picker.selected_idx = next;
+                            mp.selected_idx = next;
                         }
                     }
                     Vec::new()
@@ -4371,9 +5127,9 @@ impl App {
                     if plen > 0 {
                         let next = (cur + 1) % plen;
                         if on_provs {
-                            self.picker.provider_cursor_idx = next;
+                            mp.provider_cursor_idx = next;
                         } else {
-                            self.picker.selected_idx = next;
+                            mp.selected_idx = next;
                         }
                     }
                     Vec::new()
@@ -4382,9 +5138,9 @@ impl App {
                     if plen > 0 {
                         let next = (cur + plen - 1) % plen;
                         if on_provs {
-                            self.picker.provider_cursor_idx = next;
+                            mp.provider_cursor_idx = next;
                         } else {
-                            self.picker.selected_idx = next;
+                            mp.selected_idx = next;
                         }
                     }
                     Vec::new()
@@ -4393,9 +5149,9 @@ impl App {
                     if plen > 0 {
                         let next = (cur + 1) % plen;
                         if on_provs {
-                            self.picker.provider_cursor_idx = next;
+                            mp.provider_cursor_idx = next;
                         } else {
-                            self.picker.selected_idx = next;
+                            mp.selected_idx = next;
                         }
                     }
                     Vec::new()
@@ -4403,9 +5159,9 @@ impl App {
                 KeyCode::PageUp => {
                     let next = cur.saturating_sub(6);
                     if on_provs {
-                        self.picker.provider_cursor_idx = next;
+                        mp.provider_cursor_idx = next;
                     } else {
-                        self.picker.selected_idx = next;
+                        mp.selected_idx = next;
                     }
                     Vec::new()
                 }
@@ -4413,109 +5169,112 @@ impl App {
                     if plen > 0 {
                         let next = (cur + 6).min(plen - 1);
                         if on_provs {
-                            self.picker.provider_cursor_idx = next;
+                            mp.provider_cursor_idx = next;
                         } else {
-                            self.picker.selected_idx = next;
+                            mp.selected_idx = next;
                         }
                     }
                     Vec::new()
                 }
                 KeyCode::Backspace => {
                     if ctrl || alt {
-                        let mut ed = TextEditor::with_text(self.picker.query.clone());
+                        let mut ed = TextEditor::with_text(mp.query.clone());
                         ed.delete_word_back();
-                        self.picker.query = ed.text;
+                        mp.query = ed.text;
                     } else {
-                        self.picker.query.pop();
+                        mp.query.pop();
                     }
-                    self.picker.selected_idx = 0;
-                    self.picker.provider_cursor_idx = 0;
+                    mp.selected_idx = 0;
+                    mp.provider_cursor_idx = 0;
                     Vec::new()
                 }
                 KeyCode::Char('h' | 'H') if ctrl => {
-                    if self.kitty_enhanced {
-                        let mut ed = TextEditor::with_text(self.picker.query.clone());
+                    if self.view.kitty_enhanced {
+                        let mut ed = TextEditor::with_text(mp.query.clone());
                         ed.delete_word_back();
-                        self.picker.query = ed.text;
+                        mp.query = ed.text;
                     } else {
-                        self.picker.query.pop();
+                        mp.query.pop();
                     }
-                    self.picker.selected_idx = 0;
-                    self.picker.provider_cursor_idx = 0;
+                    mp.selected_idx = 0;
+                    mp.provider_cursor_idx = 0;
                     Vec::new()
                 }
                 KeyCode::Char('w' | 'W') if ctrl => {
-                    let mut ed = TextEditor::with_text(self.picker.query.clone());
+                    let mut ed = TextEditor::with_text(mp.query.clone());
                     ed.delete_word_back();
-                    self.picker.query = ed.text;
-                    self.picker.selected_idx = 0;
-                    self.picker.provider_cursor_idx = 0;
+                    mp.query = ed.text;
+                    mp.selected_idx = 0;
+                    mp.provider_cursor_idx = 0;
                     Vec::new()
                 }
                 KeyCode::Char('u' | 'U') if ctrl => {
-                    self.picker.query.clear();
-                    self.picker.selected_idx = 0;
-                    self.picker.provider_cursor_idx = 0;
+                    mp.query.clear();
+                    mp.selected_idx = 0;
+                    mp.provider_cursor_idx = 0;
                     Vec::new()
                 }
                 KeyCode::Char(ch) if !ctrl && !alt => {
-                    self.picker.query.push(ch);
-                    self.picker.selected_idx = 0;
-                    self.picker.provider_cursor_idx = 0;
+                    mp.query.push(ch);
+                    mp.selected_idx = 0;
+                    mp.provider_cursor_idx = 0;
                     Vec::new()
                 }
                 _ => Vec::new(),
             };
         }
 
-        let reorder_delta: Option<isize> = if key.code == KeyCode::Char('J')
-            || ((shift || alt) && key.code == KeyCode::Down)
-        {
-            Some(1)
-        } else if key.code == KeyCode::Char('K')
-            || ((shift || alt) && key.code == KeyCode::Up)
-        {
-            Some(-1)
-        } else {
-            None
-        };
+        let reorder_delta: Option<isize> =
+            if key.code == KeyCode::Char('J') || ((shift || alt) && key.code == KeyCode::Down) {
+                Some(1)
+            } else if key.code == KeyCode::Char('K') || ((shift || alt) && key.code == KeyCode::Up)
+            {
+                Some(-1)
+            } else {
+                None
+            };
 
         let is_nav_down = (ctrl && matches!(key.code, KeyCode::Char('j' | 'J')))
             || (!ctrl && !shift && !alt && matches!(key.code, KeyCode::Char('j') | KeyCode::Down));
         let is_nav_up = (ctrl && matches!(key.code, KeyCode::Char('k' | 'K')))
             || (!ctrl && !shift && !alt && matches!(key.code, KeyCode::Char('k') | KeyCode::Up));
 
-        if self.picker_config_mode {
+        if config_mode {
             match key.code {
                 KeyCode::Esc => {
-                    if self.visual_select.is_active() {
-                        self.visual_select.clear();
+                    if self.view.visual_select.is_active() {
+                        self.view.visual_select.clear();
                         return Vec::new();
                     }
-                    if !self.picker.query.is_empty() {
-                        self.picker.query.clear();
-                        self.picker.selected_idx = 0;
-                        self.picker.provider_cursor_idx = 0;
-                        return Vec::new();
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        if !mp.query.is_empty() {
+                            mp.query.clear();
+                            mp.selected_idx = 0;
+                            mp.provider_cursor_idx = 0;
+                            return Vec::new();
+                        }
+                        mp.config_mode = false;
                     }
-                    self.picker_config_mode = false;
-                    return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                 }
                 KeyCode::Char('q') if !ctrl => {
-                    self.visual_select.clear();
-                    self.picker_config_mode = false;
-                    self.overlay = ActiveOverlay::None;
-                    return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    self.view.visual_select.clear();
+                    self.modal = AppModal::None;
+                    return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                 }
                 KeyCode::Char('/') => {
-                    self.visual_select.clear();
-                    self.picker.search_mode = true;
+                    self.view.visual_select.clear();
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.search_mode = true;
+                    }
                     return Vec::new();
                 }
                 KeyCode::Enter | KeyCode::Char('c') if !ctrl => {
-                    self.visual_select.clear();
-                    self.picker_config_mode = false;
-                    return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    self.view.visual_select.clear();
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.config_mode = false;
+                    }
+                    return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                 }
                 KeyCode::Tab
                 | KeyCode::BackTab
@@ -4525,33 +5284,35 @@ impl App {
                 | KeyCode::Char('l')
                     if !ctrl =>
                 {
-                    self.visual_select.clear();
-                    self.picker.config_tab = match self.picker.config_tab {
-                        PickerConfigTab::Models => PickerConfigTab::Providers,
-                        PickerConfigTab::Providers => PickerConfigTab::Models,
-                    };
+                    self.view.visual_select.clear();
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.config_tab = match mp.config_tab {
+                            PickerConfigTab::Models => PickerConfigTab::Providers,
+                            PickerConfigTab::Providers => PickerConfigTab::Models,
+                        };
+                    }
                     return Vec::new();
                 }
                 KeyCode::Char('H') => {
-                    self.picker.show_hidden_providers = !self.picker.show_hidden_providers;
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.show_hidden_providers = !mp.show_hidden_providers;
+                    }
                     return Vec::new();
                 }
                 _ => {}
             }
 
-            if self.picker.config_tab == PickerConfigTab::Providers {
+            if config_tab == PickerConfigTab::Providers {
                 let provs = self.visible_providers();
                 let plen = provs.len();
-                let pidx = self
-                    .picker
-                    .provider_cursor_idx
-                    .min(plen.saturating_sub(1));
+                let pidx = prov_idx.min(plen.saturating_sub(1));
                 if let Some(delta) = reorder_delta {
                     if let Some((cursor_fam, _, _)) = provs.get(pidx).cloned() {
                         let all_fams: Vec<String> =
                             provs.iter().map(|(f, _, _)| f.clone()).collect();
-                        let mut targets: Vec<String> = if self.visual_select.is_active() {
-                            self.visual_select
+                        let mut targets: Vec<String> = if self.view.visual_select.is_active() {
+                            self.view
+                                .visual_select
                                 .resolve_indices(&all_fams, pidx)
                                 .into_iter()
                                 .filter_map(|i| all_fams.get(i).cloned())
@@ -4563,7 +5324,8 @@ impl App {
                             targets.reverse();
                         }
                         let order = self
-                            .config
+                            .view
+                            .ui_config
                             .model_effort
                             .provider_order
                             .get_or_insert_with(Vec::new);
@@ -4578,16 +5340,19 @@ impl App {
                                 .visible_providers()
                                 .iter()
                                 .position(|(f, _, _)| f == &cursor_fam)
+                            && let AppModal::ModelPicker(ref mut mp) = self.modal
                         {
-                            self.picker.provider_cursor_idx = npos;
+                            mp.provider_cursor_idx = npos;
                         }
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                     }
                     return Vec::new();
                 }
                 if is_nav_down {
-                    if plen > 0 {
-                        self.picker.provider_cursor_idx = if self.visual_select.is_active() {
+                    if plen > 0
+                        && let AppModal::ModelPicker(ref mut mp) = self.modal
+                    {
+                        mp.provider_cursor_idx = if self.view.visual_select.is_active() {
                             (pidx + 1).min(plen - 1)
                         } else {
                             (pidx + 1) % plen
@@ -4596,8 +5361,10 @@ impl App {
                     return Vec::new();
                 }
                 if is_nav_up {
-                    if plen > 0 {
-                        self.picker.provider_cursor_idx = if self.visual_select.is_active() {
+                    if plen > 0
+                        && let AppModal::ModelPicker(ref mut mp) = self.modal
+                    {
+                        mp.provider_cursor_idx = if self.view.visual_select.is_active() {
                             pidx.saturating_sub(1)
                         } else {
                             (pidx + plen - 1) % plen
@@ -4607,82 +5374,100 @@ impl App {
                 }
                 return match key.code {
                     KeyCode::PageDown => {
-                        if plen > 0 {
-                            self.picker.provider_cursor_idx = (pidx + 6).min(plen - 1);
+                        if plen > 0
+                            && let AppModal::ModelPicker(ref mut mp) = self.modal
+                        {
+                            mp.provider_cursor_idx = (pidx + 6).min(plen - 1);
                         }
                         Vec::new()
                     }
                     KeyCode::PageUp => {
-                        self.picker.provider_cursor_idx = pidx.saturating_sub(6);
+                        if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                            mp.provider_cursor_idx = pidx.saturating_sub(6);
+                        }
                         Vec::new()
                     }
                     KeyCode::Char('g') => {
-                        self.picker.provider_cursor_idx = 0;
+                        if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                            mp.provider_cursor_idx = 0;
+                        }
                         Vec::new()
                     }
                     KeyCode::Char('G') => {
-                        self.picker.provider_cursor_idx = plen.saturating_sub(1);
+                        if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                            mp.provider_cursor_idx = plen.saturating_sub(1);
+                        }
                         Vec::new()
                     }
                     KeyCode::Char('v') => {
                         if let Some((fam, _, _)) = provs.get(pidx) {
-                            self.visual_select.toggle(fam.clone());
+                            self.view.visual_select.toggle(fam.clone());
                         }
                         Vec::new()
                     }
                     KeyCode::Char('a' | 'A') if ctrl => {
                         if let Some((first_fam, _, _)) = provs.first() {
-                            self.visual_select.select_all(first_fam.clone());
-                            self.picker.provider_cursor_idx = plen.saturating_sub(1);
+                            self.view.visual_select.select_all(first_fam.clone());
+                            if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                                mp.provider_cursor_idx = plen.saturating_sub(1);
+                            }
                         }
                         Vec::new()
                     }
                     KeyCode::Char(' ') | KeyCode::Char('p') => {
-                        if self.visual_select.is_active() {
+                        if self.view.visual_select.is_active() {
                             let keys: Vec<String> =
                                 provs.iter().map(|(f, _, _)| f.clone()).collect();
-                            for i in self.visual_select.resolve_indices(&keys, pidx) {
+                            for i in self.view.visual_select.resolve_indices(&keys, pidx) {
                                 if let Some(fam) = keys.get(i) {
                                     self.toggle_provider_visibility_in_config(fam);
                                 }
                             }
-                            self.visual_select.clear();
-                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                            self.view.visual_select.clear();
+                            return vec![HubCommand::PostConfig(Box::new(
+                                self.view.ui_config.clone(),
+                            ))];
                         }
                         if let Some((fam, _, _)) = provs.get(pidx) {
                             let fam = fam.clone();
                             self.toggle_provider_visibility_in_config(&fam);
-                            return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                            return vec![HubCommand::PostConfig(Box::new(
+                                self.view.ui_config.clone(),
+                            ))];
                         }
                         Vec::new()
                     }
                     KeyCode::Char('R') => {
-                        self.config.model_effort.provider_order = None;
-                        vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                        self.view.ui_config.model_effort.provider_order = None;
+                        vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                     }
                     _ => Vec::new(),
                 };
             }
 
             if let Some(delta) = reorder_delta {
-                return self.reorder_models_in_picker(&rows, idx, delta);
+                return self.reorder_models_in_picker(&rows, sel_idx, delta);
             }
             if is_nav_down {
-                if row_len > 0 {
-                    self.picker.selected_idx = if self.visual_select.is_active() {
-                        (idx + 1).min(row_len - 1)
+                if row_len > 0
+                    && let AppModal::ModelPicker(ref mut mp) = self.modal
+                {
+                    mp.selected_idx = if self.view.visual_select.is_active() {
+                        (sel_idx + 1).min(row_len - 1)
                     } else {
-                        (idx + 1) % row_len
+                        (sel_idx + 1) % row_len
                     };
                 }
                 return Vec::new();
             }
             if is_nav_up {
-                if row_len > 0 {
-                    self.picker.selected_idx = if self.visual_select.is_active() {
-                        idx.saturating_sub(1)
+                if row_len > 0
+                    && let AppModal::ModelPicker(ref mut mp) = self.modal
+                {
+                    mp.selected_idx = if self.view.visual_select.is_active() {
+                        sel_idx.saturating_sub(1)
                     } else {
-                        (idx + row_len - 1) % row_len
+                        (sel_idx + row_len - 1) % row_len
                     };
                 }
                 return Vec::new();
@@ -4690,26 +5475,34 @@ impl App {
 
             return match key.code {
                 KeyCode::PageDown => {
-                    if row_len > 0 {
-                        self.picker.selected_idx = (idx + 6).min(row_len - 1);
+                    if row_len > 0
+                        && let AppModal::ModelPicker(ref mut mp) = self.modal
+                    {
+                        mp.selected_idx = (sel_idx + 6).min(row_len - 1);
                     }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    self.picker.selected_idx = idx.saturating_sub(6);
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.selected_idx = sel_idx.saturating_sub(6);
+                    }
                     Vec::new()
                 }
                 KeyCode::Char('g') => {
-                    self.picker.selected_idx = 0;
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.selected_idx = 0;
+                    }
                     Vec::new()
                 }
                 KeyCode::Char('G') => {
-                    self.picker.selected_idx = row_len.saturating_sub(1);
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.selected_idx = row_len.saturating_sub(1);
+                    }
                     Vec::new()
                 }
                 KeyCode::Char('v') => {
-                    if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                        self.visual_select.toggle(model.canonical_key());
+                    if let Some(PickerRow::Model { model, .. }) = rows.get(sel_idx) {
+                        self.view.visual_select.toggle(model.canonical_key());
                     }
                     Vec::new()
                 }
@@ -4725,13 +5518,15 @@ impl App {
                     if let (Some((_, first_id)), Some((last_idx, _))) =
                         (model_rows.first(), model_rows.last())
                     {
-                        self.visual_select.select_all(first_id.clone());
-                        self.picker.selected_idx = *last_idx;
+                        self.view.visual_select.select_all(first_id.clone());
+                        if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                            mp.selected_idx = *last_idx;
+                        }
                     }
                     Vec::new()
                 }
                 KeyCode::Char(' ') => {
-                    if self.visual_select.is_active() {
+                    if self.view.visual_select.is_active() {
                         let keys: Vec<String> = rows
                             .iter()
                             .map(|r| {
@@ -4739,70 +5534,72 @@ impl App {
                                 model.canonical_key()
                             })
                             .collect();
-                        for i in self.visual_select.resolve_indices(&keys, idx) {
+                        for i in self.view.visual_select.resolve_indices(&keys, sel_idx) {
                             if let Some(PickerRow::Model { model, .. }) = rows.get(i) {
-                                let model = model.clone();
-                                self.toggle_model_visibility_in_config(&model);
+                                self.toggle_model_visibility_in_config(model);
                             }
                         }
-                        self.visual_select.clear();
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        self.view.visual_select.clear();
+                        return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                     }
-                    if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
-                        let model = model.clone();
-                        self.toggle_model_visibility_in_config(&model);
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                    if let Some(PickerRow::Model { model, .. }) = rows.get(sel_idx) {
+                        self.toggle_model_visibility_in_config(model);
+                        return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                     }
                     Vec::new()
                 }
                 KeyCode::Char('p') => {
-                    if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
+                    if let Some(PickerRow::Model { model, .. }) = rows.get(sel_idx) {
                         let slug = model.provider_slug().to_string();
                         self.toggle_provider_visibility_in_config(&slug);
-                        return vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))];
+                        return vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))];
                     }
                     Vec::new()
                 }
                 KeyCode::Char('R') => {
-                    let Some(PickerRow::Model { model, .. }) = rows.get(idx) else {
+                    let Some(PickerRow::Model { model, .. }) = rows.get(sel_idx) else {
                         return Vec::new();
                     };
                     let slug = model.provider_slug().to_string();
-                    if let Some(ref mut order) = self.config.model_effort.model_order {
+                    if let Some(ref mut order) = self.view.ui_config.model_effort.model_order {
                         order.retain(|tok| {
-                            !self.models.iter().any(|m| {
+                            !self.replica.models.iter().any(|m| {
                                 m.provider_slug() == slug && Self::model_matches_token(m, tok)
                             })
                         });
                         if order.is_empty() {
-                            self.config.model_effort.model_order = None;
+                            self.view.ui_config.model_effort.model_order = None;
                         }
                     }
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 _ => Vec::new(),
             };
         }
 
         if let Some(delta) = reorder_delta {
-            return self.reorder_models_in_picker(&rows, idx, delta);
+            return self.reorder_models_in_picker(&rows, sel_idx, delta);
         }
         if is_nav_down {
-            if row_len > 0 {
-                self.picker.selected_idx = if self.visual_select.is_active() {
-                    (idx + 1).min(row_len - 1)
+            if row_len > 0
+                && let AppModal::ModelPicker(ref mut mp) = self.modal
+            {
+                mp.selected_idx = if self.view.visual_select.is_active() {
+                    (sel_idx + 1).min(row_len - 1)
                 } else {
-                    (idx + 1) % row_len
+                    (sel_idx + 1) % row_len
                 };
             }
             return Vec::new();
         }
         if is_nav_up {
-            if row_len > 0 {
-                self.picker.selected_idx = if self.visual_select.is_active() {
-                    idx.saturating_sub(1)
+            if row_len > 0
+                && let AppModal::ModelPicker(ref mut mp) = self.modal
+            {
+                mp.selected_idx = if self.view.visual_select.is_active() {
+                    sel_idx.saturating_sub(1)
                 } else {
-                    (idx + row_len - 1) % row_len
+                    (sel_idx + row_len - 1) % row_len
                 };
             }
             return Vec::new();
@@ -4812,16 +5609,22 @@ impl App {
             match key.code {
                 KeyCode::Char('m') | KeyCode::Char('M') => return self.cycle_active_mode(),
                 KeyCode::Char('l') | KeyCode::Char('L') => {
-                    self.picker.leaving_soon_expanded = !self.picker.leaving_soon_expanded;
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.leaving_soon_expanded = !mp.leaving_soon_expanded;
+                    }
                     return Vec::new();
                 }
                 KeyCode::Char('u') | KeyCode::Char('U') => {
-                    self.picker.selected_idx = idx.saturating_sub(10);
+                    if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                        mp.selected_idx = sel_idx.saturating_sub(10);
+                    }
                     return Vec::new();
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
-                    if row_len > 0 {
-                        self.picker.selected_idx = (idx + 10).min(row_len - 1);
+                    if row_len > 0
+                        && let AppModal::ModelPicker(ref mut mp) = self.modal
+                    {
+                        mp.selected_idx = (sel_idx + 10).min(row_len - 1);
                     }
                     return Vec::new();
                 }
@@ -4831,44 +5634,58 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                if self.visual_select.is_active() {
-                    self.visual_select.clear();
-                } else if !self.picker.query.is_empty() {
-                    self.picker.query.clear();
-                    self.picker.selected_idx = 0;
+                if self.view.visual_select.is_active() {
+                    self.view.visual_select.clear();
+                } else if let AppModal::ModelPicker(ref mut mp) = self.modal
+                    && !mp.query.is_empty()
+                {
+                    mp.query.clear();
+                    mp.selected_idx = 0;
                 } else {
-                    self.overlay = ActiveOverlay::None;
+                    self.modal = AppModal::None;
                 }
                 Vec::new()
             }
             KeyCode::Char('q') => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             KeyCode::Char('/') => {
-                self.picker.search_mode = true;
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.search_mode = true;
+                }
                 Vec::new()
             }
             KeyCode::Char('c') => {
-                self.picker_config_mode = true;
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.config_mode = true;
+                }
                 Vec::new()
             }
             KeyCode::Char('g') => {
-                self.picker.selected_idx = 0;
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.selected_idx = 0;
+                }
                 Vec::new()
             }
             KeyCode::Char('G') => {
-                self.picker.selected_idx = row_len.saturating_sub(1);
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.selected_idx = row_len.saturating_sub(1);
+                }
                 Vec::new()
             }
             KeyCode::PageDown => {
-                if row_len > 0 {
-                    self.picker.selected_idx = (idx + 6).min(row_len - 1);
+                if row_len > 0
+                    && let AppModal::ModelPicker(ref mut mp) = self.modal
+                {
+                    mp.selected_idx = (sel_idx + 6).min(row_len - 1);
                 }
                 Vec::new()
             }
             KeyCode::PageUp => {
-                self.picker.selected_idx = idx.saturating_sub(6);
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.selected_idx = sel_idx.saturating_sub(6);
+                }
                 Vec::new()
             }
             KeyCode::Char('L') => self.toggle_active_lock(),
@@ -4888,68 +5705,63 @@ impl App {
                 } else {
                     1
                 };
-                if let Some(PickerRow::Model { model, .. }) = rows.get(idx) {
+                if let Some(PickerRow::Model { model, .. }) = rows.get(sel_idx) {
                     if !model.has_reasoning() {
                         return Vec::new();
                     }
                     let ck = model.canonical_key();
                     let cur = self
-                        .picker
+                        .view
                         .model_efforts
                         .get(&ck)
-                        .or_else(|| self.picker.model_efforts.get(&model.id))
+                        .or_else(|| self.view.model_efforts.get(&model.id))
                         .copied()
                         .or(model.default_effort)
-                        .or(Some(self.picker.preview_effort));
+                        .or(Some(preview_effort));
                     if let Some(next) = step_effort_opt(cur, &model.supported_efforts, delta) {
-                        self.picker.model_efforts.insert(ck, next);
-                        self.picker.preview_effort = next;
+                        self.view.model_efforts.insert(ck, next);
+                        if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                            mp.preview_effort = next;
+                        }
                     }
-                } else if let Some(next) =
-                    step_effort_opt(Some(self.picker.preview_effort), &EffortLevel::ALL, delta)
+                } else if let Some(next) = step_effort_opt(Some(preview_effort), &EffortLevel::ALL, delta)
+                    && let AppModal::ModelPicker(ref mut mp) = self.modal
                 {
-                    self.picker.preview_effort = next;
+                    mp.preview_effort = next;
                 }
                 Vec::new()
             }
             KeyCode::Char('f') => {
-                if let Some(PickerRow::Model { model, .. }) = rows.get(idx)
-                    && let Some(sid) = self.active_session_id.clone()
-                {
-                    return vec![HubCommand::UpdateModel {
-                        session_id: sid,
-                        req: UpdateModelRequest {
-                            model_id: None,
-                            desired_effort: None,
-                            mode: None,
-                            toggle_lock: false,
-                            toggle_pin_model_id: Some(model.canonical_key()),
-                            force_interrupt_expected_seq: None,
-                        },
-                    }];
+                if let Some(PickerRow::Model { model, pinned, .. }) = rows.get(sel_idx) {
+                    let key = model.canonical_key();
+                    return if *pinned {
+                        vec![HubCommand::UnpinModel(key)]
+                    } else {
+                        vec![HubCommand::PinModel(key)]
+                    };
                 }
                 Vec::new()
             }
             KeyCode::Enter => {
-                let Some(row) = rows.get(idx) else {
+                let Some(row) = rows.get(sel_idx) else {
                     return Vec::new();
                 };
                 match row {
                     PickerRow::Model { model, .. } => {
-                        let Some(sid) = self.active_session_id.clone() else {
+                        let Some(active) = self.active_summary().cloned() else {
                             return Vec::new();
                         };
-                        let eff = self.preview_effort_opt(model);
-                        let force_seq = shift.then_some(self.last_seq);
-                        self.overlay = ActiveOverlay::None;
-                        vec![HubCommand::UpdateModel {
-                            session_id: sid,
-                            req: UpdateModelRequest {
+                        let eff = self.preview_effort_opt(model, preview_effort);
+                        let force_seq = shift.then_some(self.replica.last_seq);
+                        self.modal = AppModal::None;
+                        vec![HubCommand::PatchModel {
+                            session_id: active.id,
+                            req: PatchSessionModelRequest {
+                                expected_rev: Some(active.rev),
                                 model_id: Some(model.canonical_key()),
                                 desired_effort: eff,
                                 mode: None,
-                                toggle_lock: false,
-                                toggle_pin_model_id: None,
+                                locked: None,
                                 force_interrupt_expected_seq: force_seq,
                             },
                         }]
@@ -4961,36 +5773,38 @@ impl App {
     }
 
     fn handle_inbox_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
-        let len = self.toast_inbox.len();
+        let len = self.replica.toast_inbox.len();
+        let AppModal::ToastInbox { selected_idx } = &mut self.modal else {
+            return Vec::new();
+        };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = ActiveOverlay::None;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if len > 0 {
-                    self.inbox_selected_idx =
-                        self.inbox_selected_idx.min(len - 1).saturating_sub(1);
+                    *selected_idx = (*selected_idx).min(len - 1).saturating_sub(1);
                 }
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if len > 0 {
-                    self.inbox_selected_idx = (self.inbox_selected_idx + 1).min(len - 1);
+                    *selected_idx = (*selected_idx + 1).min(len - 1);
                 }
                 Vec::new()
             }
             KeyCode::Char('g') => {
-                self.inbox_selected_idx = 0;
+                *selected_idx = 0;
                 Vec::new()
             }
             KeyCode::Char('G') => {
-                self.inbox_selected_idx = len.saturating_sub(1);
+                *selected_idx = len.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::Enter => {
-                let idx = self.inbox_selected_idx.min(len.saturating_sub(1));
-                if let Some(rec) = self.toast_inbox.get(idx)
+                let idx = (*selected_idx).min(len.saturating_sub(1));
+                if let Some(rec) = self.replica.toast_inbox.get(idx)
                     && !rec.resolved
                     && let Some(act) = rec.actions.first()
                 {
@@ -5009,36 +5823,33 @@ impl App {
     }
 
     fn handle_left_sidebar_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+        self.view.frozen_slots.freeze(now_ms);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let live: Vec<(String, String, String)> = self
-            .sessions
-            .iter()
-            .filter(|s| !s.archived)
-            .map(|s| (s.id.clone(), s.title.clone(), s.cwd.clone()))
-            .collect();
+        let live: Vec<SessionSummaryLite> =
+            self.sidebar_sessions(now_ms).into_iter().cloned().collect();
         let len = live.len();
         let clamped = if len == 0 {
             0
         } else {
-            self.left_cursor_idx.min(len - 1)
+            self.view.left_cursor_idx.min(len - 1)
         };
         if ctrl {
             match key.code {
                 KeyCode::Char('a') | KeyCode::Char('A') => {
-                    if let (Some((first_id, _, _)), Some(_)) = (live.first(), live.last()) {
-                        self.visual_select.select_all(first_id.clone());
-                        self.left_cursor_idx = len - 1;
+                    if let Some(first) = live.first() {
+                        self.view.visual_select.select_all(first.id.0.clone());
+                        self.view.left_cursor_idx = len - 1;
                     }
                     return Vec::new();
                 }
                 KeyCode::Char('j' | 'J') => {
                     if len > 0 {
-                        self.left_cursor_idx = (clamped + 1).min(len - 1);
+                        self.view.left_cursor_idx = (clamped + 1).min(len - 1);
                     }
                     return Vec::new();
                 }
                 KeyCode::Char('k' | 'K') => {
-                    self.left_cursor_idx = clamped.saturating_sub(1);
+                    self.view.left_cursor_idx = clamped.saturating_sub(1);
                     return Vec::new();
                 }
                 _ => {}
@@ -5047,143 +5858,270 @@ impl App {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if len > 0 {
-                    self.left_cursor_idx = (clamped + 1).min(len - 1);
+                    self.view.left_cursor_idx = (clamped + 1).min(len - 1);
                 }
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.left_cursor_idx = clamped.saturating_sub(1);
+                self.view.left_cursor_idx = clamped.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::PageDown => {
                 if len > 0 {
-                    self.left_cursor_idx = (clamped + 6).min(len - 1);
+                    self.view.left_cursor_idx = (clamped + 6).min(len - 1);
                 }
                 Vec::new()
             }
             KeyCode::PageUp => {
-                self.left_cursor_idx = clamped.saturating_sub(6);
+                self.view.left_cursor_idx = clamped.saturating_sub(6);
                 Vec::new()
             }
             KeyCode::Char('g') => {
-                self.left_cursor_idx = 0;
+                self.view.left_cursor_idx = 0;
                 Vec::new()
             }
             KeyCode::Char('G') => {
-                self.left_cursor_idx = len.saturating_sub(1);
+                self.view.left_cursor_idx = len.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::Char('v') => {
-                if let Some((id, _, _)) = live.get(clamped) {
-                    self.visual_select.toggle(id.clone());
+                if let Some(s) = live.get(clamped) {
+                    self.view.visual_select.toggle(s.id.0.clone());
                 }
                 Vec::new()
             }
             KeyCode::Char(ch @ '1'..='9') => {
-                let target_idx = (ch as usize) - ('1' as usize);
-                self.visual_select.clear();
-                self.set_focus(FocusPane::CenterComposer);
-                if let Some((id, _, _)) = live.get(target_idx) {
-                    self.left_cursor_idx = target_idx;
-                    self.switch_session_draft(Some(id));
-                    self.scroll_offset_from_bottom = 0;
-                    return vec![
-                        HubCommand::ActivateSession(id.clone()),
-                        HubCommand::LoadSessionDetail(id.clone()),
-                    ];
+                let slot = (ch as u8 - b'0') as u16;
+                self.view.visual_select.clear();
+                let target_id = if !self.view.frozen_slots.slot_map().is_empty() {
+                    self.view.frozen_slots.resolve_slot(slot).cloned()
+                } else {
+                    live.get(usize::from(slot - 1)).map(|s| s.id.clone())
+                };
+                if let Some(target_id) = target_id
+                    && self.replica.sessions.get(&target_id).is_some_and(|s| {
+                        s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                {
+                    self.set_focus(FocusPane::CenterComposer);
+                    if let Some(pos) = live.iter().position(|s| s.id == target_id) {
+                        self.view.left_cursor_idx = pos;
+                    }
+                    return self.select_viewed_session(&target_id, now_ms);
                 }
                 Vec::new()
             }
             KeyCode::Enter | KeyCode::Char('l') => {
-                self.visual_select.clear();
-                self.set_focus(FocusPane::CenterComposer);
-                if let Some((id, _, _)) = live.get(clamped) {
-                    self.switch_session_draft(Some(id));
-                    self.scroll_offset_from_bottom = 0;
-                    return vec![
-                        HubCommand::ActivateSession(id.clone()),
-                        HubCommand::LoadSessionDetail(id.clone()),
-                    ];
+                self.view.visual_select.clear();
+                if let Some(s) = live.get(clamped)
+                    && s.lifecycle.is_active()
+                    && !self.view.frozen_slots.is_tombstoned(&s.id)
+                {
+                    self.set_focus(FocusPane::CenterComposer);
+                    return self.select_viewed_session(&s.id, now_ms);
                 }
                 Vec::new()
             }
-            KeyCode::Char('x' | 'X' | 'a') => {
-                if self.visual_select.is_active() {
-                    let keys: Vec<String> = live.iter().map(|(id, _, _)| id.clone()).collect();
-                    let cmds: Vec<HubCommand> = self
+            KeyCode::Char('t') => {
+                if let Some(s) = live.get(clamped)
+                    && s.lifecycle.is_active()
+                    && !self.view.frozen_slots.is_tombstoned(&s.id)
+                {
+                    self.open_triage_editor(s.id.clone());
+                }
+                Vec::new()
+            }
+            KeyCode::Char('p' | 'P') => {
+                let targets: Vec<SessionSummaryLite> = if self.view.visual_select.is_active() {
+                    let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                    let out = self
+                        .view
                         .visual_select
                         .resolve_indices(&keys, clamped)
                         .into_iter()
-                        .filter_map(|i| keys.get(i).cloned())
-                        .map(HubCommand::ArchiveSession)
+                        .filter_map(|i| live.get(i).cloned())
+                        .filter(|s| {
+                            s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                        })
                         .collect();
-                    self.visual_select.clear();
-                    return cmds;
+                    self.view.visual_select.clear();
+                    out
+                } else {
+                    live.get(clamped)
+                        .filter(|s| {
+                            s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                        })
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                };
+                targets
+                    .into_iter()
+                    .map(|s| HubCommand::PatchTriage {
+                        session_id: s.id.clone(),
+                        req: PatchTriageRequest {
+                            expected_triage_rev: s.triage.rev,
+                            parked: Some(!s.lifecycle.is_parked()),
+                            cluster: None,
+                            waiting_on: None,
+                        },
+                    })
+                    .collect()
+            }
+            KeyCode::Char('c') => {
+                if let Some(s) = live.get(clamped)
+                    && s.lifecycle.is_active()
+                    && !self.view.frozen_slots.is_tombstoned(&s.id)
+                {
+                    self.open_triage_editor_with_field(s.id.clone(), TriageEditorField::Cluster);
+                }
+                Vec::new()
+            }
+            KeyCode::Char('w' | 'W') => {
+                if let Some(s) = live.get(clamped)
+                    && s.lifecycle.is_active()
+                    && !self.view.frozen_slots.is_tombstoned(&s.id)
+                {
+                    self.open_triage_editor_with_field(s.id.clone(), TriageEditorField::WaitingOn);
+                }
+                Vec::new()
+            }
+            KeyCode::Char('b') => {
+                self.view.triage_bucket_filter = match self.view.triage_bucket_filter {
+                    None => Some(TriageBucket::NeedsDecision),
+                    Some(TriageBucket::NeedsDecision) => Some(TriageBucket::Running),
+                    Some(TriageBucket::Running) => Some(TriageBucket::Parked),
+                    Some(TriageBucket::Parked) => Some(TriageBucket::Idle),
+                    Some(TriageBucket::Idle) => None,
+                };
+                self.view.visual_select.clear();
+                self.view.left_cursor_idx = 0;
+                self.force_refresh_frozen_slots(now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('B') => {
+                self.view.triage_bucket_filter = None;
+                self.view.visual_select.clear();
+                self.view.left_cursor_idx = 0;
+                self.force_refresh_frozen_slots(now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('C') => {
+                let clusters = self.distinct_active_clusters();
+                self.view.cluster_filter = if clusters.is_empty() {
+                    None
+                } else {
+                    match self.view.cluster_filter.as_ref() {
+                        None => Some(clusters[0].clone()),
+                        Some(cur) => match clusters.iter().position(|c| c == cur) {
+                            Some(idx) if idx + 1 < clusters.len() => Some(clusters[idx + 1].clone()),
+                            _ => None,
+                        },
+                    }
+                };
+                self.view.visual_select.clear();
+                self.view.left_cursor_idx = 0;
+                self.force_refresh_frozen_slots(now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('0') => {
+                self.view.triage_bucket_filter = None;
+                self.view.cluster_filter = None;
+                self.view.visual_select.clear();
+                self.view.left_cursor_idx = 0;
+                self.force_refresh_frozen_slots(now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('x' | 'X' | 'a') => {
+                if self.view.visual_select.is_active() {
+                    let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                    let targets: Vec<SessionSummaryLite> = self
+                        .view
+                        .visual_select
+                        .resolve_indices(&keys, clamped)
+                        .into_iter()
+                        .filter_map(|i| live.get(i).cloned())
+                        .filter(|s| {
+                            s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                        })
+                        .collect();
+                    self.view.visual_select.clear();
+                    return self.explicit_close_targets(targets);
                 }
                 live.get(clamped)
-                    .map(|(id, _, _)| vec![HubCommand::ArchiveSession(id.clone())])
+                    .filter(|s| {
+                        s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                    .cloned()
+                    .map(|s| self.explicit_close_targets(vec![s]))
                     .unwrap_or_default()
             }
             KeyCode::Char('d' | 'D') => {
-                if self.visual_select.is_active() {
-                    let keys: Vec<String> = live.iter().map(|(id, _, _)| id.clone()).collect();
-                    let targets: Vec<(String, String)> = self
+                if self.view.visual_select.is_active() {
+                    let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                    let targets: Vec<(SessionId, String, u64)> = self
+                        .view
                         .visual_select
                         .resolve_indices(&keys, clamped)
                         .into_iter()
-                        .filter_map(|i| live.get(i).map(|(id, t, _)| (id.clone(), t.clone())))
+                        .filter_map(|i| live.get(i).map(|s| (s.id.clone(), s.title.clone(), s.rev)))
                         .collect();
-                    self.visual_select.clear();
+                    self.view.visual_select.clear();
                     self.open_confirm_delete_many(targets);
                     return Vec::new();
                 }
-                if let Some((id, title, _)) = live.get(clamped) {
-                    self.open_confirm_delete(id.clone(), title.clone());
+                if let Some(s) = live.get(clamped) {
+                    self.open_confirm_delete(s.id.clone(), s.title.clone(), s.rev);
                 }
                 Vec::new()
             }
             KeyCode::Char('r' | 'R') => {
-                if let Some((id, title, _)) = live.get(clamped) {
-                    self.open_rename_modal(id.clone(), title.clone());
+                if let Some(s) = live.get(clamped) {
+                    self.open_rename_modal(s.id.clone(), s.title.clone());
                 }
                 Vec::new()
             }
             KeyCode::Char('n' | 'N') => {
                 let cwd = live
                     .get(clamped)
-                    .map(|(_, _, cwd)| cwd.clone())
+                    .map(|s| s.cwd.clone())
                     .or_else(|| self.active_summary().map(|s| s.cwd.clone()))
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 self.create_new_session_in_cwd(cwd, None)
             }
             KeyCode::Char('s' | 'S') => {
-                self.visual_select.clear();
+                self.view.visual_select.clear();
                 self.set_focus(FocusPane::CenterComposer);
                 self.open_switcher("", now_ms);
                 Vec::new()
             }
             KeyCode::Char('o' | 'O') => {
-                self.visual_select.clear();
+                self.view.visual_select.clear();
                 self.set_focus(FocusPane::CenterComposer);
-                self.open_folder_picker(true, false, now_ms);
-                Vec::new()
+                self.open_folder_picker(true, false, now_ms)
             }
             KeyCode::Char('f') => {
                 let (parent_id, cwd) = live
                     .get(clamped)
-                    .map(|(id, _, cwd)| (Some(id.clone()), cwd.clone()))
-                    .unwrap_or_else(|| (self.active_session_id.clone(), self.default_cwd.clone()));
+                    .map(|s| (Some(s.id.0.clone()), s.cwd.clone()))
+                    .unwrap_or_else(|| {
+                        (
+                            self.view.viewed_session_id.as_ref().map(|id| id.0.clone()),
+                            self.view.default_cwd.clone(),
+                        )
+                    });
                 vec![HubCommand::CreateSession(CreateSessionRequest {
                     cwd,
                     title: None,
                     auto_worktree_slug: None,
                     parent_id,
                     model_id: self.active_summary().map(|s| s.model_id.clone()),
+                    organizer_triage: false,
                 })]
             }
             KeyCode::Esc | KeyCode::Char('q') => {
-                if self.visual_select.is_active() {
-                    self.visual_select.clear();
+                if self.view.visual_select.is_active() {
+                    self.view.visual_select.clear();
                 } else {
                     self.set_focus(FocusPane::CenterComposer);
                 }
@@ -5194,87 +6132,73 @@ impl App {
     }
 
     fn handle_right_dock_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
-        if self.right_dock_mode == RightDockMode::Btw || self.fullscreen_btw {
+        if self.view.right_dock_mode == RightDockMode::Btw || self.view.fullscreen_btw {
             return self.handle_btw_key(key);
         }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                let visible = self.visible_used_indices();
-                if let Some(&next) = visible.iter().find(|&&i| i > self.used_cursor_idx) {
-                    self.used_cursor_idx = next;
-                } else if !visible.is_empty() && !visible.contains(&self.used_cursor_idx) {
-                    self.used_cursor_idx = visible[0];
-                } else {
-                    self.margin_scroll = self.margin_scroll.saturating_add(1);
-                }
+                let next = self.view.margin_scroll.saturating_add(1);
+                self.view.margin_scroll = match self.view.last_margin_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                if self.margin_scroll > 0 {
-                    self.margin_scroll = self.margin_scroll.saturating_sub(1);
-                } else {
-                    let visible = self.visible_used_indices();
-                    if let Some(&prev) = visible.iter().rev().find(|&&i| i < self.used_cursor_idx) {
-                        self.used_cursor_idx = prev;
-                    }
-                }
+                self.view.margin_scroll = self.view.margin_scroll.saturating_sub(1);
                 Vec::new()
             }
             KeyCode::PageUp => {
-                self.margin_scroll = self.margin_scroll.saturating_sub(8);
+                self.view.margin_scroll = self.view.margin_scroll.saturating_sub(8);
                 Vec::new()
             }
             KeyCode::PageDown => {
-                self.margin_scroll = self.margin_scroll.saturating_add(8);
+                let next = self.view.margin_scroll.saturating_add(8);
+                self.view.margin_scroll = match self.view.last_margin_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
                 Vec::new()
             }
             KeyCode::Char('g') => {
-                self.margin_scroll = 0;
-                if let Some(&first) = self.visible_used_indices().first() {
-                    self.used_cursor_idx = first;
-                } else {
-                    self.used_cursor_idx = 0;
-                }
+                self.view.margin_scroll = 0;
                 Vec::new()
             }
             KeyCode::Char('G') => {
-                self.margin_scroll = usize::MAX / 2;
-                if let Some(&last) = self.visible_used_indices().last() {
-                    self.used_cursor_idx = last;
-                } else {
-                    self.used_cursor_idx = CANONICAL_USED_CATEGORIES.len() - 1;
-                }
+                self.view.margin_scroll = self
+                    .view
+                    .last_margin_max_scroll
+                    .unwrap_or(usize::MAX / 2);
                 Vec::new()
             }
             KeyCode::Char('t') => {
-                self.topics_cursor_idx = 0;
-                self.overlay = ActiveOverlay::TopicsModal;
+                self.modal = AppModal::Topics { cursor_idx: 0 };
                 Vec::new()
             }
             KeyCode::Char(ch @ '1'..='7') => {
                 let target = (ch as u8 - b'1') as usize;
                 if self.canonical_used_row_summary(target).1 > 0 {
-                    self.used_cursor_idx = target;
-                    self.used_item_cursor_idx = 0;
-                    self.overlay = ActiveOverlay::UsedModal;
+                    self.modal = AppModal::Used {
+                        cursor_idx: target,
+                        item_cursor_idx: 0,
+                    };
                 }
                 Vec::new()
             }
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                 let visible = self.visible_used_indices();
-                if !visible.is_empty() {
-                    if !visible.contains(&self.used_cursor_idx) {
-                        self.used_cursor_idx = visible[0];
-                    }
-                    self.used_item_cursor_idx = 0;
-                    self.overlay = ActiveOverlay::UsedModal;
+                if let Some(&first) = visible.first() {
+                    self.modal = AppModal::Used {
+                        cursor_idx: first,
+                        item_cursor_idx: 0,
+                    };
                 }
                 Vec::new()
             }
             KeyCode::Char('r' | 'R') => {
                 let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
-                if let Some(id) = self.active_session_id.clone() {
-                    cmds.push(HubCommand::LoadSessionDetail(id));
+                if let Some(id) = self.view.viewed_session_id.clone() {
+                    cmds.push(HubCommand::LoadSessionMargin(id));
                 }
                 cmds
             }
@@ -5289,22 +6213,24 @@ impl App {
     fn handle_btw_key(&mut self, key: KeyEvent) -> Vec<HubCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let Some(sid) = self.active_session_id.clone() else {
+        let Some(sid) = self.view.viewed_session_id.clone() else {
             return Vec::new();
         };
         let active_tab = self
+            .replica
             .active_detail
             .as_ref()
             .and_then(|d| d.active_btw_tab.clone())
             .unwrap_or_else(|| "btw-1".to_string());
         let tab_working = self
+            .replica
             .active_detail
             .as_ref()
             .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
             .is_some_and(|t| t.working);
 
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            if let Some(tabs) = self.active_detail.as_ref().map(|d| &d.btw_tabs)
+            if let Some(tabs) = self.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
                 && !tabs.is_empty()
             {
                 let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
@@ -5325,13 +6251,14 @@ impl App {
         if ctrl {
             match key.code {
                 KeyCode::Char('l') | KeyCode::Char('L') => {
-                    self.btw_editor.push_undo();
-                    self.btw_editor.clear();
-                    self.btw_editor.enter_insert_mode();
+                    self.view.btw_editor.push_undo();
+                    self.view.btw_editor.clear();
+                    self.view.btw_editor.enter_insert_mode();
                     return Vec::new();
                 }
                 KeyCode::Char('x') | KeyCode::Char('X') => {
                     if let Some(reply) = self
+                        .replica
                         .active_detail
                         .as_ref()
                         .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
@@ -5340,7 +6267,7 @@ impl App {
                                 .iter()
                                 .rev()
                                 .find(|m| {
-                                    matches!(m.role, agy_core::types::MessageRole::Assistant)
+                                    matches!(m.role, agy_protocol::session::MessageRole::Assistant)
                                         && !m.text.trim().is_empty()
                                 })
                         })
@@ -5351,10 +6278,10 @@ impl App {
                     return Vec::new();
                 }
                 KeyCode::Char('w') | KeyCode::Char('W') => {
-                    if self.btw_editor.vim_mode() == VimMode::Insert
-                        && !self.btw_editor.text.is_empty()
+                    if self.view.btw_editor.vim_mode() == VimMode::Insert
+                        && !self.view.btw_editor.text.is_empty()
                     {
-                        self.btw_editor.delete_word_back();
+                        self.view.btw_editor.delete_word_back();
                         return Vec::new();
                     }
                     return vec![HubCommand::BtwAction {
@@ -5375,7 +6302,7 @@ impl App {
                     }];
                 }
                 KeyCode::PageUp | KeyCode::PageDown => {
-                    if let Some(tabs) = self.active_detail.as_ref().map(|d| &d.btw_tabs)
+                    if let Some(tabs) = self.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
                         && !tabs.is_empty()
                     {
                         let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
@@ -5396,22 +6323,22 @@ impl App {
             }
         }
 
-        match self.btw_editor.vim_mode() {
+        match self.view.btw_editor.vim_mode() {
             VimMode::Insert => match key.code {
                 KeyCode::Esc => {
-                    if self.btw_editor.is_empty() {
+                    if self.view.btw_editor.is_empty() {
                         if tab_working {
                             return vec![HubCommand::BtwAction {
                                 session_id: sid,
                                 req: BtwActionRequest::AbortTab { tab_id: active_tab },
                             }];
                         }
-                        if self.fullscreen_btw {
-                            self.fullscreen_btw = false;
+                        if self.view.fullscreen_btw {
+                            self.view.fullscreen_btw = false;
                             return Vec::new();
                         }
                     }
-                    self.btw_editor.enter_normal_mode();
+                    self.view.btw_editor.enter_normal_mode();
                     Vec::new()
                 }
                 KeyCode::Char('v') | KeyCode::Char('V')
@@ -5420,34 +6347,33 @@ impl App {
                     self.read_clipboard_cmd(true, false)
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
-                    self.btw_editor.insert_newline();
+                    self.view.btw_editor.insert_newline();
                     Vec::new()
                 }
                 KeyCode::Enter if shift => {
-                    self.btw_editor.insert_newline();
+                    self.view.btw_editor.insert_newline();
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    let Some(text) = self.btw_editor.take_submitted() else {
+                    let Some(text) = self.view.btw_editor.take_submitted() else {
                         return Vec::new();
                     };
-                    self.btw_editor.enter_insert_mode();
-                    vec![HubCommand::SendPrompt {
+                    self.view.btw_editor.enter_insert_mode();
+                    vec![HubCommand::BtwAction {
                         session_id: sid,
-                        req: SendPromptRequest {
+                        req: BtwActionRequest::Prompt {
+                            tab_id: active_tab,
                             text,
-                            btw_tab_id: Some(active_tab),
-                            delivery: PromptDelivery::ImmediateOrQueue,
                             attachments: Vec::new(),
                         },
                     }]
                 }
                 _ => {
-                    if !apply_readline_key(&mut self.btw_editor, key, self.kitty_enhanced)
+                    if !apply_readline_key(&mut self.view.btw_editor, key, self.view.kitty_enhanced)
                         && let KeyCode::Char(ch) = key.code
                         && !ctrl
                     {
-                        self.btw_editor.insert_char(ch);
+                        self.view.btw_editor.insert_char(ch);
                     }
                     Vec::new()
                 }
@@ -5456,15 +6382,19 @@ impl App {
                 if ctrl {
                     return match key.code {
                         KeyCode::Char('r') | KeyCode::Char('R') => {
-                            self.btw_editor.redo();
+                            self.view.btw_editor.redo();
                             Vec::new()
                         }
                         KeyCode::Char('u') | KeyCode::Char('U') => {
-                            self.btw_scroll = self.btw_scroll.saturating_add(8);
+                            let next = self.view.btw_scroll.saturating_add(8);
+                            self.view.btw_scroll = match self.view.last_btw_max_scroll {
+                                Some(max) => next.min(max),
+                                None => next,
+                            };
                             Vec::new()
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') => {
-                            self.btw_scroll = self.btw_scroll.saturating_sub(8);
+                            self.view.btw_scroll = self.view.btw_scroll.saturating_sub(8);
                             Vec::new()
                         }
                         _ => Vec::new(),
@@ -5473,66 +6403,66 @@ impl App {
                 match key.code {
                     KeyCode::Esc => {
                         if matches!(
-                            self.btw_editor.vim_mode(),
+                            self.view.btw_editor.vim_mode(),
                             VimMode::VisualChar | VimMode::VisualLine
                         ) {
-                            self.btw_editor.enter_normal_mode();
+                            self.view.btw_editor.enter_normal_mode();
                         } else if tab_working {
                             return vec![HubCommand::BtwAction {
                                 session_id: sid,
                                 req: BtwActionRequest::AbortTab { tab_id: active_tab },
                             }];
-                        } else if self.fullscreen_btw {
-                            self.fullscreen_btw = false;
+                        } else if self.view.fullscreen_btw {
+                            self.view.fullscreen_btw = false;
                         } else {
                             self.set_focus(FocusPane::CenterComposer);
                         }
                         Vec::new()
                     }
                     KeyCode::Enter => {
-                        let Some(text) = self.btw_editor.take_submitted() else {
+                        let Some(text) = self.view.btw_editor.take_submitted() else {
                             return Vec::new();
                         };
-                        self.btw_editor.enter_insert_mode();
-                        vec![HubCommand::SendPrompt {
+                        self.view.btw_editor.enter_insert_mode();
+                        vec![HubCommand::BtwAction {
                             session_id: sid,
-                            req: SendPromptRequest {
+                            req: BtwActionRequest::Prompt {
+                                tab_id: active_tab,
                                 text,
-                                btw_tab_id: Some(active_tab),
-                                delivery: PromptDelivery::ImmediateOrQueue,
                                 attachments: Vec::new(),
                             },
                         }]
                     }
                     KeyCode::Left => {
-                        let _ = self.btw_editor.handle_vim_key('h');
+                        let _ = self.view.btw_editor.handle_vim_key('h');
                         Vec::new()
                     }
                     KeyCode::Right => {
-                        let _ = self.btw_editor.handle_vim_key('l');
+                        let _ = self.view.btw_editor.handle_vim_key('l');
                         Vec::new()
                     }
                     KeyCode::Up => {
-                        let _ = self.btw_editor.handle_vim_key('k');
+                        let _ = self.view.btw_editor.handle_vim_key('k');
                         Vec::new()
                     }
                     KeyCode::Down => {
-                        let _ = self.btw_editor.handle_vim_key('j');
+                        let _ = self.view.btw_editor.handle_vim_key('j');
                         Vec::new()
                     }
                     KeyCode::Char('q')
-                        if self.btw_editor.vim_mode() == VimMode::Normal
-                            && self.btw_editor.pending_op.is_none()
-                            && self.btw_editor.is_empty() =>
+                        if self.view.btw_editor.vim_mode() == VimMode::Normal
+                            && self.view.btw_editor.pending_op.is_none()
+                            && self.view.btw_editor.is_empty() =>
                     {
-                        if self.fullscreen_btw {
-                            self.fullscreen_btw = false;
+                        if self.view.fullscreen_btw {
+                            self.view.fullscreen_btw = false;
                         } else {
                             self.set_focus(FocusPane::CenterComposer);
                         }
                         Vec::new()
                     }
                     KeyCode::Char(ch) => self
+                        .view
                         .btw_editor
                         .handle_vim_key(ch)
                         .yanked_osc52
@@ -5552,29 +6482,29 @@ impl App {
                 AgyCmdAction::Sessions => {
                     self.open_switcher("", now_ms);
                     vec![HubCommand::AgyCommand(AgyCommandRequest::ListSavedSessions {
-                        cwd: self.default_cwd.clone(),
+                        cwd: self.view.default_cwd.clone(),
                     })]
                 }
                 AgyCmdAction::Login => {
-                    self.status_banner = Some("Checking Antigravity auth status...".to_string());
+                    self.view.status_banner = Some("Checking Antigravity auth status...".to_string());
                     vec![HubCommand::AgyCommand(AgyCommandRequest::AuthStatus)]
                 }
                 AgyCmdAction::Logout => vec![HubCommand::AgyCommand(AgyCommandRequest::Logout)],
                 AgyCmdAction::Mode(m) => {
-                    let Some(sid) = self.active_session_id.clone() else {
-                        self.status_banner = Some(
+                    let Some(active) = self.active_summary().cloned() else {
+                        self.view.status_banner = Some(
                             "Error: No active session. Press Alt+N or type /new.".to_string(),
                         );
                         return Vec::new();
                     };
-                    vec![HubCommand::UpdateModel {
-                        session_id: sid,
-                        req: UpdateModelRequest {
+                    vec![HubCommand::PatchModel {
+                        session_id: active.id,
+                        req: PatchSessionModelRequest {
+                            expected_rev: Some(active.rev),
                             model_id: None,
                             desired_effort: None,
                             mode: Some(m),
-                            toggle_lock: false,
-                            toggle_pin_model_id: None,
+                            locked: None,
                             force_interrupt_expected_seq: None,
                         },
                     }]
@@ -5591,7 +6521,9 @@ impl App {
             }
             SlashCommand::Models { query } => {
                 self.open_model_picker();
-                self.picker.query = query;
+                if let AppModal::ModelPicker(ref mut mp) = self.modal {
+                    mp.query = query;
+                }
                 Vec::new()
             }
             SlashCommand::OpenFolder {
@@ -5599,27 +6531,30 @@ impl App {
                 worktree_slug,
             } => {
                 let Some(raw) = path else {
-                    self.open_folder_picker(true, false, now_ms);
-                    return Vec::new();
+                    return self.open_folder_picker(true, false, now_ms);
                 };
                 let base_cwd = self
                     .active_summary()
                     .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 let expanded =
-                    expand_folder_query_path(raw.trim(), &base_cwd, self.home_dir.as_deref());
+                    expand_folder_query_path(raw.trim(), &base_cwd, self.view.home_dir.as_deref());
                 if expanded.is_dir() {
                     let target_str = expanded.display().to_string();
                     self.stage_pending_folder_draft(normalize_clean_path(&expanded));
                     self.create_new_session_in_cwd(target_str, worktree_slug)
                 } else {
-                    self.open_folder_picker(true, false, now_ms);
-                    if let Some(ref mut fp) = self.folder_picker {
+                    let mut cmds = self.open_folder_picker(true, false, now_ms);
+                    if let AppModal::FolderPicker(ref mut fp) = self.modal {
                         fp.query = raw.clone();
+                        fp.filtered = filter_folder_candidates_local(&fp.candidates, &fp.query);
                     }
-                    self.refilter_folder_picker();
-                    self.switcher_notice = Some(format!("Folder not found: {raw}"));
-                    Vec::new()
+                    self.view.status_banner = Some(format!("Folder not found: {raw}"));
+                    cmds.push(HubCommand::FetchFolders {
+                        query: Some(raw),
+                        cwd: Some(base_cwd),
+                    });
+                    cmds
                 }
             }
             SlashCommand::NewSession {
@@ -5629,21 +6564,27 @@ impl App {
                 let base_cwd = self
                     .active_summary()
                     .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 let cwd = match path {
-                    Some(raw) => Self::resolve_folder_path(&base_cwd, &raw),
+                    Some(raw) => expand_folder_query_path(
+                        raw.trim(),
+                        &base_cwd,
+                        self.view.home_dir.as_deref(),
+                    )
+                    .display()
+                    .to_string(),
                     None => base_cwd,
                 };
                 self.create_new_session_in_cwd(cwd, worktree_slug)
             }
             SlashCommand::ClearSession => {
-                self.scroll_offset_from_bottom = 0;
-                self.margin_scroll = 0;
-                self.btw_scroll = 0;
+                self.view.scroll_offset_from_bottom = 0;
+                self.view.margin_scroll = 0;
+                self.view.btw_scroll = 0;
                 let cwd = self
                     .active_summary()
                     .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| self.default_cwd.clone());
+                    .unwrap_or_else(|| self.view.default_cwd.clone());
                 self.create_new_session_in_cwd(cwd, None)
             }
             SlashCommand::Quit => {
@@ -5651,8 +6592,8 @@ impl App {
                 vec![HubCommand::Quit]
             }
             SlashCommand::Rename { title } => {
-                let Some(sid) = self.active_session_id.clone() else {
-                    self.status_banner =
+                let Some(sid) = self.view.viewed_session_id.clone() else {
+                    self.view.status_banner =
                         Some("Error: No active session. Press Alt+N or type /new.".to_string());
                     return Vec::new();
                 };
@@ -5674,29 +6615,25 @@ impl App {
                 }
             }
             SlashCommand::ArchiveActive => {
-                let Some(sid) = self.active_session_id.clone() else {
-                    self.status_banner =
+                let Some(active) = self.active_summary().cloned() else {
+                    self.view.status_banner =
                         Some("Error: No active session. Press Alt+N or type /new.".to_string());
                     return Vec::new();
                 };
-                vec![HubCommand::ArchiveSession(sid)]
+                self.explicit_close_targets(vec![active])
             }
             SlashCommand::DeleteActive => {
-                let Some(sid) = self.active_session_id.clone() else {
-                    self.status_banner =
+                let Some(active) = self.active_summary().cloned() else {
+                    self.view.status_banner =
                         Some("Error: No active session. Press Alt+N or type /new.".to_string());
                     return Vec::new();
                 };
-                let title = self
-                    .active_summary()
-                    .map(|s| s.title.clone())
-                    .unwrap_or_else(|| sid.clone());
-                self.open_confirm_delete(sid, title);
+                self.open_confirm_delete(active.id, active.title, active.rev);
                 Vec::new()
             }
             SlashCommand::ForkActive => {
                 let Some(active) = self.active_summary().cloned() else {
-                    self.status_banner =
+                    self.view.status_banner =
                         Some("Error: No active session. Press Alt+N or type /new.".to_string());
                     return Vec::new();
                 };
@@ -5704,12 +6641,13 @@ impl App {
                     cwd: active.cwd,
                     title: None,
                     auto_worktree_slug: None,
-                    parent_id: Some(active.id),
+                    parent_id: Some(active.id.0),
                     model_id: Some(active.model_id),
+                    organizer_triage: false,
                 })]
             }
             SlashCommand::Reload => {
-                self.status_banner = Some("Reloading configuration...".to_string());
+                self.view.status_banner = Some("Reloading configuration...".to_string());
                 vec![HubCommand::ReloadConfig]
             }
             SlashCommand::Effort(Some(effort)) => {
@@ -5717,20 +6655,35 @@ impl App {
                     return Vec::new();
                 };
                 if !self.session_supports_reasoning(&active) {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "{} does not support reasoning effort.",
                         active.model_name
                     ));
                     return Vec::new();
                 }
-                vec![HubCommand::UpdateModel {
+                let effective = match self.active_model_entry(&active) {
+                    Some(model) if !model.supported_efforts.is_empty() => {
+                        let clamped = clamp_effort(effort, &model.supported_efforts);
+                        if clamped != effort {
+                            self.view.status_banner = Some(format!(
+                                "{} does not support {} effort; using {}.",
+                                active.model_name,
+                                effort.as_str(),
+                                clamped.as_str()
+                            ));
+                        }
+                        clamped
+                    }
+                    _ => effort,
+                };
+                vec![HubCommand::PatchModel {
                     session_id: active.id,
-                    req: UpdateModelRequest {
+                    req: PatchSessionModelRequest {
+                        expected_rev: Some(active.rev),
                         model_id: None,
-                        desired_effort: Some(effort),
+                        desired_effort: Some(effective),
                         mode: None,
-                        toggle_lock: false,
-                        toggle_pin_model_id: None,
+                        locked: None,
                         force_interrupt_expected_seq: None,
                     },
                 }]
@@ -5739,34 +6692,35 @@ impl App {
             SlashCommand::Margin(action) => {
                 match action {
                     MarginCmdAction::Toggle => {
-                        self.show_right_dock = !self.show_right_dock;
-                        if !self.show_right_dock
-                            && (self.focus == FocusPane::RightDock || self.fullscreen_btw)
+                        self.view.show_right_dock = !self.view.show_right_dock;
+                        if !self.view.show_right_dock
+                            && (self.view.focus == FocusPane::RightDock
+                                || self.view.fullscreen_btw)
                         {
                             self.set_focus(FocusPane::CenterComposer);
-                            self.fullscreen_btw = false;
+                            self.view.fullscreen_btw = false;
                         }
                     }
                     MarginCmdAction::Focus => {
-                        self.show_right_dock = true;
-                        self.right_dock_mode = RightDockMode::Margin;
+                        self.view.show_right_dock = true;
+                        self.view.right_dock_mode = RightDockMode::Margin;
                         self.set_focus(FocusPane::RightDock);
                     }
                     MarginCmdAction::Show => {
-                        self.show_right_dock = true;
-                        self.right_dock_mode = RightDockMode::Margin;
+                        self.view.show_right_dock = true;
+                        self.view.right_dock_mode = RightDockMode::Margin;
                     }
                     MarginCmdAction::Hide => {
-                        self.show_right_dock = false;
-                        if self.focus == FocusPane::RightDock || self.fullscreen_btw {
+                        self.view.show_right_dock = false;
+                        if self.view.focus == FocusPane::RightDock || self.view.fullscreen_btw {
                             self.set_focus(FocusPane::CenterComposer);
-                            self.fullscreen_btw = false;
+                            self.view.fullscreen_btw = false;
                         }
                     }
                     MarginCmdAction::Refresh => {
                         let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
-                        if let Some(sid) = self.active_session_id.clone() {
-                            cmds.push(HubCommand::LoadSessionDetail(sid));
+                        if let Some(sid) = self.view.viewed_session_id.clone() {
+                            cmds.push(HubCommand::LoadSessionMargin(sid));
                         }
                         return cmds;
                     }
@@ -5774,38 +6728,38 @@ impl App {
                 Vec::new()
             }
             SlashCommand::Keys(KeysCmdAction::Open) => {
-                self.overlay = ActiveOverlay::KeymapHelp;
+                self.modal = AppModal::KeymapHelp;
                 Vec::new()
             }
             SlashCommand::Keys(KeysCmdAction::Pin) => {
-                self.leader_pinned = !self.leader_pinned;
-                if self.overlay == ActiveOverlay::KeymapHelp {
-                    self.overlay = ActiveOverlay::None;
+                self.view.leader_pinned = !self.view.leader_pinned;
+                if matches!(self.modal, AppModal::KeymapHelp) {
+                    self.modal = AppModal::None;
                 }
                 Vec::new()
             }
             SlashCommand::Keys(KeysCmdAction::Close) => {
-                self.leader_pinned = false;
-                self.overlay = ActiveOverlay::None;
+                self.view.leader_pinned = false;
+                self.modal = AppModal::None;
                 Vec::new()
             }
             SlashCommand::Btw { question } => {
-                self.show_right_dock = true;
-                self.right_dock_mode = RightDockMode::Btw;
+                self.view.show_right_dock = true;
+                self.view.right_dock_mode = RightDockMode::Btw;
                 if let Some(q) = question
-                    && let Some(sid) = self.active_session_id.clone()
+                    && let Some(sid) = self.view.viewed_session_id.clone()
                 {
                     let btw_tab = self
+                        .replica
                         .active_detail
                         .as_ref()
                         .and_then(|d| d.active_btw_tab.clone())
                         .unwrap_or_else(|| "btw-1".to_string());
-                    return vec![HubCommand::SendPrompt {
+                    return vec![HubCommand::BtwAction {
                         session_id: sid,
-                        req: SendPromptRequest {
+                        req: BtwActionRequest::Prompt {
+                            tab_id: btw_tab,
                             text: q,
-                            btw_tab_id: Some(btw_tab),
-                            delivery: PromptDelivery::ImmediateOrQueue,
                             attachments: Vec::new(),
                         },
                     }];
@@ -5818,21 +6772,21 @@ impl App {
                         .active_summary()
                         .map(|s| format!("Mode: {:?}", s.mode))
                         .unwrap_or_else(|| "No active session".to_string());
-                    self.status_banner = Some(msg);
+                    self.view.status_banner = Some(msg);
                     Vec::new()
                 }
                 ModeCmdAction::Set(mode) => self
-                    .active_session_id
-                    .clone()
-                    .map(|sid| {
-                        vec![HubCommand::UpdateModel {
-                            session_id: sid,
-                            req: UpdateModelRequest {
+                    .active_summary()
+                    .cloned()
+                    .map(|active| {
+                        vec![HubCommand::PatchModel {
+                            session_id: active.id,
+                            req: PatchSessionModelRequest {
+                                expected_rev: Some(active.rev),
                                 model_id: None,
                                 desired_effort: None,
                                 mode: Some(mode),
-                                toggle_lock: false,
-                                toggle_pin_model_id: None,
+                                locked: None,
                                 force_interrupt_expected_seq: None,
                             },
                         }]
@@ -5845,7 +6799,7 @@ impl App {
                     {
                         self.toggle_active_lock()
                     } else {
-                        self.status_banner = Some("Model is already locked.".to_string());
+                        self.view.status_banner = Some("Model is already locked.".to_string());
                         Vec::new()
                     }
                 }
@@ -5856,118 +6810,122 @@ impl App {
                     {
                         self.toggle_active_lock()
                     } else {
-                        self.status_banner = Some("Model is already unlocked.".to_string());
+                        self.view.status_banner = Some("Model is already unlocked.".to_string());
                         Vec::new()
                     }
                 }
             },
             SlashCommand::AutoCompact(action) => match action {
                 AutoCompactCmdAction::Status => {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "AutoCompact: enabled={} threshold={}",
-                        self.config.auto_compact.enabled, self.config.auto_compact.threshold_tokens
+                        self.view.ui_config.auto_compact.enabled,
+                        self.view.ui_config.auto_compact.threshold_tokens
                     ));
                     Vec::new()
                 }
                 AutoCompactCmdAction::SetEnabled(enabled) => {
-                    self.config.auto_compact.enabled = enabled;
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.auto_compact.enabled = enabled;
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 AutoCompactCmdAction::SetThreshold(tokens) => {
-                    self.config.auto_compact.threshold_tokens = tokens;
-                    self.config.normalize();
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.auto_compact.threshold_tokens = tokens;
+                    self.view.ui_config.normalize();
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
             },
-            SlashCommand::Compact => self
-                .active_session_id
-                .clone()
-                .map(|sid| {
-                    vec![HubCommand::SendPrompt {
-                        session_id: sid,
-                        req: SendPromptRequest {
-                            text: "/compact".to_string(),
-                            btw_tab_id: None,
-                            delivery: PromptDelivery::ImmediateOrQueue,
-                            attachments: Vec::new(),
-                        },
-                    }]
-                })
-                .unwrap_or_default(),
-            SlashCommand::Orchestrator { kind, task } => {
-                let Some(sid) = self.active_session_id.clone() else {
+            SlashCommand::Compact => {
+                let Some(sid) = self.view.viewed_session_id.clone() else {
                     return Vec::new();
                 };
+                let client_msg_id = self.next_client_msg_id(now_ms);
                 vec![HubCommand::SendPrompt {
                     session_id: sid,
                     req: SendPromptRequest {
+                        client_msg_id,
+                        text: "/compact".to_string(),
+                        delivery: PromptDelivery::ImmediateOrQueue,
+                        attachments: Vec::new(),
+                    },
+                }]
+            }
+            SlashCommand::Orchestrator { kind, task } => {
+                let Some(sid) = self.view.viewed_session_id.clone() else {
+                    return Vec::new();
+                };
+                let client_msg_id = self.next_client_msg_id(now_ms);
+                vec![HubCommand::SendPrompt {
+                    session_id: sid,
+                    req: SendPromptRequest {
+                        client_msg_id,
                         text: expand_orchestrator_prompt(kind, &task),
-                        btw_tab_id: None,
                         delivery: PromptDelivery::ImmediateOrQueue,
                         attachments: Vec::new(),
                     },
                 }]
             }
             SlashCommand::Details(action) => {
-                self.details_overrides.clear();
-                self.details_expanded = match action {
-                    DetailsCmdAction::Toggle => !self.details_expanded,
+                self.view.details_overrides.clear();
+                self.view.details_expanded = match action {
+                    DetailsCmdAction::Toggle => !self.view.details_expanded,
                     DetailsCmdAction::ExpandAll => true,
                     DetailsCmdAction::CollapseAll => false,
                 };
-                self.details_force_collapsed = !self.details_expanded;
+                self.view.details_force_collapsed = !self.view.details_expanded;
                 Vec::new()
             }
             SlashCommand::Attach(attach) => match attach {
                 AttachCmd::List => {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "Queued attachments: {}",
-                        self.queued_attachments.len()
+                        self.view.queued_attachments.len()
                     ));
                     Vec::new()
                 }
                 AttachCmd::Clipboard => self.read_clipboard_cmd(false, true),
                 AttachCmd::QueuePath(path) => {
                     let cwd = self.active_attachment_cwd();
-                    match load_attachment_from_path_str(&path, cwd.as_deref()) {
+                    let home = self.view.home_dir.clone();
+                    match load_attachment_from_path_str(&path, cwd.as_deref(), home.as_deref()) {
                         Ok(att) => self.queue_media_attachments(vec![att]),
-                        Err(e) => self.status_banner = Some(format!("Error: {e}")),
+                        Err(e) => self.view.status_banner = Some(format!("Error: {e}")),
                     }
                     Vec::new()
                 }
                 AttachCmd::Clear => {
-                    self.queued_attachments.clear();
-                    self.status_banner = Some("Cleared queued attachments.".to_string());
+                    self.view.queued_attachments.clear();
+                    self.view.status_banner = Some("Cleared queued attachments.".to_string());
                     Vec::new()
                 }
                 AttachCmd::Remove(idx) => {
-                    if !self.queued_attachments.is_empty() {
+                    if !self.view.queued_attachments.is_empty() {
                         let i = idx
                             .map(|n| n.saturating_sub(1))
-                            .unwrap_or(self.queued_attachments.len() - 1)
-                            .min(self.queued_attachments.len() - 1);
-                        self.queued_attachments.remove(i);
+                            .unwrap_or(self.view.queued_attachments.len() - 1)
+                            .min(self.view.queued_attachments.len() - 1);
+                        self.view.queued_attachments.remove(i);
                     }
                     Vec::new()
                 }
                 AttachCmd::Send { caption } => {
-                    let Some(sid) = self.active_session_id.clone() else {
+                    let Some(sid) = self.view.viewed_session_id.clone() else {
                         return Vec::new();
                     };
                     let attachments = if drains {
-                        std::mem::take(&mut self.queued_attachments)
+                        std::mem::take(&mut self.view.queued_attachments)
                     } else {
                         Vec::new()
                     };
                     if attachments.is_empty() {
-                        self.status_banner = Some("No queued attachments to send.".to_string());
+                        self.view.status_banner = Some("No queued attachments to send.".to_string());
                         return Vec::new();
                     }
+                    let client_msg_id = self.next_client_msg_id(now_ms);
                     vec![HubCommand::SendPrompt {
                         session_id: sid,
                         req: SendPromptRequest {
+                            client_msg_id,
                             text: caption.unwrap_or_default(),
-                            btw_tab_id: None,
                             delivery: PromptDelivery::ImmediateOrQueue,
                             attachments,
                         },
@@ -5979,7 +6937,7 @@ impl App {
                     .active_messages()
                     .iter()
                     .rev()
-                    .find(|m| matches!(m.role, agy_core::types::MessageRole::Assistant));
+                    .find(|m| matches!(m.role, agy_protocol::session::MessageRole::Assistant));
                 let Some(msg) = text else {
                     return Vec::new();
                 };
@@ -6000,28 +6958,28 @@ impl App {
                 vec![HubCommand::CopyOsc52(payload)]
             }
             SlashCommand::View(idx) => {
-                let count = self.queued_attachments.len();
+                let count = self.view.queued_attachments.len();
                 if count == 0 {
-                    self.status_banner = Some("No queued attachments.".to_string());
+                    self.view.status_banner = Some("No queued attachments.".to_string());
                 } else {
-                    self.preview_attachment_idx = idx
+                    let i = idx
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(count - 1)
                         .min(count - 1);
-                    self.overlay = ActiveOverlay::AttachmentPreview;
+                    self.modal = AppModal::AttachmentPreview { idx: i };
                 }
                 Vec::new()
             }
             SlashCommand::Gw(action) => match action {
                 GwCmdAction::Reload => {
-                    self.status_banner = Some("Gemini Web reload requested.".to_string());
+                    self.view.status_banner = Some("Gemini Web reload requested.".to_string());
                     vec![HubCommand::AgyCommand(AgyCommandRequest::GwReload)]
                 }
                 GwCmdAction::Status => {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "Gemini Web URL: {} ({} chats)",
-                        self.config.gemini_web.effective_server_url(),
-                        self.web_chats.len()
+                        self.view.ui_config.gemini_web.effective_server_url(),
+                        self.replica.web_chats.len()
                     ));
                     Vec::new()
                 }
@@ -6031,17 +6989,17 @@ impl App {
                 }
                 GwCmdAction::Open(cid) => vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                     cid,
-                    cwd: self.default_cwd.clone(),
+                    cwd: self.view.default_cwd.clone(),
                 })],
                 GwCmdAction::OpenActive => {
                     if let Some(cid) = self.active_summary().and_then(|s| {
-                        (s.provider == agy_core::types::ProviderKind::GeminiWebTasks)
+                        (s.provider == ProviderKind::GeminiWebTasks)
                             .then(|| s.acp_session_id.clone())
                             .flatten()
                     }) {
                         vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                             cid,
-                            cwd: self.default_cwd.clone(),
+                            cwd: self.view.default_cwd.clone(),
                         })]
                     } else {
                         self.open_switcher("@", now_ms);
@@ -6049,73 +7007,74 @@ impl App {
                     }
                 }
                 GwCmdAction::Save => {
-                    self.status_banner = Some("Gemini Web save requested.".to_string());
+                    self.view.status_banner = Some("Gemini Web save requested.".to_string());
                     vec![HubCommand::AgyCommand(AgyCommandRequest::GwSave)]
                 }
                 GwCmdAction::Config => {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "Gemini Web URL: {}",
-                        self.config.gemini_web.effective_server_url()
+                        self.view.ui_config.gemini_web.effective_server_url()
                     ));
                     Vec::new()
                 }
             },
             SlashCommand::GeminiWebConfig(action) => match action {
                 GeminiWebConfigAction::Show => {
-                    self.status_banner = Some(format!(
+                    self.view.status_banner = Some(format!(
                         "GW url={} timeout={}ms",
-                        self.config.gemini_web.effective_server_url(),
-                        self.config.gemini_web.timeout_ms
+                        self.view.ui_config.gemini_web.effective_server_url(),
+                        self.view.ui_config.gemini_web.timeout_ms
                     ));
                     Vec::new()
                 }
                 GeminiWebConfigAction::Url(u) => {
-                    self.config.gemini_web.server_url = u;
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.gemini_web.server_url = u;
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 GeminiWebConfigAction::System(v) => {
-                    self.config.gemini_web.include_system_prompt = v;
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.gemini_web.include_system_prompt = v;
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 GeminiWebConfigAction::Project(v) => {
-                    self.config.gemini_web.include_project_context = v;
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.gemini_web.include_project_context = v;
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 GeminiWebConfigAction::Custom(text) => {
-                    self.config.gemini_web.custom_prompt = text;
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.gemini_web.custom_prompt = text;
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
                 GeminiWebConfigAction::TimeoutMs(ms) => {
-                    self.config.gemini_web.timeout_ms = ms;
-                    self.config.normalize();
-                    vec![HubCommand::UpdateConfig(Box::new(self.config.clone()))]
+                    self.view.ui_config.gemini_web.timeout_ms = ms;
+                    self.view.ui_config.normalize();
+                    vec![HubCommand::PostConfig(Box::new(self.view.ui_config.clone()))]
                 }
             },
             SlashCommand::GeminiWebStatus => {
-                self.status_banner = Some(format!(
+                self.view.status_banner = Some(format!(
                     "Gemini Web URL: {} ({} chats)",
-                    self.config.gemini_web.effective_server_url(),
-                    self.web_chats.len()
+                    self.view.ui_config.gemini_web.effective_server_url(),
+                    self.replica.web_chats.len()
                 ));
                 Vec::new()
             }
             SlashCommand::Memory(MemoryCmdAction::Status) => {
-                self.status_banner = Some("Memory status requested.".to_string());
+                self.view.status_banner = Some("Memory status requested.".to_string());
                 vec![HubCommand::AgyCommand(AgyCommandRequest::MemoryStatus)]
             }
             SlashCommand::Memory(MemoryCmdAction::Sync) => {
-                self.status_banner = Some("Memory sync requested.".to_string());
+                self.view.status_banner = Some("Memory sync requested.".to_string());
                 vec![HubCommand::AgyCommand(AgyCommandRequest::MemorySync)]
             }
             SlashCommand::DynamicAcp { raw } => {
-                let Some(sid) = self.active_session_id.clone() else {
+                let Some(sid) = self.view.viewed_session_id.clone() else {
                     return Vec::new();
                 };
+                let client_msg_id = self.next_client_msg_id(now_ms);
                 vec![HubCommand::SendPrompt {
                     session_id: sid,
                     req: SendPromptRequest {
+                        client_msg_id,
                         text: raw,
-                        btw_tab_id: None,
                         delivery: PromptDelivery::ImmediateOrQueue,
                         attachments: Vec::new(),
                     },
@@ -6125,21 +7084,19 @@ impl App {
     }
 
     fn submit_composer(&mut self, delivery: PromptDelivery, now_ms: u64) -> Vec<HubCommand> {
-        self.sync_editor_from_composer();
-        let text = self.composer.trim().to_string();
-        if text.is_empty() && self.queued_attachments.is_empty() {
+        let text = self.view.composer_editor.text.trim().to_string();
+        if text.is_empty() && self.view.queued_attachments.is_empty() {
             return Vec::new();
         }
         if !text.is_empty()
-            && let Some(parsed) = parse_slash_command(&text, &self.available_commands)
+            && let Some(parsed) = parse_slash_command(&text, &self.replica.available_commands)
         {
-            let _ = self.editor.take_submitted();
-            self.editor.enter_insert_mode();
-            self.composer.clear();
-            if let Some(sid) = self.active_session_id.as_ref() {
-                self.session_drafts.remove(sid);
+            let _ = self.view.composer_editor.take_submitted();
+            self.view.composer_editor.enter_insert_mode();
+            if let Some(sid) = self.view.viewed_session_id.as_ref() {
+                self.view.session_drafts.remove(sid);
             }
-            self.scroll_offset_from_bottom = 0;
+            self.view.scroll_offset_from_bottom = 0;
             return match parsed {
                 Ok(cmd) => self.dispatch_slash_command(cmd, now_ms),
                 Err(err) => {
@@ -6148,13 +7105,13 @@ impl App {
                     } else {
                         format!("Error: {err}")
                     };
-                    self.status_banner = Some(msg);
+                    self.view.status_banner = Some(msg);
                     Vec::new()
                 }
             };
         }
-        let Some(sid) = self.active_session_id.clone() else {
-            self.status_banner =
+        let Some(sid) = self.view.viewed_session_id.clone() else {
+            self.view.status_banner =
                 Some("Error: No active session. Press Alt+N or type /new.".to_string());
             return Vec::new();
         };
@@ -6164,21 +7121,20 @@ impl App {
                 .active_summary()
                 .is_some_and(|s| self.is_untouched_home_session(s))
         {
-            self.home_guard_selected_idx = 0;
-            self.overlay = ActiveOverlay::HomeDirGuard;
+            self.modal = AppModal::HomeDirGuard { selected_idx: 0 };
             return Vec::new();
         }
-        let _ = self.editor.take_submitted();
-        self.editor.enter_insert_mode();
-        self.composer.clear();
-        self.session_drafts.remove(&sid);
-        self.scroll_offset_from_bottom = 0;
-        let attachments = std::mem::take(&mut self.queued_attachments);
+        let _ = self.view.composer_editor.take_submitted();
+        self.view.composer_editor.enter_insert_mode();
+        self.view.session_drafts.remove(&sid);
+        self.view.scroll_offset_from_bottom = 0;
+        let attachments = std::mem::take(&mut self.view.queued_attachments);
+        let client_msg_id = self.next_client_msg_id(now_ms);
         vec![HubCommand::SendPrompt {
             session_id: sid,
             req: SendPromptRequest {
+                client_msg_id,
                 text,
-                btw_tab_id: None,
                 delivery,
                 attachments,
             },
@@ -6186,44 +7142,45 @@ impl App {
     }
 
     fn handle_workspace_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
-        if self.fullscreen_btw {
+        if self.view.fullscreen_btw {
             return self.handle_btw_key(key);
         }
-        match self.focus {
+        match self.view.focus {
             FocusPane::LeftSessions => return self.handle_left_sidebar_key(key, now_ms),
             FocusPane::RightDock => return self.handle_right_dock_key(key),
             FocusPane::CenterComposer => {}
         }
 
-        self.sync_editor_from_composer();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         match key.code {
             KeyCode::BackTab => return self.cycle_active_mode(),
             KeyCode::End if ctrl => {
-                self.scroll_offset_from_bottom = 0;
+                self.view.scroll_offset_from_bottom = 0;
                 return Vec::new();
             }
             KeyCode::PageUp => {
-                self.scroll_offset_from_bottom = self.scroll_offset_from_bottom.saturating_add(5);
+                self.view.scroll_offset_from_bottom =
+                    self.view.scroll_offset_from_bottom.saturating_add(5);
                 return Vec::new();
             }
             KeyCode::PageDown => {
-                self.scroll_offset_from_bottom = self.scroll_offset_from_bottom.saturating_sub(5);
+                self.view.scroll_offset_from_bottom =
+                    self.view.scroll_offset_from_bottom.saturating_sub(5);
                 return Vec::new();
             }
             _ => {}
         }
 
-        match self.editor.vim_mode() {
+        match self.view.composer_editor.vim_mode() {
             VimMode::Insert => match key.code {
                 KeyCode::Esc => {
-                    if self.visual_select.is_active() {
-                        self.visual_select.clear();
+                    if self.view.visual_select.is_active() {
+                        self.view.visual_select.clear();
                         return Vec::new();
                     }
-                    let cancel_id = if self.editor.is_empty() {
+                    let cancel_id = if self.view.composer_editor.is_empty() {
                         self.active_summary().and_then(|active| {
                             matches!(
                                 active.phase,
@@ -6234,7 +7191,7 @@ impl App {
                     } else {
                         None
                     };
-                    self.editor.enter_normal_mode();
+                    self.view.composer_editor.enter_normal_mode();
                     cancel_id
                         .map(|id| vec![HubCommand::CancelTurn(id)])
                         .unwrap_or_default()
@@ -6245,43 +7202,44 @@ impl App {
                     self.read_clipboard_cmd(false, false)
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
-                    self.editor.insert_newline();
-                    self.sync_composer_from_editor();
+                    self.view.composer_editor.insert_newline();
                     Vec::new()
                 }
                 KeyCode::Enter if shift => {
-                    self.editor.insert_newline();
-                    self.sync_composer_from_editor();
+                    self.view.composer_editor.insert_newline();
                     Vec::new()
                 }
                 KeyCode::Tab => {
-                    let trimmed = self.composer.trim_start();
+                    let trimmed = self.view.composer_editor.text.trim_start();
                     if trimmed.starts_with('/')
                         && !trimmed.contains(char::is_whitespace)
                         && !trimmed[1..].contains('/')
                     {
                         let matches = autocomplete_composer_slash_commands(
                             trimmed,
-                            &self.available_commands,
+                            &self.replica.available_commands,
                         );
                         if let Some((usage, _)) = matches.first() {
-                            let cmd_name = usage.split_whitespace().next().unwrap_or(usage.as_str());
-                            self.composer = format!("{cmd_name} ");
-                            self.editor.set_text(self.composer.clone());
-                            self.editor.enter_insert_mode();
+                            let cmd_name =
+                                usage.split_whitespace().next().unwrap_or(usage.as_str());
+                            self.view
+                                .composer_editor
+                                .set_text(format!("{cmd_name} "));
+                            self.view.composer_editor.enter_insert_mode();
                         }
                     }
                     Vec::new()
                 }
                 KeyCode::Enter => self.submit_composer(PromptDelivery::ImmediateOrQueue, now_ms),
                 _ => {
-                    if apply_readline_key(&mut self.editor, key, self.kitty_enhanced) {
-                        self.sync_composer_from_editor();
-                    } else if let KeyCode::Char(ch) = key.code
+                    if !apply_readline_key(
+                        &mut self.view.composer_editor,
+                        key,
+                        self.view.kitty_enhanced,
+                    ) && let KeyCode::Char(ch) = key.code
                         && !ctrl
                     {
-                        self.editor.insert_char(ch);
-                        self.sync_composer_from_editor();
+                        self.view.composer_editor.insert_char(ch);
                     }
                     Vec::new()
                 }
@@ -6290,28 +7248,27 @@ impl App {
                 if ctrl {
                     return match key.code {
                         KeyCode::Char('r') | KeyCode::Char('R') => {
-                            self.editor.redo();
-                            self.sync_composer_from_editor();
+                            self.view.composer_editor.redo();
                             Vec::new()
                         }
                         KeyCode::Char('u') | KeyCode::Char('U') => {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_add(10);
+                            self.view.scroll_offset_from_bottom =
+                                self.view.scroll_offset_from_bottom.saturating_add(10);
                             Vec::new()
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') => {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_sub(10);
+                            self.view.scroll_offset_from_bottom =
+                                self.view.scroll_offset_from_bottom.saturating_sub(10);
                             Vec::new()
                         }
                         KeyCode::Char('b') | KeyCode::Char('B') => {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_add(20);
+                            self.view.scroll_offset_from_bottom =
+                                self.view.scroll_offset_from_bottom.saturating_add(20);
                             Vec::new()
                         }
                         KeyCode::Char('f') | KeyCode::Char('F') => {
-                            self.scroll_offset_from_bottom =
-                                self.scroll_offset_from_bottom.saturating_sub(20);
+                            self.view.scroll_offset_from_bottom =
+                                self.view.scroll_offset_from_bottom.saturating_sub(20);
                             Vec::new()
                         }
                         _ => Vec::new(),
@@ -6320,13 +7277,13 @@ impl App {
                 match key.code {
                     KeyCode::Esc => {
                         if matches!(
-                            self.editor.vim_mode(),
+                            self.view.composer_editor.vim_mode(),
                             VimMode::VisualChar | VimMode::VisualLine
                         ) {
-                            self.editor.enter_normal_mode();
+                            self.view.composer_editor.enter_normal_mode();
                         } else {
-                            self.editor.reset_transient_vim_state();
-                            if self.editor.is_empty()
+                            self.view.composer_editor.reset_transient_vim_state();
+                            if self.view.composer_editor.is_empty()
                                 && let Some(active) = self.active_summary()
                                 && matches!(
                                     active.phase,
@@ -6342,33 +7299,31 @@ impl App {
                         self.submit_composer(PromptDelivery::ImmediateOrQueue, now_ms)
                     }
                     KeyCode::Left => {
-                        let _ = self.editor.handle_vim_key('h');
+                        let _ = self.view.composer_editor.handle_vim_key('h');
                         Vec::new()
                     }
                     KeyCode::Right => {
-                        let _ = self.editor.handle_vim_key('l');
+                        let _ = self.view.composer_editor.handle_vim_key('l');
                         Vec::new()
                     }
                     KeyCode::Up => {
-                        let _ = self.editor.handle_vim_key('k');
+                        let _ = self.view.composer_editor.handle_vim_key('k');
                         Vec::new()
                     }
                     KeyCode::Down => {
-                        let _ = self.editor.handle_vim_key('j');
+                        let _ = self.view.composer_editor.handle_vim_key('j');
                         Vec::new()
                     }
                     KeyCode::Char(ch) => {
-                        let out = self.editor.handle_vim_key(ch);
-                        self.sync_composer_from_editor();
+                        let out = self.view.composer_editor.handle_vim_key(ch);
                         if out.center_transcript_bottom {
-                            self.scroll_offset_from_bottom = 0;
+                            self.view.scroll_offset_from_bottom = 0;
                         }
                         if out.toggle_details {
-                            let last_det = self.last_detail_key.borrow().clone();
-                            if let Some((key, def_open)) = last_det {
+                            if let Some((key, def_open)) = self.view.last_detail_key.clone() {
                                 self.toggle_detail(&key, def_open);
                             } else {
-                                self.details_expanded = !self.details_expanded;
+                                self.view.details_expanded = !self.view.details_expanded;
                             }
                         }
                         out.yanked_osc52
@@ -6381,29 +7336,25 @@ impl App {
         }
     }
 
-    fn cycle_session(&mut self, delta: isize) -> Vec<HubCommand> {
-        let live: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| !s.archived)
+    fn cycle_session(&mut self, delta: isize, now_ms: u64) -> Vec<HubCommand> {
+        let live: Vec<SessionId> = self
+            .sidebar_sessions(now_ms)
+            .into_iter()
+            .filter(|s| s.lifecycle.is_active() && !self.view.frozen_slots.is_tombstoned(&s.id))
             .map(|s| s.id.clone())
             .collect();
         if live.is_empty() {
             return Vec::new();
         }
         let cur_idx = self
-            .active_session_id
+            .view
+            .viewed_session_id
             .as_ref()
             .and_then(|id| live.iter().position(|x| x == id))
             .unwrap_or(0);
         let next_idx = (cur_idx as isize + delta).rem_euclid(live.len() as isize) as usize;
         let target = live[next_idx].clone();
-        self.switch_session_draft(Some(&target));
-        self.scroll_offset_from_bottom = 0;
-        vec![
-            HubCommand::ActivateSession(target.clone()),
-            HubCommand::LoadSessionDetail(target),
-        ]
+        self.select_viewed_session(&target, now_ms)
     }
 
     fn cycle_model(&self, delta: isize) -> Vec<HubCommand> {
@@ -6423,7 +7374,7 @@ impl App {
             })
             .collect();
         if !candidates.iter().any(|m| m.id == active.model_id)
-            && let Some(cur_model) = self.models.iter().find(|m| m.id == active.model_id)
+            && let Some(cur_model) = self.replica.models.iter().find(|m| m.id == active.model_id)
         {
             candidates.insert(0, cur_model.clone());
         }
@@ -6435,14 +7386,14 @@ impl App {
             .position(|m| m.id == active.model_id)
             .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(candidates.len() as isize) as usize;
-        vec![HubCommand::UpdateModel {
+        vec![HubCommand::PatchModel {
             session_id: active.id.clone(),
-            req: UpdateModelRequest {
-                model_id: Some(candidates[next].id.clone()),
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
+                model_id: Some(candidates[next].canonical_key()),
                 desired_effort: None,
                 mode: None,
-                toggle_lock: false,
-                toggle_pin_model_id: None,
+                locked: None,
                 force_interrupt_expected_seq: None,
             },
         }]
@@ -6453,34 +7404,36 @@ impl App {
             return Vec::new();
         };
         if !self.session_supports_reasoning(&active) {
-            self.status_banner = Some(format!(
+            self.view.status_banner = Some(format!(
                 "{} does not support reasoning effort.",
                 active.model_name
             ));
             return Vec::new();
         }
-        let active_model = self
-            .models
-            .iter()
-            .find(|m| m.id == active.model_id && m.provider_slug() == active.effective_provider_slug())
-            .or_else(|| self.models.iter().find(|m| m.id == active.model_id));
-        let supported: &[EffortLevel] = active_model
+        let Some(supported) = self
+            .active_model_entry(&active)
             .map(|m| m.supported_efforts.as_slice())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&EffortLevel::ALL);
+        else {
+            self.view.status_banner = Some(format!(
+                "Reasoning effort levels unavailable for {}.",
+                active.model_name
+            ));
+            return Vec::new();
+        };
         let idx = supported
             .iter()
             .position(|e| *e == active.desired_effort)
             .unwrap_or(0);
         let next = supported[(idx + 1) % supported.len()];
-        vec![HubCommand::UpdateModel {
+        vec![HubCommand::PatchModel {
             session_id: active.id,
-            req: UpdateModelRequest {
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
                 model_id: None,
                 desired_effort: Some(next),
                 mode: None,
-                toggle_lock: false,
-                toggle_pin_model_id: None,
+                locked: None,
                 force_interrupt_expected_seq: None,
             },
         }]
@@ -6491,14 +7444,14 @@ impl App {
             return Vec::new();
         };
         let next: PermissionMode = active.mode.cycle_next();
-        vec![HubCommand::UpdateModel {
+        vec![HubCommand::PatchModel {
             session_id: active.id.clone(),
-            req: UpdateModelRequest {
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
                 model_id: None,
                 desired_effort: None,
                 mode: Some(next),
-                toggle_lock: false,
-                toggle_pin_model_id: None,
+                locked: None,
                 force_interrupt_expected_seq: None,
             },
         }]
@@ -6508,21 +7461,22 @@ impl App {
         let Some(active) = self.active_summary() else {
             return Vec::new();
         };
-        vec![HubCommand::UpdateModel {
+        let next_locked = active.model_locked_by.is_none();
+        vec![HubCommand::PatchModel {
             session_id: active.id.clone(),
-            req: UpdateModelRequest {
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
                 model_id: None,
                 desired_effort: None,
                 mode: None,
-                toggle_lock: true,
-                toggle_pin_model_id: None,
+                locked: Some(next_locked),
                 force_interrupt_expected_seq: None,
             },
         }]
     }
 
     fn reply_newest_dialog(&self, option_index: usize) -> Vec<HubCommand> {
-        let Some(dlg) = self.pending_dialogs.last() else {
+        let Some(dlg) = self.replica.pending_dialogs.last() else {
             return Vec::new();
         };
         let Some(choice) = dlg.options.get(option_index) else {
@@ -6535,7 +7489,7 @@ impl App {
     }
 
     fn trigger_newest_undo(&self) -> Vec<HubCommand> {
-        for toast in self.active_toasts.iter().rev() {
+        for toast in self.replica.active_toasts.iter().rev() {
             if toast.resolved {
                 continue;
             }
@@ -6554,56 +7508,47 @@ impl App {
         Vec::new()
     }
 
-    pub fn preview_effort_opt(&self, model: &ModelEntry) -> Option<EffortLevel> {
-        if !model.has_reasoning() {
-            return None;
-        }
-        let ck = model.canonical_key();
-        let desired = self
-            .picker
-            .model_efforts
-            .get(&ck)
-            .or_else(|| self.picker.model_efforts.get(&model.id))
-            .copied()
-            .or(model.default_effort)
-            .or(Some(self.picker.preview_effort));
-        snap_effort(desired, &model.supported_efforts)
-    }
-
-    pub fn preview_clamped_effort(&self, model: &ModelEntry) -> EffortLevel {
-        let ck = model.canonical_key();
-        let desired = self
-            .picker
-            .model_efforts
-            .get(&ck)
-            .or_else(|| self.picker.model_efforts.get(&model.id))
-            .copied()
-            .or(model.default_effort)
-            .unwrap_or(self.picker.preview_effort);
-        clamp_effort(desired, &model.supported_efforts)
+    pub fn preview_effort_opt(
+        &self,
+        model: &ModelEntry,
+        preview_effort: EffortLevel,
+    ) -> Option<EffortLevel> {
+        resolve_preview_effort(&self.view.model_efforts, model, preview_effort)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agy_core::types::{BtwTab, GitSummary, MarginSummary, MessageRole};
+    use agy_protocol::config_dto::PublicRuntimeConfig;
+    use agy_protocol::session::{
+        BtwTab, ChatMessage, DialogRequest, GitSummary, LifecycleState, MarginPreview,
+        MarginSummary, MessageRole, QuotaSnapshot,
+    };
+    use std::collections::BTreeSet;
+    use agy_protocol::triage::TriageMeta;
+    use agy_protocol::wire::HubPayload;
     use crossterm::event::ModifierKeyCode;
 
-    fn sample_session(id: &str, slot: usize, title: &str) -> SessionSummary {
-        SessionSummary {
-            id: id.to_string(),
-            slot_number: slot,
+    fn sample_session(id: &str, slot: u16, title: &str) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from(id),
+            rev: 7,
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(slot),
+                parked: false,
+            },
             title: title.to_string(),
             repo_group: "gravityzilla".to_string(),
             cwd: "/tmp/repo".to_string(),
             parent_id: None,
             phase: SessionPhase::Idle,
+            triage: TriageMeta::default(),
+            bucket: Some(TriageBucket::Idle),
             started_work_at_ms: None,
             updated_at_ms: 100,
             message_count: 2,
             touched: true,
-            archived: false,
             model_id: "m1".to_string(),
             model_name: "Model 1".to_string(),
             desired_effort: EffortLevel::High,
@@ -6617,9 +7562,225 @@ mod tests {
                 branch: Some("main".to_string()),
                 ..Default::default()
             },
-            margin: MarginSummary::default(),
+            margin_preview: MarginPreview::default(),
             last_message_preview: None,
             ..Default::default()
+        }
+    }
+
+    fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
+        let mut app = App::new("/tmp/repo".to_string());
+        let first_id = sessions.first().map(|s| s.id.clone());
+        let _ = app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 1,
+            snapshot_seq: 1,
+            sessions: sessions.clone(),
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: QuotaSnapshot::default(),
+            active_toasts: Vec::new(),
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            saved_model_efforts: BTreeMap::new(),
+            runtime_config: PublicRuntimeConfig::default(),
+        });
+        if let Some(s) = sessions.into_iter().next() {
+            let _ = app.apply_session_detail(
+                SessionDetailEnvelope {
+                    hub_epoch: 1,
+                    snapshot_seq: 1,
+                    summary: s,
+                    messages: Vec::new(),
+                    btw_tabs: vec![BtwTab {
+                        id: "btw-1".into(),
+                        index: 1,
+                        model_name: "M1".into(),
+                        messages: Vec::new(),
+                        working: false,
+                        queued_prompts: Vec::new(),
+                    }],
+                    active_btw_tab: Some("btw-1".into()),
+                    full_margin: MarginSummary::default(),
+                },
+                100,
+            );
+        }
+        assert_eq!(app.view.viewed_session_id, first_id);
+        app
+    }
+
+    #[test]
+    fn switching_viewed_session_never_deletes_blank_sessions_and_explicit_close_uses_cas() {
+        let mut blank = sample_session("s-blank", 1, "(empty session)");
+        blank.message_count = 0;
+        blank.touched = false;
+        blank.rev = 3;
+        let pop = sample_session("s-pop", 2, "Existing");
+        let mut app = seed_app(vec![blank.clone(), pop.clone()]);
+
+        // Switch away to s-pop: MUST only load detail, NEVER delete s-blank or call /activate.
+        let switch_cmds = app.select_viewed_session(&pop.id, 200);
+        assert!(matches!(
+            switch_cmds.as_slice(),
+            [HubCommand::LoadSessionDetail(id)] if id == &pop.id
+        ));
+        assert!(app.replica.sessions.contains_key(&blank.id));
+
+        // Switch back to s-blank, then press Alt+X -> CAS DELETE ?expected_rev=3&only_if_empty=true!
+        let _ = app.select_viewed_session(&blank.id, 210);
+        let close_cmds =
+            app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), 220);
+        assert!(matches!(
+            close_cmds.as_slice(),
+            [HubCommand::DeleteSessionCas {
+                session_id,
+                expected_rev: Some(3),
+                only_if_empty: true,
+            }] if session_id == &blank.id
+        ));
+
+        // Explicit Alt+X on non-empty session soft-archives; Alt+D opens ConfirmDelete with rev.
+        let _ = app.select_viewed_session(&pop.id, 230);
+        let archive_cmds =
+            app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), 240);
+        assert!(matches!(
+            archive_cmds.as_slice(),
+            [HubCommand::ArchiveSession(id)] if id == &pop.id
+        ));
+
+        let del_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 250);
+        assert!(del_cmds.is_empty());
+        assert!(matches!(
+            app.modal,
+            AppModal::ConfirmDelete { ref targets }
+            if targets == &vec![(pop.id.clone(), "Existing".to_string(), 7)]
+        ));
+        let confirmed =
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 260);
+        assert!(matches!(
+            confirmed.as_slice(),
+            [HubCommand::DeleteSessionCas {
+                session_id,
+                expected_rev: Some(7),
+                only_if_empty: false,
+            }] if session_id == &pop.id
+        ));
+    }
+
+    #[test]
+    fn btw_submission_emits_btw_action_prompt_and_send_prompt_sets_client_msg_id() {
+        let s1 = sample_session("s1", 1, "Main");
+        let mut app = seed_app(vec![s1]);
+
+        // Composer submit sets unique non-empty client_msg_id.
+        app.view.composer_editor.set_text("hello world".to_string());
+        let cmds1 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+        app.view.composer_editor.set_text("second msg".to_string());
+        let cmds2 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+
+        let id1 = match cmds1.as_slice() {
+            [HubCommand::SendPrompt { req, .. }] => req.client_msg_id.clone(),
+            other => panic!("expected SendPrompt, got {other:?}"),
+        };
+        let id2 = match cmds2.as_slice() {
+            [HubCommand::SendPrompt { req, .. }] => req.client_msg_id.clone(),
+            other => panic!("expected SendPrompt, got {other:?}"),
+        };
+        assert!(!id1.is_empty());
+        assert!(!id2.is_empty());
+        assert_ne!(id1, id2);
+
+        // /btw <question> slash command emits BtwActionRequest::Prompt.
+        app.view.composer_editor.set_text("/btw check auth".to_string());
+        let btw_slash = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 110);
+        assert!(matches!(
+            btw_slash.as_slice(),
+            [HubCommand::BtwAction {
+                session_id,
+                req: BtwActionRequest::Prompt { tab_id, text, attachments },
+            }] if session_id == &SessionId::from("s1")
+                && tab_id == "btw-1"
+                && text == "check auth"
+                && attachments.is_empty()
+        ));
+
+        // Btw pane Enter emits BtwActionRequest::Prompt.
+        app.set_focus(FocusPane::RightDock);
+        app.view.right_dock_mode = RightDockMode::Btw;
+        app.view.btw_editor.set_text("side note".to_string());
+        let btw_pane = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 120);
+        assert!(matches!(
+            btw_pane.as_slice(),
+            [HubCommand::BtwAction {
+                session_id,
+                req: BtwActionRequest::Prompt { tab_id, text, .. },
+            }] if session_id == &SessionId::from("s1")
+                && tab_id == "btw-1"
+                && text == "side note"
+        ));
+    }
+
+    #[test]
+    fn switching_session_isolates_attachment_drafts_and_empty_caption_enter_sends() {
+        let s1 = sample_session("s1", 1, "One");
+        let s2 = sample_session("s2", 2, "Two");
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+        app.view.queued_attachments.push(AttachmentPayload {
+            filename: "shot.png".into(),
+            mime_type: "image/png".into(),
+            base64_data: "iVBORw0KGgo=".into(),
+        });
+        let _ = app.select_viewed_session(&s2.id, 100);
+        assert!(app.view.queued_attachments.is_empty());
+        assert_eq!(app.view.attachment_drafts.get(&s1.id).map(Vec::len), Some(1));
+
+        let _ = app.select_viewed_session(&s1.id, 110);
+        assert_eq!(app.view.queued_attachments.len(), 1);
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 120);
+        assert!(matches!(
+            cmds.as_slice(),
+            [HubCommand::SendPrompt { session_id, req }]
+            if session_id == &s1.id && req.text.is_empty() && req.attachments.len() == 1
+        ));
+        assert!(app.view.queued_attachments.is_empty());
+    }
+
+    #[test]
+    fn triage_editor_submits_patch_triage_cas() {
+        let s1 = sample_session("s1", 1, "Main");
+        let mut s2 = sample_session("s2", 2, "Blocker");
+        s2.phase = SessionPhase::Working;
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+        app.open_triage_editor(s1.id.clone());
+        assert!(matches!(app.modal, AppModal::TriageEditor(_)));
+
+        // Toggle parked on Parked field
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
+        // Tab -> Cluster, type "auth"
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
+        for ch in "auth".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 21);
+        }
+        // Tab -> WaitingOn, toggle s2
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 30);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 31);
+        // Enter -> PatchTriage
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
+        assert_eq!(app.modal, AppModal::None);
+        match cmds.as_slice() {
+            [HubCommand::PatchTriage { session_id, req }] => {
+                assert_eq!(session_id, &s1.id);
+                assert_eq!(req.expected_triage_rev, 1);
+                assert_eq!(req.parked, Some(true));
+                assert_eq!(req.cluster, Some(Some("auth".to_string())));
+                assert_eq!(req.waiting_on, Some(BTreeSet::from([s2.id.clone()])));
+            }
+            other => panic!("expected PatchTriage, got {other:?}"),
         }
     }
 
@@ -6637,374 +7798,104 @@ mod tests {
             KeyEventKind::Release,
         );
         let _ = app.handle_key(press_alt, 1_000);
-        assert_eq!(app.overlay, ActiveOverlay::None);
+        assert_eq!(app.modal, AppModal::None);
         let _ = app.handle_key(release_alt, 1_200);
-        assert_eq!(app.overlay, ActiveOverlay::Leader);
+        assert!(app.modal.is_leader());
 
         let release_x =
             KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release);
         let _ = app.handle_key(release_x, 1_210);
-        assert_eq!(app.overlay, ActiveOverlay::Leader);
+        assert!(app.modal.is_leader());
     }
 
     #[test]
-    fn slash_attach_send_drains_attachments_only_on_send() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "Main");
-        app.sessions = vec![s1.clone()];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-        app.queued_attachments.push(AttachmentPayload {
-            filename: "a.png".to_string(),
-            mime_type: "image/png".to_string(),
-            base64_data: "AAAA".to_string(),
-        });
+    fn unread_session_emits_mark_read_when_hydrated() {
+        let mut s1 = sample_session("s1", 1, "Unread");
+        s1.unread_done = true;
+        s1.last_completed_turn_seq = 15;
+        s1.last_read_seq = 5;
 
-        app.composer = "/attachments".to_string();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
-        assert_eq!(app.queued_attachments.len(), 1);
-
-        app.composer = "/attach send hello".to_string();
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
-        assert!(app.queued_attachments.is_empty());
-        assert!(matches!(cmds.as_slice(), [HubCommand::SendPrompt { .. }]));
-    }
-
-    #[test]
-    fn visible_models_respects_model_order_and_preview_clamp() {
-        let mut app = App::new("/tmp".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "m-a".into(),
-                name: "Alpha".into(),
-                family: "Gemini".into(),
-                supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium],
-                quota_group_key: None,
-                leaving_soon: false,
-                ..Default::default()
-            },
-            ModelEntry {
-                id: "m-b".into(),
-                name: "Beta".into(),
-                family: "Gemini".into(),
-                supported_efforts: vec![EffortLevel::High],
-                quota_group_key: None,
-                leaving_soon: false,
-                ..Default::default()
-            },
-        ];
-        app.config.model_effort.model_order = Some(vec!["m-b".into(), "m-a".into()]);
-        app.picker.preview_effort = EffortLevel::High;
-
-        let rows = app.visible_models();
-        assert_eq!(rows.len(), 2);
-        let PickerRow::Model {
-            model,
-            section,
-            pinned,
-        } = &rows[0];
-        assert_eq!(model.id, "m-b");
-        assert_eq!(section, "antigravity");
-        assert!(!pinned);
-        assert_eq!(
-            app.preview_clamped_effort(&app.models[0]),
-            EffortLevel::Medium
-        );
-    }
-
-    #[test]
-    fn apply_envelope_and_switcher_items_match_core_contracts() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "Alpha");
-        let cmds = app.apply_envelope(
-            HubEnvelope {
+        let mut app = App::new("/tmp/repo".into());
+        app.replica.begin_hydration(s1.id.clone());
+        let cmds = app.apply_session_detail(
+            SessionDetailEnvelope {
                 hub_epoch: 1,
-                seq: 1,
-                payload: HubPayload::SessionUpsert { session: s1 },
+                snapshot_seq: 16,
+                summary: s1.clone(),
+                messages: vec![ChatMessage {
+                    id: "m1".into(),
+                    role: MessageRole::Assistant,
+                    text: "done".into(),
+                    thought: None,
+                    created_at_ms: 100,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                }],
+                btw_tabs: Vec::new(),
+                active_btw_tab: None,
+                full_margin: MarginSummary::default(),
             },
-            500,
+            200,
         );
-        assert!(matches!(cmds.as_slice(), [HubCommand::LoadSessionDetail(id)] if id == "s1"));
-        app.open_switcher("", 600);
-        let items = app.build_switcher_items();
-        assert!(matches!(
-            items.first(),
-            Some(DisplaySwitcherItem::Session { row, summary: Some(_) }) if row.session_id == "s1"
-        ));
-        let _ = app.apply_envelope(
-            HubEnvelope {
-                hub_epoch: 1,
-                seq: 2,
-                payload: HubPayload::MessageAppended {
-                    session_id: "s1".into(),
-                    message: ChatMessage {
-                        id: "m1".into(),
-                        role: MessageRole::Assistant,
-                        text: "ok".into(),
-                        thought: None,
-                        created_at_ms: 700,
-                        tool_calls: Vec::new(),
-                        is_recovered: false,
-                    },
-                },
-            },
-            700,
-        );
-    }
-
-    #[test]
-    fn ctrl_w_context_sensitive_search_vs_normal_vs_btw() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "Alpha");
-        app.sessions = vec![s1.clone()];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: vec![BtwTab {
-                id: "btw-1".into(),
-                index: 1,
-                model_name: "M".into(),
-                messages: Vec::new(),
-                working: false,
-                queued_prompts: Vec::new(),
-            }],
-            active_btw_tab: Some("btw-1".into()),
-        });
-
-        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
-
-        app.open_switcher("hello world", 100);
-        assert!(app.switcher_search_mode);
-        let cmds = app.handle_key(ctrl_w, 110);
-        assert!(cmds.is_empty());
-        assert_eq!(app.switcher.query, "hello ");
-
-        app.open_switcher("", 120);
-        assert!(!app.switcher_search_mode);
-        let cmds = app.handle_key(ctrl_w, 130);
-        assert!(matches!(cmds.as_slice(), [HubCommand::ArchiveSession(id)] if id == "s1"));
-
-        app.overlay = ActiveOverlay::None;
-        app.focus = FocusPane::RightDock;
-        app.right_dock_mode = RightDockMode::Btw;
-        app.btw_editor.set_text("foo bar");
-        let cmds = app.handle_key(ctrl_w, 140);
-        assert!(cmds.is_empty());
-        assert_eq!(app.btw_editor.text, "foo ");
-
-        app.btw_editor.clear();
-        let cmds = app.handle_key(ctrl_w, 150);
         assert!(matches!(
             cmds.as_slice(),
-            [HubCommand::BtwAction {
+            [HubCommand::MarkRead {
                 session_id,
-                req: BtwActionRequest::CloseTab { tab_id },
-            }] if session_id == "s1" && tab_id == "btw-1"
+                up_to_seq: 16,
+            }] if session_id == &s1.id
         ));
     }
 
     #[test]
-    fn alt_enter_sends_steer_interrupt_and_shortcuts_hidden_by_default() {
-        let mut app = App::new("/tmp".to_string());
+    fn model_picker_pin_emits_pin_or_unpin_and_alt_d_denies_dialog() {
         let s1 = sample_session("s1", 1, "Main");
-        app.sessions = vec![s1.clone()];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-
-        assert!(!app.shortcuts_visible());
-        app.overlay = ActiveOverlay::Leader;
-        assert!(app.shortcuts_visible());
-        app.overlay = ActiveOverlay::None;
-        assert!(!app.shortcuts_visible());
-
-        app.composer = "/keys pin".to_string();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
-        assert!(app.leader_pinned);
-        assert!(app.shortcuts_visible());
-
-        app.composer = "interrupt now".to_string();
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 20);
+        let mut app = seed_app(vec![s1]);
+        app.replica.models = vec![ModelEntry {
+            id: "m1".into(),
+            name: "Model 1".into(),
+            family: "Gemini".into(),
+            supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+            ..Default::default()
+        }];
+        app.open_model_picker();
+        let pin_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 10);
         assert!(matches!(
-            cmds.as_slice(),
-            [HubCommand::SendPrompt {
-                session_id,
-                req: SendPromptRequest {
-                    text,
-                    delivery: PromptDelivery::SteerInterrupt,
-                    ..
-                },
-            }] if session_id == "s1" && text == "interrupt now"
+            pin_cmds.as_slice(),
+            [HubCommand::PinModel(k)] if k == "antigravity/m1"
         ));
-    }
+        app.replica.pinned_model_ids.push("antigravity/m1".into());
+        let unpin_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 20);
+        assert!(matches!(
+            unpin_cmds.as_slice(),
+            [HubCommand::UnpinModel(k)] if k == "antigravity/m1"
+        ));
 
-    #[test]
-    fn mode_lock_and_unlock_are_idempotent() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "Main");
-        app.sessions = vec![s1.clone()];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-
-        app.composer = "/mode lock".to_string();
-        let first_lock = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
-        assert!(matches!(first_lock.as_slice(), [HubCommand::UpdateModel { req, .. }] if req.toggle_lock));
-
-        app.sessions[0].model_locked_by = Some("user".to_string());
-        app.composer = "/mode lock".to_string();
-        let second_lock = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
-        assert!(second_lock.is_empty());
-
-        app.composer = "/mode unlock".to_string();
-        let first_unlock = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 30);
-        assert!(matches!(first_unlock.as_slice(), [HubCommand::UpdateModel { req, .. }] if req.toggle_lock));
-
-        app.sessions[0].model_locked_by = None;
-        app.composer = "/mode unlock".to_string();
-        let second_unlock = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
-        assert!(second_unlock.is_empty());
-    }
-
-    #[test]
-    fn alt_d_denies_pending_dialog_or_opens_confirm_delete() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "Main");
-        app.sessions = vec![s1.clone()];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-
-        app.pending_dialogs.push(DialogRequest {
-            request_id: "dlg1".to_string(),
-            session_id: "s1".to_string(),
-            toast_id: "t1".to_string(),
-            title: "Allow?".to_string(),
-            prompt: "Run cmd?".to_string(),
-            options: vec!["Allow".to_string(), "Deny".to_string()],
+        app.modal = AppModal::None;
+        app.replica.pending_dialogs.push(DialogRequest {
+            request_id: "dlg1".into(),
+            session_id: "s1".into(),
+            toast_id: "t1".into(),
+            title: "Allow?".into(),
+            prompt: "Run?".into(),
+            options: vec!["Allow".into(), "Deny".into()],
             created_at_ms: 1,
         });
-
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 10);
-        assert!(matches!(cmds.as_slice(), [HubCommand::ReplyDialog { request_id, choice }] if request_id == "dlg1" && choice == "Deny"));
-        assert_eq!(app.overlay, ActiveOverlay::None);
-
-        app.pending_dialogs.clear();
-        let cmds2 = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 20);
-        assert!(cmds2.is_empty());
-        assert_eq!(app.overlay, ActiveOverlay::ConfirmDeleteSession);
-        assert_eq!(
-            app.confirm_delete_target,
-            Some(("s1".to_string(), "Main".to_string()))
-        );
+        let deny = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 30);
+        assert!(matches!(
+            deny.as_slice(),
+            [HubCommand::ReplyDialog { request_id, choice }] if request_id == "dlg1" && choice == "Deny"
+        ));
     }
 
     #[test]
-    fn blocking_modals_ignore_global_alt_navigation() {
-        let mut app = App::new("/tmp".to_string());
+    fn apply_envelope_resyncs_on_epoch_mismatch_and_prunes_deleted_modal_target() {
         let s1 = sample_session("s1", 1, "Main");
-        let s2 = sample_session("s2", 2, "Second");
-        app.sessions = vec![s1.clone(), s2];
-        app.apply_session_detail(SessionDetail {
-            summary: s1,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
+        let mut app = seed_app(vec![s1.clone()]);
+        app.open_confirm_delete(s1.id.clone(), s1.title.clone(), s1.rev);
 
-        app.overlay = ActiveOverlay::ElicitationModal;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), 10);
-        assert_eq!(app.overlay, ActiveOverlay::ElicitationModal);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT), 11);
-        assert_eq!(app.overlay, ActiveOverlay::ElicitationModal);
-        assert_eq!(app.active_session_id.as_deref(), Some("s1"));
-
-        app.overlay = ActiveOverlay::ConfirmDeleteSession;
-        app.confirm_delete_target = Some(("s1".to_string(), "Main".to_string()));
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), 20);
-        assert_eq!(app.overlay, ActiveOverlay::ConfirmDeleteSession);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT), 21);
-        assert_eq!(app.overlay, ActiveOverlay::ConfirmDeleteSession);
-        assert_eq!(app.active_session_id.as_deref(), Some("s1"));
-    }
-
-    #[test]
-    fn ctrl_h_respects_kitty_enhanced_flag() {
-        let mut ed = TextEditor::with_text("hello world");
-        assert!(apply_readline_key(
-            &mut ed,
-            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
-            false
-        ));
-        assert_eq!(ed.text, "hello worl");
-        assert!(apply_readline_key(
-            &mut ed,
-            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
-            true
-        ));
-        assert_eq!(ed.text, "hello ");
-    }
-
-    #[test]
-    fn leader_pin_closes_overlay_and_sidebar_hide_resets_focus() {
-        let mut app = App::new("/tmp".into());
-        app.overlay = ActiveOverlay::Leader;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE), 1);
-        assert!(app.leader_pinned);
-        assert_eq!(app.overlay, ActiveOverlay::None);
-        app.focus = FocusPane::LeftSessions;
-        app.show_left_sidebar = true;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT), 2);
-        assert_eq!(app.focus, FocusPane::CenterComposer);
-    }
-
-    #[test]
-    fn model_picker_search_mode_and_bulk_delete_active_last() {
-        let mut app = App::new("/tmp".into());
-        app.open_model_picker();
-        assert!(!app.picker.search_mode);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1);
-        assert!(app.picker.search_mode);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 2);
-        assert!(!app.picker.search_mode);
-        assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
-
-        app.active_session_id = Some("s1".into());
-        app.sessions.push(sample_session("s1", 1, "A"));
-        app.sessions.push(sample_session("s2", 2, "B"));
-        app.confirm_delete_targets = vec![
-            ("s1".into(), "A".into()),
-            ("s2".into(), "B".into()),
-            ("gone".into(), "G".into()),
-        ];
-        app.overlay = ActiveOverlay::ConfirmDeleteSession;
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 3);
-        assert_eq!(cmds.len(), 2);
-        assert!(matches!(&cmds[0], HubCommand::DeleteSession(id) if id == "s2"));
-        assert!(matches!(&cmds[1], HubCommand::DeleteSession(id) if id == "s1"));
-    }
-
-    #[test]
-    fn session_removed_evicts_draft_and_prunes_delete_targets() {
-        let mut app = App::new("/tmp".into());
-        app.session_drafts.insert("s1".into(), ("draft".into(), 5));
-        app.confirm_delete_targets = vec![("s1".into(), "A".into())];
-        let _ = app.apply_envelope(
+        let resync = app.apply_envelope(
             HubEnvelope {
-                hub_epoch: 1,
+                hub_epoch: 99,
                 seq: 1,
                 payload: HubPayload::SessionRemoved {
                     session_id: "s1".into(),
@@ -7012,717 +7903,717 @@ mod tests {
             },
             10,
         );
-        assert!(!app.session_drafts.contains_key("s1"));
-        assert!(app.confirm_delete_targets.is_empty());
+        assert!(matches!(resync.as_slice(), [HubCommand::RequestBootstrap]));
+
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 5,
+                payload: HubPayload::SessionRemoved {
+                    session_id: "s1".into(),
+                },
+            },
+            20,
+        );
+        assert_eq!(app.modal, AppModal::None);
+        assert!(!app.replica.sessions.contains_key(&s1.id));
     }
 
     #[test]
-    fn composer_and_btw_yy_p_and_shift_p_paste_linewise_without_splicing_word() {
-        let mut app = App::new("/tmp".to_string());
-        app.sessions.push(sample_session("s1", 1, "one"));
-        app.active_session_id = Some("s1".to_string());
-        app.composer = "alpha\nbeta".to_string();
-        app.sync_editor_from_composer();
-        app.editor.cursor = 2;
-        app.editor.enter_normal_mode();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 1);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 2);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 3);
-        assert_eq!(app.composer, "alpha\nalpha\nbeta");
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT), 4);
-        assert_eq!(app.composer, "alpha\nalpha\nalpha\nbeta");
+    fn archive_during_freeze_keeps_tombstone_and_blocks_digit_jump() {
+        let s1 = sample_session("s1", 1, "First");
+        let s2 = sample_session("s2", 2, "Second");
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
 
-        app.right_dock_mode = RightDockMode::Btw;
-        app.set_focus(FocusPane::RightDock);
-        app.btw_editor.set_text("foo\nbar");
-        app.btw_editor.cursor = 1;
-        app.btw_editor.enter_normal_mode();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 5);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 6);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 7);
-        assert_eq!(app.btw_editor.text, "foo\nfoo\nbar");
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT), 8);
-        assert_eq!(app.btw_editor.text, "foo\nfoo\nfoo\nbar");
-    }
+        // Focus left sidebar at t=1_000 -> freezes FrozenSlotMap for 1,500ms.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+        assert_eq!(app.view.focus, FocusPane::LeftSessions);
+        assert!(app.view.frozen_slots.is_frozen(1_000));
+        assert_eq!(app.sidebar_sessions(1_000).len(), 2);
 
-    #[test]
-    fn right_dock_margin_nav_skips_zero_count_used_categories() {
-        let mut app = App::new("/tmp".to_string());
-        let mut s = sample_session("s1", 1, "one");
-        s.margin.used_counts.insert("files".to_string(), 2);
-        s.margin.used_counts.insert("shell".to_string(), 1);
-        app.sessions.push(s);
-        app.active_session_id = Some("s1".to_string());
-        app.right_dock_mode = RightDockMode::Margin;
-        app.set_focus(FocusPane::RightDock);
-        let visible = app.visible_used_indices();
-        assert_eq!(visible, vec![0, 4]);
-        app.used_cursor_idx = visible[0];
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1);
-        assert_eq!(app.used_cursor_idx, visible[1]);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 2);
-        assert_eq!(app.used_cursor_idx, visible[0]);
-    }
-
-    #[test]
-    fn model_picker_mouse_scroll_moves_provider_cursor_on_providers_tab() {
-        let mut app = App::new("/tmp".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "m-1".into(),
-                name: "Claude".into(),
-                family: "Claude".into(),
-                provider_slug: Some("antigravity".into()),
-                ..Default::default()
+        // Archive s1 via SSE SessionUpsert at t=1_200 (during freeze window).
+        let mut s1_arch = s1.clone();
+        s1_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 1_200,
+            parked_before_archive: false,
+        };
+        s1_arch.bucket = None;
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::SessionUpsert { session: s1_arch },
             },
-            ModelEntry {
-                id: "m-2".into(),
-                name: "Gemini".into(),
-                family: "Gemini".into(),
-                provider_slug: Some("gemini-web".into()),
-                ..Default::default()
-            },
-        ];
-        app.overlay = ActiveOverlay::ModelPicker;
-        app.picker_config_mode = true;
-        app.picker.config_tab = PickerConfigTab::Providers;
-        assert_eq!(app.visible_providers().len(), 2);
-        app.picker.provider_cursor_idx = 0;
-        app.scroll_by(1, 0, 0);
-        assert_eq!(app.picker.provider_cursor_idx, 1);
-        assert_eq!(app.picker.selected_idx, 0);
-        app.scroll_by(-1, 0, 0);
-        assert_eq!(app.picker.provider_cursor_idx, 0);
-    }
-
-    #[test]
-    fn pi_agy_config_visibility_fallback_and_family_scoped_provider_toggle() {
-        let mut app = App::new("/tmp".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "gem-pro".into(),
-                name: "Gemini Pro".into(),
-                family: "Gemini".into(),
-                provider: agy_core::types::ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".into()),
-                supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
-                ..Default::default()
-            },
-            ModelEntry {
-                id: "claude-s".into(),
-                name: "Claude Sonnet".into(),
-                family: "Claude".into(),
-                provider: agy_core::types::ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".into()),
-                supported_efforts: vec![EffortLevel::Medium],
-                ..Default::default()
-            },
-        ];
-
-        app.config.model_effort.hidden_providers = vec!["antigravity".into()];
-        let fallback_rows = app.visible_models_with("", false);
-        assert_eq!(
-            fallback_rows
-                .iter()
-                .filter(|r| matches!(r, PickerRow::Model { .. }))
-                .count(),
-            2
+            1_200,
         );
 
-        app.config.model_effort.shown_models = vec!["antigravity/claude-s".into()];
-        let visible_rows = app.visible_models_with("", false);
-        let ids: Vec<String> = visible_rows
-            .into_iter()
-            .map(|r| {
-                let PickerRow::Model { model, .. } = r;
-                model.id
-            })
-            .collect();
-        assert_eq!(ids, vec!["claude-s".to_string()]);
+        // During freeze window (t=1_200): s1 remains as a tombstone in sidebar_sessions so s2
+        // does not shift up into row 0.
+        let frozen_sidebar = app.sidebar_sessions(1_200);
+        assert_eq!(frozen_sidebar.len(), 2);
+        assert_eq!(frozen_sidebar[0].id, s1.id);
+        assert_eq!(frozen_sidebar[1].id, s2.id);
+        assert!(app.view.frozen_slots.is_tombstoned(&s1.id));
 
-        app.overlay = ActiveOverlay::ModelPicker;
-        app.picker_config_mode = true;
-        app.picker.config_tab = PickerConfigTab::Providers;
-        let provs = app.visible_providers();
-        assert_eq!(provs.len(), 1);
-        assert!(provs.iter().all(|(_, _, hidden)| *hidden));
-        assert_eq!(provs[0].0, "antigravity");
+        // Pressing '1' in sidebar MUST NOT jump to tombstoned s1 (nor shift '1' to s2)!
+        let jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_250);
+        assert!(jump1.is_empty());
+        assert_ne!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
 
-        app.picker.provider_cursor_idx = 0;
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
-        assert!(matches!(cmds.as_slice(), [HubCommand::UpdateConfig(_)]));
-        assert!(!app.is_provider_hidden("antigravity"));
+        // Pressing '1' in switcher MUST ALSO block jumping to tombstoned s1!
+        app.open_switcher("", 1_300);
+        let sw_jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_310);
+        assert!(sw_jump1.is_empty());
+        assert!(app.modal.is_switcher());
+
+        // Pressing '2' in switcher jumps cleanly to active s2!
+        let sw_jump2 = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 1_320);
+        assert!(matches!(
+            sw_jump2.as_slice(),
+            [HubCommand::LoadSessionDetail(id)] if id == &s2.id
+        ));
+        assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+
+        // Once freeze expires (t=3_000), flushing drops tombstoned s1 from sidebar_sessions.
+        app.flush_expired_freezes(3_000);
+        let post_sidebar = app.sidebar_sessions(3_000);
+        assert_eq!(post_sidebar.len(), 1);
+        assert_eq!(post_sidebar[0].id, s2.id);
     }
 
     #[test]
-    fn detail_race_guard_scroll_reset_sessionless_slash_and_ctrl_d_modes() {
-        let mut app = App::new("/tmp/base".to_string());
-        let s1 = sample_session("s1", 1, "One");
-        let s2 = sample_session("s2", 2, "Two");
-        app.sessions = vec![s1.clone(), s2.clone()];
-        app.active_session_id = Some("s1".to_string());
-        app.pending_detail_session_id = Some("s2".to_string());
-        app.scroll_offset_from_bottom = 9;
-        app.margin_scroll = 4;
-        app.btw_scroll = 3;
+    fn left_sidebar_direct_triage_hotkeys_and_filters_preserve_slots_without_false_tombstones() {
+        let mut s1 = sample_session("s1", 1, "Auth");
+        s1.triage.cluster = Some("auth".into());
+        s1.triage.rev = 2;
+        s1.bucket = Some(TriageBucket::Idle);
 
-        app.apply_session_detail(SessionDetail {
-            summary: s1.clone(),
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-        assert_eq!(app.active_session_id.as_deref(), Some("s1"));
-        assert_eq!(app.scroll_offset_from_bottom, 9);
+        let mut s2 = sample_session("s2", 2, "Runner");
+        s2.triage.cluster = Some("infra".into());
+        s2.phase = SessionPhase::Working;
+        s2.bucket = Some(TriageBucket::Running);
 
-        app.apply_session_detail(SessionDetail {
-            summary: s2.clone(),
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-        assert_eq!(app.active_session_id.as_deref(), Some("s2"));
-        assert_eq!(app.pending_detail_session_id, None);
-        assert_eq!(app.scroll_offset_from_bottom, 0);
-        assert_eq!(app.margin_scroll, 0);
-        assert_eq!(app.btw_scroll, 0);
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+        assert_eq!(app.view.focus, FocusPane::LeftSessions);
 
-        app.active_session_id = None;
-        app.composer = "/new ./sub -w feat".to_string();
-        let new_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        // Move cursor to s1 (Running s2 is row 0, Idle s1 is row 1) and press 'p' -> direct park toggle CAS.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_010);
+        let park_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 1_020);
         assert!(matches!(
-            new_cmds.as_slice(),
-            [HubCommand::CreateSession(req)]
-                if req.cwd.ends_with("/tmp/base/sub")
-                    && req.auto_worktree_slug.as_deref() == Some("feat")
+            park_cmds.as_slice(),
+            [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id
+                && req.expected_triage_rev == 2
+                && req.parked == Some(true)
+                && req.cluster.is_none()
+                && req.waiting_on.is_none()
         ));
 
-        app.composer = "/mod".to_string();
-        app.editor.set_text("/mod".to_string());
-        app.editor.enter_insert_mode();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 25);
-        assert_eq!(app.composer, "/model ");
+        // Direct 'c' opens TriageEditor on Cluster field; 'w' opens on WaitingOn field.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 1_030);
+        assert!(matches!(
+            app.modal,
+            AppModal::TriageEditor(ref te)
+            if te.session_id == s1.id && te.active_field == TriageEditorField::Cluster
+        ));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_035);
 
-        app.composer = "/model".to_string();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 30);
-        assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
-        app.overlay = ActiveOverlay::None;
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 1_040);
+        assert!(matches!(
+            app.modal,
+            AppModal::TriageEditor(ref te)
+            if te.session_id == s1.id && te.active_field == TriageEditorField::WaitingOn
+        ));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_045);
 
-        app.focus = FocusPane::CenterComposer;
-        app.composer = "hello".to_string();
-        app.editor.set_text("hello".to_string());
-        app.editor.enter_normal_mode();
-        app.scroll_offset_from_bottom = 25;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 40);
-        assert_eq!(app.scroll_offset_from_bottom, 15);
-        assert!(!app.should_quit);
+        // Pressing 'C' filters immediately to first sorted cluster ("auth" -> only s1),
+        // and s2 MUST NOT linger as a false tombstone!
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT), 1_050);
+        assert_eq!(app.view.cluster_filter.as_deref(), Some("auth"));
+        let auth_rows = app.sidebar_sessions(1_050);
+        assert_eq!(auth_rows.len(), 1);
+        assert_eq!(auth_rows[0].id, s1.id);
+        assert!(!app.view.frozen_slots.is_tombstoned(&s2.id));
 
-        app.composer.clear();
-        app.editor.set_text(String::new());
-        app.editor.enter_insert_mode();
-        let quit_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 50);
-        assert!(matches!(quit_cmds.as_slice(), [HubCommand::Quit]) || app.should_quit);
+        // Pressing 'C' again cycles to "infra" (hiding s1 in slot 1, showing only s2 in slot 2).
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT), 1_060);
+        assert_eq!(app.view.cluster_filter.as_deref(), Some("infra"));
+        let infra_rows = app.sidebar_sessions(1_060);
+        assert_eq!(infra_rows.len(), 1);
+        assert_eq!(infra_rows[0].id, s2.id);
+
+        // Pressing '1' while filtered to "infra" MUST still jump to slot-1 session s1 (not s2)!
+        let jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_070);
+        assert!(matches!(
+            jump1.as_slice(),
+            [HubCommand::LoadSessionDetail(id)] if id == &s1.id
+        ));
+
+        // Refocus sidebar and press '0' -> clears filters immediately.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_080);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE), 1_090);
+        assert_eq!(app.view.cluster_filter, None);
+        assert_eq!(app.view.triage_bucket_filter, None);
+        assert_eq!(app.sidebar_sessions(1_090).len(), 2);
     }
 
     #[test]
-    fn rf4_picker_hl_jk_and_enter_respect_canonical_keys_and_non_reasoning_noop() {
-        let mut app = App::new("/tmp/gravityzilla".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "shared-id".into(),
-                name: "Shared Agy".into(),
-                family: "Gemini".into(),
-                supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
-                quota_group_key: Some("gemini".into()),
-                leaving_soon: false,
-                provider: agy_core::types::ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".into()),
-                provider_source: agy_core::types::ProviderSourceKind::Extension,
-                default_effort: None,
+    fn triage_editor_includes_failed_existing_blocker_and_reopens_on_cas_conflict() {
+        let mut s1 = sample_session("s1", 1, "Dependent");
+        let mut s2 = sample_session("s2", 2, "Failed Blocker");
+        s2.phase = SessionPhase::Failed;
+        s1.triage.rev = 3;
+        s1.triage.waiting_on = BTreeSet::from([s2.id.clone()]);
+
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+        app.open_triage_editor(s1.id.clone());
+        match &app.modal {
+            AppModal::TriageEditor(te) => {
+                assert!(
+                    te.candidate_sessions.iter().any(|(id, _)| id == &s2.id),
+                    "existing failed blocker in waiting_on must remain visible so user can uncheck it"
+                );
+            }
+            other => panic!("expected TriageEditor, got {other:?}"),
+        }
+
+        // Submit editor, then simulate 409 CAS conflict returning latest rev=8.
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+        let req = match cmds.as_slice() {
+            [HubCommand::PatchTriage { req, .. }] => req.clone(),
+            other => panic!("expected PatchTriage, got {other:?}"),
+        };
+        assert_eq!(app.modal, AppModal::None);
+
+        let mut latest = s1.clone();
+        latest.triage.rev = 8;
+        app.on_patch_triage_error(
+            &s1.id,
+            &req,
+            Some(latest),
+            "patch_triage conflict (409 Conflict): stale triage_rev (latest rev=8)".into(),
+            120,
+        );
+        assert_eq!(app.replica.sessions[&s1.id].triage.rev, 8);
+        match &app.modal {
+            AppModal::TriageEditor(te) => {
+                assert_eq!(te.expected_triage_rev, 8);
+                assert!(
+                    te.error_notice
+                        .as_deref()
+                        .is_some_and(|e| e.contains("latest rev=8"))
+                );
+            }
+            other => panic!("expected reopened TriageEditor with refreshed rev, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concurrent_second_elicitation_preserves_in_progress_form_input() {
+        let s1 = sample_session("s1", 1, "One");
+        let mut app = seed_app(vec![s1]);
+
+        let mk_elicit = |id: &str| agy_protocol::session::ElicitationRequest {
+            request_id: id.into(),
+            session_id: "s1".into(),
+            toast_id: format!("t-{id}"),
+            title: "Input".into(),
+            message: "Branch?".into(),
+            url: None,
+            is_url: false,
+            fields: vec![agy_protocol::session::ElicitField {
+                name: "branch".into(),
+                label: "Branch".into(),
+                required: true,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            }],
+            created_at_ms: 10,
+        };
+
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::ElicitationRequested {
+                    elicitation: mk_elicit("el-1"),
+                },
             },
-            ModelEntry {
-                id: "shared-id".into(),
-                name: "Shared Ext".into(),
-                family: "opencode-free".into(),
-                supported_efforts: Vec::new(),
-                quota_group_key: None,
-                leaving_soon: false,
-                provider: agy_core::types::ProviderKind::External,
-                provider_slug: Some("opencode-free".into()),
-                provider_source: agy_core::types::ProviderSourceKind::ModelsJson,
-                default_effort: None,
+            20,
+        );
+        for ch in "feat/wip".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 30);
+        }
+
+        // Second elicitation arrives while user is typing in el-1: MUST NOT wipe el-1's editor!
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 3,
+                payload: HubPayload::ElicitationRequested {
+                    elicitation: mk_elicit("el-2"),
+                },
             },
-        ];
-        app.config.model_effort.model_order = Some(vec![
-            "antigravity/shared-id".into(),
-            "opencode-free/shared-id".into(),
+            40,
+        );
+        match &app.modal {
+            AppModal::Elicitation {
+                request_id,
+                text_editor,
+                ..
+            } => {
+                assert_eq!(request_id, "el-1");
+                assert_eq!(text_editor.text, "feat/wip");
+            }
+            other => panic!("expected el-1 Elicitation modal preserved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived() {
+        let s1 = sample_session("s1", 1, "Viewed");
+        let mut s2 = sample_session("s2", 2, "Unread Switch");
+        s2.unread_done = true;
+        s2.last_completed_turn_seq = 12;
+        s2.last_read_seq = 4;
+
+        let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+        // 1. Live SSE SessionUpsert marking viewed active session unread auto-emits MarkRead.
+        let mut s1_done = s1.clone();
+        s1_done.unread_done = true;
+        s1_done.last_completed_turn_seq = 5;
+        let cmds = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 5,
+                payload: HubPayload::SessionUpsert {
+                    session: s1_done.clone(),
+                },
+            },
+            200,
+        );
+        assert!(matches!(
+            cmds.as_slice(),
+            [HubCommand::MarkRead {
+                session_id,
+                up_to_seq: 5,
+            }] if session_id == &s1.id
+        ));
+
+        // Unrelated update with same unread state must not spam MarkRead.
+        let mut s1_title = s1_done;
+        s1_title.title = "Renamed".into();
+        let spam_cmds = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 6,
+                payload: HubPayload::SessionUpsert { session: s1_title },
+            },
+            210,
+        );
+        assert!(spam_cmds.is_empty());
+
+        // 2. Switching to unread s2 emits ONLY LoadSessionDetail; apply_session_detail emits MarkRead once.
+        let switch_cmds = app.select_viewed_session(&s2.id, 220);
+        assert!(matches!(
+            switch_cmds.as_slice(),
+            [HubCommand::LoadSessionDetail(id)] if id == &s2.id
+        ));
+        let detail_cmds = app.apply_session_detail(
+            SessionDetailEnvelope {
+                hub_epoch: 1,
+                snapshot_seq: 12,
+                summary: s2.clone(),
+                messages: Vec::new(),
+                btw_tabs: Vec::new(),
+                active_btw_tab: None,
+                full_margin: MarginSummary::default(),
+            },
+            230,
+        );
+        assert!(matches!(
+            detail_cmds.as_slice(),
+            [HubCommand::MarkRead {
+                session_id,
+                up_to_seq: 12,
+            }] if session_id == &s2.id
+        ));
+
+        // 3. coalesce_batch_commands keeps only one MarkRead per session with max up_to_seq.
+        let coalesced = coalesce_batch_commands(vec![
+            HubCommand::MarkRead {
+                session_id: s2.id.clone(),
+                up_to_seq: 10,
+            },
+            HubCommand::MarkRead {
+                session_id: s2.id.clone(),
+                up_to_seq: 14,
+            },
         ]);
-        app.sessions.push(sample_session("s-1", 1, "Main"));
-        app.active_session_id = Some("s-1".into());
-        app.picker.model_efforts.insert("antigravity/shared-id".into(), EffortLevel::Low);
-        app.picker.model_efforts.insert("opencode-free/shared-id".into(), EffortLevel::High);
-
-        app.open_model_picker();
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 10);
-        assert_eq!(
-            app.picker.model_efforts.get("antigravity/shared-id"),
-            Some(&EffortLevel::High)
-        );
-        assert_eq!(
-            app.picker.model_efforts.get("opencode-free/shared-id"),
-            Some(&EffortLevel::High)
-        );
-
-        let boundary_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), 15);
-        assert!(boundary_cmds.is_empty());
-        assert_eq!(
-            app.config.model_effort.model_order.as_deref(),
-            Some(
-                [
-                    "antigravity/shared-id".to_string(),
-                    "opencode-free/shared-id".to_string(),
-                ]
-                .as_slice()
-            )
-        );
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
-        let noop_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 30);
-        assert!(noop_cmds.is_empty());
-        assert_eq!(app.picker.model_efforts.get("opencode-free/shared-id"), Some(&EffortLevel::High));
-
-        let enter_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
         assert!(matches!(
-            enter_cmds.as_slice(),
-            [HubCommand::UpdateModel { req, .. }]
-            if req.model_id.as_deref() == Some("opencode-free/shared-id")
-                && req.desired_effort.is_none()
-                && !req.toggle_lock
+            coalesced.as_slice(),
+            [HubCommand::MarkRead {
+                session_id,
+                up_to_seq: 14,
+            }] if session_id == &s2.id
         ));
-    }
 
-    #[test]
-    fn rf1_app_new_ignores_tmp_home_unless_explicitly_injected() {
-        let mut default_app = App::new("/tmp".to_string());
-        let mut s = sample_session("s1", 1, "(empty session)");
-        s.cwd = "/tmp".to_string();
-        s.message_count = 0;
-        s.touched = false;
-        default_app.sessions = vec![s.clone()];
-        default_app.active_session_id = Some("s1".to_string());
-        assert!(!default_app.is_active_cwd_home());
-        default_app.composer = "hello world".to_string();
-        let cmds = default_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
-        assert_eq!(default_app.overlay, ActiveOverlay::None);
-        assert!(matches!(cmds.as_slice(), [HubCommand::SendPrompt { .. }]));
-
-        let mut home_app = App::with_home_dir("/tmp".to_string(), Some(PathBuf::from("/tmp")));
-        home_app.sessions = vec![s];
-        home_app.active_session_id = Some("s1".to_string());
-        assert!(home_app.is_active_cwd_home());
-        home_app.composer = "hello world".to_string();
-        let blocked = home_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
-        assert!(blocked.is_empty());
-        assert_eq!(home_app.overlay, ActiveOverlay::HomeDirGuard);
-    }
-
-    #[test]
-    fn rf2_keys_leader_and_model_picker_full_use_case_parity() {
-        let mut app = App::new("/tmp".to_string());
-        let mut s1 = sample_session("s1", 1, "Alpha");
-        let s2 = sample_session("s2", 2, "Beta");
-        s1.mode = PermissionMode::Default;
-        app.sessions = vec![s1, s2];
-        app.active_session_id = Some("s1".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "m-1".into(),
-                name: "Carbon".into(),
-                family: "Gemini".into(),
-                supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
-                provider_slug: Some("antigravity".into()),
-                ..Default::default()
+        // 4. Archived session emits zero MarkRead on apply_session_detail and apply_envelope.
+        let mut s_arch = sample_session("s-arch", 3, "Archived");
+        s_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 240,
+            parked_before_archive: false,
+        };
+        s_arch.unread_done = true;
+        s_arch.last_completed_turn_seq = 20;
+        app.replica.begin_hydration(s_arch.id.clone());
+        let arch_det_cmds = app.apply_session_detail(
+            SessionDetailEnvelope {
+                hub_epoch: 1,
+                snapshot_seq: 20,
+                summary: s_arch.clone(),
+                messages: Vec::new(),
+                btw_tabs: Vec::new(),
+                active_btw_tab: None,
+                full_margin: MarginSummary::default(),
             },
-            ModelEntry {
-                id: "m-2".into(),
-                name: "Sonnet".into(),
-                family: "Claude".into(),
-                supported_efforts: vec![EffortLevel::Medium],
-                provider_slug: Some("antigravity".into()),
-                ..Default::default()
-            },
-            ModelEntry {
-                id: "gw-1".into(),
-                name: "GW Carbon".into(),
-                family: "Gemini".into(),
-                provider: ProviderKind::GeminiWebTasks,
-                provider_slug: Some("gemini-web".into()),
-                ..Default::default()
-            },
-        ];
-
-        // Legacy pi-agy.json with modelLock = "alt+k" must NOT steal Alt+K prev_session
-        app.config.keymaps.model_lock = "alt+k".to_string();
-        let prev_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT), 10);
-        assert!(matches!(
-            prev_cmds.as_slice(),
-            [HubCommand::ActivateSession(id), HubCommand::LoadSessionDetail(_)] if id == "s2"
-        ));
-        let lock_cmds = app.handle_key(
-            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-            12,
+            250,
         );
-        assert!(matches!(lock_cmds.as_slice(), [HubCommand::UpdateModel { req, .. }] if req.toggle_lock));
+        assert!(arch_det_cmds.is_empty());
 
-        // KEYS Leader: Tab cycles group filter, 1/2/3 set ACP PermissionMode, a pre-fills /attach
-        app.overlay = ActiveOverlay::Leader;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
-        assert_eq!(app.leader_group_filter, Some(1));
-        assert_eq!(app.overlay, ActiveOverlay::Leader);
-        let mode_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 21);
-        assert_eq!(app.overlay, ActiveOverlay::None);
-        assert!(matches!(
-            mode_cmds.as_slice(),
-            [HubCommand::UpdateModel { req, .. }] if req.mode == Some(PermissionMode::Auto)
-        ));
+        let arch_sse_cmds = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 21,
+                payload: HubPayload::SessionUpsert { session: s_arch },
+            },
+            260,
+        );
+        assert!(
+            !arch_sse_cmds
+                .iter()
+                .any(|c| matches!(c, HubCommand::MarkRead { .. })),
+            "archived session must never emit MarkRead, got {arch_sse_cmds:?}"
+        );
+    }
 
-        app.overlay = ActiveOverlay::Leader;
-        let attach_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 22);
-        assert!(attach_cmds.is_empty());
-        assert_eq!(app.composer, "/attach ");
-        assert_eq!(app.editor.vim_mode(), VimMode::Insert);
+    #[test]
+    fn bootstrap_prunes_deleted_drafts_and_restore_failed_prompt_ignores_deleted_session() {
+        let s1 = sample_session("s1", 1, "Alive");
+        let ghost = SessionId::from("ghost");
+        let mut app = seed_app(vec![s1.clone()]);
+        app.view
+            .session_drafts
+            .insert(ghost.clone(), ("old draft".into(), 3));
+        app.view.btw_drafts.insert(ghost.clone(), ("old btw".into(), 2));
+        app.view.attachment_drafts.insert(
+            ghost.clone(),
+            vec![AttachmentPayload {
+                filename: "a.png".into(),
+                mime_type: "image/png".into(),
+                base64_data: "AAAA".into(),
+            }],
+        );
+        app.view.home_guard_approved_sessions.insert(ghost.clone());
 
-        app.open_model_picker();
-        app.picker.selected_idx = 0;
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 30);
-        assert_eq!(app.picker.selected_idx, 2);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 31);
-        assert_eq!(app.picker.selected_idx, 0);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), 32);
+        app.restore_failed_prompt(
+            &ghost,
+            "should drop".into(),
+            vec![AttachmentPayload {
+                filename: "b.png".into(),
+                mime_type: "image/png".into(),
+                base64_data: "BBBB".into(),
+            }],
+        );
         assert_eq!(
-            app.config.model_effort.model_order.as_ref().map(|v| v[0].as_str()),
-            Some("antigravity/m-2")
+            app.view.session_drafts.get(&ghost).map(|(t, _)| t.as_str()),
+            Some("old draft")
         );
 
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 33);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 34);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 35);
-        assert!(app.picker.search_mode);
-        assert_eq!(app.picker.query, "gw");
-        // Single Esc clears query AND exits search_mode
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 36);
-        assert!(!app.picker.search_mode);
-        assert!(app.picker.query.is_empty());
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 37);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 38);
-        assert_eq!(app.picker.config_tab, PickerConfigTab::Providers);
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 39);
-        for ch in ['w', 'e', 'b'] {
-            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 40);
-        }
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 41);
-        let filtered_provs = app.visible_providers();
-        assert_eq!(filtered_provs.len(), 1);
-        assert_eq!(filtered_provs[0].0, "gemini-web");
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 42);
-        assert!(app.visual_select.is_active());
-    }
-
-    #[test]
-    fn rf3_sessions_active_empty_visible_search_lock_and_esc_unwind() {
-        let mut app = App::new("/tmp/proj".to_string());
-        let mut empty_active = sample_session("s-empty", 1, "(empty session)");
-        empty_active.cwd = "/tmp/proj".to_string();
-        empty_active.message_count = 0;
-        empty_active.touched = false;
-        let mut other_empty = sample_session("s-empty-2", 2, "(empty 2)");
-        other_empty.cwd = "/tmp/proj".to_string();
-        other_empty.message_count = 0;
-        other_empty.touched = false;
-        let mut populated = sample_session("s-pop", 3, "Design sandbox");
-        populated.cwd = "/tmp/proj".to_string();
-        populated.message_count = 4;
-
-        app.sessions = vec![empty_active, other_empty, populated];
-        app.active_session_id = Some("s-empty".to_string());
-
-        app.open_switcher("", 100);
-        let items = app.build_switcher_items();
-        assert!(matches!(
-            items.first(),
-            Some(DisplaySwitcherItem::Session { row, .. }) if row.session_id == "s-empty"
-        ));
-        assert!(items.iter().any(|it| matches!(
-            it,
-            DisplaySwitcherItem::Session { row, .. } if row.session_id == "s-empty-2"
-        )));
-        assert!(items.iter().any(|it| matches!(
-            it,
-            DisplaySwitcherItem::HiddenEmptyToggle {
-                count: 0,
-                expanded: true
-            }
-        )));
-        app.switcher.toggle_empty_expanded(&app.sessions);
-        let collapsed_items = app.build_switcher_items();
-        assert!(collapsed_items.iter().any(|it| matches!(
-            it,
-            DisplaySwitcherItem::HiddenEmptyToggle {
-                count: 1,
-                expanded: false
-            }
-        )));
-        assert!(!collapsed_items.iter().any(|it| matches!(
-            it,
-            DisplaySwitcherItem::Session { row, .. } if row.session_id == "s-empty-2"
-        )));
-        app.switcher.toggle_empty_expanded(&app.sessions);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 110);
-        for ch in "Design".chars() {
-            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 111);
-        }
-        let lock_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 112);
-        assert!(lock_cmds.is_empty());
-        assert!(!app.switcher_search_mode);
-        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
-        assert_eq!(app.switcher.query, "Design");
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 113);
-        assert!(app.switcher.query.is_empty());
-        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 114);
-        assert_eq!(app.switcher.query, "@");
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 115);
-        assert!(app.switcher.query.is_empty());
-        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 116);
-        assert_eq!(app.overlay, ActiveOverlay::None);
-    }
-
-    #[test]
-    fn rf3_home_dir_guard_and_pick_folder_preserve_draft_and_attachments() {
-        let tmp = std::env::temp_dir().join(format!(
-            "agy-rf3-home-guard-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let home = tmp.join("home");
-        let proj = home.join("Projects").join("demo-app");
-        std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-
-        let mut app = App::with_home_dir(home.display().to_string(), Some(home.clone()));
-        let mut s_home = sample_session("s-home", 1, "(empty session)");
-        s_home.cwd = home.display().to_string();
-        s_home.message_count = 0;
-        s_home.touched = false;
-        app.sessions = vec![s_home];
-        app.active_session_id = Some("s-home".to_string());
-
-        app.editor.set_text("fix bug in main.rs".to_string());
-        app.sync_composer_from_editor();
-        app.queued_attachments.push(AttachmentPayload {
-            filename: "shot.png".to_string(),
-            mime_type: "image/png".to_string(),
-            base64_data: "AAAA".to_string(),
+        let _ = app.apply_bootstrap(BootstrapResponse {
+            hub_epoch: 2,
+            snapshot_seq: 1,
+            sessions: vec![s1],
+            models: Vec::new(),
+            pinned_model_ids: Vec::new(),
+            quota: QuotaSnapshot::default(),
+            active_toasts: Vec::new(),
+            toast_inbox: Vec::new(),
+            pending_dialogs: Vec::new(),
+            pending_elicitations: Vec::new(),
+            web_chats: Vec::new(),
+            available_commands: Vec::new(),
+            saved_model_efforts: BTreeMap::new(),
+            runtime_config: PublicRuntimeConfig::default(),
         });
+        assert!(!app.view.session_drafts.contains_key(&ghost));
+        assert!(!app.view.btw_drafts.contains_key(&ghost));
+        assert!(!app.view.attachment_drafts.contains_key(&ghost));
+        assert!(!app.view.home_guard_approved_sessions.contains(&ghost));
 
-        // First Enter in ~ triggers HomeDirGuard without losing draft or attachment
-        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
-        assert!(cmds.is_empty());
-        assert_eq!(app.overlay, ActiveOverlay::HomeDirGuard);
-        assert_eq!(app.composer, "fix bug in main.rs");
-        assert_eq!(app.queued_attachments.len(), 1);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 20);
-        assert!(app.folder_picker.is_some());
-        assert_eq!(app.composer, "fix bug in main.rs");
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 22);
-        assert!(app.folder_picker.is_none());
-        assert_eq!(app.overlay, ActiveOverlay::None);
-        assert_eq!(app.composer, "fix bug in main.rs");
-        assert_eq!(app.queued_attachments.len(), 1);
-
-        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT), 25);
-        assert!(app.folder_picker.is_some());
-        let create_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 30);
-        assert!(matches!(
-            create_cmds.as_slice(),
-            [HubCommand::CreateSession(req)] if Path::new(&req.cwd) == proj
-        ));
-        assert!(app.pending_folder_draft.is_some());
-
-        let mut s_new = sample_session("s-new", 2, "(empty session)");
-        s_new.cwd = proj.display().to_string();
-        s_new.message_count = 0;
-        app.apply_session_detail(SessionDetail {
-            summary: s_new,
-            messages: Vec::new(),
-            btw_tabs: Vec::new(),
-            active_btw_tab: None,
-        });
-        assert_eq!(app.active_session_id.as_deref(), Some("s-new"));
-        assert_eq!(app.composer, "fix bug in main.rs");
-        assert_eq!(app.queued_attachments.len(), 1);
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        app.restore_failed_prompt(&ghost, "dropped".into(), Vec::new());
+        assert!(!app.view.session_drafts.contains_key(&ghost));
     }
 
     #[test]
-    fn rf5_modal_mouse_guard_blocks_click_through_and_handles_rail() {
-        let mut app = App::new("/tmp".to_string());
-        let s1 = sample_session("s1", 1, "One");
-        let s2 = sample_session("s2", 2, "Two");
-        app.sessions = vec![s1, s2];
-        app.active_session_id = Some("s1".to_string());
-        {
-            let mut cache = app.ui_cache.borrow_mut();
-            cache.left_card_hitboxes.push((Rect::new(0, 2, 20, 2), 1));
-            cache.switcher_row_hitboxes.push((Rect::new(30, 5, 40, 1), 1));
-            cache.leader_hitboxes.push((Rect::new(100, 4, 12, 1), 'p'));
+    fn viewed_archive_and_removal_without_fallback_cancels_hydration_and_resets_scroll() {
+        let s1 = sample_session("s1", 1, "Only");
+        let mut app = seed_app(vec![s1.clone()]);
+        app.replica.begin_hydration(s1.id.clone());
+        app.view.scroll_offset_from_bottom = 9;
+        app.view.margin_scroll = 7;
+        app.view.btw_scroll = 5;
+
+        let mut s1_arch = s1.clone();
+        s1_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 50,
+            parked_before_archive: false,
+        };
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::SessionUpsert { session: s1_arch },
+            },
+            50,
+        );
+        assert_eq!(app.view.viewed_session_id, None);
+        assert!(!app.replica.is_hydrating(&s1.id));
+        assert_eq!(app.view.scroll_offset_from_bottom, 0);
+        assert_eq!(app.view.margin_scroll, 0);
+        assert_eq!(app.view.btw_scroll, 0);
+        assert!(
+            app.view
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("archived"))
+        );
+
+        let mut app2 = seed_app(vec![s1.clone()]);
+        app2.replica.begin_hydration(s1.id.clone());
+        app2.view.scroll_offset_from_bottom = 4;
+        app2.view.margin_scroll = 6;
+        app2.view.btw_scroll = 3;
+        let _ = app2.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::SessionRemoved {
+                    session_id: s1.id.0.clone(),
+                },
+            },
+            60,
+        );
+        assert_eq!(app2.view.viewed_session_id, None);
+        assert!(!app2.replica.is_hydrating(&s1.id));
+        assert_eq!(app2.view.scroll_offset_from_bottom, 0);
+        assert_eq!(app2.view.margin_scroll, 0);
+        assert_eq!(app2.view.btw_scroll, 0);
+    }
+
+    #[test]
+    fn margin_dock_g_then_k_scrolls_up_immediately_after_render() {
+        let s1 = sample_session("s1", 1, "Main");
+        let mut app = seed_app(vec![s1]);
+        if let Some(ref mut det) = app.replica.active_detail {
+            det.full_margin.sess_summary = Some("Long overview".into());
+            det.full_margin.diag_ok = false;
+            det.full_margin.diag_errors = 4;
+            det.full_margin.diag_items = (0..4)
+                .map(|i| agy_protocol::session::DiagAlert {
+                    file: format!("file{i}.rs"),
+                    summary: "error".into(),
+                })
+                .collect();
+            det.full_margin.watchdog_ok = false;
+            det.full_margin.watchdog_alert = Some("watch alert".into());
+        }
+        let theme = crate::theme::ThemeStyles::from_palette(
+            crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &theme,
+                100,
+            ));
+        })
+        .unwrap();
+        let frame_out = out.unwrap();
+        let expected_max = frame_out.margin_max_scroll.expect("margin rendered");
+        assert!(expected_max > 0);
+        app.apply_frame_output(frame_out);
+
+        app.set_focus(FocusPane::RightDock);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), 110);
+        assert_eq!(app.view.margin_scroll, expected_max);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 120);
+        assert_eq!(app.view.margin_scroll, expected_max - 1);
+    }
+
+    #[test]
+    fn left_cursor_clamps_on_shrink_and_triage_editor_prunes_archived_and_preserves_focus_on_409() {
+        let mut s1 = sample_session("s1", 1, "Main");
+        s1.triage.rev = 2;
+        let mut s2 = sample_session("s2", 2, "Blocker");
+        s2.bucket = Some(TriageBucket::Running);
+        s2.phase = SessionPhase::Working;
+        let mut s3 = sample_session("s3", 3, "Other");
+        s3.bucket = Some(TriageBucket::Idle);
+
+        let mut app = seed_app(vec![s1.clone(), s2.clone(), s3.clone()]);
+        app.view.left_cursor_idx = 2;
+
+        // Archive s3 -> sidebar shrinks to 2 items, left_cursor_idx clamps to 1.
+        let mut s3_arch = s3.clone();
+        s3_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 10,
+            parked_before_archive: false,
+        };
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 2,
+                payload: HubPayload::SessionUpsert {
+                    session: s3_arch.clone(),
+                },
+            },
+            10,
+        );
+        app.flush_expired_freezes(2_000);
+        assert_eq!(app.view.left_cursor_idx, 1);
+
+        // Open TriageEditor on WaitingOn field with s2 selected in waiting_on.
+        app.open_triage_editor_with_field(s1.id.clone(), TriageEditorField::WaitingOn);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 2_010);
+
+        // Archive s2 via SSE -> removed from both candidate_sessions and waiting_on.
+        let mut s2_arch = s2.clone();
+        s2_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 2_020,
+            parked_before_archive: false,
+        };
+        let _ = app.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 1,
+                seq: 3,
+                payload: HubPayload::SessionUpsert { session: s2_arch },
+            },
+            2_020,
+        );
+        match &app.modal {
+            AppModal::TriageEditor(te) => {
+                assert!(!te.candidate_sessions.iter().any(|(id, _)| id == &s2.id));
+                assert!(!te.waiting_on.contains(&s2.id));
+            }
+            other => panic!("expected TriageEditor, got {other:?}"),
         }
 
-        // While SessionSwitcher modal is open, clicking left sidebar coordinates MUST NOT leak through!
-        app.open_switcher("", 100);
-        let leak_cmds = app.handle_mouse_at(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 5,
-                row: 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            110,
-        );
-        assert!(leak_cmds.is_empty());
-        assert_eq!(app.active_session_id.as_deref(), Some("s1"));
-        assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
+        // Submit from WaitingOn field and simulate 409 conflict -> preserves active_field.
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 2_030);
+        let req = match cmds.as_slice() {
+            [HubCommand::PatchTriage { req, .. }] => req.clone(),
+            other => panic!("expected PatchTriage, got {other:?}"),
+        };
+        let mut latest = s1.clone();
+        latest.triage.rev = 9;
+        app.on_patch_triage_error(&s1.id, &req, Some(latest), "stale rev".into(), 2_040);
+        match &app.modal {
+            AppModal::TriageEditor(te) => {
+                assert_eq!(te.active_field, TriageEditorField::WaitingOn);
+                assert_eq!(te.expected_triage_rev, 9);
+            }
+            other => panic!("expected reopened TriageEditor, got {other:?}"),
+        }
 
-        // Single click selects row 1, second click within 450ms activates it!
-        let c1 = app.handle_mouse_at(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 35,
-                row: 5,
-                modifiers: KeyModifiers::NONE,
-            },
-            200,
+        // Sidebar 'p' quick-park 409 surfaces status_banner.
+        app.modal = AppModal::None;
+        let park_req = PatchTriageRequest {
+            expected_triage_rev: 2,
+            parked: Some(true),
+            cluster: None,
+            waiting_on: None,
+        };
+        app.on_patch_triage_error(
+            &s1.id,
+            &park_req,
+            None,
+            "patch_triage conflict (409 Conflict)".into(),
+            2_050,
         );
-        assert!(c1.is_empty());
-        assert_eq!(app.switcher.selected_idx, 1);
-        let c2 = app.handle_mouse_at(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 35,
-                row: 5,
-                modifiers: KeyModifiers::NONE,
-            },
-            400,
+        assert!(
+            app.view
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("409 Conflict"))
         );
-        assert!(matches!(c2.as_slice(), [HubCommand::ActivateSession(id), HubCommand::LoadSessionDetail(_)] if id == "s2"));
-        assert_eq!(app.overlay, ActiveOverlay::None);
-
-        // When pinned KEYS rail is visible (overlay == None), clicking 'p' opens ModelPicker!
-        app.leader_pinned = true;
-        let rail_cmds = app.handle_mouse_at(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 102,
-                row: 4,
-                modifiers: KeyModifiers::NONE,
-            },
-            500,
-        );
-        assert!(rail_cmds.is_empty());
-        assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
     }
 
     #[test]
-    fn empty_caption_enter_sends_attachments_and_orchestrator_blocks_effort() {
-        let mut app = App::new("/tmp/proj".to_string());
-        app.models = vec![
-            ModelEntry {
-                id: "gemini-pro-orchestrator".into(),
-                name: "Orchestrator (Carbon)".into(),
-                family: "Gemini".into(),
-                supported_efforts: Vec::new(),
-                quota_group_key: Some("gemini".into()),
-                leaving_soon: false,
-                provider: ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".into()),
-                provider_source: agy_core::types::ProviderSourceKind::Extension,
-                default_effort: None,
-            },
-        ];
-        app.sessions = vec![SessionSummary {
-            id: "s-orch".into(),
-            slot_number: 1,
-            title: "Orch chat".into(),
-            cwd: "/tmp/proj".into(),
-            model_id: "gemini-pro-orchestrator".into(),
-            model_name: "Orchestrator (Carbon)".into(),
-            provider: ProviderKind::AntigravityAcp,
-            provider_slug: Some("antigravity".into()),
-            desired_effort: EffortLevel::Medium,
-            effective_effort: EffortLevel::Medium,
-            touched: true,
-            message_count: 1,
+    fn orchestrator_preview_effort_returns_none_and_effort_commands_guard_capabilities() {
+        let orch = ModelEntry {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator (Neon)".into(),
+            family: "Antigravity".into(),
+            supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+            default_effort: Some(EffortLevel::High),
             ..Default::default()
-        }];
-        app.active_session_id = Some("s-orch".into());
+        };
+        let limited = ModelEntry {
+            id: "m-limited".into(),
+            name: "Limited".into(),
+            family: "Antigravity".into(),
+            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium],
+            default_effort: Some(EffortLevel::Medium),
+            ..Default::default()
+        };
+        let mut s1 = sample_session("s1", 1, "Main");
+        s1.model_id = "m-missing".into();
+        s1.model_name = "Missing Caps".into();
 
-        // /effort high and Alt+M refuse cleanly on Orchestrator.
-        let slash_cmds = app.dispatch_slash_command(
-            SlashCommand::Effort(Some(EffortLevel::High)),
-            100,
-        );
-        assert!(slash_cmds.is_empty());
-        assert!(
-            app.status_banner
-                .as_deref()
-                .is_some_and(|b| b.contains("does not support reasoning effort"))
-        );
-        app.status_banner = None;
-        let alt_m_cmds = app.handle_key(
-            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
-            200,
-        );
-        assert!(alt_m_cmds.is_empty());
-        assert!(
-            app.status_banner
-                .as_deref()
-                .is_some_and(|b| b.contains("does not support reasoning effort"))
+        let mut app = seed_app(vec![s1.clone()]);
+        assert_eq!(app.preview_effort_opt(&orch, EffortLevel::High), None);
+        assert_eq!(
+            crate::ui::preview_effort_opt(&app.view, &orch, EffortLevel::High),
+            None
         );
 
-        // Pressing Enter with empty composer + 1 queued image sends SendPrompt directly.
-        app.queued_attachments.push(AttachmentPayload {
-            filename: "shot.png".into(),
-            mime_type: "image/png".into(),
-            base64_data: "iVBORw0KGgo=".into(),
-        });
-        // Switching sessions isolates queued attachments instead of leaking them.
-        app.switch_session_draft(Some("s-other"));
-        assert!(app.queued_attachments.is_empty());
-        app.switch_session_draft(Some("s-orch"));
-        assert_eq!(app.queued_attachments.len(), 1);
-        let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 300);
-        assert_eq!(send_cmds.len(), 1);
-        match &send_cmds[0] {
-            HubCommand::SendPrompt { session_id, req } => {
-                assert_eq!(session_id, "s-orch");
-                assert!(req.text.is_empty());
-                assert_eq!(req.attachments.len(), 1);
-                assert_eq!(req.attachments[0].filename, "shot.png");
-            }
-            other => panic!("expected SendPrompt, got {other:?}"),
+        // Missing model capabilities: cycle_active_effort must be a safe no-op with notice.
+        let cycle_cmds = app.cycle_active_effort();
+        assert!(cycle_cmds.is_empty());
+        assert!(
+            app.view
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("unavailable"))
+        );
+
+        // SlashCommand::Effort(Some(Max)) clamps to Medium with notice.
+        app.replica.models = vec![limited];
+        if let Some(s) = app.replica.sessions.get_mut(&s1.id) {
+            s.model_id = "m-limited".into();
+            s.model_name = "Limited".into();
         }
-        assert!(app.queued_attachments.is_empty());
+        let clamp_cmds = app.dispatch_slash_command(SlashCommand::Effort(Some(EffortLevel::Max)), 10);
+        assert!(matches!(
+            clamp_cmds.as_slice(),
+            [HubCommand::PatchModel { req, .. }] if req.desired_effort == Some(EffortLevel::Medium)
+        ));
+        assert!(
+            app.view
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("using medium"))
+        );
     }
 }

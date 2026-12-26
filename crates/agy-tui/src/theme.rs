@@ -1,8 +1,9 @@
-use agy_core::dms_theme::{
+use agy_protocol::session::{PermissionMode, QuotaSeverity, ToastSeverity};
+use ratatui::style::{Color, Modifier, Style};
+
+use crate::widgets::dms_theme::{
     RgbColor, UiPalette, default_ghostty_fallback_palette, load_live_palette,
 };
-use agy_core::types::{QuotaSeverity, PermissionMode, ToastSeverity};
-use ratatui::style::{Color, Modifier, Style};
 
 pub const CANVAS_BG: Color = Color::Rgb(11, 12, 15);
 pub const MODAL_BG: Color = Color::Rgb(15, 17, 23);

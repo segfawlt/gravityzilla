@@ -1,0 +1,807 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use agy_protocol::config_dto::PiAgyConfig;
+use agy_protocol::session::{
+    AttachmentPayload, EffortLevel, ModelEntry, SessionId, SessionPhase, SessionSummaryLite,
+    WebChatImportEntry,
+};
+use agy_protocol::triage::TriageBucket;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
+use ratatui::layout::Rect;
+
+use crate::state::modal::PendingFolderDraft;
+use crate::widgets::switcher_state::{SwitcherRow, SwitcherState};
+use crate::widgets::visual_select::VisualRangeSelection;
+use crate::widgets::word_edit::{TextEditor, clamp_char_boundary};
+
+pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
+pub const BARE_ALT_MAX_MS: u64 = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightDockMode {
+    #[default]
+    Margin,
+    Btw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusPane {
+    LeftSessions,
+    #[default]
+    CenterComposer,
+    RightDock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneId {
+    LeftSessions,
+    CenterChat,
+    RightMargin,
+    BtwPane,
+    ModalPreview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneDragSelection {
+    pub pane: PaneId,
+    pub bounds: Rect,
+    pub anchor_col: u16,
+    pub anchor_row: u16,
+    pub head_col: u16,
+    pub head_row: u16,
+    pub active: bool,
+}
+
+impl Default for PaneDragSelection {
+    fn default() -> Self {
+        Self {
+            pane: PaneId::CenterChat,
+            bounds: Rect::default(),
+            anchor_col: 0,
+            anchor_row: 0,
+            head_col: 0,
+            head_row: 0,
+            active: false,
+        }
+    }
+}
+
+impl PaneDragSelection {
+    pub fn begin(pane: PaneId, bounds: Rect, col: u16, row: u16) -> Option<Self> {
+        if bounds.width == 0 || bounds.height == 0 {
+            return None;
+        }
+        let max_col = bounds.x.saturating_add(bounds.width - 1);
+        let max_row = bounds.y.saturating_add(bounds.height - 1);
+        if col < bounds.x || col > max_col || row < bounds.y || row > max_row {
+            return None;
+        }
+        Some(Self {
+            pane,
+            bounds,
+            anchor_col: col,
+            anchor_row: row,
+            head_col: col,
+            head_row: row,
+            active: true,
+        })
+    }
+
+    pub fn update_drag(&mut self, col: u16, row: u16) -> i16 {
+        let max_col = self
+            .bounds
+            .x
+            .saturating_add(self.bounds.width.saturating_sub(1));
+        let max_row = self
+            .bounds
+            .y
+            .saturating_add(self.bounds.height.saturating_sub(1));
+        self.head_col = col.clamp(self.bounds.x, max_col);
+        self.head_row = row.clamp(self.bounds.y, max_row);
+        if row <= self.bounds.y {
+            -1
+        } else if row >= max_row {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        let a = (self.anchor_row, self.anchor_col);
+        let b = (self.head_row, self.head_col);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    pub fn contains_cell(&self, col: u16, row: u16) -> bool {
+        if self.bounds.width == 0 || self.bounds.height == 0 {
+            return false;
+        }
+        let max_col = self.bounds.x.saturating_add(self.bounds.width - 1);
+        let max_row = self.bounds.y.saturating_add(self.bounds.height - 1);
+        if col < self.bounds.x || col > max_col || row < self.bounds.y || row > max_row {
+            return false;
+        }
+        let ((sr, sc), (er, ec)) = self.normalized();
+        if row < sr || row > er {
+            return false;
+        }
+        if sr == er {
+            col >= sc && col <= ec
+        } else if row == sr {
+            col >= sc
+        } else if row == er {
+            col <= ec
+        } else {
+            true
+        }
+    }
+
+    pub fn extract_text(&self, rendered_pane_lines: &[String]) -> String {
+        if self.bounds.width == 0 || self.bounds.height == 0 {
+            return String::new();
+        }
+        let ((sr, sc), (er, ec)) = self.normalized();
+        let pane_w = usize::from(self.bounds.width);
+        let mut out = Vec::new();
+        for abs_row in sr..=er {
+            let rel_row = usize::from(abs_row.saturating_sub(self.bounds.y));
+            let line = rendered_pane_lines
+                .get(rel_row)
+                .map(String::as_str)
+                .unwrap_or("");
+            let chars: Vec<char> = line.chars().collect();
+            let start_c = if abs_row == sr {
+                usize::from(sc.saturating_sub(self.bounds.x))
+            } else {
+                0
+            }
+            .min(pane_w);
+            let end_c = if abs_row == er {
+                usize::from(ec.saturating_sub(self.bounds.x)).saturating_add(1)
+            } else {
+                pane_w
+            }
+            .min(pane_w);
+            let slice_end = end_c.min(chars.len());
+            let slice_start = start_c.min(slice_end);
+            let segment: String = chars[slice_start..slice_end].iter().collect();
+            out.push(segment.trim_end_matches(' ').to_string());
+        }
+        out.join("\n")
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct BareAltDetector {
+    pressed_at_ms: Option<u64>,
+}
+
+impl BareAltDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&mut self) {
+        self.pressed_at_ms = None;
+    }
+
+    pub fn on_key_event(&mut self, key: &KeyEvent, now_ms: u64) -> bool {
+        match key.code {
+            KeyCode::Modifier(ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt) => {
+                match key.kind {
+                    KeyEventKind::Press => {
+                        if key.modifiers.intersects(
+                            KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::SUPER,
+                        ) {
+                            self.pressed_at_ms = None;
+                        } else {
+                            self.pressed_at_ms = Some(now_ms);
+                        }
+                        false
+                    }
+                    KeyEventKind::Repeat => false,
+                    KeyEventKind::Release => self
+                        .pressed_at_ms
+                        .take()
+                        .is_some_and(|t| now_ms.saturating_sub(t) <= BARE_ALT_MAX_MS),
+                }
+            }
+            _ => {
+                self.pressed_at_ms = None;
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightDockTabHit {
+    Overview,
+    Btw,
+    NewBtwTab,
+    SelectBtwTab(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplaySwitcherItem {
+    Session {
+        row: SwitcherRow,
+        summary: Option<Box<SessionSummaryLite>>,
+    },
+    CreateWorktree {
+        cwd: String,
+        slug: Option<String>,
+    },
+    WebChat(WebChatImportEntry),
+    ActionCmd {
+        id: &'static str,
+        label: &'static str,
+    },
+    HiddenEmptyToggle {
+        count: usize,
+        expanded: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerRow {
+    Model {
+        model: ModelEntry,
+        section: String,
+        pinned: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageEditorHit {
+    Parked,
+    Cluster,
+    WaitingRow(usize),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UiHitMap {
+    pub pane_rects: [Rect; 3],
+    pub pane_lines: [Vec<String>; 3],
+    pub code_copy_hitboxes: Vec<(Rect, String)>,
+    pub scroll_pill_rect: Option<Rect>,
+    pub details_hitboxes: Vec<(Rect, String, bool)>,
+    pub last_detail_key: Option<(String, bool)>,
+    pub left_card_hitboxes: Vec<(Rect, SessionId)>,
+    pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
+    pub leader_hitboxes: Vec<(Rect, char)>,
+    pub switcher_row_hitboxes: Vec<(Rect, usize)>,
+    pub picker_row_hitboxes: Vec<(Rect, usize)>,
+    pub home_guard_hitboxes: Vec<(Rect, usize)>,
+    pub triage_editor_hitboxes: Vec<(Rect, TriageEditorHit)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FrameOutput {
+    pub hit_map: UiHitMap,
+    pub margin_max_scroll: Option<usize>,
+    pub btw_max_scroll: Option<usize>,
+    pub left_max_scroll: Option<usize>,
+    pub left_row_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FrozenSlotMap {
+    slot_map: BTreeMap<u16, SessionId>,
+    row_order: Vec<SessionId>,
+    tombstoned: HashSet<SessionId>,
+    badges: HashMap<SessionId, (SessionPhase, Option<TriageBucket>)>,
+    frozen_until_ms: Option<u64>,
+    pending_refresh: bool,
+}
+
+impl FrozenSlotMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn freeze(&mut self, now_ms: u64) {
+        self.frozen_until_ms = Some(now_ms.saturating_add(TYPING_FREEZE_WINDOW_MS));
+    }
+
+    pub fn unfreeze(&mut self) {
+        self.frozen_until_ms = None;
+    }
+
+    pub fn is_frozen(&self, now_ms: u64) -> bool {
+        self.frozen_until_ms.is_some_and(|until| now_ms < until)
+    }
+
+    pub fn has_pending_updates(&self) -> bool {
+        self.pending_refresh
+    }
+
+    pub fn slot_map(&self) -> &BTreeMap<u16, SessionId> {
+        &self.slot_map
+    }
+
+    pub fn row_order(&self) -> &[SessionId] {
+        &self.row_order
+    }
+
+    pub fn resolve_slot(&self, slot: u16) -> Option<&SessionId> {
+        self.slot_map
+            .get(&slot)
+            .filter(|id| !self.tombstoned.contains(*id))
+    }
+
+    pub fn badge_for(&self, id: &SessionId) -> Option<(SessionPhase, Option<TriageBucket>)> {
+        self.badges.get(id).copied()
+    }
+
+    pub fn is_tombstoned(&self, id: &SessionId) -> bool {
+        self.tombstoned.contains(id)
+    }
+
+    pub fn sync_from_sessions(
+        &mut self,
+        sessions: &BTreeMap<SessionId, SessionSummaryLite>,
+        ordered_ids: Vec<SessionId>,
+        now_ms: u64,
+    ) {
+        if self.is_frozen(now_ms) && (!self.row_order.is_empty() || !self.slot_map.is_empty()) {
+            if self.row_order.is_empty() && !ordered_ids.is_empty() {
+                self.row_order = ordered_ids;
+            }
+            for sid in &self.row_order {
+                if let Some(s) = sessions.get(sid)
+                    && s.lifecycle.is_active()
+                {
+                    self.badges.insert(sid.clone(), (s.phase, s.bucket));
+                    self.tombstoned.remove(sid);
+                } else {
+                    self.tombstoned.insert(sid.clone());
+                }
+            }
+            let hidden_mapped: Vec<SessionId> = self
+                .slot_map
+                .values()
+                .filter(|sid| !self.row_order.contains(*sid))
+                .cloned()
+                .collect();
+            for sid in hidden_mapped {
+                if sessions.get(&sid).is_some_and(|s| s.lifecycle.is_active()) {
+                    self.tombstoned.remove(&sid);
+                } else {
+                    self.tombstoned.insert(sid);
+                }
+            }
+            for s in sessions.values() {
+                if s.lifecycle.is_active()
+                    && let Some(slot) = s.lifecycle.slot_number().filter(|&n| (1..=99).contains(&n))
+                {
+                    if self.slot_map.get(&slot) == Some(&s.id) {
+                        self.tombstoned.remove(&s.id);
+                    } else if let std::collections::btree_map::Entry::Vacant(e) =
+                        self.slot_map.entry(slot)
+                    {
+                        e.insert(s.id.clone());
+                        self.tombstoned.remove(&s.id);
+                    }
+                }
+            }
+            self.pending_refresh = true;
+            return;
+        }
+        self.rebuild_now(sessions, ordered_ids);
+    }
+
+    pub fn flush_if_expired(
+        &mut self,
+        sessions: &BTreeMap<SessionId, SessionSummaryLite>,
+        ordered_ids: Vec<SessionId>,
+        now_ms: u64,
+    ) -> bool {
+        if !self.is_frozen(now_ms) && self.pending_refresh {
+            self.rebuild_now(sessions, ordered_ids);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn force_refresh(
+        &mut self,
+        sessions: &BTreeMap<SessionId, SessionSummaryLite>,
+        ordered_ids: Vec<SessionId>,
+    ) {
+        self.frozen_until_ms = None;
+        self.rebuild_now(sessions, ordered_ids);
+    }
+
+    fn rebuild_now(
+        &mut self,
+        sessions: &BTreeMap<SessionId, SessionSummaryLite>,
+        ordered_ids: Vec<SessionId>,
+    ) {
+        self.pending_refresh = false;
+        self.tombstoned.clear();
+        self.slot_map.clear();
+        self.badges.clear();
+        self.row_order = ordered_ids;
+
+        for sid in &self.row_order {
+            if let Some(s) = sessions.get(sid) {
+                self.badges.insert(sid.clone(), (s.phase, s.bucket));
+                if s.lifecycle.is_active()
+                    && let Some(slot) = s.lifecycle.slot_number().filter(|&n| (1..=99).contains(&n))
+                {
+                    self.slot_map.entry(slot).or_insert_with(|| sid.clone());
+                }
+            }
+        }
+        for s in sessions.values() {
+            if s.lifecycle.is_active()
+                && let Some(slot) = s.lifecycle.slot_number().filter(|&n| (1..=99).contains(&n))
+            {
+                self.slot_map.entry(slot).or_insert_with(|| s.id.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientViewState {
+    pub viewed_session_id: Option<SessionId>,
+    pub focus: FocusPane,
+    pub show_left_sidebar: bool,
+    pub show_right_dock: bool,
+    pub right_dock_mode: RightDockMode,
+    pub fullscreen_btw: bool,
+    pub triage_bucket_filter: Option<TriageBucket>,
+    pub cluster_filter: Option<String>,
+    pub scroll_offset_from_bottom: usize,
+    pub left_cursor_idx: usize,
+    pub left_scroll: usize,
+    pub margin_scroll: usize,
+    pub btw_scroll: usize,
+    pub last_left_max_scroll: Option<usize>,
+    pub last_margin_max_scroll: Option<usize>,
+    pub last_btw_max_scroll: Option<usize>,
+    pub composer_editor: TextEditor,
+    pub btw_editor: TextEditor,
+    pub session_drafts: HashMap<SessionId, (String, usize)>,
+    pub btw_drafts: HashMap<SessionId, (String, usize)>,
+    pub queued_attachments: Vec<AttachmentPayload>,
+    pub attachment_drafts: HashMap<SessionId, Vec<AttachmentPayload>>,
+    pub visual_select: VisualRangeSelection,
+    pub frozen_slots: FrozenSlotMap,
+    pub switcher: SwitcherState,
+    pub model_efforts: BTreeMap<String, EffortLevel>,
+    pub ui_config: PiAgyConfig,
+    pub details_expanded: bool,
+    pub details_force_collapsed: bool,
+    pub details_overrides: HashMap<String, bool>,
+    pub last_detail_key: Option<(String, bool)>,
+    pub leader_pinned: bool,
+    pub status_banner: Option<String>,
+    pub default_cwd: String,
+    pub home_dir: Option<PathBuf>,
+    pub home_guard_approved_sessions: HashSet<SessionId>,
+    pub pending_folder_draft: Option<PendingFolderDraft>,
+    pub kitty_enhanced: bool,
+    pub bare_alt: BareAltDetector,
+    pub drag_selection: PaneDragSelection,
+    pub hit_map: UiHitMap,
+}
+
+impl ClientViewState {
+    pub fn new(default_cwd: String, home_dir: Option<PathBuf>) -> Self {
+        Self {
+            viewed_session_id: None,
+            focus: FocusPane::CenterComposer,
+            show_left_sidebar: true,
+            show_right_dock: true,
+            right_dock_mode: RightDockMode::Margin,
+            fullscreen_btw: false,
+            triage_bucket_filter: None,
+            cluster_filter: None,
+            scroll_offset_from_bottom: 0,
+            left_cursor_idx: 0,
+            left_scroll: 0,
+            margin_scroll: 0,
+            btw_scroll: 0,
+            last_left_max_scroll: None,
+            last_margin_max_scroll: None,
+            last_btw_max_scroll: None,
+            composer_editor: TextEditor::new(),
+            btw_editor: TextEditor::new(),
+            session_drafts: HashMap::new(),
+            btw_drafts: HashMap::new(),
+            queued_attachments: Vec::new(),
+            attachment_drafts: HashMap::new(),
+            visual_select: VisualRangeSelection::new(),
+            frozen_slots: FrozenSlotMap::new(),
+            switcher: SwitcherState::new(),
+            model_efforts: BTreeMap::new(),
+            ui_config: PiAgyConfig::default(),
+            details_expanded: false,
+            details_force_collapsed: false,
+            details_overrides: HashMap::new(),
+            last_detail_key: None,
+            leader_pinned: false,
+            status_banner: None,
+            default_cwd,
+            home_dir,
+            home_guard_approved_sessions: HashSet::new(),
+            pending_folder_draft: None,
+            kitty_enhanced: false,
+            bare_alt: BareAltDetector::new(),
+            drag_selection: PaneDragSelection::default(),
+            hit_map: UiHitMap::default(),
+        }
+    }
+
+    pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {
+        if self.viewed_session_id.as_ref() == next_id {
+            return;
+        }
+        if let Some(prev_id) = self.viewed_session_id.clone() {
+            if self.composer_editor.text.is_empty() {
+                self.session_drafts.remove(&prev_id);
+            } else {
+                self.session_drafts.insert(
+                    prev_id.clone(),
+                    (
+                        self.composer_editor.text.clone(),
+                        self.composer_editor.cursor,
+                    ),
+                );
+            }
+            if self.btw_editor.text.is_empty() {
+                self.btw_drafts.remove(&prev_id);
+            } else {
+                self.btw_drafts.insert(
+                    prev_id.clone(),
+                    (self.btw_editor.text.clone(), self.btw_editor.cursor),
+                );
+            }
+            if self.queued_attachments.is_empty() {
+                self.attachment_drafts.remove(&prev_id);
+            } else {
+                self.attachment_drafts
+                    .insert(prev_id, std::mem::take(&mut self.queued_attachments));
+            }
+        }
+        self.composer_editor.reset_transient_vim_state();
+        self.btw_editor.reset_transient_vim_state();
+        if let Some(nid) = next_id
+            && let Some((txt, cur)) = self.session_drafts.get(nid).cloned()
+        {
+            self.composer_editor.set_text(txt);
+            self.composer_editor.cursor = clamp_char_boundary(&self.composer_editor.text, cur);
+        } else {
+            self.composer_editor.clear();
+        }
+        if let Some(nid) = next_id
+            && let Some((txt, cur)) = self.btw_drafts.get(nid).cloned()
+        {
+            self.btw_editor.set_text(txt);
+            self.btw_editor.cursor = clamp_char_boundary(&self.btw_editor.text, cur);
+        } else {
+            self.btw_editor.clear();
+        }
+        self.queued_attachments = next_id
+            .and_then(|nid| self.attachment_drafts.remove(nid))
+            .unwrap_or_default();
+        self.composer_editor.enter_insert_mode();
+        self.btw_editor.enter_insert_mode();
+        self.viewed_session_id = next_id.cloned();
+        self.switcher.active_session_id = next_id.map(|id| id.0.clone());
+    }
+
+    pub fn remove_session_drafts(&mut self, session_id: &SessionId) {
+        self.session_drafts.remove(session_id);
+        self.btw_drafts.remove(session_id);
+        self.attachment_drafts.remove(session_id);
+        self.home_guard_approved_sessions.remove(session_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_protocol::session::LifecycleState;
+
+    fn make_session(
+        id: &str,
+        slot: u16,
+        phase: SessionPhase,
+        bucket: TriageBucket,
+    ) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from(id),
+            rev: 1,
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(slot),
+                parked: bucket == TriageBucket::Parked,
+            },
+            phase,
+            bucket: Some(bucket),
+            title: id.to_string(),
+            cwd: "/tmp/proj".into(),
+            repo_group: "proj".into(),
+            message_count: 1,
+            touched: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn frozen_slot_map_holds_during_typing_window() {
+        let mut sessions = BTreeMap::new();
+        let s1 = make_session("s1", 1, SessionPhase::Working, TriageBucket::Running);
+        let s2 = make_session("s2", 2, SessionPhase::Idle, TriageBucket::NeedsDecision);
+        sessions.insert(s1.id.clone(), s1.clone());
+        sessions.insert(s2.id.clone(), s2.clone());
+
+        let mut frozen = FrozenSlotMap::new();
+        // Initial triage order puts NeedsDecision (s2) first, Running (s1) second.
+        frozen.sync_from_sessions(&sessions, vec![s2.id.clone(), s1.id.clone()], 1_000);
+        assert_eq!(frozen.row_order(), &[s2.id.clone(), s1.id.clone()]);
+        assert_eq!(frozen.resolve_slot(1), Some(&s1.id));
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+        assert_eq!(
+            frozen.badge_for(&s1.id),
+            Some((SessionPhase::Working, Some(TriageBucket::Running)))
+        );
+
+        // User presses a navigation/typing key inside switcher/leader/sidebar at t=1_100.
+        frozen.freeze(1_100);
+        assert!(frozen.is_frozen(1_100));
+        assert!(frozen.is_frozen(2_599));
+        assert!(!frozen.is_frozen(2_600));
+
+        // At t=1_500 (within 1,500ms window), s1 transitions Running -> NeedsDecision and
+        // would reorder to [s1, s2], and slots would even hypothetically shift.
+        let mut s1_next = s1.clone();
+        s1_next.phase = SessionPhase::Idle;
+        s1_next.bucket = Some(TriageBucket::NeedsDecision);
+        s1_next.lifecycle = LifecycleState::Active {
+            slot_number: Some(2),
+            parked: false,
+        };
+        let mut s2_next = s2.clone();
+        s2_next.lifecycle = LifecycleState::Active {
+            slot_number: Some(1),
+            parked: false,
+        };
+        sessions.insert(s1_next.id.clone(), s1_next.clone());
+        sessions.insert(s2_next.id.clone(), s2_next.clone());
+
+        frozen.sync_from_sessions(&sessions, vec![s1.id.clone(), s2.id.clone()], 1_500);
+        // Row order and jump targets MUST NOT shift during the freeze window!
+        assert_eq!(frozen.row_order(), &[s2.id.clone(), s1.id.clone()]);
+        assert_eq!(frozen.resolve_slot(1), Some(&s1.id));
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+        // Status badge updates in place!
+        assert_eq!(
+            frozen.badge_for(&s1.id),
+            Some((SessionPhase::Idle, Some(TriageBucket::NeedsDecision)))
+        );
+        assert!(frozen.has_pending_updates());
+
+        // Once the 1,500 ms window expires (t=2_600), pending order & slot map flush cleanly.
+        assert!(frozen.flush_if_expired(&sessions, vec![s1.id.clone(), s2.id.clone()], 2_600));
+        assert_eq!(frozen.row_order(), &[s1.id.clone(), s2.id.clone()]);
+        assert_eq!(frozen.resolve_slot(1), Some(&s2.id));
+        assert_eq!(frozen.resolve_slot(2), Some(&s1.id));
+        assert!(!frozen.has_pending_updates());
+    }
+
+    #[test]
+    fn archive_during_freeze_tombstones_slot_and_blocks_resolve_slot() {
+        let mut sessions = BTreeMap::new();
+        let s1 = make_session("s1", 1, SessionPhase::Idle, TriageBucket::Idle);
+        let s2 = make_session("s2", 2, SessionPhase::Idle, TriageBucket::Idle);
+        sessions.insert(s1.id.clone(), s1.clone());
+        sessions.insert(s2.id.clone(), s2.clone());
+
+        let mut frozen = FrozenSlotMap::new();
+        frozen.sync_from_sessions(&sessions, vec![s1.id.clone(), s2.id.clone()], 1_000);
+        assert_eq!(frozen.resolve_slot(1), Some(&s1.id));
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+
+        frozen.freeze(1_100);
+        // Archive s1 while frozen.
+        let mut s1_arch = s1.clone();
+        s1_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 1_200,
+            parked_before_archive: false,
+        };
+        s1_arch.bucket = None;
+        sessions.insert(s1_arch.id.clone(), s1_arch);
+
+        frozen.sync_from_sessions(&sessions, vec![s2.id.clone()], 1_200);
+        // Row order retains s1 as a tombstone so s2 does not shift up during freeze.
+        assert_eq!(frozen.row_order(), &[s1.id.clone(), s2.id.clone()]);
+        assert!(frozen.is_tombstoned(&s1.id));
+        assert!(!frozen.is_tombstoned(&s2.id));
+        // resolve_slot(1) MUST return None for tombstoned s1, while resolve_slot(2) stays s2.
+        assert_eq!(frozen.resolve_slot(1), None);
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+
+        // After freeze expiry, flush removes tombstoned s1.
+        assert!(frozen.flush_if_expired(&sessions, vec![s2.id.clone()], 2_700));
+        assert_eq!(frozen.row_order(), std::slice::from_ref(&s2.id));
+        assert!(!frozen.is_tombstoned(&s1.id));
+        assert_eq!(frozen.resolve_slot(1), None);
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+    }
+
+    #[test]
+    fn filtered_rebuild_preserves_hidden_active_slots_without_hijacking() {
+        let mut sessions = BTreeMap::new();
+        let s1 = make_session("s1", 1, SessionPhase::Idle, TriageBucket::Idle);
+        let s2 = make_session("s2", 2, SessionPhase::Working, TriageBucket::Running);
+        let mut s_overflow = make_session("s100", 99, SessionPhase::Working, TriageBucket::Running);
+        s_overflow.lifecycle = LifecycleState::Active {
+            slot_number: None,
+            parked: false,
+        };
+        sessions.insert(s1.id.clone(), s1.clone());
+        sessions.insert(s2.id.clone(), s2.clone());
+        sessions.insert(s_overflow.id.clone(), s_overflow.clone());
+
+        let mut frozen = FrozenSlotMap::new();
+        // Filter hides s1 (Idle), showing only Running sessions [s2, s100].
+        frozen.sync_from_sessions(&sessions, vec![s2.id.clone(), s_overflow.id.clone()], 1_000);
+        assert_eq!(frozen.row_order(), &[s2.id.clone(), s_overflow.id.clone()]);
+        // Slot 1 MUST remain bound to active s1, and slot_number=None overflow s100
+        // MUST NEVER hijack freed/unassigned 1..=99 slots (Spec Locked Design Decision #6).
+        assert_eq!(frozen.resolve_slot(1), Some(&s1.id));
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+        assert_eq!(frozen.resolve_slot(3), None);
+
+        // If hidden s1 is archived during a freeze window, resolve_slot(1) immediately tombstones.
+        frozen.freeze(1_100);
+        let mut s1_arch = s1.clone();
+        s1_arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 1_200,
+            parked_before_archive: false,
+        };
+        sessions.insert(s1_arch.id.clone(), s1_arch);
+        frozen.sync_from_sessions(&sessions, vec![s2.id.clone(), s_overflow.id.clone()], 1_200);
+        assert_eq!(frozen.resolve_slot(1), None);
+        assert_eq!(frozen.resolve_slot(2), Some(&s2.id));
+    }
+
+    #[test]
+    fn btw_drafts_are_scoped_per_session_and_removed_on_eviction() {
+        let s1 = SessionId::from("s1");
+        let s2 = SessionId::from("s2");
+        let mut view = ClientViewState::new("/tmp/proj".into(), None);
+
+        view.switch_session_draft(Some(&s1));
+        view.btw_editor.set_text("note for s1");
+        view.btw_editor.cursor = 4;
+
+        view.switch_session_draft(Some(&s2));
+        assert!(view.btw_editor.text.is_empty());
+        assert_eq!(
+            view.btw_drafts.get(&s1).map(|(t, c)| (t.as_str(), *c)),
+            Some(("note for s1", 4))
+        );
+        view.btw_editor.set_text("note for s2");
+
+        view.switch_session_draft(Some(&s1));
+        assert_eq!(view.btw_editor.text, "note for s1");
+        assert_eq!(view.btw_editor.cursor, 4);
+        assert_eq!(
+            view.btw_drafts.get(&s2).map(|(t, _)| t.as_str()),
+            Some("note for s2")
+        );
+
+        view.remove_session_drafts(&s2);
+        assert!(!view.btw_drafts.contains_key(&s2));
+        view.switch_session_draft(None);
+        assert!(view.btw_editor.text.is_empty());
+    }
+}

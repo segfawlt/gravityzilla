@@ -1,4 +1,4 @@
-use crate::types::{QuotaBucket, QuotaGroup, QuotaSeverity, QuotaSnapshot};
+use agy_protocol::session::{QuotaBucket, QuotaGroup, QuotaSeverity, QuotaSnapshot};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -301,7 +301,10 @@ mod tests {
         assert_eq!(quota_severity(51), QuotaSeverity::HealthyBlue);
         assert_eq!(format_quota_reset(Some(500), 50, 1_000, false), "now");
         assert_eq!(format_quota_reset(Some(9_000), 100, 1_000, false), "");
-        assert_eq!(format_quota_reset(Some(1_000 + 27 * 3_600_000), 50, 1_000, false), "1d3h");
+        assert_eq!(
+            format_quota_reset(Some(1_000 + 27 * 3_600_000), 50, 1_000, false),
+            "1d3h"
+        );
     }
 
     #[test]

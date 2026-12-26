@@ -1056,6 +1056,24 @@ class WatchdogTestCase(unittest.TestCase):
         resp_quoted = run_git_pretool('git commit -m "fix: handle git reset --hard and git push --force in parser"', "g8")
         self.assertEqual(resp_quoted["decision"], "allow")
 
+        # 5. Staged secret key/cert extensions rejected; example suffix & message mentions allowed
+        for idx, secret_name in enumerate(("server.key", "cert.pem", "bundle.p12", "trust.jks", ".key"), 1):
+            with self.subTest(secret_name=secret_name):
+                (repo / secret_name).write_text("DUMMY\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "-f", secret_name], check=True, capture_output=True)
+                resp_sec = run_git_pretool('git commit -m "feat: add cert"', f"gsec-{idx}")
+                self.assertEqual(resp_sec["decision"], "deny")
+                self.assertIn(secret_name, resp_sec["reason"])
+                subprocess.run(["git", "-C", str(repo), "restore", "--staged", secret_name], check=True, capture_output=True)
+                (repo / secret_name).unlink()
+
+        (repo / "server.key.example").write_text("PLACEHOLDER\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "server.key.example"], check=True, capture_output=True)
+        resp_sec_ex = run_git_pretool('git commit -m "docs: mention server.key"', "gsec-ex")
+        self.assertEqual(resp_sec_ex["decision"], "allow")
+        subprocess.run(["git", "-C", str(repo), "restore", "--staged", "server.key.example"], check=True, capture_output=True)
+        (repo / "server.key.example").unlink()
+
     def test_12_margin_pre_invocation_nudge_and_missed_turn(self) -> None:
         cid = "11111111-2222-3333-4444-555555555555"
         env_margin = {
@@ -1446,6 +1464,7 @@ class WatchdogTestCase(unittest.TestCase):
             ("read_file", {"Path": "~/.docker/config.json"}),
             ("read_file", {"Path": "~/.config/gcloud/application_default_credentials.json"}),
             ("read_file", {"Path": "~/.git-credentials"}),
+            ("read_file", {"Path": "~/.local/state/agy/peer_secret.json"}),
             ("read_file", {"Path": str(self.tmp / ".env")}),
             ("edit_file", {"Path": str(self.tmp / ".env.local")}),
             ("write_file", {"Path": str(self.tmp / "server.pem")}),
@@ -1496,6 +1515,8 @@ class WatchdogTestCase(unittest.TestCase):
         blocked_cmds = [
             "cat ~/.ssh/id_rsa",
             "cat $HOME/.aws/credentials",
+            "cat ~/.local/state/agy/token",
+            "ls $HOME/.local/state/agy",
             "cd ~/.ssh && ls",
             "cd $HOME && cat .ssh/id_rsa",
             "cd -P $HOME && cat .ssh/id_rsa",

@@ -92,7 +92,7 @@ fn open_regular_nofollow_under_roots(
     allowed_roots: &[PathBuf],
     flags: libc::c_int,
     mode: libc::c_uint,
-) -> Result<OwnedFd, String> {
+) -> Result<(OwnedFd, libc::stat), String> {
     if allowed_roots.is_empty() {
         return Err("allowed_roots cannot be empty".to_string());
     }
@@ -174,22 +174,11 @@ fn open_regular_nofollow_under_roots(
         return Err(format!("openat file failed: {}", io::Error::last_os_error()));
     }
     let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
-    let _st = verify_regular_single_link(&leaf_fd)?;
-    Ok(leaf_fd)
+    let st = verify_regular_single_link(&leaf_fd)?;
+    Ok((leaf_fd, st))
 }
 
-pub fn read_regular_file_nofollow(
-    path: &Path,
-    allowed_roots: &[PathBuf],
-    max_bytes: usize,
-) -> Result<String, String> {
-    let fd = open_regular_nofollow_under_roots(
-        path,
-        allowed_roots,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        0,
-    )?;
-
+fn read_fd_bounded(fd: &OwnedFd, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -213,7 +202,65 @@ pub fn read_regular_file_nofollow(
             return Err("file exceeds max_bytes".to_string());
         }
     }
+    Ok(out)
+}
+
+pub fn read_regular_file_nofollow(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<String, String> {
+    let (fd, _) = open_regular_nofollow_under_roots(
+        path,
+        allowed_roots,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        0,
+    )?;
+
+    let out = read_fd_bounded(&fd, max_bytes)?;
     String::from_utf8(out).map_err(|_| "file is not valid UTF-8".to_string())
+}
+
+pub fn read_regular_file_tail_nofollow(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_tail_bytes: usize,
+) -> Result<String, String> {
+    if max_tail_bytes == 0 {
+        return Ok(String::new());
+    }
+    let (fd, st) = open_regular_nofollow_under_roots(
+        path,
+        allowed_roots,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        0,
+    )?;
+    let size = u64::try_from(st.st_size).unwrap_or(0);
+    let tail_u64 = u64::try_from(max_tail_bytes).unwrap_or(u64::MAX);
+    let mut seeked = false;
+    if size > tail_u64 {
+        let offset = (size - tail_u64) as libc::off_t;
+        let rc = unsafe { libc::lseek(fd.as_raw_fd(), offset, libc::SEEK_SET) };
+        if rc < 0 {
+            return Err(format!("lseek failed: {}", io::Error::last_os_error()));
+        }
+        seeked = true;
+    }
+
+    let raw = read_fd_bounded(&fd, max_tail_bytes.saturating_add(4096))?;
+    if !seeked {
+        return String::from_utf8(raw).map_err(|_| "file is not valid UTF-8".to_string());
+    }
+    if let Some(nl) = raw.iter().position(|&b| b == b'\n') {
+        let aligned = &raw[nl + 1..];
+        return Ok(String::from_utf8_lossy(aligned).into_owned());
+    }
+    // Single unbroken line exceeding max_tail_bytes: advance past any partial leading UTF-8 bytes.
+    let mut start = 0usize;
+    while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    Ok(String::from_utf8_lossy(&raw[start..]).into_owned())
 }
 
 pub fn write_regular_file_nofollow(
@@ -221,7 +268,7 @@ pub fn write_regular_file_nofollow(
     content: &[u8],
     allowed_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let fd = open_regular_nofollow_under_roots(
+    let (fd, _) = open_regular_nofollow_under_roots(
         path,
         allowed_roots,
         libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
@@ -385,5 +432,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn tail_nofollow_reads_large_jsonl_and_skips_partial_utf8_first_line() {
+        let root = unique_dir("tail");
+        let roots = std::slice::from_ref(&root);
+        let big = root.join("transcript.jsonl");
+        let mut content = String::new();
+        for i in 0..200 {
+            content.push_str(&format!("{{\"seq\":{i},\"msg\":\"🦀 line {i} padding-padding-padding\"}}\n"));
+        }
+        fs::write(&big, content.as_bytes()).unwrap();
+
+        let tail = read_regular_file_tail_nofollow(&big, roots, 512).unwrap();
+        assert!(!tail.is_empty());
+        assert!(tail.len() <= 512);
+        for line in tail.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v["seq"].as_u64().unwrap() > 150);
+        }
+
+        let sym = root.join("sym.jsonl");
+        symlink(&big, &sym).unwrap();
+        assert!(read_regular_file_tail_nofollow(&sym, roots, 512).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

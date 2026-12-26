@@ -1,400 +1,16 @@
-use crate::picker_state::{
+use crate::model_catalog::{
     clean_antigravity_model_name, is_non_reasoning_orchestrator_id, sanitize_antigravity_models,
 };
-use crate::types::{EffortLevel, ModelEntry, PermissionMode, ProviderKind, ProviderSourceKind};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+pub use agy_protocol::config_dto::*;
+use agy_protocol::session::{EffortLevel, ModelEntry, ProviderKind, ProviderSourceKind};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const AUTO_COMPACT_MIN_TOKENS: u64 = 50_000;
-pub const AUTO_COMPACT_MAX_TOKENS: u64 = 950_000;
-pub const AUTO_COMPACT_DEFAULT_TOKENS: u64 = 300_000;
-pub const GEMINI_WEB_MIN_TIMEOUT_MS: u64 = 5_000;
-pub const GEMINI_WEB_DEFAULT_TIMEOUT_MS: u64 = 1_200_000;
-pub const DEFAULT_GEMINI_WEB_URL: &str = "http://127.0.0.1:8787";
-
 static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AutoCompactConfig {
-    pub enabled: bool,
-    pub threshold_tokens: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl Default for AutoCompactConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            threshold_tokens: AUTO_COMPACT_DEFAULT_TOKENS,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AutoModeConfig {
-    pub lock: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_mode: Option<PermissionMode>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ModelEffortConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled_providers: Option<Vec<String>>,
-    pub hidden_providers: Vec<String>,
-    pub hidden_models: Vec<String>,
-    pub shown_models: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_order: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_order: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GeminiWebConfig {
-    pub server_url: String,
-    pub include_system_prompt: bool,
-    pub include_project_context: bool,
-    pub custom_prompt: String,
-    pub timeout_ms: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl Default for GeminiWebConfig {
-    fn default() -> Self {
-        Self {
-            server_url: String::new(),
-            include_system_prompt: false,
-            include_project_context: false,
-            custom_prompt: String::new(),
-            timeout_ms: GEMINI_WEB_DEFAULT_TIMEOUT_MS,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-impl GeminiWebConfig {
-    pub fn effective_server_url(&self) -> String {
-        let trimmed = self.server_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            DEFAULT_GEMINI_WEB_URL.to_string()
-        } else {
-            trimmed.to_string()
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SessionMuxConfig {
-    pub sidebar_hidden: bool,
-    pub archived_sessions: Vec<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct MarginOverviewConfig {
-    pub sidebar_hidden: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PiKeymapsConfig {
-    pub leader_mode: String,
-    pub switch_sessions: String,
-    pub new_session: String,
-    pub close_session: String,
-    pub delete_session: String,
-    pub next_session: String,
-    pub prev_session: String,
-    pub toggle_sessions_sidebar: String,
-    pub focus_sessions_sidebar: String,
-    pub toggle_margin_sidebar: String,
-    pub focus_margin_sidebar: String,
-    pub toggle_btw: String,
-    pub fullscreen_btw: String,
-    pub model_picker: String,
-    pub next_model: String,
-    pub prev_model: String,
-    pub cycle_effort: String,
-    pub toast_inbox: String,
-    pub toast_allow: String,
-    pub toast_deny: String,
-    pub toast_undo: String,
-    pub web_chats: String,
-    pub model_lock: String,
-    #[serde(
-        default = "default_open_folder",
-        skip_serializing_if = "is_default_open_folder"
-    )]
-    pub open_folder: String,
-    #[serde(
-        default = "default_gw_action_bar",
-        skip_serializing_if = "is_default_gw_action_bar"
-    )]
-    pub gw_action_bar: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-fn default_open_folder() -> String {
-    "alt+o".to_string()
-}
-
-fn is_default_open_folder(s: &str) -> bool {
-    let t = s.trim();
-    t.is_empty() || t.eq_ignore_ascii_case("alt+o")
-}
-
-fn default_gw_action_bar() -> String {
-    "alt+g".to_string()
-}
-
-fn is_default_gw_action_bar(s: &str) -> bool {
-    let t = s.trim();
-    t.is_empty() || t.eq_ignore_ascii_case("alt+g")
-}
-
-impl Default for PiKeymapsConfig {
-    fn default() -> Self {
-        Self {
-            leader_mode: "alt+space".to_string(),
-            switch_sessions: "alt+s".to_string(),
-            new_session: "alt+n".to_string(),
-            close_session: "alt+x".to_string(),
-            delete_session: "alt+d".to_string(),
-            next_session: "alt+j".to_string(),
-            prev_session: "alt+k".to_string(),
-            toggle_sessions_sidebar: "alt+,".to_string(),
-            focus_sessions_sidebar: "alt+h".to_string(),
-            toggle_margin_sidebar: "alt+.".to_string(),
-            focus_margin_sidebar: "alt+l".to_string(),
-            toggle_btw: "alt+b".to_string(),
-            fullscreen_btw: "alt+f".to_string(),
-            model_picker: "alt+p".to_string(),
-            next_model: "alt+]".to_string(),
-            prev_model: "alt+[".to_string(),
-            cycle_effort: "alt+m".to_string(),
-            toast_inbox: "alt+i".to_string(),
-            toast_allow: "alt+a".to_string(),
-            toast_deny: "alt+d".to_string(),
-            toast_undo: "alt+z".to_string(),
-            web_chats: "alt+w".to_string(),
-            model_lock: "alt+shift+k".to_string(),
-            open_folder: default_open_folder(),
-            gw_action_bar: default_gw_action_bar(),
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PiAgyConfig {
-    pub auto_compact: AutoCompactConfig,
-    pub auto_mode: AutoModeConfig,
-    pub model_effort: ModelEffortConfig,
-    pub gemini_web: GeminiWebConfig,
-    pub session_mux: SessionMuxConfig,
-    pub margin_overview: MarginOverviewConfig,
-    pub keymaps: PiKeymapsConfig,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-fn normalize_dedup_list(items: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-fn normalize_sorted_dedup_list(items: Vec<String>) -> Vec<String> {
-    let mut out = normalize_dedup_list(items);
-    out.sort();
-    out
-}
-
-impl PiAgyConfig {
-    pub fn normalize(&mut self) {
-        self.auto_compact.threshold_tokens = self
-            .auto_compact
-            .threshold_tokens
-            .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
-        self.gemini_web.timeout_ms = self.gemini_web.timeout_ms.max(GEMINI_WEB_MIN_TIMEOUT_MS);
-        self.model_effort.hidden_providers =
-            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.hidden_providers));
-        self.model_effort.hidden_models =
-            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.hidden_models));
-        self.model_effort.shown_models =
-            normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.shown_models));
-        if let Some(enabled) = self.model_effort.enabled_providers.take() {
-            self.model_effort.enabled_providers = Some(normalize_sorted_dedup_list(enabled));
-        }
-        if let Some(order) = self.model_effort.model_order.take() {
-            let deduped = normalize_dedup_list(order);
-            self.model_effort.model_order = if deduped.is_empty() {
-                None
-            } else {
-                Some(deduped)
-            };
-        }
-        if let Some(order) = self.model_effort.provider_order.take() {
-            let deduped = normalize_dedup_list(order);
-            self.model_effort.provider_order = if deduped.is_empty() {
-                None
-            } else {
-                Some(deduped)
-            };
-        }
-        let open_folder = self.keymaps.open_folder.trim();
-        self.keymaps.open_folder = if open_folder.is_empty() {
-            default_open_folder()
-        } else {
-            open_folder.to_string()
-        };
-        let gw_action_bar = self.keymaps.gw_action_bar.trim();
-        self.keymaps.gw_action_bar = if gw_action_bar.is_empty() {
-            default_gw_action_bar()
-        } else {
-            gw_action_bar.to_string()
-        };
-    }
-
-    pub fn normalized(mut self) -> Self {
-        self.normalize();
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChordKey {
-    Char(char),
-    Space,
-    Enter,
-    Esc,
-    Backspace,
-    Delete,
-    Tab,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyChord {
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub key: ChordKey,
-}
-
-impl KeyChord {
-    pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
-        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-            return None;
-        }
-
-        let mut alt = false;
-        let mut ctrl = false;
-        let mut shift = false;
-
-        for modifier in &parts[..parts.len() - 1] {
-            match modifier.to_ascii_lowercase().as_str() {
-                "alt" | "opt" | "option" => alt = true,
-                "ctrl" | "control" => ctrl = true,
-                "shift" => shift = true,
-                _ => return None,
-            }
-        }
-
-        let key_token = parts[parts.len() - 1];
-        let key = match key_token.to_ascii_lowercase().as_str() {
-            "space" => ChordKey::Space,
-            "enter" | "return" => ChordKey::Enter,
-            "esc" | "escape" => ChordKey::Esc,
-            "backspace" => ChordKey::Backspace,
-            "delete" | "del" => ChordKey::Delete,
-            "tab" => ChordKey::Tab,
-            "up" => ChordKey::Up,
-            "down" => ChordKey::Down,
-            "left" => ChordKey::Left,
-            "right" => ChordKey::Right,
-            "home" => ChordKey::Home,
-            "end" => ChordKey::End,
-            "pageup" | "pgup" => ChordKey::PageUp,
-            "pagedown" | "pgdn" => ChordKey::PageDown,
-            _ => {
-                let mut chars = key_token.chars();
-                let ch = chars.next()?;
-                if chars.next().is_some() {
-                    return None;
-                }
-                ChordKey::Char(ch.to_ascii_lowercase())
-            }
-        };
-
-        Some(Self {
-            alt,
-            ctrl,
-            shift,
-            key,
-        })
-    }
-
-    pub fn matches_key_parts(&self, alt: bool, ctrl: bool, shift: bool, key: ChordKey) -> bool {
-        let norm_key = match key {
-            ChordKey::Char(c) => ChordKey::Char(c.to_ascii_lowercase()),
-            other => other,
-        };
-        self.alt == alt && self.ctrl == ctrl && self.shift == shift && self.key == norm_key
-    }
-}
-
-pub fn matches_keymap_str(
-    spec: &str,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
-    key: ChordKey,
-) -> bool {
-    KeyChord::parse(spec).is_some_and(|chord| chord.matches_key_parts(alt, ctrl, shift, key))
-}
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
@@ -551,10 +167,7 @@ pub fn load_antigravity_catalog_strict(path: &Path) -> Result<Option<Vec<ModelEn
 fn parse_models_json_efforts(item: &serde_json::Value) -> (Vec<EffortLevel>, Option<EffortLevel>) {
     let default_effort = item
         .get("defaultEffort")
-        .or_else(|| {
-            item.get("thinking")
-                .and_then(|t| t.get("defaultEffort"))
-        })
+        .or_else(|| item.get("thinking").and_then(|t| t.get("defaultEffort")))
         .and_then(serde_json::Value::as_str)
         .and_then(EffortLevel::parse_lossy);
 
@@ -710,10 +323,7 @@ pub fn load_saved_model_efforts_strict(
         .and_then(serde_json::Value::as_object);
     if let Some(entries) = map {
         for (key, level_val) in entries {
-            if let Some(level) = level_val
-                .as_str()
-                .and_then(EffortLevel::parse_lossy)
-            {
+            if let Some(level) = level_val.as_str().and_then(EffortLevel::parse_lossy) {
                 out.insert(key.clone(), level);
             }
         }
@@ -844,61 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn key_chord_parses_modifiers_and_special_keys() {
-        assert_eq!(
-            KeyChord::parse("alt+space"),
-            Some(KeyChord {
-                alt: true,
-                ctrl: false,
-                shift: false,
-                key: ChordKey::Space,
-            })
-        );
-        assert_eq!(
-            KeyChord::parse("Ctrl+Shift+S"),
-            Some(KeyChord {
-                alt: false,
-                ctrl: true,
-                shift: true,
-                key: ChordKey::Char('s'),
-            })
-        );
-        assert_eq!(
-            KeyChord::parse("alt+,"),
-            Some(KeyChord {
-                alt: true,
-                ctrl: false,
-                shift: false,
-                key: ChordKey::Char(','),
-            })
-        );
-        assert_eq!(
-            KeyChord::parse("ctrl+end"),
-            Some(KeyChord {
-                alt: false,
-                ctrl: true,
-                shift: false,
-                key: ChordKey::End,
-            })
-        );
-        assert_eq!(KeyChord::parse(""), None);
-        assert_eq!(KeyChord::parse("alt+unknownkey"), None);
-    }
-
-    #[test]
-    fn matches_key_parts_and_keymap_str() {
-        let chord = KeyChord::parse("Ctrl+Shift+S").unwrap();
-        assert!(chord.matches_key_parts(false, true, true, ChordKey::Char('s')));
-        assert!(chord.matches_key_parts(false, true, true, ChordKey::Char('S')));
-        assert!(!chord.matches_key_parts(true, true, true, ChordKey::Char('s')));
-        assert!(!chord.matches_key_parts(false, true, false, ChordKey::Char('s')));
-        assert!(matches_keymap_str("alt+space", true, false, false, ChordKey::Space));
-        assert!(matches_keymap_str("Alt+P", true, false, false, ChordKey::Char('P')));
-        assert!(!matches_keymap_str("alt+unknownkey", true, false, false, ChordKey::Char('u')));
-        assert!(!matches_keymap_str("", false, false, false, ChordKey::Enter));
-    }
-
-    #[test]
     fn lossless_extra_fields_list_normalization_and_skip_none() {
         let dir = std::env::temp_dir().join(format!("agy_pi_extra_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -939,7 +494,10 @@ mod tests {
 
         save_pi_agy_config_to_path(&path, &loaded).unwrap();
         let saved_str = fs::read_to_string(&path).unwrap();
-        assert!(!saved_str.contains("null"), "serialized JSON must omit None fields: {saved_str}");
+        assert!(
+            !saved_str.contains("null"),
+            "serialized JSON must omit None fields: {saved_str}"
+        );
         let val: serde_json::Value = serde_json::from_str(&saved_str).unwrap();
         assert_eq!(val["futureTop"]["a"], 1);
         assert_eq!(val["autoCompact"]["extraCompact"], "keep");
@@ -1034,7 +592,10 @@ mod tests {
         .unwrap();
         let parsed_models = load_models_json_strict(&models_path).unwrap().unwrap();
         assert_eq!(parsed_models.len(), 3);
-        let ds = parsed_models.iter().find(|m| m.id == "deepseek-v4.1-flash-1214-free").unwrap();
+        let ds = parsed_models
+            .iter()
+            .find(|m| m.id == "deepseek-v4.1-flash-1214-free")
+            .unwrap();
         assert_eq!(ds.provider, ProviderKind::External);
         assert_eq!(ds.provider_slug(), "opencode-free");
         assert_eq!(ds.provider_source, ProviderSourceKind::ModelsJson);
@@ -1042,7 +603,10 @@ mod tests {
         assert_eq!(ds.default_effort, Some(EffortLevel::High));
         assert!(!format!("{ds:?}").contains("secret-do-not-store"));
         let m_obj = parsed_models.iter().find(|m| m.id == "m-obj").unwrap();
-        assert_eq!(m_obj.supported_efforts, vec![EffortLevel::Minimal, EffortLevel::Medium]);
+        assert_eq!(
+            m_obj.supported_efforts,
+            vec![EffortLevel::Minimal, EffortLevel::Medium]
+        );
         let m_plain = parsed_models.iter().find(|m| m.id == "m-plain").unwrap();
         assert!(m_plain.supported_efforts.is_empty());
 
@@ -1052,8 +616,13 @@ mod tests {
             r#"{"modelThinkingLevels":{"antigravity/gemini-4-hydrogen":"xhigh","bad/key":"bogus"}}"#,
         )
         .unwrap();
-        let saved = load_saved_model_efforts_strict(&settings_path).unwrap().unwrap();
-        assert_eq!(saved.get("antigravity/gemini-4-hydrogen"), Some(&EffortLevel::Xhigh));
+        let saved = load_saved_model_efforts_strict(&settings_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.get("antigravity/gemini-4-hydrogen"),
+            Some(&EffortLevel::Xhigh)
+        );
         assert!(!saved.contains_key("bad/key"));
 
         let cfg_path = dir.join("pi-agy.json");
@@ -1070,15 +639,6 @@ mod tests {
         assert_eq!(cfg.keymaps.open_folder, "alt+o");
         assert_eq!(cfg.keymaps.gw_action_bar, "alt+g");
         assert_eq!(cfg.keymaps.model_lock, "alt+shift+k");
-        assert_eq!(
-            KeyChord::parse(&cfg.keymaps.model_lock),
-            Some(KeyChord {
-                alt: true,
-                ctrl: false,
-                shift: true,
-                key: ChordKey::Char('k'),
-            })
-        );
 
         let default_json: serde_json::Value =
             serde_json::to_value(&cfg).expect("serialize default PiAgyConfig");

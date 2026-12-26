@@ -1,5 +1,108 @@
+use crate::triage::{TriageBucket, TriageMeta};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::fmt;
+
+pub const MAX_VISIBLE_TOASTS: usize = 3;
+pub const CANONICAL_USED_CATEGORIES: [&str; 7] = [
+    "files",
+    "memory",
+    "learnings",
+    "skills",
+    "shell",
+    "web",
+    "agents",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct SessionId(pub String);
+
+impl SessionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl AsRef<str> for SessionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SessionId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SessionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SessionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LifecycleState {
+    Active {
+        #[serde(default)]
+        slot_number: Option<u16>,
+        #[serde(default)]
+        parked: bool,
+    },
+    Archived {
+        archived_at_ms: u64,
+        #[serde(default)]
+        parked_before_archive: bool,
+    },
+}
+
+impl Default for LifecycleState {
+    fn default() -> Self {
+        Self::Active {
+            slot_number: None,
+            parked: false,
+        }
+    }
+}
+
+impl LifecycleState {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    pub fn is_archived(&self) -> bool {
+        matches!(self, Self::Archived { .. })
+    }
+
+    pub fn slot_number(&self) -> Option<u16> {
+        match self {
+            Self::Active { slot_number, .. } => *slot_number,
+            Self::Archived { .. } => None,
+        }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        match self {
+            Self::Active { parked, .. } => *parked,
+            Self::Archived { .. } => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -377,6 +480,120 @@ impl Default for MarginSummary {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarginPreview {
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub stance: Option<String>,
+    #[serde(default)]
+    pub take_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub take_ok: bool,
+    #[serde(default)]
+    pub outcome_label: Option<String>,
+    #[serde(default)]
+    pub outcome_kind: Option<String>,
+    #[serde(default)]
+    pub steps_done: u16,
+    #[serde(default)]
+    pub steps_total: u16,
+    #[serde(default)]
+    pub diag_errors: u32,
+    #[serde(default = "default_true")]
+    pub watchdog_ok: bool,
+}
+
+impl Default for MarginPreview {
+    fn default() -> Self {
+        Self {
+            goal: None,
+            stance: None,
+            take_label: None,
+            take_ok: true,
+            outcome_label: None,
+            outcome_kind: None,
+            steps_done: 0,
+            steps_total: 0,
+            diag_errors: 0,
+            watchdog_ok: true,
+        }
+    }
+}
+
+fn non_empty_trimmed(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+impl MarginSummary {
+    pub fn to_preview(&self) -> MarginPreview {
+        let goal = non_empty_trimmed(&self.wants)
+            .or_else(|| non_empty_trimmed(&self.ask))
+            .or_else(|| non_empty_trimmed(&self.topic));
+        let stance = self
+            .take
+            .as_ref()
+            .map(|t| t.stance.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let take_label = non_empty_trimmed(&self.take_label).or_else(|| {
+            self.take
+                .as_ref()
+                .map(|t| t.label.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let outcome_label = non_empty_trimmed(&self.outcome_label).or_else(|| {
+            self.outcome
+                .as_ref()
+                .map(|o| o.label.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let outcome_kind = self
+            .outcome
+            .as_ref()
+            .map(|o| o.kind.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let steps_total = u16::try_from(self.steps.len()).unwrap_or(u16::MAX);
+        let steps_done = u16::try_from(
+            self.steps
+                .iter()
+                .filter(|st| {
+                    st.status.eq_ignore_ascii_case("done")
+                        || st.status.eq_ignore_ascii_case("completed")
+                })
+                .count(),
+        )
+        .unwrap_or(u16::MAX);
+        let item_errors = u32::try_from(self.diag_items.len()).unwrap_or(u32::MAX);
+        let diag_errors = self.diag_errors.max(item_errors);
+
+        MarginPreview {
+            goal,
+            stance,
+            take_label,
+            take_ok: self.take_ok,
+            outcome_label,
+            outcome_kind,
+            steps_done,
+            steps_total,
+            diag_errors,
+            watchdog_ok: self.watchdog_ok,
+        }
+    }
+}
+
+impl From<&MarginSummary> for MarginPreview {
+    fn from(summary: &MarginSummary) -> Self {
+        summary.to_preview()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ToolCallView {
     pub id: String,
@@ -454,34 +671,70 @@ pub struct GeminiWebStatus {
     pub subagents: Vec<SubagentStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct SessionSummary {
-    pub id: String,
-    pub slot_number: usize,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionSummaryLite {
+    pub id: SessionId,
+    #[serde(default)]
+    pub rev: u64,
     pub title: String,
     pub repo_group: String,
     pub cwd: String,
-    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<SessionId>,
+    #[serde(default)]
+    pub lifecycle: LifecycleState,
+    #[serde(default)]
     pub phase: SessionPhase,
+    #[serde(default)]
+    pub triage: TriageMeta,
+    #[serde(default)]
+    pub bucket: Option<TriageBucket>,
+    #[serde(default)]
+    pub organizer_triage: bool,
+    #[serde(default)]
     pub started_work_at_ms: Option<u64>,
+    #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
     pub message_count: usize,
+    #[serde(default)]
     pub touched: bool,
-    pub archived: bool,
+    #[serde(default)]
+    pub last_completed_turn_seq: u64,
+    #[serde(default)]
+    pub last_read_seq: u64,
+    #[serde(default)]
+    pub unread_done: bool,
+    #[serde(default)]
+    pub has_pending_prompt: bool,
+    #[serde(default)]
     pub model_id: String,
+    #[serde(default)]
     pub model_name: String,
+    #[serde(default)]
     pub desired_effort: EffortLevel,
+    #[serde(default)]
     pub effective_effort: EffortLevel,
+    #[serde(default)]
     pub mode: PermissionMode,
+    #[serde(default)]
     pub model_locked_by: Option<String>,
+    #[serde(default)]
     pub queued_switch: Option<QueuedModelSwitch>,
+    #[serde(default)]
     pub context_tokens: u64,
+    #[serde(default)]
     pub max_context_tokens: u64,
+    #[serde(default)]
     pub git: GitSummary,
-    pub margin: MarginSummary,
+    #[serde(default)]
+    pub margin_preview: MarginPreview,
+    #[serde(default)]
     pub last_message_preview: Option<String>,
     #[serde(default)]
     pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_slug: Option<String>,
     #[serde(default)]
     pub acp_session_id: Option<String>,
     #[serde(default)]
@@ -489,18 +742,14 @@ pub struct SessionSummary {
     #[serde(default)]
     pub queued_prompts: Vec<String>,
     #[serde(default)]
-    pub unread_done: bool,
-    #[serde(default)]
     pub post_compact_stale: bool,
     #[serde(default)]
     pub gw_status: Option<GeminiWebStatus>,
     #[serde(default)]
     pub busy_step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_slug: Option<String>,
 }
 
-impl SessionSummary {
+impl SessionSummaryLite {
     pub fn effective_provider_slug(&self) -> &str {
         self.provider_slug
             .as_deref()
@@ -509,12 +758,16 @@ impl SessionSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDetail {
-    pub summary: SessionSummary,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetailEnvelope {
+    pub hub_epoch: u64,
+    pub snapshot_seq: u64,
+    pub summary: SessionSummaryLite,
     pub messages: Vec<ChatMessage>,
     pub btw_tabs: Vec<BtwTab>,
     pub active_btw_tab: Option<String>,
+    #[serde(default)]
+    pub full_margin: MarginSummary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,182 +924,6 @@ pub struct ElicitationReplyRequest {
     pub values: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameSessionRequest {
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum BtwActionRequest {
-    NewTab { model_id: Option<String> },
-    CloseTab { tab_id: String },
-    SelectTab { tab_id: String },
-    ClearTab { tab_id: String },
-    PromoteTab { tab_id: String },
-    SummarizeTab { tab_id: String },
-    AbortTab { tab_id: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BtwActionResponse {
-    pub tabs: Vec<BtwTab>,
-    pub active_tab: Option<String>,
-    pub promoted_session: Option<SessionSummary>,
-    pub summary_text: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum WorkspaceActionRequest {
-    Save { name: Option<String> },
-    Restore { name: Option<String> },
-    Clear,
-    Status,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceActionResponse {
-    pub saved_sessions: usize,
-    pub active_name: Option<String>,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenWebChatRequest {
-    pub cid: String,
-    pub cwd: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum AgyCommandRequest {
-    ListSavedSessions { cwd: String },
-    LoadSavedSession { acp_session_id: String, cwd: String },
-    AuthStatus,
-    Logout,
-    GwReload,
-    GwSave,
-    MemoryStatus,
-    MemorySync,
-    RefreshQuota,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedAcpSessionEntry {
-    pub acp_session_id: String,
-    pub title: String,
-    pub cwd: String,
-    pub updated_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgyCommandResponse {
-    pub message: String,
-    pub auth_methods: Vec<String>,
-    pub saved_sessions: Vec<SavedAcpSessionEntry>,
-    pub loaded_session: Option<SessionSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HubPayload {
-    SessionUpsert { session: SessionSummary },
-    SessionRemoved { session_id: String },
-    MessageAppended { session_id: String, message: ChatMessage },
-    TurnDelta { session_id: String, message_id: String, text_delta: String, thought_delta: Option<String> },
-    BtwUpdated { session_id: String, tabs: Vec<BtwTab>, active_tab: Option<String> },
-    Toast { event: ToastEvent },
-    DialogRequested { dialog: DialogRequest },
-    DialogResolved { request_id: String, choice: String },
-    QuotaUpdated { quota: QuotaSnapshot },
-    CatalogUpdated { models: Vec<ModelEntry>, pinned_model_ids: Vec<String> },
-    SnapshotRequired { hub_epoch: u64, latest_seq: u64 },
-    ConfigUpdated { config: crate::pi_config::PiAgyConfig },
-    ElicitationRequested { elicitation: ElicitationRequest },
-    ElicitationResolved { request_id: String, action: ElicitationReplyAction },
-    CommandsUpdated { commands: Vec<String> },
-    WebChatsUpdated { web_chats: Vec<WebChatImportEntry> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubEnvelope {
-    pub hub_epoch: u64,
-    pub seq: u64,
-    pub payload: HubPayload,
-}
-
-impl HubEnvelope {
-    pub fn sse_id(&self) -> String {
-        format!("{}:{}", self.hub_epoch, self.seq)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootstrapResponse {
-    pub hub_epoch: u64,
-    pub snapshot_seq: u64,
-    pub sessions: Vec<SessionSummary>,
-    pub active_session_id: Option<String>,
-    pub models: Vec<ModelEntry>,
-    pub pinned_model_ids: Vec<String>,
-    pub quota: QuotaSnapshot,
-    pub active_toasts: Vec<ToastRecord>,
-    pub toast_inbox: Vec<ToastRecord>,
-    pub pending_dialogs: Vec<DialogRequest>,
-    pub web_chats: Vec<WebChatImportEntry>,
-    #[serde(default)]
-    pub config: crate::pi_config::PiAgyConfig,
-    #[serde(default)]
-    pub pending_elicitations: Vec<ElicitationRequest>,
-    #[serde(default)]
-    pub available_commands: Vec<String>,
-    #[serde(default)]
-    pub saved_model_efforts: BTreeMap<String, EffortLevel>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateSessionRequest {
-    pub cwd: String,
-    pub title: Option<String>,
-    pub auto_worktree_slug: Option<String>,
-    pub parent_id: Option<String>,
-    pub model_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct SendPromptRequest {
-    pub text: String,
-    #[serde(default)]
-    pub btw_tab_id: Option<String>,
-    #[serde(default)]
-    pub delivery: PromptDelivery,
-    #[serde(default)]
-    pub attachments: Vec<AttachmentPayload>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateModelRequest {
-    pub model_id: Option<String>,
-    pub desired_effort: Option<EffortLevel>,
-    pub mode: Option<PermissionMode>,
-    pub toggle_lock: bool,
-    pub toggle_pin_model_id: Option<String>,
-    pub force_interrupt_expected_seq: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionReplyRequest {
-    pub action_id: String,
-    pub undo_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DialogReplyRequest {
-    pub choice: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +945,98 @@ mod tests {
         };
         assert_eq!(gw.provider_slug(), "gemini-web");
         assert_eq!(gw.canonical_key(), "gemini-web/carbon:tasks");
+    }
+
+    #[test]
+    fn margin_summary_to_preview_projects_fields() {
+        let m = MarginSummary {
+            topic: Some("fallback topic".into()),
+            ask: Some("ask text".into()),
+            wants: Some("ship protocol".into()),
+            take: Some(MarginTake {
+                stance: "concern".into(),
+                label: "check lock".into(),
+                why: Some("mutex order".into()),
+            }),
+            take_ok: false,
+            outcome: Some(MarginOutcome {
+                kind: "done".into(),
+                mark: "✓".into(),
+                label: "verified".into(),
+                summary: None,
+                has_follow_up_pause: false,
+            }),
+            steps: vec![
+                PlanStep {
+                    text: "a".into(),
+                    status: "done".into(),
+                },
+                PlanStep {
+                    text: "b".into(),
+                    status: "completed".into(),
+                },
+                PlanStep {
+                    text: "c".into(),
+                    status: "pending".into(),
+                },
+            ],
+            diag_items: vec![DiagAlert {
+                file: "lib.rs".into(),
+                summary: "err".into(),
+            }],
+            watchdog_ok: false,
+            ..Default::default()
+        };
+
+        let preview = m.to_preview();
+        assert_eq!(preview.goal.as_deref(), Some("ship protocol"));
+        assert_eq!(preview.stance.as_deref(), Some("concern"));
+        assert_eq!(preview.take_label.as_deref(), Some("check lock"));
+        assert!(!preview.take_ok);
+        assert_eq!(preview.outcome_label.as_deref(), Some("verified"));
+        assert_eq!(preview.outcome_kind.as_deref(), Some("done"));
+        assert_eq!(preview.steps_done, 2);
+        assert_eq!(preview.steps_total, 3);
+        assert_eq!(preview.diag_errors, 1);
+        assert!(!preview.watchdog_ok);
+        assert_eq!(MarginPreview::from(&m), preview);
+        assert_eq!(MarginSummary::default().to_preview(), MarginPreview::default());
+
+        let blank_kind = MarginSummary {
+            outcome: Some(MarginOutcome {
+                kind: "   ".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(blank_kind.to_preview().outcome_kind, None);
+
+        let legacy_json = r#"{"goal":"g","take_ok":true,"steps_done":0,"steps_total":0,"diag_errors":0,"watchdog_ok":true}"#;
+        let legacy: MarginPreview = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.outcome_kind, None);
+    }
+
+    #[test]
+    fn lifecycle_state_serde_tag_and_helpers() {
+        let active = LifecycleState::Active {
+            slot_number: Some(4),
+            parked: true,
+        };
+        assert!(active.is_active());
+        assert!(!active.is_archived());
+        assert_eq!(active.slot_number(), Some(4));
+        assert!(active.is_parked());
+        let json = serde_json::to_string(&active).unwrap();
+        assert!(json.contains(r#""kind":"active""#));
+        assert_eq!(serde_json::from_str::<LifecycleState>(&json).unwrap(), active);
+
+        let archived = LifecycleState::Archived {
+            archived_at_ms: 9_000,
+            parked_before_archive: true,
+        };
+        assert!(!archived.is_active());
+        assert!(archived.is_archived());
+        assert_eq!(archived.slot_number(), None);
+        assert!(!archived.is_parked());
     }
 }
