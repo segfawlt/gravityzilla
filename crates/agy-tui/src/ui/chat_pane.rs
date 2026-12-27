@@ -19,10 +19,13 @@ use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
 use crate::theme::{ThemeStyles, to_ratatui_color};
 use crate::ui::margin_dock::render_pinned_quota_hud;
+use crate::queries::catalog::session_supports_reasoning;
+use crate::queries::sessions::{
+    active_messages, active_summary, is_active_cwd_home, is_detail_open, shortcuts_visible,
+};
 use crate::ui::{
-    active_messages, active_summary, inner_h_margin, is_active_cwd_home, is_detail_open,
-    line_plain_text, phase_badge, render_editor_lines_with_visual, render_horizontal_rule,
-    render_toasts, session_supports_reasoning, shortcuts_visible, trunc_to_width,
+    inner_h_margin, line_plain_text, phase_badge, render_editor_lines_with_visual,
+    render_horizontal_rule, render_toasts, trunc_to_width,
 };
 use crate::widgets::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
 use crate::widgets::word_edit::VimMode;

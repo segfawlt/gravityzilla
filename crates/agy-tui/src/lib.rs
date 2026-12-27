@@ -1,7 +1,10 @@
 pub mod app;
 pub mod client;
 pub mod commands;
+pub mod input;
 pub mod markdown;
+pub mod queries;
+pub mod reduce;
 pub mod render;
 pub mod state;
 pub mod terminal_io;
