@@ -1,12 +1,18 @@
-use crate::folders::normalize_clean_path;
-use crate::types::{SessionPhase, SessionSummary};
-use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::path::Path;
+use agy_protocol::session::{SessionPhase, SessionSummaryLite};
+use agy_protocol::wire::normalize_lexical_path;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
+
+fn normalize_clean_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    normalize_lexical_path(path)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitcherMode {
@@ -49,7 +55,7 @@ pub fn parse_switcher_query(raw: &str) -> SwitcherMode {
     }
 }
 
-pub fn should_auto_reap_on_switch_away(session: &SessionSummary) -> bool {
+pub fn should_auto_reap_on_switch_away(session: &SessionSummaryLite) -> bool {
     session.message_count == 0 && !session.touched && session.phase == SessionPhase::Idle
 }
 
@@ -63,7 +69,7 @@ pub struct SwitcherState {
     rows: Vec<SwitcherRow>,
     hidden_empty_count: usize,
     last_interaction_ms: Option<u64>,
-    pending_sessions: Option<Vec<SessionSummary>>,
+    pending_sessions: Option<Vec<SessionSummaryLite>>,
     matcher: Matcher,
 }
 
@@ -122,7 +128,7 @@ impl SwitcherState {
         }
     }
 
-    pub fn open_with_seed(&mut self, seed: &str, sessions: &[SessionSummary], now_ms: u64) {
+    pub fn open_with_seed(&mut self, seed: &str, sessions: &[SessionSummaryLite], now_ms: u64) {
         self.query = seed.to_string();
         self.selected_idx = 0;
         self.show_archived = false;
@@ -131,7 +137,7 @@ impl SwitcherState {
         self.rebuild(sessions);
     }
 
-    pub fn set_query(&mut self, query: String, sessions: &[SessionSummary], now_ms: u64) {
+    pub fn set_query(&mut self, query: String, sessions: &[SessionSummaryLite], now_ms: u64) {
         self.query = query;
         self.selected_idx = 0;
         self.last_interaction_ms = Some(now_ms);
@@ -152,7 +158,12 @@ impl SwitcherState {
             (self.selected_idx as isize + delta).clamp(0, (self.rows.len() - 1) as isize) as usize;
     }
 
-    pub fn jump_repo_section(&mut self, delta: isize, sessions: &[SessionSummary], now_ms: u64) {
+    pub fn jump_repo_section(
+        &mut self,
+        delta: isize,
+        sessions: &[SessionSummaryLite],
+        now_ms: u64,
+    ) {
         self.last_interaction_ms = Some(now_ms);
         if self.rows.is_empty() {
             self.selected_idx = 0;
@@ -163,7 +174,7 @@ impl SwitcherState {
         for (idx, row) in self.rows.iter().enumerate() {
             let group = sessions
                 .iter()
-                .find(|s| s.id == row.session_id)
+                .find(|s| s.id.as_str() == row.session_id)
                 .map(|s| s.repo_group.as_str())
                 .unwrap_or("");
             if prev_group != Some(group) {
@@ -192,11 +203,11 @@ impl SwitcherState {
         self.pending_sessions.is_some()
     }
 
-    pub fn ingest_live_sessions(&mut self, sessions: Vec<SessionSummary>, now_ms: u64) {
+    pub fn ingest_live_sessions(&mut self, sessions: Vec<SessionSummaryLite>, now_ms: u64) {
         if self.is_frozen(now_ms) {
             let live_ids: HashSet<&str> = sessions
                 .iter()
-                .filter(|s| self.show_archived || !s.archived)
+                .filter(|s| self.show_archived || !s.lifecycle.is_archived())
                 .map(|s| s.id.as_str())
                 .collect();
             for row in &mut self.rows {
@@ -218,18 +229,18 @@ impl SwitcherState {
         }
     }
 
-    pub fn force_refresh(&mut self, sessions: &[SessionSummary]) {
+    pub fn force_refresh(&mut self, sessions: &[SessionSummaryLite]) {
         self.last_interaction_ms = None;
         self.pending_sessions = None;
         self.rebuild(sessions);
     }
 
-    pub fn toggle_empty_expanded(&mut self, sessions: &[SessionSummary]) {
+    pub fn toggle_empty_expanded(&mut self, sessions: &[SessionSummaryLite]) {
         self.empty_expanded = !self.empty_expanded;
         self.rebuild(sessions);
     }
 
-    pub fn toggle_show_archived(&mut self, sessions: &[SessionSummary]) {
+    pub fn toggle_show_archived(&mut self, sessions: &[SessionSummaryLite]) {
         self.show_archived = !self.show_archived;
         self.selected_idx = 0;
         self.rebuild(sessions);
@@ -239,21 +250,24 @@ impl SwitcherState {
         (&self.rows, self.hidden_empty_count)
     }
 
-    pub fn try_digit_jump(&self, ch: char, sessions: &[SessionSummary]) -> Option<String> {
+    pub fn try_digit_jump(&self, ch: char, sessions: &[SessionSummaryLite]) -> Option<String> {
         if !self.query.is_empty() {
             return None;
         }
-        let slot = ch.to_digit(10)? as usize;
+        let slot = ch.to_digit(10)? as u16;
         if slot == 0 {
             return None;
         }
         sessions
             .iter()
-            .find(|s| (self.show_archived || !s.archived) && s.slot_number == slot)
-            .map(|s| s.id.clone())
+            .find(|s| {
+                (self.show_archived || !s.lifecycle.is_archived())
+                    && s.lifecycle.slot_number() == Some(slot)
+            })
+            .map(|s| s.id.0.clone())
     }
 
-    fn rebuild(&mut self, sessions: &[SessionSummary]) {
+    fn rebuild(&mut self, sessions: &[SessionSummaryLite]) {
         let mode = parse_switcher_query(&self.query);
         let (mut needle_buf, mut hay_buf) = (Vec::new(), Vec::new());
         let (mut hidden_empty, mut rows) = (0usize, Vec::new());
@@ -264,11 +278,12 @@ impl SwitcherState {
         };
         let active_id = self.active_session_id.as_deref();
         for s in sessions {
-            if s.archived && !self.show_archived {
+            let archived = s.lifecycle.is_archived();
+            if archived && !self.show_archived {
                 continue;
             }
             let is_active = active_id == Some(s.id.as_str());
-            let is_empty = !s.archived && should_auto_reap_on_switch_away(s);
+            let is_empty = !archived && should_auto_reap_on_switch_away(s);
             if is_empty
                 && !is_active
                 && !self.empty_expanded
@@ -310,7 +325,7 @@ impl SwitcherState {
                 u32::from(sc)
             };
             rows.push(SwitcherRow {
-                session_id: s.id.clone(),
+                session_id: s.id.0.clone(),
                 indent_fork: s.parent_id.is_some(),
                 tombstoned: false,
                 score,
@@ -322,12 +337,12 @@ impl SwitcherState {
             && !self.show_archived
             && let Some(aid) = active_id
         {
-            let by_id: HashMap<&str, &SessionSummary> =
+            let by_id: HashMap<&str, &SessionSummaryLite> =
                 sessions.iter().map(|s| (s.id.as_str(), s)).collect();
             let active_cwd_norm = by_id
                 .get(aid)
                 .map(|s| normalize_clean_path(Path::new(&s.cwd)));
-            let mut folder_max: HashMap<std::path::PathBuf, u64> = HashMap::new();
+            let mut folder_max: HashMap<PathBuf, u64> = HashMap::new();
             for r in &rows {
                 if let Some(s) = by_id.get(r.session_id.as_str()) {
                     let norm = normalize_clean_path(Path::new(&s.cwd));
@@ -341,10 +356,10 @@ impl SwitcherState {
                 let Some(s) = by_id.get(r.session_id.as_str()) else {
                     return (3u8, 0u8, Reverse(0u64), String::new());
                 };
-                if s.id == aid
+                if s.id.as_str() == aid
                     || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
                 {
-                    let sub = u8::from(s.id != aid);
+                    let sub = u8::from(s.id.as_str() != aid);
                     (0u8, sub, Reverse(u64::MAX), String::new())
                 } else {
                     let norm = normalize_clean_path(Path::new(&s.cwd));
@@ -368,18 +383,24 @@ impl SwitcherState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{EffortLevel, GitSummary, MarginSummary, PermissionMode};
+    use agy_protocol::session::{
+        EffortLevel, GitSummary, LifecycleState, MarginPreview, PermissionMode, SessionId,
+    };
 
     fn make_session(
         id: &str,
-        slot: usize,
+        slot: u16,
         title: &str,
         msg_count: usize,
         phase: SessionPhase,
-    ) -> SessionSummary {
-        SessionSummary {
-            id: id.to_string(),
-            slot_number: slot,
+    ) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from(id),
+            rev: 1,
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(slot),
+                parked: false,
+            },
             title: title.to_string(),
             repo_group: "gravityzilla".to_string(),
             cwd: "/tmp/repo".to_string(),
@@ -389,7 +410,6 @@ mod tests {
             updated_at_ms: 100,
             message_count: msg_count,
             touched: msg_count > 0,
-            archived: false,
             model_id: "m1".to_string(),
             model_name: "Gemini".to_string(),
             desired_effort: EffortLevel::Medium,
@@ -400,7 +420,7 @@ mod tests {
             context_tokens: 0,
             max_context_tokens: 100_000,
             git: GitSummary::default(),
-            margin: MarginSummary::default(),
+            margin_preview: MarginPreview::default(),
             last_message_preview: None,
             ..Default::default()
         }
@@ -491,18 +511,23 @@ mod tests {
     fn toggle_show_archived_includes_and_resets_on_open() {
         let s1 = make_session("s1", 1, "Active", 2, SessionPhase::Idle);
         let mut arch = make_session("s2", 2, "Archived", 2, SessionPhase::Idle);
-        arch.archived = true;
+        arch.lifecycle = LifecycleState::Archived {
+            archived_at_ms: 50,
+            parked_before_archive: false,
+        };
         let sessions = vec![s1, arch];
         let mut st = SwitcherState::new();
         st.open_with_seed("", &sessions, 100);
         assert!(!st.show_archived);
         assert_eq!(st.visible_rows().0.len(), 1);
+        assert_eq!(st.try_digit_jump('1', &sessions), Some("s1".to_string()));
         assert_eq!(st.try_digit_jump('2', &sessions), None);
         st.toggle_show_archived(&sessions);
         assert!(st.show_archived);
         assert_eq!(st.selected_idx, 0);
         assert_eq!(st.visible_rows().0.len(), 2);
-        assert_eq!(st.try_digit_jump('2', &sessions), Some("s2".to_string()));
+        assert!(st.visible_rows().0.iter().any(|r| r.session_id == "s2"));
+        assert_eq!(st.try_digit_jump('2', &sessions), None);
         st.open_with_seed("", &sessions, 200);
         assert!(!st.show_archived);
         assert_eq!(st.visible_rows().0.len(), 1);

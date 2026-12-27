@@ -82,7 +82,7 @@ declare -A COMP_DESC=(
   [memory]="Cross-session memory & compound learnings (agent-memory, agy-compound)"
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
   [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
-  [agy-tui]="Pure-Rust Layer 2 daemon & custom TUI (agy-hub, agy-tui, agy-remote + systemd socket)"
+  [agy-tui]="Pure-Rust Layer 2 daemon, custom TUI, & peer CLI/MCP (agy-hub, agy-tui, agy-remote, agy-ctl + systemd socket)"
   [pi-setup]="Optional Pi TUI & agy acp package (installs this repo into Pi via pi install)"
 )
 
@@ -501,7 +501,9 @@ probe_all_components() {
   COMP_DETECTED[agy-tui]="cargo: $cargo_ver"
   if [[ -e "$HOME/.local/bin/agy-hub" || -L "$HOME/.local/bin/agy-hub" ]] \
     && [[ -e "$HOME/.local/bin/agy-tui" || -L "$HOME/.local/bin/agy-tui" ]] \
-    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]]; then
+    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]] \
+    && [[ -e "$HOME/.local/bin/agy-ctl" || -L "$HOME/.local/bin/agy-ctl" ]] \
+    && is_link_or_copy_present "$HOME/.gemini/config/plugins/agy-ctl"; then
     COMP_INSTALLED[agy-tui]="installed"
   else
     COMP_INSTALLED[agy-tui]="not installed"
@@ -856,6 +858,7 @@ is_managed_target_path() {
      || "$p" == *"/gravityzilla/config/agy-skills/"* ]]
 }
 
+
 is_managed_retired_target() {
   local dest="$1"
   [[ -e "$dest" || -L "$dest" ]] || return 1
@@ -876,6 +879,7 @@ check_agy_only_skill_in_agents() {
     DRIFT_COUNT=$((DRIFT_COUNT + 1))
   fi
 }
+
 
 check_retired_skill() {
   local rname="$1"
@@ -1064,7 +1068,7 @@ run_status_human() {
 
   if should_check_comp agy-tui; then
     echo "-- [agy-tui] (detected: ${COMP_DETECTED[agy-tui]}):"
-    for b in agy-hub agy-tui agy-remote; do
+    for b in agy-hub agy-tui agy-remote agy-ctl; do
       if [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]]; then
         printf '  %b[OK]%b      ~/.local/bin/%s\n' "$C_GREEN" "$C_RST" "$b"
       else
@@ -1072,6 +1076,7 @@ run_status_human() {
         DRIFT_COUNT=$((DRIFT_COUNT + 1))
       fi
     done
+    check_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl" "~/.gemini/config/plugins/agy-ctl" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket" "~/.config/systemd/user/agy-hub.socket" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service" "~/.config/systemd/user/agy-hub.service" || true
   fi
@@ -1258,9 +1263,10 @@ run_uninstall() {
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user disable --now agy-hub.socket agy-hub.service 2>/dev/null || true
     fi
-    for b in agy-hub agy-tui agy-remote; do
+    for b in agy-hub agy-tui agy-remote agy-ctl; do
       remove_target_if_managed "$HOME/.local/bin/$b"
     done
+    remove_target_if_managed "$HOME/.gemini/config/plugins/agy-ctl"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.socket"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.service"
   fi
@@ -1530,11 +1536,8 @@ deploy_margin() {
 }
 
 deploy_agy_tui() {
-  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
-  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
-
   if ! command -v cargo >/dev/null 2>&1; then
-    printf '  %b[NOTICE]%b  cargo not found; skipped Rust build for agy-hub, agy-tui, and agy-remote.\n' "$C_YELLOW" "$C_RST"
+    printf '  %b[NOTICE]%b  cargo not found; skipped Rust build for agy-hub, agy-tui, agy-remote, and agy-ctl.\n' "$C_YELLOW" "$C_RST"
     return 0
   fi
 
@@ -1545,7 +1548,7 @@ deploy_agy_tui() {
   fi
 
   local b src target_base="${CARGO_TARGET_DIR:-$REPO_REAL/target}"
-  for b in agy-hub agy-tui agy-remote; do
+  for b in agy-hub agy-tui agy-remote agy-ctl; do
     src="$target_base/release/$b"
     if [[ -f "$src" ]]; then
       deploy_entry "$src" "$HOME/.local/bin/$b" "true"
@@ -1553,6 +1556,10 @@ deploy_agy_tui() {
       printf '  %b[NOTICE]%b  Expected binary missing: %s\n' "$C_YELLOW" "$C_RST" "$src"
     fi
   done
+
+  deploy_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl"
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
+  deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
 
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     if systemctl --user daemon-reload && systemctl --user enable --now agy-hub.socket; then

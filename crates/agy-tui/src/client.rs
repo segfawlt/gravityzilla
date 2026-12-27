@@ -3,14 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use agy_core::config::AgyHubPaths;
-use agy_core::pi_config::PiAgyConfig;
-use agy_core::types::{
-    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse,
-    BtwActionRequest, BtwActionResponse, CreateSessionRequest, DialogReplyRequest,
-    ElicitationReplyRequest, HubEnvelope, OpenWebChatRequest, RenameSessionRequest,
-    SendPromptRequest, SessionDetail, SessionSummary, UpdateModelRequest, WebChatImportEntry,
-    WorkspaceActionRequest, WorkspaceActionResponse,
+use agy_protocol::config_dto::PiAgyConfig;
+use agy_protocol::session::{
+    ElicitationReplyRequest, MarginSummary, SessionDetailEnvelope, SessionSummaryLite,
+    WebChatImportEntry,
+};
+use agy_protocol::wire::{
+    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
+    BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FolderCandidateDto, HubEnvelope,
+    LaunchCwdAction, MarkReadRequest, OpenWebChatRequest, PatchSessionModelRequest,
+    PatchTriageRequest, RenameSessionRequest, ResolveLaunchCwdRequest, SendPromptRequest,
+    SetCapabilitiesRequest, WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -25,6 +28,7 @@ use tokio::sync::mpsc;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn resolve_hub_binary_path(current_exe: Option<&Path>, home: Option<&Path>) -> PathBuf {
     if let Some(sibling) = current_exe
@@ -42,10 +46,60 @@ pub fn resolve_hub_binary_path(current_exe: Option<&Path>, home: Option<&Path>) 
     PathBuf::from("agy-hub")
 }
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn resolve_default_sock_path_from_env(
+    xdg_runtime: Option<&Path>,
+    xdg_state: Option<&Path>,
+    home: &Path,
+) -> PathBuf {
+    let state_dir = xdg_state
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("agy");
+    let runtime_dir = xdg_runtime
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("agy"))
+        .unwrap_or(state_dir);
+    runtime_dir.join("hub.sock")
+}
+
+pub fn resolve_default_sock_path() -> PathBuf {
+    let home = non_empty_env_path("HOME").unwrap_or_else(|| PathBuf::from("/tmp"));
+    let xdg_runtime = non_empty_env_path("XDG_RUNTIME_DIR");
+    let xdg_state = non_empty_env_path("XDG_STATE_HOME");
+    resolve_default_sock_path_from_env(xdg_runtime.as_deref(), xdg_state.as_deref(), &home)
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(char::from_digit((b & 0x0f) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub enum Transport {
     Unix(PathBuf),
     Tcp(SocketAddr),
+}
+
+#[derive(Debug, Clone)]
+pub struct HubCasError {
+    pub message: String,
+    pub latest: Option<Box<SessionSummaryLite>>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,13 +114,35 @@ impl HubClient {
         }
     }
 
-    pub fn from_paths(paths: &AgyHubPaths) -> Result<Self, String> {
-        if let Ok(raw) = std::env::var("AGY_HUB_URL")
-            && !raw.trim().is_empty()
-        {
-            return Self::from_url(&raw);
+    pub fn resolve_default() -> Result<Self, String> {
+        let default_sock = resolve_default_sock_path();
+        Self::from_paths(&default_sock)
+    }
+
+    pub fn from_paths(sock_path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_env_with_fallback(
+            std::env::var("AGY_HUB_URL").ok().as_deref(),
+            std::env::var("AGY_HUB_SOCK").ok().as_deref(),
+            sock_path.as_ref(),
+        )
+    }
+
+    pub fn from_env_with_fallback(
+        hub_url: Option<&str>,
+        hub_sock: Option<&str>,
+        fallback_sock: &Path,
+    ) -> Result<Self, String> {
+        if let Some(raw) = hub_url.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_url(raw);
         }
-        Ok(Self::from_unix(paths.sock_path.clone()))
+        if let Some(raw_sock) = hub_sock.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Self::from_unix(PathBuf::from(raw_sock)));
+        }
+        Ok(Self::from_unix(fallback_sock.to_path_buf()))
+    }
+
+    pub fn transport(&self) -> &Transport {
+        &self.transport
     }
 
     pub fn from_url(raw: &str) -> Result<Self, String> {
@@ -176,11 +252,27 @@ impl HubClient {
         body_bytes: Bytes,
         timeout: Duration,
     ) -> Result<(StatusCode, HeaderMap, Incoming), String> {
-        let req = Request::builder()
+        self.send_raw_with_extra_headers(method, path_and_query, body_bytes, &[], timeout)
+            .await
+    }
+
+    async fn send_raw_with_extra_headers(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body_bytes: Bytes,
+        extra_headers: &[(&str, String)],
+        timeout: Duration,
+    ) -> Result<(StatusCode, HeaderMap, Incoming), String> {
+        let mut builder = Request::builder()
             .method(method)
             .uri(path_and_query)
             .header("host", "localhost")
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        for (name, val) in extra_headers {
+            builder = builder.header(*name, val.as_str());
+        }
+        let req = builder
             .body(Full::new(body_bytes))
             .map_err(|e| format!("request build error: {e}"))?;
 
@@ -257,7 +349,7 @@ impl HubClient {
                 .await?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&collected);
-            return Err(format!("HTTP {status} on {path}: {txt}"));
+            return Err(format_http_status_error(status, path, &txt));
         }
         serde_json::from_slice::<T>(&collected)
             .map_err(|e| format!("decode json {path}: {e}"))
@@ -294,46 +386,38 @@ impl HubClient {
         self.request_json(Method::GET, "/v1/config", None).await
     }
 
-    pub async fn update_config(&self, cfg: &PiAgyConfig) -> Result<PiAgyConfig, String> {
+    pub async fn post_config(&self, cfg: &PiAgyConfig) -> Result<PiAgyConfig, String> {
         self.request_json(Method::POST, "/v1/config", Some(Self::encode_body(cfg)?))
             .await
     }
 
-    pub async fn get_session(&self, session_id: &str) -> Result<SessionDetail, String> {
-        let (det, _) = self.get_session_with_cursor(session_id).await?;
-        Ok(det)
+    pub async fn reload_config(&self) -> Result<AgyCommandResponse, String> {
+        self.agy_command(&AgyCommandRequest::ReloadConfig).await
     }
 
-    pub async fn get_session_with_cursor(
+    pub async fn get_session_detail(&self, session_id: &str) -> Result<SessionDetailEnvelope, String> {
+        let encoded = percent_encode_component(session_id);
+        let path = format!("/v1/sessions/{encoded}");
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn get_session_margin(&self, session_id: &str) -> Result<MarginSummary, String> {
+        let encoded = percent_encode_component(session_id);
+        let path = format!("/v1/sessions/{encoded}/margin");
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn mark_read(
         &self,
         session_id: &str,
-    ) -> Result<(SessionDetail, Option<(u64, u64)>), String> {
-        let path = format!("/v1/sessions/{session_id}");
-        let (status, headers, body) = self
-            .send_raw_with_headers(Method::GET, &path, Bytes::new(), REQUEST_TIMEOUT)
-            .await?;
-        let cursor = headers
-            .get("x-agy-snapshot-seq")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split_once(':'))
-            .and_then(|(ep, sq)| Some((ep.parse().ok()?, sq.parse().ok()?)));
-        let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
-                .await?;
-        if !status.is_success() {
-            let txt = String::from_utf8_lossy(&collected);
-            return Err(format!("HTTP {status} on {path}: {txt}"));
-        }
-        let det = serde_json::from_slice::<SessionDetail>(&collected)
-            .map_err(|e| format!("decode json {path}: {e}"))?;
-        Ok((det, cursor))
-    }
-
-    pub async fn activate_session(&self, session_id: &str) -> Result<SessionSummary, String> {
+        up_to_seq: u64,
+    ) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
+        let path = format!("/v1/sessions/{encoded}/read");
         self.request_json(
             Method::POST,
-            &format!("/v1/sessions/{session_id}/activate"),
-            Some(Bytes::from_static(b"{}")),
+            &path,
+            Some(Self::encode_body(&MarkReadRequest { up_to_seq })?),
         )
         .await
     }
@@ -341,7 +425,7 @@ impl HubClient {
     pub async fn create_session(
         &self,
         req: &CreateSessionRequest,
-    ) -> Result<SessionSummary, String> {
+    ) -> Result<SessionSummaryLite, String> {
         self.request_json(Method::POST, "/v1/sessions", Some(Self::encode_body(req)?))
             .await
     }
@@ -350,48 +434,103 @@ impl HubClient {
         &self,
         session_id: &str,
         req: &RenameSessionRequest,
-    ) -> Result<SessionSummary, String> {
+    ) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
         self.request_json(
             Method::POST,
-            &format!("/v1/sessions/{session_id}/rename"),
+            &format!("/v1/sessions/{encoded}/rename"),
             Some(Self::encode_body(req)?),
         )
         .await
     }
 
-    pub async fn archive_session(&self, session_id: &str) -> Result<SessionSummary, String> {
+    pub async fn archive_session(&self, session_id: &str) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
         self.request_json(
             Method::POST,
-            &format!("/v1/sessions/{session_id}/archive"),
+            &format!("/v1/sessions/{encoded}/archive"),
             Some(Bytes::from_static(b"{}")),
         )
         .await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> Result<(), String> {
+    pub async fn unarchive_session(&self, session_id: &str) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{encoded}/unarchive"),
+            Some(Bytes::from_static(b"{}")),
+        )
+        .await
+    }
+
+    pub async fn delete_session_cas(
+        &self,
+        session_id: &str,
+        expected_rev: Option<u64>,
+        only_if_empty: bool,
+    ) -> Result<(), String> {
+        self.delete_session_cas_sync(session_id, expected_rev, only_if_empty)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    pub async fn delete_session_cas_sync(
+        &self,
+        session_id: &str,
+        expected_rev: Option<u64>,
+        only_if_empty: bool,
+    ) -> Result<(), HubCasError> {
+        let encoded = percent_encode_component(session_id);
+        let mut params = Vec::new();
+        if let Some(rev) = expected_rev {
+            params.push(format!("expected_rev={rev}"));
+        }
+        if only_if_empty {
+            params.push("only_if_empty=true".to_string());
+        }
+        let path = if params.is_empty() {
+            format!("/v1/sessions/{encoded}")
+        } else {
+            format!("/v1/sessions/{encoded}?{}", params.join("&"))
+        };
         let (status, body) = self
-            .send_raw(
-                Method::DELETE,
-                &format!("/v1/sessions/{session_id}"),
-                Bytes::new(),
-            )
-            .await?;
+            .send_raw(Method::DELETE, &path, Bytes::new())
+            .await
+            .map_err(|message| HubCasError {
+                message,
+                latest: None,
+            })?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "delete_session body").await?;
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "delete_session_cas body")
+                .await
+                .map_err(|message| HubCasError {
+                    message,
+                    latest: None,
+                })?;
         if status.is_success() {
             Ok(())
+        } else if status == StatusCode::CONFLICT {
+            Err(HubCasError {
+                message: format_conflict_error("delete_session_cas", status, &collected),
+                latest: extract_conflict_latest(&collected).map(Box::new),
+            })
         } else {
-            Err(format!(
-                "delete_session failed ({status}): {}",
-                String::from_utf8_lossy(&collected)
-            ))
+            Err(HubCasError {
+                message: format!(
+                    "delete_session_cas failed ({status}): {}",
+                    String::from_utf8_lossy(&collected)
+                ),
+                latest: None,
+            })
         }
     }
 
-    pub async fn cancel_turn(&self, session_id: &str) -> Result<SessionSummary, String> {
+    pub async fn cancel_turn(&self, session_id: &str) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
         self.request_json(
             Method::POST,
-            &format!("/v1/sessions/{session_id}/cancel"),
+            &format!("/v1/sessions/{encoded}/cancel"),
             Some(Bytes::from_static(b"{}")),
         )
         .await
@@ -402,12 +541,33 @@ impl HubClient {
         session_id: &str,
         req: &BtwActionRequest,
     ) -> Result<BtwActionResponse, String> {
-        self.request_json(
-            Method::POST,
-            &format!("/v1/sessions/{session_id}/btw"),
-            Some(Self::encode_body(req)?),
-        )
-        .await
+        self.btw_action_with_status(session_id, req)
+            .await
+            .map_err(|(_, msg)| msg)
+    }
+
+    pub async fn btw_action_with_status(
+        &self,
+        session_id: &str,
+        req: &BtwActionRequest,
+    ) -> Result<BtwActionResponse, (Option<StatusCode>, String)> {
+        let encoded = percent_encode_component(session_id);
+        let path = format!("/v1/sessions/{encoded}/btw");
+        let payload = Self::encode_body(req).map_err(|e| (None, e))?;
+        let (status, body) = self
+            .send_raw(Method::POST, &path, payload)
+            .await
+            .map_err(|e| (None, e))?;
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
+                .await
+                .map_err(|e| (None, e))?;
+        if !status.is_success() {
+            let txt = String::from_utf8_lossy(&collected);
+            return Err((Some(status), format_http_status_error(status, &path, &txt)));
+        }
+        serde_json::from_slice::<BtwActionResponse>(&collected)
+            .map_err(|e| (Some(status), format!("decode json {path}: {e}")))
     }
 
     pub async fn send_prompt(
@@ -415,10 +575,11 @@ impl HubClient {
         session_id: &str,
         req: &SendPromptRequest,
     ) -> Result<(), String> {
+        let encoded = percent_encode_component(session_id);
         let (status, body) = self
             .send_raw(
                 Method::POST,
-                &format!("/v1/sessions/{session_id}/prompt"),
+                &format!("/v1/sessions/{encoded}/prompt"),
                 Self::encode_body(req)?,
             )
             .await?;
@@ -433,59 +594,217 @@ impl HubClient {
         }
     }
 
-    pub async fn update_model(
+    pub async fn patch_model(
         &self,
         session_id: &str,
-        req: &UpdateModelRequest,
-    ) -> Result<Option<SessionSummary>, String> {
+        req: &PatchSessionModelRequest,
+    ) -> Result<SessionSummaryLite, String> {
+        self.patch_model_cas(session_id, req)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    pub async fn patch_model_cas(
+        &self,
+        session_id: &str,
+        req: &PatchSessionModelRequest,
+    ) -> Result<SessionSummaryLite, HubCasError> {
+        let encoded = percent_encode_component(session_id);
+        let payload = Self::encode_body(req).map_err(|message| HubCasError {
+            message,
+            latest: None,
+        })?;
         let (status, body) = self
             .send_raw(
-                Method::POST,
-                &format!("/v1/sessions/{session_id}/model"),
+                Method::PATCH,
+                &format!("/v1/sessions/{encoded}/model"),
+                payload,
+            )
+            .await
+            .map_err(|message| HubCasError {
+                message,
+                latest: None,
+            })?;
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body")
+                .await
+                .map_err(|message| HubCasError {
+                    message,
+                    latest: None,
+                })?;
+        if status.is_success() {
+            serde_json::from_slice::<SessionSummaryLite>(&collected).map_err(|e| HubCasError {
+                message: format!("decode patch_model: {e}"),
+                latest: None,
+            })
+        } else if status == StatusCode::CONFLICT {
+            Err(HubCasError {
+                message: format_conflict_error("patch_model", status, &collected),
+                latest: extract_conflict_latest(&collected).map(Box::new),
+            })
+        } else {
+            Err(HubCasError {
+                message: format!(
+                    "patch_model failed ({status}): {}",
+                    String::from_utf8_lossy(&collected)
+                ),
+                latest: None,
+            })
+        }
+    }
+
+    pub async fn patch_model_non_strict(
+        &self,
+        session_id: &str,
+        req: &PatchSessionModelRequest,
+    ) -> Result<Option<SessionSummaryLite>, String> {
+        let encoded = percent_encode_component(session_id);
+        let (status, body) = self
+            .send_raw(
+                Method::PATCH,
+                &format!("/v1/sessions/{encoded}/model"),
                 Self::encode_body(req)?,
             )
             .await?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "update_model body").await?;
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body").await?;
         if status.is_success() {
-            let summary = serde_json::from_slice::<SessionSummary>(&collected)
-                .map_err(|e| format!("decode update_model: {e}"))?;
+            let summary = serde_json::from_slice::<SessionSummaryLite>(&collected)
+                .map_err(|e| format!("decode patch_model: {e}"))?;
             Ok(Some(summary))
         } else if status == StatusCode::CONFLICT {
             Ok(None)
         } else {
             Err(format!(
-                "update_model failed ({status}): {}",
+                "patch_model failed ({status}): {}",
                 String::from_utf8_lossy(&collected)
             ))
         }
     }
 
-    pub async fn update_model_strict(
+    pub async fn patch_triage(
         &self,
         session_id: &str,
-        req: &UpdateModelRequest,
-    ) -> Result<SessionSummary, String> {
+        req: &PatchTriageRequest,
+    ) -> Result<SessionSummaryLite, String> {
+        self.patch_triage_cas(session_id, req)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    pub async fn patch_triage_cas(
+        &self,
+        session_id: &str,
+        req: &PatchTriageRequest,
+    ) -> Result<SessionSummaryLite, HubCasError> {
+        let encoded = percent_encode_component(session_id);
+        let payload = Self::encode_body(req).map_err(|message| HubCasError {
+            message,
+            latest: None,
+        })?;
         let (status, body) = self
             .send_raw(
-                Method::POST,
-                &format!("/v1/sessions/{session_id}/model"),
-                Self::encode_body(req)?,
+                Method::PATCH,
+                &format!("/v1/sessions/{encoded}/triage"),
+                payload,
             )
-            .await?;
+            .await
+            .map_err(|message| HubCasError {
+                message,
+                latest: None,
+            })?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "update_model body").await?;
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_triage body")
+                .await
+                .map_err(|message| HubCasError {
+                    message,
+                    latest: None,
+                })?;
         if status.is_success() {
-            serde_json::from_slice::<SessionSummary>(&collected)
-                .map_err(|e| format!("decode update_model: {e}"))
-        } else if status == StatusCode::CONFLICT {
-            Err(format_conflict_error(status, &collected))
+            serde_json::from_slice::<SessionSummaryLite>(&collected).map_err(|e| HubCasError {
+                message: format!("decode patch_triage: {e}"),
+                latest: None,
+            })
         } else {
-            Err(format!(
-                "update_model failed ({status}): {}",
-                String::from_utf8_lossy(&collected)
-            ))
+            let latest = if status == StatusCode::CONFLICT {
+                extract_conflict_latest(&collected).map(Box::new)
+            } else {
+                None
+            };
+            Err(HubCasError {
+                message: format_conflict_error("patch_triage", status, &collected),
+                latest,
+            })
         }
+    }
+
+    pub async fn set_capabilities(
+        &self,
+        session_id: &str,
+        req: &SetCapabilitiesRequest,
+    ) -> Result<SessionSummaryLite, String> {
+        let encoded = percent_encode_component(session_id);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{encoded}/capabilities"),
+            Some(Self::encode_body(req)?),
+        )
+        .await
+    }
+
+    pub async fn pin_model(&self, model_id: &str) -> Result<Vec<String>, String> {
+        #[derive(serde::Deserialize)]
+        struct PinResp {
+            pinned_model_ids: Vec<String>,
+        }
+        let encoded = percent_encode_component(model_id);
+        let resp: PinResp = self
+            .request_json(Method::PUT, &format!("/v1/catalog/pins/{encoded}"), None)
+            .await?;
+        Ok(resp.pinned_model_ids)
+    }
+
+    pub async fn unpin_model(&self, model_id: &str) -> Result<Vec<String>, String> {
+        #[derive(serde::Deserialize)]
+        struct PinResp {
+            pinned_model_ids: Vec<String>,
+        }
+        let encoded = percent_encode_component(model_id);
+        let resp: PinResp = self
+            .request_json(Method::DELETE, &format!("/v1/catalog/pins/{encoded}"), None)
+            .await?;
+        Ok(resp.pinned_model_ids)
+    }
+
+    pub async fn get_folders(
+        &self,
+        query: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Vec<FolderCandidateDto>, String> {
+        let mut params = Vec::new();
+        if let Some(q) = query {
+            params.push(format!("q={}", percent_encode_component(q)));
+        }
+        if let Some(c) = cwd {
+            params.push(format!("cwd={}", percent_encode_component(c)));
+        }
+        let path = if params.is_empty() {
+            "/v1/folders".to_string()
+        } else {
+            format!("/v1/folders?{}", params.join("&"))
+        };
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn resolve_launch_cwd(&self, cwd: &str) -> Result<LaunchCwdAction, String> {
+        self.request_json(
+            Method::POST,
+            "/v1/folders/resolve-launch",
+            Some(Self::encode_body(&ResolveLaunchCwdRequest {
+                cwd: cwd.to_string(),
+            })?),
+        )
+        .await
     }
 
     pub async fn reply_dialog(
@@ -493,10 +812,11 @@ impl HubClient {
         request_id: &str,
         req: &DialogReplyRequest,
     ) -> Result<StatusCode, String> {
+        let encoded = percent_encode_component(request_id);
         let (status, body) = self
             .send_raw(
                 Method::POST,
-                &format!("/v1/dialogs/{request_id}/reply"),
+                &format!("/v1/dialogs/{encoded}/reply"),
                 Self::encode_body(req)?,
             )
             .await?;
@@ -509,16 +829,44 @@ impl HubClient {
         request_id: &str,
         req: &ElicitationReplyRequest,
     ) -> Result<StatusCode, String> {
+        self.reply_elicitation_detail(request_id, req)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    pub async fn reply_elicitation_detail(
+        &self,
+        request_id: &str,
+        req: &ElicitationReplyRequest,
+    ) -> Result<(StatusCode, Option<String>), String> {
+        let encoded = percent_encode_component(request_id);
         let (status, body) = self
             .send_raw(
                 Method::POST,
-                &format!("/v1/elicitations/{request_id}/reply"),
+                &format!("/v1/elicitations/{encoded}/reply"),
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ =
+        let collected =
             Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_elicitation body").await?;
-        Ok(status)
+        let detail = if status.is_success() {
+            None
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&collected)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    let s = String::from_utf8_lossy(&collected).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                })
+        };
+        Ok((status, detail))
     }
 
     pub async fn reply_action(
@@ -526,10 +874,11 @@ impl HubClient {
         toast_id: &str,
         req: &ActionReplyRequest,
     ) -> Result<StatusCode, String> {
+        let encoded = percent_encode_component(toast_id);
         let (status, body) = self
             .send_raw(
                 Method::POST,
-                &format!("/v1/toasts/{toast_id}/action"),
+                &format!("/v1/toasts/{encoded}/action"),
                 Self::encode_body(req)?,
             )
             .await?;
@@ -541,7 +890,10 @@ impl HubClient {
         self.request_json(Method::GET, "/v1/web-chats", None).await
     }
 
-    pub async fn open_web_chat(&self, req: &OpenWebChatRequest) -> Result<SessionSummary, String> {
+    pub async fn open_web_chat(
+        &self,
+        req: &OpenWebChatRequest,
+    ) -> Result<SessionSummaryLite, String> {
         self.request_json(
             Method::POST,
             "/v1/web-chats/open",
@@ -576,17 +928,44 @@ impl HubClient {
         since: Option<(u64, u64)>,
         tx: mpsc::UnboundedSender<HubEnvelope>,
     ) -> Result<(), String> {
-        let uri = match since {
-            Some((ep, sq)) => format!("/v1/events?since={ep}:{sq}"),
-            None => "/v1/events".to_string(),
+        self.stream_events_with_timeout(since, tx, SSE_FRAME_TIMEOUT)
+            .await
+    }
+
+    pub async fn stream_events_with_timeout(
+        &self,
+        since: Option<(u64, u64)>,
+        tx: mpsc::UnboundedSender<HubEnvelope>,
+        frame_timeout: Duration,
+    ) -> Result<(), String> {
+        let (uri, extra_headers) = match since {
+            Some((ep, sq)) => (
+                format!("/v1/events?since={ep}:{sq}"),
+                vec![("Last-Event-ID", format!("{ep}:{sq}"))],
+            ),
+            None => ("/v1/events".to_string(), Vec::new()),
         };
-        let (status, mut body) = self.send_raw(Method::GET, &uri, Bytes::new()).await?;
+        let (status, _headers, mut body) = self
+            .send_raw_with_extra_headers(
+                Method::GET,
+                &uri,
+                Bytes::new(),
+                &extra_headers,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
         if !status.is_success() {
             return Err(format!("SSE /v1/events returned {status}"));
         }
 
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        while let Some(frame_res) = body.frame().await {
+        loop {
+            let next_frame = tokio::time::timeout(frame_timeout, body.frame())
+                .await
+                .map_err(|_| format!("SSE frame timed out after {frame_timeout:?}"))?;
+            let Some(frame_res) = next_frame else {
+                return Err("SSE stream ended unexpectedly (EOF)".to_string());
+            };
             let frame = frame_res.map_err(|e| format!("SSE frame read error: {e}"))?;
             if let Ok(chunk) = frame.into_data() {
                 buf.extend_from_slice(&chunk);
@@ -601,7 +980,6 @@ impl HubClient {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -642,7 +1020,35 @@ pub fn parse_sse_envelope(raw_block: &str) -> Option<HubEnvelope> {
     serde_json::from_str::<HubEnvelope>(&joined).ok()
 }
 
-fn format_conflict_error(status: StatusCode, collected: &[u8]) -> String {
+fn format_http_status_error(status: StatusCode, path: &str, body: &str) -> String {
+    let detail = body.trim();
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => format!(
+            "HTTP {status} on {path} (transient service unavailable, retry shortly): {detail}"
+        ),
+        StatusCode::FORBIDDEN => {
+            format!("HTTP {status} on {path} (access denied): {detail}")
+        }
+        _ => format!("HTTP {status} on {path}: {detail}"),
+    }
+}
+
+fn extract_conflict_latest(collected: &[u8]) -> Option<SessionSummaryLite> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(collected)
+        && let Some(latest_val) = val.get("latest")
+        && let Ok(summary) = serde_json::from_value::<SessionSummaryLite>(latest_val.clone())
+    {
+        return Some(summary);
+    }
+    serde_json::from_slice::<SessionSummaryLite>(collected).ok()
+}
+
+fn format_conflict_error(op: &str, status: StatusCode, collected: &[u8]) -> String {
+    let prefix = if status == StatusCode::CONFLICT {
+        format!("{op} conflict ({status})")
+    } else {
+        format!("{op} failed ({status})")
+    };
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(collected) {
         let err = val
             .get("error")
@@ -656,19 +1062,25 @@ fn format_conflict_error(status: StatusCode, collected: &[u8]) -> String {
             .filter(|s| !s.is_empty());
         match (err, reason) {
             (Some(e), Some(r)) if e != r => {
-                return format!("update_model conflict ({status}): {e}: {r}");
+                return format!("{prefix}: {e}: {r}");
             }
-            (Some(e), _) => return format!("update_model conflict ({status}): {e}"),
-            (None, Some(r)) => return format!("update_model conflict ({status}): {r}"),
+            (Some(e), _) => return format!("{prefix}: {e}"),
+            (None, Some(r)) => return format!("{prefix}: {r}"),
             (None, None) => {}
         }
+    }
+    if let Ok(summary) = serde_json::from_slice::<SessionSummaryLite>(collected) {
+        if summary.lifecycle.is_archived() {
+            return format!("{prefix}: session is archived");
+        }
+        return format!("{prefix}: stale triage_rev (latest rev={})", summary.triage.rev);
     }
     let txt = String::from_utf8_lossy(collected);
     let trimmed = txt.trim();
     if trimmed.is_empty() {
-        format!("update_model conflict ({status})")
+        prefix
     } else {
-        format!("update_model conflict ({status}): {trimmed}")
+        format!("{prefix}: {trimmed}")
     }
 }
 
@@ -682,6 +1094,56 @@ mod tests {
     fn from_url_enforces_loopback_http() {
         assert!(HubClient::from_url("http://100.64.0.5:8788").is_err());
         assert!(HubClient::from_url("http://127.0.0.1:8788").is_ok());
+    }
+
+    #[test]
+    fn from_env_with_fallback_honors_url_then_agy_hub_sock_then_fallback() {
+        let fb = Path::new("/run/user/1000/agy/hub.sock");
+
+        let c_url = HubClient::from_env_with_fallback(
+            Some("http://127.0.0.1:8788"),
+            Some("/tmp/override.sock"),
+            fb,
+        )
+        .unwrap();
+        assert!(matches!(c_url.transport(), Transport::Tcp(_)));
+
+        let c_sock = HubClient::from_env_with_fallback(
+            Some("  "),
+            Some("/tmp/override.sock"),
+            fb,
+        )
+        .unwrap();
+        assert!(
+            matches!(c_sock.transport(), Transport::Unix(p) if p == Path::new("/tmp/override.sock"))
+        );
+
+        let c_fb = HubClient::from_env_with_fallback(None, Some(""), fb).unwrap();
+        assert!(matches!(c_fb.transport(), Transport::Unix(p) if p == fb));
+    }
+
+    #[test]
+    fn resolve_default_sock_path_uses_xdg_runtime_then_state_then_home() {
+        assert_eq!(
+            resolve_default_sock_path_from_env(
+                Some(Path::new("/run/user/1000")),
+                Some(Path::new("/var/state")),
+                Path::new("/home/u"),
+            ),
+            PathBuf::from("/run/user/1000/agy/hub.sock")
+        );
+        assert_eq!(
+            resolve_default_sock_path_from_env(
+                None,
+                Some(Path::new("/var/state")),
+                Path::new("/home/u"),
+            ),
+            PathBuf::from("/var/state/agy/hub.sock")
+        );
+        assert_eq!(
+            resolve_default_sock_path_from_env(None, None, Path::new("/home/u")),
+            PathBuf::from("/home/u/.local/state/agy/hub.sock")
+        );
     }
 
     #[test]
@@ -759,7 +1221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_model_strict_returns_conflict_err_while_update_model_returns_none() {
+    async fn patch_model_strict_returns_conflict_err_while_non_strict_returns_none() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -777,23 +1239,159 @@ mod tests {
         });
 
         let client = HubClient::from_url(&format!("http://{addr}")).unwrap();
-        let req = UpdateModelRequest {
+        let req = PatchSessionModelRequest {
             model_id: Some("gemini-2.5-pro".into()),
-            desired_effort: None,
-            mode: None,
-            toggle_lock: false,
-            toggle_pin_model_id: None,
-            force_interrupt_expected_seq: None,
+            ..Default::default()
         };
 
-        let non_strict = client.update_model("s1", &req).await.unwrap();
+        let non_strict = client.patch_model_non_strict("s1", &req).await.unwrap();
         assert!(non_strict.is_none());
 
-        let strict_err = client.update_model_strict("s1", &req).await.unwrap_err();
+        let strict_err = client.patch_model("s1", &req).await.unwrap_err();
         assert!(
             strict_err.contains("locked") && strict_err.contains("model locked by desktop"),
             "unexpected conflict error: {strict_err}"
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_triage_cas_extracts_latest_summary_on_409_without_raw_json_dump() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut latest_summary = SessionSummaryLite {
+            id: agy_protocol::session::SessionId::from("sess-4"),
+            rev: 9,
+            ..Default::default()
+        };
+        latest_summary.triage.rev = 5;
+        let body = serde_json::to_string(&latest_summary).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = HubClient::from_url(&format!("http://{addr}")).unwrap();
+        let err = client
+            .patch_triage_cas(
+                "sess-4",
+                &PatchTriageRequest {
+                    expected_triage_rev: 1,
+                    parked: Some(true),
+                    cluster: None,
+                    waiting_on: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("stale triage_rev (latest rev=5)")
+                && !err.message.contains("\"lifecycle\""),
+            "unexpected conflict message: {}",
+            err.message
+        );
+        let latest = err.latest.expect("expected latest SessionSummaryLite on 409");
+        assert_eq!(latest.id.as_str(), "sess-4");
+        assert_eq!(latest.triage.rev, 5);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_events_sends_last_event_id_and_returns_err_on_eof_and_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = hdr_tx.send(req_text);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let _ = stream2.read(&mut buf).await;
+            let resp2 = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            stream2.write_all(resp2.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let client = HubClient::from_url(&format!("http://{addr}")).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let eof_err = client.stream_events(Some((7, 42)), tx.clone()).await.unwrap_err();
+        assert!(eof_err.contains("EOF"), "expected EOF error, got {eof_err}");
+
+        let raw_req = hdr_rx.await.unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains("last-event-id: 7:42"),
+            "missing Last-Event-ID header in request:\n{raw_req}"
+        );
+
+        let timeout_err = client
+            .stream_events_with_timeout(Some((7, 42)), tx, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err.contains("timed out"),
+            "expected timeout error, got {timeout_err}"
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_errors_distinguish_503_from_403_and_btw_exposes_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (code, body) in [
+                ("503 Service Unavailable", "tailscale lookup failed"),
+                ("403 Forbidden", "unauthorized peer"),
+                ("404 Not Found", "tab not found"),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = HubClient::from_url(&format!("http://{addr}")).unwrap();
+        let e503 = client.bootstrap().await.unwrap_err();
+        assert!(
+            e503.contains("503") && e503.contains("transient"),
+            "unexpected 503 error: {e503}"
+        );
+        let e403 = client.bootstrap().await.unwrap_err();
+        assert!(
+            e403.contains("403") && e403.contains("access denied"),
+            "unexpected 403 error: {e403}"
+        );
+        let (status, e404) = client
+            .btw_action_with_status(
+                "s1",
+                &BtwActionRequest::SelectTab {
+                    tab_id: "stale".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status, Some(StatusCode::NOT_FOUND));
+        assert!(e404.contains("404"), "unexpected 404 error: {e404}");
 
         server.await.unwrap();
     }

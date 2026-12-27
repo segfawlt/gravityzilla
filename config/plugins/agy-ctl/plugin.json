@@ -1,0 +1,7 @@
+{
+  "name": "agy-ctl",
+  "displayName": "Peer Sessions & Triage Control",
+  "version": "0.1.0",
+  "description": "Peer-session inspection and organizer triage MCP server (agy-ctl mcp) over the hub's scoped peer Unix socket.",
+  "suggestedPrompts": []
+}

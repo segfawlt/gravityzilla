@@ -1,32 +1,195 @@
 use std::fs;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agy_core::config::resolve_hub_paths_from_env;
-use agy_core::types::{CreateSessionRequest, DialogReplyRequest};
 use agy_hub::{
-    AppContext, PeerCredUnixListener, TailscaleStatusProvider, bind_standalone_uds,
-    build_api_router,
+    AgyHubPaths, AppContext, InstanceLock, PeerCredUnixListener, TailscalePeerInfo,
+    TailscaleStatusProvider, TailscaleWhoisTcpListener, bind_standalone_uds,
+    build_agent_peers_router, build_operator_unix_router, build_remote_tcp_router,
+    maybe_unlink_sockets, resolve_hub_paths_from_env,
 };
-use agy_tui::app::{ActiveOverlay, App, HubCommand};
+use agy_protocol::session::{
+    ChatMessage, LifecycleState, MessageRole, ModelEntry, PromptDelivery, SessionDetailEnvelope,
+    SessionId, SessionPhase,
+};
+use agy_protocol::wire::{
+    BootstrapResponse, CreateSessionRequest, DialogReplyRequest, HubEnvelope, HubPayload,
+    MarkReadRequest, RenameSessionRequest, SendPromptRequest,
+};
+use agy_tui::app::{App, HubCommand};
 use agy_tui::client::HubClient;
-use agy_tui::render;
+use agy_tui::state::AppModal;
+use agy_tui::theme::ThemeStyles;
+use agy_tui::ui;
+use agy_tui::widgets::dms_theme::default_ghostty_fallback_palette;
+use bytes::Bytes;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct StaticTailscaleProvider;
 
 impl TailscaleStatusProvider for StaticTailscaleProvider {
     fn fetch_self_login(
         &self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
         Box::pin(async { Ok("segfawlt@github".to_string()) })
     }
+
+    fn whois_login(
+        &self,
+        _peer_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async { Ok("segfawlt@github".to_string()) })
+    }
+}
+
+struct TempBase(PathBuf);
+
+impl TempBase {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "agy-tui-e2e-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(base)
+    }
+
+    fn paths(&self) -> AgyHubPaths {
+        resolve_hub_paths_from_env(
+            Some(&self.0.join("run")),
+            Some(&self.0.join("state")),
+            Some(&self.0.join("data")),
+            &self.0,
+        )
+    }
+}
+
+impl Drop for TempBase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestHubServer {
+    ctx: AppContext,
+    paths: AgyHubPaths,
+    remote_addr: SocketAddr,
+    lock: Option<InstanceLock>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl TestHubServer {
+    async fn start(base: &TempBase, acp_bin_override: Option<PathBuf>) -> Self {
+        let paths = base.paths();
+        let standalone = bind_standalone_uds(&paths).unwrap();
+        let mut ctx = AppContext::new(
+            &paths,
+            Arc::new(StaticTailscaleProvider),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        ctx.acp_bin_override = acp_bin_override;
+        ctx.agent_dir = paths.state_dir.join("agent-isolated");
+        ctx.cfg_path = paths.state_dir.join("pi-agy.json");
+        fs::create_dir_all(&ctx.agent_dir).unwrap();
+
+        let hub_listener = PeerCredUnixListener::from_std(standalone.hub_listener).unwrap();
+        let peers_listener = PeerCredUnixListener::from_std(standalone.peers_listener).unwrap();
+        let std_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_addr = std_tcp.local_addr().unwrap();
+        let tcp_listener = TailscaleWhoisTcpListener::from_std(std_tcp).unwrap();
+
+        let mut tasks = Vec::new();
+        {
+            let router = build_operator_unix_router(ctx.clone());
+            let mut rx = ctx.shutdown_tx.subscribe();
+            tasks.push(tokio::spawn(async move {
+                let _ = axum::serve(hub_listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.changed().await;
+                    })
+                    .await;
+            }));
+        }
+        {
+            let router = build_agent_peers_router(ctx.clone());
+            let mut rx = ctx.shutdown_tx.subscribe();
+            tasks.push(tokio::spawn(async move {
+                let _ = axum::serve(peers_listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.changed().await;
+                    })
+                    .await;
+            }));
+        }
+        {
+            let router = build_remote_tcp_router(ctx.clone());
+            let mut rx = ctx.shutdown_tx.subscribe();
+            tasks.push(tokio::spawn(async move {
+                let _ = axum::serve(
+                    tcp_listener,
+                    router.into_make_service_with_connect_info::<TailscalePeerInfo>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+            }));
+        }
+
+        let client = HubClient::from_unix(&paths.sock_path);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.health().await.is_err() {
+            assert!(Instant::now() < deadline, "hub UDS health timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        Self {
+            ctx,
+            paths,
+            remote_addr,
+            lock: Some(standalone.lock),
+            tasks,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.ctx.shutdown_tx.send(true);
+        self.ctx.acp_manager().close_all().await;
+        for t in self.tasks.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+        }
+        self.lock.take();
+        maybe_unlink_sockets(&self.paths.sock_path, &self.paths.peers_sock_path, false);
+    }
+}
+
+fn test_theme() -> ThemeStyles {
+    ThemeStyles::from_palette(default_ghostty_fallback_palette(false))
 }
 
 fn screen_text(terminal: &Terminal<TestBackend>) -> String {
@@ -41,17 +204,60 @@ fn screen_text(terminal: &Terminal<TestBackend>) -> String {
     s
 }
 
+async fn drain_until(
+    app: &mut App,
+    rx: &mut mpsc::UnboundedReceiver<HubEnvelope>,
+    pred: impl Fn(&App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pred(app) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for SSE predicate");
+        let env = tokio::time::timeout(rem, rx.recv())
+            .await
+            .expect("SSE timeout")
+            .expect("SSE closed");
+        let _ = app.apply_envelope(env, 1_000);
+    }
+}
+
+async fn http_tcp(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder().method(method).uri(path).header("host", "localhost");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(body.unwrap_or("").to_string())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let collected = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&collected).into_owned())
+}
+
 #[tokio::test]
 async fn full_stack_uds_hub_acp_permission_cas_and_tui_render() {
-    let base = PathBuf::from(format!("/tmp/agy-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let workspace_dir = base.join("workspace");
+    let base = TempBase::new("perm");
+    let workspace_dir = base.0.join("workspace");
     fs::create_dir_all(&workspace_dir).unwrap();
 
-    let mock_agy = base.join("mock_agy.py");
+    let mock_agy = base.0.join("mock_agy.py");
     let script = r#"#!/usr/bin/env python3
 import json, sys
 
@@ -100,43 +306,13 @@ for raw in sys.stdin:
     fs::write(&mock_agy, script).unwrap();
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let paths = resolve_hub_paths_from_env(
-        Some(&base.join("run")),
-        Some(&base.join("state")),
-        Some(&base.join("data")),
-        &base,
-    );
-    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
-    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
-
-    let mut ctx = AppContext::new(
-        &paths,
-        Arc::new(StaticTailscaleProvider),
-        Duration::from_secs(30),
-        false,
-    )
-    .unwrap();
-    ctx.acp_bin_override = Some(mock_agy);
-
-    let router = build_api_router(ctx);
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(uds_listener, router).await;
-    });
-
-    let client = HubClient::from_unix(&paths.sock_path);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if client.health().await.is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "hub UDS health timed out");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let srv = TestHubServer::start(&base, Some(mock_agy)).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
 
     let mut app = App::new(workspace_dir.display().to_string());
     let boot = client.bootstrap().await.unwrap();
     let since = (boot.hub_epoch, boot.snapshot_seq);
-    app.apply_bootstrap(boot);
+    let _ = app.apply_bootstrap(boot);
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
     let sse_client = client.clone();
@@ -151,11 +327,13 @@ for raw in sys.stdin:
             auto_worktree_slug: None,
             parent_id: None,
             model_id: None,
+            organizer_triage: false,
         })
         .await
         .unwrap();
-    let det = client.get_session(&summary.id).await.unwrap();
-    app.apply_session_detail(det);
+    let _ = app.select_viewed_session(&summary.id, 1_000);
+    let det = client.get_session_detail(summary.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_000);
 
     for ch in "run check".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_000);
@@ -163,12 +341,12 @@ for raw in sys.stdin:
     let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_000);
     for cmd in cmds {
         if let HubCommand::SendPrompt { session_id, req } = cmd {
-            client.send_prompt(&session_id, &req).await.unwrap();
+            client.send_prompt(session_id.as_str(), &req).await.unwrap();
         }
     }
 
     let perm_deadline = Instant::now() + Duration::from_secs(5);
-    while app.pending_dialogs.is_empty() {
+    while app.replica.pending_dialogs.is_empty() {
         assert!(
             Instant::now() < perm_deadline,
             "timed out waiting for ACP permission dialog over SSE"
@@ -176,12 +354,25 @@ for raw in sys.stdin:
         if let Ok(Some(env)) =
             tokio::time::timeout(Duration::from_millis(100), sse_rx.recv()).await
         {
-            app.apply_envelope(env, 2_000);
+            let _ = app.apply_envelope(env, 2_000);
         }
     }
 
+    let theme = test_theme();
     let mut term = Terminal::new(TestBackend::new(120, 26)).unwrap();
-    term.draw(|f| render::render(f, &app, 2_000)).unwrap();
+    let mut frame_out = None;
+    term.draw(|f| {
+        frame_out = Some(ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &theme,
+            2_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(frame_out.unwrap());
     assert!(screen_text(&term).contains("Write report.txt"));
 
     let allow_cmds = app.handle_key(
@@ -221,7 +412,7 @@ for raw in sys.stdin:
             .active_messages()
             .iter()
             .any(|m| m.text.contains("E2E_VERIFIED:allow_once"));
-        if has_verified && app.pending_dialogs.is_empty() {
+        if has_verified && app.replica.pending_dialogs.is_empty() {
             break;
         }
         assert!(
@@ -231,30 +422,29 @@ for raw in sys.stdin:
         if let Ok(Some(env)) =
             tokio::time::timeout(Duration::from_millis(100), sse_rx.recv()).await
         {
-            app.apply_envelope(env, 3_000);
+            let _ = app.apply_envelope(env, 3_000);
         }
     }
 
-    term.draw(|f| render::render(f, &app, 3_000)).unwrap();
+    term.draw(|f| {
+        let out = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 3_000);
+        app.apply_frame_output(out);
+    })
+    .unwrap();
     let final_screen = screen_text(&term);
     assert!(final_screen.contains("E2E_VERIFIED:allow_once"));
 
     sse_task.abort();
-    server_task.abort();
-    let _ = fs::remove_dir_all(&base);
+    srv.shutdown().await;
 }
 
 #[tokio::test]
 async fn full_stack_persistent_acp_pid_mid_turn_queue_elicitation_and_zero_default_shortcuts() {
-    let base = PathBuf::from(format!("/tmp/agy-e2e-pid-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let workspace_dir = base.join("workspace");
+    let base = TempBase::new("pid");
+    let workspace_dir = base.0.join("workspace");
     fs::create_dir_all(&workspace_dir).unwrap();
 
-    let mock_agy = base.join("mock_agy_persist.py");
+    let mock_agy = base.0.join("mock_agy_persist.py");
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
 
@@ -328,43 +518,13 @@ for raw in sys.stdin:
     fs::write(&mock_agy, script).unwrap();
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let paths = resolve_hub_paths_from_env(
-        Some(&base.join("run")),
-        Some(&base.join("state")),
-        Some(&base.join("data")),
-        &base,
-    );
-    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
-    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
-
-    let mut ctx = AppContext::new(
-        &paths,
-        Arc::new(StaticTailscaleProvider),
-        Duration::from_secs(30),
-        false,
-    )
-    .unwrap();
-    ctx.acp_bin_override = Some(mock_agy);
-
-    let router = build_api_router(ctx);
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(uds_listener, router).await;
-    });
-
-    let client = HubClient::from_unix(&paths.sock_path);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if client.health().await.is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "hub UDS health timed out");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let srv = TestHubServer::start(&base, Some(mock_agy)).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
 
     let mut app = App::new(workspace_dir.display().to_string());
     let boot = client.bootstrap().await.unwrap();
     let since = (boot.hub_epoch, boot.snapshot_seq);
-    app.apply_bootstrap(boot);
+    let _ = app.apply_bootstrap(boot);
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
     let sse_client = client.clone();
@@ -379,14 +539,20 @@ for raw in sys.stdin:
             auto_worktree_slug: None,
             parent_id: None,
             model_id: None,
+            organizer_triage: false,
         })
         .await
         .unwrap();
-    let det = client.get_session(&summary.id).await.unwrap();
-    app.apply_session_detail(det);
+    let _ = app.select_viewed_session(&summary.id, 1_000);
+    let det = client.get_session_detail(summary.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_000);
 
+    let theme = test_theme();
     let mut term = Terminal::new(TestBackend::new(130, 30)).unwrap();
-    term.draw(|f| render::render(f, &app, 1_000)).unwrap();
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+    })
+    .unwrap();
     let initial_screen = screen_text(&term);
     assert!(!initial_screen.contains("Alt+"));
     assert!(!initial_screen.contains("Ctrl+"));
@@ -396,12 +562,12 @@ for raw in sys.stdin:
     }
     for cmd in app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_000) {
         if let HubCommand::SendPrompt { session_id, req } = cmd {
-            client.send_prompt(&session_id, &req).await.unwrap();
+            client.send_prompt(session_id.as_str(), &req).await.unwrap();
         }
     }
 
     let elicit_deadline = Instant::now() + Duration::from_secs(5);
-    while app.pending_elicitations.is_empty() {
+    while app.replica.pending_elicitations.is_empty() {
         assert!(
             Instant::now() < elicit_deadline,
             "timed out waiting for elicitation/create over SSE"
@@ -409,20 +575,26 @@ for raw in sys.stdin:
         if let Ok(Some(env)) =
             tokio::time::timeout(Duration::from_millis(100), sse_rx.recv()).await
         {
-            app.apply_envelope(env, 2_000);
+            let _ = app.apply_envelope(env, 2_000);
         }
     }
-    assert_eq!(app.overlay, ActiveOverlay::ElicitationModal);
+    assert!(matches!(app.modal, AppModal::Elicitation { .. }));
 
-    let turn2_req = agy_core::types::SendPromptRequest {
+    let turn2_req = SendPromptRequest {
+        client_msg_id: "turn-2-msg".to_string(),
         text: "queued turn 2".to_string(),
-        btw_tab_id: None,
-        delivery: agy_core::types::PromptDelivery::ImmediateOrQueue,
+        delivery: PromptDelivery::ImmediateOrQueue,
         attachments: Vec::new(),
     };
-    client.send_prompt(&summary.id, &turn2_req).await.unwrap();
+    client
+        .send_prompt(summary.id.as_str(), &turn2_req)
+        .await
+        .unwrap();
 
-    term.draw(|f| render::render(f, &app, 2_000)).unwrap();
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 2_000);
+    })
+    .unwrap();
     let modal_screen = screen_text(&term);
     assert!(modal_screen.contains("Enter target branch"));
 
@@ -451,10 +623,7 @@ for raw in sys.stdin:
                 pid1 = rest.split(':').next().map(|s| s.to_string());
             }
             if let Some(rest) = m.text.split("TURN2_PID=").nth(1) {
-                pid2 = rest
-                    .split_whitespace()
-                    .next()
-                    .map(|s| s.to_string());
+                pid2 = rest.split_whitespace().next().map(|s| s.to_string());
             }
         }
         if pid1.is_some() && pid2.is_some() {
@@ -467,7 +636,7 @@ for raw in sys.stdin:
         if let Ok(Some(env)) =
             tokio::time::timeout(Duration::from_millis(100), sse_rx.recv()).await
         {
-            app.apply_envelope(env, 3_000);
+            let _ = app.apply_envelope(env, 3_000);
         }
     }
 
@@ -479,25 +648,13 @@ for raw in sys.stdin:
     );
 
     sse_task.abort();
-    server_task.abort();
-    let _ = fs::remove_dir_all(&base);
+    srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn full_stack_uds_vim_composer_picker_search_lock_and_switcher_unarchive() {
-    let root: PathBuf = std::env::temp_dir().join(format!(
-        "agy-vim-e2e-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let mock_py = root.join("mock_acp.py");
+async fn full_stack_uds_vim_composer_picker_search_lock_switcher_unarchive_and_r3_cas_close() {
+    let base = TempBase::new("vim-r3");
+    let mock_py = base.0.join("mock_acp.py");
     fs::write(
         &mock_py,
         r#"#!/usr/bin/env python3
@@ -539,45 +696,30 @@ for line in sys.stdin:
     .unwrap();
     fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let paths = resolve_hub_paths_from_env(
-        Some(&root.join("run")),
-        Some(&root.join("state")),
-        Some(&root.join("data")),
-        &root,
-    );
-    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
-    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
-
-    let mut ctx = AppContext::new(
-        &paths,
-        Arc::new(StaticTailscaleProvider),
-        Duration::from_secs(60),
-        false,
-    )
-    .unwrap();
-    ctx.acp_bin_override = Some(mock_py);
-
-    let router = build_api_router(ctx);
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(uds_listener, router).await;
-    });
-
-    let client = HubClient::from_unix(&paths.sock_path);
-    let health_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if client.health().await.is_ok() {
-            break;
-        }
-        assert!(Instant::now() < health_deadline, "hub UDS health timed out");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let srv = TestHubServer::start(&base, Some(mock_py)).await;
+    // Seed a Gemini model so ModelPicker search (`g`) and effort/lock work deterministically.
+    {
+        let mut meta = srv.ctx.meta_store.write();
+        meta.models.push(ModelEntry {
+            id: "gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            family: "Gemini".into(),
+            supported_efforts: vec![
+                agy_protocol::session::EffortLevel::Low,
+                agy_protocol::session::EffortLevel::Medium,
+                agy_protocol::session::EffortLevel::High,
+            ],
+            ..Default::default()
+        });
     }
 
+    let client = HubClient::from_unix(&srv.paths.sock_path);
     let boot = client.bootstrap().await.unwrap();
     let since = (boot.hub_epoch, boot.snapshot_seq);
-    let mut app = App::new(root.to_string_lossy().into_owned());
-    app.apply_bootstrap(boot);
+    let mut app = App::new(base.0.to_string_lossy().into_owned());
+    let _ = app.apply_bootstrap(boot);
 
-    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<agy_core::types::HubEnvelope>();
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<HubEnvelope>();
     let sse_client = client.clone();
     let sse_task = tokio::spawn(async move {
         let _ = sse_client.stream_events(Some(since), sse_tx).await;
@@ -585,18 +727,19 @@ for line in sys.stdin:
 
     let s1 = client
         .create_session(&CreateSessionRequest {
-            cwd: root.to_string_lossy().into_owned(),
+            cwd: base.0.to_string_lossy().into_owned(),
             title: Some("Alpha".to_string()),
             auto_worktree_slug: None,
             parent_id: None,
-            model_id: None,
+            model_id: Some("antigravity/gemini-4-neon".to_string()),
+            organizer_triage: false,
         })
         .await
         .unwrap();
     client
         .rename_session(
-            &s1.id,
-            &agy_core::types::RenameSessionRequest {
+            s1.id.as_str(),
+            &RenameSessionRequest {
                 title: "Alpha".to_string(),
             },
         )
@@ -604,277 +747,351 @@ for line in sys.stdin:
         .unwrap();
     let s2 = client
         .create_session(&CreateSessionRequest {
-            cwd: root.to_string_lossy().into_owned(),
+            cwd: base.0.to_string_lossy().into_owned(),
             title: Some("Beta".to_string()),
             auto_worktree_slug: None,
             parent_id: None,
-            model_id: None,
+            model_id: Some("antigravity/gemini-4-neon".to_string()),
+            organizer_triage: false,
         })
         .await
         .unwrap();
 
-    async fn drain_until(
-        app: &mut App,
-        rx: &mut mpsc::UnboundedReceiver<agy_core::types::HubEnvelope>,
-        pred: impl Fn(&App) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pred(app) {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for SSE predicate");
-            let env = tokio::time::timeout(rem, rx.recv())
-                .await
-                .expect("SSE timeout")
-                .expect("SSE closed");
-            let _ = app.apply_envelope(env, 1000);
-        }
-    }
-
     drain_until(&mut app, &mut sse_rx, |a| {
-        a.sessions.iter().any(|s| s.id == s1.id) && a.sessions.iter().any(|s| s.id == s2.id)
+        a.replica.sessions.contains_key(&s1.id) && a.replica.sessions.contains_key(&s2.id)
     })
     .await;
 
-    client.archive_session(&s2.id).await.unwrap();
+    client.archive_session(s2.id.as_str()).await.unwrap();
     drain_until(&mut app, &mut sse_rx, |a| {
-        a.sessions.iter().any(|s| s.id == s2.id && s.archived)
+        a.replica
+            .sessions
+            .get(&s2.id)
+            .is_some_and(|s| s.lifecycle.is_archived())
     })
     .await;
 
     let key = |code, mods| KeyEvent::new(code, mods);
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::ALT), 1000);
-    assert_eq!(app.overlay, ActiveOverlay::SessionSwitcher);
-    assert!(!app.switcher_search_mode);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::ALT), 1_000);
+    assert!(app.modal.is_switcher());
+    assert!(matches!(
+        app.modal,
+        AppModal::SessionSwitcher {
+            search_mode: false,
+            ..
+        }
+    ));
 
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1010);
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_010);
     while let Some(idx) = app
+        .view
         .switcher
         .visible_rows()
         .0
         .iter()
-        .position(|r| r.session_id == s2.id)
-        && app.switcher.selected_idx != idx
+        .position(|r| r.session_id == s2.id.as_str())
+        && app.view.switcher.selected_idx != idx
     {
-        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1020);
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_020);
     }
-    let cmds = app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1030);
+    let cmds = app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1_030);
     for cmd in cmds {
+        if let HubCommand::UnarchiveSession(id) = cmd {
+            let updated = client.unarchive_session(id.as_str()).await.unwrap();
+            app.replica.update_summary(updated);
+        }
+    }
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica
+            .sessions
+            .get(&s2.id)
+            .is_some_and(|s| s.lifecycle.is_active())
+    })
+    .await;
+
+    // Return to active view in switcher, select s2, and press Enter to view it.
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_040);
+    while let Some(idx) = app
+        .view
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s2.id.as_str())
+        && app.view.switcher.selected_idx != idx
+    {
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_050);
+    }
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_060) {
         match cmd {
-            HubCommand::ActivateSession(id) => {
-                let _ = client.activate_session(&id).await.unwrap();
-            }
             HubCommand::LoadSessionDetail(id) => {
-                let detail = client.get_session(&id).await.unwrap();
-                app.apply_session_detail(detail);
+                let detail = client.get_session_detail(id.as_str()).await.unwrap();
+                let follow = app.apply_session_detail(detail, 1_070);
+                for f in follow {
+                    if let HubCommand::MarkRead {
+                        session_id,
+                        up_to_seq,
+                    } = f
+                    {
+                        let s = client.mark_read(session_id.as_str(), up_to_seq).await.unwrap();
+                        app.replica.update_summary(s);
+                    }
+                }
+            }
+            HubCommand::MarkRead {
+                session_id,
+                up_to_seq,
+            } => {
+                let s = client.mark_read(session_id.as_str(), up_to_seq).await.unwrap();
+                app.replica.update_summary(s);
             }
             _ => {}
         }
     }
     drain_until(&mut app, &mut sse_rx, |a| {
-        a.sessions
-            .iter()
-            .any(|s| s.id == s2.id && !s.archived && !s.unread_done)
+        a.replica
+            .sessions
+            .get(&s2.id)
+            .is_some_and(|s| s.lifecycle.is_active() && !s.unread_done)
     })
     .await;
-    assert_eq!(app.active_session_id.as_deref(), Some(s2.id.as_str()));
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
 
     for ch in "draft beta wrong".chars() {
-        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), 1100);
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), 1_100);
     }
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1110);
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE), 1120);
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE), 1130);
-    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::NONE), 1140);
-    assert_eq!(app.editor.text().trim_end(), "draft beta");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1_110);
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE), 1_120);
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE), 1_130);
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::NONE), 1_140);
+    assert_eq!(app.view.composer_editor.text().trim_end(), "draft beta");
 
-    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1150);
-    assert_eq!(app.editor.text(), "draft beta wrong");
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1_150);
+    assert_eq!(app.view.composer_editor.text(), "draft beta wrong");
 
-    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), 1160);
-    assert_eq!(app.editor.text().trim_end(), "draft beta");
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), 1_160);
+    assert_eq!(app.view.composer_editor.text().trim_end(), "draft beta");
 
-    app.open_switcher("", 1170);
-    assert!(app.switcher.visible_rows().0.iter().any(|r| r.session_id == s1.id));
-    while let Some(idx) = app
+    app.open_switcher("", 1_170);
+    assert!(app
+        .view
         .switcher
         .visible_rows()
         .0
         .iter()
-        .position(|r| r.session_id == s1.id)
-        && app.switcher.selected_idx != idx
-    {
-        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1180);
-    }
-    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1190) {
-        match cmd {
-            HubCommand::ActivateSession(id) => {
-                let _ = client.activate_session(&id).await.unwrap();
-            }
-            HubCommand::LoadSessionDetail(id) => {
-                let detail = client.get_session(&id).await.unwrap();
-                app.apply_session_detail(detail);
-            }
-            _ => {}
-        }
-    }
-    assert!(app.editor.text().is_empty());
-
-    app.open_switcher("", 1200);
+        .any(|r| r.session_id == s1.id.as_str()));
     while let Some(idx) = app
+        .view
         .switcher
         .visible_rows()
         .0
         .iter()
-        .position(|r| r.session_id == s2.id)
-        && app.switcher.selected_idx != idx
+        .position(|r| r.session_id == s1.id.as_str())
+        && app.view.switcher.selected_idx != idx
     {
-        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1210);
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_180);
     }
-    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1220) {
-        match cmd {
-            HubCommand::ActivateSession(id) => {
-                let _ = client.activate_session(&id).await.unwrap();
-            }
-            HubCommand::LoadSessionDetail(id) => {
-                let detail = client.get_session(&id).await.unwrap();
-                app.apply_session_detail(detail);
-            }
-            _ => {}
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_190) {
+        if let HubCommand::LoadSessionDetail(id) = cmd {
+            let detail = client.get_session_detail(id.as_str()).await.unwrap();
+            let _ = app.apply_session_detail(detail, 1_195);
         }
     }
-    assert_eq!(app.editor.text().trim_end(), "draft beta");
+    assert!(app.view.composer_editor.text().is_empty());
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1225);
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE), 1228);
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1230);
-    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE), 1240);
-    let send_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1250);
+    app.open_switcher("", 1_200);
+    while let Some(idx) = app
+        .view
+        .switcher
+        .visible_rows()
+        .0
+        .iter()
+        .position(|r| r.session_id == s2.id.as_str())
+        && app.view.switcher.selected_idx != idx
+    {
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_210);
+    }
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_220) {
+        if let HubCommand::LoadSessionDetail(id) = cmd {
+            let detail = client.get_session_detail(id.as_str()).await.unwrap();
+            let _ = app.apply_session_detail(detail, 1_222);
+        }
+    }
+    assert_eq!(app.view.composer_editor.text().trim_end(), "draft beta");
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), 1_225);
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE), 1_228);
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_230);
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE), 1_240);
+    let send_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_250);
     for cmd in send_cmds {
         if let HubCommand::SendPrompt { session_id, req } = cmd {
-            client.send_prompt(&session_id, &req).await.unwrap();
+            client.send_prompt(session_id.as_str(), &req).await.unwrap();
         }
     }
     drain_until(&mut app, &mut sse_rx, |a| {
         a.active_messages()
             .iter()
             .any(|m| m.text.contains("ECHO:draft beta!"))
+            && a.active_summary()
+                .is_some_and(|s| s.phase == SessionPhase::Idle)
     })
     .await;
 
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::ALT), 1300);
-    assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
-    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE), 1310);
-    assert!(app.picker.search_mode);
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), 1320);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1330);
-    assert_eq!(app.overlay, ActiveOverlay::ModelPicker);
-    assert!(!app.picker.search_mode);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::ALT), 1_300);
+    assert!(matches!(app.modal, AppModal::ModelPicker(_)));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE), 1_310);
+    assert!(matches!(
+        app.modal,
+        AppModal::ModelPicker(ref mp) if mp.search_mode
+    ));
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), 1_320);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_330);
+    assert!(matches!(
+        app.modal,
+        AppModal::ModelPicker(ref mp) if !mp.search_mode
+    ));
 
-    let effort_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1335);
+    let effort_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1_335);
     assert!(effort_cmds.is_empty());
-    let lock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1340);
+    let lock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1_340);
     assert!(!lock_cmds.is_empty());
-    let picker_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1350);
-    assert_eq!(app.overlay, ActiveOverlay::None);
+    for cmd in lock_cmds {
+        if let HubCommand::PatchModel { session_id, req } = cmd {
+            let updated = client.patch_model(session_id.as_str(), &req).await.unwrap();
+            assert!(updated.model_locked_by.is_some());
+            app.replica.update_summary(updated);
+        }
+    }
+    // Unlock before applying a model switch via Enter (or locked returns 409 model_locked).
+    let unlock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1_345);
+    assert!(!unlock_cmds.is_empty());
+    for cmd in unlock_cmds {
+        if let HubCommand::PatchModel { session_id, req } = cmd {
+            let updated = client.patch_model(session_id.as_str(), &req).await.unwrap();
+            assert!(updated.model_locked_by.is_none());
+            app.replica.update_summary(updated);
+        }
+    }
+    let picker_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_350);
+    assert_eq!(app.modal, AppModal::None);
     for cmd in picker_cmds {
-        if let HubCommand::UpdateModel { session_id, req } = cmd {
-            client.update_model(&session_id, &req).await.unwrap();
+        if let HubCommand::PatchModel { session_id, req } = cmd {
+            let updated = client.patch_model(session_id.as_str(), &req).await.unwrap();
+            app.replica.update_summary(updated);
         }
     }
 
-    // Creating a new blank session and switching back must NOT delete the blank session.
+    // R3: Creating a new blank untitled session and switching view back to s1 MUST keep blank alive.
     let blank = client
         .create_session(&CreateSessionRequest {
-            cwd: root.to_string_lossy().to_string(),
+            cwd: base.0.to_string_lossy().into_owned(),
             title: None,
             auto_worktree_slug: None,
             parent_id: None,
             model_id: None,
+            organizer_triage: false,
         })
         .await
         .unwrap();
-    let _ = client.activate_session(&blank.id).await.unwrap();
-    app.apply_session_detail(client.get_session(&blank.id).await.unwrap());
-    let _ = client.activate_session(&s1.id).await.unwrap();
-    app.apply_session_detail(client.get_session(&s1.id).await.unwrap());
-    drain_until(&mut app, &mut sse_rx, |a| {
-        a.sessions.iter().any(|s| s.id == blank.id)
-    })
-    .await;
-    // Also confirm the server bootstrap itself still lists the blank session.
+    drain_until(&mut app, &mut sse_rx, |a| a.replica.sessions.contains_key(&blank.id)).await;
+
+    let _ = app.select_viewed_session(&blank.id, 1_360);
+    let _ = app.apply_session_detail(client.get_session_detail(blank.id.as_str()).await.unwrap(), 1_365);
+    let switch_cmds = app.select_viewed_session(&s1.id, 1_370);
+    // Switch-away must NEVER issue a delete/archive command!
+    assert!(!switch_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::DeleteSessionCas { .. } | HubCommand::ArchiveSession(_)
+    )));
+    let _ = app.apply_session_detail(client.get_session_detail(s1.id.as_str()).await.unwrap(), 1_375);
+
     let boot_after = client.bootstrap().await.unwrap();
     assert!(boot_after.sessions.iter().any(|s| s.id == blank.id));
-    assert_eq!(boot_after.active_session_id.as_deref(), Some(s1.id.as_str()));
-    assert!(app.sessions.iter().any(|s| s.id == blank.id));
-    assert_eq!(app.active_session_id.as_deref(), Some(s1.id.as_str()));
-    app.open_switcher("", 1400);
+    assert!(app.replica.sessions.contains_key(&blank.id));
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    app.open_switcher("", 1_400);
     assert!(
-        app.switcher
+        app.view
+            .switcher
             .visible_rows()
             .0
             .iter()
-            .any(|r| r.session_id == blank.id),
-        "new blank chat disappeared from switcher after switching back to old chat"
+            .any(|r| r.session_id == blank.id.as_str()),
+        "blank untitled session disappeared from switcher after switch-away"
+    );
+    app.modal = AppModal::None;
+
+    // R3 CAS DELETE checks on Hub:
+    // 1. Stale expected_rev -> 409 Conflict
+    let stale_err = client
+        .delete_session_cas(blank.id.as_str(), Some(blank.rev + 99), true)
+        .await
+        .unwrap_err();
+    assert!(
+        stale_err.contains("409"),
+        "expected 409 Conflict on stale rev, got: {stale_err}"
     );
 
+    // 2. Non-empty session s2 with only_if_empty=true -> 409 Conflict
+    let s2_latest = client.get_session_detail(s2.id.as_str()).await.unwrap().summary;
+    let non_empty_err = client
+        .delete_session_cas(s2.id.as_str(), Some(s2_latest.rev), true)
+        .await
+        .unwrap_err();
+    assert!(
+        non_empty_err.contains("409"),
+        "expected 409 Conflict on non-empty only_if_empty=true, got: {non_empty_err}"
+    );
+
+    // 3. Explicit close (Alt+X) on blank untitled session issues CAS DELETE ?expected_rev=<rev>&only_if_empty=true -> 200 OK
+    let _ = app.select_viewed_session(&blank.id, 1_410);
+    let _ = app.apply_session_detail(client.get_session_detail(blank.id.as_str()).await.unwrap(), 1_415);
+    let close_cmds = app.handle_key(key(KeyCode::Char('x'), KeyModifiers::ALT), 1_420);
+    match close_cmds.as_slice() {
+        [HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev: Some(rev),
+            only_if_empty: true,
+        }] if session_id == &blank.id => {
+            client
+                .delete_session_cas(session_id.as_str(), Some(*rev), true)
+                .await
+                .unwrap();
+        }
+        other => panic!("expected DeleteSessionCas with only_if_empty=true, got {other:?}"),
+    }
+    drain_until(&mut app, &mut sse_rx, |a| !a.replica.sessions.contains_key(&blank.id)).await;
+
     sse_task.abort();
-    srv.abort();
-    let _ = fs::remove_dir_all(&root);
+    srv.shutdown().await;
 }
 
 #[tokio::test]
 async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
-    use agy_core::types::{ChatMessage, HubPayload, MessageRole};
-
-    let base = PathBuf::from(format!("/tmp/agy-e2e-burst-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let paths = resolve_hub_paths_from_env(
-        Some(&base.join("run")),
-        Some(&base.join("state")),
-        Some(&base.join("data")),
-        &base,
-    );
-    let (_lock, std_unix) = bind_standalone_uds(&paths).unwrap();
-    let uds_listener = PeerCredUnixListener::from_std(std_unix).unwrap();
-    let ctx = AppContext::new(
-        &paths,
-        Arc::new(StaticTailscaleProvider),
-        Duration::from_secs(30),
-        false,
-    )
-    .unwrap();
-    let router = build_api_router(ctx.clone());
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(uds_listener, router).await;
-    });
-
-    let client = HubClient::from_unix(&paths.sock_path);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while client.health().await.is_err() {
-        assert!(Instant::now() < deadline, "hub UDS health timed out");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let base = TempBase::new("burst");
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
 
     let boot = client.bootstrap().await.unwrap();
     let since = (boot.hub_epoch, boot.snapshot_seq);
-    let mut app = App::new(base.display().to_string());
-    app.apply_bootstrap(boot);
+    let mut app = App::new(base.0.display().to_string());
+    let _ = app.apply_bootstrap(boot);
 
     let summary = client
         .create_session(&CreateSessionRequest {
-            cwd: base.display().to_string(),
+            cwd: base.0.display().to_string(),
             title: Some("Burst".into()),
             auto_worktree_slug: None,
             parent_id: None,
             model_id: None,
+            organizer_triage: false,
         })
         .await
         .unwrap();
-    let det = client.get_session(&summary.id).await.unwrap();
-    app.apply_session_detail(det);
+    let _ = app.select_viewed_session(&summary.id, 1_000);
+    let det = client.get_session_detail(summary.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_000);
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
     let sse_client = client.clone();
@@ -882,12 +1099,11 @@ async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
         let _ = sse_client.stream_events(Some(since), sse_tx).await;
     });
 
-    // Wait briefly so the SSE subscription attaches before emitting 1,200 events.
     tokio::time::sleep(Duration::from_millis(50)).await;
     {
-        let mut st = ctx.state.lock().await;
-        st.emit(HubPayload::MessageAppended {
-            session_id: summary.id.clone(),
+        let mut meta = srv.ctx.meta_store.write();
+        meta.emit(HubPayload::MessageAppended {
+            session_id: summary.id.0.clone(),
             message: ChatMessage {
                 id: "burst-m1".into(),
                 role: MessageRole::Assistant,
@@ -899,8 +1115,8 @@ async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
             },
         });
         for i in 0..1_200u32 {
-            st.emit(HubPayload::TurnDelta {
-                session_id: summary.id.clone(),
+            meta.emit(HubPayload::TurnDelta {
+                session_id: summary.id.0.clone(),
                 message_id: "burst-m1".into(),
                 text_delta: format!("{i},"),
                 thought_delta: None,
@@ -939,6 +1155,301 @@ async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
     assert_eq!(msg.text, expected);
 
     sse_task.abort();
-    server_task.abort();
-    let _ = fs::remove_dir_all(&base);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn tailscale_remote_tcp_listener_hydrates_detail_and_marks_read_without_unarchiving() {
+    let base = TempBase::new("tailscale-tcp");
+    let srv = TestHubServer::start(&base, None).await;
+    let uds_client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let s_arch = uds_client
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Archived Session".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+    uds_client.archive_session(s_arch.id.as_str()).await.unwrap();
+
+    let s_active = uds_client
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Remote Active".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+
+    // Simulate a completed turn so unread_done becomes true with a valid hub seq.
+    {
+        let mut meta = srv.ctx.meta_store.write();
+        let env = meta.emit(HubPayload::MessageAppended {
+            session_id: s_active.id.0.clone(),
+            message: ChatMessage {
+                id: "m-remote-1".into(),
+                role: MessageRole::Assistant,
+                text: "Remote ready".into(),
+                thought: None,
+                created_at_ms: 1_000,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+        });
+        if let Some(entry) = meta.sessions.get_mut(&s_active.id) {
+            entry.last_completed_turn_seq = env.seq;
+            entry.phase = SessionPhase::Idle;
+            entry.rev += 1;
+        }
+    }
+
+    // Funnel request must be rejected 403.
+    let (funnel_code, _) = http_tcp(
+        srv.remote_addr,
+        Method::GET,
+        "/v1/bootstrap",
+        None,
+        &[
+            ("Tailscale-User-Login", "segfawlt@github"),
+            ("Tailscale-Funnel-Request", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(funnel_code, 403);
+
+    // Valid remote client hydrates archived detail -> stays Archived.
+    let (arch_code, arch_body) = http_tcp(
+        srv.remote_addr,
+        Method::GET,
+        &format!("/v1/sessions/{}", s_arch.id),
+        None,
+        &[("Tailscale-User-Login", "segfawlt@github")],
+    )
+    .await;
+    assert_eq!(arch_code, 200);
+    let arch_det: SessionDetailEnvelope = serde_json::from_str(&arch_body).unwrap();
+    assert!(matches!(arch_det.summary.lifecycle, LifecycleState::Archived { .. }));
+
+    // Remote client hydrates active session & marks read via POST /v1/sessions/{id}/read.
+    let (boot_code, boot_body) = http_tcp(
+        srv.remote_addr,
+        Method::GET,
+        "/v1/bootstrap",
+        None,
+        &[("Tailscale-User-Login", "segfawlt@github")],
+    )
+    .await;
+    assert_eq!(boot_code, 200);
+    let boot: BootstrapResponse = serde_json::from_str(&boot_body).unwrap();
+    let s_active_boot = boot
+        .sessions
+        .iter()
+        .find(|s| s.id == s_active.id)
+        .expect("active session present");
+    assert!(s_active_boot.unread_done);
+
+    let read_body = serde_json::to_string(&MarkReadRequest {
+        up_to_seq: s_active_boot.last_completed_turn_seq,
+    })
+    .unwrap();
+    let (read_code, read_resp) = http_tcp(
+        srv.remote_addr,
+        Method::POST,
+        &format!("/v1/sessions/{}/read", s_active.id),
+        Some(&read_body),
+        &[("Tailscale-User-Login", "segfawlt@github")],
+    )
+    .await;
+    assert_eq!(read_code, 200);
+    let updated: agy_protocol::session::SessionSummaryLite =
+        serde_json::from_str(&read_resp).unwrap();
+    assert!(!updated.unread_done);
+
+    // Confirm rendering works via ui::render for Remote Active as well.
+    let mut app = App::new(base.0.display().to_string());
+    let _ = app.apply_bootstrap(boot);
+    let _ = app.select_viewed_session(&SessionId::from(s_active.id.as_str()), 1_000);
+    let det_active = uds_client
+        .get_session_detail(s_active.id.as_str())
+        .await
+        .unwrap();
+    let _ = app.apply_session_detail(det_active, 1_100);
+    let theme = test_theme();
+    let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    term.draw(|f| {
+        let out = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_100);
+        assert!(!out.hit_map.left_card_hitboxes.is_empty());
+    })
+    .unwrap();
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_toast_undo() {
+    let base = TempBase::new("triage-e2e");
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let mut app = App::new(base.0.display().to_string());
+    let _ = app.apply_bootstrap(boot);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    let s1 = client
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Dependent Auth".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+    let s2 = client
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Upstream Blocker".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.contains_key(&s1.id) && a.replica.sessions.contains_key(&s2.id)
+    })
+    .await;
+
+    // Focus left triage rail, select s1, press 'c' to edit cluster, type "auth", Tab to WaitingOn,
+    // check s2, and press Enter.
+    let key = |code, mods| KeyEvent::new(code, mods);
+    app.handle_key(key(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE), 1_010);
+    for ch in "auth".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), 1_015);
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), 1_020);
+    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE), 1_025);
+    let cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_030);
+    for cmd in cmds {
+        if let HubCommand::PatchTriage { session_id, req } = cmd {
+            let updated = client
+                .patch_triage_cas(session_id.as_str(), &req)
+                .await
+                .unwrap();
+            app.replica.update_summary(updated);
+            app.sync_frozen_slots(1_035);
+        }
+    }
+
+    // Direct 'p' hotkey in left sidebar parks s1.
+    let park_cmds = app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE), 1_040);
+    assert_eq!(park_cmds.len(), 1);
+    for cmd in park_cmds {
+        if let HubCommand::PatchTriage { session_id, req } = cmd {
+            let updated = client
+                .patch_triage_cas(session_id.as_str(), &req)
+                .await
+                .unwrap();
+            app.replica.update_summary(updated);
+            app.sync_frozen_slots(2_600);
+        }
+    }
+
+    let theme = test_theme();
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    app.flush_expired_freezes(3_000);
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 3_000);
+    })
+    .unwrap();
+    let rendered = screen_text(&term);
+    assert!(rendered.contains("PARKED"));
+    assert!(rendered.contains("[auth]"));
+    assert!(rendered.contains("wait:1"));
+
+    // Simulate stale expected_triage_rev 409 Conflict via TriageEditor and verify reopen + retry.
+    let stale_req = agy_protocol::wire::PatchTriageRequest {
+        expected_triage_rev: 1,
+        parked: Some(true),
+        cluster: Some(Some("auth-v2".into())),
+        waiting_on: Some(std::collections::BTreeSet::from([s2.id.clone()])),
+    };
+    let cas_err = client
+        .patch_triage_cas(s1.id.as_str(), &stale_req)
+        .await
+        .unwrap_err();
+    app.on_patch_triage_error(
+        &s1.id,
+        &stale_req,
+        cas_err.latest.map(|b| *b),
+        cas_err.message,
+        3_100,
+    );
+    assert!(matches!(app.modal, AppModal::TriageEditor(_)));
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &app.modal, &theme, 3_100);
+    })
+    .unwrap();
+    assert!(screen_text(&term).contains("stale triage_rev"));
+
+    let retry_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 3_120);
+    for cmd in retry_cmds {
+        if let HubCommand::PatchTriage { session_id, req } = cmd {
+            let updated = client
+                .patch_triage_cas(session_id.as_str(), &req)
+                .await
+                .unwrap();
+            assert_eq!(updated.triage.cluster.as_deref(), Some("auth-v2"));
+            app.replica.update_summary(updated);
+            app.sync_frozen_slots(3_130);
+        }
+    }
+
+    // Archive blocker s2 -> auto-unparks s1 to NeedsDecision, and test percent-encoded undo toast_id (`undo:...`).
+    client.archive_session(s2.id.as_str()).await.unwrap();
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.get(&s1.id).is_some_and(|s| {
+            s.bucket == Some(agy_protocol::triage::TriageBucket::NeedsDecision)
+                && !s.lifecycle.is_parked()
+        }) && !a.replica.toast_inbox.is_empty()
+    })
+    .await;
+
+    let undo_cmds = app.handle_key(key(KeyCode::Char('z'), KeyModifiers::ALT), 3_200);
+    assert_eq!(undo_cmds.len(), 1);
+    for cmd in undo_cmds {
+        if let HubCommand::ReplyToastAction { toast_id, req } = cmd {
+            let status = client.reply_action(&toast_id, &req).await.unwrap();
+            assert_eq!(status.as_u16(), 200);
+        }
+    }
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica
+            .sessions
+            .get(&s2.id)
+            .is_some_and(|s| s.lifecycle.is_active())
+    })
+    .await;
+
+    sse_task.abort();
+    srv.shutdown().await;
 }

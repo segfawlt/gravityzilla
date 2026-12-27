@@ -1,22 +1,17 @@
-use crate::types::{
-    BgTaskInfo, DiagAlert, MarginOutcome, MarginSummary, MarginTake, PlanStep, UsedItem,
+use crate::security::{read_regular_file_nofollow, read_regular_file_tail_nofollow};
+pub use agy_protocol::session::{
+    BgTaskInfo, CANONICAL_USED_CATEGORIES, DiagAlert, MarginOutcome, MarginPreview, MarginSummary,
+    MarginTake, PlanStep, UsedItem,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const BG_TASK_STALE_MS: u64 = 30 * 60 * 1000;
 pub const MAX_MARGIN_JSON_BYTES: usize = 2 * 1024 * 1024;
-pub const CANONICAL_USED_CATEGORIES: [&str; 7] = [
-    "files",
-    "memory",
-    "learnings",
-    "skills",
-    "shell",
-    "web",
-    "agents",
-];
+pub const MAX_MARGIN_TRANSCRIPT_TAIL_BYTES: usize = 2 * 1024 * 1024;
 const LEGACY_TRANSCRIPT_CATEGORIES: [&str; 3] = ["edits", "search", "mcp"];
 
 pub fn is_valid_cid(cid: &str) -> bool {
@@ -46,6 +41,74 @@ pub fn find_brain_dir(home: &Path, cid: &str) -> Option<PathBuf> {
     None
 }
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn resolve_diag_home(home: &Path) -> PathBuf {
+    non_empty_env_path("AGY_DIAGNOSTICS_HOME").unwrap_or_else(|| home.join(".agents/diagnostics"))
+}
+
+pub fn resolve_watchdog_home(home: &Path) -> PathBuf {
+    non_empty_env_path("AGY_WATCHDOG_HOME").unwrap_or_else(|| home.join(".agents/watchdog"))
+}
+
+fn pick_existing_path(primary: PathBuf, fallback: PathBuf) -> Option<PathBuf> {
+    if fs::symlink_metadata(&primary).is_ok() {
+        Some(primary)
+    } else if fs::symlink_metadata(&fallback).is_ok() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+pub fn margin_input_paths_with_homes(
+    brain_dir: &Path,
+    home: &Path,
+    diag_home: &Path,
+    watchdog_home: &Path,
+    cid: &str,
+) -> [Option<PathBuf>; 6] {
+    let sys_margin = brain_dir.join(".system_generated/margin");
+    let intent = pick_existing_path(sys_margin.join("intent.json"), brain_dir.join("intent.json"));
+    let topics = pick_existing_path(sys_margin.join("topics.json"), brain_dir.join("topics.json"));
+    let outcome = pick_existing_path(
+        sys_margin.join("outcome.json"),
+        brain_dir.join("outcome.json"),
+    );
+    let transcript = pick_existing_path(
+        brain_dir.join(".system_generated/logs/transcript.jsonl"),
+        brain_dir.join("transcript.jsonl"),
+    );
+
+    let (diag, watchdog) = if is_valid_cid(cid) {
+        let diag_p = pick_existing_path(
+            diag_home.join("pending").join(format!("{cid}.json")),
+            home.join(".gemini/diagnostics/sessions")
+                .join(format!("{cid}.json")),
+        );
+        let wd_p = pick_existing_path(
+            watchdog_home.join("sessions").join(format!("{cid}.json")),
+            home.join(".gemini/watchdog/sessions")
+                .join(format!("{cid}.json")),
+        );
+        (diag_p, wd_p)
+    } else {
+        (None, None)
+    };
+
+    [intent, topics, outcome, transcript, diag, watchdog]
+}
+
+pub fn margin_input_paths(brain_dir: &Path, home: &Path, cid: &str) -> [Option<PathBuf>; 6] {
+    let diag_home = resolve_diag_home(home);
+    let watchdog_home = resolve_watchdog_home(home);
+    margin_input_paths_with_homes(brain_dir, home, &diag_home, &watchdog_home, cid)
+}
+
 pub fn read_margin_summary(brain_dir: &Path) -> MarginSummary {
     read_full_margin_and_tasks(brain_dir, None, None, 0).0
 }
@@ -56,6 +119,26 @@ pub fn read_full_margin_and_tasks(
     cid: Option<&str>,
     now_ms: u64,
 ) -> (MarginSummary, Vec<BgTaskInfo>, Option<bool>) {
+    let diag_home = home.map(resolve_diag_home);
+    let watchdog_home = home.map(resolve_watchdog_home);
+    read_full_margin_and_tasks_with_homes(
+        brain_dir,
+        home,
+        diag_home.as_deref(),
+        watchdog_home.as_deref(),
+        cid,
+        now_ms,
+    )
+}
+
+pub fn read_full_margin_and_tasks_with_homes(
+    brain_dir: &Path,
+    home: Option<&Path>,
+    diag_home: Option<&Path>,
+    watchdog_home: Option<&Path>,
+    cid: Option<&str>,
+    now_ms: u64,
+) -> (MarginSummary, Vec<BgTaskInfo>, Option<bool>) {
     let mut m = MarginSummary {
         take_ok: true,
         diag_ok: true,
@@ -63,27 +146,31 @@ pub fn read_full_margin_and_tasks(
         ..Default::default()
     };
     let sys_margin = brain_dir.join(".system_generated/margin");
+    let brain_roots = [brain_dir.to_path_buf()];
 
-    for base in [&sys_margin, brain_dir] {
-        if let Some(v) = read_json_under(brain_dir, base.join("intent.json")) {
-            apply_intent(&mut m, &v);
-        }
-        if let Some(v) = read_json_under(brain_dir, base.join("topics.json")) {
+    // Apply legacy fallback first so `.system_generated/margin/*` overrides if both exist.
+    for base in [brain_dir, &sys_margin] {
+        if let Some(v) = read_json_under(&brain_roots, &base.join("topics.json")) {
             apply_topics(&mut m, &v);
         }
-        if let Some(v) = read_json_under(brain_dir, base.join("outcome.json")) {
+        if let Some(v) = read_json_under(&brain_roots, &base.join("intent.json")) {
+            apply_intent(&mut m, &v);
+        }
+        if let Some(v) = read_json_under(&brain_roots, &base.join("outcome.json")) {
             apply_outcome(&mut m, &v);
         }
-        if let Some(v) = read_json_under(brain_dir, base.join("used.json")) {
+        if let Some(v) = read_json_under(&brain_roots, &base.join("used.json")) {
             merge_used_object(&mut m, &v);
             merge_used_new_map(&mut m, &v);
         }
     }
-    let sys_tx = brain_dir.join(".system_generated/logs/transcript.jsonl");
-    if sys_tx.is_file() {
-        scan_transcript_used(brain_dir, sys_tx, &mut m);
-    } else {
-        scan_transcript_used(brain_dir, brain_dir.join("transcript.jsonl"), &mut m);
+
+    let sys_transcript = brain_dir.join(".system_generated/logs/transcript.jsonl");
+    let legacy_transcript = brain_dir.join("transcript.jsonl");
+    if fs::symlink_metadata(&sys_transcript).is_ok() {
+        scan_transcript_used(&brain_roots, &sys_transcript, &mut m);
+    } else if fs::symlink_metadata(&legacy_transcript).is_ok() {
+        scan_transcript_used(&brain_roots, &legacy_transcript, &mut m);
     }
 
     for (k, c) in m.used_counts.clone() {
@@ -92,66 +179,69 @@ pub fn read_full_margin_and_tasks(
     }
 
     if let Some(h) = home {
-        m.playwright_enabled = detect_playwright_enabled(h);
+        let home_roots = [h.to_path_buf()];
+        m.playwright_enabled = detect_playwright_enabled(&home_roots, h);
     }
 
-    if let (Some(h), Some(id)) = (home, cid)
+    if let Some(id) = cid
         && is_valid_cid(id)
     {
-        let diag_pending = h
-            .join(".agents/diagnostics/pending")
-            .join(format!("{id}.json"));
-        let diag_legacy = h
-            .join(".gemini/diagnostics/sessions")
-            .join(format!("{id}.json"));
-        if let Some(v) = read_json_under(h, diag_pending)
-            .or_else(|| read_json_under(h, diag_legacy))
-        {
+        let mut diag_roots = Vec::new();
+        if let Some(dh) = diag_home {
+            diag_roots.push(dh.to_path_buf());
+        }
+        if let Some(h) = home {
+            diag_roots.push(h.to_path_buf());
+        }
+        let primary_diag = diag_home.map(|dh| dh.join("pending").join(format!("{id}.json")));
+        let fallback_diag = home.map(|h| {
+            h.join(".gemini/diagnostics/sessions")
+                .join(format!("{id}.json"))
+        });
+        let diag_val = primary_diag
+            .as_deref()
+            .and_then(|p| read_json_under(&diag_roots, p))
+            .or_else(|| {
+                fallback_diag
+                    .as_deref()
+                    .and_then(|p| read_json_under(&diag_roots, p))
+            });
+        if let Some(v) = diag_val {
             apply_session_diagnostics(&mut m, &v);
         }
     }
 
     let mut fully_idle = None;
-    if let (Some(h), Some(id)) = (home, cid)
+    if let Some(id) = cid
         && is_valid_cid(id)
     {
-        let wd_agents = h
-            .join(".agents/watchdog/sessions")
-            .join(format!("{id}.json"));
-        let wd_legacy = h
-            .join(".gemini/watchdog/sessions")
-            .join(format!("{id}.json"));
-        if let Some(v) = read_json_under(h, wd_agents)
-            .or_else(|| read_json_under(h, wd_legacy))
-        {
-            m.watchdog_enabled = true;
-            m.watchdog_status = get_str(&v, &["status", "phase"]).map(str::to_string);
-            m.watchdog_alert = get_str(&v, &["alert", "reason"])
-                .or_else(|| v.get("last_alert").and_then(|a| get_str(a, &["detail"])))
-                .map(str::to_string);
-            m.watchdog_ok = v
-                .get("ok")
-                .and_then(Value::as_bool)
-                .unwrap_or(m.watchdog_alert.is_none());
-            fully_idle = v
-                .get("fullyIdle")
-                .or_else(|| v.get("fully_idle"))
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    let is_idle_phase =
-                        get_str(&v, &["phase"]) == Some("idle");
-                    let no_inflight = v
-                        .get("inflight_tools")
-                        .and_then(Value::as_object)
-                        .map(|o| o.is_empty())
-                        .unwrap_or(true);
-                    (is_idle_phase && no_inflight).then_some(true)
-                });
+        let mut wd_roots = Vec::new();
+        if let Some(wh) = watchdog_home {
+            wd_roots.push(wh.to_path_buf());
+        }
+        if let Some(h) = home {
+            wd_roots.push(h.to_path_buf());
+        }
+        let primary_wd = watchdog_home.map(|wh| wh.join("sessions").join(format!("{id}.json")));
+        let fallback_wd = home.map(|h| {
+            h.join(".gemini/watchdog/sessions")
+                .join(format!("{id}.json"))
+        });
+        let wd_val = primary_wd
+            .as_deref()
+            .and_then(|p| read_json_under(&wd_roots, p))
+            .or_else(|| {
+                fallback_wd
+                    .as_deref()
+                    .and_then(|p| read_json_under(&wd_roots, p))
+            });
+        if let Some(v) = wd_val {
+            apply_watchdog_state(&mut m, &v, &mut fully_idle);
         }
     }
 
     let tasks = scan_bg_tasks(
-        brain_dir,
+        &brain_roots,
         &brain_dir.join(".system_generated/tasks"),
         fully_idle,
         now_ms,
@@ -159,17 +249,24 @@ pub fn read_full_margin_and_tasks(
     (m, tasks, fully_idle)
 }
 
-fn read_bounded_under_root(root: &Path, path: &Path, max_bytes: usize) -> Option<String> {
-    crate::security::read_regular_file_nofollow(path, &[root.to_path_buf()], max_bytes).ok()
+fn read_bounded_under_roots(
+    allowed_roots: &[PathBuf],
+    path: &Path,
+    max_bytes: usize,
+) -> Option<String> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    read_regular_file_nofollow(path, allowed_roots, max_bytes).ok()
 }
 
-fn read_json_under(root: &Path, path: PathBuf) -> Option<Value> {
-    let raw = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES)?;
+fn read_json_under(allowed_roots: &[PathBuf], path: &Path) -> Option<Value> {
+    let raw = read_bounded_under_roots(allowed_roots, path, MAX_MARGIN_JSON_BYTES)?;
     serde_json::from_str(&raw).ok()
 }
 
-fn detect_playwright_enabled(home: &Path) -> bool {
-    if let Some(cfg) = read_json_under(home, home.join(".gemini/config/config.json"))
+fn detect_playwright_enabled(home_roots: &[PathBuf], home: &Path) -> bool {
+    if let Some(cfg) = read_json_under(home_roots, &home.join(".gemini/config/config.json"))
         && let Some(en) = cfg
             .get("plugins")
             .and_then(|p| p.get("playwright"))
@@ -178,7 +275,7 @@ fn detect_playwright_enabled(home: &Path) -> bool {
     {
         return en;
     }
-    let Some(v) = read_json_under(home, home.join(".gemini/mcp_config.json")) else {
+    let Some(v) = read_json_under(home_roots, &home.join(".gemini/mcp_config.json")) else {
         return false;
     };
     let Some(servers) = v.get("mcpServers").and_then(Value::as_object) else {
@@ -202,6 +299,88 @@ fn detect_playwright_enabled(home: &Path) -> bool {
     false
 }
 
+fn apply_watchdog_state(m: &mut MarginSummary, v: &Value, fully_idle: &mut Option<bool>) {
+    m.watchdog_enabled = true;
+    m.watchdog_status = get_str(v, &["phase", "status"]).map(str::to_string);
+
+    let last_alert_str = match v.get("last_alert") {
+        Some(Value::Object(o)) => {
+            let detail = o
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kind = o
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (kind, detail) {
+                (Some(k), Some(d)) => Some(format!("{k}: {d}")),
+                (None, Some(d)) => Some(d.to_string()),
+                (Some(k), None) => Some(k.to_string()),
+                (None, None) => None,
+            }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let guidance_alert = v
+        .get("pending_guidance")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    m.watchdog_alert = last_alert_str
+        .or_else(|| get_str(v, &["alert", "reason"]).map(str::to_string))
+        .or(guidance_alert);
+    m.watchdog_ok = v
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(m.watchdog_alert.is_none());
+    *fully_idle = v
+        .get("fullyIdle")
+        .or_else(|| v.get("fully_idle"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            let is_idle_phase = get_str(v, &["phase"]) == Some("idle");
+            let no_inflight = v
+                .get("inflight_tools")
+                .and_then(Value::as_object)
+                .is_none_or(|o| o.is_empty());
+            (is_idle_phase && no_inflight).then_some(true)
+        });
+}
+
+fn push_diag_dict_entries(
+    obj: &serde_json::Map<String, Value>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<DiagAlert>,
+) {
+    for (file_path, info) in obj {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let summary = match info {
+            Value::Object(_) => get_str(info, &["summary", "detail", "checker"])
+                .unwrap_or("syntax error")
+                .to_string(),
+            Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => "syntax error".to_string(),
+        };
+        out.push(DiagAlert {
+            file: trimmed.to_string(),
+            summary,
+        });
+    }
+}
+
 fn apply_session_diagnostics(m: &mut MarginSummary, v: &Value) {
     let has_explicit_outcome_failure = !m.diag_ok && !m.diag_items.is_empty();
     if has_explicit_outcome_failure {
@@ -217,42 +396,35 @@ fn apply_session_diagnostics(m: &mut MarginSummary, v: &Value) {
     } else {
         m.diag_enabled = true;
     }
-    if m.diag_items.is_empty()
-        && let Some(arr) = v
-            .get("diag_items")
-            .or_else(|| v.get("items"))
-            .or_else(|| v.get("diagnostics").and_then(|d| d.get("items")))
-            .and_then(Value::as_array)
-    {
-        m.diag_items = arr
-            .iter()
-            .filter_map(|it| {
-                Some(DiagAlert {
-                    file: get_str(it, &["file", "path"])?.into(),
-                    summary: get_str(it, &["summary", "message"]).unwrap_or("").into(),
-                })
-            })
-            .collect();
+
+    if m.diag_items.is_empty() {
+        let mut collected = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(obj) = v.get("active_unfixed").and_then(Value::as_object) {
+            push_diag_dict_entries(obj, &mut seen, &mut collected);
+        }
+        if let Some(obj) = v.get("pending_inject").and_then(Value::as_object) {
+            push_diag_dict_entries(obj, &mut seen, &mut collected);
+        }
+        if collected.is_empty()
+            && let Some(arr) = v
+                .get("diag_items")
+                .or_else(|| v.get("items"))
+                .or_else(|| v.get("diagnostics").and_then(|d| d.get("items")))
+                .and_then(Value::as_array)
+        {
+            for it in arr {
+                if let Some(file) = get_str(it, &["file", "path"]) {
+                    collected.push(DiagAlert {
+                        file: file.into(),
+                        summary: get_str(it, &["summary", "message"]).unwrap_or("").into(),
+                    });
+                }
+            }
+        }
+        m.diag_items = collected;
     }
-    if m.diag_items.is_empty()
-        && let Some(obj) = v.get("active_unfixed").and_then(Value::as_object)
-    {
-        m.diag_items = obj
-            .iter()
-            .filter_map(|(file_key, val)| {
-                let summary = val
-                    .as_object()
-                    .and_then(|_| get_str(val, &["summary", "detail", "message"]))
-                    .unwrap_or("")
-                    .to_string();
-                let f = file_key.trim();
-                (!f.is_empty()).then(|| DiagAlert {
-                    file: f.into(),
-                    summary,
-                })
-            })
-            .collect();
-    }
+
     if let Some(errs) = v
         .get("diag_errors")
         .or_else(|| v.get("errors"))
@@ -331,7 +503,11 @@ fn apply_intent(m: &mut MarginSummary, v: &Value) {
     if let Some(l) = get_str(v, &["take_label", "action"]) {
         m.take_label = Some(l.into());
     }
-    if let Some(arr) = v.get("steps").or_else(|| v.get("plan")).and_then(Value::as_array) {
+    if let Some(arr) = v
+        .get("steps")
+        .or_else(|| v.get("plan"))
+        .and_then(Value::as_array)
+    {
         m.steps = arr
             .iter()
             .filter_map(|it| {
@@ -356,6 +532,9 @@ fn apply_topics(m: &mut MarginSummary, v: &Value) {
     if let Some(s) = get_str(v, &["sess_summary", "summary", "session_summary"]) {
         m.sess_summary = Some(s.into());
     }
+    if let Some(s) = get_str(v, &["ask"]) {
+        m.ask = Some(s.into());
+    }
     if let Some(arr) = v.get("topics").and_then(Value::as_array) {
         m.topics = arr
             .iter()
@@ -371,15 +550,20 @@ fn apply_topics(m: &mut MarginSummary, v: &Value) {
     } else if m.topic.is_none() {
         m.topic = m.topics.first().cloned();
     }
-    if m.ask.is_none() {
-        m.ask = get_str(v, &["ask"]).map(Into::into);
+}
+
+fn default_mark_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "clear" | "done" | "ok" => "✓",
+        "next_step" => "→",
+        "needs_input" => "?",
+        "caveats" => "!",
+        "blocked" => "✗",
+        _ => "",
     }
 }
 
 fn apply_outcome(m: &mut MarginSummary, v: &Value) {
-    if let Some(l) = get_str(v, &["outcome_label", "outcome", "label", "status"]) {
-        m.outcome_label = Some(l.into());
-    }
     if let Some(o) = v.get("outcome").and_then(Value::as_object) {
         let label = o
             .get("label")
@@ -387,9 +571,20 @@ fn apply_outcome(m: &mut MarginSummary, v: &Value) {
             .unwrap_or("")
             .trim()
             .to_string();
+        let kind = o
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("info")
+            .to_string();
+        let mark = o
+            .get("mark")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_mark_for_kind(&kind))
+            .to_string();
         let outcome = MarginOutcome {
-            kind: o.get("kind").and_then(Value::as_str).unwrap_or("info").into(),
-            mark: o.get("mark").and_then(Value::as_str).unwrap_or("").into(),
+            kind,
+            mark,
             label: label.clone(),
             summary: o.get("summary").and_then(Value::as_str).map(Into::into),
             has_follow_up_pause: o
@@ -402,44 +597,45 @@ fn apply_outcome(m: &mut MarginSummary, v: &Value) {
             m.outcome_label = Some(label);
         }
         m.outcome = Some(outcome);
-    } else if let Some(kind_raw) = get_str(v, &["kind"]) {
-        let default_mark = match kind_raw {
-            "clear" | "done" => "✓",
-            "next_step" => "→",
-            "needs_input" => "?",
-            "caveats" => "!",
-            "blocked" => "✗",
-            _ => "✓",
-        };
-        let mark = get_str(v, &["mark"]).unwrap_or(default_mark).to_string();
-        let label = get_str(v, &["label", "outcome_label", "status"])
-            .unwrap_or(kind_raw)
-            .to_string();
-        let summary = get_str(v, &["summary"]).map(Into::into);
-        let has_follow_up_pause = v
-            .get("has_follow_up_pause")
-            .or_else(|| v.get("hasFollowUpPause"))
-            .and_then(Value::as_bool)
-            .unwrap_or(kind_raw == "next_step");
-        m.outcome_label = Some(label.clone());
-        m.outcome = Some(MarginOutcome {
-            kind: kind_raw.into(),
-            mark,
-            label,
-            summary,
-            has_follow_up_pause,
-        });
-    } else if m.outcome.is_none()
-        && let Some(label) = m.outcome_label.clone()
-    {
-        m.outcome = Some(MarginOutcome {
-            kind: "done".into(),
-            mark: "✓".into(),
-            label,
-            summary: None,
-            has_follow_up_pause: false,
-        });
+    } else {
+        let flat_kind = get_str(v, &["kind"]).map(str::to_string);
+        let flat_label = get_str(v, &["outcome_label", "outcome", "label", "status"])
+            .map(str::to_string);
+        let flat_summary = get_str(v, &["summary"]).map(str::to_string);
+        let flat_mark = get_str(v, &["mark"]).map(str::to_string);
+
+        if let Some(ref l) = flat_label {
+            m.outcome_label = Some(l.clone());
+        } else if let Some(ref k) = flat_kind {
+            m.outcome_label = Some(k.replace('_', " "));
+        }
+
+        if flat_kind.is_some() || flat_label.is_some() {
+            let kind = flat_kind.unwrap_or_else(|| "done".into());
+            let mark = flat_mark.unwrap_or_else(|| {
+                let d = default_mark_for_kind(&kind);
+                if d.is_empty() {
+                    "✓".into()
+                } else {
+                    d.into()
+                }
+            });
+            let label = flat_label.unwrap_or_else(|| kind.replace('_', " "));
+            let has_follow_up_pause = v
+                .get("has_follow_up_pause")
+                .or_else(|| v.get("hasFollowUpPause"))
+                .and_then(Value::as_bool)
+                .unwrap_or(matches!(kind.as_str(), "needs_input" | "next_step"));
+            m.outcome = Some(MarginOutcome {
+                kind,
+                mark,
+                label,
+                summary: flat_summary,
+                has_follow_up_pause,
+            });
+        }
     }
+
     if let Some(ok) = v.get("diag_ok").and_then(Value::as_bool) {
         m.diag_ok = ok;
     }
@@ -664,24 +860,232 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
     }
 }
 
-fn unquote_arg_str(v: &Value) -> Option<String> {
-    let raw = v.as_str()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        if let Ok(decoded) = serde_json::from_str::<String>(raw) {
-            let trimmed = decoded.trim();
-            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+fn unquote_json_or_str(val: &Value) -> Option<Value> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .or_else(|| Some(Value::String(trimmed.trim_matches('"').to_string())))
+            } else {
+                Some(Value::String(trimmed.trim_matches('"').to_string()))
+            }
         }
-        return Some(raw[1..raw.len() - 1].trim().to_string()).filter(|s| !s.is_empty());
+        other => Some(other.clone()),
     }
-    Some(raw.to_string())
 }
 
-fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
+fn unquote_str(val: Option<&Value>) -> Option<String> {
+    let val = val?;
+    match unquote_json_or_str(val)? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn is_margin_tool_call(name: &str, args: &Value) -> bool {
+    if name.starts_with("margin")
+        || name.contains("margin_intent")
+        || name.contains("margin_overview")
+        || matches!(
+            name,
+            "swarm_wait" | "read_board" | "post_message" | "update_steps" | "update_focus"
+        )
+    {
+        return true;
+    }
+    if name == "call_mcp_tool" {
+        let srv = unquote_str(args.get("ServerName")).unwrap_or_default();
+        let tl = unquote_str(args.get("ToolName")).unwrap_or_default();
+        if srv.starts_with("margin")
+            || tl.starts_with("margin")
+            || tl.contains("margin_intent")
+            || tl.contains("margin_overview")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_path_category(raw_path: &str) -> (&'static str, String) {
+    let norm = raw_path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.ends_with("/skill.md") || lower == "skill.md" {
+        return ("skills", raw_path.to_string());
+    }
+    if lower.contains("/docs/learnings/") || lower.ends_with("/docs/learnings") {
+        return ("learnings", raw_path.to_string());
+    }
+    if lower.contains("/.agents/memories/")
+        || lower.ends_with("/.agents/memories")
+        || lower.contains("/.claude/projects/") && lower.contains("/memory/")
+        || lower.ends_with("/memory.md")
+        || lower == "memory.md"
+    {
+        return ("memory", raw_path.to_string());
+    }
+    ("files", raw_path.to_string())
+}
+
+fn classify_transcript_tool_call(call: &Value, m: &mut MarginSummary) {
+    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() {
+        return;
+    }
+    let args = call.get("args").unwrap_or(&Value::Null);
+
+    if name == "update_steps"
+        && let Some(Value::Array(steps_arr)) = args.get("steps").and_then(unquote_json_or_str)
+    {
+        let mut parsed = Vec::new();
+        for item in steps_arr.iter().take(20) {
+            let Some(text) = get_str(item, &["title", "text", "step"]) else {
+                continue;
+            };
+            let raw_status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase();
+            let status = match raw_status.as_str() {
+                "done" | "completed" => "completed",
+                "in_progress" => "in_progress",
+                "skipped" => "skipped",
+                "failed" => "failed",
+                _ => "pending",
+            };
+            parsed.push(PlanStep {
+                text: text.to_string(),
+                status: status.to_string(),
+            });
+        }
+        if !parsed.is_empty() {
+            m.steps = parsed;
+        }
+        return;
+    }
+
+    if is_margin_tool_call(name, args) {
+        return;
+    }
+
+    if matches!(
+        name,
+        "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "write_file"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
+            | "list_dir"
+            | "find_by_name"
+            | "grep_search"
+            | "read_many_files"
+            | "glob"
+            | "grep"
+    ) {
+        if let Some(Value::Array(paths)) = args
+            .get("Paths")
+            .or_else(|| args.get("paths"))
+            .and_then(unquote_json_or_str)
+        {
+            for p_val in paths {
+                if let Some(p) = unquote_str(Some(&p_val)) {
+                    let (cat, item) = classify_path_category(&p);
+                    push_used_item(m, cat, item);
+                }
+            }
+            return;
+        }
+        if let Some(p) = unquote_str(
+            args.get("Path")
+                .or_else(|| args.get("AbsolutePath"))
+                .or_else(|| args.get("TargetFile"))
+                .or_else(|| args.get("DirectoryPath"))
+                .or_else(|| args.get("SearchPath"))
+                .or_else(|| args.get("path"))
+                .or_else(|| args.get("file_path")),
+        ) {
+            let (cat, item) = classify_path_category(&p);
+            push_used_item(m, cat, item);
+        } else {
+            push_used_item(m, "files", name.to_string());
+        }
+        return;
+    }
+
+    if matches!(
+        name,
+        "run_command" | "send_command_input" | "command_status" | "manage_task"
+    ) {
+        let label = unquote_str(
+            args.get("CommandLine")
+                .or_else(|| args.get("command"))
+                .or_else(|| args.get("toolSummary"))
+                .or_else(|| args.get("Action"))
+                .or_else(|| args.get("TaskId")),
+        )
+        .unwrap_or_else(|| name.to_string());
+        push_used_item(m, "shell", label.chars().take(240).collect());
+        return;
+    }
+
+    if name == "search_web"
+        || name == "read_url_content"
+        || name == "read_url"
+        || name.starts_with("browser_")
+        || name.contains("web")
+    {
+        let label = unquote_str(
+            args.get("query")
+                .or_else(|| args.get("Query"))
+                .or_else(|| args.get("Url"))
+                .or_else(|| args.get("url")),
+        )
+        .unwrap_or_else(|| name.to_string());
+        push_used_item(m, "web", label);
+        return;
+    }
+
+    if matches!(
+        name,
+        "invoke_subagent" | "send_message" | "manage_subagents" | "swarm" | "run_workflow"
+    ) {
+        let label = unquote_str(
+            args.get("Role")
+                .or_else(|| args.get("AgentName"))
+                .or_else(|| args.get("TypeName"))
+                .or_else(|| args.get("action")),
+        )
+        .unwrap_or_else(|| name.to_string());
+        push_used_item(m, "agents", label);
+        return;
+    }
+
+    if name == "call_mcp_tool" {
+        let srv = unquote_str(args.get("ServerName")).unwrap_or_default();
+        let tl = unquote_str(args.get("ToolName")).unwrap_or_else(|| name.to_string());
+        let srv_lc = srv.to_ascii_lowercase();
+        if srv_lc.contains("playwright") || srv_lc.contains("chrome") || srv_lc.contains("browser") {
+            push_used_item(m, "web", tl);
+        }
+    }
+}
+
+fn scan_transcript_used(allowed_roots: &[PathBuf], path: &Path, m: &mut MarginSummary) {
     let Ok(raw) =
-        crate::security::read_regular_file_tail_nofollow(&path, &[root.to_path_buf()], MAX_MARGIN_JSON_BYTES)
+        read_regular_file_tail_nofollow(path, allowed_roots, MAX_MARGIN_TRANSCRIPT_TAIL_BYTES)
     else {
         return;
     };
@@ -689,6 +1093,11 @@ fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                classify_transcript_tool_call(call, m);
+            }
+        }
         if let Some(raw_cat) = get_str(&v, &["category", "used_category"]) {
             let mapped_cat = if CANONICAL_USED_CATEGORIES.contains(&raw_cat) {
                 Some(raw_cat)
@@ -707,71 +1116,11 @@ fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
                 push_used_item(m, cat, name.into());
             }
         }
-        if v.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
-            && let Some(calls) = v.get("tool_calls").and_then(Value::as_array)
-        {
-            for tc in calls {
-                let Some(tname) = tc.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let args = tc.get("args").or_else(|| tc.get("arguments"));
-                match tname {
-                    "read_file" | "view_file" | "edit_file" | "write_file"
-                    | "replace_file_content" | "write_to_file" | "Read" | "Edit" | "Write" => {
-                        if let Some(p) = args
-                            .and_then(|a| {
-                                a.get("Path")
-                                    .or_else(|| a.get("AbsolutePath"))
-                                    .or_else(|| a.get("TargetFile"))
-                                    .or_else(|| a.get("file_path"))
-                                    .or_else(|| a.get("path"))
-                            })
-                            .and_then(unquote_arg_str)
-                        {
-                            let cat = if p.ends_with("SKILL.md") {
-                                "skills"
-                            } else if p.contains("docs/learnings/") {
-                                "learnings"
-                            } else if p.contains(".agents/memories") || p.ends_with("MEMORY.md") {
-                                "memory"
-                            } else {
-                                "files"
-                            };
-                            push_used_item(m, cat, p);
-                        }
-                    }
-                    "run_command" => {
-                        if let Some(cmd) = args
-                            .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))
-                            .and_then(unquote_arg_str)
-                        {
-                            let clamped: String = cmd.chars().take(80).collect();
-                            push_used_item(m, "shell", clamped);
-                        }
-                    }
-                    "search_web" => {
-                        if let Some(q) = args.and_then(|a| a.get("query")).and_then(unquote_arg_str)
-                        {
-                            push_used_item(m, "web", q);
-                        }
-                    }
-                    "invoke_subagent" => {
-                        if let Some(who) = args
-                            .and_then(|a| a.get("Role").or_else(|| a.get("TypeName")))
-                            .and_then(unquote_arg_str)
-                        {
-                            push_used_item(m, "agents", who);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 }
 
 fn scan_bg_tasks(
-    root: &Path,
+    allowed_roots: &[PathBuf],
     dir: &Path,
     fully_idle: Option<bool>,
     now_ms: u64,
@@ -810,7 +1159,7 @@ fn scan_bg_tasks(
         if now_ms > 0 && now_ms.saturating_sub(updated_at_ms) > BG_TASK_STALE_MS {
             continue;
         }
-        let description = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES)
+        let description = read_bounded_under_roots(allowed_roots, &path, MAX_MARGIN_JSON_BYTES)
             .and_then(|s| {
                 s.lines()
                     .map(|l| {
@@ -842,12 +1191,14 @@ mod tests {
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "agy-m-{tag}-{}",
+            "agy-m-{tag}-{}-{}",
+            std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -904,7 +1255,8 @@ mod tests {
             r#"{"files":["src/lib.rs"],"edits":["src/main.rs"]}"#,
         )
         .unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some("cid-123"), 10_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some("cid-123"), 10_000);
         assert_eq!(m.sess_summary.as_deref(), Some("hardening hub"));
         assert_eq!(m.topic.as_deref(), Some("auth"));
         assert_eq!(m.ask.as_deref(), Some("fix auth"));
@@ -946,16 +1298,24 @@ mod tests {
             r#"{"status":"busy","fullyIdle":false}"#,
         )
         .unwrap();
-        let (m, tasks, idle) =
-            read_full_margin_and_tasks(&brain, Some(&root), Some(cid), mtime + 1_000);
+        let (m, tasks, idle) = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            mtime + 1_000,
+        );
         assert_eq!(idle, Some(false));
         assert!(m.watchdog_enabled && m.watchdog_ok);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].description, "cargo test running");
         assert!(
-            read_full_margin_and_tasks(
+            read_full_margin_and_tasks_with_homes(
                 &brain,
                 Some(&root),
+                None,
+                None,
                 Some(cid),
                 mtime + BG_TASK_STALE_MS + 1
             )
@@ -964,15 +1324,137 @@ mod tests {
         );
         fs::write(
             wd_dir.join(format!("{cid}.json")),
-            r#"{"status":"idle","fullyIdle":true}"#,
+            r#"{"phase":"idle","inflight_tools":{}}"#,
         )
         .unwrap();
         assert!(
-            read_full_margin_and_tasks(&brain, Some(&root), Some(cid), mtime + 1_000)
-                .1
-                .is_empty()
+            read_full_margin_and_tasks_with_homes(
+                &brain,
+                Some(&root),
+                None,
+                None,
+                Some(cid),
+                mtime + 1_000
+            )
+            .1
+            .is_empty()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_real_layer1_formats_and_env_override_homes_and_large_transcript() {
+        let root = tmp_dir("layer1_main");
+        let external_diag = tmp_dir("ext_diag");
+        let external_wd = tmp_dir("ext_wd");
+        let cid = "12345678-1234-1234-1234-123456789abc";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        fs::create_dir_all(brain.join(".system_generated/margin")).unwrap();
+        fs::create_dir_all(brain.join(".system_generated/logs")).unwrap();
+        fs::create_dir_all(external_diag.join("pending")).unwrap();
+        fs::create_dir_all(external_wd.join("sessions")).unwrap();
+
+        fs::write(
+            brain.join(".system_generated/margin/intent.json"),
+            r#"{"userStep":3,"wants":"fix auth flow","take":{"stance":"concern","label":"check locks","why":"race risk","mark":"!"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            brain.join(".system_generated/margin/topics.json"),
+            r#"{"at":2,"summary":"hardening auth","topics":["fix auth"],"ask":"patch auth race","askUserStep":3,"running":false,"failed":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            brain.join(".system_generated/margin/outcome.json"),
+            r#"{"userStep":3,"finalStep":7,"kind":"needs_input","label":"needs input","summary":"pick lock strategy","items":["choose A or B"],"running":false,"failed":false}"#,
+        )
+        .unwrap();
+
+        // Build > 2 MiB transcript with real Layer-1 tool calls + update_steps at the tail.
+        let mut transcript = String::new();
+        let pad_line = format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"content\":\"{}\"}}\n",
+            "x".repeat(4000)
+        );
+        for _ in 0..600 {
+            transcript.push_str(&pad_line);
+        }
+        transcript.push_str(
+            r#"{"type":"PLANNER_RESPONSE","step_index":6,"tool_calls":[{"name":"margin_intent","args":{"conversation_id":"x"}},{"name":"read_file","args":{"Path":"/repo/src/auth.rs"}},{"name":"run_command","args":{"CommandLine":"cargo test -p agy-core"}},{"name":"update_steps","args":{"steps":"[{\"title\":\"Patch auth\",\"status\":\"done\"},{\"title\":\"Verify\",\"status\":\"in_progress\"}]"}}]}"#,
+        );
+        transcript.push('\n');
+        let tp_path = brain.join(".system_generated/logs/transcript.jsonl");
+        fs::write(&tp_path, transcript.as_bytes()).unwrap();
+        assert!(fs::metadata(&tp_path).unwrap().len() > MAX_MARGIN_JSON_BYTES as u64);
+
+        // Diagnostics in external diag_home outside `root` (testing allowed_roots contains both diag_home and home).
+        fs::write(
+            external_diag.join("pending").join(format!("{cid}.json")),
+            r#"{"pending_inject":{"/repo/src/auth.rs":{"checker":"rust","summary":"line 42: syntax error"}},"active_unfixed":{"/repo/src/other.py":{"checker":"python-ast","summary":"line 3: bad indent"}}}"#,
+        )
+        .unwrap();
+
+        // Watchdog in external watchdog_home outside `root`.
+        fs::write(
+            external_wd.join("sessions").join(format!("{cid}.json")),
+            r#"{"cid":"x","phase":"tool","last_alert":{"kind":"loop","detail":"read_file×3","ts":123},"pending_guidance":["avoid loop"]}"#,
+        )
+        .unwrap();
+
+        let paths = margin_input_paths_with_homes(&brain, &root, &external_diag, &external_wd, cid);
+        assert!(paths[0].as_ref().unwrap().ends_with("intent.json"));
+        assert!(paths[1].as_ref().unwrap().ends_with("topics.json"));
+        assert!(paths[2].as_ref().unwrap().ends_with("outcome.json"));
+        assert!(paths[3].as_ref().unwrap().ends_with(".system_generated/logs/transcript.jsonl"));
+        assert!(paths[4].as_ref().unwrap().starts_with(&external_diag));
+        assert!(paths[5].as_ref().unwrap().starts_with(&external_wd));
+
+        let (m, _, _) = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            Some(&external_diag),
+            Some(&external_wd),
+            Some(cid),
+            10_000,
+        );
+        assert_eq!(m.wants.as_deref(), Some("fix auth flow"));
+        assert_eq!(m.ask.as_deref(), Some("patch auth race"));
+        assert_eq!(m.sess_summary.as_deref(), Some("hardening auth"));
+        let out = m.outcome.as_ref().unwrap();
+        assert_eq!(out.kind, "needs_input");
+        assert_eq!(out.mark, "?");
+        assert_eq!(out.label, "needs input");
+        assert_eq!(out.summary.as_deref(), Some("pick lock strategy"));
+        assert!(out.has_follow_up_pause);
+
+        assert_eq!(m.steps.len(), 2);
+        assert_eq!(m.steps[0].text, "Patch auth");
+        assert_eq!(m.steps[0].status, "completed");
+        assert_eq!(m.used_counts.get("files"), Some(&1));
+        assert_eq!(m.used_counts.get("shell"), Some(&1));
+        assert!(!m.used_counts.contains_key("other"));
+
+        assert!(m.diag_enabled);
+        assert!(!m.diag_ok);
+        assert_eq!(m.diag_errors, 2);
+        assert_eq!(m.diag_items.len(), 2);
+
+        assert!(m.watchdog_enabled);
+        assert!(!m.watchdog_ok);
+        assert_eq!(m.watchdog_status.as_deref(), Some("tool"));
+        assert_eq!(m.watchdog_alert.as_deref(), Some("loop: read_file×3"));
+
+        let prev = m.to_preview();
+        assert_eq!(prev.goal.as_deref(), Some("fix auth flow"));
+        assert_eq!(prev.stance.as_deref(), Some("concern"));
+        assert_eq!(prev.steps_done, 1);
+        assert_eq!(prev.steps_total, 2);
+        assert_eq!(prev.diag_errors, 2);
+        assert!(!prev.watchdog_ok);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external_diag);
+        let _ = fs::remove_dir_all(&external_wd);
     }
 
     #[test]
@@ -987,22 +1469,45 @@ mod tests {
         fs::write(&secret, r#"{"ask":"should-not-read"}"#).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&secret, margin_dir.join("intent.json")).unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         #[cfg(unix)]
         assert!(m.ask.is_none());
 
         let _ = fs::remove_file(margin_dir.join("intent.json"));
         let huge = format!(r#"{{"ask":"{}"}}"#, "x".repeat(MAX_MARGIN_JSON_BYTES + 128));
         fs::write(margin_dir.join("intent.json"), huge).unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         assert!(m.ask.is_none());
+
+        fs::create_dir_all(root.join(".gemini/config")).unwrap();
+        fs::write(
+            root.join(".gemini/config/config.json"),
+            r#"{"plugins":{"playwright":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert!(m.playwright_enabled);
+
+        fs::write(
+            root.join(".gemini/config/config.json"),
+            r#"{"plugins":{"playwright":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert!(!m.playwright_enabled);
+        let _ = fs::remove_file(root.join(".gemini/config/config.json"));
 
         fs::write(
             root.join(".gemini/mcp_config.json"),
             r#"{"mcpServers":{"playwright":{"command":"npx"}}}"#,
         )
         .unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         assert!(m.playwright_enabled);
 
         fs::write(
@@ -1010,7 +1515,8 @@ mod tests {
             r#"{"mcpServers":{"playwright":{"command":"npx","disabled":true}}}"#,
         )
         .unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         assert!(!m.playwright_enabled);
 
         assert_eq!(
@@ -1030,7 +1536,8 @@ mod tests {
             r#"{"edits":["src/app.rs"],"skills":[{"name":"rust","is_new":true}]}"#,
         )
         .unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 1_000);
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         assert_eq!(
             m.used_details["edits"].items[0].paste_path.as_deref(),
             Some("src/app.rs")
@@ -1051,86 +1558,17 @@ mod tests {
         fs::create_dir_all(&brain).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, brain.join(".system_generated")).unwrap();
-        let (m, _, _) = read_full_margin_and_tasks(&brain, Some(&root), Some("cid-sym"), 1_000);
+        let (m, _, _) = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some("cid-sym"),
+            1_000,
+        );
         #[cfg(unix)]
         assert!(m.ask.is_none());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn parses_flat_outcome_real_transcript_and_agents_state_paths() {
-        let root = tmp_dir("real_paths");
-        let cid = "cid-real-1";
-        let brain = root.join(".gemini/antigravity-cli/brain").join(cid);
-        let margin_dir = brain.join(".system_generated/margin");
-        let logs_dir = brain.join(".system_generated/logs");
-        let diag_dir = root.join(".agents/diagnostics/pending");
-        let wd_dir = root.join(".agents/watchdog/sessions");
-        let cfg_dir = root.join(".gemini/config");
-        fs::create_dir_all(&margin_dir).unwrap();
-        fs::create_dir_all(&logs_dir).unwrap();
-        fs::create_dir_all(&diag_dir).unwrap();
-        fs::create_dir_all(&wd_dir).unwrap();
-        fs::create_dir_all(&cfg_dir).unwrap();
-
-        fs::write(
-            margin_dir.join("outcome.json"),
-            r#"{"kind":"blocked","label":"check failed","summary":"tests failed on auth","hasFollowUpPause":false}"#,
-        )
-        .unwrap();
-        fs::write(
-            margin_dir.join("topics.json"),
-            r#"{"ask":"fix auth","topics":["fix auth"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            logs_dir.join("transcript.jsonl"),
-            concat!(
-                r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/SKILL.md\""}},{"name":"read_file","args":{"Path":"\"/repo/docs/learnings/x.md\""}},{"name":"read_file","args":{"Path":"\"/home/u/.agents/memories/MEMORY.md\""}},{"name":"run_command","args":{"CommandLine":"\"cargo test\""}},{"name":"search_web","args":{"query":"\"rust oauth\""}},{"name":"invoke_subagent","args":{"Role":"\"Scout\""}}]}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            diag_dir.join(format!("{cid}.json")),
-            r#"{"active_unfixed":{"/repo/a.py":{"summary":"SyntaxError: bad indent"}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            wd_dir.join(format!("{cid}.json")),
-            r#"{"phase":"idle","inflight_tools":{},"last_alert":{"detail":"loop blocked"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            cfg_dir.join("config.json"),
-            r#"{"plugins":{"playwright":{"enabled":false}}}"#,
-        )
-        .unwrap();
-
-        let (m, _, idle) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 10_000);
-        let outcome = m.outcome.expect("flat outcome parsed");
-        assert_eq!(outcome.kind, "blocked");
-        assert_eq!(outcome.mark, "✗");
-        assert_eq!(outcome.label, "check failed");
-        assert_eq!(outcome.summary.as_deref(), Some("tests failed on auth"));
-        assert_eq!(m.ask.as_deref(), Some("fix auth"));
-        assert_eq!(m.used_counts.get("skills"), Some(&1));
-        assert_eq!(m.used_counts.get("learnings"), Some(&1));
-        assert_eq!(m.used_counts.get("memory"), Some(&1));
-        assert_eq!(m.used_counts.get("shell"), Some(&1));
-        assert_eq!(m.used_counts.get("web"), Some(&1));
-        assert_eq!(m.used_counts.get("agents"), Some(&1));
-        assert!(!m.diag_ok);
-        assert_eq!(m.diag_errors, 1);
-        assert_eq!(m.diag_items[0].file, "/repo/a.py");
-        assert_eq!(m.diag_items[0].summary, "SyntaxError: bad indent");
-        assert!(m.watchdog_enabled && !m.watchdog_ok);
-        assert_eq!(m.watchdog_status.as_deref(), Some("idle"));
-        assert_eq!(m.watchdog_alert.as_deref(), Some("loop blocked"));
-        assert_eq!(idle, Some(true));
-        assert!(!m.playwright_enabled);
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

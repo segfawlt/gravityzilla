@@ -1,8 +1,8 @@
-use crate::pi_config::ModelEffortConfig;
 use crate::quota::primary_remaining_pct;
-use crate::types::{
+use agy_protocol::config_dto::ModelEffortConfig;
+use agy_protocol::session::{
     EffortLevel, ModelEntry, ProviderKind, QueuedModelSwitch, QuotaSnapshot, SessionPhase,
-    SessionSummary,
+    SessionSummaryLite,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -381,13 +381,6 @@ pub fn group_models_by_provider(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PickerConfigTab {
-    #[default]
-    Models,
-    Providers,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchDecision {
     AppliedImmediate {
@@ -431,76 +424,8 @@ pub fn step_effort_in_list(
     list[next_idx]
 }
 
-pub fn toggle_string_in_vec(list: &mut Vec<String>, id: &str) -> bool {
-    if let Some(pos) = list.iter().position(|x| x == id) {
-        list.remove(pos);
-        false
-    } else {
-        list.push(id.to_string());
-        true
-    }
-}
-
-pub fn move_item_in_order(
-    order: &mut Vec<String>,
-    all_ids: &[String],
-    target_id: &str,
-    delta: isize,
-) -> bool {
-    for id in all_ids {
-        if !order.iter().any(|existing| existing == id) {
-            order.push(id.clone());
-        }
-    }
-    if order.len() < 2 {
-        return false;
-    }
-    let Some(pos) = order.iter().position(|id| id == target_id) else {
-        return false;
-    };
-    let target = (pos as isize + delta).clamp(0, (order.len() - 1) as isize) as usize;
-    if target == pos {
-        return false;
-    }
-    order.swap(pos, target);
-    true
-}
-
-pub fn move_within_group_order(
-    order: &mut Vec<String>,
-    group_ids: &[String],
-    target_id: &str,
-    delta: isize,
-) -> bool {
-    if delta == 0 || group_ids.len() < 2 {
-        return false;
-    }
-    for id in group_ids {
-        if !order.iter().any(|existing| existing == id) {
-            order.push(id.clone());
-        }
-    }
-    let group_indices: Vec<usize> = order
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, id)| group_ids.iter().any(|g| g == id).then_some(idx))
-        .collect();
-    let Some(g_pos) = group_indices
-        .iter()
-        .position(|&idx| order[idx] == target_id)
-    else {
-        return false;
-    };
-    if (g_pos == 0 && delta < 0) || (g_pos + 1 >= group_indices.len() && delta > 0) {
-        return false;
-    }
-    let swap_g_pos = (g_pos as isize + delta) as usize;
-    order.swap(group_indices[g_pos], group_indices[swap_g_pos]);
-    true
-}
-
 pub fn evaluate_model_switch(
-    session: &SessionSummary,
+    session: &SessionSummaryLite,
     target_model: &ModelEntry,
     desired_effort: EffortLevel,
     quota: &QuotaSnapshot,
@@ -546,22 +471,28 @@ pub fn evaluate_model_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{GitSummary, MarginSummary, PermissionMode, QuotaBucket, QuotaGroup};
+    use agy_protocol::session::{
+        GitSummary, LifecycleState, MarginPreview, PermissionMode, ProviderSourceKind,
+        QuotaBucket, QuotaGroup, SessionId,
+    };
 
-    fn make_session(phase: SessionPhase, locked_by: Option<&str>) -> SessionSummary {
-        SessionSummary {
-            id: "s1".to_string(),
-            slot_number: 1,
+    fn make_session(phase: SessionPhase, locked_by: Option<&str>) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from("s1"),
+            rev: 1,
             title: "Test".to_string(),
             repo_group: "repo".to_string(),
             cwd: "/tmp".to_string(),
             parent_id: None,
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(1),
+                parked: false,
+            },
             phase,
             started_work_at_ms: None,
             updated_at_ms: 0,
             message_count: 1,
             touched: true,
-            archived: false,
             model_id: "m1".to_string(),
             model_name: "M1".to_string(),
             desired_effort: EffortLevel::High,
@@ -572,11 +503,12 @@ mod tests {
             context_tokens: 0,
             max_context_tokens: 100_000,
             git: GitSummary::default(),
-            margin: MarginSummary::default(),
+            margin_preview: MarginPreview::default(),
             last_message_preview: None,
             ..Default::default()
         }
     }
+
     fn make_model(id: &str, efforts: Vec<EffortLevel>, group: Option<&str>) -> ModelEntry {
         ModelEntry {
             id: id.to_string(),
@@ -588,6 +520,7 @@ mod tests {
             ..Default::default()
         }
     }
+
     fn quota_with(group: &str, pct: u8) -> QuotaSnapshot {
         QuotaSnapshot {
             groups: vec![QuotaGroup {
@@ -648,24 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn toggle_string_and_move_order_helpers() {
-        let mut hidden = Vec::new();
-        assert!(toggle_string_in_vec(&mut hidden, "m1"));
-        assert_eq!(hidden, vec!["m1"]);
-        assert!(!toggle_string_in_vec(&mut hidden, "m1"));
-        assert!(hidden.is_empty());
-        let all = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let mut order = vec!["b".to_string()];
-        assert!(move_item_in_order(&mut order, &all, "b", 1));
-        assert_eq!(order, vec!["a", "b", "c"]);
-        assert!(!move_item_in_order(&mut order, &all, "a", -1));
-        assert!(!move_item_in_order(&mut order, &all, "c", 1));
-        assert!(!move_item_in_order(&mut order, &all, "missing", 1));
-        assert!(move_item_in_order(&mut order, &all, "c", -1));
-        assert_eq!(order, vec!["a", "c", "b"]);
-    }
-
-    #[test]
     fn evaluate_switch_covers_lock_quota_queue_and_cas_interrupt() {
         let model = make_model("m2", vec![EffortLevel::Low, EffortLevel::Medium], Some("gemini"));
         let ok_quota = quota_with("gemini", 20);
@@ -694,7 +609,10 @@ mod tests {
                 expected_seq: 7
             }))
         );
-        assert!(evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 8, Some(7)).is_err());
+        assert!(
+            evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 8, Some(7))
+                .is_err()
+        );
         assert_eq!(
             evaluate_model_switch(&working, &model, EffortLevel::High, &ok_quota, 7, Some(7)),
             Ok(SwitchDecision::AppliedImmediate {
@@ -713,9 +631,9 @@ mod tests {
             supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
             quota_group_key: Some("gemini".into()),
             leaving_soon: false,
-            provider: crate::types::ProviderKind::AntigravityAcp,
+            provider: ProviderKind::AntigravityAcp,
             provider_slug: Some("antigravity".into()),
-            provider_source: crate::types::ProviderSourceKind::Extension,
+            provider_source: ProviderSourceKind::Extension,
             default_effort: None,
         };
         let ext_shared = ModelEntry {
@@ -725,9 +643,9 @@ mod tests {
             supported_efforts: Vec::new(),
             quota_group_key: None,
             leaving_soon: false,
-            provider: crate::types::ProviderKind::External,
+            provider: ProviderKind::External,
             provider_slug: Some("opencode-free".into()),
-            provider_source: crate::types::ProviderSourceKind::ModelsJson,
+            provider_source: ProviderSourceKind::ModelsJson,
             default_effort: None,
         };
         assert_eq!(agy_shared.canonical_key(), "antigravity/shared-id");
@@ -735,11 +653,12 @@ mod tests {
         assert_ne!(agy_shared.canonical_key(), ext_shared.canonical_key());
         assert_eq!(snap_effort(Some(EffortLevel::High), &[]), None);
         assert_eq!(step_effort_opt(Some(EffortLevel::Low), &[], 1), None);
-        let cfg = crate::pi_config::ModelEffortConfig {
+        let cfg = ModelEffortConfig {
             model_order: Some(vec!["opencode-free/shared-id".into()]),
             ..Default::default()
         };
-        let groups = group_models_by_provider(&[agy_shared.clone(), ext_shared.clone()], &cfg, false);
+        let groups =
+            group_models_by_provider(&[agy_shared.clone(), ext_shared.clone()], &cfg, false);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].provider, "antigravity");
         assert_eq!(groups[1].provider, "opencode-free");
@@ -760,7 +679,7 @@ mod tests {
             leaving_soon: false,
             provider: ProviderKind::AntigravityAcp,
             provider_slug: Some("antigravity".into()),
-            provider_source: crate::types::ProviderSourceKind::Extension,
+            provider_source: ProviderSourceKind::Extension,
             default_effort: Some(EffortLevel::High),
         };
         let mut ext = mk("custom-low", "Custom Low", vec![EffortLevel::Low]);
@@ -778,8 +697,16 @@ mod tests {
             mk("gemini-4-neon-low", "Gemini Neon (Low)", Vec::new()),
             mk("gemini-4-neon", "Gemini 4 Neon", Vec::new()),
             mk("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", Vec::new()),
-            mk("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", Vec::new()),
-            mk("gemini-4-carbon-min", "Non Canonical", vec![EffortLevel::Minimal]),
+            mk(
+                "claude-opus-5-5-medium",
+                "Claude Opus 5.5 (Medium)",
+                Vec::new(),
+            ),
+            mk(
+                "gemini-4-carbon-min",
+                "Non Canonical",
+                vec![EffortLevel::Minimal],
+            ),
             ext,
         ]);
 

@@ -6,12 +6,26 @@ version = 4
 name = "agy-core"
 version = "0.1.0"
 dependencies = [
+ "agy-protocol",
  "libc",
- "nucleo-matcher",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agy-ctl"
+version = "0.1.0"
+dependencies = [
+ "agy-protocol",
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "tokio",
- "unicode-width",
 ]
 
 [[package]]
@@ -19,7 +33,9 @@ name = "agy-hub"
 version = "0.1.0"
 dependencies = [
  "agy-core",
+ "agy-protocol",
  "axum",
+ "base64",
  "bytes",
  "futures-util",
  "http",
@@ -27,6 +43,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -36,11 +53,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agy-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agy-tui"
 version = "0.1.0"
 dependencies = [
- "agy-core",
  "agy-hub",
+ "agy-protocol",
  "axum",
  "base64",
  "bytes",
@@ -51,6 +76,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "nucleo-matcher",
  "ratatui",
  "serde",
  "serde_json",

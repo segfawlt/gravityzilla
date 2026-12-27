@@ -1,8 +1,8 @@
-use agy_core::folders::parse_folder_input;
-use agy_core::pi_config::{
+use agy_protocol::config_dto::{
     AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, GEMINI_WEB_MIN_TIMEOUT_MS,
 };
-use agy_core::types::{EffortLevel, PermissionMode, WorkspaceActionRequest};
+use agy_protocol::session::{EffortLevel, PermissionMode};
+use agy_protocol::wire::{WorkspaceActionRequest, parse_folder_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommandSpec {

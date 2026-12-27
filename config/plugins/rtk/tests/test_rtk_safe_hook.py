@@ -224,6 +224,43 @@ class RtkSafeHookBranchGuardTests(unittest.TestCase):
         for tmpl_name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
             self.assertEqual(self._run_hook(f"git add {tmpl_name}", self.wt).get("decision"), "allow")
 
+    def test_secret_env_and_key_staging_guards(self) -> None:
+        # git add blocks .env and key/cert extensions (including uppercase & bare dot-ext)
+        for cmd in (
+            "git add .env",
+            "git add server.key",
+            "git add certs/SERVER.PEM",
+            "git add keystore.p12",
+            "git add trust.jks",
+            "git add .key",
+        ):
+            with self.subTest(add_cmd=cmd):
+                res = self._run_hook(cmd, self.wt)
+                self.assertEqual(res.get("decision"), "deny")
+                self.assertIn("secret file", str(res.get("reason", "")).lower())
+
+        # Dry-run, negated pathspecs, and template/example files remain allowed
+        for cmd in (
+            "git add -n server.key",
+            "git add -- . ':!*.key' ':(exclude)*.pem'",
+            "git add .env.example",
+            "git add server.key.example",
+            'git commit -m "docs: do not commit server.key or .env"',
+        ):
+            with self.subTest(allow_cmd=cmd):
+                self.assertEqual(self._run_hook(cmd, self.wt).get("decision"), "allow")
+
+        # git commit blocks staged key/cert files and tracked -a modifications
+        for secret_name in ("server.key", "cert.pem", "bundle.p12", "trust.jks", ".key"):
+            with self.subTest(commit_secret=secret_name):
+                (self.wt / secret_name).write_text("DUMMY\n", encoding="utf-8")
+                self._git(self.wt, "add", "-f", secret_name)
+                res = self._run_hook('git commit -m "add secret"', self.wt)
+                self.assertEqual(res.get("decision"), "deny")
+                self.assertIn(secret_name, str(res.get("reason", "")))
+                self._git(self.wt, "restore", "--staged", secret_name)
+                (self.wt / secret_name).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

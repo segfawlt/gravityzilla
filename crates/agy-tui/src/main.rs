@@ -1,20 +1,20 @@
 use std::io;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agy_core::config::resolve_hub_paths;
-use agy_core::folders::{LaunchCwdAction, resolve_launch_cwd};
-use agy_core::dms_theme::live_theme_fingerprint;
-use agy_core::types::{
-    CreateSessionRequest, DialogReplyRequest, HubEnvelope, RenameSessionRequest,
+use agy_protocol::session::SessionId;
+use agy_protocol::wire::{
+    BtwActionRequest, CreateSessionRequest, DialogReplyRequest, HubEnvelope, HubPayload,
+    LaunchCwdAction, RenameSessionRequest,
 };
-use agy_tui::app::{ActiveOverlay, App, HubCommand};
+use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::HubClient;
-use agy_tui::render;
-use agy_tui::terminal_io::{ClipboardPaste, TerminalGuard, probe_system_clipboard, write_osc52_to};
+use agy_tui::state::AppModal;
+use agy_tui::terminal_io::{ClipboardPaste as IoClipboardPaste, TerminalGuard, probe_system_clipboard, write_osc52_to};
 use agy_tui::theme::ThemeStyles;
+use agy_tui::ui;
+use agy_tui::widgets::dms_theme::live_theme_fingerprint;
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -28,17 +28,44 @@ fn now_ms() -> u64 {
 }
 
 fn set_error(app: &mut App, err: impl std::fmt::Display) {
-    app.status_banner = Some(format!("Error: {err}"));
+    app.view.status_banner = Some(format!("Error: {err}"));
 }
 
-async fn fetch_and_apply_detail(client: &HubClient, app: &mut App, session_id: &str) {
-    app.pending_detail_session_id = Some(session_id.to_string());
-    match client.get_session_with_cursor(session_id).await {
-        Ok((det, snap_seq)) => app.apply_session_detail_at(det, snap_seq),
-        Err(err) => {
-            if app.pending_detail_session_id.as_deref() == Some(session_id) {
-                app.pending_detail_session_id = None;
+fn map_clipboard_paste(res: Result<IoClipboardPaste, String>) -> Result<ClipboardPaste, String> {
+    res.map(|p| match p {
+        IoClipboardPaste::Media(atts) => ClipboardPaste::Media(atts),
+        IoClipboardPaste::Text(t) => ClipboardPaste::Text(t),
+    })
+}
+
+async fn fetch_and_apply_detail(
+    client: &HubClient,
+    app: &mut App,
+    session_id: &SessionId,
+    sse_cursor: &Arc<Mutex<Option<(u64, u64)>>>,
+) {
+    app.replica.begin_hydration(session_id.clone());
+    match client.get_session_detail(session_id.as_str()).await {
+        Ok(det) => {
+            let follow_ups = app.apply_session_detail(det, now_ms());
+            if let Ok(mut cur) = sse_cursor.lock()
+                && app.replica.hub_epoch != 0
+            {
+                *cur = Some((app.replica.hub_epoch, app.replica.last_seq));
             }
+            for cmd in follow_ups {
+                if let HubCommand::MarkRead {
+                    session_id: rsid,
+                    up_to_seq,
+                } = cmd
+                    && let Ok(summary) = client.mark_read(rsid.as_str(), up_to_seq).await
+                {
+                    app.replica.update_summary(summary);
+                }
+            }
+        }
+        Err(err) => {
+            app.replica.cancel_hydration_if(session_id);
             set_error(app, err);
         }
     }
@@ -55,92 +82,152 @@ async fn execute_hub_command(
         HubCommand::Quit => return true,
         HubCommand::RequestBootstrap | HubCommand::ReloadConfig => {
             let is_reload = matches!(cmd, HubCommand::ReloadConfig);
-            if is_reload {
-                let cfg_path = agy_core::pi_config::resolve_pi_agy_config_path();
-                match agy_core::pi_config::try_load_pi_agy_config_from_path(&cfg_path) {
-                    Ok(disk_cfg) => {
-                        if let Err(err) = client.update_config(&disk_cfg).await {
-                            set_error(app, err);
-                            return false;
-                        }
-                    }
-                    Err(err) => {
-                        set_error(app, err);
-                        return false;
-                    }
-                }
+            if is_reload && let Err(err) = client.reload_config().await {
+                set_error(app, err);
+                return false;
+            }
+            if let Ok(cfg) = client.get_config().await {
+                app.view.ui_config = cfg;
             }
             match client.bootstrap().await {
                 Ok(boot) => {
                     if let Ok(mut cur) = sse_cursor.lock() {
                         *cur = Some((boot.hub_epoch, boot.snapshot_seq));
                     }
-                    app.apply_bootstrap(boot);
-                    if let Some(active_id) = app.active_session_id.clone() {
-                        fetch_and_apply_detail(client, app, &active_id).await;
+                    let follow_ups = app.apply_bootstrap(boot);
+                    for follow in follow_ups {
+                        if let HubCommand::LoadSessionDetail(id) = follow {
+                            fetch_and_apply_detail(client, app, &id, sse_cursor).await;
+                        }
                     }
-                    if is_reload && !app.status_banner.as_deref().is_some_and(|b| b.starts_with("Error:")) {
-                        app.status_banner = Some("Configuration reloaded.".to_string());
+                    if is_reload
+                        && !app
+                            .view
+                            .status_banner
+                            .as_deref()
+                            .is_some_and(|b| b.starts_with("Error:"))
+                    {
+                        app.view.status_banner = Some("Configuration reloaded.".to_string());
                     }
                 }
-                Err(err) => {
-                    app.pending_detail_session_id = None;
-                    set_error(app, err);
-                }
+                Err(err) => set_error(app, err),
             }
         }
         HubCommand::LoadSessionDetail(id) => {
-            fetch_and_apply_detail(client, app, &id).await;
+            fetch_and_apply_detail(client, app, &id, sse_cursor).await;
         }
-        HubCommand::ActivateSession(id) => {
-            if let Err(err) = client.activate_session(&id).await {
-                set_error(app, err);
-            }
-        }
+        HubCommand::LoadSessionMargin(id) => match client.get_session_margin(id.as_str()).await {
+            Ok(margin) => app.replica.update_margin(&id, margin),
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::MarkRead {
+            session_id,
+            up_to_seq,
+        } => match client.mark_read(session_id.as_str(), up_to_seq).await {
+            Ok(summary) => app.replica.update_summary(summary),
+            Err(err) => set_error(app, err),
+        },
         HubCommand::CreateSession(req) => match client.create_session(&req).await {
-            Ok(summary) => match client.activate_session(&summary.id).await {
-                Ok(_) => fetch_and_apply_detail(client, app, &summary.id).await,
-                Err(err) => {
-                    app.restore_pending_folder_draft_on_error();
-                    set_error(app, err);
-                }
-            },
+            Ok(summary) => {
+                let sid = summary.id.clone();
+                app.replica.update_summary(summary);
+                let _ = app.select_viewed_session(&sid, now_ms());
+                fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
+            }
             Err(err) => {
                 app.restore_pending_folder_draft_on_error();
                 set_error(app, err);
             }
         },
         HubCommand::ArchiveSession(id) => {
-            if let Err(err) = client.archive_session(&id).await {
+            if let Err(err) = client.archive_session(id.as_str()).await {
                 set_error(app, err);
             }
         }
-        HubCommand::DeleteSession(id) => {
-            if let Err(err) = client.delete_session(&id).await {
-                set_error(app, err);
+        HubCommand::UnarchiveSession(id) => match client.unarchive_session(id.as_str()).await {
+            Ok(summary) => {
+                app.replica.update_summary(summary);
+                app.sync_frozen_slots(now_ms());
+            }
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev,
+            only_if_empty,
+        } => {
+            if let Err(err) = client
+                .delete_session_cas_sync(session_id.as_str(), expected_rev, only_if_empty)
+                .await
+            {
+                if let Some(latest) = err.latest {
+                    app.replica.update_summary(*latest);
+                    app.sync_frozen_slots(now_ms());
+                }
+                set_error(app, err.message);
             }
         }
         HubCommand::RenameSession { session_id, title } => {
             if let Err(err) = client
-                .rename_session(&session_id, &RenameSessionRequest { title })
+                .rename_session(session_id.as_str(), &RenameSessionRequest { title })
                 .await
             {
                 set_error(app, err);
             }
         }
         HubCommand::SendPrompt { session_id, req } => {
-            if let Err(err) = client.send_prompt(&session_id, &req).await {
+            if let Err(err) = client.send_prompt(session_id.as_str(), &req).await {
+                app.restore_failed_prompt(&session_id, req.text, req.attachments);
                 set_error(app, err);
             }
         }
         HubCommand::CancelTurn(id) => {
-            if let Err(err) = client.cancel_turn(&id).await {
+            if let Err(err) = client.cancel_turn(id.as_str()).await {
                 set_error(app, err);
             }
         }
-        HubCommand::UpdateModel { session_id, req } => {
-            if let Err(err) = client.update_model_strict(&session_id, &req).await {
-                set_error(app, err);
+        HubCommand::PatchModel { session_id, req } => {
+            match client.patch_model_cas(session_id.as_str(), &req).await {
+                Ok(summary) => app.replica.update_summary(summary),
+                Err(err) => {
+                    if let Some(latest) = err.latest {
+                        app.replica.update_summary(*latest);
+                        app.sync_frozen_slots(now_ms());
+                    }
+                    set_error(app, err.message);
+                }
+            }
+        }
+        HubCommand::PatchTriage { session_id, req } => {
+            match client.patch_triage_cas(session_id.as_str(), &req).await {
+                Ok(summary) => {
+                    app.clear_triage_editor_focus(&session_id);
+                    app.replica.update_summary(summary);
+                    app.sync_frozen_slots(now_ms());
+                }
+                Err(err) => {
+                    app.on_patch_triage_error(
+                        &session_id,
+                        &req,
+                        err.latest.map(|b| *b),
+                        err.message,
+                        now_ms(),
+                    );
+                }
+            }
+        }
+        HubCommand::PinModel(model_id) => match client.pin_model(&model_id).await {
+            Ok(pins) => app.replica.pinned_model_ids = pins,
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::UnpinModel(model_id) => match client.unpin_model(&model_id).await {
+            Ok(pins) => app.replica.pinned_model_ids = pins,
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::FetchFolders { query, cwd } => {
+            match client.get_folders(query.as_deref(), cwd.as_deref()).await {
+                Ok(candidates) => app.apply_folders_result(candidates),
+                Err(err) => set_error(app, err),
             }
         }
         HubCommand::ReplyDialog { request_id, choice } => {
@@ -156,9 +243,19 @@ async fn execute_hub_command(
             }
         }
         HubCommand::ReplyElicitation { request_id, req } => {
-            match client.reply_elicitation(&request_id, &req).await {
-                Ok(status) if !status.is_success() => {
-                    set_error(app, format!("Elicitation reply failed ({status})"));
+            match client.reply_elicitation_detail(&request_id, &req).await {
+                Ok((status, detail)) if !status.is_success() => {
+                    if matches!(
+                        status.as_u16(),
+                        404 | 409 | 410
+                    ) {
+                        app.dismiss_stale_elicitation(&request_id);
+                    }
+                    let msg = match detail {
+                        Some(d) => format!("Elicitation reply failed ({status}): {d}"),
+                        None => format!("Elicitation reply failed ({status})"),
+                    };
+                    set_error(app, msg);
                 }
                 Err(err) => set_error(app, err),
                 Ok(_) => {}
@@ -173,21 +270,35 @@ async fn execute_hub_command(
                 Ok(_) => {}
             }
         }
-        HubCommand::UpdateConfig(cfg) => match client.update_config(&cfg).await {
-            Ok(saved) => app.config = saved,
+        HubCommand::PostConfig(cfg) => match client.post_config(&cfg).await {
+            Ok(saved) => app.view.ui_config = saved,
             Err(err) => set_error(app, err),
         },
         HubCommand::BtwAction { session_id, req } => {
-            if let Err(err) = client.btw_action(&session_id, &req).await {
-                set_error(app, err);
+            if let Err((status, err)) = client.btw_action_with_status(session_id.as_str(), &req).await
+            {
+                if status.is_some_and(|s| s.as_u16() == 404)
+                    && matches!(
+                        req,
+                        BtwActionRequest::SelectTab { .. } | BtwActionRequest::PromoteTab { .. }
+                    )
+                {
+                    app.view.status_banner =
+                        Some("BTW tab no longer exists; refreshing session.".to_string());
+                    if app.view.viewed_session_id.as_ref() == Some(&session_id) {
+                        fetch_and_apply_detail(client, app, &session_id, sse_cursor).await;
+                    }
+                } else {
+                    set_error(app, err);
+                }
             }
         }
         HubCommand::OpenWebChat(req) => match client.open_web_chat(&req).await {
             Ok(summary) => {
-                if let Err(err) = client.activate_session(&summary.id).await {
-                    set_error(app, err);
-                }
-                fetch_and_apply_detail(client, app, &summary.id).await;
+                let sid = summary.id.clone();
+                app.replica.update_summary(summary);
+                let _ = app.select_viewed_session(&sid, now_ms());
+                fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
             }
             Err(err) => set_error(app, err),
         },
@@ -198,17 +309,18 @@ async fn execute_hub_command(
         }
         HubCommand::AgyCommand(req) => match client.agy_command(&req).await {
             Ok(resp) => {
-                app.status_banner = Some(resp.message);
+                app.view.status_banner = Some(resp.message);
                 if !resp.saved_sessions.is_empty() {
-                    app.saved_acp_sessions = resp.saved_sessions;
-                    app.saved_sessions_cursor_idx = 0;
-                    app.overlay = ActiveOverlay::SavedAcpSessions;
+                    app.modal = AppModal::SavedAcpSessions {
+                        entries: resp.saved_sessions,
+                        cursor_idx: 0,
+                    };
                 }
                 if let Some(s) = resp.loaded_session {
-                    if let Err(err) = client.activate_session(&s.id).await {
-                        set_error(app, err);
-                    }
-                    fetch_and_apply_detail(client, app, &s.id).await;
+                    let sid = s.id.clone();
+                    app.replica.update_summary(s);
+                    let _ = app.select_viewed_session(&sid, now_ms());
+                    fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
                 }
             }
             Err(err) => set_error(app, err),
@@ -218,7 +330,7 @@ async fn execute_hub_command(
             if let Err(err) = write_osc52_to(&mut stdout, &text) {
                 set_error(app, err);
             } else {
-                app.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
+                app.view.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
             }
         }
         HubCommand::ReadClipboard {
@@ -228,7 +340,7 @@ async fn execute_hub_command(
         } => {
             let tx = clip_tx.clone();
             tokio::task::spawn_blocking(move || {
-                let res = probe_system_clipboard(cwd.as_deref());
+                let res = map_clipboard_paste(probe_system_clipboard(cwd.as_deref()));
                 let _ = tx.send((into_btw, media_only, res));
             });
         }
@@ -238,8 +350,7 @@ async fn execute_hub_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = resolve_hub_paths();
-    let client = HubClient::from_paths(&paths).map_err(io::Error::other)?;
+    let client = HubClient::resolve_default().map_err(io::Error::other)?;
     client.ensure_hub_running().await.map_err(io::Error::other)?;
 
     let cwd = std::env::current_dir()
@@ -249,31 +360,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home_dir = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    let mut app = App::with_home_dir(cwd.clone(), home_dir.clone());
+    let mut app = App::with_home_dir(cwd.clone(), home_dir);
+
+    if let Ok(cfg) = client.get_config().await {
+        app.view.ui_config = cfg;
+    }
 
     let boot = client.bootstrap().await.map_err(io::Error::other)?;
     let sse_cursor: Arc<Mutex<Option<(u64, u64)>>> =
         Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
-    app.apply_bootstrap(boot);
+    let _ = app.apply_bootstrap(boot);
 
-    match resolve_launch_cwd(
-        &cwd,
-        home_dir.as_deref(),
-        app.active_session_id.as_deref(),
-        &app.sessions,
-    ) {
-        LaunchCwdAction::KeepBootstrap => {}
-        LaunchCwdAction::ActivateExisting(id) => {
-            if let Err(err) = client.activate_session(&id).await {
-                set_error(&mut app, err);
-            } else {
-                app.switch_session_draft(Some(&id));
-            }
+    match client.resolve_launch_cwd(&cwd).await {
+        Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
+        Ok(LaunchCwdAction::ActivateExisting(id)) => {
+            let sid = SessionId::from(id.as_str());
+            let _ = app.select_viewed_session(&sid, now_ms());
         }
-        LaunchCwdAction::CreateIn {
+        Ok(LaunchCwdAction::CreateIn {
             cwd: target_cwd,
             archive_idle_home_id,
-        } => {
+        }) => {
             match client
                 .create_session(&CreateSessionRequest {
                     cwd: target_cwd,
@@ -281,18 +388,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     auto_worktree_slug: None,
                     parent_id: None,
                     model_id: None,
+                    organizer_triage: false,
                 })
                 .await
             {
                 Ok(created) => {
-                    if let Err(err) = client.activate_session(&created.id).await {
-                        set_error(&mut app, err);
-                    }
-                    if !app.sessions.iter().any(|s| s.id == created.id) {
-                        app.sessions.push(created.clone());
-                        app.sessions.sort_by_key(|s| s.slot_number);
-                    }
-                    app.active_session_id = Some(created.id);
+                    let cid = created.id.clone();
+                    app.replica.update_summary(created);
+                    let _ = app.select_viewed_session(&cid, now_ms());
                     if let Some(idle_id) = archive_idle_home_id {
                         let _ = client.archive_session(&idle_id).await;
                     }
@@ -302,46 +405,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(active_id) = app.active_session_id.clone() {
-        fetch_and_apply_detail(&client, &mut app, &active_id).await;
+    if let Some(viewed_id) = app.view.viewed_session_id.clone() {
+        fetch_and_apply_detail(&client, &mut app, &viewed_id, &sse_cursor).await;
     }
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<HubEnvelope>();
+    let (sse_status_tx, mut sse_status_rx) = mpsc::unbounded_channel::<Option<String>>();
     let sse_client = client.clone();
     let sse_cursor_task = sse_cursor.clone();
     tokio::spawn(async move {
         const MAX_SPAWN_FAILURES: u32 = 5;
+        const STABLE_STREAM_RESET: Duration = Duration::from_secs(5);
+        const MAX_BACKOFF_MS: u64 = 2_000;
         let mut backoff_ms: u64 = 250;
         let mut spawn_failures: u32 = 0;
         loop {
             let since = sse_cursor_task.lock().ok().and_then(|g| *g);
+            let started = Instant::now();
             let stream_res = sse_client.stream_events(since, sse_tx.clone()).await;
             if sse_tx.is_closed() {
                 break;
             }
-            if stream_res.is_ok() {
+            if started.elapsed() >= STABLE_STREAM_RESET {
                 backoff_ms = 250;
                 spawn_failures = 0;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
             }
+            let err_msg = match stream_res {
+                Ok(()) => "SSE stream disconnected; reconnecting...".to_string(),
+                Err(e) => format!("SSE disconnected ({e}); reconnecting..."),
+            };
+            let _ = sse_status_tx.send(Some(err_msg));
+
             if spawn_failures < MAX_SPAWN_FAILURES {
-                if sse_client.ensure_hub_running().await.is_ok() {
-                    backoff_ms = 250;
-                    spawn_failures = 0;
-                } else {
+                if sse_client.ensure_hub_running().await.is_err() {
                     spawn_failures = spawn_failures.saturating_add(1);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
                 }
             } else {
-                if sse_client.bootstrap().await.is_ok() {
-                    backoff_ms = 250;
-                    spawn_failures = 0;
-                } else {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+                let _ = sse_client.bootstrap().await;
             }
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
         }
     });
 
@@ -360,27 +463,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mpsc::unbounded_channel::<(bool, bool, Result<ClipboardPaste, String>)>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
+    let mut theme = ThemeStyles::load_live();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut theme_tick = tokio::time::interval(Duration::from_secs(2));
     let mut last_theme_fp = live_theme_fingerprint();
+    let _guard_ref = &guard;
 
     loop {
-        terminal.draw(|f| render::render(f, &app, now_ms()))?;
+        let mut frame_out = None;
+        terminal.draw(|f| {
+            frame_out = Some(ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &theme,
+                now_ms(),
+            ));
+        })?;
+        if let Some(out) = frame_out {
+            app.apply_frame_output(out);
+        }
 
         tokio::select! {
             _ = tick.tick() => {
-                if app.overlay == agy_tui::app::ActiveOverlay::SessionSwitcher
-                    && !app.switcher.is_frozen(now_ms())
-                    && app.switcher.has_pending_updates()
-                {
-                    app.switcher.flush_pending(now_ms());
-                }
+                app.flush_expired_freezes(now_ms());
             }
             _ = theme_tick.tick() => {
                 let next_fp = live_theme_fingerprint();
                 if next_fp != last_theme_fp {
                     last_theme_fp = next_fp;
-                    app.theme = ThemeStyles::load_live();
+                    theme = ThemeStyles::load_live();
                 }
             }
             Some((into_btw, media_only, res)) = clip_rx.recv() => {
@@ -415,29 +528,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
             }
+            Some(status_opt) = sse_status_rx.recv() => {
+                match status_opt {
+                    Some(msg) => app.view.status_banner = Some(msg),
+                    None if app
+                        .view
+                        .status_banner
+                        .as_deref()
+                        .is_some_and(|b| b.starts_with("SSE ")) =>
+                    {
+                        app.view.status_banner = None;
+                    }
+                    None => {}
+                }
+            }
             Some(first_env) = sse_rx.recv() => {
+                if app
+                    .view
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("SSE disconnected"))
+                {
+                    app.view.status_banner = None;
+                }
                 let now = now_ms();
                 let mut batch_cmds = Vec::new();
                 let mut cur_env = Some(first_env);
                 let mut drained = 0usize;
                 while let Some(env) = cur_env.take() {
-                    let is_snap_req = matches!(
-                        env.payload,
-                        agy_core::types::HubPayload::SnapshotRequired { .. }
-                    );
+                    let is_snap_req = matches!(env.payload, HubPayload::SnapshotRequired { .. });
                     let env_ep = env.hub_epoch;
                     let env_seq = env.seq;
-                    let epoch_mismatch = app.hub_epoch != 0 && env_ep != app.hub_epoch;
+                    let epoch_mismatch = app.replica.hub_epoch != 0 && env_ep != app.replica.hub_epoch;
                     batch_cmds.extend(app.apply_envelope(env, now));
                     if is_snap_req || epoch_mismatch {
                         break;
                     }
-                    if app.hub_epoch != 0
-                        && env_ep == app.hub_epoch
-                        && env_seq == app.last_seq
+                    if app.replica.hub_epoch != 0
+                        && env_ep == app.replica.hub_epoch
+                        && env_seq == app.replica.last_seq
                         && let Ok(mut cur) = sse_cursor.lock()
                     {
-                        *cur = Some((app.hub_epoch, app.last_seq));
+                        *cur = Some((app.replica.hub_epoch, app.replica.last_seq));
                     }
                     drained += 1;
                     if drained >= 512 {
@@ -445,13 +577,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     cur_env = sse_rx.try_recv().ok();
                 }
-                for cmd in agy_tui::app::coalesce_batch_commands(batch_cmds) {
+                for cmd in coalesce_batch_commands(batch_cmds) {
                     if let HubCommand::LoadSessionDetail(ref id) = cmd
-                        && app.active_session_id.as_deref() != Some(id.as_str())
+                        && app.view.viewed_session_id.as_ref() != Some(id)
                     {
-                        if app.pending_detail_session_id.as_deref() == Some(id.as_str()) {
-                            app.pending_detail_session_id = None;
-                        }
+                        app.replica.cancel_hydration_if(id);
                         continue;
                     }
                     if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx).await {

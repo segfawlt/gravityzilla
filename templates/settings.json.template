@@ -4,6 +4,33 @@
   "permissions": {
     "allow": [
       "command(ls)"
+    ],
+    "deny": [
+      "read_file({{HOME}}/.ssh)",
+      "read_file({{HOME}}/.gnupg)",
+      "read_file({{HOME}}/.aws)",
+      "read_file({{HOME}}/.azure)",
+      "read_file({{HOME}}/.kube)",
+      "read_file({{HOME}}/.docker)",
+      "read_file({{HOME}}/.config/gcloud)",
+      "read_file({{HOME}}/.git-credentials)",
+      "read_file({{HOME}}/.local/state/agy)",
+      "command(env)",
+      "command(env *)",
+      "command(printenv)",
+      "command(printenv *)",
+      "command(sudo env)",
+      "command(sudo env *)",
+      "command(sudo printenv)",
+      "command(sudo printenv *)",
+      "command(regex:(?:^|[;&|(]\\s*)set\\s*$)",
+      "command(regex:(?:^|[;&|(]\\s*)export\\s+-p(?:\\s|$))",
+      "command(regex:(?:^|[;&|(]\\s*)declare\\s+-[a-zA-Z]*x(?:\\s|$))",
+      "command(regex:/proc/(?:self|[0-9]+)/environ)",
+      "command(regex:(?:cat|less|more|head|tail|strings|xxd|od|base64|grep|rg|awk|sed)\\s+[^;&|]*(?:\\.env(?:\\.|\\b)|\\.pem\\b|\\.key\\b|\\.p12\\b|\\.jks\\b))",
+      "command(regex:(?:cat|less|more|head|tail|strings|xxd|od|base64|grep|rg|awk|sed)\\s+[^;&|]*credentials)",
+      "command(regex:(?:cat|less|more|head|tail|strings|xxd|od|base64|grep|rg|awk|sed|ls|find|tree|du|tar|cp|mv|scp|rsync)\\s+[^;&|]*(?:~/|{{HOME}}/)(?:\\.ssh|\\.gnupg|\\.aws|\\.azure|\\.kube|\\.docker|\\.config/gcloud|\\.git-credentials|\\.local/state/agy))",
+      "command(regex:rm\\s+[^;&|]*(?:credentials|\\.env(?:\\.|\\b)|\\.pem\\b|\\.key\\b|\\.p12\\b|\\.jks\\b|\\.ssh|\\.gnupg|\\.aws|\\.azure|\\.kube|\\.docker|\\.config/gcloud|\\.git-credentials|\\.local/state/agy))"
     ]
   },
   "trustedWorkspaces": [],

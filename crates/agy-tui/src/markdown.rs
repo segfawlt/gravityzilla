@@ -1,4 +1,4 @@
-use agy_core::types::ToolCallView;
+use agy_protocol::session::ToolCallView;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -748,7 +748,7 @@ pub fn wrap_words_by_width(s: &str, max_w: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agy_core::dms_theme::default_ghostty_fallback_palette;
+    use crate::widgets::dms_theme::default_ghostty_fallback_palette;
     use ratatui::style::Color;
 
     fn test_theme(no_bg: bool) -> ThemeStyles {

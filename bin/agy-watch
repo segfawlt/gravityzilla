@@ -1032,7 +1032,7 @@ def check_git_safety_guard(cmd: str, cwd: str, state: dict[str, Any]) -> str:
         sub = tokens[i]
         rest = tokens[i + 1 :]
 
-        # Rule 1: Block committing staged secret .env* files
+        # Rule 1: Block committing staged secret .env* or key/cert files
         if sub == "commit" and not any(a in {"-h", "--help"} for a in rest):
             ok_staged, staged_out = _run_git_readonly(git_dir, "diff", "--cached", "--name-only")
             candidates: list[str] = staged_out.splitlines() if ok_staged else []
@@ -1040,20 +1040,22 @@ def check_git_safety_guard(cmd: str, cwd: str, state: dict[str, Any]) -> str:
                 ok_mod, mod_out = _run_git_readonly(git_dir, "diff", "--name-only")
                 if ok_mod:
                     candidates.extend(mod_out.splitlines())
-            bad_envs: list[str] = []
+            bad_secrets: list[str] = []
             for rel_path in candidates:
                 p_str = rel_path.strip()
                 if not p_str:
                     continue
                 bname = Path(p_str).name
-                if ENV_SECRET_FILE_RE.match(bname) and not ENV_TEMPLATE_FILE_RE.match(bname):
-                    if p_str not in bad_envs:
-                        bad_envs.append(p_str)
-            if bad_envs:
-                listed = ", ".join(bad_envs[:5])
-                restore_args = " ".join(shlex.quote(p) for p in bad_envs[:5])
+                low_bname = bname.lower()
+                is_env_secret = ENV_SECRET_FILE_RE.match(bname) and not ENV_TEMPLATE_FILE_RE.match(bname)
+                is_key_secret = low_bname in SECRET_EXTS or Path(low_bname).suffix in SECRET_EXTS
+                if (is_env_secret or is_key_secret) and p_str not in bad_secrets:
+                    bad_secrets.append(p_str)
+            if bad_secrets:
+                listed = ", ".join(bad_secrets[:5])
+                restore_args = " ".join(shlex.quote(p) for p in bad_secrets[:5])
                 return (
-                    f"[Watchdog Git Guard] Blocked `git commit`: secret environment file staged ({listed}). "
+                    f"[Watchdog Git Guard] Blocked `git commit`: secret file staged ({listed}). "
                     f"Unstage it with `git restore --staged {restore_args}` before committing."
                 )
 
@@ -2500,6 +2502,7 @@ def _protected_home_paths() -> tuple[Path, ...]:
         home / ".docker",
         home / ".config" / "gcloud",
         home / ".git-credentials",
+        home / ".local" / "state" / "agy",
     )
 
 

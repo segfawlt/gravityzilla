@@ -33,6 +33,7 @@ SAFE_ENV_EXACT = {
     ".env.template",
 }
 SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
+SECRET_EXTS = frozenset({".pem", ".key", ".p12", ".jks"})
 
 GIT_GLOBAL_VAL_FLAGS = {
     "-C",
@@ -95,6 +96,16 @@ def is_secret_env_path(rel_or_abs: str) -> bool:
     if low in SAFE_ENV_EXACT or low.endswith(SAFE_ENV_SUFFIXES):
         return False
     return low in {".env", ".envrc"} or low.startswith((".env.", ".env-", ".env_"))
+
+
+def is_secret_staged_path(rel_or_abs: str) -> bool:
+    raw = rel_or_abs.strip()
+    if not raw or raw.startswith((":!", ":(exclude")):
+        return False
+    if is_secret_env_path(raw):
+        return True
+    low = Path(raw).name.lower()
+    return low in SECRET_EXTS or Path(low).suffix in SECRET_EXTS
 
 
 def strip_and_collect_heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -666,16 +677,16 @@ def preview_force_push(git_cwd: Path, args: list[str]) -> tuple[str, bool]:
 def check_git_command(
     git_cwd: Path, sub: str, args: list[str], initial_cwd: Path | None = None
 ) -> tuple[str, str] | None:
-    # 1. Hard-block staging or committing real .env files
+    # 1. Hard-block staging or committing real .env or key/cert secret files
     if sub == "add":
         if not any(a in {"-n", "--dry-run"} for a in args):
             dd = args.index("--") if "--" in args else -1
             cands = args[dd + 1 :] if dd != -1 else [a for a in args if not a.startswith("-")]
-            bad_env = [p for p in cands if is_secret_env_path(p)]
-            if bad_env:
+            bad_secrets = [p for p in cands if is_secret_staged_path(p)]
+            if bad_secrets:
                 return (
                     "deny",
-                    f"Blocked git add on secret env file(s): {', '.join(bad_env)}. Keep real .env files unstaged.",
+                    f"Blocked git add on secret file(s): {', '.join(bad_secrets)}. Keep real .env and key/cert files unstaged.",
                 )
         return None
 
@@ -691,11 +702,11 @@ def check_git_command(
         if has_all:
             wt_out = run_git_out(git_cwd, "diff", "--name-only", "--diff-filter=ACMR") or ""
             staged.extend(ln.strip() for ln in wt_out.splitlines() if ln.strip())
-        bad_env = sorted({p for p in staged if is_secret_env_path(p)})
-        if bad_env:
+        bad_secrets = sorted({p for p in staged if is_secret_staged_path(p)})
+        if bad_secrets:
             return (
                 "deny",
-                f"Blocked git commit: secret file staged ({', '.join(bad_env)}). Unstage first via `git restore --staged {' '.join(bad_env)}`.",
+                f"Blocked git commit: secret file staged ({', '.join(bad_secrets)}). Unstage first via `git restore --staged {' '.join(bad_secrets)}`.",
             )
 
         # Prompt on direct main/master commit ONLY when active secondary worktrees exist (and not finishing a merge)

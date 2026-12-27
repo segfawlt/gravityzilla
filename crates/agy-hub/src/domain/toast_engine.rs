@@ -1,12 +1,15 @@
-use crate::types::{
+pub use agy_protocol::session::MAX_VISIBLE_TOASTS;
+use agy_protocol::session::{
     CasOutcome, DialogRequest, ElicitFieldKind, ElicitationReplyAction, ElicitationReplyRequest,
     ElicitationRequest, ToastAction, ToastEvent, ToastRecord, ToastSeverity,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_INBOX_ITEMS: usize = 200;
-pub const MAX_VISIBLE_TOASTS: usize = 3;
+pub const MAX_RESOLVED_DEDUPE_KEYS: usize = 512;
+pub const MAX_RESOLVED_CAS_ENTRIES: usize = 256;
+pub const RESOLVED_CAS_TTL_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastSideEffect {
@@ -27,6 +30,7 @@ pub enum ToastSideEffect {
 struct DialogEntry {
     request: DialogRequest,
     resolved: bool,
+    resolved_at_ms: Option<u64>,
     choice: Option<String>,
 }
 
@@ -36,12 +40,14 @@ struct UndoEntry {
     session_id: String,
     expires_at_ms: u64,
     used: bool,
+    resolved_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 struct ElicitationEntry {
     request: ElicitationRequest,
     resolved: bool,
+    resolved_at_ms: Option<u64>,
 }
 
 fn matches_simple_pattern(input: &str, pattern: &str) -> bool {
@@ -71,11 +77,95 @@ pub struct ToastEngine {
     undos: HashMap<String, UndoEntry>,
     elicitations: HashMap<String, ElicitationEntry>,
     resolved_dedupe_keys: HashSet<String>,
+    resolved_dedupe_order: VecDeque<String>,
 }
 
 impl ToastEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn insert_resolved_dedupe(&mut self, key: String) {
+        if self.resolved_dedupe_keys.contains(&key) {
+            return;
+        }
+        while self.resolved_dedupe_keys.len() >= MAX_RESOLVED_DEDUPE_KEYS {
+            if let Some(old) = self.resolved_dedupe_order.pop_front() {
+                self.resolved_dedupe_keys.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.resolved_dedupe_order.push_back(key.clone());
+        self.resolved_dedupe_keys.insert(key);
+    }
+
+    fn remove_resolved_dedupe(&mut self, key: &str) {
+        if self.resolved_dedupe_keys.remove(key) {
+            self.resolved_dedupe_order.retain(|k| k != key);
+        }
+    }
+
+    pub fn prune(&mut self, now_ms: u64) {
+        self.dialogs.retain(|_, d| {
+            !d.resolved
+                || d.resolved_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= RESOLVED_CAS_TTL_MS)
+        });
+        let mut resolved_dialogs: Vec<(u64, String)> = self
+            .dialogs
+            .iter()
+            .filter(|(_, d)| d.resolved)
+            .map(|(k, d)| (d.resolved_at_ms.unwrap_or(0), k.clone()))
+            .collect();
+        if resolved_dialogs.len() > MAX_RESOLVED_CAS_ENTRIES {
+            resolved_dialogs.sort_by_key(|(at, _)| *at);
+            let drop_n = resolved_dialogs.len() - MAX_RESOLVED_CAS_ENTRIES;
+            for (_, k) in resolved_dialogs.into_iter().take(drop_n) {
+                self.dialogs.remove(&k);
+            }
+        }
+
+        self.elicitations.retain(|_, e| {
+            !e.resolved
+                || e.resolved_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= RESOLVED_CAS_TTL_MS)
+        });
+        let mut resolved_elicits: Vec<(u64, String)> = self
+            .elicitations
+            .iter()
+            .filter(|(_, e)| e.resolved)
+            .map(|(k, e)| (e.resolved_at_ms.unwrap_or(0), k.clone()))
+            .collect();
+        if resolved_elicits.len() > MAX_RESOLVED_CAS_ENTRIES {
+            resolved_elicits.sort_by_key(|(at, _)| *at);
+            let drop_n = resolved_elicits.len() - MAX_RESOLVED_CAS_ENTRIES;
+            for (_, k) in resolved_elicits.into_iter().take(drop_n) {
+                self.elicitations.remove(&k);
+            }
+        }
+
+        self.undos.retain(|_, u| {
+            let expired = now_ms > u.expires_at_ms;
+            if !u.used && !expired {
+                return true;
+            }
+            let stamp = u.resolved_at_ms.unwrap_or(u.expires_at_ms);
+            now_ms.saturating_sub(stamp) <= RESOLVED_CAS_TTL_MS
+        });
+        let mut stale_undos: Vec<(u64, String)> = self
+            .undos
+            .iter()
+            .filter(|(_, u)| u.used || now_ms > u.expires_at_ms)
+            .map(|(k, u)| (u.resolved_at_ms.unwrap_or(u.expires_at_ms), k.clone()))
+            .collect();
+        if stale_undos.len() > MAX_RESOLVED_CAS_ENTRIES {
+            stale_undos.sort_by_key(|(at, _)| *at);
+            let drop_n = stale_undos.len() - MAX_RESOLVED_CAS_ENTRIES;
+            for (_, k) in stale_undos.into_iter().take(drop_n) {
+                self.undos.remove(&k);
+            }
+        }
     }
 
     fn push_inbox(&mut self, rec: ToastRecord) {
@@ -93,23 +183,26 @@ impl ToastEngine {
             r.resolved = true;
             r.updated_at_ms = now_ms;
             if let Some(ref dk) = r.dedupe_key {
-                self.resolved_dedupe_keys.insert(dk.clone());
+                self.insert_resolved_dedupe(dk.clone());
             }
             self.push_inbox(r);
         }
         if let Some(r) = self.inbox.iter_mut().find(|r| r.id == toast_id) {
             r.resolved = true;
             r.updated_at_ms = now_ms;
-            if let Some(ref dk) = r.dedupe_key {
-                self.resolved_dedupe_keys.insert(dk.clone());
+            let dk_opt = r.dedupe_key.clone();
+            if let Some(dk) = dk_opt {
+                self.insert_resolved_dedupe(dk);
             }
         }
+        self.prune(now_ms);
     }
 
     pub fn restore_persisted_inbox(&mut self, mut records: Vec<ToastRecord>) {
         records.truncate(MAX_INBOX_ITEMS);
         self.active.clear();
         self.resolved_dedupe_keys.clear();
+        self.resolved_dedupe_order.clear();
         for rec in &mut records {
             let ephemeral = rec
                 .actions
@@ -123,7 +216,7 @@ impl ToastEngine {
             }
             if rec.resolved {
                 if let Some(ref dk) = rec.dedupe_key {
-                    self.resolved_dedupe_keys.insert(dk.clone());
+                    self.insert_resolved_dedupe(dk.clone());
                 }
             } else {
                 self.active.push(rec.clone());
@@ -141,6 +234,7 @@ impl ToastEngine {
         for (req_id, entry) in &mut self.dialogs {
             if !entry.resolved && entry.request.session_id == session_id {
                 entry.resolved = true;
+                entry.resolved_at_ms = Some(now_ms);
                 entry.choice = Some("cancelled".to_string());
                 to_abort.push((req_id.clone(), entry.request.toast_id.clone()));
             }
@@ -156,6 +250,7 @@ impl ToastEngine {
                 },
             ));
         }
+        self.prune(now_ms);
         out
     }
 
@@ -168,6 +263,7 @@ impl ToastEngine {
         for (req_id, entry) in &mut self.elicitations {
             if !entry.resolved && entry.request.session_id == session_id {
                 entry.resolved = true;
+                entry.resolved_at_ms = Some(now_ms);
                 to_abort.push((req_id.clone(), entry.request.toast_id.clone()));
             }
         }
@@ -182,6 +278,7 @@ impl ToastEngine {
                 },
             ));
         }
+        self.prune(now_ms);
         out
     }
 
@@ -253,12 +350,14 @@ impl ToastEngine {
             })
             .collect();
         let dedupe = format!("dialog:{}", dialog.request_id);
-        self.resolved_dedupe_keys.remove(&dedupe);
+        self.prune(now_ms);
+        self.remove_resolved_dedupe(&dedupe);
         self.dialogs.insert(
             dialog.request_id.clone(),
             DialogEntry {
                 request: dialog.clone(),
                 resolved: false,
+                resolved_at_ms: None,
                 choice: None,
             },
         );
@@ -285,7 +384,8 @@ impl ToastEngine {
         now_ms: u64,
     ) -> ToastEvent {
         let dedupe = format!("elicit:{}", elicitation.request_id);
-        self.resolved_dedupe_keys.remove(&dedupe);
+        self.prune(now_ms);
+        self.remove_resolved_dedupe(&dedupe);
         let actions = vec![
             ToastAction {
                 id: "elicit_accept".into(),
@@ -307,6 +407,7 @@ impl ToastEngine {
             ElicitationEntry {
                 request: elicitation.clone(),
                 resolved: false,
+                resolved_at_ms: None,
             },
         );
         self.upsert(ToastRecord {
@@ -421,6 +522,7 @@ impl ToastEngine {
             return (CasOutcome::Conflict, None);
         }
         entry.resolved = true;
+        entry.resolved_at_ms = Some(now_ms);
         let tid = entry.request.toast_id.clone();
         self.mark_resolved(&tid, now_ms);
         let label = match reply.action {
@@ -447,7 +549,8 @@ impl ToastEngine {
     ) -> ToastEvent {
         let (toast_id, exp) = (format!("undo:{undo_token}"), now_ms.saturating_add(ttl_ms));
         let dedupe = format!("undo:{undo_token}");
-        self.resolved_dedupe_keys.remove(&dedupe);
+        self.prune(now_ms);
+        self.remove_resolved_dedupe(&dedupe);
         self.undos.insert(
             undo_token.into(),
             UndoEntry {
@@ -455,6 +558,7 @@ impl ToastEngine {
                 session_id: session_id.into(),
                 expires_at_ms: exp,
                 used: false,
+                resolved_at_ms: None,
             },
         );
         self.upsert(ToastRecord {
@@ -502,6 +606,7 @@ impl ToastEngine {
             return (CasOutcome::Conflict, None);
         }
         e.resolved = true;
+        e.resolved_at_ms = Some(now_ms);
         e.choice = Some(choice.into());
         let tid = e.request.toast_id.clone();
         self.mark_resolved(&tid, now_ms);
@@ -528,6 +633,7 @@ impl ToastEngine {
             return (CasOutcome::Conflict, None, None);
         }
         if now_ms > e.expires_at_ms {
+            e.resolved_at_ms.get_or_insert(now_ms);
             let tid = e.toast_id.clone();
             self.mark_resolved(&tid, now_ms);
             return (
@@ -540,6 +646,7 @@ impl ToastEngine {
             );
         }
         e.used = true;
+        e.resolved_at_ms = Some(now_ms);
         let (tid, sid) = (e.toast_id.clone(), e.session_id.clone());
         self.mark_resolved(&tid, now_ms);
         (
@@ -598,7 +705,10 @@ impl ToastEngine {
             return (
                 out,
                 ev,
-                Some(ToastSideEffect::ElicitationReply { request_id: req_id, action }),
+                Some(ToastSideEffect::ElicitationReply {
+                    request_id: req_id,
+                    action,
+                }),
             );
         }
         let act = rec
@@ -697,12 +807,22 @@ impl ToastEngine {
             .filter(|u| !u.used && now_ms <= u.expires_at_ms)
             .count()
     }
+
+    pub fn has_pending_prompt(&self, session_id: &str) -> bool {
+        self.dialogs
+            .values()
+            .any(|d| !d.resolved && d.request.session_id == session_id)
+            || self
+                .elicitations
+                .values()
+                .any(|e| !e.resolved && e.request.session_id == session_id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ElicitField;
+    use agy_protocol::session::ElicitField;
     use std::collections::BTreeMap;
 
     #[test]
@@ -824,5 +944,30 @@ mod tests {
         );
         assert_eq!(e.abort_session_elicitations("s-abort", 50).len(), 1);
         assert_eq!(e.pending_elicitations_count(), 0);
+    }
+
+    #[test]
+    fn prunes_resolved_cas_entries_and_bounds_dedupe_keys_to_512() {
+        let mut e = ToastEngine::new();
+        for i in 0..600u64 {
+            let rid = format!("d-{i}");
+            let tid = format!("t-{i}");
+            e.register_dialog(
+                DialogRequest {
+                    request_id: rid.clone(),
+                    session_id: "s1".into(),
+                    toast_id: tid,
+                    title: "T".into(),
+                    prompt: "P".into(),
+                    options: vec!["Allow".into()],
+                    created_at_ms: i,
+                },
+                i,
+            );
+            assert_eq!(e.resolve_dialog(&rid, "Allow", i).0, CasOutcome::Applied);
+        }
+        assert!(e.dialogs.len() <= MAX_RESOLVED_CAS_ENTRIES);
+        assert!(e.resolved_dedupe_keys.len() <= MAX_RESOLVED_DEDUPE_KEYS);
+        assert!(e.resolved_dedupe_order.len() <= MAX_RESOLVED_DEDUPE_KEYS);
     }
 }

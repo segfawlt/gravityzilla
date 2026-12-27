@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agy_core::pi_config::GeminiWebConfig;
-use agy_core::types::{
-    AttachmentPayload, ChatMessage, GeminiWebStatus, MessageRole, ModelEntry,
-    ProviderKind, ProviderSourceKind, SessionPhase, SubagentStatus, ToastSeverity,
-    WebChatImportEntry,
+use agy_core::server_config::GeminiWebConfig;
+use agy_protocol::session::{
+    AttachmentPayload, ChatMessage, GeminiWebStatus, MessageRole, ModelEntry, ProviderKind,
+    ProviderSourceKind, SessionPhase, SubagentStatus, ToastSeverity, WebChatImportEntry,
 };
+use agy_protocol::wire::ExternalRunAnchor;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -26,6 +26,11 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(4);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const SSE_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_GW_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_BASE_POLL_MS: u64 = 2_000;
 const MAX_POLL_BACKOFF_MS: u64 = 10_000;
 const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 5;
@@ -199,8 +204,9 @@ async fn send_request(
     extra_headers: &[(&str, &str)],
     body: Option<Bytes>,
 ) -> Result<http::Response<Incoming>, String> {
-    let tcp = TcpStream::connect((ep.host.as_str(), ep.port))
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ep.host.as_str(), ep.port)))
         .await
+        .map_err(|_| format!("connect {}:{} timed out after {CONNECT_TIMEOUT:?}", ep.host, ep.port))?
         .map_err(|e| format!("connect {}:{} failed: {e}", ep.host, ep.port))?;
     let mut builder = Request::builder()
         .method(method)
@@ -221,50 +227,67 @@ async fn send_request(
     let req = builder
         .body(Full::new(payload))
         .map_err(|e| format!("build request failed: {e}"))?;
-    match ep.scheme {
-        GwScheme::Http => {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| format!("http1 handshake failed: {e}"))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| format!("http request failed: {e}"))
+    let req_fut = async {
+        match ep.scheme {
+            GwScheme::Http => {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                    .await
+                    .map_err(|e| format!("http1 handshake failed: {e}"))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("http request failed: {e}"))
+            }
+            GwScheme::Https => {
+                let sni = ServerName::try_from(ep.host.clone())
+                    .map_err(|e| format!("bad SNI '{}': {e}", ep.host))?;
+                let tls = build_tls_connector()?
+                    .connect(sni, tcp)
+                    .await
+                    .map_err(|e| format!("tls connect failed: {e}"))?;
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                    .await
+                    .map_err(|e| format!("https handshake failed: {e}"))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("https request failed: {e}"))
+            }
         }
-        GwScheme::Https => {
-            let sni = ServerName::try_from(ep.host.clone())
-                .map_err(|e| format!("bad SNI '{}': {e}", ep.host))?;
-            let tls = build_tls_connector()?
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| format!("tls connect failed: {e}"))?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| format!("https handshake failed: {e}"))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| format!("https request failed: {e}"))
-        }
-    }
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, req_fut)
+        .await
+        .map_err(|_| format!("request {path_and_query} timed out after {REQUEST_TIMEOUT:?}"))?
 }
 
 async fn read_body_bytes(
     resp: http::Response<Incoming>,
 ) -> Result<(StatusCode, HeaderMap, Bytes), String> {
     let (status, headers) = (resp.status(), resp.headers().clone());
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format!("read body failed: {e}"))?
-        .to_bytes();
+    let mut body = resp.into_body();
+    let bytes = tokio::time::timeout(BODY_TIMEOUT, async {
+        let mut buf = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| format!("read body failed: {e}"))?;
+            if let Ok(data) = frame.into_data() {
+                if buf.len().saturating_add(data.len()) > MAX_GW_BODY_BYTES {
+                    return Err(format!(
+                        "gemini-web response body exceeded {MAX_GW_BODY_BYTES} bytes"
+                    ));
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        Ok::<_, String>(Bytes::from(buf))
+    })
+    .await
+    .map_err(|_| format!("read body timed out after {BODY_TIMEOUT:?}"))??;
     Ok((status, headers, bytes))
 }
 
@@ -356,6 +379,8 @@ pub struct GwChatBinding {
     pub active_cid: Option<String>,
     pub last_request_id: Option<String>,
     pub synced_message_count: usize,
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +473,7 @@ pub enum GwSseItem {
         text: String,
         thought: Option<String>,
     },
+    Error(String),
     Done,
 }
 
@@ -462,6 +488,12 @@ impl GwSseDecoder {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<GwSseItem> {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_GW_BODY_BYTES {
+            self.buf.clear();
+            return vec![GwSseItem::Error(format!(
+                "SSE buffer exceeded {MAX_GW_BODY_BYTES} bytes"
+            ))];
+        }
         self.buf.extend_from_slice(chunk);
         let mut items = Vec::new();
         while let Some((end, sep)) = find_sse_delimiter(&self.buf) {
@@ -502,11 +534,24 @@ fn parse_sse_frame(raw_frame: &[u8], out: &mut Vec<GwSseItem>) {
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(comment) = line.strip_prefix(':') {
-            if let Some(j) = comment.trim().strip_prefix("status")
+            let trimmed = comment.trim();
+            if let Some(j) = trimmed.strip_prefix("status")
                 && let Ok(val) = serde_json::from_str::<Value>(j.trim())
                 && let Some(st) = parse_gw_status(&val)
             {
                 out.push(GwSseItem::Status(st));
+            } else if let Some(err_rest) = trimmed.strip_prefix("error")
+                && (err_rest.is_empty()
+                    || err_rest.starts_with(char::is_whitespace)
+                    || err_rest.starts_with(':'))
+            {
+                let msg = err_rest.trim_start_matches(':').trim();
+                let msg = if msg.is_empty() {
+                    "gemini-web SSE error".to_string()
+                } else {
+                    msg.to_string()
+                };
+                out.push(GwSseItem::Error(msg));
             }
             continue;
         }
@@ -611,6 +656,15 @@ fn status_is_settled(val: &Value, st: &GeminiWebStatus) -> bool {
         || !status_needs_polling(st)
 }
 
+pub const MAX_RECOVERY_ANCHOR_AGE_MS: u64 = 30 * 60 * 1000;
+pub const RECOVERY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorRecoveryOutcome {
+    Recovered(Vec<ChatMessage>),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GwEvent {
     TurnDelta {
@@ -626,6 +680,10 @@ pub enum GwEvent {
     BindingUpdated {
         session_id: String,
         binding: GwChatBinding,
+    },
+    AnchorUpdated {
+        session_id: String,
+        anchor: Option<ExternalRunAnchor>,
     },
     MessageAppended {
         session_id: String,
@@ -709,6 +767,11 @@ impl GeminiWebEngine {
             ("x-detach-on-disconnect", "1"),
             ("x-session-id", plan.gw_session_id.as_str()),
         ];
+        if let Some(ref acct) = binding.account
+            && !acct.trim().is_empty()
+        {
+            headers.push(("x-account", acct.as_str()));
+        }
         if let Some(ref cid) = plan.active_cid {
             headers.push(("x-active-cid", cid.as_str()));
         }
@@ -738,7 +801,8 @@ impl GeminiWebEngine {
             return;
         }
         let rh = resp.headers().clone();
-        let mut changed = false;
+        let prev_req_id = binding.last_request_id.take();
+        let mut changed = prev_req_id.is_some();
         if let Some(v) = header_str(&rh, "x-request-id") {
             binding.last_request_id = Some(v);
             changed = true;
@@ -751,17 +815,40 @@ impl GeminiWebEngine {
             binding.gw_session_id = v;
             changed = true;
         }
+        if let Some(v) = header_str(&rh, "x-account") {
+            binding.account = Some(v);
+            changed = true;
+        }
         binding.synced_message_count = plan.outgoing_synced_count;
+        if let Some(ref cid) = binding.active_cid {
+            let _ = tx.send(GwEvent::AnchorUpdated {
+                session_id: session_id.clone(),
+                anchor: Some(ExternalRunAnchor {
+                    version: 1,
+                    provider_chat_id: cid.clone(),
+                    request_id: binding.last_request_id.clone(),
+                    turn_index: u32::try_from(history.len()).unwrap_or(u32::MAX),
+                    started_at_ms: now_ms(),
+                }),
+            });
+        }
         if changed || plan.reused_session {
             let _ = tx.send(GwEvent::BindingUpdated {
                 session_id: session_id.clone(),
                 binding: binding.clone(),
             });
         }
+        let frame_idle_timeout = if self.cfg.timeout_ms > 0 {
+            Duration::from_millis(self.cfg.timeout_ms.clamp(1_000, 60_000))
+        } else {
+            SSE_FRAME_IDLE_TIMEOUT
+        };
         let mut body = resp.into_body();
         let mut decoder = GwSseDecoder::new();
         let mut last_status = GeminiWebStatus::default();
         let mut received_text = false;
+        let mut total_sse_bytes = 0usize;
+        let mut stream_err: Option<String> = None;
         loop {
             tokio::select! {
                 _ = cancel_rx.changed() => {
@@ -770,9 +857,32 @@ impl GeminiWebEngine {
                         return;
                     }
                 }
-                frame_opt = body.frame() => match frame_opt {
-                    Some(Ok(frame)) => {
+                frame_res = tokio::time::timeout(frame_idle_timeout, body.frame()) => match frame_res {
+                    Err(_) => {
+                        emit_done(
+                            &tx,
+                            session_id,
+                            message_id,
+                            SessionPhase::Failed,
+                            Some(format!("SSE stream idle timed out after {frame_idle_timeout:?}")),
+                        );
+                        return;
+                    }
+                    Ok(Some(Ok(frame))) => {
                         if let Ok(data) = frame.into_data() {
+                            total_sse_bytes = total_sse_bytes.saturating_add(data.len());
+                            if total_sse_bytes > MAX_GW_BODY_BYTES {
+                                emit_done(
+                                    &tx,
+                                    session_id,
+                                    message_id,
+                                    SessionPhase::Failed,
+                                    Some(format!(
+                                        "gemini-web SSE stream exceeded {MAX_GW_BODY_BYTES} bytes"
+                                    )),
+                                );
+                                return;
+                            }
                             for item in decoder.push(&data) {
                                 handle_sse_item(
                                     item,
@@ -780,12 +890,17 @@ impl GeminiWebEngine {
                                     &message_id,
                                     &mut last_status,
                                     &mut received_text,
+                                    &mut stream_err,
                                     &tx,
                                 );
+                                if let Some(err) = stream_err.take() {
+                                    emit_done(&tx, session_id, message_id, SessionPhase::Failed, Some(err));
+                                    return;
+                                }
                             }
                         }
                     }
-                    Some(Err(e)) => {
+                    Ok(Some(Err(e))) => {
                         emit_done(
                             &tx,
                             session_id,
@@ -795,7 +910,7 @@ impl GeminiWebEngine {
                         );
                         return;
                     }
-                    None => break,
+                    Ok(None) => break,
                 }
             }
         }
@@ -806,8 +921,13 @@ impl GeminiWebEngine {
                 &message_id,
                 &mut last_status,
                 &mut received_text,
+                &mut stream_err,
                 &tx,
             );
+            if let Some(err) = stream_err.take() {
+                emit_done(&tx, session_id, message_id, SessionPhase::Failed, Some(err));
+                return;
+            }
         }
         if status_needs_polling(&last_status) {
             self.poll_until_settled(
@@ -874,7 +994,13 @@ impl GeminiWebEngine {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
-            let res = match send_request(ep, Method::GET, &poll_path, &[], None).await {
+            let mut poll_headers = Vec::new();
+            if let Some(ref acct) = binding.account
+                && !acct.trim().is_empty()
+            {
+                poll_headers.push(("x-account", acct.as_str()));
+            }
+            let res = match send_request(ep, Method::GET, &poll_path, &poll_headers, None).await {
                 Ok(r) => read_body_bytes(r).await,
                 Err(e) => Err(e),
             };
@@ -985,6 +1111,7 @@ fn handle_sse_item(
     message_id: &str,
     last_status: &mut GeminiWebStatus,
     received_text: &mut bool,
+    stream_err: &mut Option<String>,
     tx: &mpsc::UnboundedSender<GwEvent>,
 ) {
     match item {
@@ -1005,6 +1132,9 @@ fn handle_sse_item(
                 text_delta: text,
                 thought_delta: thought,
             });
+        }
+        GwSseItem::Error(msg) => {
+            *stream_err = Some(msg);
         }
         GwSseItem::Done => {}
     }
@@ -1180,6 +1310,107 @@ pub async fn delete_remote_session_binding(
         return Err(format!("DELETE {path} returned HTTP {status}"));
     }
     Ok(())
+}
+
+pub async fn reconcile_external_run_anchor(
+    cfg: &GeminiWebConfig,
+    anchor: &ExternalRunAnchor,
+    local_messages: &[ChatMessage],
+    now_ms_val: u64,
+) -> AnchorRecoveryOutcome {
+    if now_ms_val.saturating_sub(anchor.started_at_ms) >= MAX_RECOVERY_ANCHOR_AGE_MS {
+        return AnchorRecoveryOutcome::Failed(
+            "Gemini Web run anchor expired (>30 min)".to_string(),
+        );
+    }
+    let ep = match parse_and_validate_endpoint(&cfg.effective_server_url()) {
+        Ok(ep) => ep,
+        Err(e) => return AnchorRecoveryOutcome::Failed(e),
+    };
+
+    let fut = async {
+        // 1. Check chat transcript first.
+        if !anchor.provider_chat_id.trim().is_empty()
+            && let Ok((_, remote_msgs)) =
+                fetch_web_chat_messages(cfg, &anchor.provider_chat_id).await
+        {
+            let mut recovered = Vec::new();
+            for mut m in remote_msgs {
+                if m.role != MessageRole::Assistant || m.text.trim().is_empty() {
+                    continue;
+                }
+                let already_id = local_messages.iter().any(|lm| lm.id == m.id);
+                let already_text = local_messages.iter().any(|lm| {
+                    lm.role == MessageRole::Assistant
+                        && !lm.text.trim().is_empty()
+                        && lm.text.trim() == m.text.trim()
+                });
+                if !already_id && !already_text {
+                    m.is_recovered = true;
+                    recovered.push(m);
+                }
+            }
+            if !recovered.is_empty() {
+                return AnchorRecoveryOutcome::Recovered(recovered);
+            }
+        }
+
+        // 2. Fall back to request tracker.
+        if let Some(ref req_id) = anchor.request_id
+            && !req_id.trim().is_empty()
+        {
+            let path = format!("/v1/requests/{}", encode_url_component(req_id));
+            if let Ok(resp) = send_request(&ep, Method::GET, &path, &[], None).await
+                && let Ok((status, _, body)) = read_body_bytes(resp).await
+                && status.is_success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&body)
+            {
+                let text = val
+                    .get("text")
+                    .or_else(|| val.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let st = parse_gw_status(&val).unwrap_or_default();
+                if !text.is_empty() && status_is_settled(&val, &st) {
+                    let already_text = local_messages.iter().any(|lm| {
+                        lm.role == MessageRole::Assistant
+                            && !lm.text.trim().is_empty()
+                            && lm.text.trim() == text
+                    });
+                    if !already_text {
+                        return AnchorRecoveryOutcome::Recovered(vec![ChatMessage {
+                            id: format!(
+                                "rec-{}-{}",
+                                anchor.provider_chat_id, anchor.turn_index
+                            ),
+                            role: MessageRole::Assistant,
+                            text: text.to_string(),
+                            thought: val
+                                .get("thoughts")
+                                .or_else(|| val.get("reasoning_content"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            created_at_ms: now_ms_val,
+                            tool_calls: Vec::new(),
+                            is_recovered: true,
+                        }]);
+                    }
+                }
+            }
+        }
+
+        AnchorRecoveryOutcome::Failed(
+            "Could not recover Gemini Web output after hub restart".to_string(),
+        )
+    };
+
+    match tokio::time::timeout(RECOVERY_CHECK_TIMEOUT, fut).await {
+        Ok(outcome) => outcome,
+        Err(_) => AnchorRecoveryOutcome::Failed(
+            "Gemini Web recovery check timed out after 2s".to_string(),
+        ),
+    }
 }
 
 pub fn load_chat_bindings(state_dir: &Path) -> BTreeMap<String, GwChatBinding> {
@@ -1419,5 +1650,222 @@ mod tests {
         assert!(!encoded.contains('#'));
         assert!(!encoded.contains(' '));
         assert_eq!(encode_url_component("safe_id-1.2~ok"), "safe_id-1.2~ok");
+    }
+
+    #[tokio::test]
+    async fn external_run_anchor_reconciles_recent_runs_and_rejects_expired_ones() {
+        let app = Router::new()
+            .route(
+                "/v1/chats/{cid}",
+                get(|AxumPath(cid): AxumPath<String>| async move {
+                    if cid == "cid-chat" {
+                        Json(json!({
+                            "id": cid,
+                            "title": "Recovered Chat",
+                            "messages": [
+                                {"id": "u-1", "role": "user", "content": "hi"},
+                                {"id": "a-rec", "role": "assistant", "content": "recovered from chat"}
+                            ]
+                        }))
+                    } else {
+                        Json(json!({ "id": cid, "messages": [] }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/requests/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    if id == "req-tracker" {
+                        Json(json!({
+                            "phase": "completed",
+                            "done": true,
+                            "text": "recovered from tracker"
+                        }))
+                    } else {
+                        Json(json!({ "phase": "failed", "done": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let local = vec![ChatMessage {
+            id: "u-1".into(),
+            role: MessageRole::User,
+            text: "hi".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: vec![],
+            is_recovered: false,
+        }];
+
+        // 1. Expired (> 30 min) anchor fails immediately without network recovery.
+        let expired = ExternalRunAnchor {
+            version: 1,
+            provider_chat_id: "cid-chat".into(),
+            request_id: None,
+            turn_index: 1,
+            started_at_ms: 1_000,
+        };
+        let res_exp = reconcile_external_run_anchor(
+            &cfg,
+            &expired,
+            &local,
+            1_000 + MAX_RECOVERY_ANCHOR_AGE_MS,
+        )
+        .await;
+        assert!(matches!(res_exp, AnchorRecoveryOutcome::Failed(_)));
+
+        // 2. Recent (< 30 min) anchor recovers from /v1/chats/{cid} with is_recovered=true.
+        let recent_chat = ExternalRunAnchor {
+            version: 1,
+            provider_chat_id: "cid-chat".into(),
+            request_id: None,
+            turn_index: 1,
+            started_at_ms: 50_000,
+        };
+        let res_chat =
+            reconcile_external_run_anchor(&cfg, &recent_chat, &local, 60_000).await;
+        match res_chat {
+            AnchorRecoveryOutcome::Recovered(msgs) => {
+                assert_eq!(msgs.len(), 1);
+                assert_eq!(msgs[0].text, "recovered from chat");
+                assert!(msgs[0].is_recovered);
+            }
+            other => panic!("expected Recovered, got {other:?}"),
+        }
+
+        // 3. Fallback to /v1/requests/{id} when chat has no new turns.
+        let recent_tracker = ExternalRunAnchor {
+            version: 1,
+            provider_chat_id: "cid-empty".into(),
+            request_id: Some("req-tracker".into()),
+            turn_index: 2,
+            started_at_ms: 50_000,
+        };
+        let res_tracker =
+            reconcile_external_run_anchor(&cfg, &recent_tracker, &local, 60_000).await;
+        assert!(matches!(res_tracker, AnchorRecoveryOutcome::Recovered(_)));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_error_comment_fails_turn_captures_account_and_caps_8mib_body() {
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap| async move {
+                    let req_acct = headers
+                        .get("x-account")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    assert_eq!(req_acct, "acct-1");
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"partial \"}}]}\n\n",
+                        ": error upstream exploded\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [
+                            ("content-type", "text/event-stream"),
+                            ("x-active-cid", "cid-new"),
+                            ("x-request-id", "req-new"),
+                            ("x-account", "acct-2"),
+                        ],
+                        sse,
+                    )
+                }),
+            )
+            .route(
+                "/v1/chats",
+                get(|| async {
+                    // > 8 MiB payload must fail read_body_bytes cap cleanly.
+                    "x".repeat(MAX_GW_BODY_BYTES + 1024)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            timeout_ms: 5_000,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("agy-gw-err-{}", std::process::id()));
+        let engine = GeminiWebEngine::new(cfg.clone(), dir.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let binding = GwChatBinding {
+            session_id: "s1".into(),
+            gw_session_id: "gws-1".into(),
+            active_cid: Some("cid-old".into()),
+            last_request_id: Some("req-stale".into()),
+            synced_message_count: 0,
+            account: Some("acct-1".into()),
+        };
+        let hist = vec![ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "hi".into(),
+            thought: None,
+            created_at_ms: 1,
+            tool_calls: vec![],
+            is_recovered: false,
+        }];
+
+        engine
+            .run_tasks_turn(
+                "s1".into(),
+                "a1".into(),
+                "carbon:tasks".into(),
+                binding,
+                &hist,
+                &[],
+                tx,
+                cancel_rx,
+            )
+            .await;
+
+        let mut anchors = Vec::new();
+        let mut updated_binding = None;
+        let mut terminal = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GwEvent::AnchorUpdated { anchor, .. } => anchors.push(anchor),
+                GwEvent::BindingUpdated { binding, .. } => updated_binding = Some(binding),
+                GwEvent::TurnCompleted { phase, error, .. } => terminal = Some((phase, error)),
+                _ => {}
+            }
+        }
+        assert_eq!(anchors.len(), 1, "must not emit stale pre-POST anchor");
+        assert_eq!(
+            anchors[0].as_ref().and_then(|a| a.request_id.as_deref()),
+            Some("req-new")
+        );
+        assert_eq!(
+            updated_binding.as_ref().and_then(|b| b.account.as_deref()),
+            Some("acct-2")
+        );
+        assert!(matches!(
+            terminal,
+            Some((SessionPhase::Failed, Some(ref msg))) if msg.contains("upstream exploded")
+        ));
+
+        let cap_err = list_web_chats(&cfg).await.unwrap_err();
+        assert!(cap_err.contains("exceeded"), "unexpected cap err: {cap_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        srv.abort();
     }
 }
