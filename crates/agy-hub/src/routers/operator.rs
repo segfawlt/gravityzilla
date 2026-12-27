@@ -1,0 +1,431 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use agy_core::server_config::{
+    AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, PiAgyConfig, save_pi_agy_config_to_path,
+};
+use agy_protocol::config_dto::PublicRuntimeConfig;
+use agy_protocol::wire::{
+    AgyCommandRequest, AgyCommandResponse, FolderCandidateDto, HubPayload, OpenWebChatRequest,
+    ResolveLaunchCwdRequest, WorkspaceActionRequest, WorkspaceActionResponse,
+};
+use axum::Json;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+use crate::AppContext;
+use crate::domain::folders::{
+    discover_project_folders, filter_and_augment_folders, resolve_launch_cwd,
+};
+use crate::providers::gemini_web::{list_web_chats, validate_server_url};
+use crate::routers::{coordinator_err_response, decode_percent, err_json};
+use crate::store::atomic_write_0600;
+
+pub(crate) async fn pin_model(
+    State(ctx): State<AppContext>,
+    AxumPath(raw_model_id): AxumPath<String>,
+) -> Response {
+    let model_id = decode_percent(raw_model_id.trim_start_matches('/'));
+    if model_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "model_id must not be empty");
+    }
+    let (pins, changed) = {
+        let mut meta = ctx.meta_store.write();
+        let changed = if !meta.pinned_model_ids.iter().any(|p| p == &model_id) {
+            meta.pinned_model_ids.push(model_id);
+            let models = meta.models.clone();
+            let pins = meta.pinned_model_ids.clone();
+            meta.emit(HubPayload::CatalogUpdated {
+                models,
+                pinned_model_ids: pins,
+            });
+            true
+        } else {
+            false
+        };
+        (meta.pinned_model_ids.clone(), changed)
+    };
+    if changed {
+        ctx.persist_pinned_models_snapshot(&pins);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "pinned_model_ids": pins })),
+    )
+        .into_response()
+}
+
+pub(crate) async fn unpin_model(
+    State(ctx): State<AppContext>,
+    AxumPath(raw_model_id): AxumPath<String>,
+) -> Response {
+    let model_id = decode_percent(raw_model_id.trim_start_matches('/'));
+    let (pins, changed) = {
+        let mut meta = ctx.meta_store.write();
+        let prev = meta.pinned_model_ids.len();
+        meta.pinned_model_ids.retain(|p| p != &model_id);
+        let changed = meta.pinned_model_ids.len() != prev;
+        if changed {
+            let models = meta.models.clone();
+            let pins = meta.pinned_model_ids.clone();
+            meta.emit(HubPayload::CatalogUpdated {
+                models,
+                pinned_model_ids: pins,
+            });
+        }
+        (meta.pinned_model_ids.clone(), changed)
+    };
+    if changed {
+        ctx.persist_pinned_models_snapshot(&pins);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "pinned_model_ids": pins })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FoldersQuery {
+    q: Option<String>,
+    cwd: Option<String>,
+}
+
+pub(crate) async fn get_folders(
+    State(ctx): State<AppContext>,
+    Query(query): Query<FoldersQuery>,
+) -> Json<Vec<FolderCandidateDto>> {
+    let (sessions, fallback_cwd) = {
+        let meta = ctx.meta_store.read();
+        let sessions = meta.all_summaries_lite();
+        let fallback_cwd = sessions
+            .iter()
+            .find(|s| !s.lifecycle.is_archived())
+            .map(|s| s.cwd.clone())
+            .unwrap_or_default();
+        (sessions, fallback_cwd)
+    };
+    let current_cwd = query.cwd.unwrap_or(fallback_cwd);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidates = discover_project_folders(&current_cwd, &sessions, home.as_deref());
+    let filtered = match query.q.as_deref() {
+        Some(q) if !q.trim().is_empty() => {
+            filter_and_augment_folders(&candidates, q, &current_cwd, home.as_deref())
+        }
+        _ => candidates,
+    };
+    Json(filtered)
+}
+
+pub(crate) async fn resolve_launch_cwd_handler(
+    State(ctx): State<AppContext>,
+    Json(req): Json<ResolveLaunchCwdRequest>,
+) -> Json<agy_protocol::wire::LaunchCwdAction> {
+    let sessions = ctx.meta_store.read().all_summaries_lite();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    Json(resolve_launch_cwd(&req.cwd, home.as_deref(), None, &sessions))
+}
+
+pub(crate) async fn get_config(State(ctx): State<AppContext>) -> Json<PiAgyConfig> {
+    Json(ctx.meta_store.read().runtime_config.clone())
+}
+
+pub(crate) async fn update_config(
+    State(ctx): State<AppContext>,
+    Json(mut cfg): Json<PiAgyConfig>,
+) -> Response {
+    if let Err(msg) = validate_server_url(&cfg.gemini_web.effective_server_url()) {
+        return err_json(StatusCode::BAD_REQUEST, msg);
+    }
+    cfg.auto_compact.threshold_tokens = cfg
+        .auto_compact
+        .threshold_tokens
+        .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
+    let saved = match save_pi_agy_config_to_path(&ctx.cfg_path, &cfg) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    ctx.disk_cache.invalidate_all();
+    let (catalog_changed, _) = ctx.reload_disk_slices_into_meta();
+    let mut meta = ctx.meta_store.write();
+    meta.runtime_config = saved.clone();
+    if catalog_changed {
+        let (ms, pins) = (meta.models.clone(), meta.pinned_model_ids.clone());
+        meta.emit(HubPayload::CatalogUpdated {
+            models: ms,
+            pinned_model_ids: pins,
+        });
+    }
+    meta.emit(HubPayload::ConfigUpdated {
+        config: PublicRuntimeConfig::from(&saved),
+    });
+    (StatusCode::OK, Json(saved)).into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct WorkspacesFile {
+    active_name: Option<String>,
+    #[serde(default)]
+    presets: BTreeMap<String, Vec<String>>,
+}
+
+pub(crate) async fn workspaces(
+    State(ctx): State<AppContext>,
+    Json(req): Json<WorkspaceActionRequest>,
+) -> Response {
+    let session_ids: Vec<String> = {
+        let meta = ctx.meta_store.read();
+        meta.sessions.keys().map(|s| s.0.clone()).collect()
+    };
+    let mut wf: WorkspacesFile = fs::read(&ctx.workspaces_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let message = match req {
+        WorkspaceActionRequest::Save { name } => {
+            let n = name.unwrap_or_else(|| "default".into());
+            wf.presets.insert(n.clone(), session_ids);
+            wf.active_name = Some(n.clone());
+            if let Err(e) = atomic_write_0600(
+                &ctx.workspaces_path,
+                &serde_json::to_vec(&wf).unwrap_or_default(),
+            ) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+            format!("saved {n}")
+        }
+        WorkspaceActionRequest::Restore { name } => {
+            wf.active_name = name.or(wf.active_name);
+            "restored".into()
+        }
+        WorkspaceActionRequest::Clear => {
+            wf.presets.clear();
+            wf.active_name = None;
+            if let Err(e) = atomic_write_0600(
+                &ctx.workspaces_path,
+                &serde_json::to_vec(&wf).unwrap_or_default(),
+            ) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+            "cleared".into()
+        }
+        WorkspaceActionRequest::Status => "status".into(),
+    };
+    let saved_sessions = wf
+        .active_name
+        .as_ref()
+        .and_then(|n| wf.presets.get(n))
+        .map(Vec::len)
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(WorkspaceActionResponse {
+            saved_sessions,
+            active_name: wf.active_name,
+            message,
+        }),
+    )
+        .into_response()
+}
+
+pub(crate) async fn agy_command(
+    State(ctx): State<AppContext>,
+    Json(req): Json<AgyCommandRequest>,
+) -> Response {
+    match req {
+        AgyCommandRequest::GwReload => {
+            let cfg = ctx.meta_store.read().runtime_config.gemini_web.clone();
+            let message = match list_web_chats(&cfg).await {
+                Ok(list) => {
+                    let count = list.len();
+                    let mut meta = ctx.meta_store.write();
+                    meta.web_chats = list.clone();
+                    meta.emit(HubPayload::WebChatsUpdated { web_chats: list });
+                    format!("Reloaded {count} Gemini Web chats")
+                }
+                Err(e) => {
+                    let cached_len = ctx.meta_store.read().web_chats.len();
+                    format!("Gemini Web reload offline ({cached_len} cached): {e}")
+                }
+            };
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message,
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::GwSave => {
+            let len = match ctx.save_gw_bindings() {
+                Ok(n) => n,
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!("Saved {len} Gemini Web bindings"),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::MemoryStatus => {
+            let sess_count = ctx.meta_store.read().sessions.len();
+            let bind_count = ctx.gw_binding_count();
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!(
+                        "Memory status: {sess_count} sessions, {bind_count} web bindings"
+                    ),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::MemorySync => {
+            let sess_count = ctx.meta_store.read().sessions.len();
+            ctx.sync_gw_bindings_best_effort();
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!("Memory synced ({sess_count} sessions)"),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::RefreshQuota => {
+            ctx.disk_cache.invalidate_quota();
+            let refresh_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let _ = refresh_ctx.refresh_quota_from_cli().await;
+            });
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: "Refreshing usage quota...".to_string(),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::RotatePeerKey => {
+            return match ctx.peer_signer.rotate_key() {
+                Ok(()) => {
+                    let mgr = ctx.acp_manager();
+                    tokio::spawn(async move {
+                        mgr.close_all_idle().await;
+                    });
+                    (
+                        StatusCode::OK,
+                        Json(AgyCommandResponse {
+                            message: "Rotated peer HMAC key".to_string(),
+                            auth_methods: vec![],
+                            saved_sessions: vec![],
+                            loaded_session: None,
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+        }
+        AgyCommandRequest::ReloadConfig => {
+            ctx.disk_cache.invalidate_all();
+            let (catalog_changed, config_changed) = ctx.reload_disk_slices_into_meta();
+            {
+                let mut meta = ctx.meta_store.write();
+                if catalog_changed {
+                    let (models, pinned_model_ids) =
+                        (meta.models.clone(), meta.pinned_model_ids.clone());
+                    meta.emit(HubPayload::CatalogUpdated {
+                        models,
+                        pinned_model_ids,
+                    });
+                }
+                if config_changed {
+                    let cfg = PublicRuntimeConfig::from(&meta.runtime_config);
+                    meta.emit(HubPayload::ConfigUpdated { config: cfg });
+                }
+            }
+            return (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: "Reloaded hub config and catalog".to_string(),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response();
+        }
+        AgyCommandRequest::LoadSavedSession {
+            ref acp_session_id,
+            ref cwd,
+        } => {
+            return match ctx.load_saved_session_op(acp_session_id, cwd).await {
+                Ok(summary) => (
+                    StatusCode::OK,
+                    Json(AgyCommandResponse {
+                        message: format!("Loaded session {}", acp_session_id.trim()),
+                        saved_sessions: Vec::new(),
+                        loaded_session: Some(summary),
+                        auth_methods: Vec::new(),
+                    }),
+                )
+                    .into_response(),
+                Err(err) => coordinator_err_response(err),
+            };
+        }
+        _ => {}
+    }
+
+    match ctx.acp_manager().run_agy_command(&req).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(crate) async fn get_web_chats(State(ctx): State<AppContext>) -> Response {
+    let cfg = ctx.meta_store.read().runtime_config.gemini_web.clone();
+    match list_web_chats(&cfg).await {
+        Ok(list) => {
+            let mut meta = ctx.meta_store.write();
+            meta.web_chats = list.clone();
+            meta.emit(HubPayload::WebChatsUpdated {
+                web_chats: list.clone(),
+            });
+            (StatusCode::OK, Json(list)).into_response()
+        }
+        Err(_) => {
+            let list = ctx.meta_store.read().web_chats.clone();
+            (StatusCode::OK, Json(list)).into_response()
+        }
+    }
+}
+
+pub(crate) async fn open_web_chat(
+    State(ctx): State<AppContext>,
+    Json(req): Json<OpenWebChatRequest>,
+) -> Response {
+    match ctx.open_web_chat_op(req).await {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => coordinator_err_response(err),
+    }
+}

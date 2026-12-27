@@ -1,0 +1,2737 @@
+use super::*;
+use crate::coordinator::{abort_session_runtime, handle_acp_send_prompt_error};
+use crate::providers::acp_worker::AcpPromptJob;
+use agy_protocol::session::{
+    BtwTab, EffortLevel, ElicitationRequest, MessageRole, PermissionMode, QueuedModelSwitch,
+    SessionDetailEnvelope, SessionSummaryLite, ToastSeverity,
+};
+use agy_protocol::triage::TriageBucket;
+use agy_protocol::wire::{
+    BootstrapResponse, BtwActionRequest, ExternalRunAnchor, LaunchCwdAction, PeerSessionView,
+};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::oneshot;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct MockTailscale {
+    login: Option<String>,
+    whois_override: std::sync::RwLock<Option<Result<String, String>>>,
+}
+
+impl MockTailscale {
+    fn new(login: Option<&str>) -> Self {
+        Self {
+            login: login.map(str::to_string),
+            whois_override: std::sync::RwLock::new(None),
+        }
+    }
+}
+
+impl TailscaleStatusProvider for MockTailscale {
+    fn fetch_self_login(
+        &self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
+        let login = self.login.clone();
+        Box::pin(async move { login.ok_or_else(|| "tailscale unavailable".into()) })
+    }
+
+    fn whois_login(
+        &self,
+        _peer_addr: SocketAddr,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
+        let ov = self.whois_override.read().unwrap().clone();
+        let login = self.login.clone();
+        Box::pin(async move {
+            match ov {
+                Some(res) => res,
+                None => login.ok_or_else(|| "whois unavailable".into()),
+            }
+        })
+    }
+}
+
+fn temp_paths(tag: &str) -> AgyHubPaths {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "agy-hub-test-{tag}-{}-{}-{seq}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let runtime_dir = root.join("rt");
+    let state_dir = root.join("st");
+    let _ = fs::create_dir_all(&runtime_dir);
+    let _ = fs::create_dir_all(&state_dir);
+    AgyHubPaths {
+        sock_path: runtime_dir.join("hub.sock"),
+        peers_sock_path: runtime_dir.join("peers.sock"),
+        lock_path: state_dir.join("hub.lock"),
+        meta_path: state_dir.join("hub_meta.json"),
+        inbox_path: state_dir.join("toast_inbox.jsonl"),
+        peer_hmac_key_path: state_dir.join("peer-hmac.key"),
+        worktrees_dir: state_dir.join("worktrees"),
+        runtime_dir,
+        state_dir,
+    }
+}
+
+async fn http_req_tcp(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body_str = body.unwrap_or("");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_str.len()
+        ));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(body_str);
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let raw = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, body_part.to_string())
+}
+
+async fn http_req_uds(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let mut s = UnixStream::connect(sock_path).await.unwrap();
+    let body_str = body.unwrap_or("");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_str.len()
+        ));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(body_str);
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let raw = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, body_part.to_string())
+}
+
+async fn spawn_remote_tcp(ctx: AppContext) -> SocketAddr {
+    let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_l.local_addr().unwrap();
+    let listener = TailscaleWhoisTcpListener::from_std(std_l).unwrap();
+    let app = build_remote_tcp_router(ctx);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<TailscalePeerInfo>(),
+        )
+        .await;
+    });
+    addr
+}
+
+async fn spawn_operator_tcp(ctx: AppContext) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_operator_unix_router(ctx);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn uds_200_and_tcp_auth_matrix() {
+    let paths = temp_paths("auth");
+    let standalone = bind_standalone_uds(&paths).unwrap();
+    let hub_listener = PeerCredUnixListener::from_std(standalone.hub_listener).unwrap();
+    let peers_listener = PeerCredUnixListener::from_std(standalone.peers_listener).unwrap();
+    let ctx_ok = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    let hub_app = build_operator_unix_router(ctx_ok.clone());
+    let peers_app = build_agent_peers_router(ctx_ok.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, hub_app).await;
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(peers_listener, peers_app).await;
+    });
+
+    let (ucode, _) = http_req_uds(&paths.sock_path, "GET", "/v1/health", None, &[]).await;
+    assert_eq!(ucode, 200);
+
+    // Agent peers socket rejects missing token (401), allows valid token (200).
+    let (pcode_no_tok, _) =
+        http_req_uds(&paths.peers_sock_path, "GET", "/v1/health", None, &[]).await;
+    assert_eq!(pcode_no_tok, 401);
+
+    let tok = ctx_ok
+        .peer_signer
+        .mint(&PeerTokenClaims {
+            sid: SessionId::from("operator-cli"),
+            acp_sid: None,
+            scope: PeerScope::PeerRead,
+            iat_ms: now_ms(),
+        })
+        .unwrap();
+    let auth_hdr = format!("Bearer {tok}");
+    let (pcode_ok, _) = http_req_uds(
+        &paths.peers_sock_path,
+        "GET",
+        "/v1/health",
+        None,
+        &[("Authorization", &auth_hdr)],
+    )
+    .await;
+    assert_eq!(pcode_ok, 200);
+
+    let addr = spawn_remote_tcp(ctx_ok).await;
+    assert_eq!(http_req_tcp(addr, "GET", "/v1/health", None, &[]).await.0, 403);
+    assert_eq!(
+        http_req_tcp(
+            addr,
+            "GET",
+            "/v1/health",
+            None,
+            &[
+                ("Tailscale-User-Login", "owner@example.com"),
+                ("Tailscale-Funnel-Request", "1"),
+            ],
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        http_req_tcp(
+            addr,
+            "GET",
+            "/v1/health",
+            None,
+            &[
+                ("Tailscale-User-Login", "owner@example.com"),
+                ("Tailscale-User-Login", "owner@example.com"),
+            ],
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        http_req_tcp(
+            addr,
+            "GET",
+            "/v1/health",
+            None,
+            &[("Tailscale-User-Login", "evil@example.com")],
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        http_req_tcp(
+            addr,
+            "GET",
+            "/v1/health",
+            None,
+            &[("Tailscale-User-Login", "owner@example.com")],
+        )
+        .await
+        .0,
+        200
+    );
+
+    let paths_503 = temp_paths("auth503");
+    let ctx_503 = AppContext::new(
+        &paths_503,
+        Arc::new(MockTailscale::new(None)),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    let addr_503 = spawn_remote_tcp(ctx_503).await;
+    assert_eq!(
+        http_req_tcp(
+            addr_503,
+            "GET",
+            "/v1/health",
+            None,
+            &[("Tailscale-User-Login", "owner@example.com")],
+        )
+        .await
+        .0,
+        503
+    );
+}
+
+#[tokio::test]
+async fn sse_zero_gap_replay_epoch_mismatch_and_overflow() {
+    let paths = temp_paths("sse");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let epoch = ctx.meta_store.read().hub_epoch;
+
+    {
+        let mut meta = ctx.meta_store.write();
+        for i in 1..=3 {
+            meta.emit(HubPayload::SessionRemoved {
+                session_id: format!("s-{i}"),
+            });
+        }
+    }
+
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: owner@example.com\r\nLast-Event-ID: {epoch}:1\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.contains(&format!("id: {epoch}:2")));
+    assert!(text.contains(&format!("id: {epoch}:3")));
+    drop(s);
+
+    let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req2 = format!(
+        "GET /v1/events?since={}:1 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: owner@example.com\r\n\r\n",
+        epoch + 99
+    );
+    s2.write_all(req2.as_bytes()).await.unwrap();
+    let n2 = tokio::time::timeout(Duration::from_millis(500), s2.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n2]).contains("snapshot_required"));
+    drop(s2);
+
+    {
+        let mut meta = ctx.meta_store.write();
+        for i in 0..(store::meta_store::MAX_REPLAY_EVENTS + 44) {
+            meta.emit(HubPayload::SessionRemoved {
+                session_id: format!("ov-{i}"),
+            });
+        }
+    }
+    let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req3 = format!(
+        "GET /v1/events?since={epoch}:1 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: owner@example.com\r\n\r\n"
+    );
+    s3.write_all(req3.as_bytes()).await.unwrap();
+    let n3 = tokio::time::timeout(Duration::from_millis(500), s3.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n3]).contains("snapshot_required"));
+}
+
+#[tokio::test]
+async fn concurrent_dialog_reply_vs_toast_action_cas_and_archive_undo() {
+    let paths = temp_paths("cas");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let dialog = ctx
+        .seed_dialog(
+            "s-1",
+            "Approve tool?",
+            "Run git reset?",
+            vec!["approve".into(), "deny".into()],
+        )
+        .await;
+
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+    let d_path = format!("/v1/dialogs/{}/reply", dialog.request_id);
+    let t_path = format!("/v1/toasts/{}/action", dialog.toast_id);
+    let (r1, r2) = tokio::join!(
+        http_req_tcp(addr, "POST", &d_path, Some(r#"{"choice":"approve"}"#), &hdrs),
+        http_req_tcp(addr, "POST", &t_path, Some(r#"{"action_id":"opt_1"}"#), &hdrs),
+    );
+    let mut codes = [r1.0, r2.0];
+    codes.sort();
+    assert_eq!(codes, [200, 409]);
+
+    let (_, body) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(r#"{"cwd":"/tmp","title":"S1"}"#),
+        &hdrs,
+    )
+    .await;
+    let created: SessionSummaryLite = serde_json::from_str(&body).unwrap();
+    let (acode, abody) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/archive", created.id),
+        Some("{}"),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(acode, 200);
+    let archived: SessionSummaryLite = serde_json::from_str(&abody).unwrap();
+    assert!(archived.lifecycle.is_archived());
+    assert_eq!(archived.lifecycle.slot_number(), None);
+
+    let (_, boot_json) = http_req_tcp(addr, "GET", "/v1/bootstrap", None, &hdrs).await;
+    let boot: BootstrapResponse = serde_json::from_str(&boot_json).unwrap();
+    let undo_toast = boot
+        .active_toasts
+        .iter()
+        .find(|t| t.id.starts_with("undo:"))
+        .unwrap();
+    let tok = undo_toast.actions[0].undo_token.as_deref().unwrap();
+    let (ucode, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/toasts/{}/action", undo_toast.id),
+        Some(&format!(r#"{{"action_id":"undo","undo_token":"{tok}"}}"#)),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(ucode, 200);
+    assert!(
+        ctx.meta_store.read().sessions[&created.id]
+            .lifecycle
+            .is_active()
+    );
+}
+
+#[tokio::test]
+async fn model_force_interrupt_cas_queued_promotion_and_cas_delete() {
+    let paths = temp_paths("model");
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(PathBuf::new());
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let (_, b1) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp"}"#), &hdrs).await;
+    let empty_s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+    let (_, b2) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp"}"#), &hdrs).await;
+    let s2: SessionSummaryLite = serde_json::from_str(&b2).unwrap();
+
+    // POST /v1/sessions/{id}/activate is removed (R3) -> 404.
+    let (act_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/activate", s2.id),
+        Some("{}"),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(act_code, 404);
+    assert!(ctx.meta_store.read().sessions.contains_key(&empty_s1.id));
+
+    // CAS DELETE with wrong expected_rev -> 409; right expected_rev & only_if_empty -> 200.
+    let (stale_del, _) = http_req_tcp(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{}?expected_rev=999&only_if_empty=true", empty_s1.id),
+        None,
+        &hdrs,
+    )
+    .await;
+    assert_eq!(stale_del, 409);
+
+    let (ok_del, _) = http_req_tcp(
+        addr,
+        "DELETE",
+        &format!(
+            "/v1/sessions/{}?expected_rev={}&only_if_empty=true",
+            empty_s1.id, empty_s1.rev
+        ),
+        None,
+        &hdrs,
+    )
+    .await;
+    assert_eq!(ok_del, 200);
+
+    let (p_code, p_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s2.id),
+        Some(r#"{"text":"hi"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(p_code, 202);
+    let p_val: serde_json::Value = serde_json::from_str(&p_body).unwrap();
+    let cur_seq = p_val["seq"].as_u64().unwrap();
+
+    // DELETE with only_if_empty=true on non-empty/working s2 -> 409.
+    let (non_empty_del, _) = http_req_tcp(
+        addr,
+        "DELETE",
+        &format!("/v1/sessions/{}?only_if_empty=true", s2.id),
+        None,
+        &hdrs,
+    )
+    .await;
+    assert_eq!(non_empty_del, 409);
+
+    let (q_code, q_body) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", s2.id),
+        Some(r#"{"model_id":"gemini-helium","desired_effort":"high"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(q_code, 200);
+    assert!(
+        serde_json::from_str::<SessionSummaryLite>(&q_body)
+            .unwrap()
+            .queued_switch
+            .is_some()
+    );
+
+    let (stale_code, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", s2.id),
+        Some(&format!(
+            r#"{{"model_id":"gemini-helium","desired_effort":"low","force_interrupt_expected_seq":{}}}"#,
+            cur_seq.saturating_sub(1)
+        )),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(stale_code, 409);
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    {
+        let meta = ctx.meta_store.read();
+        let after = &meta.sessions[&s2.id];
+        assert_eq!(after.phase, SessionPhase::Idle);
+        assert_eq!(after.model_id, "gemini-helium");
+        assert!(after.queued_switch.is_none());
+    }
+
+    let (p2_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s2.id),
+        Some(r#"{"text":"second"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(p2_code, 202);
+    let latest_seq = ctx.meta_store.read().seq;
+    let (f_code, f_body) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", s2.id),
+        Some(&format!(
+            r#"{{"model_id":"gemini-pro-orchestrator-neon","desired_effort":"medium","force_interrupt_expected_seq":{latest_seq}}}"#
+        )),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(f_code, 200);
+    let f_sess: SessionSummaryLite = serde_json::from_str(&f_body).unwrap();
+    assert_eq!(f_sess.phase, SessionPhase::Aborted);
+    assert_eq!(f_sess.model_id, "gemini-pro-orchestrator-neon");
+
+    // Image-only prompt with empty text labels both title and user message.
+    let (_, b3) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp"}"#), &hdrs).await;
+    let s3: SessionSummaryLite = serde_json::from_str(&b3).unwrap();
+    let (img_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s3.id),
+        Some(r#"{"text":"","attachments":[{"filename":"shot.png","mime_type":"image/png","base64_data":"iVBORw0KGgo="}]}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(img_code, 202);
+    {
+        let meta = ctx.meta_store.read();
+        assert_eq!(meta.sessions[&s3.id].title, "[attached: shot.png]");
+    }
+    let msgs = ctx.transcript_store.snapshot_messages(&s3.id).await.unwrap();
+    assert_eq!(msgs[0].text, "[attached: shot.png]");
+}
+
+#[tokio::test]
+async fn idle_drain_blocked_by_undo_and_sse_then_preserves_systemd_socket() {
+    let paths = temp_paths("idle");
+    fs::write(&paths.sock_path, b"placeholder").unwrap();
+    fs::write(&paths.peers_sock_path, b"placeholder").unwrap();
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(80),
+        true,
+    )
+    .unwrap();
+
+    let (toast_id, undo_token) = ctx.seed_undo_toast("s-1", 60_000).await;
+    ctx.active_sse_clients.fetch_add(1, Ordering::SeqCst);
+
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained_clone = drained.clone();
+    let watch_ctx = ctx.clone();
+    let rx = ctx.shutdown_tx.subscribe();
+    let watcher = tokio::spawn(async move {
+        watch_ctx.run_idle_watcher().await;
+        if *rx.borrow() {
+            drained_clone.store(true, Ordering::SeqCst);
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(!drained.load(Ordering::SeqCst));
+
+    {
+        let mut meta = ctx.meta_store.write();
+        assert_eq!(
+            meta.toast_engine
+                .resolve_toast_action(&toast_id, "undo", Some(&undo_token), now_ms())
+                .0,
+            agy_protocol::session::CasOutcome::Applied
+        );
+        meta.idle_notify.notify_waiters();
+    }
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(!drained.load(Ordering::SeqCst));
+
+    ctx.active_sse_clients.fetch_sub(1, Ordering::SeqCst);
+    ctx.meta_store.read().idle_notify.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), watcher)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(drained.load(Ordering::SeqCst));
+
+    maybe_unlink_sockets(&ctx.sock_path, &ctx.peers_sock_path, ctx.systemd_managed);
+    assert!(ctx.sock_path.exists());
+    assert!(ctx.peers_sock_path.exists());
+}
+
+#[tokio::test]
+async fn live_acp_ndjson_turn_fs_nofollow_and_toast_permission_roundtrip() {
+    let paths = temp_paths("acp");
+    let ws = paths.state_dir.join("repo");
+    fs::create_dir_all(&ws).unwrap();
+    let real_file = ws.join("note.txt");
+    fs::write(&real_file, b"SAFE_CONTENT").unwrap();
+    let sym_file = ws.join("evil_link.txt");
+    std::os::unix::fs::symlink(&real_file, &sym_file).unwrap();
+
+    let script = paths.state_dir.join("mock_agy.py");
+    let py_body = format!(
+        "#!/usr/bin/env python3\nimport json, sys\nfor raw in sys.stdin:\n    m = json.loads(raw)\n    if m.get('id') == 1:\n        print(json.dumps({{'jsonrpc':'2.0','id':1,'result':{{'protocolVersion':1}}}}), flush=True)\n    elif m.get('id') == 2:\n        print(json.dumps({{'jsonrpc':'2.0','id':2,'result':{{'sessionId':'12345678-aaaa-bbbb-cccc-1234567890ab'}}}}), flush=True)\n    elif m.get('id') == 3:\n        print(json.dumps({{'jsonrpc':'2.0','id':10,'method':'fs/read_text_file','params':{{'path':'note.txt'}}}}), flush=True)\n        r_ok = json.loads(sys.stdin.readline())\n        print(json.dumps({{'jsonrpc':'2.0','id':11,'method':'fs/read_text_file','params':{{'path':{sym_q}}}}}), flush=True)\n        r_sym = json.loads(sys.stdin.readline())\n        assert 'error' in r_sym\n        print(json.dumps({{'jsonrpc':'2.0','id':12,'method':'session/request_permission','params':{{'toolCall':{{'title':'Run cargo test'}},'options':[{{'optionId':'allow_once','name':'Allow'}},{{'optionId':'reject_once','name':'Deny'}}]}}}}), flush=True)\n        r_perm = json.loads(sys.stdin.readline())\n        oid = r_perm['result']['outcome']['optionId']\n        txt = f\"Read={{r_ok['result']['content']}} Perm={{oid}}\"\n        print(json.dumps({{'jsonrpc':'2.0','method':'session/update','params':{{'update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':txt}}}}}}}}), flush=True)\n        print(json.dumps({{'jsonrpc':'2.0','id':3,'result':{{'stopReason':'end_turn'}}}}), flush=True)\n        break\n",
+        sym_q = serde_json::to_string(&sym_file.display().to_string()).unwrap(),
+    );
+    fs::write(&script, py_body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let (_, s_body) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&format!(r#"{{"cwd":"{}"}}"#, ws.display())),
+        &hdrs,
+    )
+    .await;
+    let created: SessionSummaryLite = serde_json::from_str(&s_body).unwrap();
+
+    let (p_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", created.id),
+        Some(r#"{"text":"audit files"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(p_code, 202);
+
+    let mut perm_toast_id = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let meta = ctx.meta_store.read();
+        if let Some(t) = meta
+            .toast_engine
+            .active_stack(now_ms())
+            .into_iter()
+            .find(|t| t.severity == ToastSeverity::ActionRequired)
+        {
+            perm_toast_id = Some(t.id);
+            break;
+        }
+    }
+    let tid = perm_toast_id.expect("expected live ACP permission toast");
+
+    let (acode, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/toasts/{tid}/action"),
+        Some(r#"{"action_id":"opt_0"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(acode, 200);
+
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if ctx.meta_store.read().sessions[&created.id].phase == SessionPhase::Idle {
+            break;
+        }
+    }
+    let (d_code, d_raw) =
+        http_req_tcp(addr, "GET", &format!("/v1/sessions/{}", created.id), None, &hdrs).await;
+    assert_eq!(d_code, 200);
+    let detail: SessionDetailEnvelope = serde_json::from_str(&d_raw).unwrap();
+    assert_eq!(detail.summary.phase, SessionPhase::Idle);
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.role == MessageRole::Assistant
+                && m.text.contains("Read=SAFE_CONTENT Perm=allow_once")),
+        "messages: {:?}",
+        detail.messages
+    );
+}
+
+#[tokio::test]
+async fn lock_toggle_200_and_non_utf8_duplicate_tailscale_header_403() {
+    let paths = temp_paths("lock_and_hdr");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut raw_req = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTailscale-User-Login: owner@example.com\r\nTailscale-User-Login: ".to_vec();
+    raw_req.extend_from_slice(&[0xff, 0xfe]);
+    raw_req.extend_from_slice(b"\r\n\r\n");
+    s.write_all(&raw_req).await.unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"));
+
+    let (_, b1) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp"}"#), &hdrs).await;
+    let sess: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+    let (l_code, l_body) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"locked":true}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(l_code, 200, "lock body: {l_body}");
+    let locked_sess: SessionSummaryLite = serde_json::from_str(&l_body).unwrap();
+    assert_eq!(locked_sess.model_locked_by.as_deref(), Some("user"));
+
+    let (b_code, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"model_id":"gemini-pro-orchestrator-neon"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(b_code, 409);
+
+    let _dlg = ctx
+        .seed_dialog(
+            sess.id.as_str(),
+            "Perm",
+            "Run?",
+            vec!["Allow".into(), "Deny".into()],
+        )
+        .await;
+    assert_eq!(ctx.meta_store.read().toast_engine.pending_dialogs_count(), 1);
+    let (c_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/cancel", sess.id),
+        Some("{}"),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(c_code, 200);
+    assert_eq!(ctx.meta_store.read().toast_engine.pending_dialogs_count(), 0);
+}
+
+#[tokio::test]
+async fn persistent_acp_mid_turn_prompt_queue_autodrain_and_elicitation_cas() {
+    let paths = temp_paths("w3-persist");
+    fs::create_dir_all(&paths.state_dir).unwrap();
+    let mock_py = paths.state_dir.join("mock_agy.py");
+    fs::write(
+        &mock_py,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+turn = 0
+pid = os.getpid()
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-persist-1"}})
+    elif m == "session/prompt":
+        turn += 1
+        if turn == 1:
+            send({"jsonrpc": "2.0", "id": "elic-1", "method": "elicitation/create", "params": {"message": "Need name", "mode": "form", "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}})
+            ans = json.loads(sys.stdin.readline())
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-persist-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"t1-pid={pid}-ans={ans.get('result',{}).get('action','')}"}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-persist-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"t2-pid={pid}"}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(mock_py);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (st_c, body_c) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&body_c).unwrap();
+    let sid = created.id.clone();
+
+    let (st_p1, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/prompt"),
+        Some(r#"{"text":"first turn"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_p1, 202);
+
+    let mut req_id = None;
+    for _ in 0..60 {
+        let elics = ctx.meta_store.read().toast_engine.pending_elicitations();
+        if let Some(e) = elics.first() {
+            req_id = Some(e.request_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let req_id = req_id.expect("elicitation/create should arrive");
+
+    let (st_p2, body_p2) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/prompt"),
+        Some(r#"{"text":"second turn","delivery":"immediate_or_queue"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_p2, 202);
+    let p2_val: serde_json::Value = serde_json::from_str(&body_p2).unwrap();
+    assert_eq!(p2_val["queued"], true);
+
+    let (st_bad, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/elicitations/{req_id}/reply"),
+        Some(r#"{"action":"accept","values":{}}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_bad, 400);
+
+    let (st_ok, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/elicitations/{req_id}/reply"),
+        Some(r#"{"action":"accept","values":{"name":"alice"}}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ok, 200);
+    let (st_dup, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/elicitations/{req_id}/reply"),
+        Some(r#"{"action":"decline","values":{}}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_dup, 409);
+
+    let mut t1 = String::new();
+    let mut t2 = String::new();
+    for _ in 0..80 {
+        let msgs = ctx.transcript_store.snapshot_messages(&sid).await.unwrap();
+        for m in msgs {
+            if m.text.contains("t1-pid=") {
+                t1 = m.text.clone();
+            }
+            if m.text.contains("t2-pid=") {
+                t2 = m.text;
+            }
+        }
+        if !t1.is_empty() && !t2.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t1.contains("ans=accept"), "got t1={t1}");
+    let pid1 = t1.split("t1-pid=").nth(1).unwrap().split('-').next().unwrap();
+    let pid2 = t2.split("t2-pid=").nth(1).unwrap();
+    assert_eq!(pid1, pid2, "Turn 2 must run on same persistent PID");
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn single_writer_config_btw_promote_rename_delete_and_workspaces() {
+    let paths = temp_paths("w3-cfg");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx).await;
+
+    let (st_cfg, _) = http_req_tcp(addr, "GET", "/v1/config", None, &[]).await;
+    assert_eq!(st_cfg, 200);
+
+    let (st_c, body_c) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "old" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&body_c).unwrap();
+    let sid = created.id.clone();
+
+    let (st_r, body_r) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/rename"),
+        Some(r#"{"title":"renamed"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_r, 200);
+    let renamed: SessionSummaryLite = serde_json::from_str(&body_r).unwrap();
+    assert_eq!(renamed.title, "renamed");
+
+    let (st_btw, body_btw) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/btw"),
+        Some(r#"{"action":"promote_tab","tab_id":"btw-1"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_btw, 200);
+    let btw_val: serde_json::Value = serde_json::from_str(&body_btw).unwrap();
+    let child_id = btw_val["promoted_session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(btw_val["promoted_session"]["parent_id"], sid.as_str());
+    assert_eq!(btw_val["promoted_session"]["touched"], true);
+
+    let (st_ws, body_ws) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/workspaces",
+        Some(r#"{"action":"save","name":"main"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ws, 200);
+    let ws_val: serde_json::Value = serde_json::from_str(&body_ws).unwrap();
+    assert!(ws_val["saved_sessions"].as_u64().unwrap() >= 2);
+
+    let (st_d, _) = http_req_tcp(addr, "DELETE", &format!("/v1/sessions/{child_id}"), None, &[]).await;
+    assert_eq!(st_d, 200);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn df14_update_config_rejects_non_loopback_url_with_400() {
+    let paths = temp_paths("df14");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx).await;
+
+    let mut cfg = PiAgyConfig::default();
+    cfg.gemini_web.server_url = "http://100.64.0.9:8787".into();
+    let (st, _) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/config",
+        Some(&serde_json::to_string(&cfg).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 400);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn df10_failed_or_aborted_session_halts_queued_prompt_drain() {
+    let paths = temp_paths("df10");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (st_c, body_c) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&body_c).unwrap();
+    let sid = created.id.clone();
+
+    ctx.coordinator.test_push_queued_prompt(
+        &sid,
+        AcpPromptJob {
+            message_id: "m-queued".into(),
+            text: "should stay queued".into(),
+            attachments: Vec::new(),
+            is_compact: false,
+        },
+    );
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&sid).unwrap().phase = SessionPhase::Failed;
+    }
+    ctx.dispatch_next_queued(sid.0.clone()).await;
+    assert_eq!(
+        ctx.coordinator.test_queued_len(&sid),
+        1
+    );
+
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&sid).unwrap().phase = SessionPhase::Aborted;
+    }
+    ctx.dispatch_next_queued(sid.0.clone()).await;
+    assert_eq!(
+        ctx.coordinator.test_queued_len(&sid),
+        1
+    );
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn unarchive_restores_lifecycle_btw_abort_and_agy_commands() {
+    let paths = temp_paths("b1");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (st_c, body_c) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&body_c).unwrap();
+    let sid = created.id.clone();
+
+    let (st_arch, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/archive"),
+        Some("{}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st_arch, 200);
+    assert!(ctx.meta_store.read().sessions[&sid].lifecycle.is_archived());
+
+    let (st_un, body_un) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/unarchive"),
+        Some("{}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st_un, 200);
+    let unarchived: SessionSummaryLite = serde_json::from_str(&body_un).unwrap();
+    assert!(unarchived.lifecycle.is_active());
+    assert!(unarchived.lifecycle.slot_number().is_some());
+
+    let tab_id = "btw-1".to_string();
+    {
+        let mut meta = ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&sid).unwrap();
+        entry.btw_tabs[0].working = true;
+        entry.btw_tabs[0].queued_prompts.push("queued-1".into());
+    }
+    let (st_b, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{sid}/btw"),
+        Some(&serde_json::json!({ "action": "abort_tab", "tab_id": tab_id }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_b, 200);
+    {
+        let meta = ctx.meta_store.read();
+        let tab = &meta.sessions[&sid].btw_tabs[0];
+        assert!(!tab.working);
+        assert!(tab.queued_prompts.is_empty());
+    }
+
+    for req in [
+        agy_protocol::wire::AgyCommandRequest::GwReload,
+        agy_protocol::wire::AgyCommandRequest::GwSave,
+        agy_protocol::wire::AgyCommandRequest::MemoryStatus,
+        agy_protocol::wire::AgyCommandRequest::MemorySync,
+        agy_protocol::wire::AgyCommandRequest::RotatePeerKey,
+        agy_protocol::wire::AgyCommandRequest::ReloadConfig,
+    ] {
+        let (st_cmd, body_cmd) = http_req_tcp(
+            addr,
+            "POST",
+            "/v1/agy/command",
+            Some(&serde_json::to_string(&req).unwrap()),
+            &[],
+        )
+        .await;
+        assert_eq!(st_cmd, 200, "cmd failed: {body_cmd}");
+        let v: serde_json::Value = serde_json::from_str(&body_cmd).unwrap();
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn persistence_reloads_sessions_catalog_pins_resets_working_acp_to_failed_and_recovers_corrupt() {
+    let paths = temp_paths("b1b-persist");
+    ensure_dir_0700(&paths.state_dir).unwrap();
+    fs::write(paths.state_dir.join("sessions-meta.json"), "{not-valid-json").unwrap();
+    fs::write(paths.state_dir.join("catalog.json"), "{broken").unwrap();
+    fs::write(paths.state_dir.join("pinned_models.json"), "not-an-array").unwrap();
+
+    let ctx_rec = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    {
+        let meta = ctx_rec.meta_store.read();
+        assert!(meta.sessions.is_empty());
+        assert!(meta.pinned_model_ids.is_empty());
+        assert!(!meta.models.is_empty());
+    }
+    drop(ctx_rec);
+
+    let ctx1 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr1 = spawn_operator_tcp(ctx1.clone()).await;
+
+    let cwd = paths.state_dir.display().to_string();
+    let (st_c, created) = http_req_tcp(
+        addr1,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "title": "Persisted Chat" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c, 201);
+    let s1: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let (st_pin, _) = http_req_tcp(
+        addr1,
+        "PUT",
+        "/v1/catalog/pins/claude-opus-4.6",
+        Some("{}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st_pin, 200);
+
+    let msg = ChatMessage {
+        id: "msg-kept".into(),
+        role: MessageRole::User,
+        text: "survive restart".into(),
+        thought: None,
+        created_at_ms: 1,
+        tool_calls: Vec::new(),
+        is_recovered: false,
+    };
+    ctx1.transcript_store
+        .append_messages(&s1.id, &[msg])
+        .await
+        .unwrap();
+
+    let persisted = {
+        let mut meta = ctx1.meta_store.write();
+        let custom_model = ModelEntry {
+            id: "acp-persisted-model".into(),
+            name: "ACP Persisted".into(),
+            provider: ProviderKind::AntigravityAcp,
+            ..Default::default()
+        };
+        meta.catalog_slices.antigravity.push(custom_model);
+        let agy_snap = meta.catalog_slices.antigravity.clone();
+        let entry = meta.sessions.get_mut(&s1.id).unwrap();
+        entry.phase = SessionPhase::Working;
+        entry.queued_switch = Some(QueuedModelSwitch {
+            model_id: "claude-opus-4.6".into(),
+            desired_effort: EffortLevel::High,
+            effective_effort: EffortLevel::High,
+            expected_seq: 1,
+        });
+        entry.message_count = 1;
+        entry.touched = true;
+        let p = meta.to_persisted_meta_file();
+        drop(meta);
+        ctx1.persist_catalog_snapshot(&agy_snap);
+        p
+    };
+    ctx1.persist_meta_snapshot(&persisted);
+
+    #[cfg(unix)]
+    {
+        for name in ["sessions-meta.json", "catalog.json", "pinned_models.json"] {
+            let mode = fs::metadata(paths.state_dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name} must have mode 0600");
+        }
+    }
+
+    let ctx2 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr2 = spawn_operator_tcp(ctx2.clone()).await;
+    {
+        let meta = ctx2.meta_store.read();
+        assert_eq!(meta.pinned_model_ids, vec!["claude-opus-4.6".to_string()]);
+        assert!(meta.models.iter().any(|m| m.id == "acp-persisted-model"));
+        let entry = meta.sessions.get(&s1.id).expect("session reloaded");
+        assert_eq!(entry.phase, SessionPhase::Failed);
+        assert!(entry.last_completed_turn_seq > entry.last_read_seq);
+        assert!(entry.queued_switch.is_none());
+    }
+    let msgs = ctx2.transcript_store.snapshot_messages(&s1.id).await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].text, "survive restart");
+
+    let (st_c2, created2) = http_req_tcp(
+        addr2,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "title": "Next Chat" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_c2, 201);
+    let s2: SessionSummaryLite = serde_json::from_str(&created2).unwrap();
+    assert_ne!(s2.id, s1.id);
+    assert!(s2.lifecycle.slot_number() > s1.lifecycle.slot_number());
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn acp_send_prompt_error_transitions_to_failed_and_aborts_pending_inputs() {
+    let paths = temp_paths("b1b-acp-err");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let cwd = paths.state_dir.display().to_string();
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd }).to_string()),
+        &[],
+    )
+    .await;
+    let s: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let dialog = ctx
+        .seed_dialog(
+            s.id.as_str(),
+            "Confirm",
+            "Proceed?",
+            vec!["Allow".into(), "Deny".into()],
+        )
+        .await;
+    let elic_id = "elic-b1b".to_string();
+    let (etx, _erx) = oneshot::channel();
+    ctx.coordinator.test_insert_elicitation_waiter(elic_id.clone(), etx);
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.toast_engine.register_elicitation(
+            ElicitationRequest {
+                request_id: elic_id.clone(),
+                session_id: s.id.0.clone(),
+                toast_id: "tst-elic-b1b".into(),
+                is_url: false,
+                title: "Need input".into(),
+                message: "Fill in field".into(),
+                url: None,
+                fields: Vec::new(),
+                created_at_ms: now_ms(),
+            },
+            now_ms(),
+        );
+        let entry = meta.sessions.get_mut(&s.id).unwrap();
+        entry.phase = SessionPhase::Working;
+    }
+    ctx.coordinator.test_set_active_prompt(&s.id, Some("asst-err-1".into()));
+    ctx.transcript_store
+        .append_messages(
+            &s.id,
+            &[ChatMessage {
+                id: "asst-err-1".into(),
+                role: MessageRole::Assistant,
+                text: String::new(),
+                thought: None,
+                created_at_ms: now_ms(),
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+        )
+        .await
+        .unwrap();
+
+    handle_acp_send_prompt_error(
+        ctx.clone(),
+        s.id.clone(),
+        "asst-stale".into(),
+        "stale error".into(),
+    )
+    .await;
+
+    {
+        let meta = ctx.meta_store.read();
+        assert_eq!(meta.sessions[&s.id].phase, SessionPhase::Working);
+        assert!(ctx.coordinator.test_has_elicitation_waiter(&elic_id));
+        assert_eq!(meta.toast_engine.pending_dialogs_count(), 1);
+        assert_eq!(meta.toast_engine.pending_elicitations_count(), 1);
+    }
+
+    handle_acp_send_prompt_error(
+        ctx.clone(),
+        s.id.clone(),
+        "asst-err-1".into(),
+        "binary exited 127".into(),
+    )
+    .await;
+
+    {
+        let meta = ctx.meta_store.read();
+        assert_eq!(meta.sessions[&s.id].phase, SessionPhase::Failed);
+        assert!(!ctx.coordinator.test_has_dialog_waiter(&dialog.request_id));
+        assert!(!ctx.coordinator.test_has_elicitation_waiter(&elic_id));
+        assert_eq!(meta.toast_engine.pending_dialogs_count(), 0);
+        assert_eq!(meta.toast_engine.pending_elicitations_count(), 0);
+        assert!(
+            meta.toast_engine
+                .inbox()
+                .iter()
+                .any(|t| t.severity == ToastSeverity::Error
+                    && t.body.contains("binary exited 127"))
+        );
+    }
+    let msgs = ctx.transcript_store.snapshot_messages(&s.id).await.unwrap();
+    let msg = msgs.iter().find(|m| m.id == "asst-err-1").unwrap();
+    assert_eq!(msg.text, "ACP worker error: binary exited 127");
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn warn_missing_acp_bin_emits_diagnostic_and_warning_toast_only_when_enabled() {
+    let paths = temp_paths("b1b-warn-bin");
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    assert!(!ctx.warn_missing_acp_bin);
+    ctx.warn_missing_acp_bin = true;
+    ctx.acp_bin_override = Some(PathBuf::new());
+
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let cwd = paths.state_dir.display().to_string();
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd }).to_string()),
+        &[],
+    )
+    .await;
+    let s: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let (st_p, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s.id),
+        Some(r#"{"text":"hello"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(st_p, 202);
+
+    let msgs = ctx.transcript_store.snapshot_messages(&s.id).await.unwrap();
+    assert!(msgs.iter().any(|m| {
+        m.role == MessageRole::Assistant
+            && m.text == "Antigravity ACP binary ('agy') not found on PATH or ~/.local/bin/agy."
+    }));
+    assert!(
+        ctx.meta_store
+            .read()
+            .toast_engine
+            .inbox()
+            .iter()
+            .any(|t| t.severity == ToastSeverity::Warning
+                && t.body
+                    == "Antigravity ACP binary ('agy') not found on PATH or ~/.local/bin/agy.")
+    );
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn create_session_fork_validates_parent_and_clones_state_with_fresh_btw() {
+    let paths = temp_paths("b1b-fork");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let cwd = paths.state_dir.display().to_string();
+
+    let (st_missing, _) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "parent_id": "sess-does-not-exist" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_missing, 404);
+
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "title": "Origin", "model_id": "gemini-helium" }).to_string()),
+        &[],
+    )
+    .await;
+    let parent: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&parent.id).unwrap();
+        entry.desired_effort = EffortLevel::High;
+        entry.effective_effort = EffortLevel::High;
+        entry.mode = PermissionMode::Auto;
+        entry.message_count = 1;
+        entry.touched = true;
+        entry.btw_tabs.push(BtwTab {
+            id: "btw-2".into(),
+            index: 2,
+            model_name: "Claude Opus 4.6".into(),
+            messages: Vec::new(),
+            working: false,
+            queued_prompts: Vec::new(),
+        });
+    }
+    ctx.transcript_store
+        .append_messages(
+            &parent.id,
+            &[ChatMessage {
+                id: "m1".into(),
+                role: MessageRole::User,
+                text: "seed prompt".into(),
+                thought: None,
+                created_at_ms: 10,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let (st_fork, fork_body) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "parent_id": parent.id }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_fork, 201);
+    let fork: SessionSummaryLite = serde_json::from_str(&fork_body).unwrap();
+    assert_eq!(fork.title, "Origin (fork)");
+    assert_eq!(fork.model_id, "gemini-helium");
+    assert_eq!(fork.desired_effort, EffortLevel::High);
+    assert_eq!(fork.effective_effort, EffortLevel::High);
+    assert_eq!(fork.mode, PermissionMode::Auto);
+    assert_eq!(fork.message_count, 1);
+    assert!(fork.touched);
+
+    let fmsgs = ctx.transcript_store.snapshot_messages(&fork.id).await.unwrap();
+    assert_eq!(fmsgs.len(), 1);
+    assert_eq!(fmsgs[0].text, "seed prompt");
+    let meta = ctx.meta_store.read();
+    assert_eq!(meta.sessions[&fork.id].btw_tabs.len(), 1);
+    assert_eq!(meta.sessions[&fork.id].btw_tabs[0].id, "btw-1");
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn corrupt_reload_preserves_last_good_slices_and_redacts_secrets() {
+    let paths = temp_paths("rf1");
+    let agent = paths.state_dir.join("agent");
+    fs::create_dir_all(&agent).unwrap();
+    let models_path = agent.join("models.json");
+    fs::write(
+        &models_path,
+        r#"{"providers":{"opencode-free":{"apiKey":"sk-super-secret-rf1","models":[{"id":"deepseek-v4.1-flash-1214-free","name":"DeepSeek","reasoning":true}]}}}"#,
+    )
+    .unwrap();
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.agent_dir = agent;
+    assert!(ctx.reload_disk_slices_into_meta().0);
+    assert!(
+        ctx.meta_store
+            .read()
+            .models
+            .iter()
+            .any(|m| m.canonical_key() == "opencode-free/deepseek-v4.1-flash-1214-free")
+    );
+
+    fs::write(&models_path, r#"{"providers": "sk-super-secret-rf1-broken""#).unwrap();
+    ctx.disk_cache.invalidate_all();
+    let _ = ctx.reload_disk_slices_into_meta();
+    let meta = ctx.meta_store.read();
+    assert!(
+        meta.models
+            .iter()
+            .any(|m| m.canonical_key() == "opencode-free/deepseek-v4.1-flash-1214-free")
+    );
+    assert!(!format!("{:?}", meta.models).contains("sk-super-secret-rf1"));
+    assert!(!format!("{:?}", meta.toast_engine).contains("sk-super-secret-rf1"));
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn catalog_slices_isolate_refreshes_and_do_not_resurrect_deleted_external_providers() {
+    let paths = temp_paths("rf2");
+    let agent = paths.state_dir.join("agent");
+    fs::create_dir_all(&agent).unwrap();
+    let models_path = agent.join("models.json");
+    fs::write(
+        &models_path,
+        r#"{"providers":{"opencode-free":{"models":[{"id":"ds-1","name":"DS1"}]}}}"#,
+    )
+    .unwrap();
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.agent_dir = agent;
+    assert!(ctx.reload_disk_slices_into_meta().0);
+
+    let agy_snap = {
+        let mut meta = ctx.meta_store.write();
+        meta.catalog_slices.antigravity.push(ModelEntry {
+            id: "acp-fresh".into(),
+            name: "ACP Fresh".into(),
+            family: "Gemini".into(),
+            supported_efforts: vec![EffortLevel::High],
+            quota_group_key: Some("gemini".into()),
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: ProviderSourceKind::Extension,
+            default_effort: None,
+        });
+        meta.models = meta
+            .catalog_slices
+            .merge_sorted(&meta.runtime_config.model_effort);
+        assert!(meta.models.iter().any(|m| m.canonical_key() == "opencode-free/ds-1"));
+        assert!(meta.models.iter().any(|m| m.id == "acp-fresh"));
+        meta.catalog_slices.antigravity.clone()
+    };
+    ctx.persist_catalog_snapshot(&agy_snap);
+
+    fs::remove_file(&models_path).unwrap();
+    ctx.disk_cache.invalidate_all();
+    assert!(ctx.reload_disk_slices_into_meta().0);
+    {
+        let meta = ctx.meta_store.read();
+        assert!(!meta.models.iter().any(|m| m.provider_slug() == "opencode-free"));
+        assert!(meta.models.iter().any(|m| m.id == "acp-fresh"));
+    }
+    let persisted = fs::read_to_string(paths.state_dir.join("catalog.json")).unwrap();
+    assert!(!persisted.contains("opencode-free"));
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn external_provider_selection_persists_slug_skips_acp_config_and_blocks_prompt_cleanly() {
+    let paths = temp_paths("rf3");
+    let agent = paths.state_dir.join("agent");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("models.json"),
+        r#"{"providers":{"opencode-free":{"models":[{"id":"deepseek-v4.1-flash-1214-free","name":"DeepSeek","reasoning":true},{"id":"gemini-helium","name":"Helium External","reasoning":true}]}}}"#,
+    )
+    .unwrap();
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.agent_dir = agent;
+    let _ = ctx.reload_disk_slices_into_meta();
+
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.display().to_string(), "title": "Ext" }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+    let (m_code, m_body) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"model_id":"opencode-free/deepseek-v4.1-flash-1214-free","desired_effort":"high"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(m_code, 200, "model body: {m_body}");
+    let updated: SessionSummaryLite = serde_json::from_str(&m_body).unwrap();
+    assert_eq!(updated.provider, ProviderKind::External);
+    assert_eq!(updated.provider_slug.as_deref(), Some("opencode-free"));
+
+    let (p_code, p_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"hello external"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p_code, 400, "prompt body: {p_body}");
+    assert!(p_body.contains("external_provider_unsupported"));
+
+    let (c_code, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"model_id":"opencode-free/gemini-helium","desired_effort":"high"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(c_code, 200);
+    let (e_code, e_body) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"desired_effort":"low"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(e_code, 200);
+    let eff_updated: SessionSummaryLite = serde_json::from_str(&e_body).unwrap();
+    assert_eq!(eff_updated.provider, ProviderKind::External);
+    assert_eq!(eff_updated.provider_slug.as_deref(), Some("opencode-free"));
+
+    let (cp_code, cp_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"hello colliding external"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(cp_code, 400, "collide prompt body: {cp_body}");
+    assert!(cp_body.contains("external_provider_unsupported"));
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn dispatch_next_queued_emits_assistant_placeholder_message() {
+    let paths = temp_paths("queued-placeholder");
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(paths.state_dir.join("nonexistent-agy"));
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let (code, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.display().to_string(), "title": "Q" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 201, "create body: {created}");
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+    ctx.coordinator.test_push_queued_prompt(
+        &sess.id,
+        AcpPromptJob {
+            message_id: "asst-q1".into(),
+            text: "run queued".into(),
+            attachments: Vec::new(),
+            is_compact: false,
+        },
+    );
+
+    ctx.dispatch_next_queued(sess.id.0.clone()).await;
+    let msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, MessageRole::User);
+    assert_eq!(msgs[1].role, MessageRole::Assistant);
+    assert_eq!(msgs[1].id, "asst-q1");
+    let appended_asst = ctx.meta_store.read().replay.iter().any(|env| {
+        matches!(
+            &env.payload,
+            HubPayload::MessageAppended { session_id, message }
+                if session_id == sess.id.as_str()
+                    && message.id == "asst-q1"
+                    && message.role == MessageRole::Assistant
+        )
+    });
+    assert!(appended_asst);
+    let _ = ctx.shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn idle_reaper_fires_with_idle_acp_worker_and_reaps_children() {
+    let paths = temp_paths("idle-reap-worker");
+    let script = paths.state_dir.join("idle_worker.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    m = json.loads(raw)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif meth == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-idle-1"}}), flush=True)
+    elif meth == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif meth == "session/close":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        break
+    elif mid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(80),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let (pcode, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"quick turn"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(pcode, 202);
+
+    for _ in 0..80 {
+        if ctx.meta_store.read().sessions[&sess.id].phase == SessionPhase::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].phase, SessionPhase::Idle);
+    // Live idle acp_worker child MUST NOT block AppContext::is_idle().
+    assert_eq!(ctx.acp_manager().active_worker_count(), 1);
+    assert!(ctx.is_idle().await);
+
+    let rx = ctx.shutdown_tx.subscribe();
+    let watch_ctx = ctx.clone();
+    let watcher = tokio::spawn(async move {
+        watch_ctx.run_idle_watcher().await;
+    });
+    tokio::time::timeout(Duration::from_secs(4), watcher)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*rx.borrow());
+    assert_eq!(ctx.acp_manager().active_worker_count(), 0);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn per_device_focus_never_suppresses_remote_unread_or_unarchives() {
+    let paths = temp_paths("focus-unread");
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(PathBuf::new());
+    let addr = spawn_remote_tcp(ctx.clone()).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let (_, b1) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp","title":"S1"}"#), &hdrs).await;
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+    let (_, b2) = http_req_tcp(addr, "POST", "/v1/sessions", Some(r#"{"cwd":"/tmp","title":"S2"}"#), &hdrs).await;
+    let s2: SessionSummaryLite = serde_json::from_str(&b2).unwrap();
+
+    let (arch_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/archive", s1.id),
+        Some("{}"),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(arch_code, 200);
+
+    // Remote GET on archived S1 must NOT unarchive it.
+    let (get_s1_code, get_s1_body) =
+        http_req_tcp(addr, "GET", &format!("/v1/sessions/{}", s1.id), None, &hdrs).await;
+    assert_eq!(get_s1_code, 200);
+    let s1_env: SessionDetailEnvelope = serde_json::from_str(&get_s1_body).unwrap();
+    assert!(s1_env.summary.lifecycle.is_archived());
+
+    // Remote client opens S2 AND S2 completes a turn -> unread_done MUST become true!
+    let (get_s2_code, _) =
+        http_req_tcp(addr, "GET", &format!("/v1/sessions/{}", s2.id), None, &hdrs).await;
+    assert_eq!(get_s2_code, 200);
+
+    let (p_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s2.id),
+        Some(r#"{"text":"work"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(p_code, 202);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let (_, after_s2_body) =
+        http_req_tcp(addr, "GET", &format!("/v1/sessions/{}", s2.id), None, &hdrs).await;
+    let s2_env: SessionDetailEnvelope = serde_json::from_str(&after_s2_body).unwrap();
+    assert!(s2_env.summary.unread_done);
+    assert_eq!(s2_env.summary.bucket, Some(TriageBucket::NeedsDecision));
+
+    // Explicit POST /v1/sessions/{id}/read clears unread_done.
+    let (read_code, read_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/read", s2.id),
+        Some(&format!(r#"{{"up_to_seq":{}}}"#, s2_env.summary.last_completed_turn_seq)),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(read_code, 200);
+    let s2_read: SessionSummaryLite = serde_json::from_str(&read_body).unwrap();
+    assert!(!s2_read.unread_done);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn per_connection_tailscale_whois_and_standalone_dual_uds() {
+    let paths = temp_paths("whois-dual-uds");
+    let standalone = bind_standalone_uds(&paths).unwrap();
+    assert!(paths.sock_path.exists());
+    assert!(paths.peers_sock_path.exists());
+    assert_eq!(
+        classify_systemd_unix_listener(&standalone.hub_listener).unwrap(),
+        SystemdUnixKind::OperatorHub
+    );
+    assert_eq!(
+        classify_systemd_unix_listener(&standalone.peers_listener).unwrap(),
+        SystemdUnixKind::AgentPeers
+    );
+
+    let unknown_sock_path = paths.runtime_dir.join("evil.sock");
+    let unknown_listener = StdUnixListener::bind(&unknown_sock_path).unwrap();
+    assert!(classify_systemd_unix_listener(&unknown_listener).is_err());
+
+    let ts_provider = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let ctx = AppContext::new(
+        &paths,
+        ts_provider.clone(),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+
+    let hub_l = PeerCredUnixListener::from_std(standalone.hub_listener).unwrap();
+    let peers_l = PeerCredUnixListener::from_std(standalone.peers_listener).unwrap();
+    let hub_app = build_operator_unix_router(ctx.clone());
+    let peers_app = build_agent_peers_router(ctx.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(hub_l, hub_app).await;
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(peers_l, peers_app).await;
+    });
+    let tcp_addr = spawn_remote_tcp(ctx.clone()).await;
+
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+    // Remote :8788 forbids organizer_triage: true (403) and omits /v1/config & /v1/peers (404).
+    let (org_remote_code, _) = http_req_tcp(
+        tcp_addr,
+        "POST",
+        "/v1/sessions",
+        Some(r#"{"cwd":"/tmp","organizer_triage":true}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(org_remote_code, 403);
+    assert_eq!(
+        http_req_tcp(tcp_addr, "GET", "/v1/config", None, &hdrs).await.0,
+        404
+    );
+    assert_eq!(
+        http_req_tcp(tcp_addr, "GET", "/v1/peers", None, &hdrs).await.0,
+        404
+    );
+
+    // Spoofed local TCP socket where tailscale whois returns mismatch -> 403.
+    *ts_provider.whois_override.write().unwrap() = Some(Ok("other@example.com".into()));
+    assert_eq!(
+        http_req_tcp(tcp_addr, "GET", "/v1/health", None, &hdrs).await.0,
+        403
+    );
+    *ts_provider.whois_override.write().unwrap() = None;
+
+    // Operator hub.sock allows organizer_triage: true and creates session.
+    let (op_c, op_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(r#"{"cwd":"/tmp","title":"Target","organizer_triage":true}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(op_c, 201);
+    let created: SessionSummaryLite = serde_json::from_str(&op_body).unwrap();
+    assert!(created.organizer_triage);
+
+    // peers.sock enforces Bearer token scopes: PeerRead -> 403 on PATCH triage, OrganizerTriage -> 200.
+    let read_tok = ctx
+        .peer_signer
+        .mint(&PeerTokenClaims {
+            sid: SessionId::from("cli-other"),
+            acp_sid: None,
+            scope: PeerScope::PeerRead,
+            iat_ms: now_ms(),
+        })
+        .unwrap();
+    let org_tok = ctx
+        .peer_signer
+        .mint(&PeerTokenClaims {
+            sid: created.id.clone(),
+            acp_sid: None,
+            scope: PeerScope::OrganizerTriage,
+            iat_ms: now_ms(),
+        })
+        .unwrap();
+
+    let (pr_triage, _) = http_req_uds(
+        &paths.peers_sock_path,
+        "PATCH",
+        &format!("/v1/sessions/{}/triage", created.id),
+        Some(r#"{"expected_triage_rev":1,"parked":true}"#),
+        &[("Authorization", &format!("Bearer {read_tok}"))],
+    )
+    .await;
+    assert_eq!(pr_triage, 403);
+
+    let (pr_prompt, _) = http_req_uds(
+        &paths.peers_sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", created.id),
+        Some(r#"{"text":"hi"}"#),
+        &[("Authorization", &format!("Bearer {org_tok}"))],
+    )
+    .await;
+    assert_eq!(pr_prompt, 404);
+
+    let (org_triage, _) = http_req_uds(
+        &paths.peers_sock_path,
+        "PATCH",
+        &format!("/v1/sessions/{}/triage", created.id),
+        Some(r#"{"expected_triage_rev":1,"parked":true,"cluster":"ops"}"#),
+        &[("Authorization", &format!("Bearer {org_tok}"))],
+    )
+    .await;
+    assert_eq!(org_triage, 200);
+
+    let (peers_list_code, peers_list_body) = http_req_uds(
+        &paths.peers_sock_path,
+        "GET",
+        "/v1/peers?cluster=ops",
+        None,
+        &[("Authorization", &format!("Bearer {read_tok}"))],
+    )
+    .await;
+    assert_eq!(peers_list_code, 200);
+    let peers: Vec<PeerSessionView> = serde_json::from_str(&peers_list_body).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].cluster.as_deref(), Some("ops"));
+    assert!(peers[0].parked);
+
+    // Standalone shutdown unlinks BOTH hub.sock and peers.sock.
+    drop(standalone.lock);
+    maybe_unlink_sockets(&paths.sock_path, &paths.peers_sock_path, false);
+    assert!(!paths.sock_path.exists());
+    assert!(!paths.peers_sock_path.exists());
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn btw_prompt_route_and_folders_and_client_msg_id_dedup() {
+    let paths = temp_paths("btw-dedup");
+    let proj = paths.state_dir.join("my-proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]").unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(PathBuf::new());
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": proj.display().to_string(), "title": "Main" }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    // /btw prompt action appends messages and emits BtwUpdated.
+    let btw_prompt = BtwActionRequest::Prompt {
+        tab_id: "btw-1".into(),
+        text: "side question".into(),
+        attachments: Vec::new(),
+    };
+    let (btw_code, btw_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&btw_prompt).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(btw_code, 200);
+    let btw_resp: agy_protocol::wire::BtwActionResponse =
+        serde_json::from_str(&btw_body).unwrap();
+    assert_eq!(btw_resp.tabs[0].messages.len(), 2);
+    assert_eq!(btw_resp.tabs[0].messages[0].text, "side question");
+    assert_eq!(btw_resp.tabs[0].messages[1].text, "[/btw] side question");
+
+    // client_msg_id deduplicates retries; empty client_msg_id skips dedup.
+    let (p1, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"client_msg_id":"cid-1","text":"once"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p1, 202);
+    let (p1_dup, p1_dup_body) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"client_msg_id":"cid-1","text":"once"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p1_dup, 202);
+    assert!(p1_dup_body.contains("\"deduplicated\":true"));
+
+    // Folders routes work via Hub.
+    let (f_code, f_body) = http_req_tcp(addr, "GET", "/v1/folders", None, &[]).await;
+    assert_eq!(f_code, 200);
+    assert!(f_body.contains("my-proj"));
+
+    let (rl_code, rl_body) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/folders/resolve-launch",
+        Some(&serde_json::json!({ "cwd": proj.display().to_string() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(rl_code, 200);
+    let action: LaunchCwdAction = serde_json::from_str(&rl_body).unwrap();
+    assert_eq!(action, LaunchCwdAction::ActivateExisting(sess.id.0));
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn boot_recovery_reaps_orphan_pid_and_reconciles_gw_anchor() {
+    use crate::store::meta_store::SessionMetaEntry;
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    let paths = temp_paths("boot-rec");
+    let app = Router::new().route(
+        "/v1/chats/cid-boot",
+        get(|| async {
+            Json(serde_json::json!({
+                "id": "cid-boot",
+                "messages": [
+                    { "id": "u1", "role": "user", "content": "ask" },
+                    { "id": "a1", "role": "assistant", "content": "boot recovered answer" }
+                ]
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = PiAgyConfig::default();
+    cfg.gemini_web.server_url = format!("http://{gw_addr}");
+
+    // Spawn a real dummy child process to simulate an orphaned worker PID.
+    let mut orphan_child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let orphan_pid = orphan_child.id();
+    let orphan_ticks = providers::acp::read_proc_start_ticks(orphan_pid).unwrap();
+
+    {
+        let ctx1 = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale::new(Some("owner@example.com"))),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        ctx1.persist_config_snapshot(&cfg);
+        let persisted = {
+            let mut meta = ctx1.meta_store.write();
+            meta.insert_session(SessionMetaEntry {
+                id: SessionId::from("sess-acp"),
+                title: "Stuck ACP".into(),
+                cwd: paths.state_dir.display().to_string(),
+                phase: SessionPhase::Working,
+                provider: ProviderKind::AntigravityAcp,
+                active_worker_pid: Some((orphan_pid, orphan_ticks)),
+                ..Default::default()
+            });
+            meta.insert_session(SessionMetaEntry {
+                id: SessionId::from("sess-gw"),
+                title: "Stuck GW".into(),
+                cwd: paths.state_dir.display().to_string(),
+                phase: SessionPhase::Working,
+                provider: ProviderKind::GeminiWebTasks,
+                external_run_anchor: Some(ExternalRunAnchor {
+                    version: 1,
+                    provider_chat_id: "cid-boot".into(),
+                    request_id: None,
+                    turn_index: 1,
+                    started_at_ms: now_ms().saturating_sub(5_000),
+                }),
+                ..Default::default()
+            });
+            meta.to_persisted_meta_file()
+        };
+        ctx1.persist_meta_snapshot(&persisted);
+    }
+
+    let ctx2 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    // Wait for orphan wait thread to reap zombie after SIGTERM.
+    let reap_waiter = std::thread::spawn(move || orphan_child.wait());
+    ctx2.run_boot_recovery().await;
+    let wait_status = reap_waiter.join().unwrap().unwrap();
+    assert!(!wait_status.success());
+
+    {
+        let meta = ctx2.meta_store.read();
+        let acp = &meta.sessions[&SessionId::from("sess-acp")];
+        assert_eq!(acp.phase, SessionPhase::Failed);
+        assert!(acp.last_completed_turn_seq > acp.last_read_seq);
+        assert!(acp.active_worker_pid.is_none());
+
+        let gw = &meta.sessions[&SessionId::from("sess-gw")];
+        assert_eq!(gw.phase, SessionPhase::Idle);
+        assert!(gw.external_run_anchor.is_none());
+    }
+    let gw_msgs = ctx2
+        .transcript_store
+        .snapshot_messages(&SessionId::from("sess-gw"))
+        .await
+        .unwrap();
+    assert_eq!(gw_msgs.len(), 1);
+    assert_eq!(gw_msgs[0].text, "boot recovered answer");
+    assert!(gw_msgs[0].is_recovered);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn idle_reaper_wakes_when_undo_ttl_expires_without_extra_events() {
+    let paths = temp_paths("idle-undo-ttl");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(50),
+        false,
+    )
+    .unwrap();
+
+    // Seed short-lived undo toast and do NOT send any extra idle_notify afterward.
+    let _ = ctx.seed_undo_toast("s-1", 60).await;
+    assert!(!ctx.is_idle().await);
+
+    let rx = ctx.shutdown_tx.subscribe();
+    let watch_ctx = ctx.clone();
+    let watcher = tokio::spawn(async move {
+        watch_ctx.run_idle_watcher().await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), watcher)
+        .await
+        .expect("idle watcher must wake after undo TTL expires")
+        .unwrap();
+    assert!(*rx.borrow());
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn idle_reaper_wakes_when_managed_terminal_exits() {
+    let paths = temp_paths("idle-managed-term");
+    let script = paths.state_dir.join("term_worker.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    m = json.loads(raw)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif meth == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-term-1"}}), flush=True)
+    elif meth == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","id":701,"method":"terminal/create","params":{"command":"sh","args":["-c","sleep 0.15"]}}), flush=True)
+        _ = sys.stdin.readline()
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"spawned"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif meth == "session/close":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        break
+    elif mid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(50),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let (pcode, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"spawn terminal"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(pcode, 202);
+
+    for _ in 0..80 {
+        if ctx.meta_store.read().sessions[&sess.id].phase == SessionPhase::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].phase, SessionPhase::Idle);
+    // Terminal is still running -> is_idle() must be false!
+    assert!(ctx.acp_manager().has_running_terminals());
+    assert!(!ctx.is_idle().await);
+
+    let rx = ctx.shutdown_tx.subscribe();
+    let watch_ctx = ctx.clone();
+    let watcher = tokio::spawn(async move {
+        watch_ctx.run_idle_watcher().await;
+    });
+
+    // No SSE/RPC traffic occurs; terminal exit notifies idle_notify and watcher shuts down.
+    tokio::time::timeout(Duration::from_secs(3), watcher)
+        .await
+        .expect("idle watcher must wake when managed terminal exits")
+        .unwrap();
+    assert!(*rx.borrow());
+    assert_eq!(ctx.acp_manager().active_worker_count(), 0);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn steer_interrupt_cancels_inflight_acp_turn_without_clobbering_new_turn() {
+    let paths = temp_paths("steer-acp");
+    let script = paths.state_dir.join("steer_worker.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+cancelled = threading.Event()
+active_prompt_id = None
+lock = threading.Lock()
+
+def handle_prompt(mid, text):
+    global active_prompt_id
+    if text == "slow":
+        cancelled.wait(timeout=3.0)
+        with lock:
+            active_prompt_id = None
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"cancelled"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"steered:" + text}}}}), flush=True)
+        with lock:
+            active_prompt_id = None
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+
+for raw in sys.stdin:
+    m = json.loads(raw)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif meth == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-steer-1"}}), flush=True)
+    elif meth == "session/prompt":
+        txt = m["params"]["prompt"][0]["text"]
+        cancelled.clear()
+        with lock:
+            active_prompt_id = mid
+        threading.Thread(target=handle_prompt, args=(mid, txt), daemon=True).start()
+    elif meth == "session/cancel":
+        cancelled.set()
+    elif meth == "session/close":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        break
+    elif mid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (_, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    // Start slow turn
+    let (p1, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"client_msg_id":"c1","text":"slow"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p1, 202);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let pid_before = ctx.acp_manager().handle(sess.id.as_str()).unwrap().pid();
+
+    // Steer-interrupt while slow turn is active!
+    let (p2, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"client_msg_id":"c2","text":"fast","delivery":"steer_interrupt"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p2, 202);
+
+    for _ in 0..80 {
+        if ctx.meta_store.read().sessions[&sess.id].phase == SessionPhase::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].phase, SessionPhase::Idle);
+    let pid_after = ctx.acp_manager().handle(sess.id.as_str()).unwrap().pid();
+    assert_eq!(pid_after, pid_before, "steered prompt must reuse worker without 5s SIGKILL");
+
+    let msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    assert!(msgs.iter().any(|m| m.text == "steered:fast"));
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn auto_compact_single_user_msg_non_looping_and_abort_clears_deferred() {
+    let paths = temp_paths("autocompact");
+    let script = paths.state_dir.join("mock-cmp.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-cmp"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"ok:{txt}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (code, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 201);
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    // Force context_tokens above threshold so first prompt triggers /compact.
+    let threshold = {
+        let mut meta = ctx.meta_store.write();
+        meta.runtime_config.auto_compact.enabled = true;
+        let thr = meta.runtime_config.auto_compact.threshold_tokens;
+        meta.sessions.get_mut(&sess.id).unwrap().context_tokens = thr + 5_000;
+        thr
+    };
+
+    let (p_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"ship it"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p_code, 202);
+
+    // Wait until /compact AND deferred "ship it" both finish.
+    for _ in 0..100 {
+        let done = {
+            let meta = ctx.meta_store.read();
+            let s = &meta.sessions[&sess.id];
+            s.phase == SessionPhase::Idle && s.message_count >= 4
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let user_texts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["/compact", "ship it"],
+        "original prompt text must appear exactly once after /compact"
+    );
+    assert!(
+        ctx.meta_store.read().sessions[&sess.id].context_tokens < threshold,
+        "context_tokens must be reset on compact completion to prevent loop"
+    );
+
+    // Verify abort_session_runtime clears deferred_post_compact.
+    ctx.coordinator.test_set_deferred_post_compact(
+        &sess.id,
+        Some(AcpPromptJob {
+            message_id: "m-def".into(),
+            text: "stale".into(),
+            attachments: vec![],
+            is_compact: false,
+        }),
+    );
+    let _ = abort_session_runtime(&ctx, &sess.id);
+    assert!(!ctx.coordinator.test_has_deferred_post_compact(&sess.id));
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
