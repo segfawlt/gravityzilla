@@ -866,9 +866,10 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
     user_in = str(payload.get("lastUserInput") or "").strip()
     prev_user_in = str(pend.get("last_user_input") or "").strip()
     if user_in and user_in != prev_user_in:
+        prev_stops = int(pend.get("stop_continuations", 0))
         pend["last_user_input"] = user_in
         pend["stop_continuations"] = 0
-        if prev_user_in:
+        if prev_user_in and prev_stops > 0:
             pend["active_unfixed"] = {}
             pend["pending_inject"] = {}
 

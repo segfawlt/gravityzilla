@@ -37,7 +37,7 @@ enabled = false
 consent_given = false
 
 [hooks]
-exclude_commands = ["claude", "opencode"]
+exclude_commands = ["claude", "opencode", "ls", "find", "tree"]
 transparent_prefixes = []
 suppress_hook_warning = false
 

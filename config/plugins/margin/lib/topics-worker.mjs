@@ -5,15 +5,19 @@ import { existsSync, realpathSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_MODEL, runEphemeralAgyPrompt } from './agy-worker.mjs';
-import { ID_RE, topicsPath, transcriptPath } from './paths.mjs';
+import { readIntent } from './intent.mjs';
+import { ID_RE, intentPath, topicsPath, transcriptPath } from './paths.mjs';
 import {
   applyTopicsReply,
   buildTopicsPrompt,
+  extractUserPromptsWithSteps,
   isTopicsRunning,
+  normalizeTopicText,
   readTopicsState,
-  readUserPromptsWithSteps,
+  upsertDeterministicTopics,
   writeTopicsState,
 } from './topics.mjs';
+import { readRows } from './transcript.mjs';
 
 /**
  * Spawn a detached worker to refresh `topics.json` from transcript user prompts.
@@ -24,11 +28,42 @@ export function spawnTopicsWorker(brain) {
   const tp = transcriptPath(brain);
   if (!existsSync(tp)) return false;
 
-  const { prompts, lastUserStep } = readUserPromptsWithSteps(tp);
+  const rows = readRows(tp);
+  const { prompts, lastUserStep } = extractUserPromptsWithSteps(rows);
   if (!prompts.length) return false;
 
   const tFile = topicsPath(brain);
   const prev = readTopicsState(tFile);
+
+  if (process.env.AGY_MARGIN_LLM_WORKERS !== '1') {
+    const intent = readIntent(intentPath(brain));
+    const freshWants = intent && intent.userStep === lastUserStep && intent.wants ? intent.wants : '';
+    const normWants = freshWants ? normalizeTopicText(freshWants) : '';
+    if (
+      prev &&
+      prev.at >= prompts.length &&
+      (lastUserStep < 0 || prev.askUserStep >= lastUserStep) &&
+      (!normWants || prev.ask === normWants)
+    ) {
+      if (prev.running) {
+        try {
+          writeTopicsState(tFile, { ...prev, running: false, startedAtMs: 0, targetAt: 0, targetUserStep: -1 });
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+    const next = upsertDeterministicTopics(prev, rows, { wants: freshWants });
+    if (!next) return false;
+    try {
+      writeTopicsState(tFile, next);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   if (prev && prev.at >= prompts.length && (lastUserStep < 0 || prev.askUserStep >= lastUserStep)) return false;
   if (
     isTopicsRunning(prev) &&
@@ -95,9 +130,32 @@ export function runTopicsWorker(brain, { preMarked = false } = {}) {
   const tFile = topicsPath(brain);
   if (!existsSync(tp)) return { ok: false, skipped: true };
 
-  const { prompts, lastUserStep } = readUserPromptsWithSteps(tp);
+  const rows = readRows(tp);
+  const { prompts, lastUserStep } = extractUserPromptsWithSteps(rows);
   const prev = readTopicsState(tFile);
   if (!prompts.length) return { ok: false, skipped: true };
+
+  if (process.env.AGY_MARGIN_LLM_WORKERS !== '1') {
+    const intent = readIntent(intentPath(brain));
+    const freshWants = intent && intent.userStep === lastUserStep && intent.wants ? intent.wants : '';
+    const normWants = freshWants ? normalizeTopicText(freshWants) : '';
+    if (
+      prev &&
+      prev.at >= prompts.length &&
+      (lastUserStep < 0 || prev.askUserStep >= lastUserStep) &&
+      (!normWants || prev.ask === normWants)
+    ) {
+      if (prev.running) {
+        writeTopicsState(tFile, { ...prev, running: false, startedAtMs: 0, targetAt: 0, targetUserStep: -1 });
+      }
+      return { ok: true, skipped: true };
+    }
+    const next = upsertDeterministicTopics(prev, rows, { wants: freshWants });
+    if (!next) return { ok: false, skipped: true };
+    writeTopicsState(tFile, next);
+    return { ok: true };
+  }
+
   if (prev && prev.at >= prompts.length && (lastUserStep < 0 || prev.askUserStep >= lastUserStep)) {
     if (prev.running) {
       writeTopicsState(tFile, { ...prev, running: false, startedAtMs: 0, targetAt: 0, targetUserStep: -1 });

@@ -1,0 +1,12 @@
+{
+  "pstack-router": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/pstack-hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

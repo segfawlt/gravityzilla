@@ -151,6 +151,85 @@ class CompoundFixesTests(unittest.TestCase):
             resp2 = json.loads(stdout2.getvalue())
             self.assertEqual(resp2["decision"], "continue")
             self.assertIn("app.py", resp2["reason"])
+            self.assertIn("<verify-before-completion>", resp2["reason"])
+            self.assertNotIn("<compound-check>", resp2["reason"])
+
+    def test_compound_gate_narrows_to_errors_or_three_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy_comp_narrow_") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            self._init_git_repo(repo)
+            comp_home = root / "compound"
+
+            def run_stop(cid: str, rows: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                tp = root / f"{cid}.jsonl"
+                tp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                payload = {
+                    "conversationId": cid,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "cwd": str(repo),
+                    "transcriptPath": str(tp),
+                }
+                stdout = io.StringIO()
+                with mock.patch.object(ac, "COMPOUND_HOME", comp_home), mock.patch.object(
+                    ac, "STATE_FILE", comp_home / "state.json"
+                ), mock.patch.object(ac, "STATE_LOCK", comp_home / "state.lock"), mock.patch.object(
+                    ac, "AUDIT_FILE", comp_home / "audit.jsonl"
+                ), mock.patch.object(ac, "AUDIT_LOCK", comp_home / "audit.lock"), mock.patch.object(
+                    ac, "LOG_FILE", comp_home / "compound.log"
+                ), mock.patch.object(ac, "SESSIONS_DIR", comp_home / "sessions"), mock.patch.object(
+                    ac, "_read_hook_payload", return_value=payload
+                ), mock.patch("sys.stdout", stdout):
+                    rc = ac.cmd_stop_hook(argparse.Namespace())
+                self.assertEqual(rc, 0)
+                audit_path = comp_home / "audit.jsonl"
+                records = (
+                    [json.loads(l) for l in audit_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if audit_path.is_file()
+                    else []
+                )
+                return json.loads(stdout.getvalue()), records
+
+            # (a) 1-file edit + passing pytest + 0 errors -> stop & SKIPPED_ROUTINE
+            res_a, recs_a = run_stop("cid-narrow-a", [
+                {"step_index": 0, "type": "USER_INPUT", "content": "small tweak"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "app.py")}}]},
+                {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "ok"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Done."},
+            ])
+            self.assertEqual(res_a, {"decision": "stop"})
+            self.assertEqual(recs_a[-1]["outcome"], "SKIPPED_ROUTINE")
+
+            # (b) 1-file edit + error step -> bounces with <compound-check>
+            res_b, _ = run_stop("cid-narrow-b", [
+                {"step_index": 0, "type": "USER_INPUT", "content": "bug fix"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "app.py")}}]},
+                {"step_index": 2, "type": "GENERIC", "status": "ERROR", "content": "failed"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Fixed."},
+            ])
+            self.assertEqual(res_b["decision"], "continue")
+            self.assertIn("<compound-check>", res_b["reason"])
+
+            # (c) 3-file verified edit with 0 errors -> bounces with <compound-check>
+            res_c, _ = run_stop("cid-narrow-c", [
+                {"step_index": 0, "type": "USER_INPUT", "content": "multi edit"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": str(repo / "a.py")}},
+                    {"name": "edit_file", "args": {"Path": str(repo / "b.py")}},
+                    {"name": "edit_file", "args": {"Path": str(repo / "c.py")}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "ok"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git diff --check"}}]},
+                {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Updated."},
+            ])
+            self.assertEqual(res_c["decision"], "continue")
+            self.assertIn("<compound-check>", res_c["reason"])
 
     def test_cmd_extract_atomic_persistence_and_no_duplicate_slugs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agy_comp_ext_") as tmp:
@@ -319,6 +398,136 @@ class CompoundFixesTests(unittest.TestCase):
             self.assertIn("docs/learnings/logic-errors/ref-three.md", out)
             self.assertNotIn("ref-one.md", out)
             self.assertNotIn("ref-two-promoted.md", out)
+
+    def test_verification_whitelist_rejects_arbitrary_binaries_and_accepts_runners(self) -> None:
+        recognized = [
+            "pytest -q",
+            "rtk pytest -q",
+            "python3 -m unittest discover -s config/plugins/memory/tests -v",
+            "python3 -m py_compile bin/agy-compound",
+            "cargo test --workspace",
+            "TERM=xterm-256color cargo +nightly nextest run",
+            "cargo clippy --all-targets",
+            "cargo fmt --check",
+            "node --test config/plugins/margin/tests/margin.test.mjs",
+            "node -c server.js",
+            'node -c "config/plugins/margin/mcp/server.mjs"',
+            "tsx -c 'src/index.ts'",
+            'bash -c "cd pi && npm test"',
+            "sh -c 'pytest -q'",
+            "FOO=1 rtk cargo test",
+            "timeout -k 5 30 pytest -q",
+            "nice -n 10 pytest -q",
+            "python3 -m json.tool config/plugins/memory/hooks.json",
+            "bazel test //...",
+            "meson test -C build",
+            "nix flake check",
+            "cmake --build build --target test",
+            "(cd pi && npm test)",
+            "env -u NODE_TEST_CONTEXT node --test tests/foo.test.mjs",
+            "unset NODE_TEST_CONTEXT && node --test tests/foo.test.mjs",
+            "npm test",
+            "npm run check",
+            "pnpm --filter app typecheck",
+            "pnpm exec tsc --noEmit",
+            "bun test",
+            "npx vitest run",
+            "uv run pytest",
+            "./verify",
+            "./verify-app --headless",
+            "./verify.sh",
+            "scripts/verify_e2e.py",
+            "bash -n install.sh",
+            "./install.sh --status --json",
+            "git diff --check",
+            'git -C "/tmp/my repo" --no-optional-locks diff --check',
+            "gh pr checks 42",
+        ]
+        for cmd in recognized:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(ac.is_verification_command(cmd), f"Expected recognized verification: {cmd}")
+
+        rejected = [
+            "./deploy.sh",
+            "./setup_dev.sh",
+            "./unknown_binary --flag",
+            "my_custom_script",
+            "/usr/local/bin/some_helper",
+            "python3 scripts/seed_data.py",
+            "python3 -c 'print(1)'",
+            "node server.js",
+            "node -e 'console.log(1)'",
+            'bash -c "echo hello"',
+            "~/.local/bin/agy-compound status",
+            "~/.local/bin/agent-memory search foo",
+            "npm install",
+            "npm run dev",
+            "pnpm add zod",
+            "cargo fmt",
+            "cargo run",
+            "git status -sb",
+            "git diff",
+            "curl -fsSL http://127.0.0.1:8080/health",
+            "test -f app.py",
+            "[ -f app.py ]",
+            "tmux list-sessions",
+            "docker ps",
+        ]
+        for cmd in rejected:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(ac.is_verification_command(cmd), f"Expected non-verification: {cmd}")
+
+        with tempfile.TemporaryDirectory(prefix="agy_comp_subshell_end_") as sub_tmp:
+            sub_repo = Path(sub_tmp)
+            self.assertTrue(ac._cmd_ends_with_verification('bash -c "cd pi && npm test"', sub_repo))
+            self.assertFalse(ac._cmd_ends_with_verification('bash -c "npm test && cp /tmp/a repo_file.py"', sub_repo))
+
+        # End-to-end stop-hook: editing a file then running an arbitrary unknown script must still bounce verify gate.
+        with tempfile.TemporaryDirectory(prefix="agy_comp_whitelist_") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            self._init_git_repo(repo)
+            comp_home = root / "compound"
+            tp = root / "tx.jsonl"
+            tp.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "tweak app"}) + "\n"
+                + json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "app.py")}}],
+                }) + "\n"
+                + json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "ok"}) + "\n"
+                + json.dumps({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "./unknown_helper.sh"}}],
+                }) + "\n"
+                + json.dumps({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0"}) + "\n"
+                + json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "content": "All done."}) + "\n",
+                encoding="utf-8",
+            )
+            payload = {
+                "conversationId": "cid-whitelist-e2e",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "cwd": str(repo),
+                "transcriptPath": str(tp),
+            }
+            stdout = io.StringIO()
+            with mock.patch.object(ac, "COMPOUND_HOME", comp_home), mock.patch.object(
+                ac, "STATE_FILE", comp_home / "state.json"
+            ), mock.patch.object(ac, "STATE_LOCK", comp_home / "state.lock"), mock.patch.object(
+                ac, "AUDIT_FILE", comp_home / "audit.jsonl"
+            ), mock.patch.object(ac, "AUDIT_LOCK", comp_home / "audit.lock"), mock.patch.object(
+                ac, "LOG_FILE", comp_home / "compound.log"
+            ), mock.patch.object(ac, "SESSIONS_DIR", comp_home / "sessions"), mock.patch.object(
+                ac, "_read_hook_payload", return_value=payload
+            ), mock.patch("sys.stdout", stdout):
+                rc = ac.cmd_stop_hook(argparse.Namespace())
+            self.assertEqual(rc, 0)
+            resp = json.loads(stdout.getvalue())
+            self.assertEqual(resp["decision"], "continue")
+            self.assertIn("<verify-before-completion>", resp["reason"])
 
 
 if __name__ == "__main__":

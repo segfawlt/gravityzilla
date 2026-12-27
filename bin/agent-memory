@@ -126,6 +126,7 @@ def load_state() -> dict[str, Any]:
     MEM_ROOT.mkdir(parents=True, exist_ok=True)
     default = {
         "enabled": True,
+        "auto_sync": False,
         "model": DEFAULT_MODEL,
         "last_auto_sync": 0.0,
     }
@@ -138,6 +139,14 @@ def load_state() -> dict[str, Any]:
     except Exception:
         pass
     return default
+
+
+def _auto_sync_enabled(state: dict[str, Any] | None = None) -> bool:
+    forced = os.environ.get("AGY_MEMORY_AUTO_SYNC")
+    if forced is not None:
+        return forced == "1"
+    st = state if state is not None else load_state()
+    return bool(st.get("auto_sync", False))
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -282,12 +291,46 @@ def resolve_repo_for_slug(slug: str, conn: sqlite3.Connection | None = None) -> 
     return None
 
 
+def _is_within_dir(cand: Path, parent: Path) -> bool:
+    try:
+        cand_norm = Path(os.path.normpath(str(cand)))
+        parent_norm = Path(os.path.normpath(str(parent)))
+    except Exception:
+        return False
+    return cand_norm == parent_norm or parent_norm in cand_norm.parents
+
+
+def _is_excluded_cache_or_runtime_dir(root: Path) -> bool:
+    excluded_roots = (
+        HOME / ".gemini",
+        HOME / ".agents",
+        HOME / ".cache",
+        HOME / ".claude" / "plugins" / "cache",
+        HOME / ".claude" / "cache",
+        HOME / ".pi" / "agent",
+        HOME / ".npm",
+        HOME / ".pnpm-store",
+        HOME / ".yarn",
+        HOME / ".cargo" / "registry",
+        HOME / ".cargo" / "git",
+        HOME / ".rustup",
+        HOME / ".local" / "share" / "nvim" / "lazy",
+        HOME / ".local" / "share" / "Trash",
+    )
+    if any(_is_within_dir(root, ex) for ex in excluded_roots):
+        return True
+    s = str(root).replace("\\", "/") + "/"
+    return any(seg in s for seg in ("/.cache/", "/plugins/cache/", "/node_modules/", "/.git/modules/"))
+
+
 def should_auto_track_workspace(cwd: str | Path) -> bool:
     root = resolve_workspace_root(cwd)
     s = str(root)
-    if s.startswith("/tmp/") or s.startswith("/var/tmp/"):
+    if (s == "/tmp" or s.startswith("/tmp/") or s == "/var/tmp" or s.startswith("/var/tmp/")) and not _is_within_dir(root, HOME):
         return False
-    if root in (Path("/"), Path("/tmp"), Path("/var/tmp"), HOME, HOME / "Projects", HOME / ".gemini", HOME / ".agents") and not (root / ".git").exists():
+    if _is_excluded_cache_or_runtime_dir(root):
+        return False
+    if root in (Path("/"), Path("/tmp"), Path("/var/tmp"), HOME, HOME / "Projects") and not (root / ".git").exists():
         return False
     return True
 
@@ -314,8 +357,8 @@ def _iter_agy_brain_dirs() -> list[Path]:
 def pick_primary_workspace(wpaths: list[str] | None, fallback_cwd: str | None = None) -> Path | None:
     """Pick the primary project root from workspacePaths, skipping $HOME when a repo is attached."""
     candidates: list[str] = [str(p) for p in (wpaths or []) if p]
-    if not candidates and fallback_cwd:
-        candidates = [str(fallback_cwd)]
+    if fallback_cwd and str(fallback_cwd) not in candidates:
+        candidates.append(str(fallback_cwd))
     if not candidates:
         return None
     best_non_git: Path | None = None
@@ -648,16 +691,20 @@ def purge_ephemeral_conversations(
     cids: set[str],
     gemini_root: Path = HOME / ".gemini",
     products: tuple[str, ...] = AGY_PRODUCTS,
+    *,
+    prune_proto: bool = False,
 ) -> int:
-    """Remove all brain, conversation SQLite/protobuf, annotation, presence, and summary index rows for given UUIDs."""
+    """Remove brain, conversation SQLite, annotation, presence, and summary index rows for given UUIDs."""
     valid = sorted(str(c) for c in cids if UUID_RE.match(str(c)))
     if not valid:
         return 0
     valid_set = set(valid)
+    allow_proto_prune = prune_proto or os.environ.get("AGY_PRUNE_PROTO_SUMMARIES") == "1"
     for prod in products:
         pdir = gemini_root / prod
-        for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
-            _prune_proto_summary_map(pdir / pb_name, valid_set)
+        if allow_proto_prune:
+            for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
+                _prune_proto_summary_map(pdir / pb_name, valid_set)
         for ccid in valid:
             shutil.rmtree(pdir / "brain" / ccid, ignore_errors=True)
             for ext in (".pb", ".db", ".db-wal", ".db-shm"):
@@ -1615,10 +1662,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
             dirty_slugs.add(slug)
             log_event(f"[STAGE1-OK] tid={tid} slug={slug} file={rfile.name}")
 
+        def _is_syncable_slug(slug_name: str) -> bool:
+            if target_slug and slug_name == target_slug:
+                return True
+            rc = resolve_repo_for_slug(slug_name, conn)
+            return rc is None or should_auto_track_workspace(rc)
+
         # Also check any slug with unconsolidated stage1 rows
         rows = conn.execute("SELECT DISTINCT workspace_slug FROM processed_threads WHERE consolidated = 0").fetchall()
         for (s,) in rows:
-            if not target_slug or s == target_slug:
+            if (not target_slug or s == target_slug) and _is_syncable_slug(s):
                 dirty_slugs.add(s)
 
         # Queue workspaces with drifted/stale SHA-verified claims (at most once per HEAD SHA unless --force)
@@ -1631,7 +1684,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 if not (ws_cand / "MEMORY.md").is_file() or ws_cand.name in dirty_slugs:
                     continue
                 repo_cand = resolve_repo_for_slug(ws_cand.name, conn)
-                if not repo_cand:
+                if not repo_cand or (not target_slug and not should_auto_track_workspace(repo_cand)):
                     continue
                 head_sha = get_git_head_sha(repo_cand)
                 if not head_sha:
@@ -1649,6 +1702,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             for slug in sorted(dirty_slugs):
                 ws_dir = MEM_ROOT / slug
                 repo_for_slug = resolve_repo_for_slug(slug, conn)
+                if not target_slug and repo_for_slug is not None and not should_auto_track_workspace(repo_for_slug):
+                    continue
                 if repo_for_slug:
                     save_workspace_meta(ws_dir, repo_for_slug)
                 try:
@@ -2014,7 +2069,8 @@ def cmd_session_start_hook(_args: argparse.Namespace) -> int:
     if ws_dir.is_dir():
         save_workspace_meta(ws_dir, repo_root)
 
-    spawn_detached_sync()
+    if not is_child and _auto_sync_enabled(state):
+        spawn_detached_sync()
 
     if is_child:
         log_event(f"[INJECT-SKIP] cid={cid[:8] if cid else 'none'} slug={slug} reason=subagent_session")
@@ -2089,7 +2145,8 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
                 log_event(f"[STOP] cid={cid[:8]} slug={slug}")
             except Exception:
                 pass
-        spawn_detached_sync()
+        if _auto_sync_enabled(state):
+            spawn_detached_sync()
 
     print("{}")
     return 0

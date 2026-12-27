@@ -6,6 +6,7 @@ import test from "node:test";
 import { resetAcpBridgeState } from "../../_shared/acp-bridge.ts";
 import { formatCompactedContext } from "../../_shared/compact-state.ts";
 import {
+	AGY_ALIASES,
 	AutoCompactTracker,
 	AutoModeEnforcer,
 	buildDeferredUserMessageContent,
@@ -24,7 +25,11 @@ import {
 } from "../helpers.ts";
 import agyHelpersExtension from "../index.ts";
 
-test("formatAliasMessage formats bare and argumented slash commands", () => {
+test("formatAliasMessage formats bare and argumented slash commands including /pstack", () => {
+	assert.ok("pstack" in AGY_ALIASES);
+	assert.equal(formatAliasMessage("pstack"), "/pstack");
+	assert.equal(formatAliasMessage("pstack", "off"), "/pstack off");
+	assert.equal(formatAliasMessage("pstack", "  fix flaky test  "), "/pstack fix flaky test");
 	assert.equal(formatAliasMessage("swarm"), "/swarm");
 	assert.equal(formatAliasMessage("swarm", "   "), "/swarm");
 	assert.equal(formatAliasMessage("swarm", "  build api  "), "/swarm build api");

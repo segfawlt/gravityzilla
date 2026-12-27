@@ -11,11 +11,6 @@
     "Stop": [
       {
         "type": "command",
-        "command": "~/.local/bin/agent-memory stop-hook",
-        "timeout": 10
-      },
-      {
-        "type": "command",
         "command": "~/.local/bin/agy-compound stop-hook",
         "timeout": 10
       }

@@ -216,6 +216,63 @@ pub fn read_regular_file_nofollow(
     String::from_utf8(out).map_err(|_| "file is not valid UTF-8".to_string())
 }
 
+/// Read up to the last `max_bytes` of a regular file using the same `O_NOFOLLOW` guarantees.
+/// Drops a partial leading line when truncated so callers receive valid JSONL lines.
+pub fn read_regular_file_tail_nofollow(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<String, String> {
+    let fd = open_regular_nofollow_under_roots(
+        path,
+        allowed_roots,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        0,
+    )?;
+
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!("fstat failed: {}", io::Error::last_os_error()));
+    }
+    let file_len = (st.st_size.max(0)) as u64;
+    let max_u64 = max_bytes as u64;
+    let truncated = file_len > max_u64;
+    if truncated {
+        let start = file_len.saturating_sub(max_u64) as libc::off_t;
+        if unsafe { libc::lseek(fd.as_raw_fd(), start, libc::SEEK_SET) } < 0 {
+            return Err(format!("lseek failed: {}", io::Error::last_os_error()));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let to_read = (max_bytes - out.len()).min(buf.len());
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), to_read) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("read failed: {err}"));
+        }
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if truncated
+        && let Some(pos) = text.find('\n')
+    {
+        return Ok(text[pos + 1..].to_string());
+    }
+    Ok(text)
+}
+
 pub fn write_regular_file_nofollow(
     path: &Path,
     content: &[u8],

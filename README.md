@@ -52,10 +52,11 @@ gravityzilla/
 ├── config/
 │   ├── GEMINI.md                # Global agent rules & git/verification contract
 │   ├── mcp_config.json          # Base MCP config
-│   └── plugins/                 # Headless agy plugins: margin, memory, watchdog, diagnostics, rtk, stats, playwright
-├── bin/                         # agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
-├── .agents/skills/              # Shared engineering, learnings, worktree, and UI skills
-├── config-extra/                # rtk and agy-stats config templates
+│   ├── skills/                  # 24 portable cross-agent skills (linked into ~/.agents/skills/ and agy)
+│   ├── agy-skills/              # 5 Antigravity-only skills (linked into ~/.gemini/{config,antigravity-cli}/skills/)
+│   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright
+├── bin/                         # agy-pstack, agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
+├── config-extra/                # agy-pstack, rtk, and agy-stats config templates
 ├── templates/                   # agy CLI settings.json template
 └── pi/
     ├── pi-antigravity-cli-acp/  # Forked ACP bridge to `agy acp` (lazy connect, 5m idle disconnect, compact tools)
@@ -66,7 +67,7 @@ gravityzilla/
         ├── margin-overview/     # Right-side Overview sidebar + live quota HUD
         ├── btw-chat/            # Read-only side chat over headless `agy`
         ├── model-effort/        # Unified model & thinking-level picker with visibility filters
-        ├── agy-helpers/         # /swarm, /boost, /teamwork aliases, auto-compact, lazy --agy-mode
+        ├── agy-helpers/         # /pstack, /swarm, /boost, /teamwork aliases, auto-compact, lazy --agy-mode
         ├── details-dropdown/    # Collapsible <details> markdown blocks
         ├── dms-theme/           # Optional live DMS Matugen / Ghostty color sync
         ├── gemini-web/          # Optional local geminiweb2api proxy provider
@@ -80,6 +81,7 @@ gravityzilla/
 | Feature | Tool / Path | What it does |
 | :--- | :--- | :--- |
 | **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `caveman lite` style, Git hygiene, safe `settings.json` template |
+| **pstack Router** | `agy-pstack`, `config/plugins/pstack/` | `<15 ms` passive `/pstack [on\|off\|status\|lens\|<task>]` playbook & aspect-lens router + `poteto-agent` / `comment-sicko` subagents |
 | **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
 | **Memory** | `agent-memory` | 2-stage memory under `~/.agents/memories/` (`memory.db` FTS5 + `~280`-token `SessionStart`) |
@@ -90,13 +92,16 @@ gravityzilla/
 
 ### Skills
 
-| Group | Skills | Purpose |
-| :--- | :--- | :--- |
-| **Learnings** | `compound`, `compound-refresh` | Capture durable fixes to `docs/learnings/`; prune or promote 3x-hit lessons |
-| **Worktrees** | `ship` (`git-wt-sync`) | Audit, ghost-conflict check, rebase/merge, test, prune, push |
-| **Engineering** | `audit`, `blast-radius`, `correct`, `create-verification-skill`, `pr`, `review`, `systematic-debugging` | Deep audits, impact checks, root-cause debugging, PR prep, structural enforcement |
-| **Frontend UI** | `taste-skill`, `avoid-ai-design`, `hallmark`, `ui-demo-prototype` | Anti-slop UI design, CDP visual inspection, scratch port prototypes |
-| **Telemetry** | `stats` | `/stats onboard` setup and natural-language quota queries |
+Portable cross-agent skills live in `config/skills/` and deploy into `~/.agents/skills/` (with per-skill symlinks into Antigravity). Antigravity-only orchestration skills (`run_workflow`, `update_steps`, custom `agy` subagents) live in `config/agy-skills/` and deploy only into `~/.gemini/{config,antigravity-cli}/skills/`.
+
+| Group | Location | Skills | Purpose |
+| :--- | :--- | :--- | :--- |
+| **pstack (`agy`-only)** | `config/agy-skills/` | `pstack`, `interrogate`, `arena`, `fanout`, `no-comments` | Playbook router (23 playbooks, 24 principles, lens slots), execution-proven adversarial review, bakeoffs, slice/race fan-out, and cold comment/suppression sweeps |
+| **Workflow & Catch-up** | `config/skills/` | `ketchup`, `recall`, `reflect`, `architect`, `benchmark-checklist`, `figure-it-out`, `how-why-teach`, `tdd`, `typescript-best-practices`, `verification-formal`, `writing-standards` | Context recall, skill reflection, hidden workflows, and `[lens:domain]` standards (`disable-slash-command: true` where passive) |
+| **Learnings** | `config/skills/` | `compound`, `compound-refresh` | Capture durable fixes to `docs/learnings/`; prune dead/enforceable prose (`no-prose`) or promote 3x-hit lessons |
+| **Worktrees** | `config/skills/` | `ship` (`git-wt-sync`) | Audit, ghost-conflict check, rebase/merge, test, prune, push |
+| **Engineering & CLI** | `config/skills/` | `audit`, `blast-radius`, `correct`, `create-verification-skill`, `gemini-web`, `pr`, `review` | Deep audits, impact checks, pre-PR gates, tiered + lens-aware review, structural enforcement, and `geminiweb2api` CLI workflows |
+| **Frontend UI** | `config/skills/` | `taste-skill`, `hallmark`, `ui-demo-prototype` | Anti-slop UI design, CDP visual inspection, multi-variant scratch port prototypes |
 
 ---
 

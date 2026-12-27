@@ -34,3 +34,7 @@ Correlating `acp-server-*.log` UUIDs cleanly isolates headless `pi` ACP runs ins
 ## Verification
 
 Verified against live telemetry (`35/35` non-empty `acp-server-*.log` transcripts tagged `surface == "ACP"`, `bySurface` showing `Desktop`, `CLI`, and `ACP`) and confirmed in Web UI Traces `ACP` filter via headless Chromium (`35` rows).
+
+## References
+
+0

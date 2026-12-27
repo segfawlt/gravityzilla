@@ -79,7 +79,12 @@ pub fn read_full_margin_and_tasks(
             merge_used_new_map(&mut m, &v);
         }
     }
-    scan_transcript_used(brain_dir, brain_dir.join("transcript.jsonl"), &mut m);
+    let sys_tx = brain_dir.join(".system_generated/logs/transcript.jsonl");
+    if sys_tx.is_file() {
+        scan_transcript_used(brain_dir, sys_tx, &mut m);
+    } else {
+        scan_transcript_used(brain_dir, brain_dir.join("transcript.jsonl"), &mut m);
+    }
 
     for (k, c) in m.used_counts.clone() {
         let e = m.used_details.entry(k).or_default();
@@ -92,35 +97,57 @@ pub fn read_full_margin_and_tasks(
 
     if let (Some(h), Some(id)) = (home, cid)
         && is_valid_cid(id)
-        && let Some(v) = read_json_under(
-            h,
-            h.join(".gemini/diagnostics/sessions")
-                .join(format!("{id}.json")),
-        )
     {
-        apply_session_diagnostics(&mut m, &v);
+        let diag_pending = h
+            .join(".agents/diagnostics/pending")
+            .join(format!("{id}.json"));
+        let diag_legacy = h
+            .join(".gemini/diagnostics/sessions")
+            .join(format!("{id}.json"));
+        if let Some(v) = read_json_under(h, diag_pending)
+            .or_else(|| read_json_under(h, diag_legacy))
+        {
+            apply_session_diagnostics(&mut m, &v);
+        }
     }
 
     let mut fully_idle = None;
     if let (Some(h), Some(id)) = (home, cid)
         && is_valid_cid(id)
-        && let Some(v) = read_json_under(
-            h,
-            h.join(".gemini/watchdog/sessions")
-                .join(format!("{id}.json")),
-        )
     {
-        m.watchdog_enabled = true;
-        m.watchdog_status = get_str(&v, &["status"]).map(str::to_string);
-        m.watchdog_alert = get_str(&v, &["alert", "reason"]).map(str::to_string);
-        m.watchdog_ok = v
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(m.watchdog_alert.is_none());
-        fully_idle = v
-            .get("fullyIdle")
-            .or_else(|| v.get("fully_idle"))
-            .and_then(Value::as_bool);
+        let wd_agents = h
+            .join(".agents/watchdog/sessions")
+            .join(format!("{id}.json"));
+        let wd_legacy = h
+            .join(".gemini/watchdog/sessions")
+            .join(format!("{id}.json"));
+        if let Some(v) = read_json_under(h, wd_agents)
+            .or_else(|| read_json_under(h, wd_legacy))
+        {
+            m.watchdog_enabled = true;
+            m.watchdog_status = get_str(&v, &["status", "phase"]).map(str::to_string);
+            m.watchdog_alert = get_str(&v, &["alert", "reason"])
+                .or_else(|| v.get("last_alert").and_then(|a| get_str(a, &["detail"])))
+                .map(str::to_string);
+            m.watchdog_ok = v
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(m.watchdog_alert.is_none());
+            fully_idle = v
+                .get("fullyIdle")
+                .or_else(|| v.get("fully_idle"))
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    let is_idle_phase =
+                        get_str(&v, &["phase"]) == Some("idle");
+                    let no_inflight = v
+                        .get("inflight_tools")
+                        .and_then(Value::as_object)
+                        .map(|o| o.is_empty())
+                        .unwrap_or(true);
+                    (is_idle_phase && no_inflight).then_some(true)
+                });
+        }
     }
 
     let tasks = scan_bg_tasks(
@@ -142,6 +169,15 @@ fn read_json_under(root: &Path, path: PathBuf) -> Option<Value> {
 }
 
 fn detect_playwright_enabled(home: &Path) -> bool {
+    if let Some(cfg) = read_json_under(home, home.join(".gemini/config/config.json"))
+        && let Some(en) = cfg
+            .get("plugins")
+            .and_then(|p| p.get("playwright"))
+            .and_then(|e| e.get("enabled"))
+            .and_then(Value::as_bool)
+    {
+        return en;
+    }
     let Some(v) = read_json_under(home, home.join(".gemini/mcp_config.json")) else {
         return false;
     };
@@ -194,6 +230,25 @@ fn apply_session_diagnostics(m: &mut MarginSummary, v: &Value) {
                 Some(DiagAlert {
                     file: get_str(it, &["file", "path"])?.into(),
                     summary: get_str(it, &["summary", "message"]).unwrap_or("").into(),
+                })
+            })
+            .collect();
+    }
+    if m.diag_items.is_empty()
+        && let Some(obj) = v.get("active_unfixed").and_then(Value::as_object)
+    {
+        m.diag_items = obj
+            .iter()
+            .filter_map(|(file_key, val)| {
+                let summary = val
+                    .as_object()
+                    .and_then(|_| get_str(val, &["summary", "detail", "message"]))
+                    .unwrap_or("")
+                    .to_string();
+                let f = file_key.trim();
+                (!f.is_empty()).then(|| DiagAlert {
+                    file: f.into(),
+                    summary,
                 })
             })
             .collect();
@@ -316,6 +371,9 @@ fn apply_topics(m: &mut MarginSummary, v: &Value) {
     } else if m.topic.is_none() {
         m.topic = m.topics.first().cloned();
     }
+    if m.ask.is_none() {
+        m.ask = get_str(v, &["ask"]).map(Into::into);
+    }
 }
 
 fn apply_outcome(m: &mut MarginSummary, v: &Value) {
@@ -344,6 +402,33 @@ fn apply_outcome(m: &mut MarginSummary, v: &Value) {
             m.outcome_label = Some(label);
         }
         m.outcome = Some(outcome);
+    } else if let Some(kind_raw) = get_str(v, &["kind"]) {
+        let default_mark = match kind_raw {
+            "clear" | "done" => "✓",
+            "next_step" => "→",
+            "needs_input" => "?",
+            "caveats" => "!",
+            "blocked" => "✗",
+            _ => "✓",
+        };
+        let mark = get_str(v, &["mark"]).unwrap_or(default_mark).to_string();
+        let label = get_str(v, &["label", "outcome_label", "status"])
+            .unwrap_or(kind_raw)
+            .to_string();
+        let summary = get_str(v, &["summary"]).map(Into::into);
+        let has_follow_up_pause = v
+            .get("has_follow_up_pause")
+            .or_else(|| v.get("hasFollowUpPause"))
+            .and_then(Value::as_bool)
+            .unwrap_or(kind_raw == "next_step");
+        m.outcome_label = Some(label.clone());
+        m.outcome = Some(MarginOutcome {
+            kind: kind_raw.into(),
+            mark,
+            label,
+            summary,
+            has_follow_up_pause,
+        });
     } else if m.outcome.is_none()
         && let Some(label) = m.outcome_label.clone()
     {
@@ -579,8 +664,25 @@ fn merge_used_object(m: &mut MarginSummary, v: &Value) {
     }
 }
 
+fn unquote_arg_str(v: &Value) -> Option<String> {
+    let raw = v.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+            let trimmed = decoded.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        return Some(raw[1..raw.len() - 1].trim().to_string()).filter(|s| !s.is_empty());
+    }
+    Some(raw.to_string())
+}
+
 fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
-    let Some(raw) = read_bounded_under_root(root, &path, MAX_MARGIN_JSON_BYTES) else {
+    let Ok(raw) =
+        crate::security::read_regular_file_tail_nofollow(&path, &[root.to_path_buf()], MAX_MARGIN_JSON_BYTES)
+    else {
         return;
     };
     for line in raw.lines() {
@@ -603,6 +705,66 @@ fn scan_transcript_used(root: &Path, path: PathBuf, m: &mut MarginSummary) {
                 && let Some(name) = get_str(&v, &["name", "path", "target", "cmd"])
             {
                 push_used_item(m, cat, name.into());
+            }
+        }
+        if v.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+            && let Some(calls) = v.get("tool_calls").and_then(Value::as_array)
+        {
+            for tc in calls {
+                let Some(tname) = tc.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let args = tc.get("args").or_else(|| tc.get("arguments"));
+                match tname {
+                    "read_file" | "view_file" | "edit_file" | "write_file"
+                    | "replace_file_content" | "write_to_file" | "Read" | "Edit" | "Write" => {
+                        if let Some(p) = args
+                            .and_then(|a| {
+                                a.get("Path")
+                                    .or_else(|| a.get("AbsolutePath"))
+                                    .or_else(|| a.get("TargetFile"))
+                                    .or_else(|| a.get("file_path"))
+                                    .or_else(|| a.get("path"))
+                            })
+                            .and_then(unquote_arg_str)
+                        {
+                            let cat = if p.ends_with("SKILL.md") {
+                                "skills"
+                            } else if p.contains("docs/learnings/") {
+                                "learnings"
+                            } else if p.contains(".agents/memories") || p.ends_with("MEMORY.md") {
+                                "memory"
+                            } else {
+                                "files"
+                            };
+                            push_used_item(m, cat, p);
+                        }
+                    }
+                    "run_command" => {
+                        if let Some(cmd) = args
+                            .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))
+                            .and_then(unquote_arg_str)
+                        {
+                            let clamped: String = cmd.chars().take(80).collect();
+                            push_used_item(m, "shell", clamped);
+                        }
+                    }
+                    "search_web" => {
+                        if let Some(q) = args.and_then(|a| a.get("query")).and_then(unquote_arg_str)
+                        {
+                            push_used_item(m, "web", q);
+                        }
+                    }
+                    "invoke_subagent" => {
+                        if let Some(who) = args
+                            .and_then(|a| a.get("Role").or_else(|| a.get("TypeName")))
+                            .and_then(unquote_arg_str)
+                        {
+                            push_used_item(m, "agents", who);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -894,5 +1056,81 @@ mod tests {
         assert!(m.ask.is_none());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn parses_flat_outcome_real_transcript_and_agents_state_paths() {
+        let root = tmp_dir("real_paths");
+        let cid = "cid-real-1";
+        let brain = root.join(".gemini/antigravity-cli/brain").join(cid);
+        let margin_dir = brain.join(".system_generated/margin");
+        let logs_dir = brain.join(".system_generated/logs");
+        let diag_dir = root.join(".agents/diagnostics/pending");
+        let wd_dir = root.join(".agents/watchdog/sessions");
+        let cfg_dir = root.join(".gemini/config");
+        fs::create_dir_all(&margin_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::create_dir_all(&wd_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        fs::write(
+            margin_dir.join("outcome.json"),
+            r#"{"kind":"blocked","label":"check failed","summary":"tests failed on auth","hasFollowUpPause":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            margin_dir.join("topics.json"),
+            r#"{"ask":"fix auth","topics":["fix auth"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/SKILL.md\""}},{"name":"read_file","args":{"Path":"\"/repo/docs/learnings/x.md\""}},{"name":"read_file","args":{"Path":"\"/home/u/.agents/memories/MEMORY.md\""}},{"name":"run_command","args":{"CommandLine":"\"cargo test\""}},{"name":"search_web","args":{"query":"\"rust oauth\""}},{"name":"invoke_subagent","args":{"Role":"\"Scout\""}}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            diag_dir.join(format!("{cid}.json")),
+            r#"{"active_unfixed":{"/repo/a.py":{"summary":"SyntaxError: bad indent"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            wd_dir.join(format!("{cid}.json")),
+            r#"{"phase":"idle","inflight_tools":{},"last_alert":{"detail":"loop blocked"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"plugins":{"playwright":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let (m, _, idle) = read_full_margin_and_tasks(&brain, Some(&root), Some(cid), 10_000);
+        let outcome = m.outcome.expect("flat outcome parsed");
+        assert_eq!(outcome.kind, "blocked");
+        assert_eq!(outcome.mark, "✗");
+        assert_eq!(outcome.label, "check failed");
+        assert_eq!(outcome.summary.as_deref(), Some("tests failed on auth"));
+        assert_eq!(m.ask.as_deref(), Some("fix auth"));
+        assert_eq!(m.used_counts.get("skills"), Some(&1));
+        assert_eq!(m.used_counts.get("learnings"), Some(&1));
+        assert_eq!(m.used_counts.get("memory"), Some(&1));
+        assert_eq!(m.used_counts.get("shell"), Some(&1));
+        assert_eq!(m.used_counts.get("web"), Some(&1));
+        assert_eq!(m.used_counts.get("agents"), Some(&1));
+        assert!(!m.diag_ok);
+        assert_eq!(m.diag_errors, 1);
+        assert_eq!(m.diag_items[0].file, "/repo/a.py");
+        assert_eq!(m.diag_items[0].summary, "SyntaxError: bad indent");
+        assert!(m.watchdog_enabled && !m.watchdog_ok);
+        assert_eq!(m.watchdog_status.as_deref(), Some("idle"));
+        assert_eq!(m.watchdog_alert.as_deref(), Some("loop blocked"));
+        assert_eq!(idle, Some(true));
+        assert!(!m.playwright_enabled);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,3 +1,12 @@
+---
+title: Pi Startup Model Resolution Falls Back Before Extension Providers Register
+category: integration-issues
+module: pi/extensions/model-effort/index.ts, pi/extensions/model-effort/helpers.ts
+tags: [pi-extensions, model-effort, startup, provider-registration, openrouter, antigravity]
+problem_type: integration-issue
+date: 2026-12-20
+---
+
 # Pi Startup Model Resolution Falls Back Before Extension Providers Register
 
 - **Date:** 2026-12-20
@@ -28,3 +37,7 @@ In `pi/extensions/model-effort/index.ts` and `helpers.ts`, `shouldRestoreSavedDe
 
 - `node --test pi/extensions/model-effort/tests/model-effort.test.mjs` — 17/17 passed, including `shouldRestoreSavedDefaultModel` coverage for fallback OpenRouter models, existing conversations, CLI flags, resumes, and matching/placeholder defaults.
 - `npm run check` — Biome and `tsc --noEmit` exited `0`.
+
+## References
+
+0

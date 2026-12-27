@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_MODEL, runEphemeralAgyPrompt } from './agy-worker.mjs';
 import { readIntent } from './intent.mjs';
 import {
+  buildHeuristicOutcome,
   buildOutcomePrompt,
   extractTurnExecution,
   isOutcomeRunning,
@@ -15,8 +16,50 @@ import {
   readOutcomeState,
   writeOutcomeState,
 } from './outcome.mjs';
-import { intentPath, outcomePath, transcriptPath } from './paths.mjs';
+import { intentPath, outcomePath, topicsPath, transcriptPath } from './paths.mjs';
+import { readTopicsState, upsertDeterministicTopics, writeTopicsState } from './topics.mjs';
 import { isMarginToolCall, readRows, resolveTurnSteps, summarize, toolCalls } from './transcript.mjs';
+
+function syncTopicsIfStale(brain, rows, userStep) {
+  if (!brain || process.env.AGY_MARGIN_NO_TOPICS_WORKER === '1') return;
+  try {
+    const tFile = topicsPath(brain);
+    const prevTopics = readTopicsState(tFile);
+    if (prevTopics && prevTopics.askUserStep >= userStep) return;
+    const storedIntent = readIntent(intentPath(brain));
+    const freshWants = storedIntent && storedIntent.userStep === userStep && storedIntent.wants ? storedIntent.wants : '';
+    const nextTopics = upsertDeterministicTopics(prevTopics, rows, { wants: freshWants });
+    if (nextTopics) writeTopicsState(tFile, nextTopics);
+  } catch {
+    // Topic sync is best-effort.
+  }
+}
+
+function writeDeterministicOutcome(brain, oFile, facts, exec, now) {
+  const storedIntent = readIntent(intentPath(brain));
+  const freshIntent = storedIntent && storedIntent.userStep === facts.userStep ? storedIntent : null;
+  const steps = resolveTurnSteps(facts.turnRows, freshIntent);
+  const heuristic = buildHeuristicOutcome(exec, { take: freshIntent?.take, steps });
+  const merged = mergeOutcome({ heuristic, stored: null, userStep: facts.userStep, finalStep: exec.finalStep, exec, now });
+  writeOutcomeState(oFile, {
+    userStep: facts.userStep,
+    finalStep: exec.finalStep,
+    kind: merged.kind,
+    mark: merged.mark,
+    label: merged.label,
+    summary: merged.summary,
+    items: merged.items,
+    evidence: merged.evidence,
+    verifyState: merged.verifyState,
+    hasFollowUpPause: merged.kind === 'next_step',
+    running: false,
+    failed: false,
+    targetUserStep: facts.userStep,
+    targetFinalStep: exec.finalStep,
+    startedAtMs: 0,
+    updatedAt: new Date(now).toISOString(),
+  });
+}
 
 /** Return true when `turnRows` invoked at least one non-Margin work tool. */
 export function turnHasWorkTools(turnRows) {
@@ -39,17 +82,30 @@ export function spawnOutcomeWorker(brain, now = Date.now()) {
   const tp = transcriptPath(brain);
   if (!existsSync(tp)) return false;
 
-  const facts = summarize(readRows(tp), now);
+  const rows = readRows(tp);
+  const facts = summarize(rows, now);
   if (facts.status !== 'done') return false;
 
   const exec = extractTurnExecution(facts.turnRows, { brain });
   if (exec.finalStep < 0 || !exec.finalReply.trim()) return false;
-  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) return false;
+  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) {
+    syncTopicsIfStale(brain, rows, facts.userStep);
+    return false;
+  }
 
   const oFile = outcomePath(brain);
   const prev = readOutcomeState(oFile);
   if (prev && prev.userStep === facts.userStep && prev.finalStep === exec.finalStep && !isOutcomeRunning(prev, now)) {
     return false;
+  }
+  if (process.env.AGY_MARGIN_LLM_WORKERS !== '1') {
+    syncTopicsIfStale(brain, rows, facts.userStep);
+    try {
+      writeDeterministicOutcome(brain, oFile, facts, exec, now);
+      return true;
+    } catch {
+      return false;
+    }
   }
   if (
     isOutcomeRunning(prev, now) &&
@@ -113,16 +169,29 @@ export function runOutcomeWorker(brain, { preMarked = false } = {}) {
   if (!existsSync(tp)) return { ok: false, skipped: true };
 
   const now = Date.now();
-  const facts = summarize(readRows(tp), now);
+  const rows = readRows(tp);
+  const facts = summarize(rows, now);
   if (facts.status !== 'done') return { ok: false, skipped: true };
 
   const exec = extractTurnExecution(facts.turnRows, { brain });
   if (exec.finalStep < 0 || !exec.finalReply.trim()) return { ok: false, skipped: true };
-  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) return { ok: true, skipped: true };
+  if (!turnHasWorkTools(facts.turnRows) && !exec.unresolvedErrors) {
+    syncTopicsIfStale(brain, rows, facts.userStep);
+    return { ok: true, skipped: true };
+  }
 
   const prev = readOutcomeState(oFile);
   if (prev && prev.userStep === facts.userStep && prev.finalStep === exec.finalStep && !isOutcomeRunning(prev, now)) {
     return { ok: true, skipped: true };
+  }
+  if (process.env.AGY_MARGIN_LLM_WORKERS !== '1') {
+    syncTopicsIfStale(brain, rows, facts.userStep);
+    try {
+      writeDeterministicOutcome(brain, oFile, facts, exec, now);
+      return { ok: true, error: '' };
+    } catch (e) {
+      return { ok: false, error: e?.message || 'write_failed' };
+    }
   }
   if (
     !preMarked &&

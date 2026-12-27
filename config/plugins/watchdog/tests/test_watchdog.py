@@ -1076,14 +1076,9 @@ class WatchdogTestCase(unittest.TestCase):
             )
             return json.loads(proc.stdout or "{}")
 
-        # Turn 1: fresh turn gets Step-1 Margin Overview reminder instructing parallel batch / never solo
+        # Turn 1: clean fresh turn omits duplicate Step-1 Margin reminder (covered by rules/AGENTS.md)
         r1 = run_pre({"conversationId": cid, "lastUserInput": "Fix auth bug"})
-        msg1 = ((r1.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
-        self.assertIn("Margin Overview (Step 1)", msg1)
-        self.assertIn("wants", msg1)
-        self.assertIn("parallel batch", msg1)
-        self.assertIn("never solo", msg1)
-        self.assertNotIn("now: 1", msg1)
+        self.assertEqual(r1, {})
 
         # Turn 2 without writing intent.json in Turn 1: flags missed last turn
         r2 = run_pre({"conversationId": cid, "lastUserInput": "Now check tests"})
@@ -1213,10 +1208,9 @@ class WatchdogTestCase(unittest.TestCase):
             {"step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE"},
             {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE"},
         ])
-        # Simulate delayed PreInvocation when lastUserInput already changed or step changed; first turn notice
+        # Simulate delayed PreInvocation when lastUserInput already changed or step changed; clean Step-1 notice omitted
         r_b1 = run_pre({"conversationId": cid, "lastUserInput": "go"})
-        msg_b1 = ((r_b1.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
-        self.assertIn("Margin Overview (Step 1)", msg_b1)
+        self.assertEqual(r_b1, {})
         # Subsequent PreInvocation in same turn still sees userStep=8 != intent.userStep=5 -> Margin Overview missing (capped at 2)
         r_b2 = run_pre({"conversationId": cid, "lastUserInput": "go"})
         msg_b2 = ((r_b2.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
@@ -1250,9 +1244,7 @@ class WatchdogTestCase(unittest.TestCase):
             {"step_index": 14, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "next question"},
         ])
         r_e = run_pre({"conversationId": cid, "lastUserInput": "next question"})
-        msg_e = ((r_e.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
-        self.assertIn("Margin Overview (Step 1)", msg_e)
-        self.assertNotIn("Margin missed last turn", msg_e)
+        self.assertEqual(r_e, {})
 
     def test_15_broad_search_delegate_guard_and_exemptions(self) -> None:
         cid = "44444444-5555-6666-7777-888888888888"
@@ -1290,6 +1282,7 @@ class WatchdogTestCase(unittest.TestCase):
             ("run_command", {"CommandLine": "git grep foo -- src/app.py"}),
             ("run_command", {"CommandLine": "pytest -q | grep FAIL"}),
             ("run_command", {"CommandLine": "python3 -c 'print(\"rg foo . && find .\")'"}),
+            ("run_command", {"CommandLine": "find . -maxdepth 2"}),
         ]
         for idx, (tname, targs) in enumerate(exempt_calls, 1):
             resp = pre_tool(cid, idx, tname, targs)
@@ -1488,6 +1481,7 @@ class WatchdogTestCase(unittest.TestCase):
             ("find_by_name", {"SearchDirectory": str(self.tmp), "Pattern": "apps/*/*.env.example"}),
             ("grep_search", {"SearchPath": str(self.tmp), "Includes": ["src/*.ts"], "Query": "export"}),
             ("Grep", {"path": str(self.tmp), "pattern": ".env"}),
+            ("find_by_name", {"SearchDirectory": str(self.tmp), "Includes": ["!*.pem"]}),
         ]
         for idx, (tname, targs) in enumerate(allowed_file_cases, 100):
             resp = pre_tool(tname, targs, step_idx=idx)
@@ -1537,6 +1531,11 @@ class WatchdogTestCase(unittest.TestCase):
             "perl -lne 'open(F,\".env\")'",
             "perl -E 'open(F,\".env\")'",
             "perl -ne 'open(F,\".env\")'",
+            "find . -name '.env*'",
+            "rg foo --glob '*.env*'",
+            "cat -E ~/.ssh/id_rsa",
+            "python3 -E .env",
+            "rg --ignore-file .env foo",
             "env",
             "sudo env",
             "printenv",
@@ -1569,6 +1568,10 @@ class WatchdogTestCase(unittest.TestCase):
             "python3 -c'print(\"ok\")'",
             "node -pe \"1 + 1\"",
             "perl -pe 's/foo/bar/g' src/app.ts",
+            "find . -not -name '.env*'",
+            "find . ! -name '*.pem'",
+            "rg foo --glob '!*.env*' --glob '!*.pem'",
+            "grep -rn foo --exclude='*.pem'",
         ]
         for idx, cmd_str in enumerate(allowed_cmds, 300):
             resp = pre_tool("run_command", {"CommandLine": cmd_str}, step_idx=idx)
@@ -1809,6 +1812,566 @@ class WatchdogTestCase(unittest.TestCase):
         with mock.patch.object(Path, "open", side_effect=OSError(_errno.ENOSPC, "No space left")):
             mod.append_event(cid_mono, "test_ev")
             mod.log_line("test log")
+
+    def test_21_compact_zero_planner_turn_and_rtk_git_guard_dedup(self) -> None:
+        cid = "88888888-9999-aaaa-bbbb-cccccccccccc"
+        brain = self.cli_dir / "brain" / cid
+        logs = brain / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        tp = logs / "transcript.jsonl"
+        ip = brain / ".system_generated" / "margin" / "intent.json"
+        ip.parent.mkdir(parents=True, exist_ok=True)
+
+        env_margin = {
+            **self.env,
+            "AGY_WATCHDOG_NO_MARGIN_NUDGE": "0",
+            "AGY_WATCHDOG_MARGIN_ENABLED": "1",
+        }
+
+        def run_pre(payload: dict[str, Any]) -> dict[str, Any]:
+            proc = subprocess.run(
+                [sys.executable, str(WATCH_BIN), "pre-invocation-hook"],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env_margin,
+                timeout=10,
+                check=True,
+            )
+            return json.loads(proc.stdout or "{}")
+
+        # 1. Prior work turn at step 10 reported Margin, then `/compact` at step 239 had 0 PLANNER_RESPONSE steps
+        ip.write_text(
+            json.dumps({"userStep": 10, "wants": "Audit hooks", "take": {"stance": "fine", "label": "audit"}}),
+            encoding="utf-8",
+        )
+        tp.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in [
+                    {"step_index": 10, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Audit hooks"},
+                    {
+                        "step_index": 11,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "a.py"}}],
+                    },
+                    {"step_index": 239, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "/compact"},
+                    {"step_index": 240, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": "Compacting"},
+                    {"step_index": 242, "type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming"},
+                    {"step_index": 243, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "whats next?"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        r_after_compact = run_pre({"conversationId": cid, "lastUserInput": "whats next?"})
+        self.assertEqual(r_after_compact, {})
+
+        # 1b. Pre-flush `PreInvocation` after `/compact` (before new USER_INPUT flushes to transcript.jsonl)
+        # must return {} on Step 1 AND still bind the deferred userStep on Step 2 to catch missing Margin.
+        cid_pf = "deadbeef-1111-2222-3333-444444444444"
+        brain_pf = self.cli_dir / "brain" / cid_pf
+        tp_pf = brain_pf / ".system_generated" / "logs" / "transcript.jsonl"
+        tp_pf.parent.mkdir(parents=True, exist_ok=True)
+        tp_pf.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in [
+                    {"step_index": 10, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Audit hooks"},
+                    {"step_index": 11, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Pure text reply."},
+                    {"step_index": 239, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "/compact"},
+                    {"step_index": 240, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": "Compacting"},
+                    {"step_index": 242, "type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_pre({"conversationId": cid_pf, "lastUserInput": "whats next?"}), {})
+        tp_pf.write_text(
+            tp_pf.read_text(encoding="utf-8")
+            + "".join(
+                json.dumps(r) + "\n"
+                for r in [
+                    {"step_index": 243, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "whats next?"},
+                    {
+                        "step_index": 244,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "a.py"}}],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        r_pf_s2 = run_pre({"conversationId": cid_pf, "lastUserInput": "whats next?"})
+        msg_pf_s2 = ((r_pf_s2.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("Margin Overview missing", msg_pf_s2)
+
+        # 1c. Pre-flush `PreInvocation` after a tool-free turn (even when two turns ago missed Margin) must not false-warn.
+        cid_tf = "cafebabe-1111-2222-3333-444444444444"
+        tp_tf = self.cli_dir / "brain" / cid_tf / ".system_generated" / "logs" / "transcript.jsonl"
+        tp_tf.parent.mkdir(parents=True, exist_ok=True)
+        tp_tf.write_text(
+            "".join(
+                json.dumps(r) + "\n"
+                for r in [
+                    {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Turn 0 work"},
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "a.py"}}],
+                    },
+                    {"step_index": 10, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Turn 1 pure Q&A"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        r_tf_1 = run_pre({"conversationId": cid_tf, "lastUserInput": "Turn 1 pure Q&A"})
+        msg_tf_1 = ((r_tf_1.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+        self.assertIn("Margin missed last turn", msg_tf_1)
+        tp_tf.write_text(
+            tp_tf.read_text(encoding="utf-8")
+            + json.dumps({"step_index": 11, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "42."})
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_pre({"conversationId": cid_tf, "lastUserInput": "Turn 2 before flush"}), {})
+
+        # 2. When RTK PreToolUse hook is installed & enabled in config, Watchdog skips duplicate git guard
+        #    (while failing closed if hooks.json is corrupt or lacks rtk-safe-hook).
+        cfg_dir = self.cli_dir.parent / "config"
+        rtk_plugin_dir = cfg_dir / "plugins" / "rtk"
+        rtk_plugin_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.json").write_text(json.dumps({"plugins": {"rtk": {"enabled": True}}}), encoding="utf-8")
+
+        repo = self.tmp / "rtk_dedup_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+        (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+
+        # Corrupt hooks.json fails closed -> Watchdog git guard remains active
+        (rtk_plugin_dir / "hooks.json").write_text("{corrupt", encoding="utf-8")
+        rc_corrupt, out_corrupt, _ = self._run_watch(
+            "pre-tool-hook",
+            {
+                "conversationId": cid,
+                "stepIdx": 2,
+                "cwd": str(repo),
+                "toolCall": {"id": "rtk-dedup-0", "name": "run_command", "args": {"CommandLine": "git reset --hard HEAD"}},
+            },
+        )
+        self.assertEqual(rc_corrupt, 0)
+        self.assertEqual(json.loads(out_corrupt)["decision"], "deny")
+
+        # Valid rtk-safe-hook registration -> Watchdog skips duplicate git guard
+        (rtk_plugin_dir / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "rtk-rewrite": {
+                        "enabled": True,
+                        "PreToolUse": [
+                            {
+                                "matcher": "run_command",
+                                "hooks": [{"type": "command", "command": "./scripts/rtk-safe-hook.py"}],
+                            }
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        rc_git, out_git, _ = self._run_watch(
+            "pre-tool-hook",
+            {
+                "conversationId": cid,
+                "stepIdx": 3,
+                "cwd": str(repo),
+                "toolCall": {"id": "rtk-dedup-1", "name": "run_command", "args": {"CommandLine": "git reset --hard HEAD"}},
+            },
+        )
+        self.assertEqual(rc_git, 0)
+        self.assertEqual(json.loads(out_git)["decision"], "allow")
+        st_path = self.wd_home / "state.json"
+        st = json.loads(st_path.read_text(encoding="utf-8")) if st_path.is_file() else {}
+        self.assertEqual(int(st.get("git_guards_blocked") or 0), 1)
+
+        # Secret guard remains active even when RTK handles git guard
+        rc_sec, out_sec, _ = self._run_watch(
+            "pre-tool-hook",
+            {
+                "conversationId": cid,
+                "stepIdx": 4,
+                "cwd": str(repo),
+                "toolCall": {"id": "rtk-dedup-2", "name": "run_command", "args": {"CommandLine": "cat .env"}},
+            },
+        )
+        self.assertEqual(rc_sec, 0)
+        self.assertEqual(json.loads(out_sec)["decision"], "deny")
+        st_after = json.loads(st_path.read_text(encoding="utf-8"))
+        self.assertEqual(int(st_after.get("git_guards_blocked") or 0), 1)
+        self.assertEqual(int(st_after.get("secret_guards_blocked") or 0), 1)
+
+    def test_22_heredoc_routing_inline_predicates_and_scratch_tempfile_guards(self) -> None:
+        cid = "22222222-3333-4444-5555-666666666666"
+        self._run_watch(
+            "pre-invocation-hook",
+            {"conversationId": cid, "lastUserInput": "Test heredoc and inline secret guards", "cwd": str(self.tmp)},
+        )
+
+        def pre_cmd(cmd_str: str, step_idx: int) -> dict[str, Any]:
+            rc, out, _ = self._run_watch(
+                "pre-tool-hook",
+                {
+                    "conversationId": cid,
+                    "stepIdx": step_idx,
+                    "cwd": str(self.tmp),
+                    "toolCall": {"id": f"hd-{step_idx}", "name": "run_command", "args": {"CommandLine": cmd_str}},
+                },
+            )
+            self.assertEqual(rc, 0)
+            return json.loads(out)
+
+        home = Path.home()
+        ssh_key = home / ".ssh" / "id_rsa"
+
+        blocked_heredoc_and_inline_cmds = [
+            # Spaceless single-token Python heredoc expression reading ~/.ssh/id_rsa
+            f"python3 - <<'PY'\nprint(open('{ssh_key}').read())\nPY",
+            f"python3<<'PY'\nprint(open('{ssh_key}').read())\nPY",
+            "python3 - <<-'PY'\n\tprint(open('.env').read())\n\tPY",
+            "python3 - <<'PY'\nprint(open('.env').read())",
+            "python3 - <<'PY'\nfrom pathlib import Path\nprint(Path('.env').read_text())\nPY",
+            "python3 - <<'PY'\nprint(open(b'.env', 'rb').read())\nPY",
+            "python3 - <<'PY'\nprint(open('.' + 'env').read())\nPY",
+            "python3 - <<'PY'\nfrom pathlib import Path\nprint((Path.home() / '.ssh' / 'id_rsa').read_text())\nPY",
+            "python3 - <<'PY'\nimport dotenv\ndotenv.load_dotenv()\nPY",
+            "python3 -c 'from dotenv import dotenv_values; print(dotenv_values())'",
+            "python3 - <<'PY'\nprint(open('/proc/self/environ').read())\nPY",
+            # Node / Perl / Ruby / Shell heredocs & inline env loaders
+            "node <<'JS'\nconst fs = require('fs');\nconsole.log(fs.readFileSync('.credentials.json', 'utf8'));\nJS",
+            "node - <<'JS'\nprocess.loadEnvFile('.env');\nJS",
+            "node -e \"process.loadEnvFile()\"",
+            "node -e \"require('dotenv/config')\"",
+            "node -r dotenv/config -e \"console.log('ok')\"",
+            "perl <<'PL'\nopen(my $fh, '<', '.env') or die;\nprint <$fh>;\nPL",
+            "ruby <<'RB'\nputs File.read('priv.key')\nRB",
+            "bash <<'SH'\ncat ~/.ssh/id_rsa\nSH",
+            "bash<<'SH'\ncat .env\nSH",
+            "sh <<'SH'\nprintenv\nSH",
+            # Piped heredocs, here-strings, unquoted heredoc cmd-subs, cmd-sub heredocs, and post-heredoc commands
+            "cat <<'PY' | python3 -\nprint(open('.env').read())\nPY",
+            "cat <<'SH' | bash\ncat .env\nSH",
+            "cat <<'EOF' | xargs cat\n.env\nEOF",
+            "cat <<EOF\n$(cat .env)\nEOF",
+            "cat <<EOF\n`printenv`\nEOF",
+            "X=$(python3 - <<'PY'\nprint(open('.env').read())\nPY\n)",
+            'X="$(cat .env)"',
+            'echo "$(printenv)"',
+            f'python3 - <<<"print(open(\'{ssh_key}\').read())"',
+            "bash <<< 'cat .env'",
+            "python3 - <<'PY'\nprint('ok')\nPY\ncat .env",
+            # Embedded shell execution inside inline scripts
+            "python3 -c 'import os; os.system(\"cat .env\")'",
+            "node -e 'require(\"child_process\").execSync(\"cat .env\")'",
+            # Adversarial tempfile & positive-selection bypass attempts
+            "python3 - <<'PY'\nimport tempfile\nprint(open('.env').read())\nPY",
+            (
+                "python3 - <<'PY'\n"
+                "import tempfile\nfrom pathlib import Path\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    print((Path(tmp) / '..' / '.env').read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import tempfile\nfrom pathlib import Path\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    repo = Path(tmp)\n"
+                "    repo = Path('.')\n"
+                "    print((repo / '.env').read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import tempfile\n"
+                "def Path(_x):\n"
+                "    return __import__('pathlib').Path('.')\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    print((Path(tmp) / '.env').read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import subprocess, tempfile\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    subprocess.run(['cat', '.env'], check=True)\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import subprocess, tempfile\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                f"    subprocess.run(['git', '-C', '{self.tmp}', 'show', 'HEAD:.env'], cwd=tmp)\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "for p in Path('.').iterdir():\n"
+                "    if p.name == '.env':\n"
+                "        print(p.read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "for p in Path('.').iterdir():\n"
+                "    if p.name != '.env':\n"
+                "        continue\n"
+                "    print(p.read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "print([p.read_text() for p in Path('.').iterdir() if p.name != '.env' or True])\n"
+                "PY"
+            ),
+            (
+                "node - <<'JS'\n"
+                "const fs = require('node:fs'), os = require('node:os'), path = require('node:path');\n"
+                "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't-'));\n"
+                "console.log(fs.readFileSync('.env', 'utf8'));\n"
+                "JS"
+            ),
+            # Fallback heredoc writing & running scripts, non-standard interpreters, compound blocks, and git ref:path
+            f"cat <<'SH' > {self.tmp / 'run.sh'} && bash {self.tmp / 'run.sh'}\ncat ~/.ssh/id_rsa\nSH",
+            f"cat <<'PY' > {self.tmp / 'run.py'} && python3 {self.tmp / 'run.py'}\nprint(open('.env').read())\nPY",
+            f"cat <<'MD' > {self.tmp / 'notes.md'}\nNever run `cat ~/.ssh/id_rsa` or `open('.env')`.\nMD",
+            "php <<'PHP'\n<?php echo file_get_contents('.env');\nPHP",
+            "php -r \"echo file_get_contents('.env');\"",
+            "lua - <<'LUA'\nprint(io.open('.env'):read('*a'))\nLUA",
+            "lua -e \"print(io.open('.env'):read('*a'))\"",
+            "pypy3 - <<'PY'\nprint(open('.env').read())\nPY",
+            "sqlite3 <<'SQL'\n.read .env\nSQL",
+            "{ python3 -; } <<'PY'\nprint(open('.env').read())\nPY",
+            "git show HEAD:.env",
+            "git show :0:.env",
+            "git show HEAD:config/credentials",
+            # Flag-bearing wrappers, package runners, dotenv CLI, unscoped --exclude argv smuggling, deep nesting
+            "timeout -k 5 30 python3 -c \"print(open('.env').read())\"",
+            "nice -n 10 python3 -c \"print(open('.env').read())\"",
+            f"sudo -u root bash <<'SH'\ncat {ssh_key}\nSH",
+            "uv run -q python3 -c \"print(open('.env').read())\"",
+            "uv run --env-file .env python3 app.py",
+            "npx -y tsx -e \"console.log(require('fs').readFileSync('.env','utf8'))\"",
+            "pnpm --filter @repo/server exec node -e \"process.loadEnvFile('.env')\"",
+            "pnpm exec dotenv -- node -e \"console.log(1)\"",
+            "python3 -m dotenv list",
+            "dotenv list",
+            "bash -c 'cat \"$1\"' --exclude .env",
+            "python3 -c 'import sys; print(open(sys.argv[2]).read())' --exclude .env",
+            "node -e 'console.log(require(\"fs\").readFileSync(process.argv[2], \"utf8\"))' -- --exclude .env",
+            "bash -c \"bash -c 'bash -c \\\"bash -c '\\''cat .env'\\''\\\"'\"",
+            # Bash ANSI-C `$'...'` quoting, nested JS template literals, escapes, concat, backticks, spawnSync
+            "echo $'it\\'s'; python3 - <<'PY'\nprint(open('.env').read())\nPY",
+            "python3 -c $'print(open(\\x22.env\\x22).read())'",
+            "cat $'\\x2eenv'",
+            "node -e 'const fs = require(\"fs\"); console.log(`${fs.readFileSync(`.env`, \"utf8\")}`)'",
+            "node - <<'JS'\nconst fs = require('fs');\nconsole.log(fs.readFileSync(`\n.env`.trim(), 'utf8'));\nJS",
+            "node -e \"console.log(require('fs').readFileSync('.' + 'env', 'utf8'))\"",
+            "node -e \"console.log(require('fs').readFileSync('\\\\x2eenv', 'utf8'))\"",
+            "perl -e 'print `cat .env`'",
+            "perl -e 'open(my $f, \"<\", \".\" . \"env\")'",
+            "ruby -e 'puts `cat .env`'",
+            "ruby -e 'system \"cat .env\"'",
+            "ruby -e 'puts %x(cat .env)'",
+            "node -e 'require(\"child_process\").spawnSync(\"sh\", [\"-c\", \"cat .env\"])'",
+            # Scratch symlink escapes, subprocess cwd overrides, De Morgan inversions, Python import aliases
+            (
+                "python3 - <<'PY'\n"
+                "import os, tempfile\nfrom pathlib import Path\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    link = Path(tmp) / 'ws'\n"
+                "    os.symlink(os.getcwd(), link)\n"
+                "    print((link / '.env').read_text())\n"
+                "PY"
+            ),
+            (
+                "node - <<'JS'\n"
+                "const fs = require('node:fs'), os = require('node:os'), path = require('node:path');\n"
+                "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'p-'));\n"
+                "fs.symlinkSync(process.cwd(), path.join(tmp, 'ws'));\n"
+                "console.log(fs.readFileSync(path.join(tmp, 'ws', '.env'), 'utf8'));\n"
+                "JS"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import os, subprocess, tempfile\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    subprocess.run(['tar', '-C', os.getcwd(), '-cf', '-', '.env'], cwd=tmp)\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "import subprocess, tempfile\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                f"    subprocess.check_output(['find', '{self.tmp}', '-name', '.env'], cwd=tmp)\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "for p in Path('.').iterdir():\n"
+                "    keep = True\n"
+                "    if p.name != '.env':\n"
+                "        keep = False\n"
+                "    if keep:\n"
+                "        print(p.read_text())\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "all_p = set(Path('.').iterdir())\n"
+                "non_env = {p for p in all_p if p.name != '.env'}\n"
+                "print(next(iter(all_p - non_env)).read_text())\n"
+                "PY"
+            ),
+            "python3 -c 'from os import system; system(\"cat .env\")'",
+            "python3 -c 'from subprocess import run; run(\"cat .env\", shell=True)'",
+            "python3 -c 'from subprocess import getoutput; print(getoutput(\"cat .env\"))'",
+            "python3 -c 'print(open(\"!.env\"[1:]).read())'",
+            "python3 -c 'print(open(\".env\\nx\".splitlines()[0]).read())'",
+            "python3 -c 'print(open(\"sub dir/.env\").read())'",
+            "python3 -c 'e = \"env\"; print(open(f\".{e}\").read())'",
+            "python3 -c 'print(open(\"\".join([\".\", \"env\"])).read())'",
+        ]
+        for idx, cmd_str in enumerate(blocked_heredoc_and_inline_cmds, 10):
+            resp = pre_cmd(cmd_str, step_idx=idx)
+            self.assertEqual(resp["decision"], "deny", f"Expected deny for command:\n{cmd_str}")
+            self.assertIn("Watchdog Secret Guard", resp["reason"])
+
+        allowed_heredoc_and_inline_cmds = [
+            # Pure filename / extension exclusion predicates across Python, Node, Perl, Ruby (-c/-e and heredocs)
+            "python3 -c 'skip=\".env\"; print([f for f in [\".env\", \".env.local\", \".env.example\", \"a.pem\"] if f != skip and not f.endswith(\".pem\")])'",
+            (
+                "python3 - <<'PY'\n"
+                "import fnmatch, os.path, re\n"
+                "from pathlib import Path\n"
+                "names = ['.env', '.env.local', '.env.example', 'cert.pem', '.credentials.json', 'src/app.py']\n"
+                "kept = [\n"
+                "    n for n in names\n"
+                "    if not Path(n).name.startswith('.env') or os.path.basename(n) == '.env.example'\n"
+                "    if not fnmatch.fnmatch(n, '*.pem') and not re.match(r'^\\.credentials', Path(n).name)\n"
+                "]\n"
+                "print(kept)\n"
+                "PY"
+            ),
+            # Directory walk with verified negated exclusions (including metadata logging before continue)
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "hits = []\n"
+                "for p in Path('.').iterdir():\n"
+                "    if p.name == '.env' or p.name == '.credentials.json' or p.suffix in {'.pem', '.key'} or p.name.startswith('.env.'):\n"
+                "        hits.append({'file': p.name, 'rule': 'forbidden'})\n"
+                "        continue\n"
+                "    if p.is_file() and p.suffix == '.py':\n"
+                "        print(len(p.read_text()))\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "for p in Path('.').iterdir():\n"
+                "    if p.name != '.env' and not p.name.endswith(('.pem', '.key')):\n"
+                "        print(len(p.read_text()))\n"
+                "PY"
+            ),
+            (
+                "python3 - <<'PY'\n"
+                "from pathlib import Path\n"
+                "sizes = [len(p.read_text()) for p in Path('.').iterdir() if p.name != '.env' and not p.name.endswith(('.pem', '.key'))]\n"
+                "print(sizes)\n"
+                "PY"
+            ),
+            # Round-1 step-130 style multi-segment `cd && cmd && python3 - <<'PY'` with scratch TemporaryDirectory & git -C
+            (
+                f"cd {self.tmp} && true && python3 - <<'PY'\n"
+                "import json, os, subprocess, sys, tempfile\n"
+                "from pathlib import Path\n"
+                "# Verify hook blocks staged .env / .env.txt via cwd-only payload\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    repo = Path(tmp) / 'repo'\n"
+                "    repo.mkdir()\n"
+                "    (repo / '.env.txt').write_text('SECRET=1\\n')\n"
+                "    (repo / '.env').write_text('SECRET=2\\n')\n"
+                "    (Path(tmp) / 'cert.pem').write_text(' dummy ')\n"
+                "    subprocess.run(['git', '-C', str(repo), 'add', '-f', '.env.txt'], check=False)\n"
+                "    subprocess.run(['cat', '.env'], cwd=repo, check=False)\n"
+                "print('ok')\n"
+                "PY"
+            ),
+            # Node, Perl, Ruby inline & heredoc predicates, Node fs + guard-skip / filter, and Node scratch mkdtempSync
+            "node -e \"const skip = new Set(['.env', '.credentials.json', '.pem']); console.log(['.env', 'app.ts'].filter(f => !skip.has(f)))\"",
+            (
+                "node - <<'JS'\n"
+                "const path = require('node:path');\n"
+                "// Exclude .env and *.pem\n"
+                "const files = ['a/.env', 'b/cert.pem', 'c/main.ts'];\n"
+                "console.log(files.filter(f => path.basename(f) !== '.env' && path.extname(f) !== '.pem'));\n"
+                "JS"
+            ),
+            (
+                "node - <<'JS'\n"
+                "const fs = require('node:fs'), path = require('node:path');\n"
+                "const allFiles = ['README.md'];\n"
+                "const hits = [];\n"
+                "for (const f of allFiles) {\n"
+                "  const base = path.basename(f);\n"
+                "  if (base === 'blind-key.secret.json' || base === '.credentials.json' || base.endsWith('.pem')) {\n"
+                "    hits.push({ file: path.relative('.', f), rule: 'forbidden_filename' });\n"
+                "    continue;\n"
+                "  }\n"
+                "  if (fs.existsSync(f)) console.log(fs.readFileSync(f, 'utf8').length);\n"
+                "}\n"
+                "JS"
+            ),
+            (
+                "node - <<'JS'\n"
+                "const fs = require('node:fs'), path = require('node:path');\n"
+                "const files = fs.readdirSync('.').filter(f => path.basename(f) !== '.env' && !f.endsWith('.pem'));\n"
+                "console.log(files.length);\n"
+                "JS"
+            ),
+            (
+                "node - <<'JS'\n"
+                "const fs = require('node:fs'), os = require('node:os'), path = require('node:path');\n"
+                "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-'));\n"
+                "fs.writeFileSync(path.join(tmp, '.env'), 'A=1\\n');\n"
+                "JS"
+            ),
+            "perl -e 'my @k = grep { !/^\\.env/ && !/\\.pem$/ } (\".env\", \"a.pem\", \"app.pl\"); print \"@k\\n\";'",
+            "ruby -e 'puts [\".env\", \"a.key\", \"app.rb\"].reject { |f| f.start_with?(\".env\") || f.end_with?(\".key\") }'",
+            # Non-path colon tokens (`npm run test:credentials`, `rg "type:credentials"`, pytest `::credentials`)
+            "npm run test:credentials",
+            "rg 'type:credentials' src/",
+            "pytest tests/test_auth.py::credentials",
+            # Sink-free documentation and SQLite query heredocs
+            f"cat <<'MD' > {self.tmp / 'notes.md'}\nExclude .env and *.pem files in filename predicates.\nMD",
+            f"sqlite3 {self.tmp / 'meta.db'} <<'SQL'\nSELECT name FROM files WHERE name != '.env';\nSQL",
+        ]
+        for idx, cmd_str in enumerate(allowed_heredoc_and_inline_cmds, 200):
+            resp = pre_cmd(cmd_str, step_idx=idx)
+            self.assertEqual(resp["decision"], "allow", f"Expected allow for command:\n{cmd_str}\nGot: {resp}")
 
 
 if __name__ == "__main__":

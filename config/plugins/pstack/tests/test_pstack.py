@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Unit and PreInvocation hook integration tests for `agy-pstack` and `pstack` scripts."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+PSTACK_BIN = REPO_ROOT / "bin" / "agy-pstack"
+PSTACK_HOOK = REPO_ROOT / "config" / "plugins" / "pstack" / "scripts" / "pstack-hook.py"
+LOG_DECISION_SH = REPO_ROOT / "config" / "agy-skills" / "pstack" / "scripts" / "log-decision.sh"
+FIND_POLLUTER_SH = REPO_ROOT / "config" / "agy-skills" / "pstack" / "scripts" / "find-polluter.sh"
+
+loader = importlib.machinery.SourceFileLoader("agy_pstack_mod", str(PSTACK_BIN))
+spec = importlib.util.spec_from_loader("agy_pstack_mod", loader)
+assert spec is not None
+pstack = importlib.util.module_from_spec(spec)
+loader.exec_module(pstack)
+
+
+class PstackPluginTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_obj = tempfile.TemporaryDirectory(prefix="agy_pstack_test_")
+        self.tmp = Path(self.tmp_obj.name)
+        self.pstack_home = self.tmp / "pstack_cfg"
+        self.skills_dir = self.tmp / "skills"
+        self.skills_dir.mkdir()
+        self.art_dir = self.tmp / "artifacts"
+        self.art_dir.mkdir()
+
+        # Populate representative builtin + custom review & domain lenses
+        ts_dir = self.skills_dir / "typescript-best-practices"
+        ts_dir.mkdir()
+        (ts_dir / "SKILL.md").write_text(
+            "---\nname: typescript-best-practices\ndescription: \"[lens:domain] Strict TS\"\nlens: domain\ndisable-slash-command: true\n---\n# TS\n",
+            encoding="utf-8",
+        )
+        conc_dir = self.skills_dir / "lens-concurrency"
+        conc_dir.mkdir()
+        (conc_dir / "SKILL.md").write_text(
+            "---\nname: lens-concurrency\ndescription: \"Hunt lock-order races and TOCTOU bugs.\"\ndisable-slash-command: true\n---\n# Concurrency\n",
+            encoding="utf-8",
+        )
+        rust_dir = self.skills_dir / "rust-lens"
+        rust_dir.mkdir()
+        (rust_dir / "SKILL.md").write_text(
+            "---\nname: rust-lens\ndescription: \"Idiomatic Rust ownership and tokio patterns.\"\ndisable-slash-command: true\n---\n# Rust\n",
+            encoding="utf-8",
+        )
+        dual_dir = self.skills_dir / "sqlite-safety"
+        dual_dir.mkdir()
+        (dual_dir / "SKILL.md").write_text(
+            "---\nname: sqlite-safety\ndescription: \"WAL transactions\"\nlens: both\n---\n# SQLite\n",
+            encoding="utf-8",
+        )
+
+        self.env = os.environ.copy()
+        self.env.pop("AGY_HOOK_INTERNAL", None)
+        self.env["AGY_PSTACK_HOME"] = str(self.pstack_home)
+        self.env["AGY_PSTACK_SKILLS_DIR"] = str(self.skills_dir)
+
+    def tearDown(self) -> None:
+        self.tmp_obj.cleanup()
+
+    def _run_hook(self, payload: dict[str, Any] | str, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        proc = subprocess.run(
+            ["python3", str(PSTACK_HOOK)],
+            input=raw,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5,
+            check=True,
+        )
+        return json.loads(proc.stdout or "{}")
+
+    def test_default_passive_on_routes_substantive_tasks_and_discovers_both_lens_types(self) -> None:
+        out = self._run_hook(
+            {
+                "conversationId": "cid-1",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>Fix the race condition in the session sync worker</USER_REQUEST>",
+            }
+        )
+        steps = out.get("injectSteps") or []
+        self.assertEqual(len(steps), 1)
+        sys_msg = steps[0]["systemMessage"]["systemMessage"]
+        self.assertIn('mode="passive"', sys_msg)
+        self.assertIn("bug-fix", sys_msg)
+        self.assertIn("lens-concurrency", sys_msg)
+        self.assertIn("rust-lens", sys_msg)
+        self.assertIn("sqlite-safety", sys_msg)
+        self.assertNotIn("terminationBehavior", out)
+
+        # Idempotent on duplicate invocation at same (cid, initialNumSteps, prompt)
+        dup = self._run_hook(
+            {
+                "conversationId": "cid-1",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>Fix the race condition in the session sync worker</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(dup, {})
+
+    def test_fast_path_bypasses_casual_qa_continuations_mid_turn_slash_and_subagents(self) -> None:
+        # 1. Mid-turn tool follow-up (invocationNum > 0)
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-2",
+                    "invocationNum": 2,
+                    "lastUserInput": "<USER_REQUEST>Implement feature X</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+        # 2. Short continuations
+        for ack in ("continue", "do it", "go", "A", "looks good!"):
+            self.assertEqual(
+                self._run_hook(
+                    {
+                        "conversationId": "cid-2",
+                        "invocationNum": 0,
+                        "lastUserInput": f"<USER_REQUEST>{ack}</USER_REQUEST>",
+                    }
+                ),
+                {},
+            )
+        # 3. Casual factual question (no mutation verb, not how/why architecture trace)
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-2",
+                    "invocationNum": 0,
+                    "lastUserInput": "<USER_REQUEST>What port does the local dashboard listen on?</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+        # 4. Non-pstack slash commands
+        for cmd in ("/stats today", "/ship --local", "/swarm build api", "/interrogate"):
+            self.assertEqual(
+                self._run_hook(
+                    {
+                        "conversationId": "cid-2",
+                        "invocationNum": 0,
+                        "lastUserInput": f"<USER_REQUEST>{cmd}</USER_REQUEST>",
+                    }
+                ),
+                {},
+            )
+        # 5. Subagent message envelope (no <USER_REQUEST>, has [Message] timestamp=... sender=...)
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "sub-cid-1",
+                    "invocationNum": 0,
+                    "lastUserInput": "[Message] timestamp=2026-12-26T22:15:56Z sender=parent-1 content=Fix bug in parser",
+                }
+            ),
+            {},
+        )
+        # 6. SQLite nested subagent detection via conversation_summaries.db
+        prod_dir = self.tmp / "antigravity-cli"
+        tpath = prod_dir / "brain" / "sub-db-cid" / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True)
+        tpath.write_text("", encoding="utf-8")
+        db_path = prod_dir / "conversation_summaries.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, nesting_depth INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('sub-db-cid', 'parent-cid', 1)"
+            )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "sub-db-cid",
+                    "invocationNum": 0,
+                    "transcriptPath": str(tpath),
+                    "lastUserInput": "<USER_REQUEST>Implement slice B</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+        # 7. AGY_HOOK_INTERNAL=1 and malformed JSON fail-open
+        self.assertEqual(
+            self._run_hook(
+                {"conversationId": "cid-2", "invocationNum": 0, "lastUserInput": "/pstack status"},
+                extra_env={"AGY_HOOK_INTERNAL": "1"},
+            ),
+            {},
+        )
+        self.assertEqual(self._run_hook("{malformed json"), {})
+
+    def test_zero_llm_controls_global_session_lens_and_one_shot_override(self) -> None:
+        # 1. /pstack off disables passive routing globally with 0-token termination
+        off_out = self._run_hook(
+            {
+                "conversationId": "cid-ctrl",
+                "invocationNum": 0,
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/pstack off</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(off_out.get("terminationBehavior"), "terminate")
+        md_off = off_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("**OFF**", md_off)
+
+        # Normal prompt now skips passive routing
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-ctrl",
+                    "invocationNum": 0,
+                    "lastUserInput": "<USER_REQUEST>Refactor the auth middleware</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+
+        # One-shot `/pstack <task>` STILL routes even while global passive mode is OFF
+        oneshot = self._run_hook(
+            {
+                "conversationId": "cid-ctrl",
+                "invocationNum": 0,
+                "initialNumSteps": 4,
+                "artifactDirectoryPath": str(self.art_dir),
+                "lastUserInput": "<USER_REQUEST>/pstack new task refactor the auth middleware</USER_REQUEST>",
+            }
+        )
+        one_msg = oneshot["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('mode="one-shot"', one_msg)
+        self.assertIn('reset="new-task"', one_msg)
+        self.assertIn("refactoring", one_msg)
+
+        # Per-session `/pstack session on` overrides global OFF for cid-ctrl only
+        sess_on = self._run_hook(
+            {
+                "conversationId": "cid-ctrl",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/pstack session on</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(sess_on.get("terminationBehavior"), "terminate")
+        self.assertIn("session override", sess_on["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
+        # Pin a lens for the session and verify it appears in injected hint
+        pin_out = self._run_hook(
+            {
+                "conversationId": "cid-ctrl",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/pstack lens add lens-concurrency</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(pin_out.get("terminationBehavior"), "terminate")
+
+        routed = self._run_hook(
+            {
+                "conversationId": "cid-ctrl",
+                "invocationNum": 0,
+                "initialNumSteps": 8,
+                "artifactDirectoryPath": str(self.art_dir),
+                "lastUserInput": "<USER_REQUEST>Implement lock-free ring buffer</USER_REQUEST>",
+            }
+        )
+        r_msg = routed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Pinned lenses (load `SKILL.md` now): `lens-concurrency`.", r_msg)
+
+        # Other session cid-other still sees global OFF
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-other",
+                    "invocationNum": 0,
+                    "lastUserInput": "<USER_REQUEST>Implement lock-free ring buffer</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+
+    def test_hook_latency_stays_well_under_budget(self) -> None:
+        payload = json.dumps(
+            {
+                "conversationId": "cid-perf",
+                "invocationNum": 1,
+                "lastUserInput": "<USER_REQUEST>Build feature</USER_REQUEST>",
+            }
+        )
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            res = pstack.run_pre_invocation_hook(payload)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(res, {})
+        self.assertLess(sorted(samples)[2], 5.0)
+
+    def test_log_decision_and_find_polluter_scripts(self) -> None:
+        tsv = self.tmp / ".audit" / "decisions.tsv"
+        subprocess.run(
+            [
+                str(LOG_DECISION_SH),
+                str(tsv),
+                "frame",
+                "=cmd\tinjection\ntest",
+                "prevent formula & tab corruption",
+                "commit abc1234",
+                "tests green",
+            ],
+            check=True,
+            timeout=5,
+        )
+        lines = tsv.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], "ts\tphase\tdecision\twhy\tevidence\tresult")
+        cols = lines[1].split("\t")
+        self.assertEqual(len(cols), 6)
+        self.assertTrue(cols[2].startswith("'=cmd injection test"))
+
+        # Test find-polluter.sh bisecting an offending test file
+        proj = self.tmp / "polluter_proj"
+        (proj / "tests").mkdir(parents=True)
+        (proj / "tests" / "a.test.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (proj / "tests" / "b.test.sh").write_text(
+            "#!/usr/bin/env bash\ntouch .leaked-state\nexit 0\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [str(FIND_POLLUTER_SH), ".leaked-state", "tests/*.test.sh", "bash"],
+            cwd=str(proj),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        self.assertIn("POLLUTER FOUND", proc.stdout)
+        self.assertIn("b.test.sh", proc.stdout)
+
+    def test_resolve_pstack_skill_dir_prefers_agy_cli_then_config_then_agents(self) -> None:
+        fake_home = self.tmp / "fake_home"
+        cli_pstack = fake_home / ".gemini" / "antigravity-cli" / "skills" / "pstack"
+        cfg_pstack = fake_home / ".gemini" / "config" / "skills" / "pstack"
+        agents_pstack = fake_home / ".agents" / "skills" / "pstack"
+        for d in (agents_pstack, cfg_pstack, cli_pstack):
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text("---\nname: pstack\ndescription: test\n---\n", encoding="utf-8")
+
+        orig_home = os.environ.get("HOME")
+        orig_override = os.environ.pop("AGY_PSTACK_SKILLS_DIR", None)
+        os.environ["HOME"] = str(fake_home)
+        try:
+            self.assertEqual(pstack.resolve_pstack_skill_dir(), cli_pstack)
+            (cli_pstack / "SKILL.md").unlink()
+            cli_pstack.rmdir()
+            self.assertEqual(pstack.resolve_pstack_skill_dir(), cfg_pstack)
+            (cfg_pstack / "SKILL.md").unlink()
+            cfg_pstack.rmdir()
+            self.assertEqual(pstack.resolve_pstack_skill_dir(), agents_pstack)
+        finally:
+            if orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = orig_home
+            if orig_override is not None:
+                os.environ["AGY_PSTACK_SKILLS_DIR"] = orig_override
+
+    def test_match_playbook_hint_enforces_word_boundaries_and_proto_shorthand(self) -> None:
+        # Regression for dux-shell step 25: "proto" must match prototype and "perfect" must not match perf-issue
+        dux_prompt = (
+            "Should be fixed when we real build. Now we just proto. "
+            "Inside the pockets stage 2, this can also be interactively edited like CC, which wil be perfect."
+        )
+        self.assertEqual(pstack.match_playbook_hint(dux_prompt), "prototype")
+
+        # Substring false-positive guards ("perf" in perfect/perform, "proto" in protocol/protobuf, "fix" in fixtures/prefix)
+        self.assertEqual(
+            pstack.match_playbook_hint("Add a button to perform the action; the layout looks perfect"),
+            "feature",
+        )
+        self.assertEqual(
+            pstack.match_playbook_hint("Add test fixtures and prefix helpers for the socket protocol and protobuf parser"),
+            "feature",
+        )
+
+        # Positive matches still route to the intended playbooks
+        self.assertEqual(pstack.match_playbook_hint("Investigate the CPU perf regression on startup"), "perf-issue")
+        self.assertEqual(pstack.match_playbook_hint("Build a quick mockup / ui demo for the media card"), "prototype")
+
+
+if __name__ == "__main__":
+    unittest.main()

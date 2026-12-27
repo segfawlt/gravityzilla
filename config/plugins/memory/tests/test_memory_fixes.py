@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sqlite3
@@ -148,15 +149,24 @@ class MemoryFixesTests(unittest.TestCase):
             keep_entry = _encode_proto_map_entry(keep_cid, b"\x0a\x09keep-chat")
             stub_entry = _encode_proto_map_entry(stub_cid, b"\x0a\x00")
             trailing_field = b"\x10\x2a"  # field #2 varint 42
-            pb_path.write_bytes(keep_entry + stub_entry + trailing_field)
+            raw_pb = keep_entry + stub_entry + trailing_field
+            pb_path.write_bytes(raw_pb)
 
             ann = cli_dir / "annotations" / f"{stub_cid}.pbtxt"
             ann.parent.mkdir(parents=True)
             ann.write_text("last_view_time {}", encoding="utf-8")
 
+            # Default purge removes non-binary artifacts without mutating live protobuf summary maps.
             purged = am.purge_ephemeral_conversations({stub_cid}, gemini_root=root, products=("antigravity-cli",))
             self.assertEqual(purged, 1)
             self.assertFalse(ann.exists())
+            self.assertEqual(pb_path.read_bytes(), raw_pb)
+
+            # Explicit opt-in prune_proto=True still prunes map entries losslessly.
+            purged_opt = am.purge_ephemeral_conversations(
+                {stub_cid}, gemini_root=root, products=("antigravity-cli",), prune_proto=True
+            )
+            self.assertEqual(purged_opt, 1)
             self.assertEqual(pb_path.read_bytes(), keep_entry + trailing_field)
 
             # Corrupt wire bytes must abort cleanly without touching file
@@ -770,6 +780,114 @@ class MemoryFixesTests(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 log_txt = (mem_root / "memory.log").read_text(encoding="utf-8")
                 self.assertIn("LLM-CIRCUIT-BREAKER", log_txt)
+
+    def test_memory_startup_only_hooks_and_cache_dir_exclusions(self) -> None:
+        hooks_cfg = json.loads((REPO_ROOT / "config" / "plugins" / "memory" / "hooks.json").read_text(encoding="utf-8"))
+        stop_cmds = [h.get("command", "") for h in (hooks_cfg.get("repo-memory", {}).get("Stop") or [])]
+        self.assertNotIn("~/.local/bin/agent-memory stop-hook", stop_cmds)
+        self.assertIn("~/.local/bin/agy-compound stop-hook", stop_cmds)
+
+        with tempfile.TemporaryDirectory(prefix="agy_mem_startup_only_") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            mem_root = home / ".agents" / "memories"
+            repo = home / "Projects" / "demo-startup"
+            repo.mkdir(parents=True)
+            (repo / ".git").mkdir()
+
+            # Plugin and runtime cache directories must never be auto-tracked even when they contain `.git`.
+            cache_dirs = [
+                home / ".claude" / "plugins" / "cache" / "claude-plugins-official" / "superpowers" / "7.0.2",
+                home / ".local" / "share" / "nvim" / "lazy" / "astrocore",
+                home / ".pi" / "agent",
+                home / ".cache" / "pre-commit" / "repo123",
+                repo / "node_modules" / "some-pkg",
+            ]
+            for cdir in cache_dirs:
+                cdir.mkdir(parents=True, exist_ok=True)
+                (cdir / ".git").mkdir(exist_ok=True)
+
+            with mock.patch.object(am, "HOME", home), mock.patch.object(
+                am, "MEM_ROOT", mem_root
+            ), mock.patch.object(am, "DB_PATH", mem_root / "memory.db"), mock.patch.object(
+                am, "STATE_PATH", mem_root / "state.json"
+            ), mock.patch.object(am, "LOG_PATH", mem_root / "memory.log"):
+                self.assertTrue(am.should_auto_track_workspace(repo))
+                for cdir in cache_dirs:
+                    self.assertFalse(am.should_auto_track_workspace(cdir), f"Expected False for cache dir {cdir}")
+
+                slug = am.cwd_to_slug(repo)
+                ws_dir = mem_root / slug
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                (ws_dir / "memory_summary.md").write_text("Compact repo summary for startup.", encoding="utf-8")
+                (ws_dir / "MEMORY.md").write_text("# Handbook\n- Key invariant.\n", encoding="utf-8")
+
+                cid = "99999999-1111-2222-3333-444444444444"
+                payload = json.dumps({"conversationId": cid, "workspacePaths": [str(repo)], "cwd": str(repo)})
+                home_ws_payload = json.dumps({"conversationId": cid, "workspacePaths": [str(home)], "cwd": str(repo)})
+
+                with mock.patch.object(am, "spawn_detached_sync") as mock_spawn, mock.patch.object(
+                    am, "looks_like_subagent_session", return_value=False
+                ):
+                    out_start = io.StringIO()
+                    with mock.patch("sys.stdin", io.StringIO(payload)), mock.patch("sys.stdout", out_start):
+                        rc_start = am.cmd_session_start_hook(am.argparse.Namespace())
+                    self.assertEqual(rc_start, 0)
+                    parsed_start = json.loads(out_start.getvalue())
+                    injected = parsed_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("Compact repo summary for startup.", injected)
+                    self.assertIn("MEMORY.md", injected)
+                    mock_spawn.assert_not_called()
+
+                    # `$HOME` in workspacePaths must fall back to `cwd` on SessionStart before any transcript exists.
+                    out_home_ws = io.StringIO()
+                    with mock.patch("sys.stdin", io.StringIO(home_ws_payload)), mock.patch("sys.stdout", out_home_ws):
+                        rc_home_ws = am.cmd_session_start_hook(am.argparse.Namespace())
+                    self.assertEqual(rc_home_ws, 0)
+                    self.assertIn(
+                        "Compact repo summary for startup.",
+                        json.loads(out_home_ws.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"],
+                    )
+
+                    out_stop = io.StringIO()
+                    with mock.patch("sys.stdin", io.StringIO(payload)), mock.patch("sys.stdout", out_stop):
+                        rc_stop = am.cmd_stop_hook(am.argparse.Namespace())
+                    self.assertEqual(rc_stop, 0)
+                    self.assertEqual(json.loads(out_stop.getvalue()), {})
+                    mock_spawn.assert_not_called()
+
+                # Manual `agent-memory sync` must skip Stage-2 drift/consolidation on pre-existing cache folders.
+                cache_target = cache_dirs[0]
+                subprocess.run(["git", "-C", str(cache_target), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(cache_target), "config", "user.email", "t@example.com"], check=True)
+                subprocess.run(["git", "-C", str(cache_target), "config", "user.name", "Tester"], check=True)
+                (cache_target / "f.py").write_text("x = 1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(cache_target), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(cache_target), "commit", "-qm", "init"], check=True)
+                cache_slug = am.cwd_to_slug(cache_target)
+                cache_ws = mem_root / cache_slug
+                cache_ws.mkdir(parents=True, exist_ok=True)
+                am.save_workspace_meta(cache_ws, cache_target)
+                (cache_ws / "MEMORY.md").write_text("# Cache\n- Claim (`f.py` @0000000)\n", encoding="utf-8")
+                conn = am.open_db()
+                conn.execute(
+                    "INSERT OR REPLACE INTO processed_threads VALUES (?, 'agy', ?, 1.0, 'extracted', 0, NULL, '2026-01-01T00:00:00Z')",
+                    ("agy:cache-thread", cache_slug),
+                )
+                conn.commit()
+                conn.close()
+
+                with mock.patch.object(am, "LOCK_PATH", mem_root / "sync.lock"), mock.patch.object(
+                    am, "PI_SESSIONS_DIR", root / "none"
+                ), mock.patch.object(am, "_iter_agy_brain_dirs", return_value=[]), mock.patch.object(
+                    am, "sync_skills_json", return_value=0
+                ), mock.patch.object(am, "_find_reapable_zero_step_stubs", return_value=(set(), 0)), mock.patch.object(
+                    am, "run_stage2", return_value=True
+                ) as mock_s2:
+                    rc_sync = am.cmd_sync(am.argparse.Namespace(cwd=None, max_sessions=10, force=True, quiet=True))
+                    self.assertEqual(rc_sync, 0)
+                    called_ws = [c.args[0].name for c in mock_s2.call_args_list]
+                    self.assertNotIn(cache_slug, called_ws)
 
 
 if __name__ == "__main__":

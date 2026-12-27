@@ -57,6 +57,7 @@ init_colors() {
 ALL_COMPONENTS=(
   rules
   skills
+  pstack
   ship
   margin
   diagnostics
@@ -71,7 +72,8 @@ ALL_COMPONENTS=(
 
 declare -A COMP_DESC=(
   [rules]="Global GEMINI.md rules, base mcp_config.json, config.json, settings.json"
-  [skills]="Core Antigravity skills (13 skills under ~/.agents/skills/)"
+  [skills]="Portable cross-agent skills (23 core skills under ~/.agents/skills/, linked into agy)"
+  [pstack]="Passive /pstack router, 5 agy-only skills, & poteto-agent/comment-sicko agents"
   [ship]="/ship worktree workflow + git-wt-sync"
   [margin]="Headless Margin intent MCP + background topic/outcome workers"
   [diagnostics]="Instant post-edit syntax checks (agy-diagnostics)"
@@ -118,7 +120,7 @@ Selection & Flags (agent / automation friendly):
   -h, --help         Show this help message
 
 Components:
-  Core:   rules, skills, ship, margin, diagnostics, watchdog, memory, rtk, agy-tui
+  Core:   rules, skills, pstack, ship, margin, diagnostics, watchdog, memory, rtk, agy-tui
   Opt-in: stats, playwright, pi-setup
 EOF
   exit 0
@@ -290,14 +292,37 @@ detect_rtk() {
   return 0
 }
 
+RETIRED_PORTABLE_SKILLS=(
+  avoid-ai-design
+  stats
+  systematic-debugging
+)
+
 core_skills_list() {
   local d name
-  for d in "$SCRIPT_DIR/.agents/skills/"*; do
+  for d in "$SCRIPT_DIR/config/skills/"*; do
     [[ -d "$d" ]] || continue
     name="$(basename "$d")"
-    [[ "$name" == "ship" || "$name" == "stats" ]] && continue
+    [[ "$name" == "ship" ]] && continue
     echo "$name"
   done
+}
+
+agy_skills_list() {
+  local d
+  for d in "$SCRIPT_DIR/config/agy-skills/"*; do
+    [[ -d "$d" ]] || continue
+    basename "$d"
+  done
+}
+
+is_agy_only_skill() {
+  local needle="$1"
+  local s
+  while IFS= read -r s; do
+    [[ "$s" == "$needle" ]] && return 0
+  done < <(agy_skills_list)
+  return 1
 }
 
 is_link_or_copy_present() {
@@ -345,13 +370,35 @@ probe_all_components() {
       core_present=$((core_present + 1))
     fi
   done < <(core_skills_list)
-  COMP_DETECTED[skills]="$core_total core skills"
+  COMP_DETECTED[skills]="$core_total core portable skills"
   if [[ "$core_total" -gt 0 && "$core_present" -eq "$core_total" ]]; then
     COMP_INSTALLED[skills]="installed"
   elif [[ "$core_present" -gt 0 ]]; then
     COMP_INSTALLED[skills]="partial ($core_present/$core_total)"
   else
     COMP_INSTALLED[skills]="not installed"
+  fi
+
+  # 2b. pstack
+  local pstack_cfg="fresh"
+  [[ -f "$HOME/.config/agy-pstack/config.json" ]] && pstack_cfg="existing config"
+  local p_total=4 p_present=0 asname
+  is_link_or_copy_present "$HOME/.local/bin/agy-pstack" && p_present=$((p_present + 1))
+  is_link_or_copy_present "$HOME/.gemini/config/plugins/pstack" && p_present=$((p_present + 1))
+  is_link_or_copy_present "$HOME/.gemini/config/agents/poteto-agent.md" && p_present=$((p_present + 1))
+  is_link_or_copy_present "$HOME/.gemini/config/agents/comment-sicko.md" && p_present=$((p_present + 1))
+  while IFS= read -r asname; do
+    p_total=$((p_total + 2))
+    is_link_or_copy_present "$HOME/.gemini/config/skills/$asname" && p_present=$((p_present + 1))
+    is_link_or_copy_present "$HOME/.gemini/antigravity-cli/skills/$asname" && p_present=$((p_present + 1))
+  done < <(agy_skills_list)
+  COMP_DETECTED[pstack]="python: $py_ver, $pstack_cfg"
+  if [[ "$p_present" -eq "$p_total" ]]; then
+    COMP_INSTALLED[pstack]="installed"
+  elif [[ "$p_present" -gt 0 ]]; then
+    COMP_INSTALLED[pstack]="partial ($p_present/$p_total)"
+  else
+    COMP_INSTALLED[pstack]="not installed"
   fi
 
   # 3. ship
@@ -800,6 +847,53 @@ check_local_config() {
   fi
 }
 
+is_managed_target_path() {
+  local p="$1"
+  [[ "$p" == "$REPO_REAL"* \
+     || "$p" == "$HOME/.agents/skills"* \
+     || "$p" == *"/gravityzilla/.agents/skills/"* \
+     || "$p" == *"/gravityzilla/config/skills/"* \
+     || "$p" == *"/gravityzilla/config/agy-skills/"* ]]
+}
+
+is_managed_retired_target() {
+  local dest="$1"
+  [[ -e "$dest" || -L "$dest" ]] || return 1
+  if [[ -L "$dest" ]]; then
+    local raw_target target
+    raw_target="$(readlink "$dest" 2>/dev/null || echo "")"
+    target="$(readlink -f "$dest" 2>/dev/null || echo "$raw_target")"
+    is_managed_target_path "$raw_target" || is_managed_target_path "$target"
+    return $?
+  fi
+  [[ -f "$MANIFEST_FILE" ]] && grep -qxF "$dest" "$MANIFEST_FILE" 2>/dev/null
+}
+
+check_agy_only_skill_in_agents() {
+  local asname="$1"
+  if is_managed_retired_target "$HOME/.agents/skills/$asname"; then
+    printf '  %b[DRIFT]%b   ~/.agents/skills/%s (agy-only skill belongs in ~/.gemini/.../skills; run ./install.sh to migrate)\n' "$C_YELLOW" "$C_RST" "$asname"
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
+  fi
+}
+
+check_retired_skill() {
+  local rname="$1"
+  local dest="$HOME/.agents/skills/$rname"
+  if is_managed_retired_target "$dest"; then
+    printf '  %b[DRIFT]%b   ~/.agents/skills/%s (retired skill still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST" "$rname"
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
+  fi
+  local disc_dir disc_lbl
+  for disc_dir in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    if [[ -d "$disc_dir" && ! -L "$disc_dir" ]] && is_managed_retired_target "$disc_dir/$rname"; then
+      disc_lbl="${disc_dir/#$HOME/\~}/$rname"
+      printf '  %b[DRIFT]%b   %s (retired skill link still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST" "$disc_lbl"
+      DRIFT_COUNT=$((DRIFT_COUNT + 1))
+    fi
+  done
+}
+
 check_skill_entry() {
   local src_dir="$1"
   local dest_dir="$2"
@@ -876,21 +970,49 @@ run_status_human() {
 
   if should_check_comp skills; then
     echo "-- [skills] (detected: ${COMP_DETECTED[skills]}):"
-    local sname
+    local sname rname asname link_root
     while IFS= read -r sname; do
-      check_entry "$SCRIPT_DIR/.agents/skills/$sname" "$HOME/.agents/skills/$sname" "~/.agents/skills/$sname" || true
+      check_entry "$SCRIPT_DIR/config/skills/$sname" "$HOME/.agents/skills/$sname" "~/.agents/skills/$sname" || true
+      check_entry "$HOME/.agents/skills/$sname" "$HOME/.gemini/config/skills/$sname" "~/.gemini/config/skills/$sname" || true
+      check_entry "$HOME/.agents/skills/$sname" "$HOME/.gemini/antigravity-cli/skills/$sname" "~/.gemini/antigravity-cli/skills/$sname" || true
     done < <(core_skills_list)
-    if [[ -L "$HOME/.gemini/config/skills" ]]; then
-      check_entry "$HOME/.agents/skills" "$HOME/.gemini/config/skills" "~/.gemini/config/skills" || true
-    fi
-    if [[ -L "$HOME/.gemini/antigravity-cli/skills" ]]; then
-      check_entry "$HOME/.agents/skills" "$HOME/.gemini/antigravity-cli/skills" "~/.gemini/antigravity-cli/skills" || true
-    fi
+    for link_root in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+      if [[ -L "$link_root" ]]; then
+        printf '  %b[DRIFT]%b   %s (whole-dir symlink; run ./install.sh to migrate to per-skill directory)\n' "$C_YELLOW" "$C_RST" "${link_root/#$HOME/\~}"
+        DRIFT_COUNT=$((DRIFT_COUNT + 1))
+      fi
+    done
+    for rname in "${RETIRED_PORTABLE_SKILLS[@]}"; do
+      check_retired_skill "$rname"
+    done
+    while IFS= read -r asname; do
+      check_agy_only_skill_in_agents "$asname"
+    done < <(agy_skills_list)
+  fi
+
+  if should_check_comp pstack; then
+    echo "-- [pstack] (detected: ${COMP_DETECTED[pstack]}):"
+    check_entry "$SCRIPT_DIR/bin/agy-pstack" "$HOME/.local/bin/agy-pstack" "~/.local/bin/agy-pstack" || true
+    check_entry "$SCRIPT_DIR/config/plugins/pstack" "$HOME/.gemini/config/plugins/pstack" "~/.gemini/config/plugins/pstack" || true
+    for aname in poteto-agent.md comment-sicko.md poteto.md; do
+      check_entry "$SCRIPT_DIR/config/plugins/pstack/agents/$aname" "$HOME/.gemini/config/agents/$aname" "~/.gemini/config/agents/$aname" || true
+    done
+    local asname
+    while IFS= read -r asname; do
+      check_entry "$SCRIPT_DIR/config/agy-skills/$asname" "$HOME/.gemini/config/skills/$asname" "~/.gemini/config/skills/$asname" || true
+      check_entry "$SCRIPT_DIR/config/agy-skills/$asname" "$HOME/.gemini/antigravity-cli/skills/$asname" "~/.gemini/antigravity-cli/skills/$asname" || true
+      if ! should_check_comp skills; then
+        check_agy_only_skill_in_agents "$asname"
+      fi
+    done < <(agy_skills_list)
+    check_local_config "$HOME/.config/agy-pstack/config.json" "~/.config/agy-pstack/config.json"
   fi
 
   if should_check_comp ship; then
     echo "-- [ship] (detected: ${COMP_DETECTED[ship]}):"
-    check_entry "$SCRIPT_DIR/.agents/skills/ship" "$HOME/.agents/skills/ship" "~/.agents/skills/ship" || true
+    check_entry "$SCRIPT_DIR/config/skills/ship" "$HOME/.agents/skills/ship" "~/.agents/skills/ship" || true
+    check_entry "$HOME/.agents/skills/ship" "$HOME/.gemini/config/skills/ship" "~/.gemini/config/skills/ship" || true
+    check_entry "$HOME/.agents/skills/ship" "$HOME/.gemini/antigravity-cli/skills/ship" "~/.gemini/antigravity-cli/skills/ship" || true
     check_entry "$SCRIPT_DIR/bin/git-wt-sync" "$HOME/.local/bin/git-wt-sync" "~/.local/bin/git-wt-sync" || true
   fi
 
@@ -909,8 +1031,10 @@ run_status_human() {
     echo "-- [stats] (detected: ${COMP_DETECTED[stats]}):"
     check_entry "$SCRIPT_DIR/bin/agy-stats" "$HOME/.local/bin/agy-stats" "~/.local/bin/agy-stats" || true
     check_entry "$SCRIPT_DIR/config/plugins/stats" "$HOME/.gemini/config/plugins/stats" "~/.gemini/config/plugins/stats" || true
-    check_entry "$SCRIPT_DIR/.agents/skills/stats" "$HOME/.agents/skills/stats" "~/.agents/skills/stats" || true
     check_local_config "$HOME/.config/agy-stats/config.json" "~/.config/agy-stats/config.json"
+    if ! should_check_comp skills; then
+      check_retired_skill "stats"
+    fi
   fi
 
   if should_check_comp watchdog; then
@@ -981,9 +1105,10 @@ remove_target_if_managed() {
   [[ -e "$dest" || -L "$dest" ]] || return 0
 
   if [[ -L "$dest" ]]; then
-    local target
-    target="$(readlink -f "$dest" 2>/dev/null || readlink "$dest")"
-    if [[ "$target" == "$REPO_REAL"* || "$target" == "$HOME/.agents/skills"* ]]; then
+    local raw_target target
+    raw_target="$(readlink "$dest" 2>/dev/null || echo "")"
+    target="$(readlink -f "$dest" 2>/dev/null || echo "$raw_target")"
+    if is_managed_target_path "$raw_target" || is_managed_target_path "$target"; then
       rm -f "$dest"
       remove_from_manifest "$dest"
       echo "  [REMOVED] $dest"
@@ -996,6 +1121,17 @@ remove_target_if_managed() {
     remove_from_manifest "$dest"
     echo "  [REMOVED] $dest"
   fi
+}
+
+remove_retired_skill() {
+  local rname="$1"
+  local disc_dir
+  for disc_dir in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    if [[ -d "$disc_dir" && ! -L "$disc_dir" ]]; then
+      remove_target_if_managed "$disc_dir/$rname"
+    fi
+  done
+  remove_target_if_managed "$HOME/.agents/skills/$rname"
 }
 
 run_uninstall() {
@@ -1039,13 +1175,30 @@ run_uninstall() {
     if [[ -L "$HOME/.agents/skills" ]]; then
       remove_target_if_managed "$HOME/.agents/skills"
     else
-      local sname
+      local sname rname
       while IFS= read -r sname; do
         remove_target_if_managed "$HOME/.agents/skills/$sname"
         remove_target_if_managed "$HOME/.gemini/config/skills/$sname"
         remove_target_if_managed "$HOME/.gemini/antigravity-cli/skills/$sname"
       done < <(core_skills_list)
+      for rname in "${RETIRED_PORTABLE_SKILLS[@]}"; do
+        remove_retired_skill "$rname"
+      done
     fi
+  fi
+
+  if [[ "${rm_comp[pstack]}" == true ]]; then
+    remove_target_if_managed "$HOME/.local/bin/agy-pstack"
+    remove_target_if_managed "$HOME/.gemini/config/plugins/pstack"
+    for aname in poteto-agent.md comment-sicko.md poteto.md; do
+      remove_target_if_managed "$HOME/.gemini/config/agents/$aname"
+    done
+    local asname
+    while IFS= read -r asname; do
+      remove_target_if_managed "$HOME/.gemini/config/skills/$asname"
+      remove_target_if_managed "$HOME/.gemini/antigravity-cli/skills/$asname"
+      remove_target_if_managed "$HOME/.agents/skills/$asname"
+    done < <(agy_skills_list)
   fi
 
   if [[ "${rm_comp[ship]}" == true ]]; then
@@ -1079,9 +1232,7 @@ run_uninstall() {
   if [[ "${rm_comp[stats]}" == true ]]; then
     remove_target_if_managed "$HOME/.local/bin/agy-stats"
     remove_target_if_managed "$HOME/.gemini/config/plugins/stats"
-    remove_target_if_managed "$HOME/.agents/skills/stats"
-    remove_target_if_managed "$HOME/.gemini/config/skills/stats"
-    remove_target_if_managed "$HOME/.gemini/antigravity-cli/skills/stats"
+    remove_retired_skill "stats"
   fi
 
   if [[ "${rm_comp[watchdog]}" == true ]]; then
@@ -1160,13 +1311,23 @@ deploy_entry() {
       record_manifest "$dest"
       return 0
     fi
-    if [[ "$FORCE" == false ]]; then
+    if [[ -L "$dest" ]]; then
+      local raw_existing real_existing
+      raw_existing="$(readlink "$dest" 2>/dev/null || echo "")"
+      real_existing="$(readlink -f "$dest" 2>/dev/null || echo "$raw_existing")"
+      if is_managed_target_path "$raw_existing" || is_managed_target_path "$real_existing"; then
+        rm -f "$dest"
+      elif [[ "$FORCE" == false ]]; then
+        printf '  %b[SKIP]%b    %s already exists (preserving; re-run with --force to back up and replace)\n' "$C_DIM" "$C_RST" "$dest"
+        SKIP_COUNT=$((SKIP_COUNT + 1))
+        return 0
+      else
+        rm -f "$dest"
+      fi
+    elif [[ "$FORCE" == false ]]; then
       printf '  %b[SKIP]%b    %s already exists (preserving; re-run with --force to back up and replace)\n' "$C_DIM" "$C_RST" "$dest"
       SKIP_COUNT=$((SKIP_COUNT + 1))
       return 0
-    fi
-    if [[ -L "$dest" ]]; then
-      rm -f "$dest"
     else
       mv "$dest" "${dest}.bak.${BACKUP_STAMP}"
       printf '  %b[BACKUP]%b  %s -> %s\n' "$C_YELLOW" "$C_RST" "$dest" "${dest}.bak.${BACKUP_STAMP}"
@@ -1231,9 +1392,10 @@ deploy_template() {
 ensure_real_skills_dir() {
   local sdir="$HOME/.agents/skills"
   if [[ -L "$sdir" ]]; then
-    local target
-    target="$(readlink -f "$sdir" 2>/dev/null || echo "")"
-    if [[ "$target" == "$REPO_REAL/.agents/skills" ]]; then
+    local raw_target target
+    raw_target="$(readlink "$sdir" 2>/dev/null || echo "")"
+    target="$(readlink -f "$sdir" 2>/dev/null || echo "$raw_target")"
+    if [[ "$target" == "$REPO_REAL/.agents/skills" || "$target" == "$REPO_REAL/config/skills" || "$raw_target" == "$REPO_REAL/.agents/skills" || "$raw_target" == "$REPO_REAL/config/skills" ]]; then
       rm -f "$sdir"
       mkdir -p "$sdir"
       echo "  [MIGRATE] Converted ~/.agents/skills folder symlink to per-skill directory"
@@ -1243,25 +1405,68 @@ ensure_real_skills_dir() {
   fi
 }
 
+ensure_real_agy_skills_dirs() {
+  local link_root raw_target target agents_real
+  agents_real="$(readlink -f "$HOME/.agents/skills" 2>/dev/null || echo "$HOME/.agents/skills")"
+  for link_root in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    if [[ -L "$link_root" ]]; then
+      raw_target="$(readlink "$link_root" 2>/dev/null || echo "")"
+      target="$(readlink -f "$link_root" 2>/dev/null || echo "$raw_target")"
+      if [[ "$target" == "$agents_real" || "$raw_target" == "$HOME/.agents/skills" || "$target" == "$REPO_REAL"* || "$raw_target" == "$REPO_REAL"* ]]; then
+        rm -f "$link_root"
+        mkdir -p "$link_root"
+        echo "  [MIGRATE] Converted ${link_root/#$HOME/\~} symlink to per-skill directory"
+      fi
+    elif [[ ! -e "$link_root" ]]; then
+      mkdir -p "$link_root"
+    fi
+  done
+}
+
 ensure_skills_discovery_links() {
   local sname="$1"
   local src_skill="$HOME/.agents/skills/$sname"
-  local link_root
+  local src_real dest_real raw_dest link_root
+  src_real="$(readlink -f "$src_skill" 2>/dev/null || echo "$src_skill")"
   for link_root in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
-    if [[ -L "$link_root" ]]; then
-      local rtarget
-      rtarget="$(readlink -f "$link_root" 2>/dev/null || echo "")"
-      [[ "$rtarget" == "$(readlink -f "$HOME/.agents/skills" 2>/dev/null || echo "$HOME/.agents/skills")" ]] && continue
-    fi
-    if [[ ! -e "$link_root" && ! -L "$link_root" ]]; then
-      ln -s "$HOME/.agents/skills" "$link_root"
+    [[ -d "$link_root" && ! -L "$link_root" ]] || continue
+    if [[ -L "$link_root/$sname" ]]; then
+      raw_dest="$(readlink "$link_root/$sname" 2>/dev/null || echo "")"
+      dest_real="$(readlink -f "$link_root/$sname" 2>/dev/null || echo "$raw_dest")"
+      if [[ "$dest_real" == "$src_real" ]]; then
+        continue
+      fi
+      if is_managed_target_path "$raw_dest" || is_managed_target_path "$dest_real"; then
+        rm -f "$link_root/$sname"
+      else
+        continue
+      fi
+    elif [[ -e "$link_root/$sname" ]]; then
       continue
     fi
-    if [[ -d "$link_root" && ! -L "$link_root" ]]; then
-      if [[ ! -e "$link_root/$sname" && ! -L "$link_root/$sname" ]]; then
-        ln -s "$src_skill" "$link_root/$sname"
+    ln -s "$src_skill" "$link_root/$sname"
+  done
+}
+
+sync_user_portable_skills_to_agy() {
+  local link_root entry raw_target uname
+  for link_root in "$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills"; do
+    [[ -d "$link_root" && ! -L "$link_root" ]] || continue
+    for entry in "$link_root/"*; do
+      [[ -L "$entry" && ! -e "$entry" ]] || continue
+      raw_target="$(readlink "$entry" 2>/dev/null || echo "")"
+      if [[ "$raw_target" == "$HOME/.agents/skills/"* || "$raw_target" == "$REPO_REAL/.agents/skills/"* ]]; then
+        rm -f "$entry"
       fi
-    fi
+    done
+    for entry in "$HOME/.agents/skills/"*; do
+      [[ -d "$entry" && -f "$entry/SKILL.md" ]] || continue
+      uname="$(basename "$entry")"
+      is_agy_only_skill "$uname" && continue
+      if [[ ! -e "$link_root/$uname" && ! -L "$link_root/$uname" ]]; then
+        ln -s "$entry" "$link_root/$uname"
+      fi
+    done
   done
 }
 
@@ -1602,6 +1807,7 @@ fi
 mkdir -p "$HOME/.local/bin" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli"
 ensure_real_plugins_dir
 ensure_real_skills_dir
+ensure_real_agy_skills_dirs
 
 # Remove obsolete legacy & retired Desktop components
 rm -rf "$HOME/.gemini/config/plugins/ledger" "$HOME/.local/bin/agy-ledger" "$HOME/.agents/ledger" \
@@ -1637,16 +1843,42 @@ fi
 
 if [[ "${COMP_SELECTED[skills]}" == true ]]; then
   printf '%b-- [skills]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[skills]}" "$C_RST"
+  for rname in "${RETIRED_PORTABLE_SKILLS[@]}"; do
+    remove_retired_skill "$rname"
+  done
+  while IFS= read -r asname; do
+    remove_target_if_managed "$HOME/.agents/skills/$asname"
+  done < <(agy_skills_list)
   while IFS= read -r sname; do
-    deploy_entry "$SCRIPT_DIR/.agents/skills/$sname" "$HOME/.agents/skills/$sname"
+    deploy_entry "$SCRIPT_DIR/config/skills/$sname" "$HOME/.agents/skills/$sname"
     ensure_skills_discovery_links "$sname"
   done < <(core_skills_list)
+  sync_user_portable_skills_to_agy
+fi
+
+if [[ "${COMP_SELECTED[pstack]}" == true ]]; then
+  printf '%b-- [pstack]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[pstack]}" "$C_RST"
+  mkdir -p "$HOME/.config/agy-pstack" "$HOME/.gemini/config/agents"
+  deploy_entry "$SCRIPT_DIR/bin/agy-pstack" "$HOME/.local/bin/agy-pstack" "true"
+  deploy_entry "$SCRIPT_DIR/config/plugins/pstack" "$HOME/.gemini/config/plugins/pstack"
+  for aname in poteto-agent.md comment-sicko.md poteto.md; do
+    deploy_entry "$SCRIPT_DIR/config/plugins/pstack/agents/$aname" "$HOME/.gemini/config/agents/$aname"
+  done
+  while IFS= read -r asname; do
+    remove_target_if_managed "$HOME/.agents/skills/$asname"
+    deploy_entry "$SCRIPT_DIR/config/agy-skills/$asname" "$HOME/.gemini/config/skills/$asname"
+    deploy_entry "$SCRIPT_DIR/config/agy-skills/$asname" "$HOME/.gemini/antigravity-cli/skills/$asname"
+  done < <(agy_skills_list)
+  sync_user_portable_skills_to_agy
+  if [[ -f "$SCRIPT_DIR/config-extra/agy-pstack/config.json" ]]; then
+    deploy_template "$SCRIPT_DIR/config-extra/agy-pstack/config.json" "$HOME/.config/agy-pstack/config.json" "~/.config/agy-pstack/config.json"
+  fi
 fi
 
 if [[ "${COMP_SELECTED[ship]}" == true ]]; then
   printf '%b-- [ship]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[ship]}" "$C_RST"
   deploy_entry "$SCRIPT_DIR/bin/git-wt-sync" "$HOME/.local/bin/git-wt-sync" "true"
-  deploy_entry "$SCRIPT_DIR/.agents/skills/ship" "$HOME/.agents/skills/ship"
+  deploy_entry "$SCRIPT_DIR/config/skills/ship" "$HOME/.agents/skills/ship"
   ensure_skills_discovery_links "ship"
 fi
 
@@ -1667,8 +1899,7 @@ if [[ "${COMP_SELECTED[stats]}" == true ]]; then
   mkdir -p "$HOME/.config/agy-stats"
   deploy_entry "$SCRIPT_DIR/bin/agy-stats" "$HOME/.local/bin/agy-stats" "true"
   deploy_entry "$SCRIPT_DIR/config/plugins/stats" "$HOME/.gemini/config/plugins/stats"
-  deploy_entry "$SCRIPT_DIR/.agents/skills/stats" "$HOME/.agents/skills/stats"
-  ensure_skills_discovery_links "stats"
+  remove_retired_skill "stats"
   if [[ -f "$SCRIPT_DIR/config-extra/agy-stats/config.json" ]]; then
     deploy_template "$SCRIPT_DIR/config-extra/agy-stats/config.json" "$HOME/.config/agy-stats/config.json" "~/.config/agy-stats/config.json"
   fi
@@ -1726,13 +1957,19 @@ fi
 
 # 4. Syntax verification of deployed artifacts
 printf '%b==> Verifying deployed scripts...%b\n' "$C_CYAN" "$C_RST"
-for py_bin in agy-compound agy-diagnostics agy-stats agy-watch agent-memory; do
+for py_bin in agy-pstack agy-compound agy-diagnostics agy-stats agy-watch agent-memory; do
   if [[ -f "$HOME/.local/bin/$py_bin" ]]; then
     python3 -m py_compile "$HOME/.local/bin/$py_bin" >/dev/null 2>&1 && \
       printf '  %b[PASS]%b    %s syntax OK\n' "$C_GREEN" "$C_RST" "$py_bin" || \
       printf '  %b[WARN]%b    %s syntax warning\n' "$C_YELLOW" "$C_RST" "$py_bin"
   fi
 done
+
+if [[ -f "$HOME/.gemini/config/plugins/pstack/scripts/pstack-hook.py" ]]; then
+  python3 -m py_compile "$HOME/.gemini/config/plugins/pstack/scripts/pstack-hook.py" >/dev/null 2>&1 && \
+    printf '  %b[PASS]%b    pstack-hook.py syntax OK\n' "$C_GREEN" "$C_RST" || \
+    printf '  %b[WARN]%b    pstack-hook.py syntax warning\n' "$C_YELLOW" "$C_RST"
+fi
 
 if [[ -f "$HOME/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py" ]]; then
   python3 -m py_compile "$HOME/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py" >/dev/null 2>&1 && \

@@ -426,3 +426,54 @@ export function writeTopicsState(filePath, data) {
   writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   renameSync(tmp, filePath);
 }
+
+/** Flatten and clamp a topic/ask string identically to `upsertDeterministicTopics`. */
+export function normalizeTopicText(text) {
+  return clampText(flat(text), 60);
+}
+
+/**
+ * Deterministically update `topics.json` from `wants` (or the latest user prompt)
+ * without spawning an LLM subprocess.
+ */
+export function upsertDeterministicTopics(
+  prevState,
+  rows,
+  { wants = '', prevAnswered = false, nowIso = new Date().toISOString() } = {},
+) {
+  const { prompts, lastUserStep } = extractUserPromptsWithSteps(rows);
+  const wantsStr = flat(wants);
+  const fallbackPrompt = prompts.length
+    ? prompts[prompts.length - 1].replace(/\s*\[context:[\s\S]*$/, '')
+    : '';
+  const cleanTopic = clampText(wantsStr || fallbackPrompt, 60);
+  if (!cleanTopic) return null;
+
+  const prev = prevState && typeof prevState === 'object' ? prevState : {};
+  const prevTopics = Array.isArray(prev.topics) ? prev.topics.filter(Boolean) : [];
+  const prevAskUserStep = Number.isInteger(prev.askUserStep) ? prev.askUserStep : -1;
+
+  const rawNext =
+    !prevAnswered && prevTopics.length > 0 && lastUserStep >= 0 && prevAskUserStep === lastUserStep
+      ? [...prevTopics.slice(0, -1), cleanTopic]
+      : [...prevTopics, cleanTopic];
+  const nextTopics = dedupeAdjacentTopics(rawNext).slice(-OVERVIEW_CAP);
+  const summary =
+    typeof prev.summary === 'string' && prev.summary.trim()
+      ? prev.summary.trim()
+      : cleanTopic;
+
+  return {
+    at: prompts.length,
+    summary,
+    topics: nextTopics,
+    ask: cleanTopic,
+    askUserStep: lastUserStep,
+    running: false,
+    failed: false,
+    targetAt: 0,
+    targetUserStep: -1,
+    startedAtMs: 0,
+    updatedAt: nowIso,
+  };
+}

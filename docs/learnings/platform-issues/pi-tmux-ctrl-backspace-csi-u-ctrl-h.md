@@ -64,3 +64,7 @@ In `pi-tui`, `\x1b[104;5u` parses as `ctrl+h`, `\x1b[127;5u` parses as `ctrl+bac
 
 - Real `tmux 3.8a` + real `pi` PTY probe with `ctrl+h` added to `tui.editor.deleteWordBackward`: outer `0x08` turned `hello world` into `hello`, outer `0x7f` turned `hello world` into `hello worl`, and outer `\x1b[127;5u` turned `hello world` into `hello`.
 - `npm run check` exited `0`, `btw-chat` + `model-effort` passed `39/39`, and `SessionMuxPicker search and rename` passed `1/1`.
+
+## References
+
+0

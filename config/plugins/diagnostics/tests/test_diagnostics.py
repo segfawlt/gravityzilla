@@ -134,6 +134,23 @@ class DiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual(stop4["decision"], "stop")
 
+    def test_queued_user_input_preserves_pending_inject_before_stop(self) -> None:
+        cid = "diag-cid-queued-inject-1"
+        broken = self.tmp / "queued_broken.py"
+        broken.write_text("def g(:\n    pass\n", encoding="utf-8")
+
+        self._run_hook("pre-invocation-hook", {"conversationId": cid, "lastUserInput": "Turn 1: edit"})
+        self._run_hook("post-tool-hook", {"conversationId": cid, "toolCall": {"name": "edit_file", "args": {"Path": str(broken)}}})
+        inj = self._run_hook("pre-invocation-hook", {"conversationId": cid, "lastUserInput": "Turn 2: queued follow-up"})
+        self.assertIn("injectSteps", inj)
+        self.assertIn("queued_broken.py", inj["injectSteps"][0]["ephemeralMessage"])
+        # Still protected by stop-hook because Turn 1 never hit Stop yet.
+        stop = self._run_hook(
+            "stop-hook",
+            {"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "lastUserInput": "Turn 2: queued follow-up"},
+        )
+        self.assertEqual(stop["decision"], "continue")
+
 
 if __name__ == "__main__":
     unittest.main()

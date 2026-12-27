@@ -995,3 +995,50 @@ test('outcome-worker skips detached Flash pass on tool-free turns while keeping 
   ];
   assert.equal(turnHasWorkTools(workRows), true);
 });
+
+test('zero-worker mode: handleCall updates topics.json and spawnOutcomeWorker writes deterministic outcome.json', () => {
+  const home = mkdtempSync(join(tmpdir(), 'margin-zero-worker-'));
+  const workRows = [
+    user(0, 'Fix auth expiry bug', T0),
+    planner(1, [['edit_file', { Path: '"/repo/auth.js"' }]], T0),
+    generic(2, T0),
+    planner(3, [['run_command', { CommandLine: '"node --test tests/auth.test.mjs"' }]], T0),
+    generic(4, T0, 'DONE', 'Command exited with code 0.\npass 4'),
+    planner(5, [], T1, 'DONE', { content: '**TL;DR** — Fixed auth expiry check and tests pass.' }),
+  ];
+  const { brain, dirs } = makeBrain(home, workRows);
+
+  const prevNoTopics = process.env.AGY_MARGIN_NO_TOPICS_WORKER;
+  const prevNoOutcome = process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  const prevLlm = process.env.AGY_MARGIN_LLM_WORKERS;
+  delete process.env.AGY_MARGIN_NO_TOPICS_WORKER;
+  delete process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+  delete process.env.AGY_MARGIN_LLM_WORKERS;
+  try {
+    const res = handleCall(
+      { conversation_id: CONV, wants: 'fix auth expiry bug', take: { stance: 'fine', label: 'clear' } },
+      dirs,
+    );
+    assert.equal(res.ok, true);
+    const topics = JSON.parse(readFileSync(topicsPath(brain), 'utf8'));
+    assert.deepEqual(topics.topics, ['fix auth expiry bug']);
+    assert.equal(topics.ask, 'fix auth expiry bug');
+    assert.equal(topics.askUserStep, 0);
+    assert.equal(topics.running, false);
+
+    assert.equal(spawnOutcomeWorker(brain, at(T1) + 1000), true);
+    const outcome = JSON.parse(readFileSync(outcomePath(brain), 'utf8'));
+    assert.equal(outcome.running, false);
+    assert.equal(outcome.failed, false);
+    assert.equal(outcome.kind, 'clear');
+    assert.equal(outcome.mark, '✓');
+    assert.match(outcome.summary, /Fixed auth expiry check/);
+  } finally {
+    if (prevNoTopics !== undefined) process.env.AGY_MARGIN_NO_TOPICS_WORKER = prevNoTopics;
+    else delete process.env.AGY_MARGIN_NO_TOPICS_WORKER;
+    if (prevNoOutcome !== undefined) process.env.AGY_MARGIN_NO_OUTCOME_WORKER = prevNoOutcome;
+    else delete process.env.AGY_MARGIN_NO_OUTCOME_WORKER;
+    if (prevLlm !== undefined) process.env.AGY_MARGIN_LLM_WORKERS = prevLlm;
+    else delete process.env.AGY_MARGIN_LLM_WORKERS;
+  }
+});

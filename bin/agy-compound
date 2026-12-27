@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -415,54 +416,466 @@ def is_mutating_command(cmd: str, repo_root: Path | None = None) -> bool:
     return False
 
 
+DIRECT_VERIFY_VERBS = frozenset({
+    "pytest", "py.test", "mypy", "pyright", "basedpyright", "ruff", "flake8", "pylint",
+    "bandit", "tox", "nox", "coverage",
+    "vitest", "jest", "mocha", "ava", "tap", "tsc", "vue-tsc", "svelte-check", "astro",
+    "biome", "eslint", "oxlint", "stylelint", "htmlhint", "playwright", "cypress", "knip", "tsd",
+    "ctest", "shellcheck", "shfmt", "actionlint", "hadolint", "yamllint", "markdownlint", "jsonlint",
+    "golangci-lint", "staticcheck", "govulncheck",
+    "rubocop", "rspec", "minitest", "phpunit", "pest", "phpstan", "psalm",
+    "credo", "dialyzer", "luacheck", "stylua", "bats",
+    "gcc", "g++", "clang", "clang++", "rustc", "javac", "kotlinc", "swiftc",
+})
+PYTHON_VERIFY_MODULES = frozenset({
+    "unittest", "pytest", "py_compile", "compileall", "mypy", "pyright", "basedpyright",
+    "ruff", "flake8", "pylint", "doctest", "coverage", "tox", "nox", "bandit",
+})
+PKG_SCRIPT_VERIFY_RE = re.compile(
+    r"^(?:t|test|tst|tests|check|typecheck|type-check|lint|verify|validate|build|ci|e2e|unit|integration|audit)(?:[:._-].*)?$"
+)
+MAKE_TARGET_VERIFY_RE = re.compile(
+    r"^(?:test|tests|check|lint|verify|validate|typecheck|type-check|ci|audit)(?:[:._-].*)?$"
+)
+VERIFY_SCRIPT_EXTS = (".sh", ".bash", ".py", ".mjs", ".cjs", ".js", ".ts", ".mts", ".rb", ".pl")
+
+
+def _split_verify_shell_segments(cmd: str) -> list[str]:
+    """Split shell command on unquoted `&&`, `||`, `;`, or newline without masking `-c` arguments."""
+    raw = (cmd or "").strip()
+    if not raw:
+        return []
+    cleaned = re.sub(
+        r"((?:^|[\s;|&])<<[-~]?\s*['\"]?([A-Za-z_]\w*)['\"]?[^\n]*)\n.*?(?:\n\2(?=\s|$)|$)",
+        r"\1 HEREDOC ",
+        raw,
+        flags=re.S,
+    )
+    segs: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                buf.append(cleaned[i : i + 2])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(cleaned[i : i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if cleaned.startswith(("&&", "||"), i):
+            part = "".join(buf).strip()
+            if part:
+                segs.append(part)
+            buf.clear()
+            i += 2
+            continue
+        if ch in {";", "\n"}:
+            part = "".join(buf).strip()
+            if part:
+                segs.append(part)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segs.append(tail)
+    return segs
+
+
 def _segment_command_tokens(seg: str) -> list[str]:
-    seg_clean = RTK_PREFIX_RE.sub("", seg.strip())
-    tokens = [t.strip("\"'") for t in seg_clean.split() if t.strip("\"'")]
+    trimmed = seg.strip()
+    while trimmed.startswith("(") and trimmed.endswith(")"):
+        trimmed = trimmed[1:-1].strip()
+    while trimmed.startswith("("):
+        trimmed = trimmed[1:].lstrip()
+    while trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
+        trimmed = trimmed[:-1].rstrip()
+    seg_clean = RTK_PREFIX_RE.sub("", trimmed)
+    try:
+        tokens = shlex.split(seg_clean)
+    except ValueError:
+        tokens = [t.strip("\"'") for t in seg_clean.split() if t.strip("\"'")]
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if tok in SHELL_KEYWORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             idx += 1
             continue
-        if tok in SHELL_WRAPPERS:
+        base = Path(tok).name
+        if base == "rtk":
             idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
+            if idx < len(tokens) and tokens[idx] == "bypass":
                 idx += 1
-            if tok == "timeout" and idx < len(tokens) and re.match(r"^\d+[smhd]?$", tokens[idx]):
+            continue
+        if base in SHELL_WRAPPERS:
+            idx += 1
+            while idx < len(tokens):
+                cur = tokens[idx]
+                if base == "env" and cur in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                    continue
+                if base == "env" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cur):
+                    idx += 1
+                    continue
+                if base == "timeout" and cur in ("-k", "--kill-after", "-s", "--signal"):
+                    idx += 2
+                    continue
+                if base == "nice" and cur in ("-n", "--adjustment"):
+                    idx += 2
+                    continue
+                if base == "stdbuf" and cur in ("-i", "-o", "-e", "--input", "--output", "--error"):
+                    idx += 2
+                    continue
+                if cur == "--":
+                    idx += 1
+                    break
+                if cur.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if base == "timeout" and idx < len(tokens) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tokens[idx]):
                 idx += 1
             continue
         break
     return tokens[idx:]
 
 
-def _is_verification_segment(seg: str) -> bool:
-    lower = seg.lower()
-    if "agy-compound" in lower or "agent-memory" in lower:
-        return False
-    tokens = _segment_command_tokens(seg)
+def _extract_shell_dash_c(tokens: list[str]) -> str | None:
     if not tokens:
-        return False
+        return None
     verb = Path(tokens[0]).name.lower()
-    if verb == "git":
+    if verb not in ("bash", "sh", "zsh", "dash", "ksh"):
+        return None
+    rest = tokens[1:]
+    for si, st in enumerate(rest):
+        if st == "-c" or (st.startswith("-") and not st.startswith("--") and "c" in st[1:] and "n" not in st[1:]):
+            if si + 1 < len(rest) and rest[si + 1] != "INLINE_CODE":
+                return rest[si + 1]
+            return ""
+        if not st.startswith("-"):
+            break
+    return None
+
+
+def _is_recognized_verify_script_path(raw_tok: str) -> bool:
+    s = (raw_tok or "").strip()
+    if not s or s.startswith("-") or s in ("test", "[", "[[", "/bin/test", "/usr/bin/test", "/bin/[", "/usr/bin/["):
         return False
+    norm = s.replace("\\", "/")
+    bname = Path(norm).name.lower()
+    if not bname:
+        return False
+    if bname.startswith("verify") and (len(bname) == 6 or bname[6] in "-_."):
+        return True
+    has_path_or_ext = "/" in norm or bname.endswith(VERIFY_SCRIPT_EXTS)
+    if not has_path_or_ext:
+        return False
+    parts = [p.lower() for p in norm.split("/") if p and p != "."]
+    if any(p in ("tests", "test", "__tests__") for p in parts[:-1]):
+        return True
+    stem = Path(bname).stem
+    if re.match(r"^(?:verify|check|validate|test|tests)(?:$|[-_.])", stem):
+        return True
+    if re.search(r"(?:[-_.]test|[-_.]tests|[-_.]spec)$", stem):
+        return True
+    return False
+
+
+def _is_verification_tokens(tokens: list[str], _depth: int = 0) -> bool:
+    if not tokens or _depth > 3:
+        return False
+    raw_head = tokens[0]
+    verb = Path(raw_head).name.lower()
+    rest = tokens[1:]
+
+    if verb == "git":
+        gi = 0
+        while gi < len(rest):
+            gt = rest[gi]
+            if gt in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
+                gi += 2
+                continue
+            if gt.startswith("-"):
+                gi += 1
+                continue
+            break
+        return gi < len(rest) and rest[gi] == "diff" and "--check" in rest[gi + 1 :]
+
     if verb == "gh":
-        sub = " ".join(t.lower() for t in tokens[1:3])
+        sub = " ".join(t.lower() for t in rest[:2])
         return sub in ("pr checks", "run view", "run watch")
+
+    if verb in ("agy-compound", "agent-memory"):
+        return False
+
     if verb in NON_CHECK_VERBS:
         return False
-    return bool(re.match(r"^[A-Za-z0-9_.~/-]+$", tokens[0]))
+
+    if verb in DIRECT_VERIFY_VERBS:
+        return True
+
+    if verb == "cargo":
+        ci = 0
+        while ci < len(rest) and (rest[ci].startswith("-") or rest[ci].startswith("+")):
+            if rest[ci] in ("--manifest-path", "--target", "--target-dir", "--package", "-p", "--features", "-j", "--jobs"):
+                ci += 2
+                continue
+            ci += 1
+        if ci >= len(rest):
+            return False
+        csub = rest[ci].lower()
+        crest = rest[ci + 1 :]
+        if csub == "fmt":
+            return "--check" in crest
+        return csub in {
+            "test", "nextest", "check", "clippy", "build", "bench", "doc",
+            "audit", "deny", "vet", "miri", "tarpaulin", "llvm-cov",
+        }
+
+    if verb in ("npm", "pnpm", "yarn", "bun"):
+        pi = 0
+        while pi < len(rest):
+            pt = rest[pi]
+            if pt in ("--prefix", "--cwd", "-C", "--dir", "--filter", "-F", "--workspace", "-w"):
+                pi += 2
+                continue
+            if pt.startswith("-"):
+                pi += 1
+                continue
+            break
+        if pi >= len(rest):
+            return False
+        psub = rest[pi].lower()
+        prest = rest[pi + 1 :]
+        if psub in ("exec", "dlx", "x"):
+            while prest and prest[0].startswith("-"):
+                if prest[0] in ("--package", "-p"):
+                    prest = prest[2:]
+                else:
+                    prest = prest[1:]
+            return _is_verification_tokens(prest, _depth + 1)
+        if psub in ("run", "run-script"):
+            while prest and prest[0].startswith("-"):
+                prest = prest[1:]
+            if not prest:
+                return False
+            psub = prest[0].lower()
+        if psub in ("install", "i", "add", "remove", "rm", "uninstall", "publish", "login", "link", "init", "create", "start", "dev", "serve"):
+            return False
+        return bool(PKG_SCRIPT_VERIFY_RE.match(psub)) or psub in DIRECT_VERIFY_VERBS
+
+    if verb in ("npx", "pnpx", "bunx", "uvx", "pipx"):
+        xi = 0
+        if verb == "pipx" and xi < len(rest) and rest[xi].lower() == "run":
+            xi += 1
+        while xi < len(rest):
+            xt = rest[xi]
+            if xt in ("--package", "-p", "--from", "--python", "--with"):
+                xi += 2
+                continue
+            if xt.startswith("-"):
+                xi += 1
+                continue
+            break
+        return _is_verification_tokens(rest[xi:], _depth + 1)
+
+    if verb in ("uv", "poetry", "pdm", "pipenv", "hatch", "rye", "bundle"):
+        for ri, rt in enumerate(rest):
+            low_rt = rt.lower()
+            if low_rt in ("run", "exec") and ri + 1 < len(rest):
+                sub_rest = rest[ri + 1 :]
+                while sub_rest and sub_rest[0].startswith("-"):
+                    if sub_rest[0] in ("--python", "-p", "--group", "--package"):
+                        sub_rest = sub_rest[2:]
+                    else:
+                        sub_rest = sub_rest[1:]
+                return _is_verification_tokens(sub_rest, _depth + 1)
+            if low_rt == "check":
+                return True
+        return False
+
+    if re.match(r"^python(?:\d+(?:\.\d+)?)?$", verb):
+        py_i = 0
+        while py_i < len(rest):
+            pt = rest[py_i]
+            if pt == "-m" and py_i + 1 < len(rest):
+                full_mod = rest[py_i + 1].lower()
+                mod_root = full_mod.split(".", 1)[0]
+                return mod_root in PYTHON_VERIFY_MODULES or full_mod == "json.tool"
+            if pt.startswith("-m") and len(pt) > 2 and not pt.startswith("--"):
+                full_mod = pt[2:].lower()
+                mod_root = full_mod.split(".", 1)[0]
+                return mod_root in PYTHON_VERIFY_MODULES or full_mod == "json.tool"
+            if pt in ("-c", "-W", "-X"):
+                if pt == "-c":
+                    return False
+                py_i += 2
+                continue
+            if pt.startswith("-"):
+                py_i += 1
+                continue
+            return _is_recognized_verify_script_path(pt)
+        return False
+
+    if verb in ("node", "tsx", "ts-node"):
+        ni = 0
+        while ni < len(rest):
+            nt = rest[ni]
+            if nt == "--test" or nt == "--check" or nt.startswith("--test-"):
+                return True
+            if nt == "-c":
+                return ni + 1 < len(rest) and rest[ni + 1] != "INLINE_CODE"
+            if nt in ("-e", "--eval", "-p", "--print") or nt.startswith(("--eval=", "--print=")):
+                return False
+            if nt in ("-r", "--require", "--import", "--loader", "--conditions", "-C"):
+                ni += 2
+                continue
+            if nt.startswith("-"):
+                ni += 1
+                continue
+            return _is_recognized_verify_script_path(nt)
+        return False
+
+    if verb == "deno":
+        non_flags = [t.lower() for t in rest if not t.startswith("-")]
+        if not non_flags:
+            return False
+        if non_flags[0] == "fmt":
+            return "--check" in rest
+        return non_flags[0] in {"test", "check", "lint", "bench"}
+
+    if verb in ("bash", "sh", "zsh", "dash", "ksh"):
+        for st in rest:
+            if st == "-n" or (st.startswith("-") and not st.startswith("--") and "n" in st[1:] and "c" not in st[1:]):
+                return True
+            if st == "-c" or (st.startswith("-") and not st.startswith("--") and "c" in st[1:]):
+                return False
+            if not st.startswith("-"):
+                return _is_recognized_verify_script_path(st)
+        return False
+
+    if verb in ("go", "zig", "swift", "flutter", "dart", "mix", "dotnet"):
+        non_flags = [t.lower() for t in rest if not t.startswith("-")]
+        if not non_flags:
+            return False
+        sub = non_flags[0]
+        if verb == "dotnet" and sub == "format":
+            return "--verify-no-changes" in rest
+        return sub in {"test", "vet", "build", "ast-check", "analyze", "compile", "credo", "dialyzer"}
+
+    if verb in ("gradle", "gradlew", "mvn", "mvnw"):
+        return any(
+            not t.startswith("-") and re.search(r"(?:^|:)(?:test|check|lint|verify|validate|compile|build)$", t.lower())
+            for t in rest
+        )
+
+    if verb in ("make", "gmake", "just"):
+        skip_next = False
+        for mt in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if mt in ("-C", "-f", "--file", "--makefile", "-j", "--justfile", "--working-directory"):
+                skip_next = True
+                continue
+            if mt.startswith("-") or "=" in mt:
+                continue
+            if MAKE_TARGET_VERIFY_RE.match(mt.lower()):
+                return True
+        return False
+
+    if verb in ("bazel", "bazelisk", "buck", "buck2"):
+        non_flags = [t.lower() for t in rest if not t.startswith("-")]
+        return bool(non_flags) and non_flags[0] in {"test", "build", "check"}
+
+    if verb == "meson":
+        mi = 0
+        while mi < len(rest):
+            if rest[mi] in ("-C", "--chdir"):
+                mi += 2
+                continue
+            if rest[mi].startswith("-"):
+                mi += 1
+                continue
+            return rest[mi].lower() in {"test", "compile"}
+        return False
+
+    if verb == "nix":
+        non_flags = [t.lower() for t in rest if not t.startswith("-")]
+        if len(non_flags) >= 2 and non_flags[0] == "flake" and non_flags[1] == "check":
+            return True
+        return bool(non_flags) and non_flags[0] in {"check", "build"}
+
+    if verb == "cmake":
+        return "--build" in rest
+
+    if verb == "install.sh" and any(t in ("--status", "--check", "--dry-run", "--verify") for t in rest):
+        return True
+
+    return _is_recognized_verify_script_path(raw_head)
 
 
-def is_verification_command(cmd: str) -> bool:
-    return any(_is_verification_segment(seg) for seg in _split_shell_segments(cmd))
+def _is_verification_segment(seg: str, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
+    tokens = _segment_command_tokens(seg)
+    sub_cmd = _extract_shell_dash_c(tokens)
+    if sub_cmd is not None:
+        return bool(sub_cmd) and is_verification_command(sub_cmd, _depth + 1)
+    return _is_verification_tokens(tokens)
 
 
-def _cmd_ends_with_verification(cmd: str, repo_root: Path | None) -> bool:
+def is_verification_command(cmd: str, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
+    return any(_is_verification_segment(seg, _depth) for seg in _split_verify_shell_segments(cmd))
+
+
+def _cmd_ends_with_verification(cmd: str, repo_root: Path | None, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
     verifies = False
-    for seg in _split_shell_segments(cmd):
+    for seg in _split_verify_shell_segments(cmd):
+        tokens = _segment_command_tokens(seg)
+        sub_cmd = _extract_shell_dash_c(tokens)
+        if sub_cmd is not None:
+            if is_mutating_command(sub_cmd, repo_root):
+                verifies = False
+            if _cmd_ends_with_verification(sub_cmd, repo_root, _depth + 1):
+                verifies = True
+            continue
         if is_mutating_command(seg, repo_root):
             verifies = False
-        elif _is_verification_segment(seg):
+        elif _is_verification_tokens(tokens):
             verifies = True
     return verifies
 
@@ -1134,6 +1547,39 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
                     print(stop_json)
                     return 0
 
+                min_files = int(state.get("min_files_without_errors", 3))
+                compound_needed = bool(cur["error_steps"] > 0 or len(cur["repo_code_edits"]) >= min_files)
+                if not compound_needed:
+                    if sess.get("verify_bounced_turn_key") == turn_key and same_stop_pass:
+                        print(stop_json)
+                        return 0
+                    if verify_needed and sess.get("verify_bounced_turn_key") != turn_key and not payload.get("stopHookActive"):
+                        sess["verify_bounced_turn_key"] = turn_key
+                        sess["bounced_at_planner_steps"] = cur["planner_steps"]
+                        sess["bounced_at_ts"] = now
+                        save_session(cid, sess)
+                        verify_only_bounce = True
+                    else:
+                        skip_msg = (
+                            "Auto-skipped unverified <3-file turn after verify bounce (0 errors)"
+                            if verify_needed
+                            else "Auto-skipped verified <3-file turn with 0 error signals"
+                        )
+                        _record_turn_outcome(
+                            cid,
+                            cwd,
+                            "SKIPPED_ROUTINE",
+                            summary=skip_msg,
+                            code_edits=cur["repo_code_edits"],
+                            error_steps=cur["error_steps"],
+                            turn_key=turn_key,
+                        )
+                        sess["finalized_turn_key"] = turn_key
+                        save_session(cid, sess)
+                        print(stop_json)
+                        return 0
+
+            if not verify_only_bounce:
                 # Already bounced once on this exact user turn?
                 if sess.get("bounced_turn_key") == turn_key:
                     if same_stop_pass:
@@ -1622,16 +2068,20 @@ def purge_ephemeral_conversations(
     cids: set[str],
     gemini_root: Path = HOME / ".gemini",
     products: tuple[str, ...] = AGY_PRODUCTS,
+    *,
+    prune_proto: bool = False,
 ) -> int:
-    """Remove all brain, conversation SQLite/protobuf, annotation, presence, and summary index rows for given UUIDs."""
+    """Remove brain, conversation SQLite, annotation, presence, and summary index rows for given UUIDs."""
     valid = sorted(str(c) for c in cids if UUID_RE.match(str(c)))
     if not valid:
         return 0
     valid_set = set(valid)
+    allow_proto_prune = prune_proto or os.environ.get("AGY_PRUNE_PROTO_SUMMARIES") == "1"
     for prod in products:
         pdir = gemini_root / prod
-        for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
-            _prune_proto_summary_map(pdir / pb_name, valid_set)
+        if allow_proto_prune:
+            for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
+                _prune_proto_summary_map(pdir / pb_name, valid_set)
         for ccid in valid:
             shutil.rmtree(pdir / "brain" / ccid, ignore_errors=True)
             for ext in (".pb", ".db", ".db-wal", ".db-shm"):

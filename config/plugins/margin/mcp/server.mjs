@@ -4,8 +4,9 @@
 import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { appDataDirs, brainDirOf, ID_RE, intentPath, newestConversation, transcriptPath } from '../lib/paths.mjs';
+import { appDataDirs, brainDirOf, ID_RE, intentPath, newestConversation, topicsPath, transcriptPath } from '../lib/paths.mjs';
 import { merge, readIntent, writeIntent, STANCES, STEP_STATES } from '../lib/intent.mjs';
+import { readTopicsState, upsertDeterministicTopics, writeTopicsState } from '../lib/topics.mjs';
 import { readRows, summarize } from '../lib/transcript.mjs';
 
 export { newestConversation };
@@ -77,7 +78,8 @@ export function handleCall(args, dirs = appDataDirs()) {
   const brain = brainDirOf(conv, dirs);
   if (!brain) return { ok: false, text: 'margin: conversation not found; nothing recorded.' };
   if (CONTENT_FIELDS.some((k) => a[k] !== undefined)) {
-    const facts = summarize(readRows(transcriptPath(brain)));
+    const rows = readRows(transcriptPath(brain));
+    const facts = summarize(rows);
     const prevAnswered = Boolean(
       facts.turnRows?.some(
         (r) =>
@@ -87,6 +89,23 @@ export function handleCall(args, dirs = appDataDirs()) {
       ),
     );
     writeIntent(intentPath(brain), merge(readIntent(intentPath(brain)), a, facts.userStep, { prevAnswered }));
+    if (
+      typeof a.wants === 'string' &&
+      a.wants.trim() &&
+      process.env.AGY_MARGIN_NO_TOPICS_WORKER !== '1' &&
+      process.env.AGY_MARGIN_LLM_WORKERS !== '1'
+    ) {
+      try {
+        const tFile = topicsPath(brain);
+        const nextTopics = upsertDeterministicTopics(readTopicsState(tFile), rows, {
+          wants: a.wants,
+          prevAnswered,
+        });
+        if (nextTopics) writeTopicsState(tFile, nextTopics);
+      } catch {
+        // Topic sync is best-effort and must never fail margin_intent.
+      }
+    }
   }
   return { ok: true, text: 'ok' };
 }

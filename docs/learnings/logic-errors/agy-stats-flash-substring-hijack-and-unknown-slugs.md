@@ -33,3 +33,7 @@ Vendor-neutral tokens such as `flash`, `mini`, or `pro` routinely appear in cust
 ## Verification
 
 Unit-tested `normalize_model_display("custom-glm-5-3-flash") == "custom-glm-5-3-flash"` and `normalize_model_display("inherit") is None`, and confirmed live `--json --all` reports `custom-glm-5-3-flash` with `320` steps.
+
+## References
+
+0

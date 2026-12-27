@@ -39,3 +39,7 @@ Custom models and aborted tool turns frequently flush `PLANNER_RESPONSE` steps b
 ## Verification
 
 Verified on live telemetry (`verify_agy_stats.py`) recovering all `320` `custom-glm-5-3-flash` steps and on synthetic unit fixtures containing corrupt JSONL lines, tokenless tool calls, and DB-only `cache_write` rows.
+
+## References
+
+0

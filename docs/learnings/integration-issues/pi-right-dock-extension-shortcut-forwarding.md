@@ -1,3 +1,12 @@
+---
+title: Pi Docked Sidebars Swallow Global Extension Shortcuts Without Forwarding to CustomEditor
+category: integration-issues
+module: pi/extensions/_shared/right-dock.ts, pi/extensions/session-mux/index.ts
+tags: [pi-tui, pi-extensions, right-dock, shortcuts, focus, custom-editor, session-mux, margin-overview]
+problem_type: integration-issue
+date: 2026-12-20
+---
+
 # Pi Docked Sidebars Swallow Global Extension Shortcuts Without Forwarding to CustomEditor
 
 - **Date:** 2026-12-20
@@ -28,3 +37,7 @@ Additionally, `session-mux`'s `Alt+N` handler resolves the selected sidebar fold
 - `node --test pi/extensions/_shared/tests/shared.test.mjs` — confirmed RED before fix (`renderer[DOCK_SYM]` retained `RightDock {}` after `dispose()`), GREEN after fix (17/17 passed, including stale v1 dock eviction with `splitRoot` unwrap).
 - `npm run check` — Biome and `tsc --noEmit` exited `0`.
 - `node --test pi/extensions/_shared/tests/shared.test.mjs pi/extensions/margin-overview/tests/margin-overview.test.mjs` — all passed.
+
+## References
+
+0

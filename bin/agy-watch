@@ -960,6 +960,13 @@ def is_broad_repo_search(cmd: str, cwd: str = "") -> bool:
                 if tok.startswith("-") or tok in {"(", ")", "!", "-o", "-a"}:
                     break
                 paths.append(tok)
+            is_shallow = False
+            for idx, tok in enumerate(rest):
+                if tok == "-maxdepth" and idx + 1 < len(rest) and rest[idx + 1] in {"0", "1", "2"}:
+                    is_shallow = True
+                    break
+            if is_shallow:
+                continue
             if not paths or not all(_is_single_file_target(p, cur_dir) for p in paths):
                 return True
             continue
@@ -1745,6 +1752,12 @@ def _is_subagent_turn(cid: str, sess: dict[str, Any], payload: dict[str, Any], u
     return detected
 
 
+def _gemini_config_dir() -> Path:
+    if os.environ.get("AGY_CLI_DATA_DIR"):
+        return CLI_DATA_DIR.parent / "config"
+    return Path.home() / ".gemini" / "config"
+
+
 def _is_margin_enabled() -> bool:
     """Return True when the Margin plugin is installed and enabled in Antigravity config."""
     forced = os.environ.get("AGY_WATCHDOG_MARGIN_ENABLED")
@@ -1760,6 +1773,53 @@ def _is_margin_enabled() -> bool:
             plugins = cfg.get("plugins")
             if isinstance(plugins, dict) and "margin" in plugins:
                 entry = plugins.get("margin")
+                if isinstance(entry, dict) and "enabled" in entry:
+                    return bool(entry["enabled"])
+    return True
+
+
+def _is_rtk_enabled() -> bool:
+    """Return True when the RTK PreToolUse safety hook is installed and enabled in Antigravity config."""
+    forced = os.environ.get("AGY_WATCHDOG_RTK_ENABLED")
+    if forced is not None:
+        return forced == "1"
+    cfg_dir = _gemini_config_dir()
+    hooks_path = cfg_dir / "plugins" / "rtk" / "hooks.json"
+    if not hooks_path.is_file():
+        return False
+    try:
+        hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(hooks_cfg, dict):
+        return False
+    rtk_hook = hooks_cfg.get("rtk-rewrite")
+    if not isinstance(rtk_hook, dict) or rtk_hook.get("enabled") is False:
+        return False
+    has_safe_hook = False
+    pre_entries = rtk_hook.get("PreToolUse")
+    if isinstance(pre_entries, list):
+        for entry in pre_entries:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("matcher") or "") not in {"run_command", "*"}:
+                continue
+            for hook_def in entry.get("hooks") or []:
+                if isinstance(hook_def, dict) and "rtk-safe-hook" in str(hook_def.get("command") or ""):
+                    has_safe_hook = True
+                    break
+    if not has_safe_hook:
+        return False
+    cfg_path = cfg_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if isinstance(cfg, dict):
+            plugins = cfg.get("plugins")
+            if isinstance(plugins, dict) and "rtk" in plugins:
+                entry = plugins.get("rtk")
                 if isinstance(entry, dict) and "enabled" in entry:
                     return bool(entry["enabled"])
     return True
@@ -1970,6 +2030,7 @@ def _prev_turn_used_work_tools(
         return None
 
     in_prev_turn = False
+    found_prev_turn = False
     saw_planner = False
     used_work_tool = False
     with contextlib.suppress(Exception):
@@ -1989,6 +2050,7 @@ def _prev_turn_used_work_tools(
                 if etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
                     if step_idx == prev_user_step:
                         in_prev_turn = True
+                        found_prev_turn = True
                         saw_planner = False
                         used_work_tool = False
                         continue
@@ -2006,8 +2068,10 @@ def _prev_turn_used_work_tools(
                             break
                 if used_work_tool:
                     break
-    if not saw_planner:
+    if not found_prev_turn:
         return None
+    if not saw_planner:
+        return False
     return used_work_tool
 
 
@@ -2032,6 +2096,88 @@ def _prev_turn_missed_margin(
     if not prev_had_user_in or prev_turn_started <= 0.0:
         return False
     return not _intent_has_fresh_take(brain, None, prev_turn_started)
+
+
+def _inspect_pre_invocation_transcript(
+    brain: Path | None,
+    cid: str = "",
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, int, float, int | None, int | None, bool | None, bool | None, bool, str]:
+    """Single-pass read combining turn steps, explicit user steps, and turn work-tool / compaction state."""
+    tpath: Path | None = None
+    if brain:
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = brain / ".system_generated" / "logs" / fname
+            if cand.is_file():
+                tpath = cand
+                break
+    if tpath is None and cid:
+        tpath = resolve_transcript_path(cid, payload)
+    if tpath is None or not tpath.is_file():
+        return 0, 0, 0.0, None, None, None, None, False, ""
+
+    total_steps = 0
+    turn_steps = 0
+    prompt_epoch = 0.0
+    last_user_step: int | None = None
+    prev_user_step: int | None = None
+    cur_turn_used_work_tool = False
+    prev_turn_used_work_tool = False
+    cur_turn_saw_checkpoint = False
+    last_user_clean = ""
+
+    with contextlib.suppress(Exception):
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                etype = entry.get("type")
+                if etype == "USER_INPUT":
+                    turn_steps = 0
+                    ep = _parse_iso_epoch(entry.get("created_at"))
+                    if ep > 0.0:
+                        prompt_epoch = ep
+                    if entry.get("source") == "USER_EXPLICIT":
+                        step_idx = entry.get("step_index")
+                        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                            prev_user_step = last_user_step
+                            last_user_step = step_idx
+                            prev_turn_used_work_tool = cur_turn_used_work_tool
+                            cur_turn_used_work_tool = False
+                            cur_turn_saw_checkpoint = False
+                            last_user_clean = USER_REQ_CLEAN_RE.sub("", str(entry.get("content") or "")).strip()
+                elif etype == "CHECKPOINT":
+                    if last_user_step is not None:
+                        cur_turn_saw_checkpoint = True
+                elif etype == "PLANNER_RESPONSE":
+                    total_steps += 1
+                    turn_steps += 1
+                    if not cur_turn_used_work_tool:
+                        for tc in entry.get("tool_calls") or []:
+                            if isinstance(tc, dict) and not _is_margin_intent_call(tc):
+                                cur_turn_used_work_tool = True
+                                break
+
+    prev_used_work_tools: bool | None = prev_turn_used_work_tool if prev_user_step is not None else None
+    cur_used_work_tools: bool | None = cur_turn_used_work_tool if last_user_step is not None else None
+    return (
+        turn_steps,
+        total_steps,
+        prompt_epoch,
+        last_user_step,
+        prev_user_step,
+        prev_used_work_tools,
+        cur_used_work_tools,
+        cur_turn_saw_checkpoint,
+        last_user_clean,
+    )
 
 
 def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
@@ -2064,27 +2210,93 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
             _sync_session_meta(sess, payload)
             proj = str(sess.get("project") or "")
 
-            t_turn_steps, t_total_steps, t_prompt_epoch = inspect_transcript_turn(cid, payload)
             is_sub = _is_subagent_turn(cid, sess, payload, user_in)
             margin_on = not is_sub and _is_margin_enabled()
             margin_brain = _resolve_brain_dir(cid, payload) if margin_on else None
-            cur_user_step, prev_tx_user_step = (
-                _transcript_explicit_user_steps(margin_brain, cid, payload) if margin_on else (None, None)
-            )
+            (
+                t_turn_steps,
+                t_total_steps,
+                t_prompt_epoch,
+                cur_user_step,
+                prev_tx_user_step,
+                tx_prev_used_tools,
+                tx_cur_used_tools,
+                tx_saw_checkpoint,
+                tx_last_clean,
+            ) = _inspect_pre_invocation_transcript(margin_brain, cid, payload)
+            if not margin_on:
+                cur_user_step = None
+                prev_tx_user_step = None
+                tx_prev_used_tools = None
+                tx_cur_used_tools = None
+                tx_saw_checkpoint = False
+                tx_last_clean = ""
 
             prev_turn_started = float(sess.get("turn_started_epoch") or 0.0)
-            prev_had_user_in = bool(sess.get("last_user_input"))
+            prev_last_input = str(sess.get("last_user_input") or "")
+            prev_had_user_in = bool(prev_last_input)
+            input_changed = bool(user_in and user_in != prev_last_input)
+            user_in_clean = USER_REQ_CLEAN_RE.sub("", user_in).strip()
             raw_prev_step = sess.get("last_user_step")
             prev_recorded_step = (
                 raw_prev_step if isinstance(raw_prev_step, int) and not isinstance(raw_prev_step, bool) else None
             )
-            step_changed = cur_user_step is not None and cur_user_step != prev_recorded_step
-            is_new_user_turn = bool((user_in and user_in != sess.get("last_user_input")) or step_changed)
+
+            tx_last_is_compact = tx_last_clean == "/compact" or tx_last_clean.startswith("/compact ")
+            user_in_is_compact = user_in_clean == "/compact" or user_in_clean.startswith("/compact ")
+            unflushed_new_turn = bool(
+                (cur_user_step is None and input_changed)
+                or (
+                    cur_user_step is not None
+                    and prev_recorded_step is not None
+                    and cur_user_step == prev_recorded_step
+                    and input_changed
+                )
+                or (
+                    cur_user_step is not None
+                    and (tx_saw_checkpoint or tx_last_is_compact)
+                    and bool(user_in_clean)
+                    and not user_in_is_compact
+                )
+            )
+            unflushed_base_marker: Any = None
+            if unflushed_new_turn:
+                if cur_user_step is not None:
+                    unflushed_base_marker = cur_user_step
+                    prev_tx_user_step = cur_user_step
+                    tx_prev_used_tools = tx_cur_used_tools
+                    cur_user_step = None
+                    t_turn_steps = 0
+                else:
+                    unflushed_base_marker = "__EMPTY__"
+
+            pre_flush_marker = sess.get("pre_flush_prev_step")
+            expected_prev_marker: Any = prev_tx_user_step if prev_tx_user_step is not None else "__EMPTY__"
+            if (
+                not unflushed_new_turn
+                and not input_changed
+                and prev_recorded_step is None
+                and pre_flush_marker is not None
+                and cur_user_step is not None
+                and pre_flush_marker == expected_prev_marker
+            ):
+                sess["last_user_step"] = cur_user_step
+                sess["pre_flush_prev_step"] = None
+                prev_recorded_step = cur_user_step
+                step_changed = False
+            else:
+                step_changed = cur_user_step is not None and cur_user_step != prev_recorded_step
+
+            is_new_user_turn = bool(input_changed or step_changed or unflushed_new_turn)
             if is_new_user_turn:
                 if user_in:
                     sess["last_user_input"] = user_in
                 if cur_user_step is not None:
                     sess["last_user_step"] = cur_user_step
+                    sess["pre_flush_prev_step"] = None
+                elif unflushed_new_turn:
+                    sess["last_user_step"] = None
+                    sess["pre_flush_prev_step"] = unflushed_base_marker
                 sess["turn_tool_count"] = 0
                 sess["turn_broad_searches"] = 0
                 sess["turn_scout_ran"] = False
@@ -2109,7 +2321,7 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                 _clear_sync_stall_alert(sess)
                 sync_transcript_errors(sess, cid, payload, advance_only=False)
 
-            if is_new_user_turn and margin_on:
+            if is_new_user_turn and margin_on and os.environ.get("AGY_WATCHDOG_SPAWN_TOPICS") == "1":
                 _spawn_margin_topics(margin_brain)
             if margin_on and os.environ.get("AGY_WATCHDOG_NO_MARGIN_NUDGE") != "1":
                 if is_new_user_turn:
@@ -2118,18 +2330,18 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
                     )
                     if not already_fresh:
                         eff_prev_step = prev_tx_user_step if prev_tx_user_step is not None else prev_recorded_step
-                        prev_used_tools = _prev_turn_used_work_tools(
-                            margin_brain, eff_prev_step, cur_user_step, cid, payload
+                        prev_used_tools = (
+                            tx_prev_used_tools
+                            if (prev_tx_user_step is not None and eff_prev_step == prev_tx_user_step)
+                            else _prev_turn_used_work_tools(
+                                margin_brain, eff_prev_step, cur_user_step, cid, payload
+                            )
                         )
                         if _prev_turn_missed_margin(
                             margin_brain, eff_prev_step, prev_turn_started, prev_had_user_in, prev_used_tools
                         ):
                             inject_msgs.append(
                                 f"Margin missed last turn: call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) in the same parallel batch as your first tool call — never solo; skip if answering with zero tools (Plan Mode ok)."
-                            )
-                        else:
-                            inject_msgs.append(
-                                f"Margin Overview (Step 1): if using tools, call `call_mcp_tool` (`margin_margin` / `margin_intent`) with `conversation_id: \"{cid}\"`, `wants` (terse wants <=60ch), and `take` (pre-work stance, never answer) in the same parallel batch as your first tool call — never solo; skip on tool-free replies (Plan Mode ok; schema in rules)."
                             )
                 elif (
                     not _intent_has_fresh_take(
@@ -2371,51 +2583,1164 @@ def _is_protected_secret_path(raw_path: str, cwd: str = "") -> str:
         return f"*{norm_candidates[0].suffix.lower()}"
     if SECRET_CREDENTIAL_NAME_RE.match(low_name):
         return bname
+    if ":" in s and "://" not in s and "::" not in s and s.count(":") <= 4:
+        lhs, rhs = s.split(":", 1)
+        if rhs and not rhs[0].isspace() and " " not in lhs:
+            hit_rhs = _is_protected_secret_path(rhs, cwd)
+            if hit_rhs and not (
+                hit_rhs.lower() == "credentials"
+                and "/" not in rhs
+                and not rhs.startswith(("~", "$", "."))
+            ):
+                return hit_rhs
     return ""
 
 
-def _split_raw_shell_segments_preserving_inline(cmd: str) -> list[tuple[str, str]]:
-    """Split on unquoted shell separators without stripping `-c`/`-e` inline code."""
-    masked = QUOTED_STR_RE.sub(
-        lambda m: (m.group(0)[0] + (" " * (len(m.group(0)) - 2)) + m.group(0)[-1]) if len(m.group(0)) >= 2 else m.group(0),
-        cmd,
-    )
-    segs: list[tuple[str, str]] = []
-    start = 0
-    for m in re.finditer(r"&&|\|\||[;\n|]", masked):
-        raw_part = cmd[start : m.start()].strip()
-        masked_part = masked[start : m.start()].strip()
-        if raw_part:
-            segs.append((raw_part, masked_part))
-        start = m.end()
-    raw_tail = cmd[start:].strip()
-    masked_tail = masked[start:].strip()
-    if raw_tail:
-        segs.append((raw_tail, masked_tail))
+class _HeredocAttachment:
+    __slots__ = ("delim", "quoted", "strip_tabs", "body", "is_herestring")
+
+    def __init__(
+        self,
+        delim: str,
+        quoted: bool,
+        strip_tabs: bool = False,
+        body: str = "",
+        is_herestring: bool = False,
+    ) -> None:
+        self.delim = delim
+        self.quoted = quoted
+        self.strip_tabs = strip_tabs
+        self.body = body
+        self.is_herestring = is_herestring
+
+
+class _ShellSegment:
+    __slots__ = ("raw", "masked", "heredocs", "piped_to_next", "cmd_subs")
+
+    def __init__(
+        self,
+        raw: str,
+        masked: str,
+        heredocs: list[_HeredocAttachment],
+        piped_to_next: bool = False,
+        cmd_subs: list[str] | None = None,
+    ) -> None:
+        self.raw = raw
+        self.masked = masked
+        self.heredocs = heredocs
+        self.piped_to_next = piped_to_next
+        self.cmd_subs = cmd_subs or []
+
+
+_SHELL_WORD_BREAK_CHARS = frozenset({" ", "\t", "\r", "\n", ";", "&", "|", "<", ">", "(", ")"})
+
+
+def _read_heredoc_delim_token(text: str, pos: int) -> tuple[str, bool, int]:
+    """Read a shell heredoc delimiter token starting at `pos`, returning `(delim, is_quoted, next_pos)`."""
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    chars: list[str] = []
+    quoted = False
+    while pos < n:
+        ch = text[pos]
+        if ch in _SHELL_WORD_BREAK_CHARS:
+            break
+        if ch == "'":
+            quoted = True
+            pos += 1
+            while pos < n and text[pos] != "'":
+                chars.append(text[pos])
+                pos += 1
+            if pos < n and text[pos] == "'":
+                pos += 1
+            continue
+        if ch == '"':
+            quoted = True
+            pos += 1
+            while pos < n and text[pos] != '"':
+                if text[pos] == "\\" and pos + 1 < n and text[pos + 1] in ('"', "\\", "$", "`"):
+                    chars.append(text[pos + 1])
+                    pos += 2
+                else:
+                    chars.append(text[pos])
+                    pos += 1
+            if pos < n and text[pos] == '"':
+                pos += 1
+            continue
+        if ch == "\\":
+            if pos + 1 < n and text[pos + 1] == "\n":
+                pos += 2
+                continue
+            if pos + 2 < n and text[pos + 1] == "\r" and text[pos + 2] == "\n":
+                pos += 3
+                continue
+            if pos + 1 < n:
+                quoted = True
+                chars.append(text[pos + 1])
+                pos += 2
+                continue
+            chars.append("\\")
+            pos += 1
+            continue
+        chars.append(ch)
+        pos += 1
+    return "".join(chars), quoted, pos
+
+
+def _consume_heredoc_bodies(text: str, pos: int, pending: list[_HeredocAttachment]) -> int:
+    """Consume queued heredoc bodies starting after a newline at `pos`."""
+    n = len(text)
+    for hd in pending:
+        lines: list[str] = []
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                line = text[pos:]
+                pos = n
+            else:
+                line = text[pos:nl]
+                pos = nl + 1
+            cmp_line = line[:-1] if line.endswith("\r") else line
+            if hd.strip_tabs:
+                cmp_line = cmp_line.lstrip("\t")
+            if cmp_line == hd.delim:
+                break
+            lines.append(line[:-1] if line.endswith("\r") else line)
+        hd.body = "\n".join(lines)
+    return pos
+
+
+def _scan_backtick_cmd_sub(text: str, open_bt_idx: int) -> tuple[str, int]:
+    """Scan `` `...` `` starting at `open_bt_idx`, returning `(inner_cmd, next_pos)`."""
+    n = len(text)
+    pos = open_bt_idx + 1
+    chars: list[str] = []
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\" and pos + 1 < n:
+            nxt = text[pos + 1]
+            if nxt in ("`", "\\", "$"):
+                chars.append(nxt)
+                pos += 2
+                continue
+            if nxt == "\n":
+                pos += 2
+                continue
+            chars.append(ch)
+            chars.append(nxt)
+            pos += 2
+            continue
+        if ch == "`":
+            return "".join(chars), pos + 1
+        chars.append(ch)
+        pos += 1
+    return "".join(chars), pos
+
+
+def _decode_ansi_c_inner(raw: str) -> str:
+    """Decode bash `$'...'` ANSI-C escape sequences."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    simple = {
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "E": "\x1b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+        "?": "?",
+    }
+    while i < n:
+        if raw[i] != "\\" or i + 1 >= n:
+            out.append(raw[i])
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+            continue
+        if nxt == "x":
+            m = re.match(r"[0-9a-fA-F]{1,2}", raw[i + 2 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 16)))
+                i += 2 + len(m.group(0))
+                continue
+        if nxt in ("u", "U"):
+            width = 4 if nxt == "u" else 8
+            m = re.match(rf"[0-9a-fA-F]{{1,{width}}}", raw[i + 2 : i + 2 + width])
+            if m:
+                cp = int(m.group(0), 16)
+                out.append(chr(cp) if cp <= 0x10FFFF else "\ufffd")
+                i += 2 + len(m.group(0))
+                continue
+        if nxt in "01234567":
+            m = re.match(r"[0-7]{1,3}", raw[i + 1 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 8) & 0xFF))
+                i += 1 + len(m.group(0))
+                continue
+        out.append("\\")
+        out.append(nxt)
+        i += 2
+    return "".join(out)
+
+
+def _scan_balanced_cmd_sub(text: str, open_paren_idx: int) -> tuple[str, int]:
+    """Scan `$(...)` / `<(...)` / `>(...)` with `text[open_paren_idx] == '('`, respecting quotes and heredocs."""
+    n = len(text)
+    pos = open_paren_idx + 1
+    depth = 1
+    pending_hds: list[_HeredocAttachment] = []
+    while pos < n:
+        ch = text[pos]
+        if text[pos : pos + 2] == "$'":
+            pos += 2
+            while pos < n and text[pos] != "'":
+                pos += 2 if (text[pos] == "\\" and pos + 1 < n) else 1
+            if pos < n:
+                pos += 1
+            continue
+        if ch == "'":
+            pos += 1
+            while pos < n and text[pos] != "'":
+                pos += 1
+            if pos < n:
+                pos += 1
+            continue
+        if ch == '"':
+            pos += 1
+            while pos < n and text[pos] != '"':
+                if text[pos] == "\\" and pos + 1 < n:
+                    pos += 2
+                elif text[pos : pos + 2] == "$(" and text[pos : pos + 3] != "$((":
+                    _, pos = _scan_balanced_cmd_sub(text, pos + 1)
+                else:
+                    pos += 1
+            if pos < n:
+                pos += 1
+            continue
+        if ch == "\\":
+            pos += 2 if pos + 1 < n else 1
+            continue
+        if ch == "`":
+            _, pos = _scan_backtick_cmd_sub(text, pos)
+            continue
+        if (
+            ch == "#"
+            and (pos == open_paren_idx + 1 or text[pos - 1] in (" ", "\t", "\r", "\n", ";", "&", "|", "("))
+        ):
+            while pos < n and text[pos] != "\n":
+                pos += 1
+            continue
+        if (
+            text[pos : pos + 2] == "<<"
+            and (pos == 0 or text[pos - 1] != "<")
+            and (pos + 2 >= n or text[pos + 2] != "<")
+        ):
+            strip_tabs = pos + 2 < n and text[pos + 2] == "-"
+            d_start = pos + (3 if strip_tabs else 2)
+            delim, d_quoted, pos = _read_heredoc_delim_token(text, d_start)
+            if delim or d_quoted:
+                pending_hds.append(_HeredocAttachment(delim=delim, quoted=d_quoted, strip_tabs=strip_tabs))
+            continue
+        if ch == "\n":
+            pos += 1
+            if pending_hds:
+                pos = _consume_heredoc_bodies(text, pos, pending_hds)
+                pending_hds = []
+            continue
+        if ch == "(":
+            depth += 1
+            pos += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1 : pos], pos + 1
+            pos += 1
+            continue
+        pos += 1
+    return text[open_paren_idx + 1 : pos], pos
+
+
+def _extract_unquoted_heredoc_cmd_subs(body: str) -> list[str]:
+    """Extract unescaped `$(...)` and `` `...` `` command substitutions inside an unquoted heredoc body."""
+    if not body or ("$" not in body and "`" not in body):
+        return []
+    subs: list[str] = []
+    pos = 0
+    n = len(body)
+    while pos < n:
+        ch = body[pos]
+        if ch == "\\" and pos + 1 < n:
+            pos += 2
+            continue
+        if body[pos : pos + 2] == "$(" and body[pos : pos + 3] != "$((":
+            inner, pos = _scan_balanced_cmd_sub(body, pos + 1)
+            if inner.strip():
+                subs.append(inner)
+            continue
+        if ch == "`":
+            inner, pos = _scan_backtick_cmd_sub(body, pos)
+            if inner.strip():
+                subs.append(inner)
+            continue
+        pos += 1
+    return subs
+
+
+def _trim_trailing_stdin_fd(raw_buf: list[str], masked_buf: list[str]) -> None:
+    """Drop an explicit leading `0` file descriptor immediately preceding `<<` or `<<<`."""
+    if not raw_buf or raw_buf[-1] != "0":
+        return
+    if len(raw_buf) == 1 or raw_buf[-2] in (" ", "\t", ";", "&", "|", "("):
+        raw_buf.pop()
+        masked_buf.pop()
+
+
+def _read_herestring_word(text: str, pos: int, cmd_subs: list[str]) -> tuple[str, bool, int]:
+    """Read a `<<< word` operand starting at `pos`, returning `(word_text, is_single_quoted_only, next_pos)`."""
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    chars: list[str] = []
+    has_expandable = False
+    saw_quote = False
+    while pos < n:
+        ch = text[pos]
+        if ch in _SHELL_WORD_BREAK_CHARS:
+            break
+        if ch == "'":
+            saw_quote = True
+            pos += 1
+            while pos < n and text[pos] != "'":
+                chars.append(text[pos])
+                pos += 1
+            if pos < n and text[pos] == "'":
+                pos += 1
+            continue
+        if ch == '"':
+            saw_quote = True
+            has_expandable = True
+            pos += 1
+            while pos < n and text[pos] != '"':
+                if text[pos] == "\\" and pos + 1 < n:
+                    nxt = text[pos + 1]
+                    if nxt == "\n":
+                        pos += 2
+                    elif nxt in ('"', "\\", "$", "`"):
+                        chars.append(nxt)
+                        pos += 2
+                    else:
+                        chars.append("\\")
+                        chars.append(nxt)
+                        pos += 2
+                    continue
+                if text[pos : pos + 2] == "$(" and text[pos : pos + 3] != "$((":
+                    inner, pos = _scan_balanced_cmd_sub(text, pos + 1)
+                    if inner.strip():
+                        cmd_subs.append(inner)
+                    continue
+                if text[pos] == "`":
+                    inner, pos = _scan_backtick_cmd_sub(text, pos)
+                    if inner.strip():
+                        cmd_subs.append(inner)
+                    continue
+                chars.append(text[pos])
+                pos += 1
+            if pos < n and text[pos] == '"':
+                pos += 1
+            continue
+        has_expandable = True
+        if ch == "\\":
+            if pos + 1 < n and text[pos + 1] == "\n":
+                pos += 2
+                continue
+            if pos + 1 < n:
+                chars.append(text[pos + 1])
+                pos += 2
+                continue
+            chars.append("\\")
+            pos += 1
+            continue
+        if text[pos : pos + 2] == "$(" and text[pos : pos + 3] != "$((":
+            inner, pos = _scan_balanced_cmd_sub(text, pos + 1)
+            if inner.strip():
+                cmd_subs.append(inner)
+            continue
+        if ch == "`":
+            inner, pos = _scan_backtick_cmd_sub(text, pos)
+            if inner.strip():
+                cmd_subs.append(inner)
+            continue
+        chars.append(ch)
+        pos += 1
+    single_quoted_only = saw_quote and not has_expandable
+    return "".join(chars), single_quoted_only, pos
+
+
+def _split_shell_segments_with_heredocs(cmd: str) -> list[_ShellSegment]:
+    """Split shell text on unquoted separators while binding `<<`/`<<<` bodies and command substitutions."""
+    segs: list[_ShellSegment] = []
+    raw_buf: list[str] = []
+    masked_buf: list[str] = []
+    seg_heredocs: list[_HeredocAttachment] = []
+    seg_cmd_subs: list[str] = []
+    pending_line_heredocs: list[_HeredocAttachment] = []
+
+    def _flush_segment(piped: bool = False) -> None:
+        nonlocal raw_buf, masked_buf, seg_heredocs, seg_cmd_subs
+        raw_part = "".join(raw_buf).strip()
+        masked_part = "".join(masked_buf).strip()
+        if raw_part or seg_heredocs or seg_cmd_subs:
+            segs.append(
+                _ShellSegment(
+                    raw=raw_part,
+                    masked=masked_part,
+                    heredocs=seg_heredocs,
+                    piped_to_next=piped,
+                    cmd_subs=seg_cmd_subs,
+                )
+            )
+        raw_buf = []
+        masked_buf = []
+        seg_heredocs = []
+        seg_cmd_subs = []
+
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+
+        if cmd[i : i + 2] == "$'":
+            j = i + 2
+            while j < n and cmd[j] != "'":
+                j += 2 if (cmd[j] == "\\" and j + 1 < n) else 1
+            decoded = _decode_ansi_c_inner(cmd[i + 2 : j])
+            re_quoted = "'" + decoded.replace("'", "'\"'\"'") + "'"
+            raw_buf.append(re_quoted)
+            masked_buf.append("'" + (" " * max(0, len(re_quoted) - 2)) + "'")
+            i = j + 1 if j < n else j
+            continue
+
+        if cmd[i : i + 2] == '$"':
+            i += 1
+            ch = '"'
+
+        if ch == "'":
+            raw_buf.append("'")
+            masked_buf.append("'")
+            i += 1
+            while i < n and cmd[i] != "'":
+                raw_buf.append(cmd[i])
+                masked_buf.append(" ")
+                i += 1
+            if i < n and cmd[i] == "'":
+                raw_buf.append("'")
+                masked_buf.append("'")
+                i += 1
+            continue
+
+        if ch == '"':
+            raw_buf.append('"')
+            masked_buf.append('"')
+            i += 1
+            while i < n and cmd[i] != '"':
+                if cmd[i] == "\\" and i + 1 < n:
+                    if cmd[i + 1] == "\n":
+                        i += 2
+                        continue
+                    if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                        i += 3
+                        continue
+                    raw_buf.append(cmd[i])
+                    raw_buf.append(cmd[i + 1])
+                    masked_buf.append(" ")
+                    masked_buf.append(" ")
+                    i += 2
+                    continue
+                if cmd[i : i + 2] == "$(" and cmd[i : i + 3] != "$((":
+                    inner, i = _scan_balanced_cmd_sub(cmd, i + 1)
+                    if inner.strip():
+                        seg_cmd_subs.append(inner)
+                    token_ph = "__AGY_CMDSUB__"
+                    raw_buf.append(token_ph)
+                    masked_buf.append(" " * len(token_ph))
+                    continue
+                if cmd[i] == "`":
+                    inner, i = _scan_backtick_cmd_sub(cmd, i)
+                    if inner.strip():
+                        seg_cmd_subs.append(inner)
+                    token_ph = "__AGY_CMDSUB__"
+                    raw_buf.append(token_ph)
+                    masked_buf.append(" " * len(token_ph))
+                    continue
+                raw_buf.append(cmd[i])
+                masked_buf.append(" ")
+                i += 1
+            if i < n and cmd[i] == '"':
+                raw_buf.append('"')
+                masked_buf.append('"')
+                i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 < n and cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                raw_buf.append("\\")
+                raw_buf.append(cmd[i + 1])
+                masked_buf.append("\\")
+                masked_buf.append(" ")
+                i += 2
+                continue
+            raw_buf.append("\\")
+            masked_buf.append("\\")
+            i += 1
+            continue
+
+        if ch == "#" and (not raw_buf or raw_buf[-1] in (" ", "\t", "\r", "\n", "(")):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+
+        if (cmd[i : i + 2] == "$(" and cmd[i : i + 3] != "$((") or (
+            cmd[i : i + 2] in ("<(", ">(") and (i == 0 or cmd[i - 1] not in ("<", ">"))
+        ):
+            inner, i = _scan_balanced_cmd_sub(cmd, i + 1)
+            if inner.strip():
+                seg_cmd_subs.append(inner)
+            token_ph = "__AGY_CMDSUB__"
+            raw_buf.append(token_ph)
+            masked_buf.append(token_ph)
+            continue
+
+        if ch == "`":
+            inner, i = _scan_backtick_cmd_sub(cmd, i)
+            if inner.strip():
+                seg_cmd_subs.append(inner)
+            token_ph = "__AGY_CMDSUB__"
+            raw_buf.append(token_ph)
+            masked_buf.append(token_ph)
+            continue
+
+        if cmd[i : i + 3] == "<<<" and (i == 0 or cmd[i - 1] != "<"):
+            _trim_trailing_stdin_fd(raw_buf, masked_buf)
+            word, single_quoted_only, next_i = _read_herestring_word(cmd, i + 3, seg_cmd_subs)
+            seg_heredocs.append(
+                _HeredocAttachment(delim="", quoted=single_quoted_only, body=word, is_herestring=True)
+            )
+            raw_buf.append(" ")
+            masked_buf.append(" ")
+            i = next_i
+            continue
+
+        if (
+            cmd[i : i + 2] == "<<"
+            and (i == 0 or cmd[i - 1] != "<")
+            and (i + 2 >= n or cmd[i + 2] != "<")
+        ):
+            strip_tabs = i + 2 < n and cmd[i + 2] == "-"
+            d_start = i + (3 if strip_tabs else 2)
+            delim, d_quoted, next_i = _read_heredoc_delim_token(cmd, d_start)
+            if delim or d_quoted:
+                _trim_trailing_stdin_fd(raw_buf, masked_buf)
+                hd = _HeredocAttachment(delim=delim, quoted=d_quoted, strip_tabs=strip_tabs)
+                seg_heredocs.append(hd)
+                pending_line_heredocs.append(hd)
+                raw_buf.append(" ")
+                masked_buf.append(" ")
+                i = next_i
+                continue
+
+        if cmd[i : i + 2] in ("&&", "||"):
+            _flush_segment(piped=False)
+            i += 2
+            continue
+
+        if cmd[i : i + 2] == "|&":
+            _flush_segment(piped=True)
+            i += 2
+            continue
+
+        if ch == "|":
+            _flush_segment(piped=True)
+            i += 1
+            continue
+
+        if ch == ";":
+            _flush_segment(piped=False)
+            i += 1
+            continue
+
+        if (
+            ch == "&"
+            and (i == 0 or cmd[i - 1] not in (">", "<"))
+            and (i + 1 >= n or cmd[i + 1] != ">")
+        ):
+            _flush_segment(piped=False)
+            i += 1
+            continue
+
+        if ch == "\n":
+            _flush_segment(piped=False)
+            i += 1
+            if pending_line_heredocs:
+                i = _consume_heredoc_bodies(cmd, i, pending_line_heredocs)
+                pending_line_heredocs = []
+            continue
+
+        raw_buf.append(ch)
+        masked_buf.append(ch)
+        i += 1
+
+    _flush_segment(piped=False)
     return segs
 
 
-_INLINE_SCRIPT_SECRET_LIT_RE = re.compile(
-    r"""(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n]+)`)"""
+def _split_raw_shell_segments_preserving_inline(cmd: str) -> list[tuple[str, str]]:
+    """Split on unquoted shell separators without stripping `-c`/`-e` inline code or heredoc bodies."""
+    return [(seg.raw, seg.masked) for seg in _split_shell_segments_with_heredocs(cmd) if seg.raw]
+
+
+_JS_REGEX_PRECEDING_WORDS = frozenset(
+    {"return", "throw", "case", "in", "of", "typeof", "void", "delete", "yield", "await", "new"}
+)
+_JS_SAFE_REQUIRE_RE = re.compile(
+    r"""\brequire\s*\(\s*['"](?:node:)?(?:path(?:/posix|/win32)?|assert(?:/strict)?|url|util|crypto|events|buffer|querystring|string_decoder)['"]\s*\)"""
+)
+_JS_SINK_RE = re.compile(
+    r"""\b(?:require|import|eval|Function|fetch|fs|child_process|vm|Bun|Deno|createRequire|readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|openSync|opendir|opendirSync|readdir|readdirSync|statSync|lstatSync|existsSync|realpathSync|accessSync|copyFile|copyFileSync|unlink|unlinkSync|rmSync|symlink|symlinkSync|link|linkSync|mkdtemp|mkdtempSync|exec|execSync|execFile|execFileSync|spawn|spawnSync|fork|loadEnvFile|dlopen)\b|(?:process|globalThis|global)\s*\[|\bprocess\s*\.\s*(?:binding|mainModule|_linkedBinding)\b"""
+)
+_PERL_SINK_RE = re.compile(
+    r"""\b(?:open|sysopen|opendir|chdir|unlink|rename|symlink|link|stat|lstat|readlink|glob|system|exec|qx|readpipe|do|require|eval|syscall)\b|\buse\s+(?!strict\b|warnings\b|v5\b|utf8\b|feature\b|File::Basename\b|File::Spec\b)|`|\@ARGV\b|(?:^|[\s(;={])-[rwxoRWXOezsfdlpSbctugkTBMAC]\s|<(?!=|<<)[^>\n]*>"""
+)
+_RUBY_SINK_RE = re.compile(
+    r"""\b(?:File|IO|Dir|Pathname|FileUtils|Tempfile|Open3|PTY|Kernel|Object|URI|Net|YAML|open|readlines|readline|gets|glob|chdir|system|exec|spawn|syscall|require|require_relative|load|autoload|eval|instance_eval|class_eval|module_eval|send|public_send|__send__|const_get|ARGV|ARGF|Dotenv)\b|`|\bJSON\.load_file\b|%x"""
+)
+_PHP_SINK_RE = re.compile(
+    r"""\b(?:file_get_contents|file_put_contents|file|fopen|readfile|parse_ini_file|scandir|glob|opendir|include|include_once|require|require_once|system|exec|shell_exec|passthru|popen|proc_open|eval|getenv)\b|`"""
+)
+_LUA_SINK_RE = re.compile(
+    r"""\b(?:io\s*\.\s*(?:open|popen|lines|input)|os\s*\.\s*(?:execute|getenv|remove|rename)|loadfile|dofile|require)\b"""
+)
+_GENERIC_SINK_RE = re.compile(
+    r"""\b(?:open|read_text|read_bytes|write_text|write_bytes|readFile|readFileSync|file_get_contents|fopen|readfile|parse_ini_file|loadfile|dofile|loadEnvFile|dotenv|load_dotenv|dotenv_values|subprocess|system|popen|exec|execSync|shell_exec|passthru|proc_open|spawn|spawnSync|eval|import|require|File|IO|Dir|glob|rglob|iterdir|listdir|scandir|walk|stat|lstat|exists|realpath|resolve|symlink|LOAD_FILE|cat|head|tail|less|more|grep|egrep|fgrep|rg|awk|gawk|mawk|sed|cp|mv|dd|base64|xxd|od|strings|curl|wget|scp|rsync|tar|zip|source|printenv)\b|(?:^|\s)\.(?:read|import)\b|(?:^|[\s;|&()])(?:[012]|&)?(?:>>?|<)\s*[^\s<>]|\b(?:export\s+-p|declare\s+-x)\b|`"""
+)
+_INLINE_DOTENV_RE = re.compile(
+    r"""\b(?:load_dotenv|dotenv_values)\s*\(|\bfrom\s+dotenv\b|\bimport\s+dotenv\b|\bDotenv\.load\b|\brequire\s*\(?\s*['"]dotenv(?:/load|/config)?['"]|\bimport\s+(?:[^;\n]+\s+from\s+)?['"]dotenv(?:/config)?['"]"""
+)
+_INLINE_LOAD_ENV_FILE_RE = re.compile(r"\bprocess\s*\.\s*loadEnvFile\s*\(\s*(?:(['\"`])([^'\"`\n]*)\1\s*\))?")
+_INLINE_HOME_API_RE = re.compile(
+    r"""\b(?:Path\.home|expanduser|homedir|Dir\.home)\b|\b(?:os\.environ|os\.getenv|process\.env|ENV)\b"""
+)
+_INLINE_SHELL_EXEC_CALL_RE = re.compile(
+    r"""\b(?:execSync|exec|system|popen|qx|readpipe|shell_exec|passthru|proc_open)\s*(?:\(\s*|\s+)(?:'((?:\\.|[^'\n])+)'|"((?:\\.|[^"\n])+)"|`((?:\\.|[^`])+)`)"""
+    r"""|\b(?:os\s*\.\s*execute|io\s*\.\s*popen|Open3\s*\.\s*[A-Za-z0-9_]+)\s*\(\s*(?:'((?:\\.|[^'\n])+)'|"((?:\\.|[^"\n])+)")"""
+)
+_INLINE_SPAWN_SHELL_C_RE = re.compile(
+    r"""\b(?:spawnSync|spawn|execFileSync|execFile)\s*\(\s*['"](?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh['"]\s*,\s*\[\s*['"]-[A-Za-z]*c['"]\s*,\s*(?:'((?:\\.|[^'\n])+)'|"((?:\\.|[^"\n])+)"|`((?:\\.|[^`])+)`)"""
+)
+_JS_SCRATCH_CONST_RE = re.compile(
+    r"""\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)?mkdtempSync\s*\("""
+)
+_PURE_PYTHON_MODULES = frozenset(
+    {
+        "ast",
+        "base64",
+        "binascii",
+        "collections",
+        "collections.abc",
+        "copy",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "difflib",
+        "enum",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "hashlib",
+        "hmac",
+        "html",
+        "itertools",
+        "json",
+        "keyword",
+        "math",
+        "ntpath",
+        "numbers",
+        "os.path",
+        "pathlib",
+        "posixpath",
+        "pprint",
+        "re",
+        "shlex",
+        "statistics",
+        "string",
+        "textwrap",
+        "time",
+        "types",
+        "typing",
+        "unicodedata",
+        "urllib.parse",
+        "uuid",
+    }
+)
+_PURE_PYTHON_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "bytearray",
+        "bytes",
+        "callable",
+        "chr",
+        "complex",
+        "dict",
+        "divmod",
+        "enumerate",
+        "Exception",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "hash",
+        "hex",
+        "id",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "ord",
+        "pow",
+        "print",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "RuntimeError",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "ValueError",
+        "AssertionError",
+        "KeyError",
+        "IndexError",
+        "TypeError",
+        "zip",
+    }
+)
+_PURE_PYTHON_CALL_ATTRS = frozenset(
+    {
+        # str / bytes
+        "lower",
+        "upper",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "split",
+        "rsplit",
+        "splitlines",
+        "join",
+        "replace",
+        "startswith",
+        "endswith",
+        "find",
+        "rfind",
+        "index",
+        "rindex",
+        "count",
+        "format",
+        "encode",
+        "decode",
+        "removeprefix",
+        "removesuffix",
+        "partition",
+        "rpartition",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdigit",
+        "islower",
+        "isnumeric",
+        "isspace",
+        "isupper",
+        "title",
+        "capitalize",
+        "casefold",
+        "zfill",
+        "ljust",
+        "rjust",
+        "center",
+        "translate",
+        "maketrans",
+        # collections
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "remove",
+        "clear",
+        "copy",
+        "sort",
+        "reverse",
+        "add",
+        "update",
+        "discard",
+        "union",
+        "intersection",
+        "difference",
+        "symmetric_difference",
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+        "get",
+        "keys",
+        "values",
+        "items",
+        "setdefault",
+        "fromkeys",
+        # re / fnmatch / os.path / PurePath / json / shlex / hashlib / base64 / urllib.parse
+        "compile",
+        "match",
+        "fullmatch",
+        "search",
+        "sub",
+        "subn",
+        "findall",
+        "finditer",
+        "escape",
+        "group",
+        "groups",
+        "groupdict",
+        "start",
+        "end",
+        "span",
+        "fnmatch",
+        "fnmatchcase",
+        "filter",
+        "basename",
+        "dirname",
+        "normpath",
+        "normcase",
+        "splitext",
+        "splitdrive",
+        "commonpath",
+        "commonprefix",
+        "isabs",
+        "relpath",
+        "abspath",
+        "as_posix",
+        "as_uri",
+        "is_absolute",
+        "is_relative_to",
+        "joinpath",
+        "full_match",
+        "relative_to",
+        "with_name",
+        "with_stem",
+        "with_suffix",
+        "loads",
+        "dumps",
+        "quote",
+        "unquote",
+        "urlencode",
+        "urlparse",
+        "urlsplit",
+        "urljoin",
+        "parse_qs",
+        "parse_qsl",
+        "sha256",
+        "sha1",
+        "md5",
+        "hexdigest",
+        "digest",
+        "b64encode",
+        "b64decode",
+    }
+)
+_PURE_PYTHON_READ_ATTRS = _PURE_PYTHON_CALL_ATTRS | frozenset(
+    {
+        "name",
+        "stem",
+        "suffix",
+        "suffixes",
+        "parts",
+        "parent",
+        "parents",
+        "anchor",
+        "drive",
+        "root",
+        "path",
+        "sep",
+        "altsep",
+        "extsep",
+        "linesep",
+        "argv",
+        "version",
+        "version_info",
+        "platform",
+        "maxsize",
+    }
+)
+_IMPURE_PYTHON_FROM_IMPORTS = frozenset(
+    {
+        "load",
+        "dump",
+        "exists",
+        "lexists",
+        "isfile",
+        "isdir",
+        "islink",
+        "ismount",
+        "getsize",
+        "getmtime",
+        "getatime",
+        "getctime",
+        "realpath",
+        "samefile",
+        "sameopenfile",
+        "samestat",
+        "expanduser",
+        "expandvars",
+    }
 )
 
 
-def _check_inline_code_secret_refs(script: str, cwd: str) -> str:
-    if not script:
-        return ""
-    if PROC_ENVIRON_RE.search(script):
+def _inline_script_lang(verb: str) -> str:
+    low = verb.lower()
+    if low.startswith(("python", "pypy")):
+        return "python"
+    if low.startswith(("node", "nodejs")) or low in {"bun", "deno", "tsx", "ts-node"}:
+        return "node"
+    if low.startswith("perl"):
+        return "perl"
+    if low.startswith("ruby"):
+        return "ruby"
+    if low.startswith("php"):
+        return "php"
+    if low.startswith("lua"):
+        return "lua"
+    return ""
+
+
+def _strip_script_comments(script: str, lang: str) -> str:
+    """Strip non-string comments from an inline script while preserving string literals and newlines."""
+    n = len(script)
+    out: list[str] = []
+    i = 0
+    if lang == "node":
+        prev_sig = ""
+        prev_word = ""
+        while i < n:
+            ch = script[i]
+            if ch in ("'", '"', "`"):
+                q = ch
+                out.append(q)
+                i += 1
+                while i < n:
+                    if script[i] == "\\" and i + 1 < n:
+                        out.append(script[i])
+                        out.append(script[i + 1])
+                        i += 2
+                        continue
+                    out.append(script[i])
+                    if script[i] == q:
+                        i += 1
+                        break
+                    i += 1
+                prev_sig = q
+                prev_word = ""
+                continue
+            if script[i : i + 2] == "//":
+                while i < n and script[i] != "\n":
+                    i += 1
+                continue
+            if script[i : i + 2] == "/*":
+                i += 2
+                while i < n and script[i : i + 2] != "*/":
+                    if script[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                if i < n:
+                    i += 2
+                continue
+            if ch == "/" and (
+                not prev_sig
+                or prev_sig in "(,=:[!&|?{};~+-*%^<>\n"
+                or prev_word in _JS_REGEX_PRECEDING_WORDS
+            ):
+                out.append("/")
+                i += 1
+                in_cls = False
+                while i < n and script[i] != "\n":
+                    rc = script[i]
+                    if rc == "\\" and i + 1 < n:
+                        out.append(rc)
+                        out.append(script[i + 1])
+                        i += 2
+                        continue
+                    out.append(rc)
+                    i += 1
+                    if rc == "[":
+                        in_cls = True
+                    elif rc == "]" and in_cls:
+                        in_cls = False
+                    elif rc == "/" and not in_cls:
+                        break
+                prev_sig = "/"
+                prev_word = ""
+                continue
+            if ch.isalpha() or ch in ("_", "$"):
+                w_start = i
+                while i < n and (script[i].isalnum() or script[i] in ("_", "$")):
+                    out.append(script[i])
+                    i += 1
+                prev_word = script[w_start:i]
+                prev_sig = prev_word[-1]
+                continue
+            out.append(ch)
+            if not ch.isspace():
+                prev_sig = ch
+                prev_word = ""
+            elif ch == "\n" and not prev_sig:
+                prev_sig = "\n"
+            i += 1
+        return "".join(out)
+
+    while i < n:
+        if lang == "python" and script[i : i + 3] in ("'''", '"""'):
+            q3 = script[i : i + 3]
+            out.append(q3)
+            i += 3
+            while i < n:
+                if script[i] == "\\" and i + 1 < n:
+                    out.append(script[i])
+                    out.append(script[i + 1])
+                    i += 2
+                    continue
+                if script[i : i + 3] == q3:
+                    out.append(q3)
+                    i += 3
+                    break
+                out.append(script[i])
+                i += 1
+            continue
+        if script[i] in ("'", '"'):
+            q = script[i]
+            out.append(q)
+            i += 1
+            while i < n:
+                if script[i] == "\\" and i + 1 < n:
+                    out.append(script[i])
+                    out.append(script[i + 1])
+                    i += 2
+                    continue
+                out.append(script[i])
+                if script[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if script[i] == "#" and not (lang == "perl" and i > 0 and script[i - 1] == "$"):
+            while i < n and script[i] != "\n":
+                i += 1
+            continue
+        out.append(script[i])
+        i += 1
+    return "".join(out)
+
+
+def _is_safe_rel_subpath(rel_path: str) -> bool:
+    if not rel_path or rel_path.startswith(("/", "~", "$")) or "\n" in rel_path:
+        return False
+    parts = [p for p in re.split(r"[/\\]+", rel_path) if p]
+    return bool(parts) and ".." not in parts
+
+
+def _check_unconditional_inline_paths(text: str) -> str:
+    if PROC_ENVIRON_RE.search(text):
         return "[Watchdog Secret Guard] Blocked reading `/proc/*/environ`."
     home = Path.home()
     for root in _protected_home_paths():
         rel = root.relative_to(home)
         for prefix in (str(home), "~", "$HOME", "${HOME}"):
             needle = f"{prefix}/{rel}"
-            if needle in script:
+            if needle in text:
                 return f"[Watchdog Secret Guard] Blocked inline script referencing protected path (`~/{rel}`)."
-    for m in _INLINE_SCRIPT_SECRET_LIT_RE.finditer(script):
-        lit = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-        if not lit or any(ch in lit for ch in ("\n", " ")):
+    return ""
+
+
+def _check_unconditional_inline_env_loaders(code: str) -> str:
+    for m in _INLINE_LOAD_ENV_FILE_RE.finditer(code):
+        arg = (m.group(2) or "").strip() if m.group(1) else ""
+        if not arg or not ENV_TEMPLATE_FILE_RE.match(Path(arg).name):
+            return "[Watchdog Secret Guard] Blocked inline script calling `process.loadEnvFile`."
+    if _INLINE_DOTENV_RE.search(code):
+        return "[Watchdog Secret Guard] Blocked inline script loading `.env` via `dotenv`."
+    return ""
+
+
+def _check_home_segment_combo(lits: list[str], code: str) -> str:
+    if not _INLINE_HOME_API_RE.search(code):
+        return ""
+    for lit in lits:
+        cleaned = lit.strip().strip("/\\")
+        if not cleaned:
             continue
+        segs = [p for p in re.split(r"[/\\]+", cleaned) if p]
+        for seg in segs:
+            if seg == "gcloud":
+                if ".config" in segs or any(".config" in other for other in lits):
+                    return "[Watchdog Secret Guard] Blocked inline script referencing protected path (`~/.config/gcloud`)."
+            elif seg in PROTECTED_GLOB_SEGMENTS:
+                return f"[Watchdog Secret Guard] Blocked inline script referencing protected path (`~/{seg}`)."
+    return ""
+
+
+def _match_inline_candidate_literal(raw_lit: str, cwd: str) -> str:
+    if not raw_lit:
+        return ""
+    for line in raw_lit.splitlines():
+        lit = line.strip()
+        if not lit:
+            continue
+        if lit.startswith("!") and any(g in lit for g in ("*", "?", "[")):
+            continue
+        if " " in lit and not lit.startswith(("/", "./", "../", "~/", "$HOME/", "${HOME}/")):
+            if "/" not in lit or "://" in lit:
+                continue
+            bname_probe = Path(lit).name
+            if not bname_probe or " " in bname_probe or any(c in bname_probe for c in (":", '"', "'", "`")):
+                continue
         cands = [lit]
         if lit.startswith(("<", ">", "+<", "+>")) and not lit.endswith(">"):
             stripped_lit = lit.lstrip("<>+")
@@ -2428,20 +3753,1462 @@ def _check_inline_code_secret_refs(script: str, cwd: str) -> str:
     return ""
 
 
+def _python_ast_is_pure(tree: Any) -> bool:
+    import ast
+
+    local_callables: set[str] = set()
+    imported_callables: set[str] = set()
+    os_imported = False
+    sys_imported = False
+    valid_mod_attr_owners: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_callables.add(node.name)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "os" and node.attr in {"path", "sep", "altsep", "extsep", "linesep"}:
+                valid_mod_attr_owners.add(id(node.value))
+            elif node.value.id == "sys" and node.attr in {"argv", "version", "version_info", "platform", "maxsize"}:
+                valid_mod_attr_owners.add(id(node.value))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_name = alias.name
+                if mod_name in {"os", "os.path"}:
+                    os_imported = True
+                    if alias.asname and alias.asname != "os":
+                        return False
+                    continue
+                if mod_name == "sys":
+                    sys_imported = True
+                    if alias.asname and alias.asname != "sys":
+                        return False
+                    continue
+                if mod_name not in _PURE_PYTHON_MODULES:
+                    return False
+                if alias.asname:
+                    imported_callables.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            if node.level:
+                return False
+            if mod_name == "os":
+                for alias in node.names:
+                    if alias.name not in {"path", "sep", "altsep", "extsep", "linesep", "fspath"}:
+                        return False
+                    imported_callables.add(alias.asname or alias.name)
+                continue
+            if mod_name == "sys":
+                for alias in node.names:
+                    if alias.name not in {"argv", "version", "version_info", "platform", "maxsize"}:
+                        return False
+                continue
+            if mod_name == "shlex":
+                for alias in node.names:
+                    if alias.name not in {"split", "quote", "join"}:
+                        return False
+                    imported_callables.add(alias.asname or alias.name)
+                continue
+            if mod_name == "pathlib":
+                for alias in node.names:
+                    if alias.name not in {
+                        "Path",
+                        "PosixPath",
+                        "WindowsPath",
+                        "PurePath",
+                        "PurePosixPath",
+                        "PureWindowsPath",
+                    }:
+                        return False
+                    imported_callables.add(alias.asname or alias.name)
+                continue
+            if mod_name not in _PURE_PYTHON_MODULES:
+                return False
+            for alias in node.names:
+                if alias.name == "*" or alias.name in _IMPURE_PYTHON_FROM_IMPORTS:
+                    return False
+                imported_callables.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") or node.attr not in _PURE_PYTHON_READ_ATTRS:
+                return False
+            if os_imported and isinstance(node.value, ast.Name) and node.value.id == "os":
+                if node.attr not in {"path", "sep", "altsep", "extsep", "linesep"}:
+                    return False
+            if sys_imported and isinstance(node.value, ast.Name) and node.value.id == "sys":
+                if node.attr not in {"argv", "version", "version_info", "platform", "maxsize"}:
+                    return False
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if os_imported and node.id == "os" and id(node) not in valid_mod_attr_owners:
+                return False
+            if sys_imported and node.id == "sys" and id(node) not in valid_mod_attr_owners:
+                return False
+            if node.id in {
+                "open",
+                "exec",
+                "eval",
+                "compile",
+                "__import__",
+                "getattr",
+                "setattr",
+                "delattr",
+                "globals",
+                "locals",
+                "vars",
+                "breakpoint",
+                "input",
+                "memoryview",
+            }:
+                return False
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if (
+                    fn.id not in _PURE_PYTHON_BUILTINS
+                    and fn.id not in local_callables
+                    and fn.id not in imported_callables
+                ):
+                    return False
+            elif isinstance(fn, ast.Attribute):
+                if fn.attr not in _PURE_PYTHON_CALL_ATTRS:
+                    return False
+            else:
+                return False
+    return True
+
+
+def _check_python_inline_secret_refs(script: str, code_no_comments: str, cwd: str, _depth: int = 0) -> str:
+    import ast
+
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return _check_non_ast_inline_secret_refs(code_no_comments, cwd, lang="python", _depth=_depth)
+
+    # Collect all variable bindings across the AST first so aliases and `scratch_vars` cannot be spoofed.
+    bindings: dict[str, list[tuple[str, Any]]] = {}
+
+    def _record_store_target(target: Any, tag: str, rhs: Any) -> None:
+        if isinstance(target, ast.Name):
+            bindings.setdefault(target.id, []).append((tag, rhs))
+        else:
+            for sub in ast.walk(target):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    bindings.setdefault(sub.id, []).append(("other", None))
+
+    tempfile_aliases: set[str] = set()
+    tempdir_fn_aliases: set[str] = set()
+    mkdtemp_fn_aliases: set[str] = set()
+    pathlib_mod_aliases: set[str] = set()
+    os_mod_aliases: set[str] = set()
+    os_shell_fn_aliases: set[str] = set()
+    subproc_mod_aliases: set[str] = set()
+    subproc_fn_aliases: dict[str, str] = {}
+    path_cls_aliases: set[str] = set()
+    has_dunder_cmp_override = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local_name = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name == "tempfile":
+                    tempfile_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_tempfile", None))
+                elif alias.name == "pathlib":
+                    pathlib_mod_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_pathlib", None))
+                elif alias.name in {"os", "os.path"}:
+                    os_mod_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_os", None))
+                elif alias.name == "subprocess":
+                    subproc_mod_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_subprocess", None))
+                else:
+                    bindings.setdefault(local_name, []).append(("import", None))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                if node.module == "tempfile" and not node.level and alias.name == "TemporaryDirectory":
+                    tempdir_fn_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_tempdir", None))
+                elif node.module == "tempfile" and not node.level and alias.name == "mkdtemp":
+                    mkdtemp_fn_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_mkdtemp", None))
+                elif node.module == "pathlib" and not node.level and alias.name in {"Path", "PosixPath"}:
+                    path_cls_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_path_cls", None))
+                elif node.module == "os" and not node.level and alias.name in {"system", "popen"}:
+                    os_shell_fn_aliases.add(local_name)
+                    bindings.setdefault(local_name, []).append(("import_os_shell", None))
+                elif (
+                    node.module == "subprocess"
+                    and not node.level
+                    and alias.name in {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+                ):
+                    subproc_fn_aliases[local_name] = alias.name
+                    bindings.setdefault(local_name, []).append(("import_subproc_fn", None))
+                else:
+                    bindings.setdefault(local_name, []).append(("import", None))
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            _record_store_target(node.optional_vars, "with", node.context_expr)
+        elif isinstance(node, ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                bindings.setdefault(node.targets[0].id, []).append(("assign", node.value))
+            else:
+                for tgt in node.targets:
+                    _record_store_target(tgt, "other", None)
+        elif isinstance(node, ast.AnnAssign) and node.target is not None:
+            _record_store_target(node.target, "assign" if node.value is not None else "other", node.value)
+        elif isinstance(node, ast.NamedExpr):
+            _record_store_target(node.target, "assign", node.value)
+        elif isinstance(node, ast.AugAssign):
+            _record_store_target(node.target, "other", None)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            _record_store_target(node.target, "other", None)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bindings.setdefault(node.name, []).append(("other", None))
+        elif isinstance(node, ast.arg):
+            bindings.setdefault(node.arg, []).append(("other", None))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings.setdefault(node.name, []).append(("other", None))
+            if node.name in {"__eq__", "__ne__", "__contains__"}:
+                has_dunder_cmp_override = True
+        elif isinstance(node, ast.ClassDef):
+            bindings.setdefault(node.name, []).append(("other", None))
+
+    def _const_str(node: Any) -> str | None:
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return node.value
+            if isinstance(node.value, bytes):
+                return node.value.decode("utf-8", errors="replace")
+        return None
+
+    def _fold_str_expr(node: Any, _seen: frozenset[str] = frozenset()) -> str | None:
+        direct = _const_str(node)
+        if direct is not None:
+            return direct
+        if isinstance(node, ast.Name) and node.id not in _seen:
+            items = bindings.get(node.id)
+            if items and len(items) == 1 and items[0][0] == "assign" and items[0][1] is not None:
+                return _fold_str_expr(items[0][1], _seen | {node.id})
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            lhs = _fold_str_expr(node.left, _seen)
+            rhs = _fold_str_expr(node.right, _seen)
+            if lhs is not None and rhs is not None:
+                return lhs + rhs
+        if isinstance(node, ast.JoinedStr):
+            parts: list[str] = []
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue):
+                    pv = _fold_str_expr(part.value, _seen)
+                    if pv is None:
+                        return None
+                    parts.append(pv)
+                else:
+                    ps = _const_str(part)
+                    if ps is None:
+                        return None
+                    parts.append(ps)
+            return "".join(parts)
+        if (
+            isinstance(node, ast.Call)
+            and not node.keywords
+            and len(node.args) == 1
+            and isinstance(node.args[0], (ast.List, ast.Tuple))
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+        ):
+            sep = _fold_str_expr(node.func.value, _seen)
+            if sep is not None:
+                elts_s: list[str] = []
+                for elt in node.args[0].elts:
+                    es = _fold_str_expr(elt, _seen)
+                    if es is None:
+                        return None
+                    elts_s.append(es)
+                return sep.join(elts_s)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            base_s = _fold_str_expr(node.value, _seen)
+            if base_s is not None:
+                def _int_or_none(n: Any) -> tuple[bool, int | None]:
+                    if n is None:
+                        return True, None
+                    if isinstance(n, ast.Constant) and isinstance(n.value, int) and not isinstance(n.value, bool):
+                        return True, n.value
+                    if (
+                        isinstance(n, ast.UnaryOp)
+                        and isinstance(n.op, ast.USub)
+                        and isinstance(n.operand, ast.Constant)
+                        and isinstance(n.operand.value, int)
+                        and not isinstance(n.operand.value, bool)
+                    ):
+                        return True, -n.operand.value
+                    return False, None
+
+                ok_l, lo = _int_or_none(node.slice.lower)
+                ok_u, up = _int_or_none(node.slice.upper)
+                ok_s, st = _int_or_none(node.slice.step)
+                if ok_l and ok_u and ok_s and st != 0:
+                    return base_s[slice(lo, up, st)]
+        return None
+
+    all_lits: list[str] = []
+    for node in ast.walk(tree):
+        s_val = _fold_str_expr(node)
+        if s_val is not None:
+            all_lits.append(s_val)
+            uncond = _check_unconditional_inline_paths(s_val)
+            if uncond:
+                return uncond
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "dotenv" or alias.name.startswith("dotenv."):
+                    return "[Watchdog Secret Guard] Blocked inline script loading `.env` via `dotenv`."
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            if mod_name == "dotenv" or mod_name.startswith("dotenv."):
+                return "[Watchdog Secret Guard] Blocked inline script loading `.env` via `dotenv`."
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            callee = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if callee in {"load_dotenv", "dotenv_values"}:
+                return "[Watchdog Secret Guard] Blocked inline script loading `.env` via `dotenv`."
+
+    if _python_ast_is_pure(tree):
+        return ""
+
+    home_combo_hit = _check_home_segment_combo(all_lits, code_no_comments)
+    if home_combo_hit:
+        return home_combo_hit
+
+    valid_tempfile_mods = {
+        m for m in tempfile_aliases if all(tag == "import_tempfile" for tag, _ in bindings.get(m, []))
+    }
+    valid_tempdir_fns = {
+        f for f in tempdir_fn_aliases if all(tag == "import_tempdir" for tag, _ in bindings.get(f, []))
+    }
+    valid_mkdtemp_fns = {
+        f for f in mkdtemp_fn_aliases if all(tag == "import_mkdtemp" for tag, _ in bindings.get(f, []))
+    }
+    valid_pathlib_mods = {
+        m for m in pathlib_mod_aliases if all(tag == "import_pathlib" for tag, _ in bindings.get(m, []))
+    }
+    valid_os_mods = {
+        m for m in os_mod_aliases if all(tag == "import_os" for tag, _ in bindings.get(m, []))
+    }
+    valid_os_shell_fns = {
+        f for f in os_shell_fn_aliases if all(tag == "import_os_shell" for tag, _ in bindings.get(f, []))
+    }
+    valid_subproc_mods = {
+        m for m in subproc_mod_aliases if all(tag == "import_subprocess" for tag, _ in bindings.get(m, []))
+    }
+    valid_subproc_fns = {
+        f: orig
+        for f, orig in subproc_fn_aliases.items()
+        if all(tag == "import_subproc_fn" for tag, _ in bindings.get(f, []))
+    }
+    valid_path_classes = {
+        c for c in path_cls_aliases if all(tag == "import_path_cls" for tag, _ in bindings.get(c, []))
+    }
+    str_unshadowed = "str" not in bindings
+
+    # Check embedded shell/interpreter commands passed to os.system / os.popen / subprocess(...).
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_os_shell = (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and (fn.value.id in valid_os_mods or fn.value.id == "os")
+            and fn.attr in {"system", "popen"}
+        ) or (isinstance(fn, ast.Name) and fn.id in valid_os_shell_fns)
+        subproc_method = ""
+        if (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and (fn.value.id in valid_subproc_mods or fn.value.id == "subprocess")
+            and fn.attr in {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+        ):
+            subproc_method = fn.attr
+        elif isinstance(fn, ast.Name) and fn.id in valid_subproc_fns:
+            subproc_method = valid_subproc_fns[fn.id]
+        elif isinstance(fn, ast.Name) and fn.id in {"getoutput", "getstatusoutput"}:
+            subproc_method = fn.id
+
+        if is_os_shell and node.args:
+            sh_str = _fold_str_expr(node.args[0])
+            if sh_str:
+                sh_hit = _check_shell_secret_guard(sh_str, cwd, _depth=_depth + 1)
+                if sh_hit:
+                    return sh_hit
+        elif subproc_method and node.args:
+            has_shell_true = any(
+                kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                for kw in node.keywords
+            )
+            sh_str = _fold_str_expr(node.args[0])
+            if sh_str and (has_shell_true or subproc_method in {"getoutput", "getstatusoutput"}):
+                sh_hit = _check_shell_secret_guard(sh_str, cwd, _depth=_depth + 1)
+                if sh_hit:
+                    return sh_hit
+            if isinstance(node.args[0], (ast.List, ast.Tuple)) and len(node.args[0].elts) >= 3:
+                e0 = _fold_str_expr(node.args[0].elts[0]) or ""
+                e1 = _fold_str_expr(node.args[0].elts[1]) or ""
+                e2 = _fold_str_expr(node.args[0].elts[2])
+                e0_base = Path(e0).name
+                if e0_base in {"bash", "sh", "zsh", "dash", "fish", "ksh"} and (
+                    e1 == "-c" or (e1.startswith("-") and not e1.startswith("--") and "c" in e1[1:])
+                ) and e2:
+                    sh_hit = _check_shell_secret_guard(e2, cwd, _depth=_depth + 1)
+                    if sh_hit:
+                        return sh_hit
+                sub_lang = _inline_script_lang(e0_base)
+                if sub_lang and e1 in {"-c", "-e", "-E", "-p", "-pe", "-ne", "-r", "--eval", "--print"} and e2:
+                    in_hit = _check_inline_code_secret_refs(e2, cwd, lang=sub_lang, _depth=_depth + 1)
+                    if in_hit:
+                        return in_hit
+
+    def _is_tempdir_call(expr: Any) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        fn = expr.func
+        if isinstance(fn, ast.Name) and fn.id in valid_tempdir_fns:
+            return True
+        return (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in valid_tempfile_mods
+            and fn.attr == "TemporaryDirectory"
+        )
+
+    def _is_mkdtemp_call(expr: Any) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        fn = expr.func
+        if isinstance(fn, ast.Name) and fn.id in valid_mkdtemp_fns:
+            return True
+        return (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in valid_tempfile_mods
+            and fn.attr == "mkdtemp"
+        )
+
+    scratch_objs = {
+        name
+        for name, items in bindings.items()
+        if items and all(tag == "assign" and _is_tempdir_call(rhs) for tag, rhs in items)
+    }
+    scratch_vars: set[str] = set()
+
+    def _is_scratch_expr(expr: Any) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in scratch_vars
+        if isinstance(expr, ast.Attribute) and expr.attr == "name" and isinstance(expr.value, ast.Name):
+            return expr.value.id in scratch_objs
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            rhs_s = _const_str(expr.right)
+            return rhs_s is not None and _is_safe_rel_subpath(rhs_s) and _is_scratch_expr(expr.left)
+        if isinstance(expr, ast.Call) and not expr.keywords:
+            fn = expr.func
+            if isinstance(fn, ast.Name) and expr.args:
+                if fn.id == "str" and str_unshadowed and len(expr.args) == 1:
+                    return _is_scratch_expr(expr.args[0])
+                if fn.id in valid_path_classes:
+                    if not _is_scratch_expr(expr.args[0]):
+                        return False
+                    for extra in expr.args[1:]:
+                        es = _const_str(extra)
+                        if es is None or not _is_safe_rel_subpath(es):
+                            return False
+                    return True
+            if isinstance(fn, ast.Attribute):
+                if (
+                    isinstance(fn.value, ast.Name)
+                    and (
+                        (fn.value.id in valid_pathlib_mods and fn.attr in {"Path", "PosixPath"})
+                        or (fn.value.id in valid_os_mods and fn.attr == "fspath" and len(expr.args) == 1)
+                    )
+                    and expr.args
+                ):
+                    if not _is_scratch_expr(expr.args[0]):
+                        return False
+                    for extra in expr.args[1:]:
+                        es = _const_str(extra)
+                        if es is None or not _is_safe_rel_subpath(es):
+                            return False
+                    return True
+                if fn.attr == "joinpath" and _is_scratch_expr(fn.value) and expr.args:
+                    return all(
+                        (_const_str(a) is not None and _is_safe_rel_subpath(_const_str(a) or ""))
+                        for a in expr.args
+                    )
+                if (
+                    fn.attr == "join"
+                    and isinstance(fn.value, ast.Attribute)
+                    and isinstance(fn.value.value, ast.Name)
+                    and fn.value.value.id in valid_os_mods
+                    and fn.value.attr == "path"
+                    and len(expr.args) >= 1
+                    and _is_scratch_expr(expr.args[0])
+                ):
+                    return all(
+                        (_const_str(a) is not None and _is_safe_rel_subpath(_const_str(a) or ""))
+                        for a in expr.args[1:]
+                    )
+        if isinstance(expr, ast.JoinedStr) and len(expr.values) == 2:
+            v0, v1 = expr.values
+            if isinstance(v0, ast.FormattedValue) and _is_scratch_expr(v0.value):
+                s1 = _const_str(v1)
+                if s1 is not None and s1.startswith("/") and _is_safe_rel_subpath(s1.lstrip("/")):
+                    return True
+        return False
+
+    for _ in range(6):
+        added = False
+        for name, items in bindings.items():
+            if not items or name in scratch_vars:
+                continue
+            ok = True
+            for tag, rhs in items:
+                if tag == "with" and (_is_tempdir_call(rhs) or _is_mkdtemp_call(rhs)):
+                    continue
+                if tag == "assign" and (_is_mkdtemp_call(rhs) or _is_scratch_expr(rhs)):
+                    continue
+                ok = False
+                break
+            if ok:
+                scratch_vars.add(name)
+                added = True
+        if not added:
+            break
+
+    if scratch_vars or scratch_objs:
+        has_unsafe_link = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr in {"symlink_to", "hardlink_to"}:
+                if not (node.args and _is_scratch_expr(fn.value) and _is_scratch_expr(node.args[0])):
+                    has_unsafe_link = True
+                    break
+            elif (
+                (isinstance(fn, ast.Attribute) and fn.attr in {"symlink", "link"})
+                or (isinstance(fn, ast.Name) and fn.id in {"symlink", "link"})
+            ):
+                if not (len(node.args) >= 2 and _is_scratch_expr(node.args[0]) and _is_scratch_expr(node.args[1])):
+                    has_unsafe_link = True
+                    break
+            elif node.args and isinstance(node.args[0], (ast.List, ast.Tuple)) and node.args[0].elts:
+                first_s = _fold_str_expr(node.args[0].elts[0]) or ""
+                if Path(first_s).name == "ln":
+                    has_unsafe_link = True
+                    break
+        if has_unsafe_link:
+            scratch_vars.clear()
+            scratch_objs.clear()
+
+    exempt_node_ids: set[int] = set()
+
+    # 1. Docstrings (standalone constant expression statements) cannot perform file I/O.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            exempt_node_ids.add(id(node.value))
+
+    # 2. Scratch-temp path expressions & scratch-cwd non-shell subprocess arguments.
+    if scratch_vars or scratch_objs:
+        for node in ast.walk(tree):
+            if _is_scratch_expr(node):
+                exempt_node_ids.add(id(node))
+                for sub in ast.walk(node):
+                    if isinstance(sub, (ast.Constant, ast.JoinedStr)):
+                        exempt_node_ids.add(id(sub))
+            if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                fn = node.func
+                is_subproc_call = (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id in valid_subproc_mods
+                    and fn.attr in {"run", "Popen", "call", "check_call", "check_output"}
+                ) or (
+                    isinstance(fn, ast.Name)
+                    and fn.id in valid_subproc_fns
+                    and valid_subproc_fns[fn.id] in {"run", "Popen", "call", "check_call", "check_output"}
+                )
+                if not is_subproc_call:
+                    continue
+                if any(kw.arg is None for kw in node.keywords):
+                    continue
+                has_shell = any(
+                    kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                    for kw in node.keywords
+                )
+                if has_shell:
+                    continue
+                has_scratch_cwd = any(kw.arg == "cwd" and _is_scratch_expr(kw.value) for kw in node.keywords)
+                elts = node.args[0].elts
+                is_git_scratch_c = (
+                    len(elts) >= 3
+                    and _const_str(elts[0]) == "git"
+                    and _const_str(elts[1]) == "-C"
+                    and _is_scratch_expr(elts[2])
+                )
+                if not (has_scratch_cwd or is_git_scratch_c) or not elts:
+                    continue
+                first_exe_str = _const_str(elts[0])
+                if not first_exe_str:
+                    continue
+                exe_base = Path(first_exe_str).name.lower()
+                if exe_base in {"bash", "sh", "zsh", "dash", "fish", "ksh", "env"} or _inline_script_lang(exe_base):
+                    continue
+                all_args_confined = True
+                for ei, elt in enumerate(elts[1:], 1):
+                    if _is_scratch_expr(elt):
+                        continue
+                    if not isinstance(elt, ast.Constant):
+                        all_args_confined = False
+                        break
+                    es = _const_str(elt)
+                    if es is None:
+                        all_args_confined = False
+                        break
+                    if ei == 1 and is_git_scratch_c and es == "-C":
+                        continue
+                    if es in {"-C", "--chdir", "--git-dir", "--work-tree"} or es.startswith(
+                        ("-C", "--chdir=", "--git-dir=", "--work-tree=")
+                    ):
+                        all_args_confined = False
+                        break
+                    if es != "/dev/null" and (
+                        es.startswith(("/", "~", "$"))
+                        or ".." in [p for p in re.split(r"[/\\]+", es) if p]
+                        or any(bad in es for bad in ("=/", "=~", "=$", ":/", ":~"))
+                    ):
+                        all_args_confined = False
+                        break
+                if not all_args_confined:
+                    continue
+                for elt in elts[1:]:
+                    es = _const_str(elt)
+                    if isinstance(elt, ast.Constant) and es is not None and _is_safe_rel_subpath(es):
+                        exempt_node_ids.add(id(elt))
+
+    # 3. Verified negated filename exclusions (`if p.name == '.env': continue` / `if p.name != '.env': ...`).
+    if not has_dunder_cmp_override:
+        has_set_diff = any(
+            isinstance(n, (ast.Sub, ast.BitXor))
+            or (
+                isinstance(n, ast.Attribute)
+                and n.attr in {"difference", "symmetric_difference", "difference_update", "symmetric_difference_update"}
+            )
+            for n in ast.walk(tree)
+        )
+
+        tail_loop_if_ids: set[int] = set()
+        for lnode in ast.walk(tree):
+            if isinstance(lnode, (ast.For, ast.AsyncFor)) and lnode.body:
+                last_st = lnode.body[-1]
+                if isinstance(last_st, ast.If) and not last_st.orelse:
+                    only_const_assigns = all(
+                        isinstance(bs, ast.Assign) and isinstance(bs.value, ast.Constant)
+                        for bs in last_st.body
+                    )
+                    if not only_const_assigns:
+                        tail_loop_if_ids.add(id(last_st))
+
+        def _expr_has_call(expr: Any) -> bool:
+            return any(isinstance(sub, ast.Call) for sub in ast.walk(expr))
+
+        def _const_str_nodes(expr: Any) -> list[Any]:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
+                return [expr]
+            if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+                nodes: list[Any] = []
+                for elt in expr.elts:
+                    if not (isinstance(elt, ast.Constant) and isinstance(elt.value, (str, bytes))):
+                        return []
+                    nodes.append(elt)
+                return nodes
+            return []
+
+        def _positive_match_consts(pred: Any) -> list[Any]:
+            if isinstance(pred, ast.Compare) and len(pred.ops) == 1 and len(pred.comparators) == 1:
+                if _expr_has_call(pred.left):
+                    return []
+                op = pred.ops[0]
+                comp = pred.comparators[0]
+                if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, (str, bytes)):
+                    return [comp]
+                if isinstance(op, ast.In):
+                    return _const_str_nodes(comp)
+            if isinstance(pred, ast.Call) and not pred.keywords:
+                fn = pred.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr in {"startswith", "endswith"}
+                    and len(pred.args) == 1
+                    and not _expr_has_call(fn.value)
+                ):
+                    return _const_str_nodes(pred.args[0])
+                is_fnmatch = (
+                    isinstance(fn, ast.Name) and fn.id in {"fnmatch", "fnmatchcase"}
+                ) or (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "fnmatch"
+                    and fn.attr in {"fnmatch", "fnmatchcase"}
+                )
+                if is_fnmatch and len(pred.args) == 2 and not _expr_has_call(pred.args[0]):
+                    return _const_str_nodes(pred.args[1])
+            return []
+
+        def _negative_match_consts(pred: Any) -> list[Any]:
+            if isinstance(pred, ast.Compare) and len(pred.ops) == 1 and len(pred.comparators) == 1:
+                if _expr_has_call(pred.left):
+                    return []
+                op = pred.ops[0]
+                comp = pred.comparators[0]
+                if isinstance(op, ast.NotEq) and isinstance(comp, ast.Constant) and isinstance(comp.value, (str, bytes)):
+                    return [comp]
+                if isinstance(op, ast.NotIn):
+                    return _const_str_nodes(comp)
+            if isinstance(pred, ast.UnaryOp) and isinstance(pred.op, ast.Not):
+                return _positive_match_consts(pred.operand)
+            return []
+
+        def _is_skip_only_body(stmts: list[Any]) -> bool:
+            if not stmts:
+                return False
+            st = stmts[-1]
+            is_terminal = (
+                isinstance(st, (ast.Continue, ast.Raise))
+                or (isinstance(st, ast.Return) and (st.value is None or isinstance(st.value, ast.Constant)))
+            )
+            if not is_terminal:
+                return False
+            if len(stmts) == 1:
+                return True
+            prefix_mod = ast.Module(body=stmts[:-1], type_ignores=[])
+            if not _python_ast_is_pure(prefix_mod):
+                return False
+            for pre in stmts[:-1]:
+                if isinstance(pre, (ast.Assign, ast.AnnAssign)):
+                    return False
+                for sub in ast.walk(pre):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in {"append", "add", "insert", "extend"}
+                        and any(isinstance(a, ast.Name) for a in sub.args)
+                    ):
+                        return False
+            return True
+
+        def _body_contains_skip(stmts: list[Any]) -> bool:
+            return any(isinstance(sub, (ast.Continue, ast.Break, ast.Return, ast.Raise)) for st in stmts for sub in ast.walk(st))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If) and not node.orelse:
+                if _is_skip_only_body(node.body):
+                    pos_c = _positive_match_consts(node.test)
+                    if pos_c:
+                        exempt_node_ids.update(id(c) for c in pos_c)
+                    elif isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.Or):
+                        for val in node.test.values:
+                            exempt_node_ids.update(id(c) for c in _positive_match_consts(val))
+                elif id(node) in tail_loop_if_ids and not _body_contains_skip(node.body):
+                    neg_c = _negative_match_consts(node.test)
+                    if neg_c:
+                        exempt_node_ids.update(id(c) for c in neg_c)
+                    elif isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And):
+                        for val in node.test.values:
+                            exempt_node_ids.update(id(c) for c in _negative_match_consts(val))
+            elif isinstance(node, ast.comprehension) and not has_set_diff:
+                for if_clause in node.ifs:
+                    neg_c = _negative_match_consts(if_clause)
+                    if neg_c:
+                        exempt_node_ids.update(id(c) for c in neg_c)
+                    elif isinstance(if_clause, ast.BoolOp) and isinstance(if_clause.op, ast.And):
+                        for val in if_clause.values:
+                            exempt_node_ids.update(id(c) for c in _negative_match_consts(val))
+
+    for node in ast.walk(tree):
+        if id(node) in exempt_node_ids:
+            continue
+        if isinstance(node, ast.Constant):
+            s_val = _const_str(node)
+            if s_val is not None:
+                hit = _match_inline_candidate_literal(s_val, cwd)
+                if hit:
+                    return hit
+        elif isinstance(node, (ast.BinOp, ast.Call, ast.Subscript)):
+            folded = _fold_str_expr(node)
+            if folded is not None:
+                hit = _match_inline_candidate_literal(folded, cwd)
+                if hit:
+                    return hit
+        elif isinstance(node, ast.JoinedStr):
+            folded = _fold_str_expr(node)
+            if folded is not None:
+                hit = _match_inline_candidate_literal(folded, cwd)
+                if hit:
+                    return hit
+            parts: list[str] = []
+            for part in node.values:
+                ps = _const_str(part)
+                parts.append(ps if ps is not None else "_x_")
+            hit = _match_inline_candidate_literal("".join(parts), cwd)
+            if hit:
+                return hit
+    return ""
+
+
+def _decode_script_string_escapes(raw: str) -> str:
+    """Decode hex, unicode, octal, and quote escapes inside an inline script string literal."""
+    if "\\" not in raw:
+        return raw
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"', "`": "`"}
+    while i < n:
+        if raw[i] != "\\" or i + 1 >= n:
+            out.append(raw[i])
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt == "\n":
+            i += 2
+            continue
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+            continue
+        if nxt == "x":
+            m = re.match(r"[0-9a-fA-F]{2}", raw[i + 2 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 16)))
+                i += 4
+                continue
+        if nxt == "u":
+            if i + 2 < n and raw[i + 2] == "{":
+                close_b = raw.find("}", i + 3)
+                if close_b != -1 and re.fullmatch(r"[0-9a-fA-F]{1,6}", raw[i + 3 : close_b]):
+                    cp = int(raw[i + 3 : close_b], 16)
+                    out.append(chr(cp) if cp <= 0x10FFFF else "\ufffd")
+                    i = close_b + 1
+                    continue
+            m = re.match(r"[0-9a-fA-F]{4}", raw[i + 2 : i + 6])
+            if m:
+                out.append(chr(int(m.group(0), 16)))
+                i += 6
+                continue
+        if nxt in "01234567":
+            m = re.match(r"[0-7]{1,3}", raw[i + 1 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 8) & 0xFF))
+                i += 1 + len(m.group(0))
+                continue
+        out.append(nxt)
+        i += 2
+    return "".join(out)
+
+
+def _extract_non_ast_literals_and_shell_cmds(
+    code: str, lang: str
+) -> tuple[list[tuple[str, int, int]], list[str]]:
+    """Lexically extract `(decoded_literal, start, end)` spans and embedded shell command strings."""
+    base_lits: list[tuple[str, int, int]] = []
+    shell_cmds: list[str] = []
+    pair_close = {"(": ")", "{": "}", "[": "]", "<": ">"}
+
+    def _scan_js_range(start: int, end: int) -> int:
+        i = start
+        prev_sig = ""
+        prev_word = ""
+        while i < end:
+            ch = code[i]
+            if ch in ("'", '"'):
+                q = ch
+                s_idx = i
+                i += 1
+                buf: list[str] = []
+                while i < end:
+                    if code[i] == "\\" and i + 1 < end:
+                        buf.append(code[i : i + 2])
+                        i += 2
+                        continue
+                    if code[i] == q:
+                        i += 1
+                        break
+                    buf.append(code[i])
+                    i += 1
+                base_lits.append((_decode_script_string_escapes("".join(buf)), s_idx, i))
+                prev_sig = q
+                prev_word = ""
+                continue
+            if ch == "`":
+                s_idx = i
+                i += 1
+                tpl_parts: list[str] = []
+                chunk: list[str] = []
+                chunk_start = i
+                while i < end:
+                    if code[i] == "\\" and i + 1 < end:
+                        chunk.append(code[i : i + 2])
+                        i += 2
+                        continue
+                    if code[i : i + 2] == "${":
+                        if chunk:
+                            dec_c = _decode_script_string_escapes("".join(chunk))
+                            tpl_parts.append(dec_c)
+                            base_lits.append((dec_c, chunk_start, i))
+                            chunk = []
+                        tpl_parts.append("_x_")
+                        i += 2
+                        expr_start = i
+                        b_depth = 1
+                        while i < end and b_depth > 0:
+                            if code[i] in ("'", '"', "`"):
+                                q2 = code[i]
+                                i += 1
+                                while i < end:
+                                    if code[i] == "\\" and i + 1 < end:
+                                        i += 2
+                                        continue
+                                    if code[i] == q2:
+                                        i += 1
+                                        break
+                                    i += 1
+                                continue
+                            if code[i] == "{":
+                                b_depth += 1
+                            elif code[i] == "}":
+                                b_depth -= 1
+                                if b_depth == 0:
+                                    break
+                            i += 1
+                        expr_end = i
+                        _scan_js_range(expr_start, expr_end)
+                        if i < end and code[i] == "}":
+                            i += 1
+                        chunk_start = i
+                        continue
+                    if code[i] == "`":
+                        i += 1
+                        break
+                    chunk.append(code[i])
+                    i += 1
+                if chunk:
+                    dec_c = _decode_script_string_escapes("".join(chunk))
+                    tpl_parts.append(dec_c)
+                    base_lits.append((dec_c, chunk_start, i))
+                if tpl_parts:
+                    base_lits.append(("".join(tpl_parts), s_idx, i))
+                prev_sig = "`"
+                prev_word = ""
+                continue
+            if ch == "/" and (
+                not prev_sig
+                or prev_sig in "(,=:[!&|?{};~+-*%^<>\n"
+                or prev_word in _JS_REGEX_PRECEDING_WORDS
+            ):
+                i += 1
+                in_cls = False
+                while i < end and code[i] != "\n":
+                    if code[i] == "\\" and i + 1 < end:
+                        i += 2
+                        continue
+                    rc = code[i]
+                    i += 1
+                    if rc == "[":
+                        in_cls = True
+                    elif rc == "]" and in_cls:
+                        in_cls = False
+                    elif rc == "/" and not in_cls:
+                        break
+                prev_sig = "/"
+                prev_word = ""
+                continue
+            if ch.isalpha() or ch in ("_", "$"):
+                w_start = i
+                while i < end and (code[i].isalnum() or code[i] in ("_", "$")):
+                    i += 1
+                prev_word = code[w_start:i]
+                prev_sig = prev_word[-1]
+                continue
+            if not ch.isspace():
+                prev_sig = ch
+                prev_word = ""
+            elif ch == "\n" and not prev_sig:
+                prev_sig = "\n"
+            i += 1
+        return i
+
+    if lang == "node":
+        _scan_js_range(0, len(code))
+    else:
+        i = 0
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            if lang == "perl":
+                qm = re.match(r"\bq(q|w|x)?\s*([^\w\s])", code[i:])
+                if qm and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] in ("_", "$", "@", "%"))):
+                    qkind = qm.group(1) or ""
+                    od = qm.group(2)
+                    cd = pair_close.get(od, od)
+                    s_idx = i
+                    i += qm.end()
+                    depth = 1
+                    buf_q: list[str] = []
+                    while i < n and depth > 0:
+                        if code[i] == "\\" and i + 1 < n:
+                            buf_q.append(code[i : i + 2])
+                            i += 2
+                            continue
+                        if od != cd and code[i] == od:
+                            depth += 1
+                        elif code[i] == cd:
+                            depth -= 1
+                            if depth == 0:
+                                i += 1
+                                break
+                        buf_q.append(code[i])
+                        i += 1
+                    raw_q = "".join(buf_q)
+                    dec_q = _decode_script_string_escapes(raw_q) if qkind in ("q", "x") else raw_q
+                    if qkind == "x":
+                        shell_cmds.append(dec_q)
+                    elif qkind == "w":
+                        for w in raw_q.split():
+                            base_lits.append((w, s_idx, i))
+                    else:
+                        base_lits.append((dec_q, s_idx, i))
+                    continue
+            if lang == "ruby" and ch == "%":
+                rm = re.match(r"%([qQwWx])?([^\w\s=])", code[i:])
+                if rm and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] in ("_", ")"))):
+                    rkind = rm.group(1) or "Q"
+                    od = rm.group(2)
+                    cd = pair_close.get(od, od)
+                    s_idx = i
+                    i += rm.end()
+                    depth = 1
+                    buf_r: list[str] = []
+                    while i < n and depth > 0:
+                        if code[i] == "\\" and i + 1 < n:
+                            buf_r.append(code[i : i + 2])
+                            i += 2
+                            continue
+                        if od != cd and code[i] == od:
+                            depth += 1
+                        elif code[i] == cd:
+                            depth -= 1
+                            if depth == 0:
+                                i += 1
+                                break
+                        buf_r.append(code[i])
+                        i += 1
+                    raw_r = "".join(buf_r)
+                    dec_r = _decode_script_string_escapes(raw_r) if rkind in ("Q", "W", "x") else raw_r
+                    if rkind == "x":
+                        shell_cmds.append(dec_r)
+                    elif rkind in ("w", "W"):
+                        for w in dec_r.split():
+                            base_lits.append((w, s_idx, i))
+                    else:
+                        base_lits.append((dec_r, s_idx, i))
+                    continue
+            if ch in ("'", '"', "`"):
+                q = ch
+                s_idx = i
+                i += 1
+                buf_s: list[str] = []
+                while i < n:
+                    if code[i] == "\\" and i + 1 < n:
+                        buf_s.append(code[i : i + 2])
+                        i += 2
+                        continue
+                    if code[i] == q:
+                        i += 1
+                        break
+                    buf_s.append(code[i])
+                    i += 1
+                raw_s = "".join(buf_s)
+                if q == "'" and lang in {"perl", "ruby", "php"}:
+                    dec_s = raw_s.replace("\\'", "'").replace("\\\\", "\\")
+                else:
+                    dec_s = _decode_script_string_escapes(raw_s)
+                if q == "`":
+                    shell_cmds.append(dec_s)
+                base_lits.append((dec_s, s_idx, i))
+                continue
+            i += 1
+
+    # Fold adjacent concatenated literals (`'a' + 'b'` in JS/Ruby, `'a' . 'b'` in Perl/PHP, `'a' .. 'b'` in Lua).
+    concat_ops = {"."} if lang in {"perl", "php"} else ({".."} if lang == "lua" else {"+"})
+    ordered = sorted(base_lits, key=lambda item: (item[1], item[2]))
+    folded_lits = list(base_lits)
+    ci = 0
+    while ci < len(ordered):
+        acc_s, c_start, c_end = ordered[ci]
+        cj = ci + 1
+        merged = False
+        while cj < len(ordered):
+            nxt_s, n_start, n_end = ordered[cj]
+            if n_start < c_end:
+                cj += 1
+                continue
+            between = code[c_end:n_start].strip()
+            if between in concat_ops:
+                acc_s += nxt_s
+                c_end = n_end
+                merged = True
+                cj += 1
+            else:
+                break
+        if merged:
+            folded_lits.append((acc_s, c_start, c_end))
+        ci = cj if merged else (ci + 1)
+
+    for sm in _INLINE_SHELL_EXEC_CALL_RE.finditer(code):
+        raw_cmd = next((g for g in sm.groups() if g), "")
+        if raw_cmd:
+            shell_cmds.append(_decode_script_string_escapes(raw_cmd))
+    for spm in _INLINE_SPAWN_SHELL_C_RE.finditer(code):
+        raw_cmd = next((g for g in spm.groups() if g), "")
+        if raw_cmd:
+            shell_cmds.append(_decode_script_string_escapes(raw_cmd))
+
+    return folded_lits, shell_cmds
+
+
+def _non_ast_script_has_sinks(code: str, lang: str) -> bool:
+    if lang == "node":
+        probe = _JS_SAFE_REQUIRE_RE.sub("0", code)
+        return bool(_JS_SINK_RE.search(probe))
+    if lang == "perl":
+        return bool(_PERL_SINK_RE.search(code))
+    if lang == "ruby":
+        return bool(_RUBY_SINK_RE.search(code))
+    if lang == "php":
+        return bool(_PHP_SINK_RE.search(code))
+    if lang == "lua":
+        return bool(_LUA_SINK_RE.search(code))
+    return bool(_GENERIC_SINK_RE.search(code))
+
+
+def _js_scratch_exempt_spans(code: str) -> list[tuple[int, int]]:
+    """Return character spans of safe relative path calls rooted in `const tmp = fs.mkdtempSync(...)`."""
+    if re.search(r"\b(?:symlink|symlinkSync|linkSync|ln)\b", code):
+        return []
+    scratch_consts: set[str] = set()
+    for m in _JS_SCRATCH_CONST_RE.finditer(code):
+        ident = m.group(1)
+        # Disqualify if reassigned or redeclared elsewhere.
+        assign_hits = re.findall(rf"\b{re.escape(ident)}\s*=(?!=)", code)
+        decl_hits = re.findall(rf"\b(?:let|var|function)\s+{re.escape(ident)}\b", code)
+        if len(assign_hits) == 1 and not decl_hits:
+            scratch_consts.add(ident)
+    if not scratch_consts:
+        return []
+
+    for _ in range(3):
+        for sc in list(scratch_consts):
+            pat = re.compile(
+                rf"""\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)?join\s*\(\s*{re.escape(sc)}\s*,\s*(['"])([^'"\n]+)\2\s*\)"""
+            )
+            for dm in pat.finditer(code):
+                ident2, rel = dm.group(1), dm.group(3)
+                if _is_safe_rel_subpath(rel) and len(re.findall(rf"\b{re.escape(ident2)}\s*=(?!=)", code)) == 1:
+                    scratch_consts.add(ident2)
+
+    spans: list[tuple[int, int]] = []
+    sc_alt = "|".join(re.escape(s) for s in scratch_consts)
+    join_re = re.compile(rf"""\bjoin\s*\(\s*(?:{sc_alt})\b([^()\n]*)\)""")
+    strict_tail_re = re.compile(r"""^\s*(?:,\s*(?:'[^'\n]*'|"[^"\n]*")\s*)+\s*$""")
+    for jm in join_re.finditer(code):
+        tail_args = jm.group(1)
+        if not strict_tail_re.match(tail_args):
+            continue
+        arg_lits = [
+            am.group(1) if am.group(1) is not None else (am.group(2) or "")
+            for am in re.finditer(r"""'([^'\n]*)'|"([^"\n]*)"|\S""", tail_args)
+            if am.group(1) is not None or am.group(2) is not None
+        ]
+        if arg_lits and all(_is_safe_rel_subpath(a) for a in arg_lits):
+            spans.append((jm.start(), jm.end()))
+    tpl_re = re.compile(rf"""`\$\{{(?:{sc_alt})\}}/([^`$\n]+)`""")
+    for tm in tpl_re.finditer(code):
+        if _is_safe_rel_subpath(tm.group(1)):
+            spans.append((tm.start(), tm.end()))
+    return spans
+
+
+def _scan_js_balanced_delim(code: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    n = len(code)
+    i = open_idx + 1
+    depth = 1
+    while i < n and depth > 0:
+        if code[i] in ("'", '"', "`"):
+            q = code[i]
+            i += 1
+            while i < n:
+                if code[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if code[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if code[i] == open_ch:
+            depth += 1
+        elif code[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_js_top_level_bool(expr: str, op_tok: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    i = 0
+    n = len(expr)
+    k = len(op_tok)
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            cur.append(ch)
+            i += 1
+            while i < n:
+                if expr[i] == "\\" and i + 1 < n:
+                    cur.append(expr[i : i + 2])
+                    i += 2
+                    continue
+                cur.append(expr[i])
+                if expr[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and expr[i : i + k] == op_tok:
+            parts.append("".join(cur).strip())
+            cur = []
+            i += k
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+_JS_POS_NAME_CLAUSE_RE = re.compile(
+    r"""^(?:[A-Za-z_$][A-Za-z0-9_$.]*|(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)?(?:basename|extname)\s*\(\s*[A-Za-z_$][A-Za-z0-9_$.]*\s*\))\s*(?:===?\s*(['"])[^'"\n]+\1|\.\s*(?:startsWith|endsWith)\s*\(\s*(['"])[^'"\n]+\2\s*\))$"""
+)
+_JS_NEG_NAME_CLAUSE_RE = re.compile(
+    r"""^(?:(?:[A-Za-z_$][A-Za-z0-9_$.]*|(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)?(?:basename|extname)\s*\(\s*[A-Za-z_$][A-Za-z0-9_$.]*\s*\))\s*!==?\s*(['"])[^'"\n]+\1|!\s*(?:[A-Za-z_$][A-Za-z0-9_$.]*|(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)?(?:basename|extname)\s*\(\s*[A-Za-z_$][A-Za-z0-9_$.]*\s*\))\s*\.\s*(?:startsWith|endsWith)\s*\(\s*(['"])[^'"\n]+\2\s*\))$"""
+)
+
+
+def _js_negated_predicate_exempt_spans(code: str) -> list[tuple[int, int]]:
+    """Return exempt condition spans for verified JS guard-skip `if` blocks and negated `.filter(...)` predicates."""
+    spans: list[tuple[int, int]] = []
+
+    for im in re.finditer(r"\bif\s*\(", code):
+        open_p = code.find("(", im.start())
+        close_p = _scan_js_balanced_delim(code, open_p, "(", ")")
+        if close_p == -1:
+            continue
+        cond_text = code[open_p + 1 : close_p]
+        clauses = _split_js_top_level_bool(cond_text, "||")
+        if not clauses or not all(_JS_POS_NAME_CLAUSE_RE.match(c) for c in clauses):
+            continue
+        after_cond = code[close_p + 1 :].lstrip()
+        if not after_cond.startswith("{"):
+            continue
+        open_b = code.find("{", close_p + 1)
+        close_b = _scan_js_balanced_delim(code, open_b, "{", "}")
+        if close_b == -1:
+            continue
+        if re.match(r"^\s*else\b", code[close_b + 1 :]):
+            continue
+        body_text = code[open_b + 1 : close_b]
+        body_probe = _JS_SAFE_REQUIRE_RE.sub("0", body_text)
+        if _JS_SINK_RE.search(body_probe):
+            continue
+        if re.search(r"\.\s*push\s*\(\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\)", body_text):
+            continue
+        if not re.search(
+            r"\b(?:continue|return(?:\s+(?:false|true|null|undefined|0|''|\"\"))?|throw\s+[^;{}]+)\s*;?\s*$",
+            body_text.strip(),
+        ):
+            continue
+        spans.append((open_p + 1, close_p))
+
+    for fm in re.finditer(r"\.\s*filter\s*\(\s*(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)|([A-Za-z_$][A-Za-z0-9_$]*))\s*=>", code):
+        open_f = code.find("(", fm.start())
+        close_f = _scan_js_balanced_delim(code, open_f, "(", ")")
+        if close_f == -1:
+            continue
+        arrow_end = fm.end()
+        body_expr = code[arrow_end:close_f].strip()
+        if not body_expr or body_expr.startswith("{"):
+            continue
+        clauses = _split_js_top_level_bool(body_expr, "&&")
+        if clauses and all(_JS_NEG_NAME_CLAUSE_RE.match(c) for c in clauses):
+            spans.append((arrow_end, close_f))
+
+    return spans
+
+
+def _check_non_ast_inline_secret_refs(code: str, cwd: str, lang: str, _depth: int = 0) -> str:
+    loader_hit = _check_unconditional_inline_env_loaders(code)
+    if loader_hit:
+        return loader_hit
+
+    lits, shell_cmds = _extract_non_ast_literals_and_shell_cmds(code, lang)
+    for sh_cmd in shell_cmds:
+        if sh_cmd:
+            sh_hit = _check_shell_secret_guard(sh_cmd, cwd, _depth=_depth + 1)
+            if sh_hit:
+                return sh_hit
+
+    if not _non_ast_script_has_sinks(code, lang):
+        return ""
+
+    home_combo_hit = _check_home_segment_combo([x[0] for x in lits], code)
+    if home_combo_hit:
+        return home_combo_hit
+
+    exempt_spans = [*_js_scratch_exempt_spans(code), *_js_negated_predicate_exempt_spans(code)] if lang == "node" else []
+    for raw_lit, start_i, end_i in lits:
+        if exempt_spans and any(es <= start_i and end_i <= ee for es, ee in exempt_spans):
+            continue
+        hit = _match_inline_candidate_literal(raw_lit, cwd)
+        if hit:
+            return hit
+    return ""
+
+
+def _check_inline_code_secret_refs(script: str, cwd: str, lang: str = "", _depth: int = 0) -> str:
+    if not script:
+        return ""
+    code = _strip_script_comments(script, lang)
+    uncond_hit = _check_unconditional_inline_paths(code)
+    if uncond_hit:
+        return uncond_hit
+    if lang == "python":
+        return _check_python_inline_secret_refs(script, code, cwd, _depth=_depth)
+    loader_hit = _check_unconditional_inline_env_loaders(code)
+    if loader_hit:
+        return loader_hit
+    return _check_non_ast_inline_secret_refs(code, cwd, lang, _depth=_depth)
+
+
+def _check_fallback_heredoc_secret_refs(
+    hd_body: str,
+    cwd: str,
+    _depth: int = 0,
+    _env_vars: dict[str, str] | None = None,
+    strict_shell: bool = False,
+) -> str:
+    if not hd_body:
+        return ""
+    inline_hit = _check_inline_code_secret_refs(hd_body, cwd, lang="", _depth=_depth + 1)
+    if inline_hit:
+        return inline_hit
+    if strict_shell:
+        sh_hit = _check_shell_secret_guard(hd_body, cwd, _depth=_depth + 1, _env_vars=_env_vars)
+        if sh_hit:
+            return sh_hit
+    stripped_code = _strip_script_comments(hd_body, "")
+    for raw_line in stripped_code.splitlines():
+        ls = raw_line.strip()
+        if ls in {"env", "printenv", "set", "export", "export -p", "declare -x"}:
+            return f"[Watchdog Secret Guard] Blocked `{ls}` environment dump."
+    if strict_shell or _GENERIC_SINK_RE.search(stripped_code):
+        for raw_tok in re.split(r"[\s;|&()<>]+", stripped_code):
+            cleaned = raw_tok.strip().strip("'\"`,;")
+            if not cleaned or cleaned.startswith("-"):
+                continue
+            hit = _is_protected_secret_path(cleaned, cwd)
+            if hit:
+                return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{hit}`)."
+    return ""
+
+
+_SCRIPT_EXTS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".fish", ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".pl", ".rb", ".php", ".lua"})
+_SEARCH_SKIP_FLAG_VERBS = frozenset(
+    {
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ripgrep",
+        "fd",
+        "fdfind",
+        "ag",
+        "ack",
+        "tar",
+        "rsync",
+        "zip",
+        "diff",
+        "tree",
+        "du",
+        "cloc",
+        "tokei",
+    }
+)
+
+
 def _check_shell_secret_guard(
     cmd: str,
     cwd: str,
     _depth: int = 0,
     _env_vars: dict[str, str] | None = None,
 ) -> str:
-    if not (cmd or "").strip() or _depth > 3:
+    if not (cmd or "").strip():
         return ""
+    if _depth > 12:
+        return "[Watchdog Secret Guard] Blocked excessively nested shell/script command."
     if PROC_ENVIRON_RE.search(cmd):
         return "[Watchdog Secret Guard] Blocked reading `/proc/*/environ`."
 
     cur_dir = cwd or ""
     env_vars: dict[str, str] = dict(_env_vars) if _env_vars else {}
-    for raw_seg, masked_seg in _split_raw_shell_segments_preserving_inline(cmd):
+    carried_heredocs: list[_HeredocAttachment] = []
+    all_segs = _split_shell_segments_with_heredocs(cmd)
+    for seg_i, seg in enumerate(all_segs):
+        for sub_cmd in seg.cmd_subs:
+            sub_hit = _check_shell_secret_guard(sub_cmd, cur_dir, _depth=_depth + 1, _env_vars=env_vars)
+            if sub_hit:
+                return sub_hit
+        for hd in seg.heredocs:
+            if not hd.quoted:
+                for hd_sub in _extract_unquoted_heredoc_cmd_subs(hd.body):
+                    sub_hit = _check_shell_secret_guard(hd_sub, cur_dir, _depth=_depth + 1, _env_vars=env_vars)
+                    if sub_hit:
+                        return sub_hit
+
+        effective_heredocs = [*carried_heredocs, *seg.heredocs]
+        carried_heredocs = effective_heredocs if seg.piped_to_next else []
+
+        raw_seg = seg.raw
+        masked_seg = seg.masked
         while raw_seg and masked_seg:
             if masked_seg.startswith("("):
                 raw_seg = raw_seg[1:].lstrip()
@@ -2459,8 +5226,7 @@ def _check_shell_secret_guard(
                 continue
             if (
                 masked_seg.endswith("}")
-                and len(masked_seg) > 1
-                and masked_seg[-2].isspace()
+                and (len(masked_seg) == 1 or masked_seg[-2].isspace())
                 and masked_seg.count("{") < masked_seg.count("}")
             ):
                 raw_seg = raw_seg[:-1].rstrip()
@@ -2468,11 +5234,20 @@ def _check_shell_secret_guard(
                 continue
             break
         if not raw_seg:
+            if effective_heredocs and not seg.piped_to_next:
+                for hd in effective_heredocs:
+                    hd_body = hd.body if hd.quoted else _expand_simple_env_vars(hd.body, env_vars)
+                    fb_hit = _check_fallback_heredoc_secret_refs(
+                        hd_body, cur_dir, _depth=_depth, _env_vars=env_vars, strict_shell=True
+                    )
+                    if fb_hit:
+                        return fb_hit
+                carried_heredocs = []
             continue
         try:
             raw_tokens = shlex.split(raw_seg)
         except ValueError:
-            raw_tokens = masked_seg.split()
+            raw_tokens = [t.strip("'\"") for t in raw_seg.split() if t.strip("'\"")]
         if not raw_tokens:
             continue
 
@@ -2496,16 +5271,181 @@ def _check_shell_secret_guard(
                 if idx < len(raw_tokens) and raw_tokens[idx] == "bypass":
                     idx += 1
                 continue
-            if base in {"sudo", "nohup", "time", "nice", "command", "stdbuf", "setsid"}:
+            if base in {"uv", "poetry", "pipenv"} and idx + 1 < len(raw_tokens) and raw_tokens[idx + 1] == "run":
+                idx += 2
+                uv_val_flags = {
+                    "--with",
+                    "--with-editable",
+                    "--with-requirements",
+                    "--python",
+                    "-p",
+                    "--directory",
+                    "--project",
+                    "--env-file",
+                    "--index",
+                    "--default-index",
+                    "-i",
+                    "--index-url",
+                    "--extra-index-url",
+                    "--find-links",
+                    "-f",
+                    "--package",
+                }
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    utok = raw_tokens[idx]
+                    if utok == "--":
+                        idx += 1
+                        break
+                    if utok in uv_val_flags and idx + 1 < len(raw_tokens):
+                        if utok in {"--env-file", "--directory", "--project"}:
+                            uhit = _is_protected_secret_path(_expand_simple_env_vars(raw_tokens[idx + 1], env_vars), cur_dir)
+                            if uhit:
+                                return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{uhit}`)."
+                        idx += 2
+                        continue
+                    if "=" in utok:
+                        uk, uv_v = utok.split("=", 1)
+                        if uk in {"--env-file", "--directory", "--project"}:
+                            uhit = _is_protected_secret_path(_expand_simple_env_vars(uv_v, env_vars), cur_dir)
+                            if uhit:
+                                return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{uhit}`)."
+                    idx += 1
+                continue
+            if base in {"npx", "bunx"}:
                 idx += 1
                 while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    ntok = raw_tokens[idx]
+                    if ntok == "--":
+                        idx += 1
+                        break
+                    if ntok in {"-p", "--package"} and idx + 1 < len(raw_tokens):
+                        idx += 2
+                        continue
+                    if ntok in {"-c", "--call"} and idx + 1 < len(raw_tokens):
+                        sub_hit = _check_shell_secret_guard(
+                            raw_tokens[idx + 1], cur_dir, _depth=_depth + 1, _env_vars=env_vars
+                        )
+                        if sub_hit:
+                            return sub_hit
+                        idx += 2
+                        continue
+                    idx += 1
+                continue
+            if base in {"pnpm", "yarn"}:
+                p_idx = idx + 1
+                peeled_pm = False
+                while p_idx < len(raw_tokens):
+                    ptok = raw_tokens[p_idx]
+                    if ptok in {"exec", "dlx"}:
+                        p_idx += 1
+                        if p_idx < len(raw_tokens) and raw_tokens[p_idx] == "--":
+                            p_idx += 1
+                        idx = p_idx
+                        peeled_pm = True
+                        break
+                    if ptok in {"--filter", "-F", "--dir", "-C", "workspace"} and p_idx + 1 < len(raw_tokens):
+                        if ptok in {"--dir", "-C"}:
+                            phit = _is_protected_secret_path(
+                                _expand_simple_env_vars(raw_tokens[p_idx + 1], env_vars), cur_dir
+                            )
+                            if phit:
+                                return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{phit}`)."
+                        p_idx += 2
+                        continue
+                    if ptok.startswith("-"):
+                        if "=" in ptok:
+                            pk, pv = ptok.split("=", 1)
+                            if pk in {"--dir", "-C"}:
+                                phit = _is_protected_secret_path(_expand_simple_env_vars(pv, env_vars), cur_dir)
+                                if phit:
+                                    return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{phit}`)."
+                        p_idx += 1
+                        continue
+                    break
+                if peeled_pm:
+                    continue
+            if base == "busybox" and idx + 1 < len(raw_tokens) and not raw_tokens[idx + 1].startswith("-"):
+                idx += 1
+                continue
+            if base == "sudo":
+                idx += 1
+                sudo_val_flags = {
+                    "-u",
+                    "--user",
+                    "-g",
+                    "--group",
+                    "-C",
+                    "-D",
+                    "--chdir",
+                    "-R",
+                    "--chroot",
+                    "-T",
+                    "-h",
+                    "--host",
+                    "-p",
+                    "--prompt",
+                    "-r",
+                    "--role",
+                    "-t",
+                    "--type",
+                }
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    stok = raw_tokens[idx]
+                    if stok == "--":
+                        idx += 1
+                        break
+                    if stok in sudo_val_flags and idx + 1 < len(raw_tokens):
+                        if stok in {"-D", "--chdir", "-R", "--chroot"}:
+                            shit = _is_protected_secret_path(
+                                _expand_simple_env_vars(raw_tokens[idx + 1], env_vars), cur_dir
+                            )
+                            if shit:
+                                return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{shit}`)."
+                        idx += 2
+                        continue
+                    idx += 1
+                continue
+            if base == "nice":
+                idx += 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    if raw_tokens[idx] == "--":
+                        idx += 1
+                        break
+                    if raw_tokens[idx] in {"-n", "--adjustment"} and idx + 1 < len(raw_tokens):
+                        idx += 2
+                        continue
+                    idx += 1
+                continue
+            if base == "stdbuf":
+                idx += 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    if raw_tokens[idx] == "--":
+                        idx += 1
+                        break
+                    if raw_tokens[idx] in {"-i", "-o", "-e", "--input", "--output", "--error"} and idx + 1 < len(raw_tokens):
+                        idx += 2
+                        continue
+                    idx += 1
+                continue
+            if base in {"nohup", "time", "command", "setsid", "exec", "builtin"}:
+                idx += 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    if raw_tokens[idx] == "--":
+                        idx += 1
+                        break
                     idx += 1
                 continue
             if base == "timeout":
                 idx += 1
                 while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    if raw_tokens[idx] == "--":
+                        idx += 1
+                        break
+                    if raw_tokens[idx] in {"-k", "--kill-after", "-s", "--signal"} and idx + 1 < len(raw_tokens):
+                        idx += 2
+                        continue
                     idx += 1
-                if idx < len(raw_tokens) and re.match(r"^\d+[smhd]?$", raw_tokens[idx]):
+                if idx < len(raw_tokens) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", raw_tokens[idx]):
                     idx += 1
                 continue
             break
@@ -2513,7 +5453,8 @@ def _check_shell_secret_guard(
         cmd_tokens = raw_tokens[idx:]
         if not cmd_tokens:
             continue
-        verb = Path(cmd_tokens[0]).name
+        cmd0_exp = _expand_simple_env_vars(cmd_tokens[0], env_vars)
+        verb = Path(cmd0_exp).name
         rest = cmd_tokens[1:]
 
         if verb == "cd":
@@ -2548,6 +5489,17 @@ def _check_shell_secret_guard(
             while sub_idx < len(rest):
                 rtok = rest[sub_idx]
                 if rtok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}:
+                    if rtok in {"-C", "--chdir"} and sub_idx + 1 < len(rest):
+                        cdir = _expand_simple_env_vars(rest[sub_idx + 1], env_vars)
+                        hit = _is_protected_secret_path(cdir, cur_dir)
+                        if hit:
+                            return f"[Watchdog Secret Guard] Blocked `env -C` into protected/secret path (`{hit}`)."
+                    elif rtok in {"-S", "--split-string"} and sub_idx + 1 < len(rest):
+                        sub_hit = _check_shell_secret_guard(
+                            rest[sub_idx + 1], cur_dir, _depth=_depth + 1, _env_vars=env_vars
+                        )
+                        if sub_hit:
+                            return sub_hit
                     sub_idx += 2
                     continue
                 if rtok.startswith("-"):
@@ -2570,6 +5522,34 @@ def _check_shell_secret_guard(
             verb = Path(cmd_tokens[0]).name
             rest = cmd_tokens[1:]
 
+        if verb in {"dotenv", "dotenvx"}:
+            env_files: list[str] = []
+            di = 0
+            while di < len(rest):
+                dtok = rest[di]
+                if dtok == "--":
+                    break
+                if dtok in {"-e", "-f", "--file", "--env-file"} and di + 1 < len(rest):
+                    env_files.append(rest[di + 1])
+                    di += 2
+                    continue
+                if dtok.startswith(("--file=", "--env-file=")):
+                    env_files.append(dtok.split("=", 1)[1])
+                di += 1
+            if not env_files or not all(ENV_TEMPLATE_FILE_RE.match(Path(ef).name) for ef in env_files):
+                return "[Watchdog Secret Guard] Blocked `dotenv` CLI `.env` loader."
+            if "--" in rest:
+                dd_pos = rest.index("--")
+                if dd_pos + 1 < len(rest):
+                    sub_hit = _check_shell_secret_guard(
+                        " ".join(shlex.quote(x) for x in rest[dd_pos + 1 :]),
+                        cur_dir,
+                        _depth=_depth + 1,
+                        _env_vars=env_vars,
+                    )
+                    if sub_hit:
+                        return sub_hit
+
         if verb == "printenv":
             return "[Watchdog Secret Guard] Blocked `printenv` environment dump."
         if verb == "set" and not rest:
@@ -2583,6 +5563,12 @@ def _check_shell_secret_guard(
             has_assign = any("=" in t and not t.startswith("-") for t in rest)
             if has_x and not has_assign:
                 return "[Watchdog Secret Guard] Blocked `declare -x` environment dump."
+
+        if verb == "eval" and rest:
+            sub_hit = _check_shell_secret_guard(" ".join(rest), cur_dir, _depth=_depth + 1, _env_vars=env_vars)
+            if sub_hit:
+                return sub_hit
+            continue
 
         # Allow `git restore --staged .env` / `git rm --cached .env` remediation suggested by Git Guard.
         if verb == "git":
@@ -2623,43 +5609,244 @@ def _check_shell_secret_guard(
         else:
             rest_to_scan = rest
 
-        if verb in {"bash", "sh", "zsh", "dash", "fish"}:
+        inline_skip_tokens: set[int] = set()
+        heredocs_consumed = False
+        script_lang = _inline_script_lang(verb)
+        if verb in {"bash", "sh", "zsh", "dash", "fish", "ksh"}:
             for si, st in enumerate(rest):
+                if si in inline_skip_tokens:
+                    continue
                 if st == "-c" or (st.startswith("-") and not st.startswith("--") and "c" in st[1:]):
                     if si + 1 < len(rest):
+                        inline_skip_tokens.add(si)
+                        inline_skip_tokens.add(si + 1)
                         sub_hit = _check_shell_secret_guard(rest[si + 1], cur_dir, _depth=_depth + 1, _env_vars=env_vars)
                         if sub_hit:
                             return sub_hit
-        elif verb.startswith(("python", "node", "perl", "ruby")):
+                        break
+            for hd in effective_heredocs:
+                hd_body = hd.body if hd.quoted else _expand_simple_env_vars(hd.body, env_vars)
+                sub_hit = _check_shell_secret_guard(hd_body, cur_dir, _depth=_depth + 1, _env_vars=env_vars)
+                if sub_hit:
+                    return sub_hit
+                carried_heredocs = []
+                heredocs_consumed = True
+        elif script_lang:
+            if script_lang == "python":
+                for si, st in enumerate(rest):
+                    if st == "-m" and si + 1 < len(rest):
+                        mod_target = rest[si + 1]
+                        if mod_target == "dotenv" or mod_target.startswith("dotenv."):
+                            return "[Watchdog Secret Guard] Blocked `python -m dotenv` `.env` loader."
+                        break
+                    if st.startswith("-m") and len(st) > 2 and not st.startswith("--"):
+                        mod_target = st[2:]
+                        if mod_target == "dotenv" or mod_target.startswith("dotenv."):
+                            return "[Watchdog Secret Guard] Blocked `python -m dotenv` `.env` loader."
+                        break
+            if script_lang == "node":
+                for si, st in enumerate(rest):
+                    mod_arg = ""
+                    if st in {"-r", "--require", "--import"} and si + 1 < len(rest):
+                        mod_arg = rest[si + 1]
+                    elif st.startswith(("--require=", "--import=")):
+                        mod_arg = st.split("=", 1)[1]
+                    elif st.startswith("-r") and len(st) > 2 and not st.startswith("--"):
+                        mod_arg = st[2:]
+                    if mod_arg == "dotenv" or mod_arg.startswith("dotenv/"):
+                        return "[Watchdog Secret Guard] Blocked Node `dotenv` preload flag."
+            if verb == "deno" and rest and rest[0] == "eval":
+                for si in range(1, len(rest)):
+                    if not rest[si].startswith("-"):
+                        inline_skip_tokens.add(si)
+                        inline_hit = _check_inline_code_secret_refs(
+                            _expand_simple_env_vars(rest[si], env_vars), cur_dir, lang="node", _depth=_depth
+                        )
+                        if inline_hit:
+                            return inline_hit
+                        break
             for si, st in enumerate(rest):
+                if si in inline_skip_tokens:
+                    continue
+                if st == "--":
+                    break
                 inline_code = ""
-                if verb.startswith("node") and st in {"--eval", "--print"} and si + 1 < len(rest):
-                    inline_code = rest[si + 1]
-                elif verb.startswith("node") and st.startswith(("--eval=", "--print=")):
-                    inline_code = st.split("=", 1)[1]
-                elif st in {"-c", "-e", "-E", "-p", "-pe", "-ne"} and si + 1 < len(rest):
-                    inline_code = rest[si + 1]
-                elif st.startswith(("-pe", "-ne")) and len(st) > 3:
-                    inline_code = st[3:]
-                elif st.startswith(("-c", "-e", "-E", "-p")) and len(st) > 2 and not st.startswith("--"):
-                    inline_code = st[2:]
-                elif st.startswith("-") and not st.startswith("--"):
-                    flags = st[1:]
-                    if verb.startswith("python") and "c" in flags:
-                        c_pos = flags.index("c")
-                        if c_pos + 1 < len(flags):
-                            inline_code = flags[c_pos + 1 :]
-                        elif si + 1 < len(rest):
-                            inline_code = rest[si + 1]
-                    elif verb.startswith(("perl", "ruby")) and flags.endswith(("e", "E")) and si + 1 < len(rest):
+                consumes_next = False
+                terminates_opts = False
+                if script_lang == "python":
+                    if st == "-c" and si + 1 < len(rest):
                         inline_code = rest[si + 1]
+                        consumes_next = True
+                        terminates_opts = True
+                    elif st.startswith("-c") and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
+                        terminates_opts = True
+                    elif st.startswith("-") and not st.startswith("--"):
+                        flags = st[1:]
+                        if "c" in flags and not any(opt in flags[: flags.index("c")] for opt in ("m", "W", "X")):
+                            c_pos = flags.index("c")
+                            terminates_opts = True
+                            if c_pos + 1 < len(flags):
+                                inline_code = flags[c_pos + 1 :]
+                            elif si + 1 < len(rest):
+                                inline_code = rest[si + 1]
+                                consumes_next = True
+                elif script_lang == "node":
+                    if st in {"--eval", "--print", "-e", "-p", "-pe", "-ep"} and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                    elif st.startswith(("--eval=", "--print=")):
+                        inline_code = st.split("=", 1)[1]
+                    elif st.startswith(("-pe", "-ep")) and len(st) > 3:
+                        inline_code = st[3:]
+                    elif st.startswith(("-e", "-p")) and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
+                elif script_lang == "perl":
+                    if st in {"-e", "-E", "-pe", "-ne"} and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                    elif st.startswith(("-pe", "-ne")) and len(st) > 3:
+                        inline_code = st[3:]
+                    elif st.startswith(("-e", "-E")) and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
+                    elif st.startswith("-") and not st.startswith("--"):
+                        flags = st[1:]
+                        if flags.endswith(("e", "E")) and si + 1 < len(rest):
+                            inline_code = rest[si + 1]
+                            consumes_next = True
+                elif script_lang == "ruby":
+                    if st in {"-e", "-pe", "-ne"} and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                    elif st.startswith(("-pe", "-ne")) and len(st) > 3:
+                        inline_code = st[3:]
+                    elif st.startswith("-e") and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
+                    elif st.startswith("-") and not st.startswith("--") and st[1:].endswith("e") and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                elif script_lang == "php":
+                    if st in {"-r", "--run"} and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                    elif st.startswith("-r") and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
+                elif script_lang == "lua":
+                    if st == "-e" and si + 1 < len(rest):
+                        inline_code = rest[si + 1]
+                        consumes_next = True
+                    elif st.startswith("-e") and len(st) > 2 and not st.startswith("--"):
+                        inline_code = st[2:]
                 if inline_code:
-                    inline_hit = _check_inline_code_secret_refs(_expand_simple_env_vars(inline_code, env_vars), cur_dir)
+                    inline_skip_tokens.add(si)
+                    if consumes_next:
+                        inline_skip_tokens.add(si + 1)
+                    inline_hit = _check_inline_code_secret_refs(
+                        _expand_simple_env_vars(inline_code, env_vars), cur_dir, lang=script_lang, _depth=_depth
+                    )
                     if inline_hit:
                         return inline_hit
+                    if terminates_opts:
+                        break
+            for hd in effective_heredocs:
+                hd_body = hd.body if hd.quoted else _expand_simple_env_vars(hd.body, env_vars)
+                inline_hit = _check_inline_code_secret_refs(hd_body, cur_dir, lang=script_lang, _depth=_depth)
+                if inline_hit:
+                    return inline_hit
+                carried_heredocs = []
+                heredocs_consumed = True
+        elif verb == "xargs" and effective_heredocs:
+            for hd in effective_heredocs:
+                hd_body = hd.body if hd.quoted else _expand_simple_env_vars(hd.body, env_vars)
+                for xtok in hd_body.split():
+                    cleaned_x = xtok.strip("'\"")
+                    hit = _is_protected_secret_path(cleaned_x, cur_dir)
+                    if hit:
+                        return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{hit}`)."
+            carried_heredocs = []
+            heredocs_consumed = True
 
-        tokens_to_scan = ([cmd_tokens[0]] if (cmd_tokens and ("<" in cmd_tokens[0] or ">" in cmd_tokens[0])) else []) + list(rest_to_scan)
-        for tok in tokens_to_scan:
+        if effective_heredocs and not heredocs_consumed and (not seg.piped_to_next or verb == "tee"):
+            later_raw = " ".join(s.raw for s in all_segs[seg_i + 1 :])
+            strict_hd = verb not in {"cat", "tee", "sqlite3", "psql", "mysql"}
+            if not strict_hd and verb in {"cat", "tee"}:
+                for rtok in rest:
+                    cand_out = rtok.lstrip(">").strip()
+                    if not cand_out or cand_out.startswith("-"):
+                        continue
+                    if Path(cand_out).suffix.lower() in _SCRIPT_EXTS or (later_raw and cand_out in later_raw):
+                        strict_hd = True
+                        break
+            for hd in effective_heredocs:
+                hd_body = hd.body if hd.quoted else _expand_simple_env_vars(hd.body, env_vars)
+                fb_hit = _check_fallback_heredoc_secret_refs(
+                    hd_body, cur_dir, _depth=_depth, _env_vars=env_vars, strict_shell=strict_hd
+                )
+                if fb_hit:
+                    return fb_hit
+            if not seg.piped_to_next:
+                carried_heredocs = []
+
+        if cmd_tokens and (
+            "<" in cmd_tokens[0]
+            or ">" in cmd_tokens[0]
+            or "/" in cmd_tokens[0]
+            or cmd_tokens[0].startswith(("~", "$", ".env"))
+        ):
+            for part in re.split(r"(?:[12]|&)?(?:>>?|<<?|<)", cmd_tokens[0]):
+                cleaned = _expand_simple_env_vars(part.strip(), env_vars)
+                if not cleaned or cleaned.startswith("-"):
+                    continue
+                hit = _is_protected_secret_path(cleaned, cur_dir)
+                if hit:
+                    return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{hit}`)."
+
+        allow_search_skips = verb in _SEARCH_SKIP_FLAG_VERBS
+        skip_flags = {"--exclude", "--exclude-dir", "--ignore"} if allow_search_skips else set()
+        if verb in {"fd", "fdfind"}:
+            skip_flags = skip_flags | {"-E"}
+        glob_flags = {"--glob", "-g", "--iglob"} if allow_search_skips else set()
+        find_name_flags = {"-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex"}
+        end_of_opts = False
+        ti = 0
+        while ti < len(rest_to_scan):
+            if rest_to_scan is rest and ti in inline_skip_tokens:
+                ti += 1
+                continue
+            tok = rest_to_scan[ti]
+            if tok == "--":
+                end_of_opts = True
+                ti += 1
+                continue
+            if not end_of_opts:
+                if tok in skip_flags:
+                    ti += 2
+                    continue
+                if skip_flags and tok.startswith(("--exclude=", "--exclude-dir=", "--ignore=")):
+                    ti += 1
+                    continue
+                if tok in glob_flags and ti + 1 < len(rest_to_scan):
+                    if rest_to_scan[ti + 1].lstrip("'\"").startswith("!"):
+                        ti += 2
+                        continue
+                if glob_flags and tok.startswith(("--glob=", "--iglob=")):
+                    gval = tok.split("=", 1)[1].lstrip("'\"")
+                    if gval.startswith("!"):
+                        ti += 1
+                        continue
+                if glob_flags and tok.startswith("-g") and len(tok) > 2:
+                    gval = tok[2:].lstrip("'\"")
+                    if gval.startswith("!"):
+                        ti += 1
+                        continue
+            if (
+                verb == "find"
+                and ti >= 2
+                and rest_to_scan[ti - 2] in {"-not", "!"}
+                and rest_to_scan[ti - 1] in find_name_flags
+            ):
+                ti += 1
+                continue
             for part in re.split(r"(?:[12]|&)?(?:>>?|<<?|<)", tok):
                 cleaned = part.strip()
                 if not cleaned:
@@ -2683,6 +5870,7 @@ def _check_shell_secret_guard(
                     hit = _is_protected_secret_path(cand_tok, cur_dir)
                     if hit:
                         return f"[Watchdog Secret Guard] Blocked access to protected/secret path (`{hit}`)."
+            ti += 1
     return ""
 
 
@@ -2712,7 +5900,7 @@ def check_secret_access_guard(tname: str, targs: dict[str, Any], cwd: str) -> st
             vals = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val else [])
             for item in vals:
                 raw_pat = str(item or "").strip()
-                if not raw_pat:
+                if not raw_pat or raw_pat.startswith("!"):
                     continue
                 for val in _expand_simple_brace_glob(raw_pat):
                     if not val:
@@ -2808,7 +5996,7 @@ def cmd_pre_tool_hook(_args: argparse.Namespace) -> int:
             print(json.dumps({"decision": "deny", "reason": secret_block}))
             return 0
 
-        if tname == "run_command":
+        if tname == "run_command" and not _is_rtk_enabled():
             git_block = check_git_safety_guard(str(targs.get("CommandLine") or ""), guard_cwd, state)
             if git_block:
                 proj_g = Path(guard_cwd).name if guard_cwd else ""

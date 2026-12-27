@@ -29,14 +29,15 @@
 | Component | Default | Installs |
 | :--- | :--- | :--- |
 | `rules` | On | `GEMINI.md`, `mcp_config.json`, `config.json`, `settings.json` |
-| `skills` | On | 13 core `.agents/skills/*` (per-skill link/copy; preserves user skills) |
+| `skills` | On | 23 core portable `config/skills/*` under `~/.agents/skills/` (per-skill link/copy into `agy`; preserves user skills) |
+| `pstack` | On | `pstack` plugin + `agy-pstack` + 5 `agy`-only `config/agy-skills/*` + `poteto-agent` / `comment-sicko` / `poteto` agents + `config.json` |
 | `ship` | On | `ship` skill + `~/.local/bin/git-wt-sync` |
 | `margin` | On | Headless `margin_intent` MCP + detached topic/outcome workers |
 | `diagnostics` | On | `diagnostics` plugin + `agy-diagnostics` |
 | `watchdog` | On | `watchdog` plugin + `agy-watch` |
 | `memory` | On | `memory` plugin + `agent-memory` + `agy-compound` |
 | `rtk` | On | `rtk` plugin + `config.toml`/`filters.toml` + external/latest `rtk` |
-| `stats` | Opt-in | `stats` plugin + `/stats` skill + `agy-stats` + `config.json` |
+| `stats` | Opt-in | `stats` plugin + `agy-stats` + `config.json` |
 | `playwright` | Opt-in | `playwright` plugin (disabled by default in `config.json`) |
 | `pi-setup` | Opt-in | Installs this repository's Pi package (`pi install <repo>` / `git:github.com/segfawlt/gravityzilla`) |
 
@@ -46,15 +47,17 @@
 
 | Target Path | Deployment | Notes |
 | :--- | :--- | :--- |
-| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-watch`, `agy-diagnostics`, `agent-memory`, `agy-compound`, `git-wt-sync`, optional `agy-stats`) |
+| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-pstack`, `agy-watch`, `agy-diagnostics`, `agent-memory`, `agy-compound`, `git-wt-sync`, optional `agy-stats`) |
 | `~/.local/share/gravityzilla/` | Copy (`--copy` mode) | `manifest.txt` |
 | `~/.agents/skills/<skill>` | Per-skill link or copy | Preserves user-local skills inside `~/.agents/skills/` |
 | `~/.gemini/config/GEMINI.md` | Symlink or copy | Global rules |
 | `~/.gemini/config/mcp_config.json` | Copied once (`0600`) | Default MCP servers (`drawio`, disabled by default) |
 | `~/.gemini/config/config.json` | Copied once | Local mutable plugin toggle state |
+| `~/.gemini/config/agents/<name>.md` | Symlink or copy | Custom `pstack` agents (`poteto-agent`, `comment-sicko`, `poteto`) |
 | `~/.gemini/config/plugins/<name>` | Per-plugin link or copy | Preserves Marketplace plugins |
-| `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills` | Symlink to `~/.agents/skills` | Antigravity skill discovery |
+| `~/.gemini/config/skills/<skill>`, `~/.gemini/antigravity-cli/skills/<skill>` | Real per-skill dir | Symlinks to portable `~/.agents/skills/*` plus 5 `agy`-only `config/agy-skills/*` |
 | `~/.gemini/antigravity-cli/settings.json` | Generated once | Templated with `$HOME` |
+| `~/.config/agy-pstack/config.json` | Copied once | Passive `/pstack` default and pinned aspect lenses |
 | `~/.config/agy-stats/config.json` | Copied once | `keys/` is never deployed |
 | `~/.config/rtk/{config.toml,filters.toml}` | Copied once | Preserves existing configs from other harnesses |
 | `~/.agents/{memories,compound,diagnostics,watchdog}/` | Local runtime dirs | Never removed by `--uninstall` |
@@ -102,7 +105,7 @@ Each candidate is verified with `<bin> hook antigravity --help`:
 
 | Tool | Used by | Purpose |
 | :--- | :--- | :--- |
-| `python3` (`>= 3.11`) | `agy-diagnostics`, `agy-watch`, `agy-stats`, `agent-memory`, `agy-compound` | Core hooks & TOML diagnostics (`tomllib` degrades on `< 3.11`) |
+| `python3` (`>= 3.11`) | `agy-pstack`, `agy-diagnostics`, `agy-watch`, `agy-stats`, `agent-memory`, `agy-compound` | Core hooks & TOML diagnostics (`tomllib` degrades on `< 3.11`) |
 | `node` (`>= 22.13`) | `margin`, UI skills | `margin_intent` MCP server & background topic/outcome workers |
 | `git`, `curl`, `agy` | Installer, `ship`, `agy-watch`, `agent-memory`, `agy-compound` | Git guards, RTK download, background workers |
 | `sqlite3` | `margin` (`agy-worker.mjs`) | Cleans ephemeral worker DB rows |
@@ -136,7 +139,7 @@ Useful agent flags: `--copy` (tracked copies via `~/.local/share/gravityzilla/ma
 ## Verification
 
 ```bash
-python3 -m py_compile ~/.local/bin/{agy-compound,agy-diagnostics,agy-watch,agent-memory} ~/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py
+python3 -m py_compile ~/.local/bin/{agy-pstack,agy-compound,agy-diagnostics,agy-watch,agent-memory} ~/.gemini/config/plugins/pstack/scripts/pstack-hook.py ~/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py
 node --test config/plugins/margin/tests/margin.test.mjs
 "$REPO/install.sh" --status --json
 ```

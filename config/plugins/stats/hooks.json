@@ -4,8 +4,8 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./bin/agy-stats --pre-invocation-hook",
-        "timeout": 10
+        "command": "python3 ./scripts/pre-invocation-fast.py",
+        "timeout": 20
       }
     ]
   }

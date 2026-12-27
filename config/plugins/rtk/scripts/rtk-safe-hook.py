@@ -31,11 +31,8 @@ SAFE_ENV_EXACT = {
     ".env.example",
     ".env.sample",
     ".env.template",
-    ".env.schema",
-    ".env.defaults",
-    ".env.dist",
 }
-SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".schema", ".dist", ".md", ".txt")
+SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 
 GIT_GLOBAL_VAL_FLAGS = {
     "-C",
@@ -97,7 +94,7 @@ def is_secret_env_path(rel_or_abs: str) -> bool:
     low = name.lower()
     if low in SAFE_ENV_EXACT or low.endswith(SAFE_ENV_SUFFIXES):
         return False
-    return low == ".env" or low.startswith(".env.")
+    return low in {".env", ".envrc"} or low.startswith((".env.", ".env-", ".env_"))
 
 
 def strip_and_collect_heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -666,7 +663,9 @@ def preview_force_push(git_cwd: Path, args: list[str]) -> tuple[str, bool]:
     return (f"\n  Remote {label} loses (as of last fetch):{format_preview_list(log_out, '0 commits lacking locally')}", is_main)
 
 
-def check_git_command(git_cwd: Path, sub: str, args: list[str]) -> tuple[str, str] | None:
+def check_git_command(
+    git_cwd: Path, sub: str, args: list[str], initial_cwd: Path | None = None
+) -> tuple[str, str] | None:
     # 1. Hard-block staging or committing real .env files
     if sub == "add":
         if not any(a in {"-n", "--dry-run"} for a in args):
@@ -740,13 +739,51 @@ def check_git_command(git_cwd: Path, sub: str, args: list[str]) -> tuple[str, st
                 i += 1
             if pos:
                 wt_target = (git_cwd / os.path.expanduser(pos[0])).resolve(strict=False)
+                candidate_roots: list[Path] = []
                 repo_root = resolve_primary_repo_root(git_cwd)
                 if repo_root is not None:
-                    allowed_dir = (repo_root / ".worktrees").resolve(strict=False)
-                    if wt_target == allowed_dir or allowed_dir not in wt_target.parents:
+                    candidate_roots.append(repo_root)
+                super_root_raw = (
+                    run_git_out(
+                        git_cwd,
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--show-superproject-working-tree",
+                    )
+                    or ""
+                ).strip()
+                if super_root_raw:
+                    super_path = Path(super_root_raw).resolve(strict=False)
+                    candidate_roots.append(super_path)
+                    super_primary = resolve_primary_repo_root(super_path)
+                    if super_primary is not None:
+                        candidate_roots.append(super_primary)
+                common_raw = (
+                    run_git_out(git_cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                    or ""
+                ).strip()
+                if common_raw:
+                    cpath = Path(common_raw).resolve(strict=False)
+                    if "/.git/modules/" in cpath.as_posix():
+                        for par in cpath.parents:
+                            if par.name == ".git":
+                                candidate_roots.append(par.parent)
+                                break
+                if initial_cwd is not None and initial_cwd != git_cwd:
+                    init_primary = resolve_primary_repo_root(initial_cwd)
+                    if init_primary is not None:
+                        candidate_roots.append(init_primary)
+                if candidate_roots:
+                    allowed = False
+                    for root in candidate_roots:
+                        allowed_dir = (root / ".worktrees").resolve(strict=False)
+                        if wt_target != allowed_dir and allowed_dir in wt_target.parents:
+                            allowed = True
+                            break
+                    if not allowed:
                         return (
                             "deny",
-                            f"Blocked `git worktree add {pos[0]}`: worktrees must live inside `{repo_root}/.worktrees/<slug>` so files stay inside Antigravity's workspace sandbox.",
+                            f"Blocked `git worktree add {pos[0]}`: worktrees must live inside `{candidate_roots[0]}/.worktrees/<slug>` so files stay inside Antigravity's workspace sandbox.",
                         )
             return None
 
@@ -1050,7 +1087,7 @@ def check_git_command(git_cwd: Path, sub: str, args: list[str]) -> tuple[str, st
     return None
 
 
-def check_non_git_segment(argv: list[str]) -> tuple[str, str] | None:
+def check_non_git_segment(argv: list[str], cwd: Path) -> tuple[str, str] | None:
     if not argv:
         return None
     prog = Path(argv[0]).name
@@ -1094,7 +1131,7 @@ def check_non_git_segment(argv: list[str]) -> tuple[str, str] | None:
     if prog in SHELL_INTERPRETERS:
         for idx, tok in enumerate(argv[1:], start=1):
             if tok == "-c" and idx + 1 < len(argv):
-                return evaluate_command(argv[idx + 1], Path.cwd())
+                return evaluate_command(argv[idx + 1], cwd)
 
     return None
 
@@ -1134,9 +1171,9 @@ def evaluate_command(cmd: str, initial_cwd: Path) -> tuple[str, str] | None:
             parsed = parse_git_invocation(argv, cwd)
             if parsed is not None:
                 git_cwd, sub, git_args = parsed
-                res = check_git_command(git_cwd, sub, git_args)
+                res = check_git_command(git_cwd, sub, git_args, initial_cwd=initial_cwd)
         else:
-            res = check_non_git_segment(argv)
+            res = check_non_git_segment(argv, cwd)
 
         if res is not None:
             if res[0] == "deny":
@@ -1169,11 +1206,42 @@ def evaluate_command(cmd: str, initial_cwd: Path) -> tuple[str, str] | None:
 
 
 def resolve_initial_cwd(payload: dict[str, Any]) -> Path:
-    wpaths = payload.get("workspacePaths")
-    if isinstance(wpaths, list) and wpaths:
-        cand = Path(str(wpaths[0])).expanduser()
+    home = Path.home().resolve(strict=False)
+    for key in ("cwd", "workspacePath"):
+        raw = str(payload.get(key) or "").strip()
+        if not raw:
+            continue
+        cand = Path(raw).expanduser()
         if cand.is_dir():
-            return cand.resolve(strict=False)
+            resolved = cand.resolve(strict=False)
+            if resolved != home:
+                return resolved
+
+    wpaths = payload.get("workspacePaths")
+    valid_dirs: list[Path] = []
+    if isinstance(wpaths, list):
+        for item in wpaths:
+            raw_w = str(item or "").strip()
+            if not raw_w:
+                continue
+            cand = Path(raw_w).expanduser()
+            if cand.is_dir():
+                valid_dirs.append(cand.resolve(strict=False))
+
+    for d in valid_dirs:
+        if d != home and (d / ".git").exists():
+            return d
+    for d in valid_dirs:
+        if d != home:
+            return d
+    for key in ("cwd", "workspacePath"):
+        raw = str(payload.get(key) or "").strip()
+        if raw:
+            cand = Path(raw).expanduser()
+            if cand.is_dir():
+                return cand.resolve(strict=False)
+    if valid_dirs:
+        return valid_dirs[0]
     return Path.cwd()
 
 
@@ -1197,6 +1265,9 @@ def find_rtk_binary() -> str:
     return ""
 
 
+PASSTHROUGH_VERBS = {"claude", "opencode", "ls", "find", "tree"}
+
+
 def _command_runs_excluded_cli(cmd: str) -> bool:
     stripped_cmd, _ = strip_and_collect_heredocs(cmd)
     for raw_tokens in split_shell_segments(stripped_cmd):
@@ -1204,6 +1275,108 @@ def _command_runs_excluded_cli(cmd: str) -> bool:
         if argv and Path(argv[0]).name in {"claude", "opencode"}:
             return True
     return False
+
+
+def _command_all_passthrough(cmd: str) -> bool:
+    stripped_cmd, _ = strip_and_collect_heredocs(cmd)
+    segments = split_shell_segments(stripped_cmd)
+    if not segments:
+        return False
+    saw_cmd = False
+    for raw_tokens in segments:
+        argv = unwrap_command_prefix(raw_tokens)
+        if not argv:
+            continue
+        saw_cmd = True
+        if Path(argv[0]).name not in PASSTHROUGH_VERBS:
+            return False
+    return saw_cmd
+
+
+def _strip_rtk_listing_rewrites(cmd: str) -> str:
+    """Strip `rtk ` prefix only on unquoted command-segment heads for `ls`, `find`, `tree`."""
+    lines = cmd.splitlines(keepends=True)
+    out: list[str] = []
+    heredoc_delim: str | None = None
+    heredoc_strip_tabs = False
+    for line in lines:
+        if heredoc_delim is not None:
+            out.append(line)
+            check = line.lstrip("\t") if heredoc_strip_tabs else line
+            if check.strip() == heredoc_delim:
+                heredoc_delim = None
+                heredoc_strip_tabs = False
+            continue
+        hd_matches = _find_unquoted_heredocs(line)
+        # Rewrite only unquoted segment-start `rtk (ls|find|tree)(?:\s|$)` tokens.
+        rebuilt: list[str] = []
+        i = 0
+        n = len(line)
+        in_sq = False
+        in_dq = False
+        at_seg_start = True
+        while i < n:
+            ch = line[i]
+            if in_sq:
+                rebuilt.append(ch)
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                if ch == "\\" and i + 1 < n:
+                    rebuilt.append(line[i : i + 2])
+                    i += 2
+                    continue
+                rebuilt.append(ch)
+                if ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                rebuilt.append(line[i : i + 2])
+                at_seg_start = False
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = True
+                at_seg_start = False
+                rebuilt.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                at_seg_start = False
+                rebuilt.append(ch)
+                i += 1
+                continue
+            if at_seg_start and ch in " \t":
+                rebuilt.append(ch)
+                i += 1
+                continue
+            if at_seg_start:
+                m = re.match(r"(?:[^\s;|&'\"]*/)?rtk\s+(?=(?:ls|find|tree)(?:[\s;|&)]|$))", line[i:])
+                if m:
+                    i += m.end()
+                    at_seg_start = False
+                    continue
+            if ch in ";|&":
+                rebuilt.append(ch)
+                at_seg_start = True
+                i += 1
+                continue
+            if ch == "\n":
+                rebuilt.append(ch)
+                at_seg_start = True
+                i += 1
+                continue
+            rebuilt.append(ch)
+            at_seg_start = False
+            i += 1
+        out.append("".join(rebuilt))
+        if hd_matches:
+            heredoc_strip_tabs, heredoc_delim = hd_matches[0]
+    return "".join(out)
 
 
 def _strip_rtk_bypass(cmd: str) -> str:
@@ -1246,7 +1419,7 @@ def main() -> int:
             }))
             return 0
 
-    if _command_runs_excluded_cli(cmd):
+    if _command_runs_excluded_cli(cmd) or _command_all_passthrough(cmd):
         print(json.dumps({"decision": "allow"}))
         return 0
 
@@ -1265,15 +1438,20 @@ def main() -> int:
         )
         out = proc.stdout.strip()
         if proc.returncode == 0 and out:
-            if not rtk_on_path:
-                try:
-                    parsed = json.loads(out)
-                    ow = parsed.get("overwrite")
-                    if isinstance(ow, dict) and isinstance(ow.get("CommandLine"), str):
-                        ow["CommandLine"] = _qualify_rtk_command(ow["CommandLine"], rtk_bin)
-                        out = json.dumps(parsed)
-                except Exception:
-                    pass
+            try:
+                parsed = json.loads(out)
+                ow = parsed.get("overwrite")
+                if isinstance(ow, dict) and isinstance(ow.get("CommandLine"), str):
+                    cleaned_cmd = _strip_rtk_listing_rewrites(ow["CommandLine"])
+                    if cleaned_cmd == cmd:
+                        print(json.dumps({"decision": "allow"}))
+                        return 0
+                    if not rtk_on_path:
+                        cleaned_cmd = _qualify_rtk_command(cleaned_cmd, rtk_bin)
+                    ow["CommandLine"] = cleaned_cmd
+                    out = json.dumps(parsed)
+            except Exception:
+                pass
             print(out)
             return 0
     except Exception:

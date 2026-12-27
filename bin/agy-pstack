@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""agy-pstack: Passive /pstack mode controller, <15ms PreInvocation router, and lens registry."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_SESSION_ENTRIES = 200
+USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+PSTACK_SLASH_RE = re.compile(r"^/(?:pstack(?::pstack)?|poteto-mode)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
+
+BUILTIN_DOMAIN_LENSES: dict[str, str] = {
+    "typescript-best-practices": "TypeScript strict types, boundary parsing, discriminated unions",
+    "taste-skill": "Frontend anti-slop art direction and real-browser visual QA",
+    "writing-standards": "Unslop + Diataxis/STE technical writing for docs, commits, and PRs",
+}
+
+PLAYBOOK_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("worktree-cleanup", ("worktree cleanup", "clean up worktree", "prune worktree", "reclaim disk")),
+    ("babysit", ("babysit", "watch pr", "drive pr green", "fix ci on pr", "review threads")),
+    ("shipping", ("land the stack", "ship stack", "merge stacked pr", "land stack")),
+    ("opening-a-pr", ("open a pr", "open the pr", "create a pr", "open pull request")),
+    ("session-pickup", ("pick up session", "resume where", "take over branch", "continue from handoff")),
+    ("pause-safely", ("pause safely", "going offline", "checkpoint and pause", "restart cursor", "restart agy")),
+    ("autopilot-full", ("full autopilot", "autopilot-full", "merged by morning")),
+    ("autopilot-stack", ("autopilot-stack", "stack of prs by morning", "verified prs by morning")),
+    ("autonomous-run", ("going to bed", "run until done", "while i sleep", "overnight")),
+    ("visual-parity", ("pixel-for-pixel", "visual parity", "pixel diff", "match reference screenshot")),
+    ("prototype", ("prototype", "prototyping", "proto", "mockup", "mock up", "try 2 variants", "throwaway demo", "ui demo", "ui draft")),
+    ("hillclimb", ("hillclimb", "optimize metric in a loop", "climb score")),
+    ("perf-issue", ("slow", "latency", "throughput", "memory leak", "cpu spike", "optimize", "optimizing", "benchmark", "perf", "performance")),
+    ("trace-forensics", ("trace file", "flamegraph", "jsonl log", "analyze trace", "forensics on log")),
+    ("runtime-forensics", ("stuck process", "hanging daemon", "high cpu live", "inspect live process")),
+    ("authoring-a-skill", ("write a skill", "create a skill", "author a skill", "update skill")),
+    ("eval", ("blinded eval", "ablation eval", "benchmark skill", "compare prompts")),
+    ("audit-and-fix", ("audit", "auditing", "sweep for bugs", "find and fix bugs", "security review")),
+    ("refactoring", ("refactor", "refactoring", "extract module", "simplify", "deduplicate", "clean up architecture", "rename across")),
+    ("multi-phase-plan", ("multi-phase plan", "migration plan", "phased rollout", "roadmap")),
+    ("bug-fix", ("bug", "bugs", "fix", "fixing", "broken", "crash", "crashes", "crashing", "error", "errors", "failing test", "regression", "flaky", "doesn't work", "doesnt work", "not working")),
+    ("investigation", ("how does", "why does", "why was", "trace how", "investigate", "explain architecture", "root cause of")),
+    ("feature", ("add", "adding", "implement", "implementing", "build", "building", "create", "creating", "wire", "wiring", "support", "supporting", "introduce", "introducing")),
+)
+
+
+def _compile_hint_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
+    alts: list[str] = []
+    for kw in keywords:
+        cleaned = kw.strip().lower()
+        if not cleaned:
+            continue
+        alts.append(r"\s+".join(re.escape(tok) for tok in cleaned.split()))
+    return re.compile(rf"(?<![a-z0-9_])(?:{'|'.join(alts)})(?![a-z0-9_])", re.IGNORECASE)
+
+
+_PLAYBOOK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (pb_name, _compile_hint_pattern(keywords)) for pb_name, keywords in PLAYBOOK_HINTS
+)
+
+CONTINUATION_WORDS = frozenset(
+    {
+        "a",
+        "b",
+        "c",
+        "ok",
+        "okay",
+        "yes",
+        "y",
+        "no",
+        "n",
+        "go",
+        "do it",
+        "continue",
+        "proceed",
+        "ship it",
+        "looks good",
+        "lgtm",
+        "thanks",
+        "thank you",
+        "1a",
+        "1b",
+        "2a",
+        "2b",
+        "3a",
+        "3b",
+        "3c",
+    }
+)
+
+CASUAL_QA_PREFIXES = (
+    "what is ",
+    "what's ",
+    "where is ",
+    "where's ",
+    "who ",
+    "when ",
+    "which ",
+    "can you tell me ",
+    "status of ",
+)
+
+MUTATION_VERBS_RE = re.compile(
+    r"\b(?:fix|add|implement|build|create|refactor|update|change|remove|delete|migrate|optimize|debug|repro|wire|upgrade|ship|merge|write|edit|audit|interrogate|prototype|proto)\b",
+    re.IGNORECASE,
+)
+
+
+def config_dir() -> Path:
+    override = os.environ.get("AGY_PSTACK_HOME")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agy-pstack"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "pinned_lenses": [],
+        "sessions": {},
+    }
+
+
+def load_config() -> dict[str, Any]:
+    fp = config_path()
+    if not fp.is_file():
+        return default_config()
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:
+        return default_config()
+    if not isinstance(raw, dict):
+        return default_config()
+    cfg = default_config()
+    if isinstance(raw.get("enabled"), bool):
+        cfg["enabled"] = raw["enabled"]
+    if isinstance(raw.get("pinned_lenses"), list):
+        cfg["pinned_lenses"] = [
+            str(x).strip() for x in raw["pinned_lenses"] if str(x).strip()
+        ]
+    if isinstance(raw.get("sessions"), dict):
+        cfg["sessions"] = {
+            str(k): v for k, v in raw["sessions"].items() if isinstance(v, dict)
+        }
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    sessions = cfg.get("sessions")
+    if isinstance(sessions, dict) and len(sessions) > MAX_SESSION_ENTRIES:
+        ordered = sorted(
+            sessions.items(),
+            key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+            reverse=True,
+        )
+        cfg["sessions"] = dict(ordered[:MAX_SESSION_ENTRIES])
+
+    cdir = config_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    fp = config_path()
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".json", dir=str(cdir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, fp)
+    finally:
+        if os.path.exists(tmp_name):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+
+def effective_enabled(cfg: dict[str, Any], cid: str | None = None) -> tuple[bool, str]:
+    if cid:
+        sess = (cfg.get("sessions") or {}).get(cid)
+        if isinstance(sess, dict) and isinstance(sess.get("enabled"), bool):
+            return bool(sess["enabled"]), "session"
+    return bool(cfg.get("enabled", True)), "global"
+
+
+def effective_pinned_lenses(cfg: dict[str, Any], cid: str | None = None) -> list[str]:
+    merged: list[str] = []
+    for item in cfg.get("pinned_lenses") or []:
+        s = str(item).strip()
+        if s and s not in merged:
+            merged.append(s)
+    if cid:
+        sess = (cfg.get("sessions") or {}).get(cid)
+        if isinstance(sess, dict) and isinstance(sess.get("lenses"), list):
+            for item in sess["lenses"]:
+                s = str(item).strip()
+                if s and s not in merged:
+                    merged.append(s)
+    return merged
+
+
+def _parse_frontmatter(skill_md: Path) -> dict[str, str]:
+    try:
+        head = skill_md.read_text(encoding="utf-8", errors="ignore")[:4096]
+    except OSError:
+        return {}
+    m = FRONTMATTER_RE.match(head)
+    if not m:
+        return {}
+    out: dict[str, str] = {}
+    lines = m.group(1).splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if ":" not in line or line.startswith((" ", "\t")):
+            idx += 1
+            continue
+        key, val = line.split(":", 1)
+        k = key.strip()
+        v = val.strip().strip("\"'")
+        if v in (">-", ">", "|", "|-"):
+            chunks: list[str] = []
+            idx += 1
+            while idx < len(lines) and (lines[idx].startswith((" ", "\t")) or not lines[idx].strip()):
+                if lines[idx].strip():
+                    chunks.append(lines[idx].strip())
+                idx += 1
+            out[k] = " ".join(chunks)
+            continue
+        out[k] = v
+        idx += 1
+    return out
+
+
+def resolve_pstack_skill_dir() -> Path:
+    skills_override = os.environ.get("AGY_PSTACK_SKILLS_DIR")
+    if skills_override:
+        return Path(skills_override).expanduser() / "pstack"
+    candidates = (
+        Path.home() / ".gemini" / "antigravity-cli" / "skills" / "pstack",
+        Path.home() / ".gemini" / "config" / "skills" / "pstack",
+        Path.home() / ".agents" / "skills" / "pstack",
+    )
+    for cand in candidates:
+        if (cand / "SKILL.md").is_file() or cand.is_dir():
+            return cand
+    return candidates[0]
+
+
+def discover_lenses(cwd: str | Path | None = None) -> dict[str, list[dict[str, str]]]:
+    """Discover review/audit and stack/domain lens skills across workspace and user skill roots."""
+    roots: list[Path] = []
+    if cwd:
+        ws = Path(cwd)
+        for candidate in (ws, *list(ws.parents)[:3]):
+            sdir = candidate / ".agents" / "skills"
+            if sdir.is_dir() and sdir not in roots:
+                roots.append(sdir)
+            if (candidate / ".git").exists():
+                break
+
+    skills_override = os.environ.get("AGY_PSTACK_SKILLS_DIR")
+    if skills_override:
+        sdir = Path(skills_override).expanduser()
+        if sdir.is_dir() and sdir not in roots:
+            roots.append(sdir)
+    else:
+        for sdir in (
+            Path.home() / ".agents" / "skills",
+            Path.home() / ".gemini" / "antigravity-cli" / "skills",
+            Path.home() / ".gemini" / "config" / "skills",
+        ):
+            if sdir.is_dir() and sdir not in roots:
+                roots.append(sdir)
+
+    seen: set[str] = set()
+    review_lenses: list[dict[str, str]] = []
+    domain_lenses: list[dict[str, str]] = []
+
+    for root in roots:
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if name in seen:
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            fm = _parse_frontmatter(skill_md)
+            lens_kind = fm.get("lens", "").strip().lower()
+            desc = fm.get("description", "").strip()
+
+            if not lens_kind:
+                if "[lens:review]" in desc.lower():
+                    lens_kind = "review"
+                elif "[lens:domain]" in desc.lower():
+                    lens_kind = "domain"
+                elif "[lens:both]" in desc.lower():
+                    lens_kind = "both"
+                elif name.startswith("lens-") or name.endswith("-lens"):
+                    low_desc = f"{name} {desc}".lower()
+                    if any(w in low_desc for w in ("audit", "review", "security", "concurren", "race", "perf", "auth", "adversar")):
+                        lens_kind = "review"
+                    else:
+                        lens_kind = "domain"
+                elif name in BUILTIN_DOMAIN_LENSES:
+                    lens_kind = "domain"
+                    if not desc:
+                        desc = BUILTIN_DOMAIN_LENSES[name]
+
+            if not lens_kind:
+                continue
+
+            seen.add(name)
+            info = {
+                "name": name,
+                "kind": lens_kind,
+                "path": str(skill_md),
+                "summary": (desc[:110] + "...") if len(desc) > 113 else desc,
+            }
+            if lens_kind in ("review", "audit", "both"):
+                review_lenses.append(info)
+            if lens_kind in ("domain", "stack", "both"):
+                domain_lenses.append(info)
+
+    return {"review": review_lenses, "domain": domain_lenses}
+
+
+def extract_user_text(raw_input: str) -> tuple[str, bool]:
+    """Return (cleaned_user_text, had_user_request_tag)."""
+    raw = str(raw_input or "")
+    if raw.startswith('"') and raw.endswith('"'):
+        with contextlib.suppress(Exception):
+            raw = str(json.loads(raw))
+    m = USER_REQ_RE.search(raw)
+    if m:
+        return m.group(1).strip(), True
+    return raw.strip(), False
+
+
+def is_subagent_invocation(payload: dict[str, Any], raw_input: str, had_user_tag: bool) -> bool:
+    if payload.get("parentConversationId") or payload.get("isSubagent"):
+        return True
+    stripped = raw_input.lstrip()
+    if stripped.startswith("[AGY_INTERNAL_WORKER]"):
+        return True
+    if not had_user_tag and "[Message] timestamp=" in raw_input and "sender=" in raw_input:
+        return True
+
+    cid = str(payload.get("conversationId") or "").strip()
+    tpath = str(payload.get("transcriptPath") or "").strip()
+    if not cid or not tpath:
+        return False
+
+    tp = Path(tpath)
+    for parent in tp.parents:
+        sum_db = parent / "conversation_summaries.db"
+        if not sum_db.is_file():
+            continue
+        with contextlib.suppress(Exception):
+            with contextlib.closing(
+                sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=0.25)
+            ) as conn:
+                row = conn.execute(
+                    "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            if row and (int(row[1] or 0) > 0 or bool(str(row[0] or "").strip())):
+                return True
+        break
+    return False
+
+
+def match_playbook_hint(text: str) -> str:
+    low = text.lower().strip()
+    if low.startswith("new task"):
+        low = low[len("new task") :].lstrip(" :,-")
+    for pb_name, pattern in _PLAYBOOK_PATTERNS:
+        if pattern.search(low):
+            return pb_name
+    return "feature"
+
+
+def should_fast_path_bypass(user_txt: str) -> bool:
+    """Skip playbook routing ceremony on short continuations and pure casual Q&A."""
+    clean = " ".join(user_txt.strip().split())
+    if not clean:
+        return True
+    low = clean.lower().rstrip(".!")
+    if low.startswith("new task"):
+        return False
+    if low in CONTINUATION_WORDS:
+        return True
+    words = low.split()
+    if len(words) <= 3 and not MUTATION_VERBS_RE.search(low):
+        return True
+    if clean.endswith("?") and len(words) <= 18 and not MUTATION_VERBS_RE.search(low):
+        if any(w in low for w in ("how does", "how do", "why does", "why was", "why is", "architecture", "trace")):
+            return False
+        return True
+    if low.startswith(CASUAL_QA_PREFIXES) and len(words) <= 16 and not MUTATION_VERBS_RE.search(low):
+        return True
+    return False
+
+
+def parse_pstack_control(arg_str: str) -> tuple[str, list[str]] | None:
+    """Return (control_action, args) when `/pstack ...` is a mode/lens control command, or None if it's a task."""
+    trimmed = arg_str.strip()
+    if not trimmed:
+        return ("status", [])
+    if "\n" in trimmed:
+        return None
+    tokens = trimmed.split()
+    head = tokens[0].lower()
+    tail = tokens[1:]
+    if head in ("status", "on", "off", "help"):
+        if not tail:
+            return (head, [])
+        return None
+    if head == "session":
+        if len(tail) == 1 and tail[0].lower() in ("on", "off", "clear", "status"):
+            return ("session", [tail[0].lower()])
+        return ("help", ["Invalid `/pstack session` syntax. Expected: `/pstack session <on|off|clear>`."])
+    if head in ("lens", "lenses"):
+        if not tail or tail[0].lower() == "list":
+            return ("lens_list", [])
+        sub = tail[0].lower()
+        if sub == "clear" and len(tail) == 1:
+            return ("lens_clear", [])
+        if sub in ("add", "pin") and len(tail) == 2:
+            return ("lens_add", [tail[1]])
+        if sub in ("remove", "rm", "unpin") and len(tail) == 2:
+            return ("lens_remove", [tail[1]])
+        return ("help", ["Invalid `/pstack lens` syntax. Expected: `/pstack lens [list|add <name>|remove <name>|clear]`."])
+    return None
+
+
+def render_status_markdown(cfg: dict[str, Any], cid: str | None, cwd: str | None, notice: str | None = None) -> str:
+    enabled, scope = effective_enabled(cfg, cid)
+    global_on = bool(cfg.get("enabled", True))
+    pinned = effective_pinned_lenses(cfg, cid)
+    lenses = discover_lenses(cwd)
+    rev_names = [x["name"] for x in lenses["review"]]
+    dom_names = [x["name"] for x in lenses["domain"]]
+
+    state_str = "**ON**" if enabled else "**OFF**"
+    scope_note = (
+        f"session override (global default: {'ON' if global_on else 'OFF'})"
+        if scope == "session"
+        else "global default (auto-bypasses casual Q&A and trivial 1-file tweaks)"
+    )
+
+    lines: list[str] = []
+    if notice:
+        lines.append(notice)
+        lines.append("")
+    lines.append(f"**pstack passive mode:** {state_str} — {scope_note}")
+    lines.append(
+        f"- **Pinned lenses:** {', '.join(f'`{x}`' for x in pinned) if pinned else 'none (auto-attach by file/risk)'}"
+    )
+    lines.append(
+        f"- **Review/audit lenses discovered ({len(rev_names)}):** {', '.join(f'`{x}`' for x in rev_names) if rev_names else 'none yet (`lens-<name>` or `lens: review`)'}"
+    )
+    lines.append(
+        f"- **Stack/domain lenses discovered ({len(dom_names)}):** {', '.join(f'`{x}`' for x in dom_names) if dom_names else 'none'}"
+    )
+    lines.append(
+        "- **Controls:** `/pstack [on|off|status]` · `/pstack session <on|off|clear>` · `/pstack lens [list|add <name>|remove <name>|clear]` · `/pstack <task>` (one-shot)"
+    )
+    return "\n".join(lines)
+
+
+def execute_control_action(
+    action: str,
+    args: list[str],
+    cid: str | None,
+    cwd: str | None,
+) -> str:
+    cfg = load_config()
+    notice: str | None = None
+
+    if action == "on":
+        cfg["enabled"] = True
+        if cid and cid in cfg["sessions"]:
+            cfg["sessions"][cid].pop("enabled", None)
+        save_config(cfg)
+        notice = "Passive `pstack` mode enabled globally."
+    elif action == "off":
+        cfg["enabled"] = False
+        if cid and cid in cfg["sessions"]:
+            cfg["sessions"][cid].pop("enabled", None)
+        save_config(cfg)
+        notice = "Passive `pstack` mode disabled globally (use `/pstack <task>` for one-shot runs or `/pstack on` to re-enable)."
+    elif action == "session":
+        sub = args[0]
+        if not cid:
+            notice = "No active conversation ID supplied; use `/pstack on` or `/pstack off` for global state."
+        elif sub == "clear":
+            cfg["sessions"].pop(cid, None)
+            save_config(cfg)
+            notice = "Cleared session override; inheriting global `pstack` setting."
+        elif sub in ("on", "off"):
+            sess = dict(cfg["sessions"].get(cid) or {})
+            sess["enabled"] = sub == "on"
+            sess["updated_at"] = time.time()
+            cfg["sessions"][cid] = sess
+            save_config(cfg)
+            notice = f"Passive `pstack` mode set to **{sub.upper()}** for this session."
+    elif action == "lens_add":
+        target = args[0].strip()
+        if cid:
+            sess = dict(cfg["sessions"].get(cid) or {})
+            cur = [str(x) for x in (sess.get("lenses") or []) if str(x)]
+            if target not in cur:
+                cur.append(target)
+            sess["lenses"] = cur
+            sess["updated_at"] = time.time()
+            cfg["sessions"][cid] = sess
+            notice = f"Pinned lens `{target}` for this session."
+        else:
+            cur = [str(x) for x in (cfg.get("pinned_lenses") or []) if str(x)]
+            if target not in cur:
+                cur.append(target)
+            cfg["pinned_lenses"] = cur
+            notice = f"Pinned lens `{target}` globally."
+        save_config(cfg)
+    elif action == "lens_remove":
+        target = args[0].strip()
+        cfg["pinned_lenses"] = [x for x in (cfg.get("pinned_lenses") or []) if x != target]
+        if cid and cid in cfg["sessions"]:
+            sess = dict(cfg["sessions"][cid])
+            sess["lenses"] = [x for x in (sess.get("lenses") or []) if x != target]
+            sess["updated_at"] = time.time()
+            cfg["sessions"][cid] = sess
+        save_config(cfg)
+        notice = f"Unpinned lens `{target}`."
+    elif action == "lens_clear":
+        if cid and cid in cfg["sessions"]:
+            sess = dict(cfg["sessions"][cid])
+            sess.pop("lenses", None)
+            sess["updated_at"] = time.time()
+            cfg["sessions"][cid] = sess
+            notice = "Cleared session pinned lenses."
+        else:
+            cfg["pinned_lenses"] = []
+            notice = "Cleared globally pinned lenses."
+        save_config(cfg)
+    elif action == "help":
+        prefix = f"{args[0]}\n\n" if args else ""
+        return (
+            f"{prefix}**pstack Mode & Router Commands (0 LLM tokens)**\n"
+            "- `/pstack` or `/pstack status` — show passive mode state and discovered aspect lenses\n"
+            "- `/pstack on` / `/pstack off` — toggle global passive `pstack` routing\n"
+            "- `/pstack session <on|off|clear>` — override passive `pstack` mode for the current chat\n"
+            "- `/pstack lens [list|add <name>|remove <name>|clear]` — manage pinned review/domain lenses\n"
+            "- `/pstack <task>` — run one-shot `pstack` playbook routing even when passive mode is off"
+        )
+
+    return render_status_markdown(cfg, cid, cwd, notice=notice)
+
+
+def _already_injected_this_turn(payload: dict[str, Any], user_txt: str) -> bool:
+    art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+    cid = str(payload.get("conversationId") or "").strip()
+    if not art_dir or not cid:
+        return False
+    step_num = int(payload.get("initialNumSteps") or 0)
+    state_file = Path(art_dir) / "scratch" / ".pstack_hook_state.json"
+    digest = hashlib.sha1(user_txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    sig = f"{cid}:{step_num}:{digest}"
+    with contextlib.suppress(Exception):
+        if state_file.is_file():
+            prev = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(prev, dict) and prev.get("last_sig") == sig:
+                return True
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"last_sig": sig}), encoding="utf-8")
+    return False
+
+
+def build_routing_hint(
+    user_txt: str,
+    *,
+    one_shot: bool,
+    cfg: dict[str, Any],
+    cid: str | None,
+    cwd: str | None,
+) -> str:
+    is_new_task = user_txt.lower().lstrip().startswith("new task")
+    pb_hint = match_playbook_hint(user_txt)
+    pinned = effective_pinned_lenses(cfg, cid)
+    lenses = discover_lenses(cwd)
+    rev_lenses = [x["name"] for x in lenses["review"]]
+    dom_lenses = [x["name"] for x in lenses["domain"]]
+
+    pstack_dir = resolve_pstack_skill_dir()
+    pstack_skill_path = pstack_dir / "SKILL.md"
+    pb_path = pstack_dir / "playbooks" / f"{pb_hint}.md"
+
+    parts = [
+        f"<pstack-router mode=\"{'one-shot' if one_shot else 'passive'}\"{' reset=\"new-task\"' if is_new_task else ''}>",
+        f"- Route non-trivial work via `{pstack_skill_path}` (candidate playbook: `{pb_hint}` -> `{pb_path}`). Skip playbook ceremony if this turns out to be a trivial 1-file edit or quick factual answer.",
+        "- Populate `update_steps` from the matched playbook; prototype empirical forks instead of asking theoretical questions; pause only on real contract/cost forks or irreversible actions.",
+    ]
+    if pinned:
+        parts.append(f"- Pinned lenses (load `SKILL.md` now): {', '.join(f'`{x}`' for x in pinned)}.")
+    if rev_lenses or dom_lenses:
+        avail: list[str] = []
+        if dom_lenses:
+            avail.append(f"domain={','.join(dom_lenses)}")
+        if rev_lenses:
+            avail.append(f"review={','.join(rev_lenses)}")
+        parts.append(f"- Auto-attach matching lenses ({'; '.join(avail)}) when touched stack or review risk matches.")
+    parts.append(
+        "- Keep `GEMINI.md` `caveman lite` layout + collapsed `Tech proof` (`Measured`/`Observed`/`Inferred` tags, runnable pass/fail output, `Dropped: N` on reviews, and a 1-line `Playbook + Rulings:` receipt)."
+    )
+    parts.append("</pstack-router>")
+    return "\n".join(parts)
+
+
+def run_pre_invocation_hook(raw_stdin: str) -> dict[str, Any]:
+    if os.environ.get("AGY_HOOK_INTERNAL") == "1":
+        return {}
+    try:
+        payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    invocation_num = int(payload.get("invocationNum") or 0)
+    if invocation_num > 0:
+        return {}
+
+    raw_in = str(payload.get("lastUserInput") or "")
+    user_txt, had_user_tag = extract_user_text(raw_in)
+    if not user_txt:
+        return {}
+
+    if is_subagent_invocation(payload, raw_in, had_user_tag):
+        return {}
+
+    cid = str(payload.get("conversationId") or "").strip() or None
+    cwd = str(payload.get("cwd") or "").strip() or None
+
+    m_pstack = PSTACK_SLASH_RE.match(user_txt)
+    if m_pstack:
+        cmd_used = user_txt.split(None, 1)[0].lower()
+        arg_part = (m_pstack.group(1) or "").strip()
+        if cmd_used.startswith("/pstack"):
+            ctrl = parse_pstack_control(arg_part)
+            if ctrl is not None:
+                action, c_args = ctrl
+                md = execute_control_action(action, c_args, cid=cid, cwd=cwd)
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {
+                                    "user_markdown": md,
+                                },
+                            }
+                        }
+                    ],
+                    "terminationBehavior": "terminate",
+                }
+        task_text = arg_part or user_txt
+        if _already_injected_this_turn(payload, user_txt):
+            return {}
+        cfg = load_config()
+        hint = build_routing_hint(task_text, one_shot=True, cfg=cfg, cid=cid, cwd=cwd)
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": hint,
+                    }
+                }
+            ]
+        }
+
+    # Skip other explicit slash commands (/stats, /ship, /pr, /swarm, /boost, /interrogate, etc.)
+    if user_txt.startswith("/"):
+        return {}
+
+    cfg = load_config()
+    enabled, _ = effective_enabled(cfg, cid)
+    if not enabled:
+        return {}
+
+    if should_fast_path_bypass(user_txt):
+        return {}
+
+    if _already_injected_this_turn(payload, user_txt):
+        return {}
+
+    hint = build_routing_hint(user_txt, one_shot=False, cfg=cfg, cid=cid, cwd=cwd)
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": hint,
+                }
+            }
+        ]
+    }
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Manage passive pstack mode, lenses, and PreInvocation routing.")
+    sub = p.add_subparsers(dest="cmd")
+
+    st = sub.add_parser("status", help="Show passive pstack mode status and discovered lenses")
+    st.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    st.add_argument("--cid", default=None, help="Optional conversationId")
+    st.add_argument("--cwd", default=None, help="Optional workspace path for lens discovery")
+
+    sub.add_parser("on", help="Enable passive pstack mode globally")
+    sub.add_parser("off", help="Disable passive pstack mode globally")
+
+    sess = sub.add_parser("session", help="Set per-session override")
+    sess.add_argument("state", choices=["on", "off", "clear"])
+    sess.add_argument("--cid", required=True, help="Target conversationId")
+    sess.add_argument("--cwd", default=None)
+
+    lens = sub.add_parser("lens", help="List or pin/unpin aspect lenses")
+    lens.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "clear"])
+    lens.add_argument("name", nargs="?", default=None)
+    lens.add_argument("--cid", default=None)
+    lens.add_argument("--cwd", default=None)
+
+    sub.add_parser("pre-invocation-hook", help="Run Antigravity PreInvocation JSON hook over stdin")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+    cmd = args.cmd or "status"
+
+    if cmd == "pre-invocation-hook":
+        out = run_pre_invocation_hook(sys.stdin.read())
+        sys.stdout.write(json.dumps(out) + "\n")
+        return 0
+
+    if cmd == "status":
+        cfg = load_config()
+        cid = getattr(args, "cid", None)
+        cwd = getattr(args, "cwd", None) or os.getcwd()
+        if getattr(args, "json", False):
+            en, scope = effective_enabled(cfg, cid)
+            payload = {
+                "enabled": en,
+                "scope": scope,
+                "global_enabled": bool(cfg.get("enabled", True)),
+                "pinned_lenses": effective_pinned_lenses(cfg, cid),
+                "discovered_lenses": discover_lenses(cwd),
+            }
+            print(json.dumps(payload, indent=2))
+            return 0
+        print(render_status_markdown(cfg, cid=cid, cwd=cwd))
+        return 0
+
+    if cmd in ("on", "off"):
+        print(execute_control_action(cmd, [], cid=None, cwd=os.getcwd()))
+        return 0
+
+    if cmd == "session":
+        print(execute_control_action("session", [args.state], cid=args.cid, cwd=args.cwd or os.getcwd()))
+        return 0
+
+    if cmd == "lens":
+        act = args.action
+        if act == "list":
+            print(execute_control_action("status", [], cid=args.cid, cwd=args.cwd or os.getcwd()))
+            return 0
+        if act in ("add", "remove") and not args.name:
+            parser.error(f"`agy-pstack lens {act}` requires a lens skill name.")
+        mapped = {"add": "lens_add", "remove": "lens_remove", "clear": "lens_clear"}[act]
+        c_args = [args.name] if args.name else []
+        print(execute_control_action(mapped, c_args, cid=args.cid, cwd=args.cwd or os.getcwd()))
+        return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

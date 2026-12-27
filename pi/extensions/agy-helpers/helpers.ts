@@ -9,6 +9,7 @@ export const POST_COMPACT_GROWTH_DELTA = 50_000;
 export const LOCKED_AGY_MODE = "auto";
 
 export const AGY_ALIASES: Record<string, string> = {
+	pstack: "Toggle passive pstack mode or route a task (/pstack [on|off|status|lens|<task>])",
 	swarm: "Run an Antigravity swarm (/swarm [task])",
 	boost: "Invoke Antigravity Boost multi-agent orchestrator (/boost [task])",
 	teamwork: "Invoke an Antigravity teamwork session (/teamwork [task])",

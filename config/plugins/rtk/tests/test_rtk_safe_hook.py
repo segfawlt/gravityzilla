@@ -144,6 +144,86 @@ class RtkSafeHookBranchGuardTests(unittest.TestCase):
         self._git(sub_dir, "branch", "-M", "main")
         self.assertEqual(self._run_hook("git checkout -b feat/sub", sub_dir).get("decision"), "allow")
 
+        # Subshell `bash -c` must preserve `cd` cwd so relative worktree escapes are denied.
+        sub_escape = self._run_hook(
+            f'cd "{self.repo}" && bash -c "git worktree add ../outside main"',
+            self.tmp,
+        )
+        self.assertEqual(sub_escape.get("decision"), "deny")
+
+        # Submodule `git worktree add` inside superproject `.worktrees/` must be allowed.
+        sub_wt = self.repo / ".worktrees" / "sub-wt"
+        self.assertEqual(
+            self._run_hook(f'git worktree add "{sub_wt}" main', sub_dir).get("decision"),
+            "allow",
+        )
+
+    def test_listing_commands_passthrough_without_rewrite(self) -> None:
+        for cmd in ("ls -la", "find . -maxdepth 2"):
+            with self.subTest(cmd=cmd):
+                res = self._run_hook(cmd, self.repo)
+                self.assertEqual(res.get("decision"), "allow")
+                self.assertNotIn("overwrite", res)
+
+        # Quoted `; rtk ls` inside commit message must not be modified (run on linked worktree to avoid main-commit prompt).
+        quoted_cmd = 'git commit -m "fix; rtk ls"'
+        res_q = self._run_hook(quoted_cmd, self.wt)
+        self.assertEqual(res_q.get("decision"), "allow")
+        if "overwrite" in res_q:
+            self.assertIn("fix; rtk ls", str(res_q["overwrite"]["CommandLine"]))
+
+    def test_cwd_payload_home_workspace_and_env_secret_variants(self) -> None:
+        def run_raw_payload(payload: dict[str, object]) -> dict[str, object]:
+            proc = subprocess.run(
+                ["python3", str(HOOK_SCRIPT)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=self.env,
+                cwd=str(self.tmp),
+                check=True,
+                timeout=10,
+            )
+            return json.loads(proc.stdout or "{}")
+
+        # Stage `.env.txt` / `.envrc` / `.env-prod` in linked worktree and verify both `cwd`-only and `$HOME`-prefixed `workspacePaths` block commit.
+        for secret_name in (".env", ".env.txt", ".env.schema", ".envrc", ".env-prod"):
+            secret_file = self.wt / secret_name
+            secret_file.write_text("SECRET=1\n", encoding="utf-8")
+            self._git(self.wt, "add", "-f", secret_name)
+            try:
+                res_cwd_only = run_raw_payload(
+                    {
+                        "cwd": str(self.wt),
+                        "toolCall": {"args": {"CommandLine": 'git commit -m "leak"'}},
+                    }
+                )
+                self.assertEqual(res_cwd_only.get("decision"), "deny", f"Expected deny for {secret_name} via cwd")
+
+                res_home_ws = run_raw_payload(
+                    {
+                        "cwd": str(self.wt),
+                        "workspacePaths": [str(Path.home())],
+                        "toolCall": {"args": {"CommandLine": 'git commit -m "leak"'}},
+                    }
+                )
+                self.assertEqual(res_home_ws.get("decision"), "deny", f"Expected deny for {secret_name} with $HOME workspacePaths")
+
+                res_multi_ws = run_raw_payload(
+                    {
+                        "workspacePaths": [str(Path.home()), str(self.wt)],
+                        "toolCall": {"args": {"CommandLine": 'git commit -m "leak"'}},
+                    }
+                )
+                self.assertEqual(res_multi_ws.get("decision"), "deny", f"Expected deny for {secret_name} with [$HOME, repo] workspacePaths")
+            finally:
+                self._git(self.wt, "rm", "--cached", "-f", secret_name)
+                secret_file.unlink(missing_ok=True)
+
+        # Safe template files remain allowed on `git add` and `git commit`.
+        for tmpl_name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
+            self.assertEqual(self._run_hook(f"git add {tmpl_name}", self.wt).get("decision"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main()
