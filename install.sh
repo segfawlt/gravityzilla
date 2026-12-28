@@ -2,7 +2,7 @@
 # ==============================================================================
 # gravityzilla: Headless Antigravity CLI/ACP Setup & Selectable Installer
 # Dual-mode (interactive TTY checklist + non-interactive CLI flags) with live
-# host detection, per-skill linking, external/latest RTK, and optional Pi setup.
+# host detection, per-skill linking, external/latest RTK, and Rust binaries.
 # Never modifies shell rc files (~/.bashrc, ~/.zshrc, fish).
 # ==============================================================================
 
@@ -67,7 +67,6 @@ ALL_COMPONENTS=(
   rtk
   playwright
   agy-tui
-  pi-setup
 )
 
 declare -A COMP_DESC=(
@@ -83,7 +82,6 @@ declare -A COMP_DESC=(
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
   [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
   [agy-tui]="Pure-Rust Layer 2 daemon, custom TUI, & peer CLI/MCP (agy-hub, agy-tui, agy-remote, agy-ctl + systemd socket)"
-  [pi-setup]="Optional Pi TUI & agy acp package (installs this repo into Pi via pi install)"
 )
 
 declare -A COMP_SELECTED=()
@@ -99,7 +97,7 @@ usage() {
 Usage: ./install.sh [OPTIONS]
 
 Modes:
-  (Default on TTY)   Interactive checklist to toggle components & optional Pi setup
+  (Default on TTY)   Interactive checklist to toggle components
   -y, --yes          Non-interactive install of core CLI/ACP components
   -i, --interactive  Force interactive TTY checklist (errors if not a TTY)
   --list             Show component inventory, host detection, and install state
@@ -121,7 +119,7 @@ Selection & Flags (agent / automation friendly):
 
 Components:
   Core:   rules, skills, pstack, ship, margin, diagnostics, watchdog, memory, rtk, agy-tui
-  Opt-in: stats, playwright, pi-setup
+  Opt-in: stats, playwright
 EOF
   exit 0
 }
@@ -217,26 +215,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ------------------------------------------------------------------------------
-# Host Detection (RTK, Pi, Runtimes, Tools)
+# Host Detection (RTK, Runtimes, Tools)
 # ------------------------------------------------------------------------------
-
-pi_setup_configured() {
-  local settings="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/settings.json"
-  [[ -f "$settings" ]] || return 1
-  python3 - "$settings" <<'PY' 2>/dev/null
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(1)
-pkgs = data.get("packages") or []
-for item in pkgs:
-    src = item.get("source") if isinstance(item, dict) else item
-    if isinstance(src, str) and ("gravityzilla" in src or "pi-antigravity-setup" in src):
-        sys.exit(0)
-sys.exit(1)
-PY
-}
 
 detect_rtk() {
   RTK_STATE="MISSING"
@@ -515,21 +495,6 @@ probe_all_components() {
   else
     COMP_INSTALLED[agy-tui]="not installed"
   fi
-
-  # 12. pi-setup (optional)
-  local pi_ver="not found" tmux_ver="no tmux"
-  if command -v pi >/dev/null 2>&1; then
-    pi_ver="$(pi --version 2>/dev/null | head -n1 || echo "installed")"
-  fi
-  if command -v tmux >/dev/null 2>&1; then
-    tmux_ver="$(tmux -V 2>/dev/null | head -n1 || echo "installed")"
-  fi
-  COMP_DETECTED[pi-setup]="pi: $pi_ver, $tmux_ver"
-  if pi_setup_configured; then
-    COMP_INSTALLED[pi-setup]="installed"
-  else
-    COMP_INSTALLED[pi-setup]="not installed"
-  fi
 }
 
 resolve_selection() {
@@ -550,7 +515,7 @@ resolve_selection() {
   else
     for c in "${ALL_COMPONENTS[@]}"; do
       case "$c" in
-        stats|playwright|pi-setup) COMP_SELECTED[$c]=false ;;
+        stats|playwright) COMP_SELECTED[$c]=false ;;
         *) COMP_SELECTED[$c]=true ;;
       esac
     done
@@ -1091,16 +1056,6 @@ run_status_human() {
     check_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service" "~/.config/systemd/user/agy-hub.service" || true
   fi
 
-  if should_check_comp pi-setup; then
-    echo "-- [pi-setup] (detected: ${COMP_DETECTED[pi-setup]}):"
-    if pi_setup_configured; then
-      printf '  %b[OK]%b      ~/.pi/agent/settings.json (gravityzilla Pi package)\n' "$C_GREEN" "$C_RST"
-    else
-      printf '  %b[MISSING]%b ~/.pi/agent/settings.json (gravityzilla Pi package not configured)\n' "$C_RED" "$C_RST"
-      DRIFT_COUNT=$((DRIFT_COUNT + 1))
-    fi
-  fi
-
   echo ""
   if [[ "$DRIFT_COUNT" -eq 0 ]]; then
     printf '%bStatus: CLEAN (0 drift/missing items)%b\n' "$C_BGREEN" "$C_RST"
@@ -1279,10 +1234,6 @@ run_uninstall() {
     remove_target_if_managed "$HOME/.gemini/config/plugins/agy-ctl"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.socket"
     remove_target_if_managed "$HOME/.config/systemd/user/agy-hub.service"
-  fi
-
-  if [[ "${rm_comp[pi-setup]}" == true ]] && pi_setup_configured; then
-    echo "  [INFO]    pi-setup is managed by Pi; run 'pi remove $REPO_REAL' (or 'pi remove git:github.com/segfawlt/gravityzilla') if desired."
   fi
 
   if [[ -z "$ONLY_RAW" && -L "$HOME/.gemini/config/plugins" ]]; then
@@ -1582,26 +1533,6 @@ deploy_agy_tui() {
     fi
   else
     printf '  %b[NOTICE]%b  systemctl --user is not active; skipped agy-hub.socket activation.\n' "$C_YELLOW" "$C_RST"
-  fi
-}
-
-deploy_pi_setup() {
-  if pi_setup_configured; then
-    printf '  %b[KEEP]%b    gravityzilla Pi package already configured in ~/.pi/agent/settings.json\n' "$C_CYAN" "$C_RST"
-  elif command -v pi >/dev/null 2>&1; then
-    printf '  %b[PI]%b      Running: pi install %s\n' "$C_CYAN" "$C_RST" "$REPO_REAL"
-    if pi install "$REPO_REAL"; then
-      printf '  %b[PASS]%b    Installed gravityzilla Pi package via pi\n' "$C_GREEN" "$C_RST"
-    else
-      printf '  %b[WARN]%b    pi install failed; run manually: pi install %s\n' "$C_YELLOW" "$C_RST" "$REPO_REAL"
-    fi
-  else
-    printf '  %b[NOTICE]%b  pi CLI not found. Install @earendil-works/pi-coding-agent first, then run:\n' "$C_YELLOW" "$C_RST"
-    printf '            pi install %s  # or: pi install git:github.com/segfawlt/gravityzilla\n' "$REPO_REAL"
-  fi
-
-  if command -v tmux >/dev/null 2>&1; then
-    printf '  %b[TIP]%b     tmux detected: add '\''set -g extended-keys on'\'' and '\''set -g extended-keys-format csi-u'\'' to ~/.tmux.conf for Alt+* shortcuts.\n' "$C_DIM" "$C_RST"
   fi
 }
 
@@ -1970,11 +1901,6 @@ if [[ "${COMP_SELECTED[agy-tui]}" == true ]]; then
   deploy_agy_tui
 fi
 
-if [[ "${COMP_SELECTED[pi-setup]}" == true ]]; then
-  printf '%b-- [pi-setup]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[pi-setup]}" "$C_RST"
-  deploy_pi_setup
-fi
-
 # 4. Syntax verification of deployed artifacts
 printf '%b==> Verifying deployed scripts...%b\n' "$C_CYAN" "$C_RST"
 for py_bin in agy-pstack agy-compound agy-diagnostics agy-stats agy-watch agent-memory; do
@@ -2004,9 +1930,6 @@ esac
 
 echo ""
 printf '%b==> gravityzilla setup completed (Mode: %s)%b\n' "$C_BGREEN" "$MODE" "$C_RST"
-if [[ "${COMP_SELECTED[pi-setup]}" != true ]]; then
-  printf '    %bOptional Pi TUI + agy acp package:%b pi install %s\n' "$C_DIM" "$C_RST" "$REPO_REAL"
-fi
 if [[ "$SKIP_COUNT" -gt 0 ]]; then
   printf '    %bPreserved %d existing target(s); re-run with --force to back up and replace.%b\n' "$C_YELLOW" "$SKIP_COUNT" "$C_RST"
 fi

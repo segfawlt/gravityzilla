@@ -1,6 +1,6 @@
 # Installation & Reference
 
-`install.sh` (Linux) deploys selectable headless `gravityzilla` components non-destructively, with live host detection, per-skill linking, **zero** shell rc edits (`~/.bashrc`, `~/.zshrc`, `fish` untouched), and an optional step to install this repository's Pi package (`pi/`) into Pi.
+`install.sh` (Linux) deploys selectable headless `gravityzilla` components non-destructively, with live host detection, per-skill linking, **zero** shell rc edits (`~/.bashrc`, `~/.zshrc`, `fish` untouched), and pure-Rust `agy-hub`/`agy-tui`/`agy-remote`/`agy-ctl` binaries.
 
 ---
 
@@ -40,7 +40,6 @@
 | `stats` | Opt-in | `stats` plugin + `agy-stats` + `config.json` |
 | `playwright` | Opt-in | `playwright` plugin (disabled by default in `config.json`) |
 | `agy-tui` | On | Builds and links `agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`, `agy-ctl` plugin, and `systemd` user socket units |
-| `pi-setup` | Opt-in | Installs this repository's Pi package (`pi install <repo>` / `git:github.com/segfawlt/gravityzilla`) |
 
 ---
 
@@ -63,21 +62,6 @@
 | `~/.config/agy-stats/config.json` | Copied once | `keys/` is never deployed |
 | `~/.config/rtk/{config.toml,filters.toml}` | Copied once | Preserves existing configs from other harnesses |
 | `~/.agents/{memories,compound,diagnostics,watchdog}/` | Local runtime dirs | Never removed by `--uninstall` |
-
----
-
-## Two-Step Setup Flow (`agy` + optional Pi)
-
-1. **Install `gravityzilla`:** Run `./install.sh` (or `./install.sh --yes` for the core CLI/ACP components).
-2. **Optional Pi TUI & `agy acp` package:** Either toggle `pi-setup` in the interactive installer, or run:
-
-```bash
-pi install ~/Projects/gravityzilla   # or: pi install git:github.com/segfawlt/gravityzilla
-```
-
-If you use `session-mux` inside `tmux`, add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `~/.tmux.conf` so `Alt+*` shortcuts work cleanly.
-
-To restore multi-window/multi-split `tmux` layouts, open sidebar chats (lazy-waking background tabs on first switch), and unsent chat prompt drafts after `tmux kill-server`, run `/sessions workspace setup` inside Pi (or `node pi/extensions/session-mux/tmux-workspace.mjs setup`). Manage snapshots with `/sessions workspace [save|restore|clear|status]`.
 
 ---
 

@@ -1,42 +1,24 @@
 # gravityzilla
 
-Headless **Antigravity (`agy`) CLI/ACP harness**, **pure-Rust multi-client daemon and TUI (`crates/`)**, and portable **Pi (`pi`) ACP + TUI package** in a single repository.
+Headless **Antigravity (`agy`) CLI/ACP harness** and **pure-Rust multi-client daemon and TUI (`crates/`)** in a single repository.
 Inspired by [claudzilla](https://github.com/HT0710/claudzilla).
 
-> **Alpha:** Expect rough edges — personal Linux tooling (`x86_64`, `aarch64`) for the `agy` harness; the `pi/` package targets cross-platform Node `>= 22.23.5` and `@earendil-works/pi-coding-agent >= 1.10.0`.
+> **Alpha:** Expect rough edges — personal Linux tooling (`x86_64`, `aarch64`) for the `agy` harness and Rust workspace.
 
 ---
 
 ## Install
 
-### Option A — Full setup (`agy` harness + optional Pi package)
-
-Clone once and run the interactive installer (checklist toggles `agy` plugins, RTK download, and `pi-setup`):
+Clone once and run the interactive installer (checklist toggles `agy` plugins, RTK download, and the Rust `agy-tui` suite):
 
 ```bash
 git clone https://github.com/segfawlt/gravityzilla.git ~/Projects/gravityzilla && ~/Projects/gravityzilla/install.sh
 ```
 
-Or deploy non-interactively (core `agy` harness first, then Pi package):
+Or deploy non-interactively:
 
 ```bash
 ~/Projects/gravityzilla/install.sh --yes
-pi install ~/Projects/gravityzilla
-```
-
-### Option B — Pi package only (portable standalone)
-
-If you only want the `agy acp` bridge, sidebars, session multiplexer, and TUI extensions on any machine with `pi` (`@earendil-works/pi-coding-agent`) and `agy`:
-
-```bash
-pi install git:github.com/segfawlt/gravityzilla
-```
-
-Inside `tmux`, enable CSI-u extended keys in `~/.tmux.conf` so `Alt+*` shortcuts work (and run `/sessions workspace setup` inside Pi to auto-restore multi-pane `tmux` layouts, sidebar chats, and unsent prompt drafts after `tmux kill-server`):
-
-```tmux
-set -g extended-keys on
-set -g extended-keys-format csi-u
 ```
 
 Full flags, target paths, RTK detection, and manual steps: [docs/INSTALL.md](./docs/INSTALL.md).
@@ -48,8 +30,7 @@ Full flags, target paths, RTK detection, and manual steps: [docs/INSTALL.md](./d
 ```text
 gravityzilla/
 ├── Cargo.toml                   # Rust workspace manifest (edition 2024, 5 crates)
-├── package.json                 # Root Pi package manifest & unified verify scripts
-├── install.sh                   # Interactive/CLI installer for agy harness, Rust binaries, & optional pi-setup
+├── install.sh                   # Interactive/CLI installer for agy harness and Rust binaries
 ├── systemd/                     # Socket-activated user units: agy-hub.socket, agy-hub.service
 ├── crates/
 │   ├── agy-protocol/            # Pure serde wire DTOs and triage schemas (zero runtime deps)
@@ -65,21 +46,7 @@ gravityzilla/
 │   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright, agy-ctl
 ├── bin/                         # agy-pstack, agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
 ├── config-extra/                # agy-pstack, rtk, and agy-stats config templates
-├── templates/                   # agy CLI settings.json template
-└── pi/
-    ├── pi-antigravity-cli-acp/  # Forked ACP bridge to `agy acp` (lazy connect, 5m idle disconnect, compact tools)
-    ├── scripts/                 # Hermetic extension test runner + clean-room package smoke tests
-    └── extensions/
-        ├── _shared/             # Core Platform Layer: ACP bridge, split dock, footer slots, config/keymap, bins, models, shared brain worker
-        ├── session-mux/         # Tmux-backed session multiplexer + left opened-sessions sidebar
-        ├── margin-overview/     # Right-side Overview sidebar + live quota HUD
-        ├── btw-chat/            # Read-only side chat over headless `agy`
-        ├── model-effort/        # Unified model & thinking-level picker with visibility filters
-        ├── agy-helpers/         # /pstack, /swarm, /boost, /teamwork aliases, auto-compact, lazy --agy-mode
-        ├── details-dropdown/    # Collapsible <details> markdown blocks
-        ├── dms-theme/           # Optional live DMS Matugen / Ghostty color sync
-        ├── gemini-web/          # Optional local geminiweb2api proxy provider
-        └── shared-memory.ts     # Async memory hook (auto-skips on ACP where agy handles memory)
+└── templates/                   # agy CLI settings.json template
 ```
 
 ---
@@ -158,48 +125,27 @@ cargo test --workspace
 
 ---
 
-## Legacy Layer 2: Pi Package (`pi/`)
-
-| Extension / Module | Role | Default Shortcuts / Commands |
-| :--- | :--- | :--- |
-| `pi-antigravity-cli-acp` | Bridges Pi to `agy acp` with lazy startup, idle disconnect, and compact tool rendering | `/agy`, `--agy-mode`, `--agy-agent` |
-| `_shared/` | Typed ACP state bridge, left/right split dock, composable footer, `pi-agy.json` config/keymap, deterministic `agy-brain` reader, shared worker | — |
-| `session-mux` | Background `tmux` session pool, left sidebar, folder/session switcher, safe archive, workspace & draft restore | `Alt+S` switcher, `Alt+N` new chat, `Alt+X` close chat, `Alt+D` delete chat, `Alt+J`/`Alt+K` next/prev chat, `Alt+H` focus/open sidebar, `Alt+,` hide/show sidebar, `/sessions` (`/sessions workspace [setup\|save\|restore\|clear\|status]`) |
-| `margin-overview` | Right Overview sidebar (Ask, Take, Plan, Subagents, Result, Used, Quota HUD) + Alt Leader Mode | `Alt+L` focus/open, `Alt+.` hide/show, `Alt+Space` / bare `Alt` leader, `/margin`, `/keys` |
-| `btw-chat` | Read-only side chat without mutating main conversation state | `Alt+B`, `/btw` |
-| `model-effort` | Unified model + thinking-level picker with configurable visibility | `Alt+P`, `Alt+[`, `Alt+]`, `Alt+M`, `/models`, `/effort` |
-| `agy-helpers` | Workflow command aliases, deferred pre-prompt auto-compaction, lazy mode sync | `/swarm`, `/boost`, `/teamwork`, `/autocompact`, `/mode` |
-| `details-dropdown` | Collapsible `<details>` blocks in chat output | `/details` |
-| `dms-theme` | Optional live theme generator synced from DMS Matugen or Ghostty into `~/.pi/agent/themes/dms-matugen.json` | — |
-| `gemini-web` | Provider integration for a local `geminiweb2api` server | `/gemini-web-config` |
-| `shared-memory.ts` | Async memory context + `/memory` for direct Pi providers (no-op on ACP where `agy` handles memory) | `/memory` |
-
-> **Alt Leader Mode in `tmux`:** Press `Alt+Space` (or run `/keys`) to open the one-shot leader overlay / `Keys` tab. Bare `Alt` taps work natively in Kitty-capable terminals; inside `tmux`, remap a tap-only Alt to `Alt+Space`:
-> - **keyd:** `leftalt = overload(alt, M-space)`
-> - **kanata:** `(tap-hold 180 180 M-spc lalt)`
-
----
-
 ## Requirements & Verification
 
-- **Node.js:** `>= 22.23.5`
+- **Node.js:** `>= 22.23.5` (for Margin MCP and workers)
 - **Python:** `>= 3.11` (for `agy` hooks and diagnostics)
 - **Rust:** `>= 1.85` (Rust 2024 edition, `cargo` and `clippy` for `crates/`)
-- **Tools:** `git`, `curl`, `agy`, optional `@earendil-works/pi-coding-agent >= 1.10.0`, `tmux >= 3.2`, `sqlite3`
+- **Tools:** `git`, `curl`, `agy`, `sqlite3`
 
-Run the full monorepo verification suite from repo root:
+Run the verification suite from the repo root:
 
 ```bash
-# Single command: Biome/tsc, Pi ACP + extension tests, all 6 harness suites, clippy + Rust tests
-npm run verify
+# Rust workspace
+cargo clippy --workspace --all-targets -- -D warnings
+TERM=xterm-256color cargo test --workspace --quiet
 
-# Or run individual checks
-npm run check
-npm test
-npm run test:package
-npm run test:harness
-npm run test:rust
-
-# Installer drift check
+# Headless agy harness checks & unit suites
+bash -n install.sh
 ./install.sh --status --json
+node --test config/plugins/margin/tests/*.test.mjs
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/memory/tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests -v
 ```
