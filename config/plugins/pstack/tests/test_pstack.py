@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -405,6 +406,88 @@ class PstackPluginTests(unittest.TestCase):
         # Positive matches still route to the intended playbooks
         self.assertEqual(pstack.match_playbook_hint("Investigate the CPU perf regression on startup"), "perf-issue")
         self.assertEqual(pstack.match_playbook_hint("Build a quick mockup / ui demo for the media card"), "prototype")
+
+    def test_shipped_review_lenses_discover_cleanly_and_keep_router_compact(self) -> None:
+        expected_review = {
+            "lens-architecture-contracts",
+            "lens-auth-security",
+            "lens-concurrency-consistency",
+            "lens-data-storage",
+            "lens-resilience-ops",
+            "lens-ui-a11y-i18n",
+        }
+        expected_domain = {
+            "taste-skill",
+            "typescript-best-practices",
+            "writing-standards",
+        }
+        elixir_patterns = (
+            r"\belixir\b",
+            r"\bphoenix\b",
+            r"\bbeam\b",
+            r"\berlang\b",
+            r"\botp\b",
+            r"\bmix\b",
+            r"\becto\b",
+            r"\boban\b",
+            r"\bliveview\b",
+            r"\bheex\b",
+            r"\bgenserver\b",
+            r"\bdialyzer\b",
+            r"\bexunit\b",
+            r"\babsinthe\b",
+            r"elixir\.md",
+            r"\.exs\b",
+        )
+        shipped_dir = REPO_ROOT / "config" / "skills"
+        orig_override = os.environ.get("AGY_PSTACK_SKILLS_DIR")
+        orig_resolver = pstack.resolve_pstack_skill_dir
+        os.environ["AGY_PSTACK_SKILLS_DIR"] = str(shipped_dir)
+        pstack.resolve_pstack_skill_dir = lambda: Path("/opt/agy/skills/pstack")
+        try:
+            discovered = pstack.discover_lenses(str(self.tmp))
+            review_names = {item["name"] for item in discovered["review"]}
+            domain_names = {item["name"] for item in discovered["domain"]}
+            self.assertTrue(expected_review.issubset(review_names), f"missing: {expected_review - review_names}")
+            self.assertTrue(expected_domain.issubset(domain_names), f"missing: {expected_domain - domain_names}")
+
+            for name in sorted(expected_review):
+                skill_md = shipped_dir / name / "SKILL.md"
+                deep_md = shipped_dir / name / "references" / "deep-checks.md"
+                self.assertTrue(skill_md.is_file(), f"missing {skill_md}")
+                self.assertTrue(deep_md.is_file(), f"missing {deep_md}")
+                fm = pstack._parse_frontmatter(skill_md)
+                self.assertEqual(fm.get("name"), name)
+                self.assertEqual(fm.get("lens"), "review")
+                self.assertEqual(fm.get("disable-slash-command"), "true")
+                self.assertTrue(fm.get("description", "").startswith("[lens:review]"))
+                skill_txt = skill_md.read_text(encoding="utf-8")
+                self.assertIn("[references/deep-checks.md](references/deep-checks.md)", skill_txt)
+                self.assertTrue((skill_md.parent / "references/deep-checks.md").resolve().is_file())
+                for doc in (skill_md, deep_md):
+                    low = doc.read_text(encoding="utf-8").lower()
+                    for pat in elixir_patterns:
+                        hit = re.search(pat, low)
+                        self.assertIsNone(hit, f"Elixir pattern {pat!r} found in {doc}: {hit.group(0) if hit else ''}")
+
+            review_list = ",".join(sorted(expected_review))
+            self.assertLess(len(review_list.encode("utf-8")), 200, f"review list too large: {review_list}")
+            hint = pstack.build_routing_hint(
+                "Audit the auth and storage layers for races",
+                one_shot=False,
+                cfg=pstack.default_config(),
+                cid=None,
+                cwd=str(self.tmp),
+            )
+            self.assertLess(len(hint.encode("utf-8")), 1150, f"router hint too large ({len(hint.encode('utf-8'))}B): {hint}")
+            for name in expected_review:
+                self.assertIn(name, hint)
+        finally:
+            pstack.resolve_pstack_skill_dir = orig_resolver
+            if orig_override is None:
+                os.environ.pop("AGY_PSTACK_SKILLS_DIR", None)
+            else:
+                os.environ["AGY_PSTACK_SKILLS_DIR"] = orig_override
 
 
 if __name__ == "__main__":

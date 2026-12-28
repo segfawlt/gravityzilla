@@ -41,7 +41,7 @@ gravityzilla/
 ├── config/
 │   ├── GEMINI.md                # Global agent rules & git/verification contract
 │   ├── mcp_config.json          # Base MCP config
-│   ├── skills/                  # 24 portable cross-agent skills (23 core + ship; linked into ~/.agents/skills/ and agy)
+│   ├── skills/                  # 30 portable cross-agent skills (29 core + ship; linked into ~/.agents/skills/ and agy)
 │   ├── agy-skills/              # 5 Antigravity-only skills (linked into ~/.gemini/{config,antigravity-cli}/skills/)
 │   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright, agy-ctl
 ├── bin/                         # agy-pstack, agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
@@ -76,6 +76,7 @@ Portable cross-agent skills live in `config/skills/` and deploy into `~/.agents/
 | **Learnings** | `config/skills/` | `compound`, `compound-refresh` | Capture durable fixes to `docs/learnings/`; prune dead/enforceable prose (`no-prose`) or promote 3x-hit lessons |
 | **Worktrees** | `config/skills/` | `ship` (`git-wt-sync`) | Audit, ghost-conflict check, rebase/merge, test, prune, push |
 | **Engineering & CLI** | `config/skills/` | `audit`, `blast-radius`, `correct`, `create-verification-skill`, `gemini-web`, `pr`, `review` | Deep audits, impact checks, pre-PR gates, tiered + lens-aware review, structural enforcement, and `geminiweb2api` CLI workflows |
+| **Review Lenses (`[lens:review]`)** | `config/skills/` | `lens-concurrency-consistency`, `lens-auth-security`, `lens-data-storage`, `lens-resilience-ops`, `lens-architecture-contracts`, `lens-ui-a11y-i18n` | Orthogonal Candidate-Ledger defect checklists (`disable-slash-command: true`, auto-attached across `/pstack`, `/audit`, `/review`, and `/interrogate`) |
 | **Frontend UI** | `config/skills/` | `taste-skill`, `hallmark`, `ui-demo-prototype` | Anti-slop UI design, CDP visual inspection, multi-variant scratch port prototypes |
 
 ---

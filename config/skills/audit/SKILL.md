@@ -20,6 +20,7 @@ Before scanning, bound the audit from the request and repository layout:
 - Surfaces, entry points, and user/data/operational guarantees they must preserve.
 - Runtime exercise feasibility, exclusions, and prior audit/issue docs (e.g., `docs/issues/`) so known or regressed items are classified accurately rather than re-reported as new.
 - For repository-wide audits, partition by real system boundaries (trust boundaries, persistence, concurrency, external side effects, recovery). Never claim full-repository coverage when only representative files were sampled.
+- **Attach matching `[lens:review]` & `[lens:domain]` skills:** Run `~/.local/bin/agy-pstack status --json --cwd <repo>` (or check `~/.agents/skills/lens-*/SKILL.md` and `<repo>/.agents/skills/lens-*/SKILL.md`), match lenses to each partitioned boundary (`lens-concurrency-consistency`, `lens-auth-security`, `lens-data-storage`, `lens-resilience-ops`, `lens-architecture-contracts`, `lens-ui-a11y-i18n`, plus any repo-specific lens), and pass matched lens `SKILL.md` (and `references/deep-checks.md` for deep subsystem sweeps) into scout briefs with Candidate-Ledger `file:line` falsification rules.
 
 **Primary targets:**
 - Logic bugs, broken user/system flows, and invalid cross-layer contracts.
@@ -53,6 +54,7 @@ You own **"how"**; the user owns **"what"** and **"why"**.
 ### Fix Immediately (Straightforward — Local & Reversible)
 In default mode, implement and verify (`test`, `typecheck`, `lint`) without asking first when the code and contracts imply one clear fix:
 - Missing guards, null/edge crashes, broken internal contracts, race/leak fixes, error handling, stronger types, dead-code cleanup, and regression tests that preserve externally visible contracts.
+- **Safe Centralization Gate:** Never smuggle a behavior-changing bug fix inside a structural refactor. When duplicated copies share a defect, count affected call sites: fix every copy directly first when urgent or unprotected by public behavioral tests; centralize first (locking public characterization tests before moving code, then fixing once with a failing-first regression test) only when small and protected.
 - Mark out-of-scope high-impact discoveries `Incidental` (fix if straightforward and safe; do not widen the rest of the scan around them).
 
 ### Escalate — Never Fix Autonomously

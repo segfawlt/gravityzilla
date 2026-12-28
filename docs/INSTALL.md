@@ -29,7 +29,7 @@
 | Component | Default | Installs |
 | :--- | :--- | :--- |
 | `rules` | On | `GEMINI.md`, `mcp_config.json`, `config.json`, `settings.json` |
-| `skills` | On | 23 core portable `config/skills/*` under `~/.agents/skills/` (per-skill link/copy into `agy`; preserves user skills) |
+| `skills` | On | 29 core portable `config/skills/*` under `~/.agents/skills/` (per-skill link/copy into `agy`; preserves user skills) |
 | `pstack` | On | `pstack` plugin + `agy-pstack` + 5 `agy`-only `config/agy-skills/*` + `poteto-agent` / `comment-sicko` / `poteto` agents + `config.json` |
 | `ship` | On | `ship` skill + `~/.local/bin/git-wt-sync` |
 | `margin` | On | Headless `margin_intent` MCP + detached topic/outcome workers |

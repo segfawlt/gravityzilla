@@ -8,8 +8,8 @@
    - Encode idiomatic patterns, failure modes, and runtime verification checks for a specific language, framework, storage engine, or UI layer (for example: `lens-rust`, `lens-react`, `lens-sqlite`, `typescript-best-practices`, `taste-skill`).
    - **When attached:** Loaded automatically during `feature`, `bug-fix`, `refactoring`, `perf-issue`, and `prototype` playbooks whenever touched files match the domain, and passed by path to `poteto-agent` workers.
 2. **Review / Audit Lenses (`lens: review`)**
-   - Encode sharp adversarial checklists for a specific defect class (for example: `lens-concurrency`, `lens-security`, `lens-migrations`, `lens-perf`, `lens-authz`).
-   - **When attached:** Loaded automatically as dedicated orthogonal adversary seats in `/interrogate`, `review` Mode 1, and `playbooks/audit-and-fix.md` whenever diff risk signals match or the lens is pinned.
+   - Encode sharp adversarial checklists for a specific defect class (`SKILL.md` holds the fast Candidate-Ledger checklist; `references/deep-checks.md` holds deeper search leads and verification recipes). Shipped general lenses: `lens-concurrency-consistency`, `lens-auth-security`, `lens-data-storage`, `lens-resilience-ops`, `lens-architecture-contracts`, `lens-ui-a11y-i18n`, plus any repo-specific lens such as `lens-<repo>`.
+   - **When attached:** Loaded automatically as dedicated orthogonal adversary seats in `/interrogate`, `review` Mode 1, `audit`, and `playbooks/audit-and-fix.md` whenever diff risk signals match or the lens is pinned.
 3. **Dual Lenses (`lens: both`)**
    - Attach during both build/design playbooks and review/interrogation passes.
 

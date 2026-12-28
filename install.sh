@@ -71,7 +71,7 @@ ALL_COMPONENTS=(
 
 declare -A COMP_DESC=(
   [rules]="Global GEMINI.md rules, base mcp_config.json, config.json, settings.json"
-  [skills]="Portable cross-agent skills (23 core skills under ~/.agents/skills/, linked into agy)"
+  [skills]="Portable cross-agent skills (29 core skills under ~/.agents/skills/, linked into agy)"
   [pstack]="Passive /pstack router, 5 agy-only skills, & poteto-agent/comment-sicko agents"
   [ship]="/ship worktree workflow + git-wt-sync"
   [margin]="Headless Margin intent MCP + background topic/outcome workers"
