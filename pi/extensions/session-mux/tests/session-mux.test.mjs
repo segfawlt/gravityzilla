@@ -2358,7 +2358,7 @@ test("OpenedSessionsSidebar groups by folder, numbers items stably, highlights c
 		assert.match(plain34[2], /^proj-alpha\s+│$/);
 		assert.equal(lines34[3].includes("\x1b[48;2;"), true);
 		assert.equal(lines34[4].includes("\x1b[48;2;"), false);
-		assert.match(plain34[3], /^ 1\s+Current Task\s{2,}× │$/);
+		assert.match(plain34[3], /^▌1\s+Current Task\s{2,}× │$/);
 		assert.match(plain34[4], /^\s+│$/);
 		assert.equal(lines34[5].includes("\x1b[48;2;"), false);
 		assert.equal(lines34[6].includes("\x1b[48;2;"), false);
@@ -5535,6 +5535,7 @@ test("OpenedSessionsSidebar and SessionMuxPicker render unread ✓ without ○ a
 				pid: process.pid,
 				owner: "%1",
 				busy: false,
+				unreadDone: true,
 				label: "AbortFour",
 			},
 		];
@@ -7758,10 +7759,10 @@ test("OpenedSessionsSidebar renders flush-left spaced cards with wrapped titles,
 
 		const idx1 = plain36.findIndex((l) => l.includes("Refactor opened sessions"));
 		assert.equal(idx1, 3);
-		assert.match(plain36[idx1], /^ 1\s+Refactor opened sessions\s{2,}× │$/);
+		assert.match(plain36[idx1], /^▌1\s+Refactor opened sessions\s{2,}× │$/);
 		assert.doesNotMatch(plain36[idx1], /…/);
-		assert.match(plain36[idx1 + 1], /^ {3}sidebar to clean spaced cards\s+│$/);
-		assert.match(plain36[idx1 + 2], /^\s+\? need input │$/);
+		assert.match(plain36[idx1 + 1], /^▌ {2}sidebar to clean spaced cards\s+│$/);
+		assert.match(plain36[idx1 + 2], /^▌\s+\? need input │$/);
 		assert.doesNotMatch(plain36[idx1 + 2], /Hidden/);
 		assert.match(plain36[idx1 + 3], /^\s+│$/);
 
@@ -8124,6 +8125,7 @@ test("OpenedSessionsSidebar renders 0-step need input, blocked, unverified, acti
 						pid: process.pid,
 						owner: "%1",
 						busy: false,
+						unreadDone: true,
 						label: "Test Run",
 					},
 					{
@@ -8460,7 +8462,7 @@ test("OpenedSessionsSidebar sanitizes multiline titles and active steps, skips s
 		const cardIdx = plain.findIndex((l) => l.includes("Title line one"));
 		assert.ok(cardIdx >= 0);
 		assert.match(plain[cardIdx], /Title line one Title line two/);
-		assert.match(plain[cardIdx + 1], /^ {3}with control\s+│$/);
+		assert.match(plain[cardIdx + 1], /^▌ {2}with control\s+│$/);
 		assert.match(plain[cardIdx + 2], /\? need input │$/);
 		assert.doesNotMatch(plain.join("\n"), /Old interrupted step|Finished cleanly|Line one/);
 
@@ -8471,7 +8473,7 @@ test("OpenedSessionsSidebar sanitizes multiline titles and active steps, skips s
 		assert.equal(confirmLines.length, 8);
 		const confirmCardIdx = confirmLines.findIndex((l) => l.includes("Title line one"));
 		assert.equal(confirmCardIdx, 2);
-		assert.match(confirmLines[confirmCardIdx + 1], /^ {3}with control\s+│$/);
+		assert.match(confirmLines[confirmCardIdx + 1], /^▌ {2}with control\s+│$/);
 		assert.match(confirmLines[confirmCardIdx + 2], /\? need input │$/);
 		sidebar.handleInput("n");
 

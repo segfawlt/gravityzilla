@@ -39,6 +39,7 @@
 | `rtk` | On | `rtk` plugin + `config.toml`/`filters.toml` + external/latest `rtk` |
 | `stats` | Opt-in | `stats` plugin + `agy-stats` + `config.json` |
 | `playwright` | Opt-in | `playwright` plugin (disabled by default in `config.json`) |
+| `agy-tui` | On | Builds and links `agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`, `agy-ctl` plugin, and `systemd` user socket units |
 | `pi-setup` | Opt-in | Installs this repository's Pi package (`pi install <repo>` / `git:github.com/segfawlt/gravityzilla`) |
 
 ---
@@ -47,7 +48,8 @@
 
 | Target Path | Deployment | Notes |
 | :--- | :--- | :--- |
-| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-pstack`, `agy-watch`, `agy-diagnostics`, `agent-memory`, `agy-compound`, `git-wt-sync`, optional `agy-stats`) |
+| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-pstack`, `agy-watch`, `agy-diagnostics`, `agent-memory`, `agy-compound`, `git-wt-sync`, optional `agy-stats`) and Rust binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) |
+| `~/.config/systemd/user/` | Symlink or copy | `agy-hub.socket` and `agy-hub.service` user activation units |
 | `~/.local/share/gravityzilla/` | Copy (`--copy` mode) | `manifest.txt` |
 | `~/.agents/skills/<skill>` | Per-skill link or copy | Preserves user-local skills inside `~/.agents/skills/` |
 | `~/.gemini/config/GEMINI.md` | Symlink or copy | Global rules |
@@ -106,6 +108,7 @@ Each candidate is verified with `<bin> hook antigravity --help`:
 | Tool | Used by | Purpose |
 | :--- | :--- | :--- |
 | `python3` (`>= 3.11`) | `agy-pstack`, `agy-diagnostics`, `agy-watch`, `agy-stats`, `agent-memory`, `agy-compound` | Core hooks & TOML diagnostics (`tomllib` degrades on `< 3.11`) |
+| `rustc` / `cargo` (`>= 1.85`) | `agy-tui` component (`crates/`) | Builds Rust 2024 release binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) |
 | `node` (`>= 22.13`) | `margin`, UI skills | `margin_intent` MCP server & background topic/outcome workers |
 | `git`, `curl`, `agy` | Installer, `ship`, `agy-watch`, `agent-memory`, `agy-compound` | Git guards, RTK download, background workers |
 | `sqlite3` | `margin` (`agy-worker.mjs`) | Cleans ephemeral worker DB rows |

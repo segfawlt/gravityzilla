@@ -93,17 +93,43 @@ jobs:
       - name: Check installer and Python scripts
         run: |
           bash -n install.sh
-          python3 -m py_compile bin/agent-memory bin/agy-compound bin/agy-diagnostics bin/agy-watch config/plugins/rtk/scripts/rtk-safe-hook.py
+          python3 -m py_compile bin/agent-memory bin/agy-compound bin/agy-diagnostics bin/agy-pstack bin/agy-watch config/plugins/rtk/scripts/rtk-safe-hook.py config/plugins/pstack/scripts/pstack-hook.py config/plugins/stats/bin/agy-stats
       - name: Run harness unit tests
         run: |
-          node --test config/plugins/margin/tests/margin.test.mjs
-          python3 -m unittest discover -s config/plugins/diagnostics/tests -v
-          python3 -m unittest discover -s config/plugins/memory/tests -v
-          python3 -m unittest discover -s config/plugins/watchdog/tests -v
+          node --test config/plugins/margin/tests/*.test.mjs
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/memory/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests -v
+
+  rust:
+    name: Rust workspace (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Lint, boundary check, and test Rust workspace
+        env:
+          TERM: xterm-256color
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          ! grep -rn "RefCell" crates/agy-tui/src/
+          ! cargo tree -p agy-tui -e normal | grep "agy-core"
 
   required:
     name: CI required
-    needs: [validate, harness, secrets]
+    needs: [validate, harness, rust, secrets]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -113,8 +139,10 @@ jobs:
         env:
           VALIDATE: ${{ needs.validate.result }}
           HARNESS: ${{ needs.harness.result }}
+          RUST: ${{ needs.rust.result }}
           SECRETS: ${{ needs.secrets.result }}
         run: |
           test "$VALIDATE" = success
           test "$HARNESS" = success
+          test "$RUST" = success
           test "$SECRETS" = success
