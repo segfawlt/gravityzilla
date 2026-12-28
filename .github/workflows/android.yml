@@ -69,6 +69,8 @@ jobs:
             :core:wire:test \
             :core:replica:test \
             :core:net:test \
+            :core:ui:testDebugUnitTest \
+            :core:ui:lintDebug \
             :app:testDebugUnitTest \
             :app:lintDebug \
             :app:assembleDebug

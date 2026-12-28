@@ -11,8 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
-import io.github.segfawlt.gravityzilla.app.theme.DuxTheme
 import io.github.segfawlt.gravityzilla.app.ui.MainScaffold
+import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AgyViewModel by viewModels()
@@ -38,7 +38,10 @@ class MainActivity : ComponentActivity() {
                 onDispose { processLifecycle.removeObserver(observer) }
             }
 
-            DuxTheme(preferDark = state.preferDarkTheme) {
+            OpenCodeTheme(
+                theme = state.appTheme,
+                appearance = state.appearanceColorScheme,
+            ) {
                 MainScaffold(
                     state = state,
                     coordinator = viewModel.coordinator,

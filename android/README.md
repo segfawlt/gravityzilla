@@ -13,17 +13,20 @@ This directory contains the native Android client for `gravityzilla`. It connect
 - `:core:wire` defines `kotlinx.serialization` DTOs verified against Rust golden JSON fixtures in `../shared/wire-fixtures/`.
 - `:core:replica` owns the deterministic session replica store, hydration buffer, frame coalescer, and foreground read-receipt gate.
 - `:core:net` provides the `OkHttp` REST and `okhttp-sse` transport sharing one connection pool so Tailscale `whois` runs once per socket.
-- `:app` renders the Jetpack Compose Material 3 workspace with the Dux palette, triage drawer, `Session` and `/btw` tabs, approval cards, and PC folder launcher.
+- `:core:ui` contains the OpenCode Mobile design system, 47 desktop themes plus System dynamic theme, Inter and OpenMono typography, motion primitives, icons, and streaming markdown renderer.
+- `:app` renders the Jetpack Compose workspace with the edge-pan drawer, responsive sidebar, transcript view, `/btw` panel, request dock, and settings.
 
 ## Build and Test
 
-Install JDK 17, Gradle 8.11.1, and Android SDK Platform 35 (`ANDROID_HOME` pointing to your SDK root). Run all unit tests, lint checks, and debug APK assembly from the repository root:
+Install JDK 17, Gradle 8.11.1, and Android SDK Platform 35 with `ANDROID_HOME` pointing to your SDK root. Run all unit tests, lint checks, and debug APK assembly from the repository root:
 
 ```bash
 gradle --no-daemon -p android \
   :core:wire:test \
   :core:replica:test \
   :core:net:test \
+  :core:ui:testDebugUnitTest \
+  :core:ui:lintDebug \
   :app:testDebugUnitTest \
   :app:lintDebug \
   :app:assembleDebug

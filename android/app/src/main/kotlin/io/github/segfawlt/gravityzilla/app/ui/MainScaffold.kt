@@ -1,499 +1,513 @@
+// Portions Copyright (c) 2026 Anomaly (anomalyco/opencode-mobile), MIT License.
 package io.github.segfawlt.gravityzilla.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.segfawlt.gravityzilla.app.ActiveWorkspaceTab
 import io.github.segfawlt.gravityzilla.app.AgySessionCoordinator
 import io.github.segfawlt.gravityzilla.app.AppUiState
 import io.github.segfawlt.gravityzilla.app.ConnectionStatus
-import io.github.segfawlt.gravityzilla.app.theme.LocalDuxColors
-import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
+import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
+import io.github.segfawlt.gravityzilla.ui.OpenCodeIconSize
+import io.github.segfawlt.gravityzilla.ui.OpenCodeRadius
+import io.github.segfawlt.gravityzilla.ui.OpenCodeSpacing
+import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
+import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
+import io.github.segfawlt.gravityzilla.ui.SFSymbol
+import io.github.segfawlt.gravityzilla.ui.motion.rememberReduceMotion
+import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.readableColumn
+import io.github.segfawlt.gravityzilla.wire.PermissionMode
 import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.sin
 
 @Composable
 fun MainScaffold(
     state: AppUiState,
     coordinator: AgySessionCoordinator,
 ) {
+    val colors = OpenCodeTheme.colors
+    var searchQuery by remember { mutableStateOf("") }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var btwExpanded by remember { mutableStateOf(false) }
+    var bgExpanded by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    val uiScope = rememberCoroutineScope()
+    val scope = rememberCoroutineScope()
 
-    var showConnectionSheet by rememberSaveable { mutableStateOf(false) }
-    var autoPromptedConnection by rememberSaveable { mutableStateOf(false) }
-    var showModelSheet by rememberSaveable { mutableStateOf(false) }
-    var showFolderSheet by rememberSaveable { mutableStateOf(false) }
-    var triageTarget by remember { mutableStateOf<SessionSummaryLite?>(null) }
-    var renameTarget by remember { mutableStateOf<SessionSummaryLite?>(null) }
-    var deleteTarget by remember { mutableStateOf<SessionSummaryLite?>(null) }
-
-    LaunchedEffect(state.serverUrl, state.connectionStatus) {
-        if (!autoPromptedConnection &&
-            state.serverUrl.isBlank() &&
-            state.connectionStatus == ConnectionStatus.DISCONNECTED
-        ) {
-            autoPromptedConnection = true
-            showConnectionSheet = true
-        }
+    val projection = remember(state, searchQuery) {
+        OpenCodeScreenProjector.project(state = state, searchQuery = searchQuery)
     }
 
     LaunchedEffect(state.snackbarMessage) {
-        val msg = state.snackbarMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        coordinator.clearSnackbar()
-    }
-
-    val currentSummary: SessionSummaryLite? = state.viewedSessionId?.let { state.replica.sessions[it] }
-        ?: state.replica.activeDetail?.summary
-
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val expandedWindow = maxWidth >= 840.dp
-
-        val drawerBody: @Composable (Modifier) -> Unit = { mod ->
-            TriageDrawerContent(
-                replica = state.replica,
-                viewedSessionId = state.viewedSessionId,
-                serverUrl = state.serverUrl,
-                connectionStatus = state.connectionStatus,
-                onSelectSession = { sid ->
-                    coordinator.selectSession(sid)
-                    if (!expandedWindow) {
-                        uiScope.launch { drawerState.close() }
-                    }
-                },
-                onOpenNewSession = {
-                    if (!expandedWindow) {
-                        uiScope.launch { drawerState.close() }
-                    }
-                    showFolderSheet = true
-                },
-                onOpenConnection = {
-                    if (!expandedWindow) {
-                        uiScope.launch { drawerState.close() }
-                    }
-                    showConnectionSheet = true
-                },
-                onTogglePark = { session ->
-                    coordinator.patchTriage(
-                        sessionId = session.id,
-                        parked = !session.lifecycle.isParked,
-                    )
-                },
-                onOpenTriageEditor = { session -> triageTarget = session },
-                onRenameSession = { session -> renameTarget = session },
-                onArchiveSession = { session -> coordinator.archiveSession(session.id) },
-                onUnarchiveSession = { session -> coordinator.unarchiveSession(session.id) },
-                onDeleteSession = { session -> deleteTarget = session },
-                modifier = mod,
-            )
-        }
-
-        val workspaceContent: @Composable (Modifier) -> Unit = { mod ->
-            WorkspacePane(
-                state = state,
-                currentSummary = currentSummary,
-                expandedWindow = expandedWindow,
-                snackbarHostState = snackbarHostState,
-                onOpenDrawer = { uiScope.launch { drawerState.open() } },
-                onOpenConnection = { showConnectionSheet = true },
-                onOpenModelPicker = {
-                    if (currentSummary != null) {
-                        showModelSheet = true
-                    } else {
-                        showConnectionSheet = true
-                    }
-                },
-                onNotice = { msg -> uiScope.launch { snackbarHostState.showSnackbar(msg) } },
-                coordinator = coordinator,
-                modifier = mod,
-            )
-        }
-
-        if (expandedWindow) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                drawerBody(Modifier.width(320.dp).fillMaxHeight())
-                VerticalDivider(color = MaterialTheme.colorScheme.outline)
-                workspaceContent(Modifier.weight(1f).fillMaxHeight())
-            }
-        } else {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                drawerContent = {
-                    ModalDrawerSheet(modifier = Modifier.width(320.dp)) {
-                        drawerBody(Modifier.fillMaxSize())
-                    }
-                },
-            ) {
-                workspaceContent(Modifier.fillMaxSize())
-            }
+        val msg = state.snackbarMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            coordinator.clearSnackbar()
         }
     }
 
-    if (showConnectionSheet) {
-        ConnectionSheet(
-            currentUrl = state.serverUrl,
-            status = state.connectionStatus,
-            statusMessage = state.connectionMessage,
-            preferDarkTheme = state.preferDarkTheme,
-            onConnect = coordinator::connect,
-            onDisconnect = coordinator::disconnect,
-            onToggleDarkTheme = coordinator::setThemePreference,
-            onDismiss = { showConnectionSheet = false },
+    if (showSettings) {
+        BackHandler(enabled = true) { showSettings = false }
+        SettingsView(
+            serverUrl = state.serverUrl,
+            connectionStatus = state.connectionStatus,
+            connectionMessage = state.connectionMessage,
+            appTheme = state.appTheme,
+            appearance = state.appearanceColorScheme,
+            verbosity = state.transcriptVerbosity,
+            onConnect = { coordinator.connect(it) },
+            onDisconnect = { coordinator.disconnect() },
+            onAppThemeChange = { coordinator.setAppTheme(it) },
+            onAppearanceChange = { coordinator.setAppearanceColorScheme(it) },
+            onVerbosityChange = { coordinator.setTranscriptVerbosity(it) },
+            onBack = { showSettings = false },
+            modifier = Modifier
+                .statusBarsPadding()
+                .navigationBarsPadding(),
         )
+        return
     }
 
-    if (showModelSheet && currentSummary != null) {
-        ModelPickerSheet(
-            summary = currentSummary,
-            models = state.replica.models,
-            pinnedModelIds = state.replica.pinnedModelIds,
-            quota = state.replica.quota,
-            onPatchModel = { modelId, effort, mode, locked, forceInterrupt ->
-                coordinator.patchSessionModel(
-                    modelId = modelId,
-                    desiredEffort = effort,
-                    mode = mode,
-                    locked = locked,
-                    forceInterrupt = forceInterrupt,
-                )
-            },
-            onTogglePin = coordinator::togglePinModel,
-            onDismiss = { showModelSheet = false },
-        )
-    }
+    // Registered before SessionDrawerContainer so drawer BackHandler runs with higher precedence.
+    BackHandler(enabled = bgExpanded) { bgExpanded = false }
+    BackHandler(enabled = btwExpanded) { btwExpanded = false }
 
-    if (showFolderSheet) {
-        FolderLauncherSheet(
-            candidates = state.folderCandidates,
-            loading = state.loadingFolders,
-            initialCwd = currentSummary?.cwd.orEmpty(),
-            onRefresh = coordinator::refreshFolders,
-            onLaunch = { rawInput, title ->
-                coordinator.launchOrCreateSession(rawFolderInput = rawInput, title = title)
-            },
-            onDismiss = { showFolderSheet = false },
-        )
-    }
-
-    triageTarget?.let { target ->
-        val freshTarget = state.replica.sessions[target.id] ?: target
-        TriageEditorSheet(
-            target = freshTarget,
-            activeSessions = state.replica.activeSessionsSorted(),
-            onSave = { parked, cluster, waitingOn ->
-                coordinator.patchTriage(
-                    sessionId = freshTarget.id,
-                    parked = parked,
-                    cluster = cluster,
-                    waitingOn = waitingOn,
-                )
-            },
-            onDismiss = { triageTarget = null },
-        )
-    }
-
-    renameTarget?.let { target ->
-        RenameSessionDialog(
-            target = target,
-            onConfirm = { newTitle -> coordinator.renameSession(target.id, newTitle) },
-            onDismiss = { renameTarget = null },
-        )
-    }
-
-    deleteTarget?.let { target ->
-        DeleteSessionDialog(
-            target = target,
-            onConfirm = { coordinator.deleteSession(target.id) },
-            onDismiss = { deleteTarget = null },
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun WorkspacePane(
-    state: AppUiState,
-    currentSummary: SessionSummaryLite?,
-    expandedWindow: Boolean,
-    snackbarHostState: SnackbarHostState,
-    onOpenDrawer: () -> Unit,
-    onOpenConnection: () -> Unit,
-    onOpenModelPicker: () -> Unit,
-    onNotice: (String) -> Unit,
-    coordinator: AgySessionCoordinator,
-    modifier: Modifier = Modifier,
-) {
-    val dux = LocalDuxColors.current
-    val otherNeedsDecisionCount = remember(state.replica.sessions, state.viewedSessionId) {
-        state.replica.needsDecisionCountExcluding(state.viewedSessionId)
-    }
-    val detail = state.replica.activeDetail
-        ?.takeIf { it.summary.id == state.viewedSessionId }
+    val viewed = state.viewedSessionId?.let { state.replica.sessions[it] } ?: state.replica.activeDetail?.summary
 
     Scaffold(
-        modifier = modifier,
+        containerColor = colors.canvas,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            Column {
-                TopAppBar(
-                    navigationIcon = {
-                        if (!expandedWindow) {
-                            IconButton(onClick = onOpenDrawer) {
-                                BadgedBox(
-                                    badge = {
-                                        if (otherNeedsDecisionCount > 0) {
-                                            Badge(
-                                                containerColor = dux.alertAmber,
-                                                modifier = Modifier.semantics {
-                                                    contentDescription = "$otherNeedsDecisionCount other sessions need a decision"
-                                                },
-                                            ) {
-                                                Text(otherNeedsDecisionCount.toString())
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Menu,
-                                        contentDescription = "Open sessions drawer",
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    title = {
-                        Column {
-                            Text(
-                                text = currentSummary?.title?.ifBlank { "Untitled session" }
-                                    ?: "gravityzilla",
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val subtitle = buildHeaderSubtitle(currentSummary, state.connectionStatus)
-                            if (subtitle.isNotEmpty()) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        if (currentSummary != null) {
-                            FilledTonalButton(
-                                onClick = onOpenModelPicker,
-                                modifier = Modifier.padding(end = 8.dp),
-                            ) {
-                                Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                val shortModel = currentSummary.modelName
-                                    .ifBlank { currentSummary.modelId }
-                                    .ifBlank { "Model" }
-                                    .take(16)
-                                Text("$shortModel · ${currentSummary.mode.label()}")
-                            }
-                        } else {
-                            val dotColor = when (state.connectionStatus) {
-                                ConnectionStatus.LIVE -> dux.alertGreen
-                                ConnectionStatus.CONNECTING,
-                                ConnectionStatus.RECONNECTING -> dux.alertAmber
-                                ConnectionStatus.AUTH_ERROR -> dux.alertRed
-                                ConnectionStatus.DISCONNECTED -> MaterialTheme.colorScheme.outline
-                            }
-                            FilledTonalButton(
-                                onClick = onOpenConnection,
-                                modifier = Modifier.padding(end = 8.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Host")
-                            }
-                        }
-                    },
-                )
-
-                // Workspace tabs: strictly Session and /btw (Margin tab deferred per operator scope)
-                val tabIndex = when (state.activeTab) {
-                    ActiveWorkspaceTab.SESSION -> 0
-                    ActiveWorkspaceTab.BTW -> 1
-                }
-                TabRow(selectedTabIndex = tabIndex) {
-                    Tab(
-                        selected = state.activeTab == ActiveWorkspaceTab.SESSION,
-                        onClick = { coordinator.setActiveTab(ActiveWorkspaceTab.SESSION) },
-                        text = { Text("Session") },
-                    )
-                    Tab(
-                        selected = state.activeTab == ActiveWorkspaceTab.BTW,
-                        onClick = { coordinator.setActiveTab(ActiveWorkspaceTab.BTW) },
-                        text = {
-                            val btwCount = detail?.btwTabs?.size ?: 0
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text("/btw")
-                                if (btwCount > 0) {
-                                    Badge(
-                                        modifier = Modifier.semantics {
-                                            contentDescription = "$btwCount active /btw tabs"
-                                        },
-                                    ) {
-                                        Text(btwCount.toString())
-                                    }
-                                }
-                            }
-                        },
-                    )
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-            }
-        },
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            ApprovalOverlayColumn(
+            SessionDrawerContainer(
+                drawerOpen = drawerOpen,
+                onDrawerOpenChange = { drawerOpen = it },
+                drawerSlice = projection.drawer,
                 viewedSessionId = state.viewedSessionId,
-                dialogs = state.replica.pendingDialogs,
-                elicitations = state.replica.pendingElicitations,
-                toasts = state.replica.activeToasts,
-                onSelectSession = coordinator::selectSession,
-                onReplyDialog = coordinator::replyDialog,
-                onReplyElicitation = coordinator::replyElicitation,
-                onToastAction = coordinator::triggerToastAction,
-            )
+                serverUrl = state.serverUrl,
+                connectionStatus = state.connectionStatus,
+                searchQuery = searchQuery,
+                folderCandidates = state.folderCandidates,
+                loadingFolders = state.loadingFolders,
+                onSearchQueryChange = { searchQuery = it },
+                onSelectSession = { coordinator.selectSession(it) },
+                onOpenSettings = { showSettings = true },
+                onRenameSession = { id, title -> coordinator.renameSession(id, title) },
+                onArchiveSession = { coordinator.archiveSession(it) },
+                onUnarchiveSession = { coordinator.unarchiveSession(it) },
+                onDeleteSession = { coordinator.deleteSession(it) },
+                onPatchTriage = { id, parked, cluster, waitingOn ->
+                    coordinator.patchTriage(
+                        sessionId = id,
+                        parked = parked,
+                        cluster = cluster,
+                        waitingOn = waitingOn,
+                    )
+                },
+                onRefreshFolders = { coordinator.refreshFolders(it) },
+                onLaunchSession = { cwd, title ->
+                    coordinator.launchOrCreateSession(rawFolderInput = cwd, title = title)
+                },
+            ) { usesSidebar ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.canvas)
+                        .imePadding(),
+                ) {
+                    SessionHeaderBar(
+                        header = projection.header,
+                        usesSidebar = usesSidebar,
+                        needsDecisionBadgeCount = projection.drawer.needsDecisionBadgeCount,
+                        onOpenDrawer = { drawerOpen = true },
+                        onOpenSettings = { showSettings = true },
+                    )
 
-            when (state.activeTab) {
-                ActiveWorkspaceTab.SESSION -> {
-                    SessionTranscriptTab(
-                        detail = detail,
-                        liveThinkingMsgId = state.replica.liveThinkingMsgId,
-                        loadingDetail = state.loadingDetail,
-                        loadingOlder = state.loadingOlder,
-                        onLoadOlder = coordinator::loadOlderMessages,
-                        onCopiedNotice = onNotice,
-                        modifier = Modifier.weight(1f),
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(colors.border),
                     )
-                    ComposerBar(
-                        enabled = state.viewedSessionId != null &&
-                            state.connectionStatus == ConnectionStatus.LIVE,
-                        draft = state.currentPromptDraft(),
-                        attachments = state.currentAttachments(),
-                        availableCommands = state.replica.availableCommands,
-                        sessionPhase = currentSummary?.phase,
-                        pendingOutbox = state.pendingOutbox?.takeIf { it.sessionId == state.viewedSessionId },
-                        onDraftChange = coordinator::updatePromptDraft,
-                        onAddAttachment = coordinator::addAttachment,
-                        onAttachmentError = onNotice,
-                        onRemoveAttachment = coordinator::removeAttachment,
-                        onSendPrompt = coordinator::sendCurrentPrompt,
-                        onCancelTurn = coordinator::cancelActiveTurn,
-                        onRetryOutbox = coordinator::retryFailedPrompt,
-                        onDismissOutbox = coordinator::dismissFailedPrompt,
-                    )
-                }
 
-                ActiveWorkspaceTab.BTW -> {
-                    BtwTabView(
-                        detail = detail,
-                        btwDraft = state.currentBtwDraft(),
-                        summaryNotice = state.btwSummaryNotice,
-                        onDraftChange = coordinator::updateBtwDraft,
-                        onDismissSummary = coordinator::clearBtwSummaryNotice,
-                        onBtwAction = coordinator::runBtwAction,
-                        onCopiedNotice = onNotice,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (state.connectionStatus == ConnectionStatus.DISCONNECTED && state.replica.sessions.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = "Not connected to a GravityZilla host",
+                                style = OpenCodeTextStyles.headline,
+                                color = colors.text,
+                            )
+                            Text(
+                                text = "Open Settings to enter your Tailscale HTTPS host URL.",
+                                style = OpenCodeTextStyles.footnote,
+                                color = colors.secondaryText,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 14.dp),
+                            )
+                            io.github.segfawlt.gravityzilla.ui.OpenCodePrimaryButton(onClick = { showSettings = true }) { Text("Open Settings") }
+                        }
+                    } else {
+                        SessionTranscriptView(
+                            transcript = projection.transcript,
+                            errorText = state.connectionMessage?.takeIf {
+                                state.connectionStatus == ConnectionStatus.AUTH_ERROR
+                            },
+                            unreadDone = viewed?.unreadDone == true,
+                            onLoadOlder = { coordinator.loadOlderMessages() },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = OpenCodeSpacing.s16, vertical = OpenCodeSpacing.s8),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        BackgroundWorkPanel(
+                            slice = projection.backgroundWork,
+                            expanded = bgExpanded,
+                            onToggleExpanded = { bgExpanded = !bgExpanded },
+                            modifier = Modifier.readableColumn(),
+                        )
+                        SideQuestionPanel(
+                            slice = projection.sideQuestions,
+                            expanded = btwExpanded,
+                            draft = state.currentBtwDraft(),
+                            onToggleExpanded = { btwExpanded = !btwExpanded },
+                            onDraftChange = { coordinator.updateBtwDraft(it) },
+                            onAction = { coordinator.runBtwAction(it) },
+                            onDismissSummaryNotice = { coordinator.clearBtwSummaryNotice() },
+                            modifier = Modifier.readableColumn(),
+                        )
+                        RequestDockView(
+                            slice = projection.requestDock,
+                            onReplyDialog = { reqId, choice -> coordinator.replyDialog(reqId, choice) },
+                            onReplyElicitation = { reqId, action, values ->
+                                coordinator.replyElicitation(reqId, action, values)
+                            },
+                            onToastAction = { tid, aid, token -> coordinator.triggerToastAction(tid, aid, token) },
+                            modifier = Modifier.readableColumn(),
+                        )
+                        SessionViewComposer(
+                            sessionId = viewed?.id?.value,
+                            draft = state.currentPromptDraft(),
+                            attachments = state.currentAttachments(),
+                            availableCommands = state.replica.availableCommands,
+                            models = state.replica.models,
+                            pinnedModelIds = state.replica.pinnedModelIds,
+                            quota = state.replica.quota,
+                            activeModelId = viewed?.modelId,
+                            activeModelName = projection.header.modelName,
+                            activeProviderSlug = projection.header.providerSlug,
+                            activeEffort = viewed?.effectiveEffort ?: viewed?.desiredEffort,
+                            activeMode = viewed?.mode ?: PermissionMode.DEFAULT,
+                            isWorking = projection.transcript.isWorking,
+                            pendingOutbox = state.pendingOutbox,
+                            onDraftChange = { coordinator.updatePromptDraft(it) },
+                            onAddAttachment = { coordinator.addAttachment(it) },
+                            onRemoveAttachment = { coordinator.removeAttachment(it) },
+                            onAttachmentError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                            onSend = { delivery -> coordinator.sendCurrentPrompt(delivery) },
+                            onCancelTurn = { coordinator.cancelActiveTurn() },
+                            onRetryOutbox = { coordinator.retryFailedPrompt() },
+                            onDismissOutbox = { coordinator.dismissFailedPrompt() },
+                            onOpenBtw = { btwExpanded = true },
+                            onSelectModel = { id, eff, mode ->
+                                coordinator.patchSessionModel(modelId = id, desiredEffort = eff, mode = mode)
+                            },
+                            onTogglePinModel = { coordinator.togglePinModel(it) },
+                            modifier = Modifier.readableColumn(),
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-private fun buildHeaderSubtitle(
-    summary: SessionSummaryLite?,
-    connectionStatus: ConnectionStatus,
-): String {
-    if (summary == null) {
-        return when (connectionStatus) {
-            ConnectionStatus.LIVE -> "Connected over Tailscale"
-            ConnectionStatus.CONNECTING -> "Connecting..."
-            ConnectionStatus.RECONNECTING -> "Reconnecting..."
-            ConnectionStatus.AUTH_ERROR -> "Tailscale auth denied (403)"
-            ConnectionStatus.DISCONNECTED -> "Not connected"
+@Composable
+private fun SessionHeaderBar(
+    header: OpenCodeHeaderSlice,
+    usesSidebar: Boolean,
+    needsDecisionBadgeCount: Int,
+    onOpenDrawer: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (!usesSidebar) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable { onOpenDrawer() },
+                contentAlignment = Alignment.Center,
+            ) {
+                OpenCodeIcon(
+                    symbol = SFSymbol.SidebarLeft,
+                    contentDescription = null,
+                    size = OpenCodeIconSize.Medium.dp,
+                    tint = colors.text,
+                )
+                if (needsDecisionBadgeCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent),
+                    )
+                }
+            }
+        }
+
+        AgentActivityOrb(
+            activity = header.activity,
+            isDark = colors.isDark,
+        )
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = header.title,
+                style = OpenCodeTextStyles.headline,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (header.subtitle.isNotBlank()) {
+                Text(
+                    text = header.subtitle,
+                    style = OpenCodeTextStyles.caption2,
+                    color = colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        ServerConnectionPill(
+            status = header.connectionStatus,
+            onClick = onOpenSettings,
+        )
+
+        if (header.contextFraction > 0.0) {
+            val ringColor = when (header.contextTint) {
+                ContextRingTint.Destructive -> colors.destructive
+                ContextRingTint.Warning -> colors.warning
+                ContextRingTint.Normal -> colors.accent
+            }
+            Canvas(modifier = Modifier.size(18.dp)) {
+                val stroke = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
+                drawArc(
+                    color = colors.border,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    style = stroke,
+                )
+                drawArc(
+                    color = ringColor,
+                    startAngle = -90f,
+                    sweepAngle = (header.contextFraction.toFloat() * 360f).coerceIn(0f, 360f),
+                    useCenter = false,
+                    style = stroke,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable { onOpenSettings() },
+            contentAlignment = Alignment.Center,
+        ) {
+            OpenCodeIcon(
+                symbol = SFSymbol.Gearshape,
+                contentDescription = null,
+                size = OpenCodeIconSize.Small.dp,
+                tint = colors.secondaryText,
+            )
         }
     }
-    return buildList {
-        if (summary.repoGroup.isNotBlank()) add(summary.repoGroup)
-        summary.git.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
-        if (summary.maxContextTokens > 0L) {
-            val pct = ((summary.contextTokens * 100L) / summary.maxContextTokens).coerceIn(0L, 100L)
-            add("${pct}% ctx")
+}
+
+@Composable
+private fun AgentActivityOrb(
+    activity: AgentActivityState,
+    isDark: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OpenCodeTheme.colors
+    val reduceMotion = rememberReduceMotion()
+    val animating = !reduceMotion && (
+        activity == AgentActivityState.Thinking ||
+            activity == AgentActivityState.RunningTool ||
+            activity == AgentActivityState.WaitingPermission
+        )
+    val pulsePhase = if (animating) {
+        val transition = rememberInfiniteTransition(label = "agent_orb")
+        val phase by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "orb_phase",
+        )
+        phase
+    } else {
+        0f
+    }
+
+    val coreColor = when (activity) {
+        AgentActivityState.Thinking -> colors.accent
+        AgentActivityState.RunningTool -> colors.accent
+        AgentActivityState.WaitingPermission -> colors.warning
+        AgentActivityState.Error -> colors.destructive
+        AgentActivityState.Done -> colors.diffAddedText
+        AgentActivityState.Idle -> colors.secondaryText
+    }
+    val glowAlphaBase = if (isDark) 0.42f else 0.28f
+
+    Canvas(modifier = modifier.size(20.dp)) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val pulse = if (animating) 0.78f + 0.22f * ((sin(pulsePhase) + 1f) * 0.5f) else 1f
+        val maxRadius = size.minDimension * 0.5f
+
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(coreColor.copy(alpha = glowAlphaBase * pulse), coreColor.copy(alpha = 0f)),
+                center = center,
+                radius = maxRadius,
+            ),
+            radius = maxRadius,
+            center = center,
+        )
+
+        val dotRadius = 1.15.dp.toPx()
+        val spacing = size.minDimension / 4f
+        for (gx in -1..1) {
+            for (gy in -1..1) {
+                val distSq = (gx * gx + gy * gy).toFloat()
+                val alphaFactor = when {
+                    gx == 0 && gy == 0 -> 1f
+                    distSq <= 1f -> 0.7f * pulse
+                    else -> 0.35f * pulse
+                }
+                drawCircle(
+                    color = coreColor.copy(alpha = alphaFactor.coerceIn(0.15f, 1f)),
+                    radius = if (gx == 0 && gy == 0) dotRadius * 1.4f else dotRadius,
+                    center = Offset(center.x + gx * spacing, center.y + gy * spacing),
+                )
+            }
         }
-        if (connectionStatus == ConnectionStatus.RECONNECTING) {
-            add("reconnecting")
-        }
-    }.joinToString(" · ")
+    }
+}
+
+@Composable
+private fun ServerConnectionPill(
+    status: ConnectionStatus,
+    onClick: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val dotColor = when (status) {
+        ConnectionStatus.LIVE -> colors.diffAddedText
+        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> colors.warning
+        ConnectionStatus.AUTH_ERROR -> colors.destructive
+        ConnectionStatus.DISCONNECTED -> colors.secondaryText
+    }
+    val label = when (status) {
+        ConnectionStatus.LIVE -> "Live"
+        ConnectionStatus.CONNECTING -> "Connecting"
+        ConnectionStatus.RECONNECTING -> "Reconnecting"
+        ConnectionStatus.AUTH_ERROR -> "Auth error"
+        ConnectionStatus.DISCONNECTED -> "Offline"
+    }
+    val pillShape = RoundedCornerShape(OpenCodeRadius.control)
+    Row(
+        modifier = Modifier
+            .clip(pillShape)
+            .background(colors.codeBand)
+            .openCodeHairline(pillShape)
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = label,
+            style = OpenCodeTextStyles.caption2,
+            color = colors.secondaryText,
+            maxLines = 1,
+        )
+    }
 }

@@ -1,0 +1,280 @@
+// Portions Copyright (c) 2026 Anomaly (anomalyco/opencode-mobile), MIT License.
+package io.github.segfawlt.gravityzilla.ui.markdown
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import io.github.segfawlt.gravityzilla.ui.OpenCodeColors
+import io.github.segfawlt.gravityzilla.ui.OpenCodeFonts
+import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
+import io.github.segfawlt.gravityzilla.ui.OpenCodeShape
+import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
+import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
+import io.github.segfawlt.gravityzilla.ui.SFSymbol
+import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+
+internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedString =
+    buildAnnotatedString {
+        for (run in runs) {
+            val start = length
+            append(run.text)
+            val end = length
+            if (run.code) {
+                addStyle(
+                    SpanStyle(
+                        fontFamily = OpenCodeFonts.monospace,
+                        background = colors.inlineCodeFill,
+                        color = colors.strongText,
+                    ),
+                    start,
+                    end,
+                )
+            } else {
+                val style = SpanStyle(
+                    fontWeight = if (run.bold) FontWeight.SemiBold else null,
+                    fontStyle = if (run.italic) FontStyle.Italic else null,
+                    textDecoration = when {
+                        run.strikethrough && run.link != null -> TextDecoration.combine(
+                            listOf(TextDecoration.LineThrough, TextDecoration.Underline),
+                        )
+                        run.strikethrough -> TextDecoration.LineThrough
+                        run.link != null -> TextDecoration.Underline
+                        else -> null
+                    },
+                    color = if (run.link != null) colors.link else androidx.compose.ui.graphics.Color.Unspecified,
+                )
+                addStyle(style, start, end)
+            }
+        }
+    }
+
+@Composable
+fun MarkdownBlocksView(
+    text: String,
+    isStreaming: Boolean = false,
+    modifier: Modifier = Modifier,
+    bodyStyle: TextStyle = OpenCodeTextStyles.body,
+) {
+    val blocks = rememberMarkdownBlocks(text = text, isStreaming = isStreaming)
+    SelectionContainer(modifier = modifier) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            for (block in blocks) {
+                MarkdownBlockView(block = block, bodyStyle = bodyStyle)
+            }
+        }
+    }
+}
+
+@Composable
+fun MarkdownBlockView(
+    block: OpenCodeMarkdownBlock,
+    bodyStyle: TextStyle = OpenCodeTextStyles.body,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OpenCodeTheme.colors
+    when (block) {
+        is OpenCodeMarkdownBlock.Heading -> {
+            val style = when (block.level) {
+                1 -> OpenCodeTextStyles.title2
+                2 -> OpenCodeTextStyles.title3
+                3 -> OpenCodeTextStyles.headline
+                else -> OpenCodeTextStyles.subheadline.copy(fontWeight = FontWeight.SemiBold)
+            }
+            Text(
+                text = block.content.toAnnotatedString(colors),
+                style = style,
+                color = colors.strongText,
+                modifier = modifier.fillMaxWidth().padding(top = 4.dp),
+            )
+        }
+
+        is OpenCodeMarkdownBlock.Paragraph -> {
+            Text(
+                text = block.content.toAnnotatedString(colors),
+                style = bodyStyle,
+                color = colors.defaultBodyText,
+                modifier = modifier.fillMaxWidth(),
+            )
+        }
+
+        is OpenCodeMarkdownBlock.CodeBlock -> {
+            val tokens = remember(block.code, block.language) {
+                SyntaxHighlighter.tokens(block.code, block.language)
+            }
+            val palette = SyntaxHighlighter.Palette.current
+            val annotated = remember(block.code, tokens, palette) {
+                SyntaxHighlighter.annotated(block.code, tokens, palette)
+            }
+            Column(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .clip(OpenCodeShape.card)
+                    .background(colors.codeBand)
+                    .openCodeHairline(OpenCodeShape.card),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = block.language ?: "text",
+                        style = OpenCodeTextStyles.caption2.copy(
+                            fontFamily = OpenCodeFonts.monospace,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colors.secondaryText,
+                    )
+                    CodeCopyButton(text = block.code)
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.rowDivider)
+                Text(
+                    text = annotated,
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.text,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        is OpenCodeMarkdownBlock.MermaidBlock -> {
+            MermaidDiagramView(source = block.source, modifier = modifier)
+        }
+
+        is OpenCodeMarkdownBlock.BlockQuote -> {
+            Row(
+                modifier = modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.5.dp)
+                        .background(colors.border)
+                        .padding(vertical = 8.dp),
+                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    for (inner in block.blocks) {
+                        MarkdownBlockView(
+                            block = inner,
+                            bodyStyle = bodyStyle.copy(color = colors.secondaryText),
+                        )
+                    }
+                }
+            }
+        }
+
+        is OpenCodeMarkdownBlock.BulletList -> {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = modifier.fillMaxWidth(),
+            ) {
+                for (item in block.items) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = (item.indent * 12).dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        if (item.checked != null) {
+                            OpenCodeIcon(
+                                symbol = if (item.checked) SFSymbol.CheckmarkCircleFill else SFSymbol.Circle,
+                                contentDescription = if (item.checked) "Completed" else "Incomplete",
+                                size = 15.dp,
+                                tint = if (item.checked) colors.selection else colors.tertiaryText,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        } else {
+                            Text(
+                                text = item.marker,
+                                style = bodyStyle,
+                                color = colors.secondaryText,
+                            )
+                        }
+                        Text(
+                            text = item.content.toAnnotatedString(colors),
+                            style = bodyStyle,
+                            color = colors.defaultBodyText,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        is OpenCodeMarkdownBlock.OrderedList -> {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = modifier.fillMaxWidth(),
+            ) {
+                for (item in block.items) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = (item.indent * 12).dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            text = item.marker,
+                            style = bodyStyle.copy(fontFeatureSettings = "tnum"),
+                            color = colors.secondaryText,
+                        )
+                        Text(
+                            text = item.content.toAnnotatedString(colors),
+                            style = bodyStyle,
+                            color = colors.defaultBodyText,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        is OpenCodeMarkdownBlock.Table -> {
+            MarkdownTable(table = block, modifier = modifier)
+        }
+
+        OpenCodeMarkdownBlock.ThematicBreak -> {
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = colors.rowDivider,
+                modifier = modifier.padding(vertical = 4.dp),
+            )
+        }
+    }
+}

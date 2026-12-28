@@ -13,6 +13,9 @@ import io.github.segfawlt.gravityzilla.replica.OutboxValidator
 import io.github.segfawlt.gravityzilla.replica.ReplicaEffect
 import io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot
 import io.github.segfawlt.gravityzilla.replica.ReplicaStore
+import io.github.segfawlt.gravityzilla.ui.AppTheme
+import io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme
+import io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity
 import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.BtwActionRequest
 import io.github.segfawlt.gravityzilla.wire.CasOutcome
@@ -77,6 +80,9 @@ data class AppUiState(
     val connectionMessage: String? = null,
     val isAppForeground: Boolean = true,
     val preferDarkTheme: Boolean = true,
+    val appTheme: AppTheme = AppTheme.OpenCode,
+    val appearanceColorScheme: AppearanceColorScheme = AppearanceColorScheme.System,
+    val transcriptVerbosity: TranscriptVerbosity = TranscriptVerbosity.Expanded,
     val viewedSessionId: SessionId? = null,
     val activeTab: ActiveWorkspaceTab = ActiveWorkspaceTab.SESSION,
     val loadingDetail: Boolean = false,
@@ -117,7 +123,10 @@ class AgySessionCoordinator(
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private val bootstrapMutex = Mutex()
+    private val connectionLock = Any()
+    @Volatile
     private var client: AgyRemoteClient? = null
+    @Volatile
     private var connectionGen: Long = 0L
     private var connectJob: Job? = null
     private var sseHandle: Closeable? = null
@@ -125,35 +134,83 @@ class AgySessionCoordinator(
     private var backgroundDisconnectJob: Job? = null
     private var draftPersistJob: Job? = null
     private var hydrationJob: Job? = null
+    private val coalescerJob: Job
+    private val prefsLoadJob: Job
+    @Volatile
+    private var hasExplicitSessionSelection: Boolean = false
+    @Volatile
+    private var hasExplicitAppTheme: Boolean = false
+    @Volatile
+    private var hasExplicitAppearance: Boolean = false
+    @Volatile
+    private var hasExplicitVerbosity: Boolean = false
+    private val mutatedPromptDraftIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val mutatedBtwDraftIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val lastMarkedReadByEpochSession = java.util.concurrent.ConcurrentHashMap<Pair<Long, SessionId>, Long>()
 
     init {
-        scope.launch {
+        coalescerJob = scope.launch {
             coalescer.coalescedFlow().collect { (snap, _) ->
                 _uiState.update { it.copy(replica = snap) }
                 maybeSendForegroundMarkRead()
             }
         }
-        scope.launch {
+        prefsLoadJob = scope.launch {
             val saved = prefs.loadOnce()
-            _uiState.update {
-                it.copy(
-                    serverUrl = saved.serverUrl,
-                    preferDarkTheme = saved.preferDarkTheme,
-                    viewedSessionId = saved.viewedSessionId?.let(::SessionId),
-                    promptDrafts = saved.promptDrafts,
-                    btwDrafts = saved.btwDrafts,
+            val shouldAutoConnect = connectionGen == 0L && saved.serverUrl.isNotBlank()
+            _uiState.update { cur ->
+                cur.copy(
+                    serverUrl = if (connectionGen == 0L && cur.serverUrl.isEmpty()) saved.serverUrl else cur.serverUrl,
+                    preferDarkTheme = if (hasExplicitAppearance) cur.preferDarkTheme else saved.preferDarkTheme,
+                    appTheme = if (hasExplicitAppTheme) cur.appTheme else saved.appTheme,
+                    appearanceColorScheme = if (hasExplicitAppearance) cur.appearanceColorScheme else saved.appearanceColorScheme,
+                    transcriptVerbosity = if (hasExplicitVerbosity) cur.transcriptVerbosity else saved.transcriptVerbosity,
+                    viewedSessionId = if (hasExplicitSessionSelection || cur.viewedSessionId != null) {
+                        cur.viewedSessionId
+                    } else {
+                        saved.viewedSessionId?.let(::SessionId)
+                    },
+                    promptDrafts = saved.promptDrafts.filterKeys { it !in mutatedPromptDraftIds } + cur.promptDrafts,
+                    btwDrafts = saved.btwDrafts.filterKeys { it !in mutatedBtwDraftIds } + cur.btwDrafts,
                 )
             }
-            if (saved.serverUrl.isNotBlank()) {
-                connect(saved.serverUrl)
+            if (mutatedPromptDraftIds.isNotEmpty() || mutatedBtwDraftIds.isNotEmpty()) {
+                scheduleDraftPersist()
+            }
+            if (shouldAutoConnect) {
+                connectIfUntouched(saved.serverUrl)
             }
         }
     }
 
     fun setThemePreference(preferDark: Boolean) {
-        _uiState.update { it.copy(preferDarkTheme = preferDark) }
+        hasExplicitAppearance = true
+        val scheme = if (preferDark) AppearanceColorScheme.Dark else AppearanceColorScheme.Light
+        _uiState.update { it.copy(preferDarkTheme = preferDark, appearanceColorScheme = scheme) }
         scope.launch { prefs.savePreferDarkTheme(preferDark) }
+    }
+
+    fun setAppTheme(theme: AppTheme) {
+        hasExplicitAppTheme = true
+        _uiState.update { it.copy(appTheme = theme) }
+        scope.launch { prefs.saveAppTheme(theme) }
+    }
+
+    fun setAppearanceColorScheme(scheme: AppearanceColorScheme) {
+        hasExplicitAppearance = true
+        _uiState.update {
+            it.copy(
+                appearanceColorScheme = scheme,
+                preferDarkTheme = scheme.isDark ?: it.preferDarkTheme,
+            )
+        }
+        scope.launch { prefs.saveAppearanceColorScheme(scheme) }
+    }
+
+    fun setTranscriptVerbosity(verbosity: TranscriptVerbosity) {
+        hasExplicitVerbosity = true
+        _uiState.update { it.copy(transcriptVerbosity = verbosity) }
+        scope.launch { prefs.saveTranscriptVerbosity(verbosity) }
     }
 
     fun setActiveTab(tab: ActiveWorkspaceTab) {
@@ -189,70 +246,87 @@ class AgySessionCoordinator(
     }
 
     fun connect(rawUrl: String) {
+        connectInternal(rawUrl = rawUrl, onlyIfUntouched = false)
+    }
+
+    private fun connectIfUntouched(rawUrl: String) {
+        connectInternal(rawUrl = rawUrl, onlyIfUntouched = true)
+    }
+
+    private fun connectInternal(rawUrl: String, onlyIfUntouched: Boolean) {
         val normalized = normalizeHubBaseUrl(rawUrl).getOrElse { err ->
-            _uiState.update {
-                it.copy(
-                    connectionStatus = ConnectionStatus.DISCONNECTED,
-                    connectionMessage = err.message,
-                    snackbarMessage = err.message,
-                )
-            }
-            return
-        }
-
-        connectJob?.cancel()
-        hydrationJob?.cancel()
-        closeSseStream()
-        val gen = ++connectionGen
-        lastMarkedReadByEpochSession.clear()
-
-        val remote = runCatching { clientFactory(normalized, sharedPool) }.getOrElse { err ->
-            _uiState.update {
-                it.copy(
-                    connectionStatus = ConnectionStatus.DISCONNECTED,
-                    connectionMessage = err.message,
-                )
-            }
-            return
-        }
-        client = remote
-        _uiState.update {
-            it.copy(
-                serverUrl = normalized,
-                connectionStatus = ConnectionStatus.CONNECTING,
-                connectionMessage = "Connecting over Tailscale...",
-            )
-        }
-        connectJob = scope.launch {
-            prefs.saveServerUrl(normalized)
-            runCatching { remote.health() }
-                .onFailure { err ->
-                    if (err is CancellationException) throw err
-                    if (connectionGen == gen && client === remote) {
-                        handleTransportError(err)
-                    }
-                    return@launch
+            if (!onlyIfUntouched) {
+                _uiState.update {
+                    it.copy(
+                        connectionStatus = ConnectionStatus.DISCONNECTED,
+                        connectionMessage = err.message,
+                        snackbarMessage = err.message,
+                    )
                 }
-            if (connectionGen == gen && client === remote) {
-                resyncBootstrapAndHydrate(openSseAfter = true, expectedGen = gen, expectedRemote = remote)
+            }
+            return
+        }
+
+        synchronized(connectionLock) {
+            if (onlyIfUntouched && connectionGen != 0L) return
+            connectJob?.cancel()
+            hydrationJob?.cancel()
+            closeSseStream()
+            val gen = ++connectionGen
+            lastMarkedReadByEpochSession.clear()
+
+            val remote = runCatching { clientFactory(normalized, sharedPool) }.getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        connectionStatus = ConnectionStatus.DISCONNECTED,
+                        connectionMessage = err.message,
+                    )
+                }
+                return
+            }
+            client = remote
+            _uiState.update {
+                it.copy(
+                    serverUrl = normalized,
+                    connectionStatus = ConnectionStatus.CONNECTING,
+                    connectionMessage = "Connecting over Tailscale...",
+                )
+            }
+            connectJob = scope.launch {
+                if (!onlyIfUntouched) {
+                    prefs.saveServerUrl(normalized)
+                }
+                runCatching { remote.health() }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (connectionGen == gen && client === remote) {
+                            handleTransportError(err)
+                        }
+                        return@launch
+                    }
+                if (connectionGen == gen && client === remote) {
+                    resyncBootstrapAndHydrate(openSseAfter = true, expectedGen = gen, expectedRemote = remote)
+                }
             }
         }
     }
 
     fun disconnect() {
-        connectionGen++
-        connectJob?.cancel()
-        connectJob = null
-        hydrationJob?.cancel()
-        hydrationJob = null
-        closeSseStream()
-        client = null
-        lastMarkedReadByEpochSession.clear()
-        _uiState.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.DISCONNECTED,
-                connectionMessage = "Disconnected",
-            )
+        synchronized(connectionLock) {
+            connectionGen++
+            connectJob?.cancel()
+            connectJob = null
+            hydrationJob?.cancel()
+            hydrationJob = null
+            closeSseStream()
+            client = null
+            lastMarkedReadByEpochSession.clear()
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    connectionMessage = "Disconnected",
+                )
+            }
         }
     }
 
@@ -274,7 +348,7 @@ class AgySessionCoordinator(
             }
             if (connectionGen != expectedGen || client !== remote) return
             if (prevEpoch != 0L && prevEpoch != boot.hubEpoch) {
-                lastMarkedReadByEpochSession.clear()
+                lastMarkedReadByEpochSession.keys.removeAll { it.first != boot.hubEpoch }
             }
             replicaStore.applyBootstrap(boot)
             val snap = replicaStore.current()
@@ -283,6 +357,7 @@ class AgySessionCoordinator(
                 ?.takeIf { id -> snap.sessions[id]?.lifecycle?.isActive == true }
                 ?: snap.activeSessionsSorted().firstOrNull()?.id
 
+            hasExplicitSessionSelection = true
             _uiState.update {
                 it.copy(
                     replica = snap,
@@ -303,6 +378,7 @@ class AgySessionCoordinator(
     }
 
     fun selectSession(sessionId: SessionId) {
+        hasExplicitSessionSelection = true
         val changed = _uiState.value.viewedSessionId != sessionId
         _uiState.update {
             it.copy(
@@ -378,6 +454,7 @@ class AgySessionCoordinator(
 
     fun updatePromptDraft(text: String) {
         val sid = _uiState.value.viewedSessionId?.value ?: return
+        mutatedPromptDraftIds.add(sid)
         _uiState.update {
             it.copy(promptDrafts = it.promptDrafts + (sid to text))
         }
@@ -386,6 +463,7 @@ class AgySessionCoordinator(
 
     fun updateBtwDraft(text: String) {
         val sid = _uiState.value.viewedSessionId?.value ?: return
+        mutatedBtwDraftIds.add(sid)
         _uiState.update {
             it.copy(btwDrafts = it.btwDrafts + (sid to text))
         }
@@ -494,6 +572,7 @@ class AgySessionCoordinator(
                 )
             }.onSuccess { ack ->
                 ack.session?.let { replicaStore.updateSummary(it) }
+                mutatedPromptDraftIds.add(entry.sessionId.value)
                 _uiState.update {
                     it.copy(
                         replica = replicaStore.current(),
@@ -704,6 +783,7 @@ class AgySessionCoordinator(
                     } else {
                         _uiState.value.viewedSessionId
                     }
+                    hasExplicitSessionSelection = true
                     _uiState.update {
                         it.copy(
                             replica = snap,
@@ -837,6 +917,7 @@ class AgySessionCoordinator(
                     replicaStore.updateBtwTabs(sid, resp.tabs, resp.activeTab)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                     if (action is BtwActionRequest.Prompt) {
+                        mutatedBtwDraftIds.add(sid.value)
                         _uiState.update {
                             it.copy(btwDrafts = it.btwDrafts - sid.value)
                         }
@@ -935,6 +1016,7 @@ class AgySessionCoordinator(
                         is ReplicaEffect.SessionRemoved -> {
                             if (_uiState.value.viewedSessionId == effect.sessionId) {
                                 val next = replicaStore.current().activeSessionsSorted().firstOrNull()?.id
+                                hasExplicitSessionSelection = true
                                 _uiState.update { it.copy(viewedSessionId = next) }
                                 if (next != null) {
                                     scope.launch { hydrateSessionInternal(next) }
@@ -1011,18 +1093,22 @@ class AgySessionCoordinator(
     }
 
     fun close() {
-        connectionGen++
-        connectJob?.cancel()
-        connectJob = null
-        backgroundDisconnectJob?.cancel()
-        backgroundDisconnectJob = null
-        hydrationJob?.cancel()
-        hydrationJob = null
-        draftPersistJob?.cancel()
-        draftPersistJob = null
-        closeSseStream()
-        client = null
-        lastMarkedReadByEpochSession.clear()
+        synchronized(connectionLock) {
+            connectionGen++
+            coalescerJob.cancel()
+            prefsLoadJob.cancel()
+            connectJob?.cancel()
+            connectJob = null
+            backgroundDisconnectJob?.cancel()
+            backgroundDisconnectJob = null
+            hydrationJob?.cancel()
+            hydrationJob = null
+            draftPersistJob?.cancel()
+            draftPersistJob = null
+            closeSseStream()
+            client = null
+            lastMarkedReadByEpochSession.clear()
+        }
         sharedPool.evictAll()
     }
 

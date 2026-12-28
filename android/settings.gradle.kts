@@ -18,4 +18,5 @@ rootProject.name = "gravityzilla-android"
 include(":core:wire")
 include(":core:replica")
 include(":core:net")
+include(":core:ui")
 include(":app")

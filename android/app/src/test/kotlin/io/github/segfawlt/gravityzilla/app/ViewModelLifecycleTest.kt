@@ -363,4 +363,120 @@ class ViewModelLifecycleTest {
             slowServer.shutdown()
         }
     }
+
+    @Test
+    fun appearanceAndVerbosityPreferencesPersistAcrossCoordinatorRestart() {
+        val prefs = InMemoryPrefsRepository()
+        val first = AgySessionCoordinator(scope = scope, prefs = prefs)
+        first.setAppTheme(io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight)
+        first.setAppearanceColorScheme(io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light)
+        first.setTranscriptVerbosity(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact)
+        waitUntil {
+            val saved = runBlocking { prefs.loadOnce() }
+            saved.appTheme == io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight &&
+                saved.appearanceColorScheme == io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light &&
+                saved.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact
+        }
+        first.close()
+
+        val second = AgySessionCoordinator(scope = scope, prefs = prefs)
+        waitUntil {
+            second.uiState.value.appTheme == io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight &&
+                second.uiState.value.appearanceColorScheme == io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light &&
+                second.uiState.value.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact
+        }
+        second.close()
+    }
+
+    @Test
+    fun sessionSwitchIsolatesPromptDraftsPerSession() {
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(
+                SavedClientPrefs(viewedSessionId = "sess-a"),
+            ),
+        )
+        coordinator.selectSession(SessionId("sess-a"))
+        coordinator.updatePromptDraft("draft for session A")
+        assertEquals("draft for session A", coordinator.uiState.value.currentPromptDraft())
+
+        coordinator.selectSession(SessionId("sess-b"))
+        assertEquals("", coordinator.uiState.value.currentPromptDraft())
+        coordinator.updatePromptDraft("draft for session B")
+        assertEquals("draft for session B", coordinator.uiState.value.currentPromptDraft())
+
+        coordinator.selectSession(SessionId("sess-a"))
+        assertEquals("draft for session A", coordinator.uiState.value.currentPromptDraft())
+
+        coordinator.selectSession(SessionId("sess-b"))
+        assertEquals("draft for session B", coordinator.uiState.value.currentPromptDraft())
+        coordinator.close()
+    }
+
+    @Test
+    fun resolveAppearanceFromPrefsMigratesLegacyDarkFlagOnlyWhenSchemeAbsent() {
+        assertEquals(
+            io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Dark,
+            resolveAppearanceFromPrefs(rawScheme = null, legacyDark = true),
+        )
+        assertEquals(
+            io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light,
+            resolveAppearanceFromPrefs(rawScheme = null, legacyDark = false),
+        )
+        assertEquals(
+            io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.System,
+            resolveAppearanceFromPrefs(rawScheme = null, legacyDark = null),
+        )
+        assertEquals(
+            io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light,
+            resolveAppearanceFromPrefs(rawScheme = "light", legacyDark = true),
+        )
+    }
+
+    @Test
+    fun prefsLoadOnceCompletionDoesNotClobberInFlightUserMutations() {
+        val gate = kotlinx.coroutines.CompletableDeferred<SavedClientPrefs>()
+        val loaded = java.util.concurrent.atomic.AtomicBoolean(false)
+        val backing = InMemoryPrefsRepository()
+        val delayedPrefs = object : ClientPrefsRepository by backing {
+            override suspend fun loadOnce(): SavedClientPrefs {
+                val res = gate.await()
+                loaded.set(true)
+                return res
+            }
+        }
+
+        val coordinator = AgySessionCoordinator(scope = scope, prefs = delayedPrefs)
+        coordinator.selectSession(SessionId("sess-live"))
+        coordinator.updatePromptDraft("live draft")
+        coordinator.updateBtwDraft("live btw")
+        coordinator.setAppTheme(io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight)
+        coordinator.setAppearanceColorScheme(io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light)
+        coordinator.setTranscriptVerbosity(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact)
+
+        gate.complete(
+            SavedClientPrefs(
+                viewedSessionId = "sess-stale",
+                appTheme = io.github.segfawlt.gravityzilla.ui.AppTheme.OpenCode,
+                appearanceColorScheme = io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Dark,
+                transcriptVerbosity = io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Expanded,
+                promptDrafts = mapOf("sess-live" to "stale draft", "sess-disk" to "disk draft"),
+                btwDrafts = mapOf("sess-live" to "stale btw", "sess-disk" to "disk btw"),
+            ),
+        )
+        waitUntil {
+            loaded.get() && coordinator.uiState.value.promptDrafts["sess-disk"] == "disk draft"
+        }
+
+        val state = coordinator.uiState.value
+        assertEquals(SessionId("sess-live"), state.viewedSessionId)
+        assertEquals("live draft", state.currentPromptDraft())
+        assertEquals("disk draft", state.promptDrafts["sess-disk"])
+        assertEquals("live btw", state.currentBtwDraft())
+        assertEquals("disk btw", state.btwDrafts["sess-disk"])
+        assertEquals(io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight, state.appTheme)
+        assertEquals(io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light, state.appearanceColorScheme)
+        assertEquals(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact, state.transcriptVerbosity)
+        coordinator.close()
+    }
 }

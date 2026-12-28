@@ -1,0 +1,72 @@
+// Portions Copyright (c) 2026 Anomaly (anomalyco/opencode-mobile), MIT License.
+package io.github.segfawlt.gravityzilla.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class OpenCodeThemeTest {
+    @Test
+    fun allCuratedThemesResolveLightAndDarkWithNonZeroAlphaAndValidLuminance() {
+        assertEquals(48, AppTheme.entries.size) // System + 47 curated desktop themes
+        for (theme in AppTheme.entries) {
+            val light = OpenCodeColors.resolve(theme, isDark = false)
+            val dark = OpenCodeColors.resolve(theme, isDark = true)
+
+            assertTrue("${theme.name} light canvas alpha", light.canvas.alpha > 0f)
+            assertTrue("${theme.name} dark canvas alpha", dark.canvas.alpha > 0f)
+            assertTrue("${theme.name} light text alpha", light.text.alpha > 0f)
+            assertTrue("${theme.name} dark text alpha", dark.text.alpha > 0f)
+
+            val lightLum = light.variant.canvas.relativeLuminance
+            val darkLum = dark.variant.canvas.relativeLuminance
+            assertTrue(
+                "${theme.name} expected light canvas ($lightLum) > dark canvas ($darkLum)",
+                lightLum > darkLum,
+            )
+
+            // OKLab endpoints: tone 0 == canvas, tone 1 == strongText.
+            assertEquals("${theme.name} bodyText(0)", light.canvas, light.bodyText(0.0))
+            assertEquals("${theme.name} bodyText(1)", light.strongText, light.bodyText(1.0))
+            assertEquals("${theme.name} dark bodyText(0)", dark.canvas, dark.bodyText(0.0))
+            assertEquals("${theme.name} dark bodyText(1)", dark.strongText, dark.bodyText(1.0))
+        }
+    }
+
+    @Test
+    fun highContrastProducesStrongerBorderAndRowDividerContrast() {
+        for (theme in listOf(AppTheme.OpenCode, AppTheme.GitHub, AppTheme.TokyoNight)) {
+            for (isDark in listOf(false, true)) {
+                val normal = OpenCodeColors.resolve(theme, isDark = isDark, highContrast = false)
+                val high = OpenCodeColors.resolve(theme, isDark = isDark, highContrast = true)
+                val canvas = normal.variant.canvas
+                val normalBorderContrast = ThemeRGBA(
+                    normal.border.red.toDouble(),
+                    normal.border.green.toDouble(),
+                    normal.border.blue.toDouble(),
+                    normal.border.alpha.toDouble(),
+                ).contrastRatio(canvas)
+                val highBorderContrast = ThemeRGBA(
+                    high.border.red.toDouble(),
+                    high.border.green.toDouble(),
+                    high.border.blue.toDouble(),
+                    high.border.alpha.toDouble(),
+                ).contrastRatio(canvas)
+                assertTrue(
+                    "${theme.name} isDark=$isDark expected high border contrast ($highBorderContrast) >= normal ($normalBorderContrast)",
+                    highBorderContrast >= normalBorderContrast,
+                )
+                assertNotEquals(normal.rowDivider, high.rowDivider)
+            }
+        }
+    }
+
+    @Test
+    fun providerIconResolvesExactConsoleCanonicalAndFallbackAssets() {
+        assertEquals("provider-anthropic", ProviderIcon.assetName("anthropic"))
+        assertEquals("provider-openai", ProviderIcon.assetName("console-openai"))
+        assertEquals("provider-google", ProviderIcon.assetName("unknown-custom", canonical = "google"))
+        assertEquals("provider-synthetic", ProviderIcon.assetName("totally-unknown-provider"))
+    }
+}
