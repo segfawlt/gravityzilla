@@ -18,11 +18,12 @@ use crate::coordinator::{
 };
 use crate::domain::triage::TriageDag;
 use crate::providers::acp::{configure_child_safety, kill_process_group};
+use crate::providers::btw_runner::spawn_clean_btw_conversation;
 use crate::providers::gemini_web::{
     GwChatBinding, fetch_web_chat_messages, save_chat_bindings_0600,
 };
 use crate::store::meta_store::SessionMetaEntry;
-use crate::store::transcript_store::is_valid_session_filename;
+use crate::store::transcript_store::{TranscriptPageError, is_valid_session_filename};
 use crate::{AppContext, UNDO_ARCHIVE_TTL_MS, now_ms};
 
 async fn git_output_with_timeout(repo_cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
@@ -363,6 +364,7 @@ impl AppContext {
                     messages: Vec::new(),
                     working: false,
                     queued_prompts: Vec::new(),
+                    conversation_id: None,
                 }],
                 active_btw_tab: Some("btw-1".into()),
                 external_run_anchor: None,
@@ -410,9 +412,19 @@ impl AppContext {
     pub(crate) async fn get_session_detail_op(
         &self,
         id: &str,
+        limit: Option<usize>,
+        before_id: Option<&str>,
     ) -> Result<(SessionDetailEnvelope, String), CoordinatorErr> {
         if !is_valid_session_filename(id) {
             return Err(CoordinatorErr::not_found());
+        }
+        if let Some(lim) = limit
+            && !(1..=500).contains(&lim)
+        {
+            return Err(CoordinatorErr::json(
+                StatusCode::BAD_REQUEST,
+                "limit must be between 1 and 500",
+            ));
         }
         let sid = SessionId::from(id);
         if !self.meta_store.read().sessions.contains_key(&sid) {
@@ -447,7 +459,15 @@ impl AppContext {
             let _ = self.transcript_store.remove_session_transcript(&sid).await;
             return Err(CoordinatorErr::not_found());
         };
-        let messages = t_guard.snapshot_messages();
+        let page = match t_guard.snapshot_page(limit, before_id.filter(|s| !s.is_empty())) {
+            Ok(p) => p,
+            Err(TranscriptPageError::UnknownBeforeId) => {
+                return Err(CoordinatorErr::json(
+                    StatusCode::BAD_REQUEST,
+                    "unknown before_id",
+                ));
+            }
+        };
         drop(t_guard);
 
         let full_margin = self.load_margin_for_session(acp_sid.as_deref());
@@ -456,10 +476,12 @@ impl AppContext {
             hub_epoch,
             snapshot_seq,
             summary,
-            messages,
+            messages: page.messages,
             btw_tabs,
             active_btw_tab,
             full_margin,
+            has_older: page.has_older,
+            total_messages: page.total_messages,
         };
         Ok((envelope, cursor))
     }
@@ -527,7 +549,7 @@ impl AppContext {
         let sid = SessionId::from(id.as_str());
         let now = now_ms();
 
-        let (acp_sid, child_pid, gw_cancel_tx, persisted, cfg_to_save, inbox) = {
+        let (acp_sid, child_pid, btw_pids, btw_cids, gw_cancel_tx, persisted, cfg_to_save, inbox) = {
             let mut meta = self.meta_store.write();
             let Some(entry) = meta.sessions.get(&sid) else {
                 return Err(CoordinatorErr::not_found());
@@ -560,6 +582,13 @@ impl AppContext {
                 ));
             }
 
+            let btw_cids: Vec<String> = entry
+                .btw_tabs
+                .iter()
+                .filter_map(|t| t.conversation_id.clone())
+                .filter(|c| !c.trim().is_empty())
+                .collect();
+            let btw_pids = self.coordinator.abort_all_btw_tabs(&sid);
             let (child_pid, gw_cancel_tx) = abort_session_runtime(self, &sid);
             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
             meta.remove_session(&sid);
@@ -579,7 +608,16 @@ impl AppContext {
             meta.idle_notify.notify_waiters();
             let persisted = meta.to_persisted_meta_file();
             let inbox = meta.toast_engine.inbox();
-            (acp_sid, child_pid, gw_cancel_tx, persisted, cfg_to_save, inbox)
+            (
+                acp_sid,
+                child_pid,
+                btw_pids,
+                btw_cids,
+                gw_cancel_tx,
+                persisted,
+                cfg_to_save,
+                inbox,
+            )
         };
 
         if let Some(ref cid) = acp_sid {
@@ -588,6 +626,16 @@ impl AppContext {
 
         if let Some(pid) = child_pid {
             kill_process_group(pid);
+        }
+        for pid in btw_pids {
+            kill_process_group(pid);
+        }
+        if !btw_cids.is_empty()
+            && let Some(bin) = self.resolve_btw_binary()
+        {
+            for cid in btw_cids {
+                spawn_clean_btw_conversation(bin.clone(), cid);
+            }
         }
         if let Some(tx) = gw_cancel_tx {
             let _ = tx.send(true);
@@ -924,6 +972,7 @@ impl AppContext {
                     messages: Vec::new(),
                     working: false,
                     queued_prompts: Vec::new(),
+                    conversation_id: None,
                 }],
                 active_btw_tab: Some("btw-1".into()),
                 ..Default::default()
@@ -1072,6 +1121,7 @@ impl AppContext {
                         messages: Vec::new(),
                         working: false,
                         queued_prompts: Vec::new(),
+                        conversation_id: None,
                     }],
                     active_btw_tab: Some("btw-1".into()),
                     ..Default::default()

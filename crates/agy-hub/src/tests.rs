@@ -1589,6 +1589,7 @@ async fn create_session_fork_validates_parent_and_clones_state_with_fresh_btw() 
             messages: Vec::new(),
             working: false,
             queued_prompts: Vec::new(),
+            conversation_id: None,
         });
     }
     ctx.transcript_store

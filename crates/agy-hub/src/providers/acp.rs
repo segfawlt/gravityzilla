@@ -73,6 +73,10 @@ pub fn resolve_agy_agent_command() -> Option<(PathBuf, Vec<String>)> {
     )
 }
 
+pub fn resolve_agy_cli_binary() -> Option<PathBuf> {
+    resolve_agy_agent_command().and_then(|(path, args)| (!args.is_empty()).then_some(path))
+}
+
 pub fn resolve_agy_agent_command_with_env(
     agy_agent_bin: Option<&std::ffi::OsStr>,
     path_var: Option<&std::ffi::OsStr>,

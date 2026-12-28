@@ -1292,7 +1292,7 @@ async fn spawn_and_handshake(
     Ok(AcpWorkerHandle { shared: sh })
 }
 
-async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     r: &mut R,
     buf: &mut Vec<u8>,
     max: usize,

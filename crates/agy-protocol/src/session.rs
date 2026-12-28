@@ -643,6 +643,8 @@ pub struct BtwTab {
     pub working: bool,
     #[serde(default)]
     pub queued_prompts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -768,6 +770,10 @@ pub struct SessionDetailEnvelope {
     pub active_btw_tab: Option<String>,
     #[serde(default)]
     pub full_margin: MarginSummary,
+    #[serde(default)]
+    pub has_older: bool,
+    #[serde(default)]
+    pub total_messages: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

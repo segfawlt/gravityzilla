@@ -53,6 +53,13 @@ pub(crate) struct ActiveTurn {
     pub(crate) child_pid: Option<u32>,
 }
 
+pub(crate) struct ActiveBtwTask {
+    pub(crate) abort_handle: AbortHandle,
+    pub(crate) aborted: Arc<AtomicBool>,
+    pub(crate) turn_gen: u64,
+    pub(crate) child_pid: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionRuntime {
     pub(crate) active_turn: Option<ActiveTurn>,
@@ -61,6 +68,8 @@ pub(crate) struct SessionRuntime {
     pub(crate) queued_prompts: VecDeque<AcpPromptJob>,
     pub(crate) compact_gate: AutoCompactGate,
     pub(crate) next_btw_idx: u32,
+    pub(crate) next_btw_turn_gen: u64,
+    pub(crate) btw_tasks: BTreeMap<String, ActiveBtwTask>,
     pub(crate) last_margin_emitted: Option<MarginSummary>,
 }
 
@@ -131,6 +140,107 @@ impl SessionCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
+    }
+
+    pub(super) fn alloc_btw_turn_gen(&self, sid: &SessionId) -> u64 {
+        self.with_runtime_mut(|rt_map| {
+            let rt = rt_map.entry(sid.clone()).or_default();
+            rt.next_btw_turn_gen = rt.next_btw_turn_gen.saturating_add(1).max(1);
+            rt.next_btw_turn_gen
+        })
+    }
+
+    pub(super) fn insert_btw_task(
+        &self,
+        sid: &SessionId,
+        tab_id: String,
+        task: ActiveBtwTask,
+    ) -> Option<u32> {
+        self.with_runtime_mut(|rt_map| {
+            let rt = rt_map.entry(sid.clone()).or_default();
+            let prev = rt.btw_tasks.insert(tab_id, task);
+            prev.and_then(|t| {
+                t.aborted.store(true, Ordering::Release);
+                t.abort_handle.abort();
+                t.child_pid
+            })
+        })
+    }
+
+    pub(super) fn set_btw_child_pid(
+        &self,
+        sid: &SessionId,
+        tab_id: &str,
+        turn_gen: u64,
+        pid: Option<u32>,
+    ) -> bool {
+        self.with_runtime_mut(|rt_map| {
+            let Some(task) = rt_map.get_mut(sid).and_then(|rt| rt.btw_tasks.get_mut(tab_id)) else {
+                return pid.is_none();
+            };
+            if task.turn_gen != turn_gen || task.aborted.load(Ordering::Acquire) {
+                return pid.is_none();
+            }
+            task.child_pid = pid;
+            true
+        })
+    }
+
+    pub(super) fn clear_btw_task_if_gen(&self, sid: &SessionId, tab_id: &str, turn_gen: u64) {
+        self.with_runtime_mut(|rt_map| {
+            let should_remove = rt_map
+                .get(sid)
+                .and_then(|rt| rt.btw_tasks.get(tab_id))
+                .is_some_and(|t| t.turn_gen == turn_gen);
+            if should_remove && let Some(rt) = rt_map.get_mut(sid) {
+                rt.btw_tasks.remove(tab_id);
+            }
+        });
+    }
+
+    pub(super) fn abort_btw_tab(&self, sid: &SessionId, tab_id: &str) -> Option<u32> {
+        self.with_runtime_mut(|rt_map| {
+            let task = rt_map.get_mut(sid)?.btw_tasks.remove(tab_id)?;
+            task.aborted.store(true, Ordering::Release);
+            task.abort_handle.abort();
+            task.child_pid
+        })
+    }
+
+    pub(super) fn abort_all_btw_tabs(&self, sid: &SessionId) -> Vec<u32> {
+        self.with_runtime_mut(|rt_map| {
+            let Some(rt) = rt_map.get_mut(sid) else {
+                return Vec::new();
+            };
+            std::mem::take(&mut rt.btw_tasks)
+                .into_values()
+                .filter_map(|task| {
+                    task.aborted.store(true, Ordering::Release);
+                    task.abort_handle.abort();
+                    task.child_pid
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn abort_all_btw_across_sessions(&self) -> Vec<u32> {
+        self.with_runtime_mut(|rt_map| {
+            let mut pids = Vec::new();
+            for rt in rt_map.values_mut() {
+                for task in std::mem::take(&mut rt.btw_tasks).into_values() {
+                    task.aborted.store(true, Ordering::Release);
+                    task.abort_handle.abort();
+                    if let Some(pid) = task.child_pid {
+                        pids.push(pid);
+                    }
+                }
+            }
+            pids
+        })
+    }
+
+    pub(super) fn has_active_btw_turns(&self) -> bool {
+        self.with_runtime(|rt_map| rt_map.values().any(|rt| !rt.btw_tasks.is_empty()))
     }
 
     pub(super) fn remove_runtime(&self, sid: &SessionId) {

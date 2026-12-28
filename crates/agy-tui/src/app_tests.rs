@@ -93,9 +93,12 @@ fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
                     messages: Vec::new(),
                     working: false,
                     queued_prompts: Vec::new(),
+                    conversation_id: None,
                 }],
                 active_btw_tab: Some("btw-1".into()),
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             100,
         );
@@ -326,6 +329,8 @@ fn unread_session_emits_mark_read_when_hydrated() {
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
         },
         200,
     );
@@ -724,6 +729,8 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
         },
         230,
     );
@@ -772,6 +779,8 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
         },
         250,
     );

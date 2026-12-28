@@ -395,10 +395,30 @@ impl HubClient {
         self.agy_command(&AgyCommandRequest::ReloadConfig).await
     }
 
-    pub async fn get_session_detail(&self, session_id: &str) -> Result<SessionDetailEnvelope, String> {
-        let encoded = percent_encode_component(session_id);
-        let path = format!("/v1/sessions/{encoded}");
+    pub async fn get_session_page(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+    ) -> Result<SessionDetailEnvelope, String> {
+        let encoded = percent_encode_component(id);
+        let mut params = Vec::new();
+        if let Some(lim) = limit {
+            params.push(format!("limit={lim}"));
+        }
+        if let Some(before) = before_id.filter(|s| !s.is_empty()) {
+            params.push(format!("before_id={}", percent_encode_component(before)));
+        }
+        let path = if params.is_empty() {
+            format!("/v1/sessions/{encoded}")
+        } else {
+            format!("/v1/sessions/{encoded}?{}", params.join("&"))
+        };
         self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn get_session_detail(&self, session_id: &str) -> Result<SessionDetailEnvelope, String> {
+        self.get_session_page(session_id, None, None).await
     }
 
     pub async fn get_session_margin(&self, session_id: &str) -> Result<MarginSummary, String> {

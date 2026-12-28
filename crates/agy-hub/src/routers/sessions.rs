@@ -36,11 +36,21 @@ pub(crate) async fn create_session_remote(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct GetSessionQuery {
+    limit: Option<usize>,
+    before_id: Option<String>,
+}
+
 pub(crate) async fn get_session(
     State(ctx): State<AppContext>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<GetSessionQuery>,
 ) -> Response {
-    match ctx.get_session_detail_op(&id).await {
+    match ctx
+        .get_session_detail_op(&id, query.limit, query.before_id.as_deref())
+        .await
+    {
         Ok((envelope, cursor)) => {
             let mut resp = (StatusCode::OK, Json(envelope)).into_response();
             if let Ok(val) = axum::http::HeaderValue::from_str(&cursor) {

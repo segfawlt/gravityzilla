@@ -1,11 +1,13 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agy_core::model_catalog::{
     SwitchDecision, evaluate_model_switch, is_non_reasoning_orchestrator_id,
 };
 use agy_core::quota::primary_remaining_pct;
 use agy_protocol::session::{
-    AttachmentPayload, BtwTab, ChatMessage, EffortLevel, LifecycleState, MessageRole,
+    AttachmentPayload, BtwTab, ChatMessage, EffortLevel, LifecycleState, MessageRole, ModelEntry,
     PermissionMode, PromptDelivery, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
     ToastAction, ToastRecord, ToastSeverity,
 };
@@ -16,15 +18,36 @@ use agy_protocol::wire::{
 use http::StatusCode;
 
 use crate::coordinator::{
-    CoordinatorErr, abort_session_runtime, cleanup_session_dialogs_and_elicitations,
+    ActiveBtwTask, CoordinatorErr, abort_session_runtime,
+    cleanup_session_dialogs_and_elicitations,
 };
 use crate::domain::triage::TriageDag;
-use crate::providers::acp::{kill_process_group, resolve_agy_agent_command};
+use crate::providers::acp::{
+    kill_process_group, resolve_agy_agent_command, resolve_agy_cli_binary,
+};
 use crate::providers::acp_worker::{AcpPromptJob, AcpSessionInit, MAX_QUEUED_PROMPTS};
+use crate::providers::btw_runner::{
+    BtwRunRequest, BtwStreamEvent, DEFAULT_BTW_MAX_CHARS, DEFAULT_BTW_MAX_TURNS,
+    DEFAULT_BTW_TIMEOUT, MAX_BTW_OUTPUT_BYTES, build_main_context_snapshot,
+    run_btw_turn_with_fallback, spawn_clean_btw_conversation,
+};
 use crate::providers::gemini_web::GwChatBinding;
 use crate::store::meta_store::{PersistedMetaFile, SessionMetaEntry};
 use crate::store::transcript_store::is_valid_session_filename;
 use crate::{AppContext, format_prompt_display_text, now_ms};
+
+#[derive(Clone)]
+struct LiveBtwLaunch {
+    bin: PathBuf,
+    cwd: PathBuf,
+    tab_id: String,
+    question: String,
+    asst_msg_id: String,
+    prior_messages: Vec<ChatMessage>,
+    conversation_id: Option<String>,
+    model: Option<ModelEntry>,
+    effort: Option<EffortLevel>,
+}
 
 impl AppContext {
     pub async fn dispatch_next_queued(&self, sid: String) {
@@ -1189,6 +1212,349 @@ impl AppContext {
         Ok(summary)
     }
 
+    pub(crate) fn resolve_btw_binary(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.btw_bin_override {
+            return (!p.as_os_str().is_empty()).then(|| p.clone());
+        }
+        if self.acp_bin_override.is_some() {
+            return None;
+        }
+        resolve_agy_cli_binary()
+    }
+
+    fn spawn_live_btw_turn(&self, sid: SessionId, initial: LiveBtwLaunch) {
+        let turn_gen = self.coordinator.alloc_btw_turn_gen(&sid);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ctx = self.clone();
+        let sid_for_reg = sid.clone();
+        let tab_id_for_reg = initial.tab_id.clone();
+        let aborted_for_task = aborted.clone();
+        let handle = tokio::spawn(async move {
+            if ready_rx.await.is_err() || aborted_for_task.load(Ordering::Acquire) {
+                return;
+            }
+            let mut cur = initial;
+            loop {
+                if aborted_for_task.load(Ordering::Acquire) {
+                    break;
+                }
+                let main_msgs = ctx
+                    .transcript_store
+                    .snapshot_messages(&sid)
+                    .await
+                    .unwrap_or_default();
+                let snapshot = build_main_context_snapshot(
+                    &main_msgs,
+                    DEFAULT_BTW_MAX_TURNS,
+                    DEFAULT_BTW_MAX_CHARS,
+                );
+                let run_req = BtwRunRequest {
+                    bin: cur.bin.clone(),
+                    cwd: cur.cwd.clone(),
+                    question: cur.question.clone(),
+                    snapshot,
+                    prior_messages: cur.prior_messages.clone(),
+                    conversation_id: cur.conversation_id.clone(),
+                    model: cur.model.clone(),
+                    effort: cur.effort,
+                    timeout: DEFAULT_BTW_TIMEOUT,
+                    max_output_bytes: MAX_BTW_OUTPUT_BYTES,
+                    aborted: aborted_for_task.clone(),
+                };
+                let sid_pid = sid.clone();
+                let tab_pid = cur.tab_id.clone();
+                let ctx_pid = ctx.clone();
+                let sid_ev = sid.clone();
+                let tab_ev = cur.tab_id.clone();
+                let msg_ev = cur.asst_msg_id.clone();
+                let ctx_ev = ctx.clone();
+                let aborted_ev = aborted_for_task.clone();
+
+                let outcome = run_btw_turn_with_fallback(
+                    &run_req,
+                    move |pid| ctx_pid.coordinator.set_btw_child_pid(&sid_pid, &tab_pid, turn_gen, pid),
+                    move |ev| {
+                        if aborted_ev.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut meta = ctx_ev.meta_store.write();
+                        let Some(entry) = meta.sessions.get_mut(&sid_ev) else {
+                            return;
+                        };
+                        let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_ev) else {
+                            return;
+                        };
+                        match ev {
+                            BtwStreamEvent::Init { conversation_id } => {
+                                if !conversation_id.is_empty() {
+                                    tab.conversation_id = Some(conversation_id);
+                                }
+                            }
+                            BtwStreamEvent::TextDelta { delta, .. } => {
+                                if let Some(msg) = tab.messages.iter_mut().find(|m| m.id == msg_ev) {
+                                    msg.text.push_str(&delta);
+                                } else {
+                                    tab.messages.push(ChatMessage {
+                                        id: msg_ev.clone(),
+                                        role: MessageRole::Assistant,
+                                        text: delta.clone(),
+                                        thought: None,
+                                        created_at_ms: now_ms(),
+                                        tool_calls: Vec::new(),
+                                        is_recovered: false,
+                                    });
+                                }
+                                meta.emit(HubPayload::BtwDelta {
+                                    session_id: sid_ev.0.clone(),
+                                    tab_id: tab_ev.clone(),
+                                    message_id: msg_ev.clone(),
+                                    text_delta: delta,
+                                    thought_delta: None,
+                                    tool_call: None,
+                                    done: false,
+                                });
+                            }
+                            BtwStreamEvent::ToolStep(tc) => {
+                                if let Some(msg) = tab.messages.iter_mut().find(|m| m.id == msg_ev) {
+                                    if let Some(pos) =
+                                        msg.tool_calls.iter().position(|t| t.id == tc.id)
+                                    {
+                                        msg.tool_calls[pos] = tc.clone();
+                                    } else {
+                                        msg.tool_calls.push(tc.clone());
+                                    }
+                                } else {
+                                    tab.messages.push(ChatMessage {
+                                        id: msg_ev.clone(),
+                                        role: MessageRole::Assistant,
+                                        text: String::new(),
+                                        thought: None,
+                                        created_at_ms: now_ms(),
+                                        tool_calls: vec![tc.clone()],
+                                        is_recovered: false,
+                                    });
+                                }
+                                meta.emit(HubPayload::BtwDelta {
+                                    session_id: sid_ev.0.clone(),
+                                    tab_id: tab_ev.clone(),
+                                    message_id: msg_ev.clone(),
+                                    text_delta: String::new(),
+                                    thought_delta: None,
+                                    tool_call: Some(tc),
+                                    done: false,
+                                });
+                            }
+                            BtwStreamEvent::Result(_) | BtwStreamEvent::LegacyResult(_) => {}
+                        }
+                    },
+                )
+                .await;
+
+                if aborted_for_task.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let now = now_ms();
+                let (next_launch, persisted_opt) = {
+                    let mut meta = ctx.meta_store.write();
+                    let still_owner = ctx.coordinator.with_runtime(|rt_map| {
+                        rt_map
+                            .get(&sid)
+                            .and_then(|rt| rt.btw_tasks.get(&cur.tab_id))
+                            .is_some_and(|t| {
+                                t.turn_gen == turn_gen && !t.aborted.load(Ordering::Acquire)
+                            })
+                    });
+                    if !still_owner || !meta.sessions.contains_key(&sid) {
+                        break;
+                    }
+                    let (next_q_opt, cwd, model_id, effort, updated_cid) = {
+                        let entry = meta.sessions.get_mut(&sid).unwrap();
+                        let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == cur.tab_id)
+                        else {
+                            ctx.coordinator
+                                .clear_btw_task_if_gen(&sid, &cur.tab_id, turn_gen);
+                            break;
+                        };
+                        match outcome.result {
+                            Ok(ref res) => {
+                                if !res.conversation_id.trim().is_empty() {
+                                    tab.conversation_id =
+                                        Some(res.conversation_id.trim().to_string());
+                                }
+                                if let Some(msg) =
+                                    tab.messages.iter_mut().find(|m| m.id == cur.asst_msg_id)
+                                {
+                                    if !res.response.is_empty() {
+                                        msg.text = res.response.clone();
+                                    }
+                                } else {
+                                    tab.messages.push(ChatMessage {
+                                        id: cur.asst_msg_id.clone(),
+                                        role: MessageRole::Assistant,
+                                        text: res.response.clone(),
+                                        thought: None,
+                                        created_at_ms: now,
+                                        tool_calls: Vec::new(),
+                                        is_recovered: false,
+                                    });
+                                }
+                            }
+                            Err(ref err_msg) => {
+                                let formatted = format!("Error: {err_msg}");
+                                if let Some(msg) =
+                                    tab.messages.iter_mut().find(|m| m.id == cur.asst_msg_id)
+                                {
+                                    if msg.text.is_empty() {
+                                        msg.text = formatted;
+                                    } else {
+                                        msg.text.push('\n');
+                                        msg.text.push_str(&formatted);
+                                    }
+                                } else {
+                                    tab.messages.push(ChatMessage {
+                                        id: cur.asst_msg_id.clone(),
+                                        role: MessageRole::Assistant,
+                                        text: formatted,
+                                        thought: None,
+                                        created_at_ms: now,
+                                        tool_calls: Vec::new(),
+                                        is_recovered: false,
+                                    });
+                                }
+                            }
+                        }
+                        let next_q = if !tab.queued_prompts.is_empty() {
+                            Some(tab.queued_prompts.remove(0))
+                        } else {
+                            tab.working = false;
+                            None
+                        };
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
+                        (
+                            next_q,
+                            PathBuf::from(&entry.cwd),
+                            entry.model_id.clone(),
+                            entry.effective_effort,
+                            tab.conversation_id.clone(),
+                        )
+                    };
+
+                    let model = meta.find_model(&model_id);
+                    let next_launch = if let Some(next_q) = next_q_opt {
+                        let user_id = meta.alloc_id("bmsg");
+                        let reply_id = meta.alloc_id("bmsg");
+                        let entry = meta.sessions.get_mut(&sid).unwrap();
+                        let prior_messages = if let Some(tab) =
+                            entry.btw_tabs.iter_mut().find(|t| t.id == cur.tab_id)
+                        {
+                            let prior = tab.messages.clone();
+                            tab.messages.push(ChatMessage {
+                                id: user_id,
+                                role: MessageRole::User,
+                                text: next_q.clone(),
+                                thought: None,
+                                created_at_ms: now,
+                                tool_calls: Vec::new(),
+                                is_recovered: false,
+                            });
+                            tab.messages.push(ChatMessage {
+                                id: reply_id.clone(),
+                                role: MessageRole::Assistant,
+                                text: String::new(),
+                                thought: None,
+                                created_at_ms: now,
+                                tool_calls: Vec::new(),
+                                is_recovered: false,
+                            });
+                            tab.working = true;
+                            prior
+                        } else {
+                            Vec::new()
+                        };
+                        Some(LiveBtwLaunch {
+                            bin: cur.bin.clone(),
+                            cwd,
+                            tab_id: cur.tab_id.clone(),
+                            question: next_q,
+                            asst_msg_id: reply_id,
+                            prior_messages,
+                            conversation_id: updated_cid,
+                            model,
+                            effort: Some(effort),
+                        })
+                    } else {
+                        ctx.coordinator
+                            .clear_btw_task_if_gen(&sid, &cur.tab_id, turn_gen);
+                        None
+                    };
+
+                    let entry = &meta.sessions[&sid];
+                    let tabs = entry.btw_tabs.clone();
+                    let active_tab = entry.active_btw_tab.clone();
+                    if next_launch.is_some() {
+                        meta.emit(HubPayload::BtwDelta {
+                            session_id: sid.0.clone(),
+                            tab_id: cur.tab_id.clone(),
+                            message_id: cur.asst_msg_id.clone(),
+                            text_delta: String::new(),
+                            thought_delta: None,
+                            tool_call: None,
+                            done: true,
+                        });
+                        meta.emit(HubPayload::BtwUpdated {
+                            session_id: sid.0.clone(),
+                            tabs,
+                            active_tab,
+                        });
+                    } else {
+                        meta.emit(HubPayload::BtwUpdated {
+                            session_id: sid.0.clone(),
+                            tabs,
+                            active_tab,
+                        });
+                        meta.emit(HubPayload::BtwDelta {
+                            session_id: sid.0.clone(),
+                            tab_id: cur.tab_id.clone(),
+                            message_id: cur.asst_msg_id.clone(),
+                            text_delta: String::new(),
+                            thought_delta: None,
+                            tool_call: None,
+                            done: true,
+                        });
+                    }
+                    meta.mark_dirty(true);
+                    meta.idle_notify.notify_waiters();
+                    (next_launch, Some(meta.to_persisted_meta_file()))
+                };
+                if let Some(p) = persisted_opt {
+                    ctx.persist_meta_snapshot(&p);
+                }
+                match next_launch {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+        });
+
+        let prev_pid = self.coordinator.insert_btw_task(
+            &sid_for_reg,
+            tab_id_for_reg,
+            ActiveBtwTask {
+                abort_handle: handle.abort_handle(),
+                aborted,
+                turn_gen,
+                child_pid: None,
+            },
+        );
+        if let Some(pid) = prev_pid {
+            kill_process_group(pid);
+        }
+        let _ = ready_tx.send(());
+    }
+
     pub(crate) async fn btw_action_op(
         &self,
         id: String,
@@ -1226,6 +1592,7 @@ impl AppContext {
                         Some(entry) => match entry.btw_tabs.iter().position(|t| &t.id == tab_id) {
                             None => None,
                             Some(pos) => {
+                                let btw_pid = self.coordinator.abort_btw_tab(&sid, tab_id);
                                 let tab = entry.btw_tabs.remove(pos);
                                 if entry.active_btw_tab.as_deref() == Some(tab_id.as_str()) {
                                     entry.active_btw_tab =
@@ -1239,12 +1606,13 @@ impl AppContext {
                                     entry.model_name.clone(),
                                     entry.provider,
                                     tab.messages,
+                                    btw_pid,
                                 ))
                             }
                         },
                     }
                 };
-                let (parent_cwd, parent_repo, model_id, model_name, provider, tab_msgs) =
+                let (parent_cwd, parent_repo, model_id, model_name, provider, tab_msgs, btw_pid) =
                     extracted?;
                 let slot_number = meta.alloc_first_free_slot();
                 let title = tab_msgs
@@ -1291,6 +1659,7 @@ impl AppContext {
                         messages: Vec::new(),
                         working: false,
                         queued_prompts: Vec::new(),
+                        conversation_id: None,
                     }],
                     active_btw_tab: Some("btw-1".into()),
                     ..Default::default()
@@ -1309,6 +1678,7 @@ impl AppContext {
                     active_tab: active_tab.clone(),
                 });
                 meta.mark_dirty(true);
+                meta.idle_notify.notify_waiters();
                 let persisted = meta.to_persisted_meta_file();
                 Some((
                     BtwActionResponse {
@@ -1319,9 +1689,10 @@ impl AppContext {
                     },
                     tab_msgs,
                     persisted,
+                    btw_pid,
                 ))
             })();
-            let Some((resp_obj, tab_msgs, persisted)) = promote_res else {
+            let Some((resp_obj, tab_msgs, persisted, btw_pid)) = promote_res else {
                 drop(child_t_guard);
                 let _ = self
                     .transcript_store
@@ -1329,6 +1700,9 @@ impl AppContext {
                     .await;
                 return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
             };
+            if let Some(pid) = btw_pid {
+                kill_process_group(pid);
+            }
             for m in &tab_msgs {
                 child_t_guard.fold_message(m.clone());
             }
@@ -1362,13 +1736,17 @@ impl AppContext {
             }
         }
 
-        let (resp_obj, persisted_opt) = {
+        let btw_bin = self.resolve_btw_binary();
+        let (resp_obj, persisted_opt, kill_pid, clean_cid, launch_opt) = {
             let mut meta = self.meta_store.write();
             if !meta.sessions.contains_key(&sid) {
                 return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
             }
             let mut summary_text = None;
             let mut dirty = true;
+            let mut kill_pid: Option<u32> = None;
+            let mut clean_cid: Option<String> = None;
+            let mut launch_opt: Option<LiveBtwLaunch> = None;
 
             match req {
                 BtwActionRequest::NewTab { model_id } => {
@@ -1388,17 +1766,23 @@ impl AppContext {
                         messages: Vec::new(),
                         working: false,
                         queued_prompts: Vec::new(),
+                        conversation_id: None,
                     });
                     entry.active_btw_tab = Some(tid);
                     entry.rev = entry.rev.saturating_add(1);
                 }
                 BtwActionRequest::CloseTab { tab_id } => {
+                    kill_pid = self.coordinator.abort_btw_tab(&sid, &tab_id);
                     let entry = meta.sessions.get_mut(&sid).unwrap();
-                    entry.btw_tabs.retain(|t| t.id != tab_id);
+                    if let Some(pos) = entry.btw_tabs.iter().position(|t| t.id == tab_id) {
+                        let removed = entry.btw_tabs.remove(pos);
+                        clean_cid = removed.conversation_id.filter(|c| !c.trim().is_empty());
+                    }
                     if entry.active_btw_tab.as_deref() == Some(tab_id.as_str()) {
                         entry.active_btw_tab = entry.btw_tabs.last().map(|t| t.id.clone());
                     }
                     entry.rev = entry.rev.saturating_add(1);
+                    meta.idle_notify.notify_waiters();
                 }
                 BtwActionRequest::SelectTab { tab_id } => {
                     let entry = meta.sessions.get_mut(&sid).unwrap();
@@ -1409,11 +1793,16 @@ impl AppContext {
                     entry.rev = entry.rev.saturating_add(1);
                 }
                 BtwActionRequest::ClearTab { tab_id } => {
+                    kill_pid = self.coordinator.abort_btw_tab(&sid, &tab_id);
                     let entry = meta.sessions.get_mut(&sid).unwrap();
                     if let Some(t) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) {
                         t.messages.clear();
+                        t.working = false;
+                        t.queued_prompts.clear();
+                        clean_cid = t.conversation_id.take().filter(|c| !c.trim().is_empty());
                     }
                     entry.rev = entry.rev.saturating_add(1);
+                    meta.idle_notify.notify_waiters();
                 }
                 BtwActionRequest::SummarizeTab { tab_id } => {
                     dirty = false;
@@ -1430,6 +1819,7 @@ impl AppContext {
                     );
                 }
                 BtwActionRequest::AbortTab { tab_id } => {
+                    kill_pid = self.coordinator.abort_btw_tab(&sid, &tab_id);
                     let entry = meta.sessions.get_mut(&sid).unwrap();
                     let Some(t) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
                         return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
@@ -1437,40 +1827,114 @@ impl AppContext {
                     t.working = false;
                     t.queued_prompts.clear();
                     entry.rev = entry.rev.saturating_add(1);
+                    meta.idle_notify.notify_waiters();
                 }
                 BtwActionRequest::Prompt {
                     tab_id,
                     text,
                     attachments,
                 } => {
-                    let msg_id = meta.alloc_id("bmsg");
-                    let reply_id = meta.alloc_id("bmsg");
                     let (_, display_text) = format_prompt_display_text(&text, &attachments);
-                    let entry = meta.sessions.get_mut(&sid).unwrap();
-                    let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
-                        return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
-                    };
-                    tab.messages.push(ChatMessage {
-                        id: msg_id,
-                        role: MessageRole::User,
-                        text: display_text.clone(),
-                        thought: None,
-                        created_at_ms: now,
-                        tool_calls: Vec::new(),
-                        is_recovered: false,
-                    });
-                    tab.messages.push(ChatMessage {
-                        id: reply_id,
-                        role: MessageRole::Assistant,
-                        text: format!("[/btw] {display_text}"),
-                        thought: None,
-                        created_at_ms: now,
-                        tool_calls: Vec::new(),
-                        is_recovered: false,
-                    });
-                    entry.active_btw_tab = Some(tab_id);
-                    entry.rev = entry.rev.saturating_add(1);
-                    entry.updated_at_ms = now;
+                    if let Some(bin) = btw_bin.clone() {
+                        let (cwd, model_id, effort) = {
+                            let entry = &meta.sessions[&sid];
+                            (
+                                PathBuf::from(&entry.cwd),
+                                entry.model_id.clone(),
+                                entry.effective_effort,
+                            )
+                        };
+                        let model = meta.find_model(&model_id);
+                        let is_working = meta.sessions[&sid]
+                            .btw_tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .ok_or(CoordinatorErr::Empty(StatusCode::NOT_FOUND))?
+                            .working;
+                        if is_working {
+                            let entry = meta.sessions.get_mut(&sid).unwrap();
+                            let tab = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+                            if tab.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
+                                return Err(CoordinatorErr::json(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    "too many queued /btw prompts",
+                                ));
+                            }
+                            tab.queued_prompts.push(display_text);
+                            entry.active_btw_tab = Some(tab_id);
+                            entry.rev = entry.rev.saturating_add(1);
+                            entry.updated_at_ms = now;
+                        } else {
+                            let msg_id = meta.alloc_id("bmsg");
+                            let reply_id = meta.alloc_id("bmsg");
+                            let entry = meta.sessions.get_mut(&sid).unwrap();
+                            let tab = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+                            let prior_messages = tab.messages.clone();
+                            let conversation_id = tab.conversation_id.clone();
+                            tab.messages.push(ChatMessage {
+                                id: msg_id,
+                                role: MessageRole::User,
+                                text: display_text.clone(),
+                                thought: None,
+                                created_at_ms: now,
+                                tool_calls: Vec::new(),
+                                is_recovered: false,
+                            });
+                            tab.messages.push(ChatMessage {
+                                id: reply_id.clone(),
+                                role: MessageRole::Assistant,
+                                text: String::new(),
+                                thought: None,
+                                created_at_ms: now,
+                                tool_calls: Vec::new(),
+                                is_recovered: false,
+                            });
+                            tab.working = true;
+                            entry.active_btw_tab = Some(tab_id.clone());
+                            entry.rev = entry.rev.saturating_add(1);
+                            entry.updated_at_ms = now;
+                            launch_opt = Some(LiveBtwLaunch {
+                                bin,
+                                cwd,
+                                tab_id,
+                                question: display_text,
+                                asst_msg_id: reply_id,
+                                prior_messages,
+                                conversation_id,
+                                model,
+                                effort: Some(effort),
+                            });
+                        }
+                        meta.idle_notify.notify_waiters();
+                    } else {
+                        let msg_id = meta.alloc_id("bmsg");
+                        let reply_id = meta.alloc_id("bmsg");
+                        let entry = meta.sessions.get_mut(&sid).unwrap();
+                        let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                            return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
+                        };
+                        tab.messages.push(ChatMessage {
+                            id: msg_id,
+                            role: MessageRole::User,
+                            text: display_text.clone(),
+                            thought: None,
+                            created_at_ms: now,
+                            tool_calls: Vec::new(),
+                            is_recovered: false,
+                        });
+                        tab.messages.push(ChatMessage {
+                            id: reply_id,
+                            role: MessageRole::Assistant,
+                            text: format!("[/btw] {display_text}"),
+                            thought: None,
+                            created_at_ms: now,
+                            tool_calls: Vec::new(),
+                            is_recovered: false,
+                        });
+                        entry.active_btw_tab = Some(tab_id);
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
+                    }
                 }
                 BtwActionRequest::PromoteTab { .. } => unreachable!(),
             }
@@ -1497,10 +1961,24 @@ impl AppContext {
                     summary_text,
                 },
                 persisted,
+                kill_pid,
+                clean_cid,
+                launch_opt,
             )
         };
+        if let Some(pid) = kill_pid {
+            kill_process_group(pid);
+        }
+        if let Some(cid) = clean_cid
+            && let Some(bin) = btw_bin
+        {
+            spawn_clean_btw_conversation(bin, cid);
+        }
         if let Some(p) = persisted_opt {
             self.persist_meta_snapshot(&p);
+        }
+        if let Some(launch) = launch_opt {
+            self.spawn_live_btw_turn(sid, launch);
         }
         Ok(resp_obj)
     }

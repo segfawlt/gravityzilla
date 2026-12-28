@@ -22,7 +22,7 @@ pub(crate) use sessions::{
     archive_session, create_session_operator, create_session_remote, delete_session, get_session,
     get_session_margin, mark_session_read, rename_session, set_capabilities, unarchive_session,
 };
-pub(crate) use sse::{bootstrap, events_sse, health};
+pub(crate) use sse::{bootstrap, bootstrap_remote, events_sse, events_sse_remote, health};
 pub(crate) use triage_peers::{
     get_peer_detail_agent, get_peer_detail_operator, get_peers_agent, get_peers_operator,
     patch_triage_agent, patch_triage_operator, patch_triage_remote, reply_dialog,

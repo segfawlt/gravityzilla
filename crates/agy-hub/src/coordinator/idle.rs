@@ -103,17 +103,24 @@ impl AppContext {
         let has_rt_queued = self
             .coordinator
             .with_runtime(|rt_map| rt_map.values().any(|rt| !rt.queued_prompts.is_empty()));
+        let has_active_btw = self.coordinator.has_active_btw_turns();
         let meta = self.meta_store.read();
         let running_bg = meta
             .sessions
             .values()
             .any(|r| r.bg_tasks.iter().any(|t| t.running));
         let has_meta_queued = meta.sessions.values().any(|r| !r.queued_prompts.is_empty());
+        let has_btw_busy = meta
+            .sessions
+            .values()
+            .any(|r| r.btw_tabs.iter().any(|t| t.working || !t.queued_prompts.is_empty()));
         meta.active_turns_count() == 0
             && !running_bg
             && !running_terminals
             && !has_rt_queued
             && !has_meta_queued
+            && !has_active_btw
+            && !has_btw_busy
             && self.active_sse_clients.load(Ordering::SeqCst) == 0
             && meta.toast_engine.pending_dialogs_count() == 0
             && meta.toast_engine.pending_elicitations_count() == 0
@@ -176,6 +183,9 @@ pub async fn shutdown_servers_and_flush(
         for h in &handles {
             h.abort();
         }
+    }
+    for pid in ctx.coordinator.abort_all_btw_across_sessions() {
+        crate::providers::acp::kill_process_group(pid);
     }
     ctx.acp_manager().close_all().await;
     let persisted = { ctx.meta_store.read().to_persisted_meta_file() };

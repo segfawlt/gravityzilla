@@ -374,6 +374,7 @@ pub struct AppContext {
     pub sock_path: PathBuf,
     pub peers_sock_path: PathBuf,
     pub acp_bin_override: Option<PathBuf>,
+    pub btw_bin_override: Option<PathBuf>,
     pub warn_missing_acp_bin: bool,
     pub shutdown_tx: watch::Sender<bool>,
     pub state_dir: PathBuf,
@@ -525,6 +526,13 @@ impl AppContext {
                 .unwrap_or(0)
                 .saturating_add(1)
                 .max(1);
+            for tab in &mut entry.btw_tabs {
+                if tab.working || !tab.queued_prompts.is_empty() {
+                    tab.working = false;
+                    tab.queued_prompts.clear();
+                    boot_meta_dirty = true;
+                }
+            }
             runtime_map.insert(
                 entry.id.clone(),
                 SessionRuntime {
@@ -577,6 +585,7 @@ impl AppContext {
             sock_path: paths.sock_path.clone(),
             peers_sock_path: paths.peers_sock_path.clone(),
             acp_bin_override: None,
+            btw_bin_override: None,
             warn_missing_acp_bin: false,
             shutdown_tx,
             state_dir: paths.state_dir.clone(),

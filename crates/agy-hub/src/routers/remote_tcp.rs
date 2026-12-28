@@ -5,18 +5,19 @@ use axum::routing::{get, patch, post, put};
 use crate::AppContext;
 use crate::domain::auth::tailscale_auth_middleware;
 use crate::routers::{
-    archive_session, bootstrap, btw_action, cancel_turn, create_session_remote, delete_session,
-    events_sse, get_folders, get_session, get_session_margin, health, mark_session_read,
-    patch_model, patch_triage_remote, pin_model, rename_session, reply_dialog, reply_elicitation,
-    resolve_launch_cwd_handler, send_prompt, toast_action, unarchive_session, unpin_model,
+    archive_session, bootstrap_remote, btw_action, cancel_turn, create_session_remote,
+    delete_session, events_sse_remote, get_folders, get_session, get_session_margin, health,
+    mark_session_read, patch_model, patch_triage_remote, pin_model, rename_session, reply_dialog,
+    reply_elicitation, resolve_launch_cwd_handler, send_prompt, toast_action, unarchive_session,
+    unpin_model,
 };
 
 pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
     let auth = ctx.tailscale_auth.clone();
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/bootstrap", get(bootstrap))
-        .route("/v1/events", get(events_sse))
+        .route("/v1/bootstrap", get(bootstrap_remote))
+        .route("/v1/events", get(events_sse_remote))
         .route("/v1/sessions", post(create_session_remote))
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/margin", get(get_session_margin))

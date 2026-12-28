@@ -65,10 +65,10 @@ pub(crate) async fn health(State(ctx): State<AppContext>) -> Json<serde_json::Va
     }))
 }
 
-pub(crate) async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
+fn build_bootstrap_response(ctx: &AppContext, include_web_chats: bool) -> BootstrapResponse {
     let now = now_ms();
     let meta = ctx.meta_store.read();
-    Json(BootstrapResponse {
+    BootstrapResponse {
         hub_epoch: meta.hub_epoch,
         snapshot_seq: meta.seq,
         sessions: meta.all_summaries_lite(),
@@ -79,17 +79,34 @@ pub(crate) async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapRe
         toast_inbox: meta.toast_engine.inbox(),
         pending_dialogs: meta.toast_engine.pending_dialogs(),
         pending_elicitations: meta.toast_engine.pending_elicitations(),
-        web_chats: meta.web_chats.clone(),
+        web_chats: if include_web_chats {
+            meta.web_chats.clone()
+        } else {
+            Vec::new()
+        },
         available_commands: meta.available_commands.clone(),
         saved_model_efforts: meta.catalog_slices.saved_model_efforts.clone(),
         runtime_config: PublicRuntimeConfig::from(&meta.runtime_config),
-    })
+    }
 }
 
-pub(crate) async fn events_sse(
-    State(ctx): State<AppContext>,
+pub(crate) async fn bootstrap(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
+    Json(build_bootstrap_response(&ctx, true))
+}
+
+pub(crate) async fn bootstrap_remote(State(ctx): State<AppContext>) -> Json<BootstrapResponse> {
+    Json(build_bootstrap_response(&ctx, false))
+}
+
+fn is_hidden_remote_payload(payload: &HubPayload) -> bool {
+    matches!(payload, HubPayload::WebChatsUpdated { .. })
+}
+
+fn events_sse_inner(
+    ctx: AppContext,
     headers: HeaderMap,
-    Query(query): Query<EventsQuery>,
+    query: EventsQuery,
+    filter_web_chats: bool,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     let cursor_str = query.since.or_else(|| {
         headers
@@ -125,7 +142,9 @@ pub(crate) async fn events_sse(
                         });
                     } else {
                         for env in &meta.replay {
-                            if env.seq > since_seq {
+                            if env.seq > since_seq
+                                && (!filter_web_chats || !is_hidden_remote_payload(&env.payload))
+                            {
                                 preamble.push(env.clone());
                             }
                         }
@@ -154,44 +173,99 @@ pub(crate) async fn events_sse(
 
     let meta_arc = ctx.meta_store.clone();
     let s = stream::unfold(
-        (VecDeque::from(preamble), rx, shutdown_rx, guard, meta_arc, hub_epoch),
-        |(mut pre, mut rx, mut shutdown_rx, guard, meta_arc, hub_epoch)| async move {
-            if *shutdown_rx.borrow() {
-                return None;
-            }
-            if let Some(env) = pre.pop_front() {
-                return Some((
-                    Ok(make_sse_event(&env)),
-                    (pre, rx, shutdown_rx, guard, meta_arc, hub_epoch),
-                ));
-            }
-            tokio::select! {
-                _ = shutdown_rx.changed() => None,
-                recv = rx.recv() => match recv {
-                    Ok(env) => Some((
+        (
+            VecDeque::from(preamble),
+            rx,
+            shutdown_rx,
+            guard,
+            meta_arc,
+            hub_epoch,
+            filter_web_chats,
+        ),
+        |(mut pre, mut rx, mut shutdown_rx, guard, meta_arc, hub_epoch, filter_web_chats)| async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                if let Some(env) = pre.pop_front() {
+                    return Some((
                         Ok(make_sse_event(&env)),
-                        (pre, rx, shutdown_rx, guard, meta_arc, hub_epoch),
-                    )),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let latest_seq = meta_arc.read().seq;
-                        let snap = HubEnvelope {
+                        (
+                            pre,
+                            rx,
+                            shutdown_rx,
+                            guard,
+                            meta_arc,
                             hub_epoch,
-                            seq: latest_seq,
-                            payload: HubPayload::SnapshotRequired {
+                            filter_web_chats,
+                        ),
+                    ));
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return None,
+                    recv = rx.recv() => match recv {
+                        Ok(env) => {
+                            if filter_web_chats && is_hidden_remote_payload(&env.payload) {
+                                continue;
+                            }
+                            return Some((
+                                Ok(make_sse_event(&env)),
+                                (
+                                    pre,
+                                    rx,
+                                    shutdown_rx,
+                                    guard,
+                                    meta_arc,
+                                    hub_epoch,
+                                    filter_web_chats,
+                                ),
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let latest_seq = meta_arc.read().seq;
+                            let snap = HubEnvelope {
                                 hub_epoch,
-                                latest_seq,
-                            },
-                        };
-                        Some((
-                            Ok(make_sse_event(&snap)),
-                            (pre, rx, shutdown_rx, guard, meta_arc, hub_epoch),
-                        ))
-                    }
-                    Err(broadcast::error::RecvError::Closed) => None,
-                },
+                                seq: latest_seq,
+                                payload: HubPayload::SnapshotRequired {
+                                    hub_epoch,
+                                    latest_seq,
+                                },
+                            };
+                            return Some((
+                                Ok(make_sse_event(&snap)),
+                                (
+                                    pre,
+                                    rx,
+                                    shutdown_rx,
+                                    guard,
+                                    meta_arc,
+                                    hub_epoch,
+                                    filter_web_chats,
+                                ),
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                }
             }
         },
     );
 
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(SSE_KEEPALIVE_SECS)))
+}
+
+pub(crate) async fn events_sse(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    events_sse_inner(ctx, headers, query, false)
+}
+
+pub(crate) async fn events_sse_remote(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    events_sse_inner(ctx, headers, query, true)
 }

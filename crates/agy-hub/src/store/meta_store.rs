@@ -996,6 +996,7 @@ mod tests {
             messages: Vec::new(),
             working: false,
             queued_prompts: Vec::new(),
+            conversation_id: None,
         }];
         entry.active_btw_tab = Some("btw-1".into());
         st.insert_session(entry);

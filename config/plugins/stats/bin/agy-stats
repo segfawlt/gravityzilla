@@ -1407,7 +1407,51 @@ def _collect_acp_cids(roots):
                 pass
     return acp_cids
 
-def _resolve_session_surface(cid, root_path, meta_entry, traj_meta, acp_cids):
+def _resolve_agy_state_dir(state_dir=None):
+    if state_dir:
+        return state_dir
+    env_dir = os.environ.get("AGY_STATE_DIR")
+    if env_dir:
+        return env_dir
+    xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(xdg_state, "agy")
+
+
+def _load_hub_sessions_by_acp_cid(state_dir=None):
+    meta_path = os.path.join(_resolve_agy_state_dir(state_dir), "sessions-meta.json")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    sessions = data.get("sessions") or []
+    if not isinstance(sessions, list):
+        return {}
+    out = {}
+    for item in sessions:
+        if not isinstance(item, dict):
+            continue
+        summary = item.get("summary") if isinstance(item.get("summary"), dict) else item
+        acp_cid = str(summary.get("acp_session_id") or "").strip().lower()
+        if not acp_cid:
+            continue
+        triage = summary.get("triage")
+        cluster = triage.get("cluster") if isinstance(triage, dict) else None
+        out[acp_cid] = {
+            "hub_session_id": summary.get("id") or "",
+            "title": summary.get("title") or "",
+            "cwd": summary.get("cwd") or "",
+            "repo_group": summary.get("repo_group") or "",
+            "cluster": cluster,
+        }
+    return out
+
+
+def _resolve_session_surface(cid, root_path, meta_entry, traj_meta, acp_cids, hub_sessions=None):
+    if cid and hub_sessions and cid.lower() in hub_sessions:
+        return "Hub"
     if cid and cid.lower() in acp_cids:
         return "ACP"
     base = os.path.basename(os.path.normpath(root_path)) if root_path else ""
@@ -1422,6 +1466,20 @@ def _resolve_session_surface(cid, root_path, meta_entry, traj_meta, acp_cids):
         return "Desktop"
     return base or "CLI"
 
+
+def _apply_hub_session_fallbacks(title, workspace, hub_entry):
+    if not hub_entry:
+        return title, workspace
+    eff_title = title
+    hub_title = str(hub_entry.get("title") or "").strip()
+    if (not eff_title or eff_title == "Untitled Session") and hub_title:
+        eff_title = hub_title
+    eff_ws = workspace
+    hub_cwd = str(hub_entry.get("cwd") or "").strip()
+    if not eff_ws and hub_cwd:
+        eff_ws = hub_cwd
+    return eff_title, eff_ws
+
 def load_raw_telemetry(force=False):
     global _TELEMETRY_CACHE, _TELEMETRY_CACHE_TIME
     now = time.time()
@@ -1433,6 +1491,7 @@ def load_raw_telemetry(force=False):
     t0 = time.time()
     roots = _discover_agy_roots()
     acp_cids = _collect_acp_cids(roots)
+    hub_sessions = _load_hub_sessions_by_acp_cid()
 
     try:
         db_tokens, db_by_cid_day, db_meta = _load_conv_db_tokens(force=force)
@@ -1679,10 +1738,12 @@ def load_raw_telemetry(force=False):
         if is_side_question and agent_type == "Lead":
             agent_type = "Side question"
         root_for_cid = transcript_roots.get(cid) or meta_entry.get("root") or db_root_by_cid.get(cid, "")
-        surface = _resolve_session_surface(cid, root_for_cid, meta_entry, traj_meta, acp_cids)
+        hub_entry = hub_sessions.get(cid.lower()) if cid else None
+        surface = _resolve_session_surface(cid, root_for_cid, meta_entry, traj_meta, acp_cids, hub_sessions)
         is_internal_worker = cid in internal_worker_cids
         first_user_text_for_title = ""
         eff_title = _resolve_session_display_title(cid, meta_entry, agent_type, sub_tuple, conv_meta, is_internal_worker=is_internal_worker)
+        eff_title, meta_ws = _apply_hub_session_fallbacks(eff_title, meta_ws, hub_entry)
         if is_side_question and eff_title == "Untitled Session":
             eff_title = f"Side question ({cid[:8]})"
 
@@ -2028,12 +2089,14 @@ def load_raw_telemetry(force=False):
                 if traj_meta and traj_meta[0] == 22 and agent_type == "Lead":
                     agent_type = "Side question"
                 root_for_cid = meta_entry.get("root") or db_root_by_cid.get(c_id, "")
-                surface = _resolve_session_surface(c_id, root_for_cid, meta_entry, traj_meta, acp_cids)
-                ws_proj = infer_project_from_path(meta_entry.get("workspace", "")) if meta_entry.get("workspace") else None
+                hub_entry = hub_sessions.get(c_id.lower()) if c_id else None
+                surface = _resolve_session_surface(c_id, root_for_cid, meta_entry, traj_meta, acp_cids, hub_sessions)
+                eff_title = _resolve_session_display_title(c_id, meta_entry, agent_type, sub_tuple, conv_meta, is_internal_worker=(c_id in internal_worker_cids))
+                eff_title, meta_ws = _apply_hub_session_fallbacks(eff_title, meta_entry.get("workspace", ""), hub_entry)
+                ws_proj = infer_project_from_path(meta_ws) if meta_ws else None
                 if ws_proj and ws_proj.startswith("~/.gemini/"):
                     ws_proj = None
                 proj_final = ws_proj if (ws_proj and ws_proj != "~") else "(unassigned)"
-                eff_title = _resolve_session_display_title(c_id, meta_entry, agent_type, sub_tuple, conv_meta, is_internal_worker=(c_id in internal_worker_cids))
                 db_model = db_models_by_cid.get(c_id) or "Unknown"
                 synth_reqs = []
                 min_ts_s = 0
