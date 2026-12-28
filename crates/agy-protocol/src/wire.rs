@@ -3,7 +3,7 @@ use crate::session::{
     AttachmentPayload, BtwTab, ChatMessage, DialogRequest, EffortLevel, ElicitationReplyAction,
     ElicitationRequest, MarginSummary, ModelEntry, PermissionMode, PlanStep, PromptDelivery,
     QuotaSnapshot, SessionId, SessionPhase, SessionSummaryLite, ToastEvent, ToastRecord,
-    WebChatImportEntry,
+    ToolCallView, WebChatImportEntry,
 };
 use crate::triage::TriageBucket;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -412,6 +412,19 @@ pub enum HubPayload {
         session_id: String,
         tabs: Vec<BtwTab>,
         active_tab: Option<String>,
+    },
+    BtwDelta {
+        session_id: String,
+        tab_id: String,
+        message_id: String,
+        #[serde(default)]
+        text_delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_delta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call: Option<ToolCallView>,
+        #[serde(default)]
+        done: bool,
     },
     Toast {
         event: ToastEvent,

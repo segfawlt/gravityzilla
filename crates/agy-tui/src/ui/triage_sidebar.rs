@@ -14,9 +14,10 @@ use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
 use crate::theme::{ThemeStyles, to_ratatui_color};
+use crate::queries::sessions::{shortcuts_visible, sidebar_sessions};
 use crate::ui::{
     card_tint_for_bucket, inner_h_margin, line_plain_text, phase_badge, render_horizontal_rule,
-    shortcuts_visible, sidebar_sessions, trunc_to_width, wrap_display_width,
+    trunc_to_width, wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 

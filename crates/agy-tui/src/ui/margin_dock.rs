@@ -10,11 +10,12 @@ use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, RightDockMode, RightDockTabHit, UiHitMap};
 use crate::theme::{ThemeStyles, to_ratatui_color};
+use crate::queries::sessions::{active_summary, attributed_working_session, shortcuts_visible};
+use crate::queries::used::canonical_used_row_summary;
 use crate::ui::{
-    LABEL_COL, active_summary, attributed_working_session, canonical_used_row_summary,
-    format_elapsed, format_quota_clock, inner_h_margin, line_plain_text,
-    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, shortcuts_visible,
-    trunc_to_width, wrap_display_width,
+    LABEL_COL, format_elapsed, format_quota_clock, inner_h_margin, line_plain_text,
+    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
+    wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::quota_fmt::{

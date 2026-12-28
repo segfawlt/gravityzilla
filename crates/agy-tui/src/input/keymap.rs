@@ -1,0 +1,513 @@
+use std::collections::BTreeMap;
+
+use agy_protocol::session::{
+    ElicitationReplyAction, ElicitationReplyRequest, PromptDelivery, SessionPhase,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::app::{App, HubCommand};
+use crate::commands::GwCmdAction;
+use crate::commands::SlashCommand;
+use crate::state::modal::AppModal;
+use crate::state::view::{FocusPane, RightDockMode};
+use crate::widgets::client_keymap::{ChordKey, matches_keymap_str};
+use crate::widgets::switcher_state::{SwitcherMode, parse_switcher_query};
+use crate::widgets::word_edit::{TextEditor, VimMode};
+
+pub(crate) fn key_matches(key: &KeyEvent, spec: &str) -> bool {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mut shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let chord_key = match key.code {
+        KeyCode::Char(' ') => ChordKey::Space,
+        KeyCode::Char(c) => {
+            if c.is_ascii_uppercase() {
+                shift = true;
+            }
+            ChordKey::Char(c.to_ascii_lowercase())
+        }
+        KeyCode::Enter => ChordKey::Enter,
+        KeyCode::Esc => ChordKey::Esc,
+        KeyCode::Backspace => ChordKey::Backspace,
+        KeyCode::Delete => ChordKey::Delete,
+        KeyCode::Tab => ChordKey::Tab,
+        KeyCode::BackTab => {
+            shift = true;
+            ChordKey::Tab
+        }
+        KeyCode::Up => ChordKey::Up,
+        KeyCode::Down => ChordKey::Down,
+        KeyCode::Left => ChordKey::Left,
+        KeyCode::Right => ChordKey::Right,
+        KeyCode::Home => ChordKey::Home,
+        KeyCode::End => ChordKey::End,
+        KeyCode::PageUp => ChordKey::PageUp,
+        KeyCode::PageDown => ChordKey::PageDown,
+        _ => return false,
+    };
+    matches_keymap_str(spec, alt, ctrl, shift, chord_key)
+}
+
+pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_enhanced: bool) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                editor.move_line_start();
+                true
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                editor.move_line_end();
+                true
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                editor.delete_to_line_start();
+                true
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                editor.delete_to_line_end();
+                true
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') | KeyCode::Backspace => {
+                editor.delete_word_back();
+                true
+            }
+            KeyCode::Char('h') | KeyCode::Char('H') => {
+                if kitty_enhanced {
+                    editor.delete_word_back();
+                } else {
+                    editor.backspace();
+                }
+                true
+            }
+            KeyCode::Delete => {
+                editor.delete_word_fwd();
+                true
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                editor.delete_forward();
+                true
+            }
+            KeyCode::Left => {
+                editor.move_word_left();
+                true
+            }
+            KeyCode::Right => {
+                editor.move_word_right();
+                true
+            }
+            _ => false,
+        };
+    }
+
+    if alt {
+        return match key.code {
+            KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Left => {
+                editor.move_word_left();
+                true
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Right => {
+                editor.move_word_right();
+                true
+            }
+            KeyCode::Backspace => {
+                editor.delete_word_back();
+                true
+            }
+            KeyCode::Delete => {
+                editor.delete_word_fwd();
+                true
+            }
+            _ => false,
+        };
+    }
+
+    match key.code {
+        KeyCode::Left => {
+            editor.move_left();
+            true
+        }
+        KeyCode::Right => {
+            editor.move_right();
+            true
+        }
+        KeyCode::Up => {
+            editor.move_up_or_history();
+            true
+        }
+        KeyCode::Down => {
+            editor.move_down_or_history();
+            true
+        }
+        KeyCode::Home => {
+            editor.move_line_start();
+            true
+        }
+        KeyCode::End => {
+            editor.move_line_end();
+            true
+        }
+        KeyCode::Backspace => {
+            editor.backspace();
+            true
+        }
+        KeyCode::Delete => {
+            editor.delete_forward();
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn handle_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    if app.view.bare_alt.on_key_event(&key, now_ms) {
+        app.modal = if app.modal.is_leader() {
+            AppModal::None
+        } else {
+            app.view.frozen_slots.freeze(now_ms);
+            AppModal::Leader { group_filter: None }
+        };
+        return Vec::new();
+    }
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    if ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+        app.should_quit = true;
+        return vec![HubCommand::Quit];
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        if app.modal.is_open() {
+            let elic_req_id = match &app.modal {
+                AppModal::Elicitation { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            };
+            app.modal = AppModal::None;
+            app.view.visual_select.clear();
+            if let Some(request_id) = elic_req_id {
+                return vec![HubCommand::ReplyElicitation {
+                    request_id,
+                    req: ElicitationReplyRequest {
+                        action: ElicitationReplyAction::Cancel,
+                        values: BTreeMap::new(),
+                    },
+                }];
+            }
+            return Vec::new();
+        }
+        if app.view.fullscreen_btw {
+            app.view.fullscreen_btw = false;
+            return Vec::new();
+        }
+        if app.view.focus != FocusPane::CenterComposer {
+            app.set_focus(FocusPane::CenterComposer);
+            return Vec::new();
+        }
+        if matches!(
+            app.view.composer_editor.vim_mode(),
+            VimMode::VisualChar | VimMode::VisualLine
+        ) {
+            app.view.composer_editor.enter_normal_mode();
+            return Vec::new();
+        }
+        if !app.view.composer_editor.is_empty() {
+            app.view.composer_editor.push_undo();
+            app.view.composer_editor.clear();
+            app.view.composer_editor.enter_insert_mode();
+            return Vec::new();
+        }
+        if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
+            && matches!(
+                active.phase,
+                SessionPhase::Working | SessionPhase::WaitingInput
+            )
+        {
+            return vec![HubCommand::CancelTurn(active.id.clone())];
+        }
+        app.should_quit = true;
+        return vec![HubCommand::Quit];
+    }
+
+    let km = app.view.ui_config.keymaps.clone();
+    if app.modal.is_open() {
+        if key_matches(&key, &km.leader_mode) && app.modal.is_leader() {
+            app.modal = AppModal::None;
+            return Vec::new();
+        }
+        return match &app.modal {
+            AppModal::ModelPicker(_) => {
+                if key_matches(&key, &km.model_picker) {
+                    app.modal = AppModal::None;
+                    return Vec::new();
+                }
+                if key_matches(&key, &km.model_lock)
+                    || (alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')))
+                {
+                    return crate::reduce::action::toggle_active_lock(app);
+                }
+                if key_matches(&key, &km.toast_allow) && !app.replica.pending_dialogs.is_empty()
+                {
+                    return crate::reduce::action::reply_newest_dialog(app, 0);
+                }
+                if key_matches(&key, &km.toast_deny) && !app.replica.pending_dialogs.is_empty()
+                {
+                    return crate::reduce::action::reply_newest_dialog(app, 1);
+                }
+                if key_matches(&key, &km.toast_undo) {
+                    return crate::reduce::action::trigger_newest_undo(app);
+                }
+                crate::input::modals::handle_picker_key(app, key)
+            }
+            AppModal::FolderPicker(_) => {
+                if key_matches(&key, &km.switch_sessions) || key_matches(&key, &km.open_folder)
+                {
+                    app.modal = AppModal::None;
+                    return Vec::new();
+                }
+                crate::input::modals::handle_folder_picker_key(app, key, now_ms)
+            }
+            AppModal::SessionSwitcher { .. } => {
+                if key_matches(&key, &km.switch_sessions) {
+                    app.modal = AppModal::None;
+                    return Vec::new();
+                }
+                if key_matches(&key, &km.open_folder) {
+                    let from_web = matches!(
+                        parse_switcher_query(&app.view.switcher.query),
+                        SwitcherMode::WebChats { .. }
+                    );
+                    return crate::reduce::action::open_folder_picker(app, false, from_web, now_ms);
+                }
+                if key_matches(&key, &km.web_chats) {
+                    if matches!(
+                        parse_switcher_query(&app.view.switcher.query),
+                        SwitcherMode::WebChats { .. }
+                    ) {
+                        app.modal = AppModal::None;
+                    } else {
+                        crate::reduce::action::open_switcher(app, "@", now_ms);
+                    }
+                    return Vec::new();
+                }
+                if key_matches(&key, &km.new_session) {
+                    let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
+                    let cwd = crate::input::modals::selected_switcher_session(app, &items)
+                        .and_then(|(id, _, _)| app.replica.sessions.get(&id))
+                        .map(|s| s.cwd.clone())
+                        .or_else(|| crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.cwd.clone()))
+                        .unwrap_or_else(|| app.view.default_cwd.clone());
+                    return crate::reduce::action::create_new_session_in_cwd(app, cwd, None);
+                }
+                if key_matches(&key, &km.close_session) {
+                    return crate::input::modals::close_selected_switcher_sessions(app);
+                }
+                crate::input::modals::handle_switcher_key(app, key, now_ms)
+            }
+            AppModal::TriageEditor(_) => crate::input::modals::handle_triage_editor_key(app, key),
+            AppModal::ToastInbox { .. } => {
+                if key_matches(&key, &km.toast_inbox) {
+                    app.modal = AppModal::None;
+                    return Vec::new();
+                }
+                crate::input::modals::handle_inbox_key(app, key)
+            }
+            AppModal::Leader { .. } => crate::input::modals::handle_leader_key(app, key, now_ms),
+            AppModal::KeymapHelp => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                    app.modal = AppModal::None;
+                }
+                Vec::new()
+            }
+            AppModal::Elicitation { .. } => crate::input::modals::handle_elicitation_key(app, key),
+            AppModal::Topics { .. } => crate::input::modals::handle_topics_key(app, key),
+            AppModal::Used { .. } => crate::input::modals::handle_used_key(app, key),
+            AppModal::ConfirmDelete { .. } => crate::input::modals::handle_confirm_delete_key(app, key),
+            AppModal::Rename { .. } => crate::input::modals::handle_rename_key(app, key),
+            AppModal::AttachmentPreview { .. } => crate::input::modals::handle_attachment_preview_key(app, key),
+            AppModal::SavedAcpSessions { .. } => crate::input::modals::handle_saved_sessions_key(app, key),
+            AppModal::HomeDirGuard { .. } => crate::input::modals::handle_home_dir_guard_key(app, key, now_ms),
+            AppModal::None => unreachable!(),
+        };
+    }
+
+    if alt
+        && matches!(key.code, KeyCode::Enter)
+        && app.view.focus == FocusPane::CenterComposer
+    {
+        return crate::input::panes::submit_composer(app, PromptDelivery::SteerInterrupt, now_ms);
+    }
+    if ctrl
+        && matches!(key.code, KeyCode::Char('l' | 'L'))
+        && !(app.view.fullscreen_btw
+            || (app.view.focus == FocusPane::RightDock
+                && app.view.right_dock_mode == RightDockMode::Btw))
+    {
+        crate::reduce::action::open_model_picker(app);
+        return Vec::new();
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+        app.view.details_expanded = !app.view.details_expanded;
+        app.view.details_force_collapsed = !app.view.details_expanded;
+        app.view.details_overrides.clear();
+        return Vec::new();
+    }
+    if ctrl
+        && matches!(key.code, KeyCode::Char('d' | 'D'))
+        && !app.view.fullscreen_btw
+        && app.view.focus == FocusPane::CenterComposer
+        && app.view.composer_editor.vim_mode() == VimMode::Insert
+        && app.view.composer_editor.is_empty()
+    {
+        app.should_quit = true;
+        return vec![HubCommand::Quit];
+    }
+    if key_matches(&key, &km.leader_mode) {
+        app.view.frozen_slots.freeze(now_ms);
+        app.modal = AppModal::Leader { group_filter: None };
+        return Vec::new();
+    }
+    if key_matches(&key, &km.switch_sessions) {
+        crate::reduce::action::open_switcher(app, "", now_ms);
+        return Vec::new();
+    }
+    if key_matches(&key, &km.new_session) {
+        let cwd = app
+            .active_summary()
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| app.view.default_cwd.clone());
+        return crate::reduce::action::create_new_session_in_cwd(app, cwd, None);
+    }
+    if key_matches(&key, &km.web_chats) {
+        crate::reduce::action::open_switcher(app, "@", now_ms);
+        return Vec::new();
+    }
+    if key_matches(&key, &km.model_picker) {
+        crate::reduce::action::open_model_picker(app);
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toast_inbox) {
+        app.modal = AppModal::ToastInbox { selected_idx: 0 };
+        return Vec::new();
+    }
+    if key_matches(&key, &km.open_folder) {
+        return crate::reduce::action::open_folder_picker(app, true, false, now_ms);
+    }
+    if key_matches(&key, &km.gw_action_bar) {
+        if crate::queries::sessions::is_active_session_gw(&app.replica, &app.view) {
+            return crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Reload), now_ms);
+        }
+        app.modal = AppModal::KeymapHelp;
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toggle_sessions_sidebar) {
+        app.view.show_left_sidebar = !app.view.show_left_sidebar;
+        if !app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
+            app.set_focus(FocusPane::CenterComposer);
+            app.view.visual_select.clear();
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toggle_margin_sidebar) {
+        app.view.show_right_dock = !app.view.show_right_dock;
+        if !app.view.show_right_dock
+            && (app.view.focus == FocusPane::RightDock || app.view.fullscreen_btw)
+        {
+            app.set_focus(FocusPane::CenterComposer);
+            app.view.fullscreen_btw = false;
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.focus_sessions_sidebar) {
+        if app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
+            app.set_focus(FocusPane::CenterComposer);
+        } else {
+            app.view.show_left_sidebar = true;
+            app.set_focus(FocusPane::LeftSessions);
+            app.view.frozen_slots.freeze(now_ms);
+            let live_len = crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).len();
+            if live_len > 0 && app.view.left_cursor_idx >= live_len {
+                app.view.left_cursor_idx = live_len - 1;
+            }
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.focus_margin_sidebar) {
+        if app.view.show_right_dock && app.view.focus == FocusPane::RightDock {
+            app.set_focus(FocusPane::CenterComposer);
+        } else {
+            app.view.show_right_dock = true;
+            app.set_focus(FocusPane::RightDock);
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toggle_btw) {
+        app.view.show_right_dock = true;
+        app.view.right_dock_mode = match app.view.right_dock_mode {
+            RightDockMode::Margin => RightDockMode::Btw,
+            RightDockMode::Btw => RightDockMode::Margin,
+        };
+        return Vec::new();
+    }
+    if key_matches(&key, &km.fullscreen_btw) {
+        app.view.fullscreen_btw = !app.view.fullscreen_btw;
+        if app.view.fullscreen_btw {
+            app.view.right_dock_mode = RightDockMode::Btw;
+        }
+        return Vec::new();
+    }
+    if alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')) {
+        return crate::reduce::action::toggle_active_lock(app);
+    }
+    if km.model_lock != km.prev_session && key_matches(&key, &km.model_lock) {
+        return crate::reduce::action::toggle_active_lock(app);
+    }
+    if key_matches(&key, &km.next_session) || (alt && matches!(key.code, KeyCode::Down)) {
+        return crate::reduce::action::cycle_session(app, 1, now_ms);
+    }
+    if key_matches(&key, &km.prev_session) || (alt && matches!(key.code, KeyCode::Up)) {
+        return crate::reduce::action::cycle_session(app, -1, now_ms);
+    }
+    if key_matches(&key, &km.next_model) {
+        return crate::reduce::action::cycle_model(app, 1);
+    }
+    if key_matches(&key, &km.prev_model) {
+        return crate::reduce::action::cycle_model(app, -1);
+    }
+    if key_matches(&key, &km.cycle_effort) {
+        return crate::reduce::action::cycle_active_effort(app);
+    }
+    if key_matches(&key, &km.close_session) {
+        if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
+            return crate::reduce::action::explicit_close_targets(app, vec![active]);
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toast_allow) && !app.replica.pending_dialogs.is_empty() {
+        return crate::reduce::action::reply_newest_dialog(app, 0);
+    }
+    if key_matches(&key, &km.toast_deny) && !app.replica.pending_dialogs.is_empty() {
+        return crate::reduce::action::reply_newest_dialog(app, 1);
+    }
+    if key_matches(&key, &km.delete_session) {
+        if !app.replica.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
+            return crate::reduce::action::reply_newest_dialog(app, 1);
+        }
+        if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
+            crate::reduce::action::open_confirm_delete(app, active.id, active.title, active.rev);
+        }
+        return Vec::new();
+    }
+    if key_matches(&key, &km.toast_undo) {
+        return crate::reduce::action::trigger_newest_undo(app);
+    }
+
+    crate::input::panes::handle_workspace_key(app, key, now_ms)
+}

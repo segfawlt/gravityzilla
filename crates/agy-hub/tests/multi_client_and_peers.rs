@@ -139,10 +139,20 @@ impl TestHub {
         ts: Arc<MockTailscale>,
         acp_bin_override: Option<PathBuf>,
     ) -> Self {
+        Self::start_with_overrides(paths, ts, acp_bin_override, None).await
+    }
+
+    async fn start_with_overrides(
+        paths: &AgyHubPaths,
+        ts: Arc<MockTailscale>,
+        acp_bin_override: Option<PathBuf>,
+        btw_bin_override: Option<PathBuf>,
+    ) -> Self {
         let standalone = bind_standalone_uds(paths).unwrap();
         let mut ctx =
             AppContext::new(paths, ts, Duration::from_secs(300), false).unwrap();
         ctx.acp_bin_override = acp_bin_override;
+        ctx.btw_bin_override = btw_bin_override;
         // Isolate agent_dir/cfg_path from host ~/.pi/agent.
         ctx.agent_dir = paths.state_dir.join("agent-isolated");
         ctx.cfg_path = paths.state_dir.join("pi-agy.json");
@@ -2095,6 +2105,769 @@ async fn repo_local_auto_worktree_exclude_and_no_leak_on_invalid_parent_404() {
     )
     .await;
     assert_eq!(prom_code, 404);
+
+    hub.shutdown().await;
+}
+
+async fn connect_uds_sse(sock: &Path, since: Option<&str>) -> BufReader<UnixStream> {
+    let mut s = UnixStream::connect(sock).await.unwrap();
+    let path = match since {
+        Some(c) => format!("/v1/events?since={c}"),
+        None => "/v1/events".to_string(),
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(s);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.contains("200"),
+        "expected 200 on UDS SSE connect, got: {status_line}"
+    );
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    reader
+}
+
+async fn connect_remote_sse_since(
+    addr: SocketAddr,
+    login: &str,
+    since: Option<&str>,
+) -> BufReader<TcpStream> {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let path = match since {
+        Some(c) => format!("/v1/events?since={c}"),
+        None => "/v1/events".to_string(),
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nTailscale-User-Login: {login}\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(s);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.contains("200"),
+        "expected 200 on remote SSE connect, got: {status_line}"
+    );
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    reader
+}
+
+async fn read_next_sse_env_generic<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> HubEnvelope {
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for SSE event")
+            .unwrap();
+        assert!(n > 0, "SSE stream closed unexpectedly");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            let json_str = payload.trim();
+            return serde_json::from_str::<HubEnvelope>(json_str)
+                .unwrap_or_else(|e| panic!("invalid SSE json '{json_str}': {e}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_detail_pagination_walks_backward_and_rejects_invalid_params() {
+    let (_guard, paths) = temp_paths("pagination");
+    let proj = paths.state_dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+
+    let (code, body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "cwd": proj.display().to_string(), "title": "Paged" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let sess: SessionSummaryLite = serde_json::from_str(&body).unwrap();
+
+    let msgs: Vec<agy_protocol::session::ChatMessage> = (1..=7)
+        .map(|i| agy_protocol::session::ChatMessage {
+            id: format!("m-{i}"),
+            role: if i % 2 == 1 {
+                agy_protocol::session::MessageRole::User
+            } else {
+                agy_protocol::session::MessageRole::Assistant
+            },
+            text: format!("msg {i}"),
+            thought: None,
+            created_at_ms: i as u64 * 10,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        })
+        .collect();
+    hub.ctx
+        .transcript_store
+        .append_messages(&sess.id, &msgs)
+        .await
+        .unwrap();
+
+    // Unpaginated returns full history.
+    let (full_code, full_body) = http_req_uds(
+        &paths.sock_path,
+        "GET",
+        &format!("/v1/sessions/{}", sess.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(full_code, 200);
+    let full: SessionDetailEnvelope = serde_json::from_str(&full_body).unwrap();
+    assert!(!full.has_older);
+    assert_eq!(full.total_messages, 7);
+    assert_eq!(full.messages.len(), 7);
+
+    // Backward walk with limit=3 has zero gaps or duplicates.
+    let mut collected: Vec<String> = Vec::new();
+    let mut before_id: Option<String> = None;
+    let mut steps = 0;
+    loop {
+        let query = match before_id.as_deref() {
+            Some(bid) => format!("/v1/sessions/{}?limit=3&before_id={bid}", sess.id),
+            None => format!("/v1/sessions/{}?limit=3", sess.id),
+        };
+        let (p_code, p_body) = http_req_uds(&paths.sock_path, "GET", &query, None, &[]).await;
+        assert_eq!(p_code, 200, "{p_body}");
+        let page: SessionDetailEnvelope = serde_json::from_str(&p_body).unwrap();
+        assert_eq!(page.total_messages, 7);
+        let ids: Vec<String> = page.messages.iter().map(|m| m.id.clone()).collect();
+        if steps == 0 {
+            assert_eq!(ids, vec!["m-5", "m-6", "m-7"]);
+            assert!(page.has_older);
+        } else if steps == 1 {
+            assert_eq!(ids, vec!["m-2", "m-3", "m-4"]);
+            assert!(page.has_older);
+        } else {
+            assert_eq!(ids, vec!["m-1"]);
+            assert!(!page.has_older);
+        }
+        before_id = ids.first().cloned();
+        let mut next = ids;
+        next.extend(collected);
+        collected = next;
+        steps += 1;
+        if !page.has_older {
+            break;
+        }
+    }
+    assert_eq!(
+        collected,
+        vec!["m-1", "m-2", "m-3", "m-4", "m-5", "m-6", "m-7"]
+    );
+
+    // Invalid params return 400.
+    for bad in [
+        format!("/v1/sessions/{}?limit=0", sess.id),
+        format!("/v1/sessions/{}?limit=501", sess.id),
+        format!("/v1/sessions/{}?before_id=missing", sess.id),
+    ] {
+        let (b_code, _) = http_req_uds(&paths.sock_path, "GET", &bad, None, &[]).await;
+        assert_eq!(b_code, 400, "expected 400 for {bad}");
+    }
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_multi_turn_btw_streams_queues_aborts_cleans_and_preserves_promoted_cid() {
+    let (_guard, paths) = temp_paths("btw-live");
+    let proj = paths.state_dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let log_file = paths.state_dir.join("btw-calls.jsonl");
+    let mock_bin = paths.state_dir.join("mock_btw.py");
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+log_path = {log_path:?}
+args = sys.argv[1:]
+
+def record(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+if args[:3] == ["conversations", "clean", "--yes"]:
+    record({{"cmd": "clean", "cid": args[3] if len(args) > 3 else ""}})
+    sys.exit(0)
+
+prompt = ""
+conv = None
+for i, a in enumerate(args):
+    if a.startswith("-p="):
+        prompt = a[3:]
+    elif a == "--conversation" and i + 1 < len(args):
+        conv = args[i + 1]
+
+record({{
+    "cmd": "prompt",
+    "args": args,
+    "conv": conv,
+    "prompt": prompt,
+    "has_peer_token": "AGY_PEER_TOKEN" in os.environ,
+    "has_peers_sock": "AGY_PEERS_SOCK" in os.environ,
+    "pid": os.getpid(),
+}})
+
+if "STALE_RETRY" in prompt and conv is not None:
+    emit({{"event": "result", "result": {{"conversation_id": conv, "status": "ERROR", "error": "stale conversation"}}}})
+    sys.exit(1)
+
+if "SLOW_HOLD" in prompt:
+    emit({{"event": "init", "conversation_id": "cid-btw-1"}})
+    emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "partial "}}}})
+    time.sleep(10)
+    sys.exit(0)
+
+if "QUEUE_FIRST" in prompt:
+    emit({{"event": "init", "conversation_id": "cid-btw-1"}})
+    time.sleep(0.25)
+    emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "first-done"}}}})
+    emit({{"event": "result", "result": {{"conversation_id": "cid-btw-1", "status": "SUCCESS", "response": "first-done"}}}})
+    sys.exit(0)
+
+cid = "cid-btw-1" if "STALE_RETRY" not in prompt else "cid-btw-fresh"
+emit({{"event": "init", "conversation_id": cid}})
+emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_info": {{"name": "read_file", "parameters": {{"Path": "/repo/lib.rs", "StartLine": 1, "EndLine": 5}}}}}}}})
+emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "DONE", "step_type": "tool", "tool_info": {{"name": "read_file", "parameters": {{"Path": "/repo/lib.rs", "StartLine": 1, "EndLine": 5}}}}}}}})
+emit({{"event": "step_update", "step_update": {{"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "ans:"}}}})
+emit({{"event": "step_update", "step_update": {{"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": prompt.splitlines()[-1][:20]}}}})
+emit({{"event": "result", "result": {{"conversation_id": cid, "status": "SUCCESS", "response": "ans:" + prompt.splitlines()[-1][:20]}}}})
+"#,
+        log_path = log_file.display().to_string()
+    );
+    fs::write(&mock_bin, script).unwrap();
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start_with_overrides(&paths, ts, Some(PathBuf::new()), Some(mock_bin)).await;
+
+    let (_, created) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "cwd": proj.display().to_string(), "title": "Main" }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+
+    let mut sse = connect_uds_sse(&paths.sock_path, None).await;
+
+    let read_logs = || -> Vec<Value> {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    };
+
+    // Turn 1: live streaming + BtwDelta + plan mode + clean env + persisted conversation_id.
+    let (code1, body1) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "turn one".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(code1, 200, "{body1}");
+    let r1: BtwActionResponse = serde_json::from_str(&body1).unwrap();
+    assert!(r1.tabs[0].working);
+
+    let mut saw_delta_tool = false;
+    let mut saw_delta_text = false;
+    let mut saw_delta_done = false;
+    for _ in 0..40 {
+        let env = read_next_sse_env_generic(&mut sse).await;
+        if let HubPayload::BtwDelta {
+            session_id,
+            tab_id,
+            text_delta,
+            tool_call,
+            done,
+            ..
+        } = env.payload
+            && session_id == sess.id.as_str()
+            && tab_id == "btw-1"
+        {
+            if tool_call.is_some() {
+                saw_delta_tool = true;
+            }
+            if text_delta.contains("ans:") {
+                saw_delta_text = true;
+            }
+            if done {
+                saw_delta_done = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_delta_tool, "expected tool BtwDelta");
+    assert!(saw_delta_text, "expected text BtwDelta");
+    assert!(saw_delta_done, "expected done BtwDelta");
+
+    let (_, d1_body) = http_req_uds(
+        &paths.sock_path,
+        "GET",
+        &format!("/v1/sessions/{}", sess.id),
+        None,
+        &[],
+    )
+    .await;
+    let d1: SessionDetailEnvelope = serde_json::from_str(&d1_body).unwrap();
+    assert_eq!(d1.btw_tabs[0].conversation_id.as_deref(), Some("cid-btw-1"));
+    assert!(!d1.btw_tabs[0].working);
+
+    let logs1 = read_logs();
+    let args1 = logs1[0]["args"].as_array().unwrap();
+    assert!(args1.windows(2).any(|w| w[0] == "--mode" && w[1] == "plan"));
+    assert!(!args1.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert_eq!(logs1[0]["has_peer_token"], false);
+    assert_eq!(logs1[0]["has_peers_sock"], false);
+
+    // Turn 2: resumes with --conversation cid-btw-1.
+    let (code2, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "turn two".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(code2, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let busy = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs[0].working);
+            if read_logs().len() >= 2 && !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("turn 2 did not finish");
+    assert_eq!(read_logs()[1]["conv"], "cid-btw-1");
+
+    // Stale conversation fallback retries once without --conversation.
+    let (code_stale, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "STALE_RETRY".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(code_stale, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = read_logs();
+            let busy = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs[0].working);
+            if logs.len() >= 4 && !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("stale retry did not finish");
+    let logs_stale = read_logs();
+    assert_eq!(logs_stale[2]["conv"], "cid-btw-1");
+    assert!(logs_stale[3]["conv"].is_null());
+    assert!(
+        logs_stale[3]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("<side_chat_history>")
+    );
+
+    // Mid-turn prompt queues and auto-drains.
+    let (cq1, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "QUEUE_FIRST".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(cq1, 200);
+    let (cq2, cq2_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "QUEUE_SECOND".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(cq2, 200);
+    let rq2: BtwActionResponse = serde_json::from_str(&cq2_body).unwrap();
+    assert_eq!(rq2.tabs[0].queued_prompts, vec!["QUEUE_SECOND"]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| !e.btw_tabs[0].working && e.btw_tabs[0].queued_prompts.is_empty());
+            if done && read_logs().iter().any(|l| l["prompt"] == "QUEUE_SECOND") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("queued prompt did not auto-drain");
+
+    // AbortTab kills slow child and clears queue.
+    let (cslow, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "SLOW_HOLD".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(cslow, 200);
+    let slow_pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pid) = read_logs()
+                .iter()
+                .rev()
+                .find(|l| l["prompt"] == "SLOW_HOLD")
+                .and_then(|l| l["pid"].as_i64())
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("slow child never logged pid");
+    let _ = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "DROP_ME".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    let (cab, cab_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::AbortTab { tab_id: "btw-1".into() }).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(cab, 200);
+    let rab: BtwActionResponse = serde_json::from_str(&cab_body).unwrap();
+    assert!(!rab.tabs[0].working);
+    assert!(rab.tabs[0].queued_prompts.is_empty());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive = unsafe { libc::kill(slow_pid as i32, 0) } == 0;
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aborted child process stayed alive");
+
+    // PromoteTab must NOT invoke conversations clean.
+    let (cprom, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::PromoteTab {
+                tab_id: "btw-1".into(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(cprom, 200);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !read_logs().iter().any(|l| l["cmd"] == "clean"),
+        "PromoteTab must not clean conversation_id"
+    );
+
+    // NewTab + prompt + ClearTab invokes clean --yes cid-btw-1.
+    let (_, nt_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::NewTab { model_id: None }).unwrap()),
+        &[],
+    )
+    .await;
+    let nt: BtwActionResponse = serde_json::from_str(&nt_body).unwrap();
+    let tid2 = nt.active_tab.unwrap();
+    let _ = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: tid2.clone(),
+                text: "to clear".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let idle = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs.iter().all(|t| !t.working));
+            if idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (cclr, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::ClearTab { tab_id: tid2 }).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(cclr, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if read_logs()
+                .iter()
+                .any(|l| l["cmd"] == "clean" && l["cid"] == "cid-btw-1")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ClearTab must invoke conversations clean --yes cid-btw-1");
+
+    // CloseTab on a tab with conversation_id also cleans.
+    let (_, nt2_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::NewTab { model_id: None }).unwrap()),
+        &[],
+    )
+    .await;
+    let nt2: BtwActionResponse = serde_json::from_str(&nt2_body).unwrap();
+    let tid3 = nt2.active_tab.unwrap();
+    {
+        let mut meta = hub.ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&sess.id).unwrap();
+        let tab = entry.btw_tabs.iter_mut().find(|t| t.id == tid3).unwrap();
+        tab.conversation_id = Some("cid-btw-close".into());
+    }
+    let (ccls, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::CloseTab { tab_id: tid3 }).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(ccls, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if read_logs()
+                .iter()
+                .any(|l| l["cmd"] == "clean" && l["cid"] == "cid-btw-close")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("CloseTab must invoke conversations clean --yes cid-btw-close");
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_surface_hides_web_chats_from_bootstrap_replay_and_live_sse() {
+    let (_guard, paths) = temp_paths("remote-hygiene");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+    let hdrs = [("tailscale-user-login", "owner@example.com")];
+
+    let sample_chat = agy_protocol::session::WebChatImportEntry {
+        id: "gw-secret-1".into(),
+        title: "Private Web Chat".into(),
+        model_hint: Some("Carbon".into()),
+        updated_at_ms: 1_700_000_000_000,
+    };
+    let since_cursor = {
+        let mut meta = hub.ctx.meta_store.write();
+        let cursor = format!("{}:{}", meta.hub_epoch, meta.seq);
+        meta.web_chats = vec![sample_chat.clone()];
+        meta.emit(HubPayload::WebChatsUpdated {
+            web_chats: vec![sample_chat.clone()],
+        });
+        meta.emit(HubPayload::CommandsUpdated {
+            commands: vec!["help".into()],
+        });
+        cursor
+    };
+
+    // Operator bootstrap includes web_chats; remote returns empty web_chats.
+    let (op_code, op_body) = http_req_uds(&paths.sock_path, "GET", "/v1/bootstrap", None, &[]).await;
+    assert_eq!(op_code, 200);
+    let op_boot: BootstrapResponse = serde_json::from_str(&op_body).unwrap();
+    assert_eq!(op_boot.web_chats.len(), 1);
+
+    let (rm_code, rm_body) =
+        http_req_tcp(hub.remote_addr, "GET", "/v1/bootstrap", None, &hdrs).await;
+    assert_eq!(rm_code, 200);
+    let rm_boot: BootstrapResponse = serde_json::from_str(&rm_body).unwrap();
+    assert!(rm_boot.web_chats.is_empty());
+
+    // Replay preamble: operator receives WebChatsUpdated, remote skips it and receives CommandsUpdated first.
+    let mut op_replay = connect_uds_sse(&paths.sock_path, Some(&since_cursor)).await;
+    let op_first = read_next_sse_env_generic(&mut op_replay).await;
+    assert!(matches!(op_first.payload, HubPayload::WebChatsUpdated { .. }));
+
+    let mut rm_replay =
+        connect_remote_sse_since(hub.remote_addr, "owner@example.com", Some(&since_cursor)).await;
+    let rm_first = read_next_sse_env_generic(&mut rm_replay).await;
+    assert!(
+        matches!(rm_first.payload, HubPayload::CommandsUpdated { .. }),
+        "expected WebChatsUpdated filtered from replay, got {:?}",
+        rm_first.payload
+    );
+
+    // Live broadcast: remote skips WebChatsUpdated and delivers subsequent CommandsUpdated.
+    let mut op_live = connect_uds_sse(&paths.sock_path, None).await;
+    let mut rm_live = connect_remote_sse(hub.remote_addr, "owner@example.com").await;
+    {
+        let mut meta = hub.ctx.meta_store.write();
+        meta.emit(HubPayload::WebChatsUpdated {
+            web_chats: vec![sample_chat],
+        });
+        meta.emit(HubPayload::CommandsUpdated {
+            commands: vec!["status".into()],
+        });
+    }
+    let op_ev = read_next_sse_env_generic(&mut op_live).await;
+    assert!(matches!(op_ev.payload, HubPayload::WebChatsUpdated { .. }));
+    let rm_ev = read_next_sse_env_generic(&mut rm_live).await;
+    assert!(
+        matches!(rm_ev.payload, HubPayload::CommandsUpdated { .. }),
+        "expected live WebChatsUpdated filtered from remote SSE, got {:?}",
+        rm_ev.payload
+    );
 
     hub.shutdown().await;
 }

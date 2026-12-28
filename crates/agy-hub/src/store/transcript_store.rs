@@ -31,6 +31,18 @@ pub fn is_valid_session_filename(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptPage {
+    pub messages: Vec<ChatMessage>,
+    pub has_older: bool,
+    pub total_messages: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptPageError {
+    UnknownBeforeId,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionTranscript {
     pub session_id: SessionId,
@@ -117,6 +129,29 @@ impl SessionTranscript {
 
     pub fn snapshot_messages(&self) -> Vec<ChatMessage> {
         self.messages.clone()
+    }
+
+    pub fn snapshot_page(
+        &self,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+    ) -> Result<TranscriptPage, TranscriptPageError> {
+        let end_idx = match before_id.filter(|s| !s.is_empty()) {
+            Some(id) => *self
+                .id_index
+                .get(id)
+                .ok_or(TranscriptPageError::UnknownBeforeId)?,
+            None => self.messages.len(),
+        };
+        let start_idx = match limit {
+            Some(lim) => end_idx.saturating_sub(lim),
+            None => 0,
+        };
+        Ok(TranscriptPage {
+            messages: self.messages[start_idx..end_idx].to_vec(),
+            has_older: start_idx > 0,
+            total_messages: self.messages.len(),
+        })
     }
 }
 

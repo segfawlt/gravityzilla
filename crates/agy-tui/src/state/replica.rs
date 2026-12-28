@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use agy_protocol::config_dto::PublicRuntimeConfig;
 use agy_protocol::session::{
@@ -182,7 +182,8 @@ impl ReplicaStore {
                 }
                 HubPayload::MessageAppended { .. }
                 | HubPayload::TurnDelta { .. }
-                | HubPayload::BtwUpdated { .. } => {
+                | HubPayload::BtwUpdated { .. }
+                | HubPayload::BtwDelta { .. } => {
                     buf.push(env);
                     return ReplicaEffect::None;
                 }
@@ -241,7 +242,8 @@ impl ReplicaStore {
             }
             HubPayload::MessageAppended { .. }
             | HubPayload::TurnDelta { .. }
-            | HubPayload::BtwUpdated { .. } => {
+            | HubPayload::BtwUpdated { .. }
+            | HubPayload::BtwDelta { .. } => {
                 self.apply_detail_payload(env.hub_epoch, env.seq, env.payload, now_ms);
                 ReplicaEffect::None
             }
@@ -421,6 +423,47 @@ impl ReplicaStore {
                 det.btw_tabs = tabs;
                 det.active_btw_tab = active_tab;
             }
+            HubPayload::BtwDelta {
+                session_id,
+                tab_id,
+                message_id,
+                text_delta,
+                thought_delta,
+                tool_call,
+                done,
+            } if det.summary.id.as_str() == session_id => {
+                if let Some(tab) = det.btw_tabs.iter_mut().find(|t| t.id == tab_id) {
+                    let has_update = !text_delta.is_empty()
+                        || thought_delta.as_deref().is_some_and(|s| !s.is_empty())
+                        || tool_call.is_some();
+                    if let Some(msg) = tab.messages.iter_mut().find(|m| m.id == message_id) {
+                        msg.text.push_str(&text_delta);
+                        if let Some(td) = thought_delta {
+                            msg.thought.get_or_insert_with(String::new).push_str(&td);
+                        }
+                        if let Some(tc) = tool_call {
+                            if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tc.id) {
+                                msg.tool_calls[pos] = tc;
+                            } else {
+                                msg.tool_calls.push(tc);
+                            }
+                        }
+                    } else if has_update {
+                        tab.messages.push(ChatMessage {
+                            id: message_id,
+                            role: MessageRole::Assistant,
+                            text: text_delta,
+                            thought: thought_delta,
+                            created_at_ms: now_ms,
+                            tool_calls: tool_call.into_iter().collect(),
+                            is_recovered: false,
+                        });
+                    }
+                    if done {
+                        tab.working = false;
+                    }
+                }
+            }
             HubPayload::MarginUpdated { session_id, margin } if det.summary.id == session_id => {
                 det.summary.margin_preview = margin.to_preview();
                 det.full_margin = margin.clone();
@@ -430,6 +473,34 @@ impl ReplicaStore {
             }
             _ => {}
         }
+    }
+
+    pub fn prepend_older_page(&mut self, page: SessionDetailEnvelope) -> usize {
+        if self.hub_epoch != 0 && page.hub_epoch != self.hub_epoch {
+            return 0;
+        }
+        let Some(ref mut det) = self.active_detail else {
+            return 0;
+        };
+        if det.hub_epoch != page.hub_epoch || det.summary.id != page.summary.id {
+            return 0;
+        }
+        let mut seen: HashSet<String> = det.messages.iter().map(|m| m.id.clone()).collect();
+        let mut prepended = Vec::new();
+        for msg in page.messages {
+            if seen.insert(msg.id.clone()) {
+                prepended.push(msg);
+            }
+        }
+        let added = prepended.len();
+        if added > 0 {
+            let existing = std::mem::take(&mut det.messages);
+            prepended.extend(existing);
+            det.messages = prepended;
+        }
+        det.has_older = page.has_older;
+        det.total_messages = det.total_messages.max(page.total_messages);
+        added
     }
 
     pub fn update_summary(&mut self, summary: SessionSummaryLite) {
@@ -491,7 +562,8 @@ fn payload_session_id(payload: &HubPayload) -> Option<&str> {
         HubPayload::SessionRemoved { session_id }
         | HubPayload::MessageAppended { session_id, .. }
         | HubPayload::TurnDelta { session_id, .. }
-        | HubPayload::BtwUpdated { session_id, .. } => Some(session_id.as_str()),
+        | HubPayload::BtwUpdated { session_id, .. }
+        | HubPayload::BtwDelta { session_id, .. } => Some(session_id.as_str()),
         HubPayload::MarginUpdated { session_id, .. } => Some(session_id.as_str()),
         _ => None,
     }
@@ -582,6 +654,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             1_020,
         );
@@ -611,6 +685,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             100,
         );
@@ -627,6 +703,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             110,
         );
@@ -664,6 +742,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             100,
         );
@@ -696,6 +776,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             120,
         );
@@ -714,6 +796,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             130,
         ));
@@ -737,6 +821,8 @@ mod tests {
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
         });
 
         let margin = MarginSummary {
@@ -797,6 +883,8 @@ mod tests {
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
                 full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
             },
             1_020,
         ));
@@ -814,5 +902,183 @@ mod tests {
         assert!(is_stale_for_detail(det, 99, 999));
         assert!(is_stale_for_detail(det, 3, 12));
         assert!(!is_stale_for_detail(det, 3, 13));
+    }
+
+    #[test]
+    fn prepend_older_page_deduplicates_preserves_order_and_updates_counts() {
+        let mut store = ReplicaStore::new();
+        let s1 = sample_summary("s1", 1, SessionPhase::Idle);
+        let mk = |id: &str, text: &str| ChatMessage {
+            id: id.into(),
+            role: MessageRole::User,
+            text: text.into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        };
+        store.hub_epoch = 7;
+        store.active_detail = Some(SessionDetailEnvelope {
+            hub_epoch: 7,
+            snapshot_seq: 10,
+            summary: s1.clone(),
+            messages: vec![mk("m4", "four"), mk("m5", "five")],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: true,
+            total_messages: 5,
+        });
+
+        let added = store.prepend_older_page(SessionDetailEnvelope {
+            hub_epoch: 7,
+            snapshot_seq: 9,
+            summary: s1.clone(),
+            messages: vec![mk("m2", "two"), mk("m3", "three"), mk("m4", "dup-four")],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: true,
+            total_messages: 6,
+        });
+        assert_eq!(added, 2);
+        let det = store.active_detail.as_ref().unwrap();
+        let ids: Vec<&str> = det.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m2", "m3", "m4", "m5"]);
+        assert_eq!(det.messages[2].text, "four");
+        assert!(det.has_older);
+        assert_eq!(det.total_messages, 6);
+
+        let wrong_epoch = store.prepend_older_page(SessionDetailEnvelope {
+            hub_epoch: 8,
+            snapshot_seq: 11,
+            summary: s1,
+            messages: vec![mk("m1", "wrong-epoch")],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 99,
+        });
+        assert_eq!(wrong_epoch, 0);
+        assert_eq!(store.active_detail.as_ref().unwrap().messages.len(), 4);
+    }
+
+    #[test]
+    fn btw_delta_streams_replays_after_hydration_upserts_tool_call_and_finishes() {
+        let mut store = ReplicaStore::new();
+        let s1 = sample_summary("s1", 1, SessionPhase::Idle);
+        store.hub_epoch = 2;
+        store.last_seq = 10;
+        store.sessions.insert(s1.id.clone(), s1.clone());
+        store.begin_hydration(s1.id.clone());
+
+        let tool_running = agy_protocol::session::ToolCallView {
+            id: "btw-step-1".into(),
+            kind: "read".into(),
+            verb_done: "Analyzed".into(),
+            verb_active: "Analyzing".into(),
+            badge_glyph: "R".into(),
+            badge_role: "read".into(),
+            target: "lib.rs".into(),
+            line_range: Some("L1-10".into()),
+            added: 0,
+            removed: 0,
+            status: "running".into(),
+            error_preview: None,
+            raw_output: None,
+            expanded: false,
+        };
+        let mut tool_done = tool_running.clone();
+        tool_done.status = "done".into();
+
+        // Buffer a tool step and text delta while hydrating.
+        let _ = store.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 2,
+                seq: 12,
+                payload: HubPayload::BtwDelta {
+                    session_id: "s1".into(),
+                    tab_id: "btw-1".into(),
+                    message_id: "bmsg-2".into(),
+                    text_delta: String::new(),
+                    thought_delta: Some("thinking".into()),
+                    tool_call: Some(tool_running),
+                    done: false,
+                },
+            },
+            200,
+        );
+        let _ = store.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 2,
+                seq: 13,
+                payload: HubPayload::BtwDelta {
+                    session_id: "s1".into(),
+                    tab_id: "btw-1".into(),
+                    message_id: "bmsg-2".into(),
+                    text_delta: "hello ".into(),
+                    thought_delta: None,
+                    tool_call: Some(tool_done),
+                    done: false,
+                },
+            },
+            210,
+        );
+
+        assert!(store.finish_hydration(
+            SessionDetailEnvelope {
+                hub_epoch: 2,
+                snapshot_seq: 11,
+                summary: s1,
+                messages: Vec::new(),
+                btw_tabs: vec![agy_protocol::session::BtwTab {
+                    id: "btw-1".into(),
+                    index: 1,
+                    model_name: "Gemini".into(),
+                    messages: vec![ChatMessage {
+                        id: "bmsg-2".into(),
+                        role: MessageRole::Assistant,
+                        text: String::new(),
+                        thought: None,
+                        created_at_ms: 190,
+                        tool_calls: Vec::new(),
+                        is_recovered: false,
+                    }],
+                    working: true,
+                    queued_prompts: Vec::new(),
+                    conversation_id: None,
+                }],
+                active_btw_tab: Some("btw-1".into()),
+                full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
+            },
+            220,
+        ));
+
+        let _ = store.apply_envelope(
+            HubEnvelope {
+                hub_epoch: 2,
+                seq: 14,
+                payload: HubPayload::BtwDelta {
+                    session_id: "s1".into(),
+                    tab_id: "btw-1".into(),
+                    message_id: "bmsg-2".into(),
+                    text_delta: "world".into(),
+                    thought_delta: None,
+                    tool_call: None,
+                    done: true,
+                },
+            },
+            230,
+        );
+
+        let tab = &store.active_detail.as_ref().unwrap().btw_tabs[0];
+        assert!(!tab.working);
+        assert_eq!(tab.messages[0].text, "hello world");
+        assert_eq!(tab.messages[0].thought.as_deref(), Some("thinking"));
+        assert_eq!(tab.messages[0].tool_calls.len(), 1);
+        assert_eq!(tab.messages[0].tool_calls[0].status, "done");
     }
 }

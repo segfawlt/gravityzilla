@@ -1,0 +1,938 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use agy_protocol::session::{
+    AttachmentPayload, ElicitFieldKind, ModelEntry, PermissionMode, SessionId,
+    SessionSummaryLite,
+};
+use agy_protocol::wire::{
+    ActionReplyRequest, CreateSessionRequest, PatchSessionModelRequest,
+};
+
+use crate::app::{App, HubCommand};
+use crate::state::modal::{
+    AppModal, FolderPickerState, ModelPickerState, PendingFolderDraft, TriageEditorField,
+    TriageEditorState,
+};
+use crate::state::view::{FocusPane, FrameOutput, PickerRow, RightDockMode};
+use crate::widgets::picker_state::{
+    PickerConfigTab, group_models_by_provider, move_within_group_order,
+};
+use crate::widgets::word_edit::TextEditor;
+
+pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
+    let mut has_bootstrap = false;
+    let mut truncated = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        let is_quit = matches!(cmd, HubCommand::Quit);
+        if matches!(cmd, HubCommand::RequestBootstrap) {
+            has_bootstrap = true;
+        }
+        truncated.push(cmd);
+        if is_quit {
+            break;
+        }
+    }
+    let mut emitted_bootstrap = false;
+    let mut seen_details: HashSet<SessionId> = HashSet::new();
+    let mut max_mark_read: HashMap<SessionId, u64> = HashMap::new();
+    for cmd in &truncated {
+        if let HubCommand::MarkRead {
+            session_id,
+            up_to_seq,
+        } = cmd
+        {
+            max_mark_read
+                .entry(session_id.clone())
+                .and_modify(|cur| *cur = (*cur).max(*up_to_seq))
+                .or_insert(*up_to_seq);
+        }
+    }
+    let mut emitted_mark_read: HashSet<SessionId> = HashSet::new();
+    let mut out = Vec::with_capacity(truncated.len());
+    for cmd in truncated {
+        match cmd {
+            HubCommand::RequestBootstrap => {
+                if !emitted_bootstrap {
+                    emitted_bootstrap = true;
+                    out.push(cmd);
+                }
+            }
+            HubCommand::LoadSessionDetail(ref id) => {
+                if !has_bootstrap && seen_details.insert(id.clone()) {
+                    out.push(cmd);
+                }
+            }
+            HubCommand::MarkRead {
+                session_id,
+                up_to_seq,
+            } => {
+                if emitted_mark_read.insert(session_id.clone()) {
+                    let best = max_mark_read
+                        .get(&session_id)
+                        .copied()
+                        .unwrap_or(up_to_seq);
+                    out.push(HubCommand::MarkRead {
+                        session_id,
+                        up_to_seq: best,
+                    });
+                }
+            }
+            _ => out.push(cmd),
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_frame_output(app: &mut App, output: FrameOutput) {
+    app.view.last_detail_key = output.hit_map.last_detail_key.clone();
+    app.view.hit_map = output.hit_map;
+    if let Some(max) = output.margin_max_scroll {
+        app.view.last_margin_max_scroll = Some(max);
+        app.view.margin_scroll = app.view.margin_scroll.min(max);
+    }
+    if let Some(max) = output.btw_max_scroll {
+        app.view.last_btw_max_scroll = Some(max);
+        app.view.btw_scroll = app.view.btw_scroll.min(max);
+    }
+    if let Some(max) = output.left_max_scroll {
+        app.view.last_left_max_scroll = Some(max);
+        app.view.left_scroll = app.view.left_scroll.min(max);
+    }
+    if let Some(rows) = output.left_row_count {
+        clamp_left_cursor_len(app, rows);
+    }
+}
+
+pub(crate) fn clamp_left_cursor_len(app: &mut App, len: usize) {
+    if len == 0 {
+        app.view.left_cursor_idx = 0;
+    } else if app.view.left_cursor_idx >= len {
+        app.view.left_cursor_idx = len - 1;
+    }
+}
+
+pub(crate) fn clamp_left_cursor(app: &mut App, now_ms: u64) {
+    let len = crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).len();
+    clamp_left_cursor_len(app, len);
+}
+
+pub(crate) fn set_focus(app: &mut App, next: FocusPane) {
+    if app.view.focus != next {
+        if app.view.focus == FocusPane::CenterComposer {
+            app.view.composer_editor.reset_transient_vim_state();
+        }
+        if app.view.focus == FocusPane::RightDock {
+            app.view.btw_editor.reset_transient_vim_state();
+        }
+        app.view.focus = next;
+    }
+}
+
+pub(crate) fn toggle_detail(app: &mut App, key: &str, default_open: bool) {
+    let next = !app.is_detail_open(key, default_open);
+    app.view.details_overrides.insert(key.to_string(), next);
+}
+
+pub(crate) fn sync_frozen_slots(app: &mut App, now_ms: u64) {
+    let ordered = crate::queries::sessions::triage_ordered_active_ids(&app.replica, &app.view);
+    app.view
+        .frozen_slots
+        .sync_from_sessions(&app.replica.sessions, ordered, now_ms);
+    clamp_left_cursor(app, now_ms);
+}
+
+pub(crate) fn force_refresh_frozen_slots(app: &mut App, now_ms: u64) {
+    let ordered = crate::queries::sessions::triage_ordered_active_ids(&app.replica, &app.view);
+    app.view
+        .frozen_slots
+        .force_refresh(&app.replica.sessions, ordered);
+    app.view.frozen_slots.freeze(now_ms);
+    clamp_left_cursor(app, now_ms);
+}
+
+pub(crate) fn flush_expired_freezes(app: &mut App, now_ms: u64) {
+    let ordered = crate::queries::sessions::triage_ordered_active_ids(&app.replica, &app.view);
+    app.view
+        .frozen_slots
+        .flush_if_expired(&app.replica.sessions, ordered, now_ms);
+    clamp_left_cursor(app, now_ms);
+    if app.modal.is_switcher()
+        && !app.view.switcher.is_frozen(now_ms)
+        && app.view.switcher.has_pending_updates()
+    {
+        app.view.switcher.flush_pending(now_ms);
+    }
+}
+
+pub(crate) fn take_unsent_home_draft_if_any(app: &mut App) -> Option<(String, Vec<AttachmentPayload>)> {
+    let is_home_empty = app
+        .active_summary()
+        .is_some_and(|s| crate::queries::sessions::is_untouched_home_session(&app.view, s));
+    if !is_home_empty {
+        return None;
+    }
+    if app.view.composer_editor.text.is_empty() && app.view.queued_attachments.is_empty() {
+        return None;
+    }
+    if let Some(old_id) = app.view.viewed_session_id.clone() {
+        app.view.session_drafts.remove(&old_id);
+    }
+    let text = app.view.composer_editor.text.clone();
+    app.view.composer_editor.clear();
+    app.view.composer_editor.enter_insert_mode();
+    let attachments = std::mem::take(&mut app.view.queued_attachments);
+    Some((text, attachments))
+}
+
+pub(crate) fn restore_carried_draft(app: &mut App, carried: Option<(String, Vec<AttachmentPayload>)>) {
+    let Some((text, atts)) = carried else {
+        return;
+    };
+    if app.view.composer_editor.text.is_empty() && !text.is_empty() {
+        app.view.composer_editor.set_text(text);
+        app.view.composer_editor.cursor = app.view.composer_editor.text.len();
+        app.view.composer_editor.enter_insert_mode();
+    }
+    if !atts.is_empty() {
+        app.view.queued_attachments.extend(atts);
+    }
+}
+
+pub(crate) fn stage_pending_folder_draft(app: &mut App, target_cwd: PathBuf) {
+    if let Some((text, attachments)) = take_unsent_home_draft_if_any(app) {
+        if let Some(ref mut existing) = app.view.pending_folder_draft {
+            existing.target_cwd = target_cwd;
+            if existing.text.is_empty() {
+                existing.text = text;
+            }
+            existing.attachments.extend(attachments);
+        } else {
+            app.view.pending_folder_draft = Some(PendingFolderDraft {
+                target_cwd,
+                text,
+                attachments,
+            });
+        }
+    } else if let Some(ref mut existing) = app.view.pending_folder_draft {
+        existing.target_cwd = target_cwd;
+    }
+}
+
+pub(crate) fn restore_failed_prompt(app: &mut App,
+    session_id: &SessionId,
+    text: String,
+    attachments: Vec<AttachmentPayload>,
+) {
+    if !app.replica.sessions.contains_key(session_id) {
+        return;
+    }
+    if app.view.viewed_session_id.as_ref() == Some(session_id) {
+        if app.view.composer_editor.text.is_empty() && !text.is_empty() {
+            let len = text.len();
+            app.view.composer_editor.set_text(text);
+            app.view.composer_editor.cursor = len;
+            app.view.composer_editor.enter_insert_mode();
+        }
+        if !attachments.is_empty() {
+            let mut restored = attachments;
+            restored.append(&mut app.view.queued_attachments);
+            app.view.queued_attachments = restored;
+        }
+    } else {
+        if !text.is_empty() {
+            let len = text.len();
+            app.view
+                .session_drafts
+                .entry(session_id.clone())
+                .or_insert((text, len));
+        }
+        if !attachments.is_empty() {
+            app.view
+                .attachment_drafts
+                .entry(session_id.clone())
+                .or_default()
+                .extend(attachments);
+        }
+    }
+}
+
+pub(crate) fn restore_pending_folder_draft_on_error(app: &mut App) {
+    let Some(pending) = app.view.pending_folder_draft.take() else {
+        return;
+    };
+    restore_carried_draft(app, Some((pending.text, pending.attachments)));
+    app.view.status_banner = Some("Folder create failed; draft restored.".to_string());
+}
+
+pub(crate) fn take_pending_draft_for_session(app: &mut App, summary: &SessionSummaryLite) {
+    if summary.message_count > 0 {
+        return;
+    }
+    let matches = app
+        .view
+        .pending_folder_draft
+        .as_ref()
+        .is_some_and(|p| crate::queries::sessions::normalize_clean_path(Path::new(&summary.cwd)) == p.target_cwd);
+    if matches && let Some(pending) = app.view.pending_folder_draft.take() {
+        restore_carried_draft(app, Some((pending.text, pending.attachments)));
+    }
+}
+
+pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
+    app.view.visual_select.clear();
+    app.view.switcher.active_session_id = app
+        .view
+        .viewed_session_id
+        .as_ref()
+        .map(|id| id.0.clone());
+    let all = app.replica.all_sessions_sorted();
+    app.view.switcher.open_with_seed(seed, &all, now_ms);
+    app.view.frozen_slots.freeze(now_ms);
+    app.modal = AppModal::SessionSwitcher {
+        search_mode: !seed.is_empty(),
+        notice: None,
+        entered_web_from_sessions: false,
+        web_chat_target_cwd: None,
+        last_click: None,
+    };
+}
+
+pub(crate) fn open_folder_picker(app: &mut App,
+    started_in_folder_mode: bool,
+    return_to_web_chat: bool,
+    _now_ms: u64,
+) -> Vec<HubCommand> {
+    app.view.visual_select.clear();
+    let cur_cwd = app
+        .active_summary()
+        .map(|s| s.cwd.clone())
+        .unwrap_or_else(|| app.view.default_cwd.clone());
+    let candidates = crate::queries::sessions::fallback_folder_candidates(
+        &cur_cwd,
+        &app.replica.sessions,
+        app.view.home_dir.as_deref(),
+    );
+    app.modal = AppModal::FolderPicker(FolderPickerState {
+        filtered: candidates.clone(),
+        candidates,
+        query: String::new(),
+        selected_idx: 0,
+        started_in_folder_mode,
+        return_to_web_chat,
+        last_click: None,
+    });
+    vec![HubCommand::FetchFolders {
+        query: None,
+        cwd: Some(cur_cwd),
+    }]
+}
+
+pub(crate) fn open_model_picker(app: &mut App) {
+    app.view.visual_select.clear();
+    let mut mp = ModelPickerState::default();
+    if let Some((desired, active_model_id)) = app
+        .active_summary()
+        .map(|a| (a.desired_effort, a.model_id.clone()))
+    {
+        mp.preview_effort = desired;
+        let rows = crate::queries::catalog::visible_models_with(&app.replica, &app.view, "", false);
+        if let Some(idx) = rows.iter().position(|r| {
+            matches!(r, PickerRow::Model { model, .. } if model.id == active_model_id)
+        }) {
+            mp.selected_idx = idx;
+        }
+    }
+    app.modal = AppModal::ModelPicker(mp);
+}
+
+pub(crate) fn open_triage_editor(app: &mut App, session_id: SessionId) {
+    open_triage_editor_with_field(app, session_id, TriageEditorField::Parked);
+}
+
+pub(crate) fn open_triage_editor_with_field(app: &mut App,
+    session_id: SessionId,
+    active_field: TriageEditorField,
+) {
+    app.last_triage_editor_focus = None;
+    let Some(summary) = app
+        .replica
+        .sessions
+        .get(&session_id)
+        .filter(|s| s.lifecycle.is_active())
+        .cloned()
+    else {
+        return;
+    };
+    let candidates = crate::queries::sessions::triage_editor_candidates(&app.replica, &session_id, &summary.triage.waiting_on);
+    let cluster_editor =
+        TextEditor::with_text(summary.triage.cluster.clone().unwrap_or_default());
+    app.modal = AppModal::TriageEditor(TriageEditorState {
+        session_id,
+        expected_triage_rev: summary.triage.rev,
+        parked: summary.lifecycle.is_parked(),
+        cluster_editor,
+        waiting_on: summary.triage.waiting_on.clone(),
+        candidate_sessions: candidates,
+        waiting_cursor_idx: 0,
+        active_field,
+        error_notice: None,
+    });
+}
+
+pub(crate) fn clear_triage_editor_focus(app: &mut App, session_id: &SessionId) {
+    if app
+        .last_triage_editor_focus
+        .as_ref()
+        .is_some_and(|(id, _, _)| id == session_id)
+    {
+        app.last_triage_editor_focus = None;
+    }
+}
+
+pub(crate) fn open_elicitation_modal(app: &mut App, req: &agy_protocol::session::ElicitationRequest) {
+    let mut values = BTreeMap::new();
+    for field in &req.fields {
+        match &field.kind {
+            ElicitFieldKind::Boolean => {
+                values.insert(field.name.clone(), serde_json::Value::Bool(false));
+            }
+            ElicitFieldKind::Enum { options, multi } => {
+                let v = if *multi {
+                    serde_json::Value::Array(Vec::new())
+                } else {
+                    options
+                        .first()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null)
+                };
+                values.insert(field.name.clone(), v);
+            }
+            ElicitFieldKind::Text { .. } => {
+                values.insert(
+                    field.name.clone(),
+                    serde_json::Value::String(String::new()),
+                );
+            }
+            ElicitFieldKind::Number => {}
+        }
+    }
+    let mut text_editor = TextEditor::new();
+    if let Some(first_field) = req.fields.first()
+        && let Some(serde_json::Value::String(s)) = values.get(&first_field.name)
+    {
+        text_editor.set_text(s.clone());
+    }
+    app.modal = AppModal::Elicitation {
+        request_id: req.request_id.clone(),
+        field_idx: 0,
+        values,
+        text_editor,
+    };
+}
+
+pub(crate) fn open_rename_modal(app: &mut App, session_id: SessionId, current_title: String) {
+    app.modal = AppModal::Rename {
+        session_id,
+        editor: TextEditor::with_text(current_title),
+    };
+}
+
+pub(crate) fn open_confirm_delete(app: &mut App, session_id: SessionId, title: String, rev: u64) {
+    app.modal = AppModal::ConfirmDelete {
+        targets: vec![(session_id, title, rev)],
+    };
+}
+
+pub(crate) fn open_confirm_delete_many(app: &mut App, targets: Vec<(SessionId, String, u64)>) {
+    if targets.is_empty() {
+        return;
+    }
+    app.modal = AppModal::ConfirmDelete { targets };
+}
+
+pub(crate) fn explicit_close_targets(_app: &App, targets: Vec<SessionSummaryLite>) -> Vec<HubCommand> {
+    let mut cmds = Vec::new();
+    for s in targets {
+        if crate::queries::sessions::is_blank_untitled(&s) {
+            cmds.push(HubCommand::DeleteSessionCas {
+                session_id: s.id,
+                expected_rev: Some(s.rev),
+                only_if_empty: true,
+            });
+        } else {
+            cmds.push(HubCommand::ArchiveSession(s.id));
+        }
+    }
+    cmds
+}
+
+pub(crate) fn create_new_session_in_cwd(app: &mut App,
+    cwd: String,
+    auto_worktree_slug: Option<String>,
+) -> Vec<HubCommand> {
+    let model_id = crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone());
+    app.modal = AppModal::None;
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.composer_editor.enter_insert_mode();
+    app.view.status_banner = None;
+    vec![HubCommand::CreateSession(CreateSessionRequest {
+        cwd,
+        title: None,
+        auto_worktree_slug,
+        parent_id: None,
+        model_id,
+        organizer_triage: false,
+    })]
+}
+
+pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
+    if let AppModal::ModelPicker(ref mp) = app.modal {
+        let on_provs = mp.config_mode && mp.config_tab == PickerConfigTab::Providers;
+        let len = if on_provs {
+            crate::queries::catalog::visible_providers(&app.replica, &app.view, &app.modal).len()
+        } else {
+            crate::queries::catalog::visible_models(&app.replica, &app.view, &app.modal).len()
+        };
+        if len > 0
+            && let AppModal::ModelPicker(ref mut mp_mut) = app.modal
+        {
+            if on_provs {
+                mp_mut.provider_cursor_idx = (mp_mut.provider_cursor_idx as isize + delta)
+                    .clamp(0, (len - 1) as isize)
+                    as usize;
+            } else {
+                mp_mut.selected_idx = (mp_mut.selected_idx as isize + delta)
+                    .clamp(0, (len - 1) as isize)
+                    as usize;
+            }
+        }
+        return;
+    }
+    if let AppModal::Used { cursor_idx, .. } = app.modal {
+        let len = crate::queries::used::active_used_items(&app.replica, &app.view, cursor_idx).len();
+        if len > 0
+            && let AppModal::Used {
+                ref mut item_cursor_idx,
+                ..
+            } = app.modal
+        {
+            *item_cursor_idx =
+                (*item_cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        }
+        return;
+    }
+
+    match &mut app.modal {
+        AppModal::FolderPicker(fp) => {
+            let len = fp.filtered.len();
+            if len > 0 {
+                fp.selected_idx =
+                    (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        AppModal::SessionSwitcher { .. } => {
+            let len = crate::queries::sessions::build_switcher_items(&app.replica, &app.view).len();
+            if len > 0 {
+                app.view.switcher.selected_idx = (app.view.switcher.selected_idx as isize
+                    + delta)
+                    .clamp(0, (len - 1) as isize)
+                    as usize;
+            }
+        }
+        AppModal::Topics { cursor_idx } => {
+            let len = app
+                .replica
+                .active_detail
+                .as_ref()
+                .map(|d| d.full_margin.topics.len())
+                .unwrap_or(0);
+            if len > 0 {
+                *cursor_idx =
+                    (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        AppModal::ToastInbox { selected_idx } => {
+            let len = app.replica.toast_inbox.len();
+            if len > 0 {
+                *selected_idx =
+                    (*selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        AppModal::SavedAcpSessions {
+            entries,
+            cursor_idx,
+        } => {
+            let len = entries.len();
+            if len > 0 {
+                *cursor_idx =
+                    (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        _ => {
+            let over_left = crate::input::mouse::rect_contains(app.view.hit_map.pane_rects[0], col, row);
+            let over_right = crate::input::mouse::rect_contains(app.view.hit_map.pane_rects[2], col, row);
+            if over_left {
+                if delta < 0 {
+                    app.view.left_scroll =
+                        app.view.left_scroll.saturating_sub(delta.unsigned_abs());
+                } else {
+                    let next = app.view.left_scroll.saturating_add(delta as usize);
+                    app.view.left_scroll = match app.view.last_left_max_scroll {
+                        Some(max) => next.min(max),
+                        None => next,
+                    };
+                }
+            } else if over_right {
+                let (target, max_opt) = if app.view.right_dock_mode == RightDockMode::Btw {
+                    (&mut app.view.btw_scroll, app.view.last_btw_max_scroll)
+                } else {
+                    (
+                        &mut app.view.margin_scroll,
+                        app.view.last_margin_max_scroll,
+                    )
+                };
+                if delta < 0 {
+                    *target = target.saturating_sub(delta.unsigned_abs());
+                } else {
+                    let next = target.saturating_add(delta as usize);
+                    *target = match max_opt {
+                        Some(max) => next.min(max),
+                        None => next,
+                    };
+                }
+            } else if delta < 0 {
+                app.view.scroll_offset_from_bottom = app
+                    .view
+                    .scroll_offset_from_bottom
+                    .saturating_add(delta.unsigned_abs());
+            } else {
+                app.view.scroll_offset_from_bottom = app
+                    .view
+                    .scroll_offset_from_bottom
+                    .saturating_sub(delta as usize);
+            }
+        }
+    }
+}
+
+pub(crate) fn toggle_model_visibility_in_config(app: &mut App, model: &ModelEntry) {
+    let was_hidden = crate::queries::catalog::is_model_explicitly_hidden(&app.view, model);
+    let was_provider_hidden = crate::queries::catalog::is_model_provider_hidden(&app.view, model);
+    if was_hidden {
+        app.view
+            .ui_config
+            .model_effort
+            .hidden_models
+            .retain(|k| !crate::queries::catalog::model_matches_token(model, k));
+    } else if was_provider_hidden && !crate::queries::catalog::is_model_explicitly_shown(&app.view, model) {
+        app.view
+            .ui_config
+            .model_effort
+            .shown_models
+            .push(model.canonical_key());
+    } else if was_provider_hidden && crate::queries::catalog::is_model_explicitly_shown(&app.view, model) {
+        app.view
+            .ui_config
+            .model_effort
+            .shown_models
+            .retain(|k| !crate::queries::catalog::model_matches_token(model, k));
+    } else {
+        app.view
+            .ui_config
+            .model_effort
+            .shown_models
+            .retain(|k| !crate::queries::catalog::model_matches_token(model, k));
+        app.view
+            .ui_config
+            .model_effort
+            .hidden_models
+            .push(model.canonical_key());
+    }
+}
+
+pub(crate) fn toggle_provider_visibility_in_config(app: &mut App, slug: &str) {
+    if crate::queries::catalog::is_provider_hidden(&app.replica, &app.view, slug) {
+        app.view
+            .ui_config
+            .model_effort
+            .hidden_providers
+            .retain(|p| !p.eq_ignore_ascii_case(slug));
+        if let Some(ref mut enabled) = app.view.ui_config.model_effort.enabled_providers
+            && !enabled.iter().any(|p| p.eq_ignore_ascii_case(slug))
+        {
+            enabled.push(slug.to_string());
+        }
+    } else {
+        app.view
+            .ui_config
+            .model_effort
+            .hidden_providers
+            .push(slug.to_string());
+    }
+}
+
+pub(crate) fn reorder_models_in_picker(app: &mut App,
+    rows: &[PickerRow],
+    idx: usize,
+    delta: isize,
+) -> Vec<HubCommand> {
+    let Some(PickerRow::Model { model, .. }) = rows.get(idx) else {
+        return Vec::new();
+    };
+    let slug = model.provider_slug().to_string();
+    let config_mode = matches!(
+        app.modal,
+        AppModal::ModelPicker(ModelPickerState {
+            config_mode: true,
+            ..
+        })
+    );
+    let groups = group_models_by_provider(
+        &app.replica.models,
+        &app.view.ui_config.model_effort,
+        config_mode,
+    );
+    let prov_keys: Vec<String> = groups
+        .into_iter()
+        .find(|g| g.provider.eq_ignore_ascii_case(&slug))
+        .map(|g| g.models.into_iter().map(|m| m.canonical_key()).collect())
+        .unwrap_or_default();
+
+    let targets: Vec<String> = if config_mode && app.view.visual_select.is_active() {
+        let row_keys: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let PickerRow::Model { model: m, .. } = r;
+                m.canonical_key()
+            })
+            .collect();
+        let mut sel: Vec<String> = app
+            .view
+            .visual_select
+            .resolve_indices(&row_keys, idx)
+            .into_iter()
+            .filter_map(|i| rows.get(i))
+            .filter_map(|r| {
+                let PickerRow::Model { model: m, .. } = r;
+                m.provider_slug()
+                    .eq_ignore_ascii_case(&slug)
+                    .then(|| m.canonical_key())
+            })
+            .collect();
+        if delta > 0 {
+            sel.reverse();
+        }
+        if sel.is_empty() {
+            vec![model.canonical_key()]
+        } else {
+            sel
+        }
+    } else {
+        vec![model.canonical_key()]
+    };
+
+    let cursor_key = model.canonical_key();
+    let order = app
+        .view
+        .ui_config
+        .model_effort
+        .model_order
+        .get_or_insert_with(Vec::new);
+    for m in &app.replica.models {
+        let ck = m.canonical_key();
+        if ck != m.id
+            && let Some(pos) = order.iter().position(|t| t == &m.id)
+        {
+            order[pos] = ck;
+        }
+    }
+    let mut moved = false;
+    for t in &targets {
+        if move_within_group_order(order, &prov_keys, t, delta) {
+            moved = true;
+        }
+    }
+    if moved {
+        if let Some(new_idx) = crate::queries::catalog::visible_models(&app.replica, &app.view, &app.modal).iter().position(|r| {
+            matches!(r, PickerRow::Model { model: m, .. } if m.canonical_key() == cursor_key)
+        }) && let AppModal::ModelPicker(ref mut mp) = app.modal
+        {
+            mp.selected_idx = new_idx;
+        }
+        return vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))];
+    }
+    Vec::new()
+}
+
+pub(crate) fn cycle_session(app: &mut App, delta: isize, now_ms: u64) -> Vec<HubCommand> {
+    let live: Vec<SessionId> = app
+        .sidebar_sessions(now_ms)
+        .into_iter()
+        .filter(|s| s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let cur_idx = app
+        .view
+        .viewed_session_id
+        .as_ref()
+        .and_then(|id| live.iter().position(|x| x == id))
+        .unwrap_or(0);
+    let next_idx = (cur_idx as isize + delta).rem_euclid(live.len() as isize) as usize;
+    let target = live[next_idx].clone();
+    crate::reduce::server::select_viewed_session(app, &target, now_ms)
+}
+
+pub(crate) fn cycle_model(app: &App, delta: isize) -> Vec<HubCommand> {
+    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<ModelEntry> = app
+        .visible_models_with("", false)
+        .into_iter()
+        .filter_map(|row| match row {
+            PickerRow::Model { model, .. }
+                if !model.leaving_soon || model.id == active.model_id =>
+            {
+                Some(model)
+            }
+            _ => None,
+        })
+        .collect();
+    if !candidates.iter().any(|m| m.id == active.model_id)
+        && let Some(cur_model) = app.replica.models.iter().find(|m| m.id == active.model_id)
+    {
+        candidates.insert(0, cur_model.clone());
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let cur = candidates
+        .iter()
+        .position(|m| m.id == active.model_id)
+        .unwrap_or(0);
+    let next = (cur as isize + delta).rem_euclid(candidates.len() as isize) as usize;
+    vec![HubCommand::PatchModel {
+        session_id: active.id.clone(),
+        req: PatchSessionModelRequest {
+            expected_rev: Some(active.rev),
+            model_id: Some(candidates[next].canonical_key()),
+            desired_effort: None,
+            mode: None,
+            locked: None,
+            force_interrupt_expected_seq: None,
+        },
+    }]
+}
+
+pub(crate) fn cycle_active_effort(app: &mut App) -> Vec<HubCommand> {
+    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
+        return Vec::new();
+    };
+    if !crate::queries::catalog::session_supports_reasoning(&app.replica, &active) {
+        app.view.status_banner = Some(format!(
+            "{} does not support reasoning effort.",
+            active.model_name
+        ));
+        return Vec::new();
+    }
+    let Some(supported) = crate::queries::catalog::active_model_entry(&app.replica, &active)
+        .map(|m| m.supported_efforts.as_slice())
+        .filter(|s| !s.is_empty())
+    else {
+        app.view.status_banner = Some(format!(
+            "Reasoning effort levels unavailable for {}.",
+            active.model_name
+        ));
+        return Vec::new();
+    };
+    let idx = supported
+        .iter()
+        .position(|e| *e == active.desired_effort)
+        .unwrap_or(0);
+    let next = supported[(idx + 1) % supported.len()];
+    vec![HubCommand::PatchModel {
+        session_id: active.id,
+        req: PatchSessionModelRequest {
+            expected_rev: Some(active.rev),
+            model_id: None,
+            desired_effort: Some(next),
+            mode: None,
+            locked: None,
+            force_interrupt_expected_seq: None,
+        },
+    }]
+}
+
+pub(crate) fn cycle_active_mode(app: &App) -> Vec<HubCommand> {
+    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
+        return Vec::new();
+    };
+    let next: PermissionMode = active.mode.cycle_next();
+    vec![HubCommand::PatchModel {
+        session_id: active.id.clone(),
+        req: PatchSessionModelRequest {
+            expected_rev: Some(active.rev),
+            model_id: None,
+            desired_effort: None,
+            mode: Some(next),
+            locked: None,
+            force_interrupt_expected_seq: None,
+        },
+    }]
+}
+
+pub(crate) fn toggle_active_lock(app: &App) -> Vec<HubCommand> {
+    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
+        return Vec::new();
+    };
+    let next_locked = active.model_locked_by.is_none();
+    vec![HubCommand::PatchModel {
+        session_id: active.id.clone(),
+        req: PatchSessionModelRequest {
+            expected_rev: Some(active.rev),
+            model_id: None,
+            desired_effort: None,
+            mode: None,
+            locked: Some(next_locked),
+            force_interrupt_expected_seq: None,
+        },
+    }]
+}
+
+pub(crate) fn reply_newest_dialog(app: &App, option_index: usize) -> Vec<HubCommand> {
+    let Some(dlg) = app.replica.pending_dialogs.last() else {
+        return Vec::new();
+    };
+    let Some(choice) = dlg.options.get(option_index) else {
+        return Vec::new();
+    };
+    vec![HubCommand::ReplyDialog {
+        request_id: dlg.request_id.clone(),
+        choice: choice.clone(),
+    }]
+}
+
+pub(crate) fn trigger_newest_undo(app: &App) -> Vec<HubCommand> {
+    for toast in app.replica.active_toasts.iter().rev() {
+        if toast.resolved {
+            continue;
+        }
+        for act in &toast.actions {
+            if act.undo_token.is_some() {
+                return vec![HubCommand::ReplyToastAction {
+                    toast_id: toast.id.clone(),
+                    req: ActionReplyRequest {
+                        action_id: act.id.clone(),
+                        undo_token: act.undo_token.clone(),
+                    },
+                }];
+            }
+        }
+    }
+    Vec::new()
+}

@@ -1,0 +1,918 @@
+use agy_protocol::session::{PromptDelivery, SessionId, SessionPhase, SessionSummaryLite};
+use agy_protocol::triage::TriageBucket;
+use agy_protocol::wire::{
+    AgyCommandRequest, BtwActionRequest, CreateSessionRequest, PatchTriageRequest,
+    SendPromptRequest,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::app::{App, HubCommand};
+use crate::commands::{autocomplete_composer_slash_commands, parse_slash_command};
+use crate::state::modal::{AppModal, TriageEditorField};
+use crate::state::view::{FocusPane, RightDockMode};
+use crate::widgets::word_edit::VimMode;
+
+pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    app.view.frozen_slots.freeze(now_ms);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let live: Vec<SessionSummaryLite> =
+        crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).into_iter().cloned().collect();
+    let len = live.len();
+    let clamped = if len == 0 {
+        0
+    } else {
+        app.view.left_cursor_idx.min(len - 1)
+    };
+    if ctrl {
+        match key.code {
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                if let Some(first) = live.first() {
+                    app.view.visual_select.select_all(first.id.0.clone());
+                    app.view.left_cursor_idx = len - 1;
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('j' | 'J') => {
+                if len > 0 {
+                    app.view.left_cursor_idx = (clamped + 1).min(len - 1);
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('k' | 'K') => {
+                app.view.left_cursor_idx = clamped.saturating_sub(1);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            if len > 0 {
+                app.view.left_cursor_idx = (clamped + 1).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.view.left_cursor_idx = clamped.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::PageDown => {
+            if len > 0 {
+                app.view.left_cursor_idx = (clamped + 6).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::PageUp => {
+            app.view.left_cursor_idx = clamped.saturating_sub(6);
+            Vec::new()
+        }
+        KeyCode::Char('g') => {
+            app.view.left_cursor_idx = 0;
+            Vec::new()
+        }
+        KeyCode::Char('G') => {
+            app.view.left_cursor_idx = len.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Char('v') => {
+            if let Some(s) = live.get(clamped) {
+                app.view.visual_select.toggle(s.id.0.clone());
+            }
+            Vec::new()
+        }
+        KeyCode::Char(ch @ '1'..='9') => {
+            let slot = (ch as u8 - b'0') as u16;
+            app.view.visual_select.clear();
+            let target_id = if !app.view.frozen_slots.slot_map().is_empty() {
+                app.view.frozen_slots.resolve_slot(slot).cloned()
+            } else {
+                live.get(usize::from(slot - 1)).map(|s| s.id.clone())
+            };
+            if let Some(target_id) = target_id
+                && app.replica.sessions.get(&target_id).is_some_and(|s| {
+                    s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                })
+            {
+                app.set_focus(FocusPane::CenterComposer);
+                if let Some(pos) = live.iter().position(|s| s.id == target_id) {
+                    app.view.left_cursor_idx = pos;
+                }
+                return crate::reduce::server::select_viewed_session(app, &target_id, now_ms);
+            }
+            Vec::new()
+        }
+        KeyCode::Enter | KeyCode::Char('l') => {
+            app.view.visual_select.clear();
+            if let Some(s) = live.get(clamped)
+                && s.lifecycle.is_active()
+                && !app.view.frozen_slots.is_tombstoned(&s.id)
+            {
+                app.set_focus(FocusPane::CenterComposer);
+                return crate::reduce::server::select_viewed_session(app, &s.id, now_ms);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('t') => {
+            if let Some(s) = live.get(clamped)
+                && s.lifecycle.is_active()
+                && !app.view.frozen_slots.is_tombstoned(&s.id)
+            {
+                crate::reduce::action::open_triage_editor(app, s.id.clone());
+            }
+            Vec::new()
+        }
+        KeyCode::Char('p' | 'P') => {
+            let targets: Vec<SessionSummaryLite> = if app.view.visual_select.is_active() {
+                let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                let out = app
+                    .view
+                    .visual_select
+                    .resolve_indices(&keys, clamped)
+                    .into_iter()
+                    .filter_map(|i| live.get(i).cloned())
+                    .filter(|s| {
+                        s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                    .collect();
+                app.view.visual_select.clear();
+                out
+            } else {
+                live.get(clamped)
+                    .filter(|s| {
+                        s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            };
+            targets
+                .into_iter()
+                .map(|s| HubCommand::PatchTriage {
+                    session_id: s.id.clone(),
+                    req: PatchTriageRequest {
+                        expected_triage_rev: s.triage.rev,
+                        parked: Some(!s.lifecycle.is_parked()),
+                        cluster: None,
+                        waiting_on: None,
+                    },
+                })
+                .collect()
+        }
+        KeyCode::Char('c') => {
+            if let Some(s) = live.get(clamped)
+                && s.lifecycle.is_active()
+                && !app.view.frozen_slots.is_tombstoned(&s.id)
+            {
+                crate::reduce::action::open_triage_editor_with_field(app, s.id.clone(), TriageEditorField::Cluster);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('w' | 'W') => {
+            if let Some(s) = live.get(clamped)
+                && s.lifecycle.is_active()
+                && !app.view.frozen_slots.is_tombstoned(&s.id)
+            {
+                crate::reduce::action::open_triage_editor_with_field(app, s.id.clone(), TriageEditorField::WaitingOn);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('b') => {
+            app.view.triage_bucket_filter = match app.view.triage_bucket_filter {
+                None => Some(TriageBucket::NeedsDecision),
+                Some(TriageBucket::NeedsDecision) => Some(TriageBucket::Running),
+                Some(TriageBucket::Running) => Some(TriageBucket::Parked),
+                Some(TriageBucket::Parked) => Some(TriageBucket::Idle),
+                Some(TriageBucket::Idle) => None,
+            };
+            app.view.visual_select.clear();
+            app.view.left_cursor_idx = 0;
+            crate::reduce::action::force_refresh_frozen_slots(app, now_ms);
+            Vec::new()
+        }
+        KeyCode::Char('B') => {
+            app.view.triage_bucket_filter = None;
+            app.view.visual_select.clear();
+            app.view.left_cursor_idx = 0;
+            crate::reduce::action::force_refresh_frozen_slots(app, now_ms);
+            Vec::new()
+        }
+        KeyCode::Char('C') => {
+            let clusters = crate::queries::sessions::distinct_active_clusters(&app.replica);
+            app.view.cluster_filter = if clusters.is_empty() {
+                None
+            } else {
+                match app.view.cluster_filter.as_ref() {
+                    None => Some(clusters[0].clone()),
+                    Some(cur) => match clusters.iter().position(|c| c == cur) {
+                        Some(idx) if idx + 1 < clusters.len() => Some(clusters[idx + 1].clone()),
+                        _ => None,
+                    },
+                }
+            };
+            app.view.visual_select.clear();
+            app.view.left_cursor_idx = 0;
+            crate::reduce::action::force_refresh_frozen_slots(app, now_ms);
+            Vec::new()
+        }
+        KeyCode::Char('0') => {
+            app.view.triage_bucket_filter = None;
+            app.view.cluster_filter = None;
+            app.view.visual_select.clear();
+            app.view.left_cursor_idx = 0;
+            crate::reduce::action::force_refresh_frozen_slots(app, now_ms);
+            Vec::new()
+        }
+        KeyCode::Char('x' | 'X' | 'a') => {
+            if app.view.visual_select.is_active() {
+                let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                let targets: Vec<SessionSummaryLite> = app
+                    .view
+                    .visual_select
+                    .resolve_indices(&keys, clamped)
+                    .into_iter()
+                    .filter_map(|i| live.get(i).cloned())
+                    .filter(|s| {
+                        s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                    .collect();
+                app.view.visual_select.clear();
+                return crate::reduce::action::explicit_close_targets(app, targets);
+            }
+            live.get(clamped)
+                .filter(|s| {
+                    s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                })
+                .cloned()
+                .map(|s| crate::reduce::action::explicit_close_targets(app, vec![s]))
+                .unwrap_or_default()
+        }
+        KeyCode::Char('d' | 'D') => {
+            if app.view.visual_select.is_active() {
+                let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
+                let targets: Vec<(SessionId, String, u64)> = app
+                    .view
+                    .visual_select
+                    .resolve_indices(&keys, clamped)
+                    .into_iter()
+                    .filter_map(|i| live.get(i).map(|s| (s.id.clone(), s.title.clone(), s.rev)))
+                    .collect();
+                app.view.visual_select.clear();
+                crate::reduce::action::open_confirm_delete_many(app, targets);
+                return Vec::new();
+            }
+            if let Some(s) = live.get(clamped) {
+                crate::reduce::action::open_confirm_delete(app, s.id.clone(), s.title.clone(), s.rev);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('r' | 'R') => {
+            if let Some(s) = live.get(clamped) {
+                crate::reduce::action::open_rename_modal(app, s.id.clone(), s.title.clone());
+            }
+            Vec::new()
+        }
+        KeyCode::Char('n' | 'N') => {
+            let cwd = live
+                .get(clamped)
+                .map(|s| s.cwd.clone())
+                .or_else(|| crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.cwd.clone()))
+                .unwrap_or_else(|| app.view.default_cwd.clone());
+            crate::reduce::action::create_new_session_in_cwd(app, cwd, None)
+        }
+        KeyCode::Char('s' | 'S') => {
+            app.view.visual_select.clear();
+            app.set_focus(FocusPane::CenterComposer);
+            crate::reduce::action::open_switcher(app, "", now_ms);
+            Vec::new()
+        }
+        KeyCode::Char('o' | 'O') => {
+            app.view.visual_select.clear();
+            app.set_focus(FocusPane::CenterComposer);
+            crate::reduce::action::open_folder_picker(app, true, false, now_ms)
+        }
+        KeyCode::Char('f') => {
+            let (parent_id, cwd) = live
+                .get(clamped)
+                .map(|s| (Some(s.id.0.clone()), s.cwd.clone()))
+                .unwrap_or_else(|| {
+                    (
+                        app.view.viewed_session_id.as_ref().map(|id| id.0.clone()),
+                        app.view.default_cwd.clone(),
+                    )
+                });
+            vec![HubCommand::CreateSession(CreateSessionRequest {
+                cwd,
+                title: None,
+                auto_worktree_slug: None,
+                parent_id,
+                model_id: crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone()),
+                organizer_triage: false,
+            })]
+        }
+        KeyCode::Esc | KeyCode::Char('q') => {
+            if app.view.visual_select.is_active() {
+                app.view.visual_select.clear();
+            } else {
+                app.set_focus(FocusPane::CenterComposer);
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+    if app.view.right_dock_mode == RightDockMode::Btw || app.view.fullscreen_btw {
+        return handle_btw_key(app, key);
+    }
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            let next = app.view.margin_scroll.saturating_add(1);
+            app.view.margin_scroll = match app.view.last_margin_max_scroll {
+                Some(max) => next.min(max),
+                None => next,
+            };
+            Vec::new()
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.view.margin_scroll = app.view.margin_scroll.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::PageUp => {
+            app.view.margin_scroll = app.view.margin_scroll.saturating_sub(8);
+            Vec::new()
+        }
+        KeyCode::PageDown => {
+            let next = app.view.margin_scroll.saturating_add(8);
+            app.view.margin_scroll = match app.view.last_margin_max_scroll {
+                Some(max) => next.min(max),
+                None => next,
+            };
+            Vec::new()
+        }
+        KeyCode::Char('g') => {
+            app.view.margin_scroll = 0;
+            Vec::new()
+        }
+        KeyCode::Char('G') => {
+            app.view.margin_scroll = app
+                .view
+                .last_margin_max_scroll
+                .unwrap_or(usize::MAX / 2);
+            Vec::new()
+        }
+        KeyCode::Char('t') => {
+            app.modal = AppModal::Topics { cursor_idx: 0 };
+            Vec::new()
+        }
+        KeyCode::Char(ch @ '1'..='7') => {
+            let target = (ch as u8 - b'1') as usize;
+            if crate::queries::used::canonical_used_row_summary(&app.replica, &app.view, target).1 > 0 {
+                app.modal = AppModal::Used {
+                    cursor_idx: target,
+                    item_cursor_idx: 0,
+                };
+            }
+            Vec::new()
+        }
+        KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+            let visible = crate::queries::used::visible_used_indices(&app.replica, &app.view);
+            if let Some(&first) = visible.first() {
+                app.modal = AppModal::Used {
+                    cursor_idx: first,
+                    item_cursor_idx: 0,
+                };
+            }
+            Vec::new()
+        }
+        KeyCode::Char('r' | 'R') => {
+            let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
+            if let Some(id) = app.view.viewed_session_id.clone() {
+                cmds.push(HubCommand::LoadSessionMargin(id));
+            }
+            cmds
+        }
+        KeyCode::Esc | KeyCode::Char('h') | KeyCode::Char('q') => {
+            app.set_focus(FocusPane::CenterComposer);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let Some(sid) = app.view.viewed_session_id.clone() else {
+        return Vec::new();
+    };
+    let active_tab = app
+        .replica
+        .active_detail
+        .as_ref()
+        .and_then(|d| d.active_btw_tab.clone())
+        .unwrap_or_else(|| "btw-1".to_string());
+    let tab_working = app
+        .replica
+        .active_detail
+        .as_ref()
+        .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
+        .is_some_and(|t| t.working);
+
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        if let Some(tabs) = app.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
+            && !tabs.is_empty()
+        {
+            let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
+            let delta = if key.code == KeyCode::Tab {
+                1
+            } else {
+                tabs.len() - 1
+            };
+            let next_id = tabs[(cur + delta) % tabs.len()].id.clone();
+            return vec![HubCommand::BtwAction {
+                session_id: sid,
+                req: BtwActionRequest::SelectTab { tab_id: next_id },
+            }];
+        }
+        return Vec::new();
+    }
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                app.view.btw_editor.push_undo();
+                app.view.btw_editor.clear();
+                app.view.btw_editor.enter_insert_mode();
+                return Vec::new();
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                if let Some(reply) = app
+                    .replica
+                    .active_detail
+                    .as_ref()
+                    .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
+                    .and_then(|t| {
+                        t.messages
+                            .iter()
+                            .rev()
+                            .find(|m| {
+                                matches!(m.role, agy_protocol::session::MessageRole::Assistant)
+                                    && !m.text.trim().is_empty()
+                            })
+                    })
+                    .map(|m| m.text.trim().to_string())
+                {
+                    return vec![HubCommand::CopyOsc52(reply)];
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                if app.view.btw_editor.vim_mode() == VimMode::Insert
+                    && !app.view.btw_editor.text.is_empty()
+                {
+                    app.view.btw_editor.delete_word_back();
+                    return Vec::new();
+                }
+                return vec![HubCommand::BtwAction {
+                    session_id: sid,
+                    req: BtwActionRequest::CloseTab { tab_id: active_tab },
+                }];
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                return vec![HubCommand::BtwAction {
+                    session_id: sid,
+                    req: BtwActionRequest::NewTab { model_id: None },
+                }];
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('s') | KeyCode::Char('S') => {
+                return vec![HubCommand::BtwAction {
+                    session_id: sid,
+                    req: BtwActionRequest::PromoteTab { tab_id: active_tab },
+                }];
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                if let Some(tabs) = app.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
+                    && !tabs.is_empty()
+                {
+                    let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
+                    let delta = if key.code == KeyCode::PageDown {
+                        1
+                    } else {
+                        tabs.len() - 1
+                    };
+                    let next_id = tabs[(cur + delta) % tabs.len()].id.clone();
+                    return vec![HubCommand::BtwAction {
+                        session_id: sid,
+                        req: BtwActionRequest::SelectTab { tab_id: next_id },
+                    }];
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    match app.view.btw_editor.vim_mode() {
+        VimMode::Insert => match key.code {
+            KeyCode::Esc => {
+                if app.view.btw_editor.is_empty() {
+                    if tab_working {
+                        return vec![HubCommand::BtwAction {
+                            session_id: sid,
+                            req: BtwActionRequest::AbortTab { tab_id: active_tab },
+                        }];
+                    }
+                    if app.view.fullscreen_btw {
+                        app.view.fullscreen_btw = false;
+                        return Vec::new();
+                    }
+                }
+                app.view.btw_editor.enter_normal_mode();
+                Vec::new()
+            }
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                crate::input::paste::read_clipboard_cmd(app, true, false)
+            }
+            KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
+                app.view.btw_editor.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Enter if shift => {
+                app.view.btw_editor.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Some(text) = app.view.btw_editor.take_submitted() else {
+                    return Vec::new();
+                };
+                app.view.btw_editor.enter_insert_mode();
+                vec![HubCommand::BtwAction {
+                    session_id: sid,
+                    req: BtwActionRequest::Prompt {
+                        tab_id: active_tab,
+                        text,
+                        attachments: Vec::new(),
+                    },
+                }]
+            }
+            _ => {
+                if !crate::input::keymap::apply_readline_key(&mut app.view.btw_editor, key, app.view.kitty_enhanced)
+                    && let KeyCode::Char(ch) = key.code
+                    && !ctrl
+                {
+                    app.view.btw_editor.insert_char(ch);
+                }
+                Vec::new()
+            }
+        },
+        VimMode::Normal | VimMode::VisualChar | VimMode::VisualLine => {
+            if ctrl {
+                return match key.code {
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        app.view.btw_editor.redo();
+                        Vec::new()
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        let next = app.view.btw_scroll.saturating_add(8);
+                        app.view.btw_scroll = match app.view.last_btw_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
+                        Vec::new()
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        app.view.btw_scroll = app.view.btw_scroll.saturating_sub(8);
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    if matches!(
+                        app.view.btw_editor.vim_mode(),
+                        VimMode::VisualChar | VimMode::VisualLine
+                    ) {
+                        app.view.btw_editor.enter_normal_mode();
+                    } else if tab_working {
+                        return vec![HubCommand::BtwAction {
+                            session_id: sid,
+                            req: BtwActionRequest::AbortTab { tab_id: active_tab },
+                        }];
+                    } else if app.view.fullscreen_btw {
+                        app.view.fullscreen_btw = false;
+                    } else {
+                        app.set_focus(FocusPane::CenterComposer);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let Some(text) = app.view.btw_editor.take_submitted() else {
+                        return Vec::new();
+                    };
+                    app.view.btw_editor.enter_insert_mode();
+                    vec![HubCommand::BtwAction {
+                        session_id: sid,
+                        req: BtwActionRequest::Prompt {
+                            tab_id: active_tab,
+                            text,
+                            attachments: Vec::new(),
+                        },
+                    }]
+                }
+                KeyCode::Left => {
+                    let _ = app.view.btw_editor.handle_vim_key('h');
+                    Vec::new()
+                }
+                KeyCode::Right => {
+                    let _ = app.view.btw_editor.handle_vim_key('l');
+                    Vec::new()
+                }
+                KeyCode::Up => {
+                    let _ = app.view.btw_editor.handle_vim_key('k');
+                    Vec::new()
+                }
+                KeyCode::Down => {
+                    let _ = app.view.btw_editor.handle_vim_key('j');
+                    Vec::new()
+                }
+                KeyCode::Char('q')
+                    if app.view.btw_editor.vim_mode() == VimMode::Normal
+                        && app.view.btw_editor.pending_op.is_none()
+                        && app.view.btw_editor.is_empty() =>
+                {
+                    if app.view.fullscreen_btw {
+                        app.view.fullscreen_btw = false;
+                    } else {
+                        app.set_focus(FocusPane::CenterComposer);
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char(ch) => app
+                    .view
+                    .btw_editor
+                    .handle_vim_key(ch)
+                    .yanked_osc52
+                    .map(|y| vec![HubCommand::CopyOsc52(y)])
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        }
+    }
+}
+
+pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u64) -> Vec<HubCommand> {
+    let text = app.view.composer_editor.text.trim().to_string();
+    if text.is_empty() && app.view.queued_attachments.is_empty() {
+        return Vec::new();
+    }
+    if !text.is_empty()
+        && let Some(parsed) = parse_slash_command(&text, &app.replica.available_commands)
+    {
+        let _ = app.view.composer_editor.take_submitted();
+        app.view.composer_editor.enter_insert_mode();
+        if let Some(sid) = app.view.viewed_session_id.as_ref() {
+            app.view.session_drafts.remove(sid);
+        }
+        app.view.scroll_offset_from_bottom = 0;
+        return match parsed {
+            Ok(cmd) => crate::input::slash::dispatch_slash_command(app, cmd, now_ms),
+            Err(err) => {
+                let msg = if err.starts_with("Error:") {
+                    err
+                } else {
+                    format!("Error: {err}")
+                };
+                app.view.status_banner = Some(msg);
+                Vec::new()
+            }
+        };
+    }
+    let Some(sid) = app.view.viewed_session_id.clone() else {
+        app.view.status_banner =
+            Some("Error: No active session. Press Alt+N or type /new.".to_string());
+        return Vec::new();
+    };
+    if !text.starts_with('/')
+        && !text.starts_with('!')
+        && app
+            .active_summary()
+            .is_some_and(|s| crate::queries::sessions::is_untouched_home_session(&app.view, s))
+    {
+        app.modal = AppModal::HomeDirGuard { selected_idx: 0 };
+        return Vec::new();
+    }
+    let _ = app.view.composer_editor.take_submitted();
+    app.view.composer_editor.enter_insert_mode();
+    app.view.session_drafts.remove(&sid);
+    app.view.scroll_offset_from_bottom = 0;
+    let attachments = std::mem::take(&mut app.view.queued_attachments);
+    let client_msg_id = app.next_client_msg_id(now_ms);
+    vec![HubCommand::SendPrompt {
+        session_id: sid,
+        req: SendPromptRequest {
+            client_msg_id,
+            text,
+            delivery,
+            attachments,
+        },
+    }]
+}
+
+pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    if app.view.fullscreen_btw {
+        return handle_btw_key(app, key);
+    }
+    match app.view.focus {
+        FocusPane::LeftSessions => return handle_left_sidebar_key(app, key, now_ms),
+        FocusPane::RightDock => return handle_right_dock_key(app, key),
+        FocusPane::CenterComposer => {}
+    }
+
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    match key.code {
+        KeyCode::BackTab => return crate::reduce::action::cycle_active_mode(app),
+        KeyCode::End if ctrl => {
+            app.view.scroll_offset_from_bottom = 0;
+            return Vec::new();
+        }
+        KeyCode::PageUp => {
+            app.view.scroll_offset_from_bottom =
+                app.view.scroll_offset_from_bottom.saturating_add(5);
+            return Vec::new();
+        }
+        KeyCode::PageDown => {
+            app.view.scroll_offset_from_bottom =
+                app.view.scroll_offset_from_bottom.saturating_sub(5);
+            return Vec::new();
+        }
+        _ => {}
+    }
+
+    match app.view.composer_editor.vim_mode() {
+        VimMode::Insert => match key.code {
+            KeyCode::Esc => {
+                if app.view.visual_select.is_active() {
+                    app.view.visual_select.clear();
+                    return Vec::new();
+                }
+                let cancel_id = if app.view.composer_editor.is_empty() {
+                    crate::queries::sessions::active_summary(&app.replica, &app.view).and_then(|active| {
+                        matches!(
+                            active.phase,
+                            SessionPhase::Working | SessionPhase::WaitingInput
+                        )
+                        .then(|| active.id.clone())
+                    })
+                } else {
+                    None
+                };
+                app.view.composer_editor.enter_normal_mode();
+                cancel_id
+                    .map(|id| vec![HubCommand::CancelTurn(id)])
+                    .unwrap_or_default()
+            }
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                crate::input::paste::read_clipboard_cmd(app, false, false)
+            }
+            KeyCode::Char('j') | KeyCode::Char('J') if ctrl => {
+                app.view.composer_editor.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Enter if shift => {
+                app.view.composer_editor.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Tab => {
+                let trimmed = app.view.composer_editor.text.trim_start();
+                if trimmed.starts_with('/')
+                    && !trimmed.contains(char::is_whitespace)
+                    && !trimmed[1..].contains('/')
+                {
+                    let matches = autocomplete_composer_slash_commands(
+                        trimmed,
+                        &app.replica.available_commands,
+                    );
+                    if let Some((usage, _)) = matches.first() {
+                        let cmd_name =
+                            usage.split_whitespace().next().unwrap_or(usage.as_str());
+                        app.view
+                            .composer_editor
+                            .set_text(format!("{cmd_name} "));
+                        app.view.composer_editor.enter_insert_mode();
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Enter => submit_composer(app, PromptDelivery::ImmediateOrQueue, now_ms),
+            _ => {
+                if !crate::input::keymap::apply_readline_key(
+                    &mut app.view.composer_editor,
+                    key,
+                    app.view.kitty_enhanced,
+                ) && let KeyCode::Char(ch) = key.code
+                    && !ctrl
+                {
+                    app.view.composer_editor.insert_char(ch);
+                }
+                Vec::new()
+            }
+        },
+        VimMode::Normal | VimMode::VisualChar | VimMode::VisualLine => {
+            if ctrl {
+                return match key.code {
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        app.view.composer_editor.redo();
+                        Vec::new()
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        app.view.scroll_offset_from_bottom =
+                            app.view.scroll_offset_from_bottom.saturating_add(10);
+                        Vec::new()
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        app.view.scroll_offset_from_bottom =
+                            app.view.scroll_offset_from_bottom.saturating_sub(10);
+                        Vec::new()
+                    }
+                    KeyCode::Char('b') | KeyCode::Char('B') => {
+                        app.view.scroll_offset_from_bottom =
+                            app.view.scroll_offset_from_bottom.saturating_add(20);
+                        Vec::new()
+                    }
+                    KeyCode::Char('f') | KeyCode::Char('F') => {
+                        app.view.scroll_offset_from_bottom =
+                            app.view.scroll_offset_from_bottom.saturating_sub(20);
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    if matches!(
+                        app.view.composer_editor.vim_mode(),
+                        VimMode::VisualChar | VimMode::VisualLine
+                    ) {
+                        app.view.composer_editor.enter_normal_mode();
+                    } else {
+                        app.view.composer_editor.reset_transient_vim_state();
+                        if app.view.composer_editor.is_empty()
+                            && let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
+                            && matches!(
+                                active.phase,
+                                SessionPhase::Working | SessionPhase::WaitingInput
+                            )
+                        {
+                            return vec![HubCommand::CancelTurn(active.id.clone())];
+                        }
+                    }
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    submit_composer(app, PromptDelivery::ImmediateOrQueue, now_ms)
+                }
+                KeyCode::Left => {
+                    let _ = app.view.composer_editor.handle_vim_key('h');
+                    Vec::new()
+                }
+                KeyCode::Right => {
+                    let _ = app.view.composer_editor.handle_vim_key('l');
+                    Vec::new()
+                }
+                KeyCode::Up => {
+                    let _ = app.view.composer_editor.handle_vim_key('k');
+                    Vec::new()
+                }
+                KeyCode::Down => {
+                    let _ = app.view.composer_editor.handle_vim_key('j');
+                    Vec::new()
+                }
+                KeyCode::Char(ch) => {
+                    let out = app.view.composer_editor.handle_vim_key(ch);
+                    if out.center_transcript_bottom {
+                        app.view.scroll_offset_from_bottom = 0;
+                    }
+                    if out.toggle_details {
+                        if let Some((key, def_open)) = app.view.last_detail_key.clone() {
+                            app.toggle_detail(&key, def_open);
+                        } else {
+                            app.view.details_expanded = !app.view.details_expanded;
+                        }
+                    }
+                    out.yanked_osc52
+                        .map(|y| vec![HubCommand::CopyOsc52(y)])
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            }
+        }
+    }
+}

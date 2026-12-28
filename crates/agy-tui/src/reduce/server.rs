@@ -1,0 +1,501 @@
+use std::collections::BTreeSet;
+
+use agy_protocol::session::{SessionDetailEnvelope, SessionId, SessionPhase, SessionSummaryLite};
+use agy_protocol::wire::{
+    BootstrapResponse, FolderCandidateDto, HubEnvelope, HubPayload, PatchTriageRequest,
+};
+
+use crate::app::{App, HubCommand};
+use crate::state::modal::{AppModal, TriageEditorField, TriageEditorState};
+use crate::state::replica::ReplicaEffect;
+use crate::widgets::word_edit::TextEditor;
+
+pub(crate) fn dismiss_stale_elicitation(app: &mut App, request_id: &str) {
+    app.replica
+        .pending_elicitations
+        .retain(|e| e.request_id != request_id);
+    if matches!(
+        &app.modal,
+        AppModal::Elicitation {
+            request_id: cur_id,
+            ..
+        } if cur_id == request_id
+    ) {
+        if let Some(next_elic) = app.replica.pending_elicitations.first().cloned() {
+            crate::reduce::action::open_elicitation_modal(app, &next_elic);
+        } else {
+            app.modal = AppModal::None;
+        }
+    }
+}
+
+pub(crate) fn select_viewed_session(app: &mut App,
+    session_id: &SessionId,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    let _ = now_ms;
+    // R3: Switching viewed session NEVER deletes blank sessions (`!touched && message_count == 0`).
+    app.view.switch_session_draft(Some(session_id));
+    app.view.scroll_offset_from_bottom = 0;
+    app.view.margin_scroll = 0;
+    app.view.btw_scroll = 0;
+    app.replica.begin_hydration(session_id.clone());
+    vec![HubCommand::LoadSessionDetail(session_id.clone())]
+}
+
+pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<HubCommand> {
+    app.replica.apply_bootstrap(boot);
+    app.view
+        .session_drafts
+        .retain(|id, _| app.replica.sessions.contains_key(id));
+    app.view
+        .attachment_drafts
+        .retain(|id, _| app.replica.sessions.contains_key(id));
+    app.view
+        .btw_drafts
+        .retain(|id, _| app.replica.sessions.contains_key(id));
+    app.view
+        .home_guard_approved_sessions
+        .retain(|id| app.replica.sessions.contains_key(id));
+    for (k, v) in &app.replica.saved_model_efforts {
+        app.view.model_efforts.entry(k.clone()).or_insert(*v);
+    }
+    for m in &app.replica.models {
+        if let Some(def) = m.default_effort {
+            app.view
+                .model_efforts
+                .entry(m.canonical_key())
+                .or_insert(def);
+        }
+    }
+    let ordered = crate::queries::sessions::triage_ordered_active_ids(&app.replica, &app.view);
+    app.view
+        .frozen_slots
+        .force_refresh(&app.replica.sessions, ordered);
+    crate::reduce::action::clamp_left_cursor(app, 0);
+
+    let keep_viewed = app
+        .view
+        .viewed_session_id
+        .as_ref()
+        .filter(|id| {
+            app.replica
+                .sessions
+                .get(*id)
+                .is_some_and(|s| s.lifecycle.is_active())
+        })
+        .cloned();
+    let next_viewed = keep_viewed.or_else(|| {
+        app.replica
+            .active_sessions_sorted()
+            .first()
+            .map(|s| s.id.clone())
+    });
+    let changed_viewed = app.view.viewed_session_id != next_viewed;
+    app.view.switch_session_draft(next_viewed.as_ref());
+    if changed_viewed && next_viewed.is_none() {
+        app.view.scroll_offset_from_bottom = 0;
+        app.view.margin_scroll = 0;
+        app.view.btw_scroll = 0;
+    }
+
+    if app.modal.is_switcher() {
+        let all = app.replica.all_sessions_sorted();
+        app.view.switcher.force_refresh(&all);
+    }
+    match &mut app.modal {
+        AppModal::ConfirmDelete { targets } => {
+            targets.retain(|(id, _, _)| app.replica.sessions.contains_key(id));
+            for (id, title, rev) in targets.iter_mut() {
+                if let Some(fresh) = app.replica.sessions.get(id) {
+                    *title = fresh.title.clone();
+                    *rev = fresh.rev;
+                }
+            }
+            if targets.is_empty() {
+                app.modal = AppModal::None;
+            }
+        }
+        AppModal::Rename { session_id, .. } => {
+            if !app.replica.sessions.contains_key(session_id) {
+                app.modal = AppModal::None;
+            }
+        }
+        AppModal::TriageEditor(state) => {
+            if let Some(fresh) = app
+                .replica
+                .sessions
+                .get(&state.session_id)
+                .filter(|s| s.lifecycle.is_active())
+            {
+                let fresh_rev = fresh.triage.rev;
+                let target_sid = state.session_id.clone();
+                let kept_waiting: BTreeSet<SessionId> = state
+                    .waiting_on
+                    .iter()
+                    .filter(|id| {
+                        app.replica
+                            .sessions
+                            .get(*id)
+                            .is_some_and(|s| s.lifecycle.is_active())
+                    })
+                    .cloned()
+                    .collect();
+                let candidates = app
+                    .replica
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.id != target_sid
+                            && (kept_waiting.contains(&s.id)
+                                || (s.lifecycle.is_active()
+                                    && !matches!(
+                                        s.phase,
+                                        SessionPhase::Failed | SessionPhase::Aborted
+                                    )))
+                    })
+                    .map(|s| (s.id.clone(), s.title.clone()))
+                    .collect::<Vec<_>>();
+                if let AppModal::TriageEditor(ref mut st) = app.modal {
+                    st.expected_triage_rev = fresh_rev;
+                    st.waiting_on = kept_waiting;
+                    st.candidate_sessions = candidates;
+                    if st.candidate_sessions.is_empty() {
+                        st.waiting_cursor_idx = 0;
+                    } else if st.waiting_cursor_idx >= st.candidate_sessions.len() {
+                        st.waiting_cursor_idx = st.candidate_sessions.len() - 1;
+                    }
+                }
+            } else {
+                app.modal = AppModal::None;
+            }
+        }
+        AppModal::Elicitation { request_id, .. } => {
+            let still_pending = app
+                .replica
+                .pending_elicitations
+                .iter()
+                .any(|e| &e.request_id == request_id);
+            if !still_pending {
+                if let Some(next_elic) = app.replica.pending_elicitations.first().cloned() {
+                    crate::reduce::action::open_elicitation_modal(app, &next_elic);
+                } else {
+                    app.modal = AppModal::None;
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(first_elic) = app.replica.pending_elicitations.first().cloned()
+        && !app.modal.is_open()
+    {
+        crate::reduce::action::open_elicitation_modal(app, &first_elic);
+    }
+
+    if let Some(vid) = app.view.viewed_session_id.clone() {
+        app.replica.begin_hydration(vid.clone());
+        vec![HubCommand::LoadSessionDetail(vid)]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn apply_session_detail(app: &mut App,
+    detail: SessionDetailEnvelope,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    let switched = app.view.viewed_session_id.as_ref() != Some(&detail.summary.id);
+    let summary_clone = detail.summary.clone();
+    let snapshot_seq = detail.snapshot_seq;
+    if !app.replica.finish_hydration(detail, now_ms) {
+        return Vec::new();
+    }
+    app.view.switch_session_draft(Some(&summary_clone.id));
+    crate::reduce::action::take_pending_draft_for_session(app, &summary_clone);
+    if switched {
+        app.view.scroll_offset_from_bottom = 0;
+        app.view.margin_scroll = 0;
+        app.view.btw_scroll = 0;
+    }
+    crate::reduce::action::sync_frozen_slots(app, now_ms);
+    if !summary_clone.lifecycle.is_archived()
+        && (summary_clone.unread_done
+            || summary_clone.last_completed_turn_seq > summary_clone.last_read_seq)
+    {
+        let up_to_seq = summary_clone.last_completed_turn_seq.max(snapshot_seq);
+        return vec![HubCommand::MarkRead {
+            session_id: summary_clone.id,
+            up_to_seq,
+        }];
+    }
+    Vec::new()
+}
+
+pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Vec<HubCommand> {
+    let env_epoch = env.hub_epoch;
+    let env_seq = env.seq;
+    let prev_epoch = app.replica.hub_epoch;
+    let prev_seq = app.replica.last_seq;
+    let upsert_prev = match &env.payload {
+        HubPayload::SessionUpsert { session } => {
+            let prev = app.replica.sessions.get(&session.id);
+            Some((
+                session.id.clone(),
+                prev.is_some_and(|s| s.unread_done),
+                prev.map(|s| s.last_completed_turn_seq).unwrap_or(0),
+            ))
+        }
+        _ => None,
+    };
+    let effect = app.replica.apply_envelope(env, now_ms);
+    let mut cmds = Vec::new();
+
+    match effect {
+        ReplicaEffect::ResyncBootstrap => {
+            return vec![HubCommand::RequestBootstrap];
+        }
+        ReplicaEffect::SessionRemoved(removed_id) => {
+            app.view.remove_session_drafts(&removed_id);
+            if let AppModal::ConfirmDelete { ref mut targets } = app.modal {
+                targets.retain(|(id, _, _)| id != &removed_id);
+                if targets.is_empty() {
+                    app.modal = AppModal::None;
+                }
+            }
+            if let AppModal::Rename { ref session_id, .. } = app.modal
+                && session_id == &removed_id
+            {
+                app.modal = AppModal::None;
+            }
+            if let AppModal::TriageEditor(ref mut state) = app.modal {
+                if state.session_id == removed_id {
+                    app.modal = AppModal::None;
+                } else {
+                    state.waiting_on.remove(&removed_id);
+                    state.candidate_sessions.retain(|(cid, _)| cid != &removed_id);
+                    if state.candidate_sessions.is_empty() {
+                        state.waiting_cursor_idx = 0;
+                    } else if state.waiting_cursor_idx >= state.candidate_sessions.len() {
+                        state.waiting_cursor_idx = state.candidate_sessions.len() - 1;
+                    }
+                }
+            }
+            if app.view.viewed_session_id.as_ref() == Some(&removed_id) {
+                app.replica.cancel_hydration_if(&removed_id);
+                app.view.viewed_session_id = None;
+                app.view.composer_editor.clear();
+                app.view.btw_editor.clear();
+                app.view.queued_attachments.clear();
+                app.view.scroll_offset_from_bottom = 0;
+                app.view.margin_scroll = 0;
+                app.view.btw_scroll = 0;
+                let next = app
+                    .replica
+                    .active_sessions_sorted()
+                    .first()
+                    .map(|s| s.id.clone());
+                if let Some(nid) = next {
+                    cmds.extend(select_viewed_session(app, &nid, now_ms));
+                } else {
+                    app.view.switch_session_draft(None);
+                    app.replica.active_detail = None;
+                    app.replica.live_thinking_msg_id = None;
+                }
+            }
+        }
+        ReplicaEffect::ElicitationChanged => {
+            if app.replica.pending_elicitations.is_empty() {
+                if matches!(app.modal, AppModal::Elicitation { .. }) {
+                    app.modal = AppModal::None;
+                }
+            } else {
+                let should_open = match &app.modal {
+                    AppModal::None => true,
+                    AppModal::Elicitation { request_id, .. } => !app
+                        .replica
+                        .pending_elicitations
+                        .iter()
+                        .any(|r| &r.request_id == request_id),
+                    _ => false,
+                };
+                if should_open {
+                    let first = app.replica.pending_elicitations[0].clone();
+                    crate::reduce::action::open_elicitation_modal(app, &first);
+                }
+            }
+        }
+        ReplicaEffect::None | ReplicaEffect::ToastUpdated | ReplicaEffect::DialogChanged => {}
+    }
+
+    if app.view.viewed_session_id.is_none()
+        && let Some(first) = app.replica.active_sessions_sorted().first()
+    {
+        let fid = first.id.clone();
+        cmds.extend(select_viewed_session(app, &fid, now_ms));
+    } else if let Some(ref vid) = app.view.viewed_session_id.clone() {
+        if let Some(s) = app.replica.sessions.get(vid)
+            && s.lifecycle.is_archived()
+        {
+            let archived_title = s.title.clone();
+            app.replica.cancel_hydration_if(vid);
+            let next = app
+                .replica
+                .active_sessions_sorted()
+                .first()
+                .map(|n| n.id.clone());
+            if let Some(nid) = next {
+                cmds.extend(select_viewed_session(app, &nid, now_ms));
+            } else {
+                app.view.switch_session_draft(None);
+                app.view.scroll_offset_from_bottom = 0;
+                app.view.margin_scroll = 0;
+                app.view.btw_scroll = 0;
+                app.replica.active_detail = None;
+                app.replica.live_thinking_msg_id = None;
+            }
+            app.view.status_banner = Some(format!(
+                "Viewed session \"{archived_title}\" was archived."
+            ));
+        } else if app
+            .replica
+            .active_detail
+            .as_ref()
+            .is_none_or(|d| &d.summary.id != vid)
+            && !app.replica.is_hydrating(vid)
+        {
+            app.replica.begin_hydration(vid.clone());
+            cmds.push(HubCommand::LoadSessionDetail(vid.clone()));
+        }
+    }
+
+    if let Some((upsert_sid, prev_unread, prev_completed)) = upsert_prev
+        && (prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq))
+        && app.view.viewed_session_id.as_ref() == Some(&upsert_sid)
+        && !app.replica.is_hydrating(&upsert_sid)
+        && app
+            .replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == upsert_sid && d.hub_epoch == env_epoch)
+        && let Some(s) = app.replica.sessions.get(&upsert_sid)
+        && !s.lifecycle.is_archived()
+    {
+        let became_unread = s.unread_done && !prev_unread;
+        let advanced_turn = s.last_completed_turn_seq > prev_completed.max(s.last_read_seq);
+        if became_unread || advanced_turn {
+            let up_to_seq = s.last_completed_turn_seq.max(env_seq);
+            cmds.push(HubCommand::MarkRead {
+                session_id: upsert_sid,
+                up_to_seq,
+            });
+        }
+    }
+
+    if let AppModal::TriageEditor(ref mut state) = app.modal {
+        if app
+            .replica
+            .sessions
+            .get(&state.session_id)
+            .is_none_or(|s| !s.lifecycle.is_active())
+        {
+            app.modal = AppModal::None;
+        } else {
+            state.candidate_sessions.retain(|(cid, _)| {
+                app.replica
+                    .sessions
+                    .get(cid)
+                    .is_some_and(|s| s.lifecycle.is_active())
+            });
+            state.waiting_on.retain(|cid| {
+                app.replica
+                    .sessions
+                    .get(cid)
+                    .is_some_and(|s| s.lifecycle.is_active())
+            });
+            if state.candidate_sessions.is_empty() {
+                state.waiting_cursor_idx = 0;
+            } else if state.waiting_cursor_idx >= state.candidate_sessions.len() {
+                state.waiting_cursor_idx = state.candidate_sessions.len() - 1;
+            }
+        }
+    }
+
+    crate::reduce::action::sync_frozen_slots(app, now_ms);
+    if app.modal.is_switcher() {
+        let all = app.replica.all_sessions_sorted();
+        app.view.switcher.ingest_live_sessions(all, now_ms);
+    }
+    cmds
+}
+
+pub(crate) fn apply_folders_result(app: &mut App, candidates: Vec<FolderCandidateDto>) {
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.candidates = candidates;
+        fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
+        if fp.filtered.is_empty() {
+            fp.selected_idx = 0;
+        } else if fp.selected_idx >= fp.filtered.len() {
+            fp.selected_idx = fp.filtered.len() - 1;
+        }
+    }
+}
+
+pub(crate) fn on_patch_triage_error(app: &mut App,
+    session_id: &SessionId,
+    req: &PatchTriageRequest,
+    latest: Option<SessionSummaryLite>,
+    error_message: String,
+    now_ms: u64,
+) {
+    let saved_focus = app
+        .last_triage_editor_focus
+        .take()
+        .filter(|(id, _, _)| id == session_id)
+        .map(|(_, field, cursor)| (field, cursor));
+    if let Some(summary) = latest {
+        app.replica.update_summary(summary);
+        crate::reduce::action::sync_frozen_slots(app, now_ms);
+    }
+    let is_full_editor_submit =
+        req.parked.is_some() && req.cluster.is_some() && req.waiting_on.is_some();
+    if is_full_editor_submit
+        && !app.modal.is_open()
+        && let Some(summary) = app
+            .replica
+            .sessions
+            .get(session_id)
+            .filter(|s| s.lifecycle.is_active())
+            .cloned()
+    {
+        let draft_waiting = req
+            .waiting_on
+            .clone()
+            .unwrap_or_else(|| summary.triage.waiting_on.clone());
+        let candidates = crate::queries::sessions::triage_editor_candidates(&app.replica, session_id, &draft_waiting);
+        let cluster_text = match &req.cluster {
+            Some(Some(c)) => c.clone(),
+            Some(None) => String::new(),
+            None => summary.triage.cluster.clone().unwrap_or_default(),
+        };
+        let (active_field, raw_cursor) =
+            saved_focus.unwrap_or((TriageEditorField::Parked, 0));
+        let waiting_cursor_idx = if candidates.is_empty() {
+            0
+        } else {
+            raw_cursor.min(candidates.len() - 1)
+        };
+        app.modal = AppModal::TriageEditor(TriageEditorState {
+            session_id: session_id.clone(),
+            expected_triage_rev: summary.triage.rev,
+            parked: req.parked.unwrap_or_else(|| summary.lifecycle.is_parked()),
+            cluster_editor: TextEditor::with_text(cluster_text),
+            waiting_on: draft_waiting,
+            candidate_sessions: candidates,
+            waiting_cursor_idx,
+            active_field,
+            error_notice: Some(error_message),
+        });
+        return;
+    }
+    app.view.status_banner = Some(format!("Error: {error_message}"));
+}

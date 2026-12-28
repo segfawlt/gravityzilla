@@ -1,0 +1,1119 @@
+use std::collections::BTreeMap;
+
+use agy_protocol::session::{
+    ElicitFieldKind, PermissionMode, SessionPhase,
+};
+use agy_protocol::triage::TriageBucket;
+use agy_protocol::wire::{HubEnvelope, PatchTriageRequest};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::commands::SlashCommand;
+use crate::state::modal::{AppModal, TriageEditorField};
+use crate::state::view::{FocusPane, RightDockMode};
+
+use super::*;
+use agy_protocol::config_dto::PublicRuntimeConfig;
+use agy_protocol::session::{
+    BtwTab, ChatMessage, DialogRequest, GitSummary, LifecycleState, MarginPreview,
+    MarginSummary, MessageRole, QuotaSnapshot,
+};
+use std::collections::BTreeSet;
+use agy_protocol::triage::TriageMeta;
+use agy_protocol::wire::HubPayload;
+use crossterm::event::ModifierKeyCode;
+
+fn sample_session(id: &str, slot: u16, title: &str) -> SessionSummaryLite {
+    SessionSummaryLite {
+        id: SessionId::from(id),
+        rev: 7,
+        lifecycle: LifecycleState::Active {
+            slot_number: Some(slot),
+            parked: false,
+        },
+        title: title.to_string(),
+        repo_group: "gravityzilla".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        parent_id: None,
+        phase: SessionPhase::Idle,
+        triage: TriageMeta::default(),
+        bucket: Some(TriageBucket::Idle),
+        started_work_at_ms: None,
+        updated_at_ms: 100,
+        message_count: 2,
+        touched: true,
+        model_id: "m1".to_string(),
+        model_name: "Model 1".to_string(),
+        desired_effort: EffortLevel::High,
+        effective_effort: EffortLevel::Medium,
+        mode: PermissionMode::Default,
+        model_locked_by: None,
+        queued_switch: None,
+        context_tokens: 100,
+        max_context_tokens: 100_000,
+        git: GitSummary {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        },
+        margin_preview: MarginPreview::default(),
+        last_message_preview: None,
+        ..Default::default()
+    }
+}
+
+fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
+    let mut app = App::new("/tmp/repo".to_string());
+    let first_id = sessions.first().map(|s| s.id.clone());
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: sessions.clone(),
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+    });
+    if let Some(s) = sessions.into_iter().next() {
+        let _ = app.apply_session_detail(
+            SessionDetailEnvelope {
+                hub_epoch: 1,
+                snapshot_seq: 1,
+                summary: s,
+                messages: Vec::new(),
+                btw_tabs: vec![BtwTab {
+                    id: "btw-1".into(),
+                    index: 1,
+                    model_name: "M1".into(),
+                    messages: Vec::new(),
+                    working: false,
+                    queued_prompts: Vec::new(),
+                    conversation_id: None,
+                }],
+                active_btw_tab: Some("btw-1".into()),
+                full_margin: MarginSummary::default(),
+                has_older: false,
+                total_messages: 0,
+            },
+            100,
+        );
+    }
+    assert_eq!(app.view.viewed_session_id, first_id);
+    app
+}
+
+#[test]
+fn switching_viewed_session_never_deletes_blank_sessions_and_explicit_close_uses_cas() {
+    let mut blank = sample_session("s-blank", 1, "(empty session)");
+    blank.message_count = 0;
+    blank.touched = false;
+    blank.rev = 3;
+    let pop = sample_session("s-pop", 2, "Existing");
+    let mut app = seed_app(vec![blank.clone(), pop.clone()]);
+
+    // Switch away to s-pop: MUST only load detail, NEVER delete s-blank or call /activate.
+    let switch_cmds = app.select_viewed_session(&pop.id, 200);
+    assert!(matches!(
+        switch_cmds.as_slice(),
+        [HubCommand::LoadSessionDetail(id)] if id == &pop.id
+    ));
+    assert!(app.replica.sessions.contains_key(&blank.id));
+
+    // Switch back to s-blank, then press Alt+X -> CAS DELETE ?expected_rev=3&only_if_empty=true!
+    let _ = app.select_viewed_session(&blank.id, 210);
+    let close_cmds =
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), 220);
+    assert!(matches!(
+        close_cmds.as_slice(),
+        [HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev: Some(3),
+            only_if_empty: true,
+        }] if session_id == &blank.id
+    ));
+
+    // Explicit Alt+X on non-empty session soft-archives; Alt+D opens ConfirmDelete with rev.
+    let _ = app.select_viewed_session(&pop.id, 230);
+    let archive_cmds =
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), 240);
+    assert!(matches!(
+        archive_cmds.as_slice(),
+        [HubCommand::ArchiveSession(id)] if id == &pop.id
+    ));
+
+    let del_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 250);
+    assert!(del_cmds.is_empty());
+    assert!(matches!(
+        app.modal,
+        AppModal::ConfirmDelete { ref targets }
+        if targets == &vec![(pop.id.clone(), "Existing".to_string(), 7)]
+    ));
+    let confirmed =
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 260);
+    assert!(matches!(
+        confirmed.as_slice(),
+        [HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev: Some(7),
+            only_if_empty: false,
+        }] if session_id == &pop.id
+    ));
+}
+
+#[test]
+fn btw_submission_emits_btw_action_prompt_and_send_prompt_sets_client_msg_id() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+
+    // Composer submit sets unique non-empty client_msg_id.
+    app.view.composer_editor.set_text("hello world".to_string());
+    let cmds1 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+    app.view.composer_editor.set_text("second msg".to_string());
+    let cmds2 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+
+    let id1 = match cmds1.as_slice() {
+        [HubCommand::SendPrompt { req, .. }] => req.client_msg_id.clone(),
+        other => panic!("expected SendPrompt, got {other:?}"),
+    };
+    let id2 = match cmds2.as_slice() {
+        [HubCommand::SendPrompt { req, .. }] => req.client_msg_id.clone(),
+        other => panic!("expected SendPrompt, got {other:?}"),
+    };
+    assert!(!id1.is_empty());
+    assert!(!id2.is_empty());
+    assert_ne!(id1, id2);
+
+    // /btw <question> slash command emits BtwActionRequest::Prompt.
+    app.view.composer_editor.set_text("/btw check auth".to_string());
+    let btw_slash = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 110);
+    assert!(matches!(
+        btw_slash.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, text, attachments },
+        }] if session_id == &SessionId::from("s1")
+            && tab_id == "btw-1"
+            && text == "check auth"
+            && attachments.is_empty()
+    ));
+
+    // Btw pane Enter emits BtwActionRequest::Prompt.
+    app.set_focus(FocusPane::RightDock);
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.view.btw_editor.set_text("side note".to_string());
+    let btw_pane = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 120);
+    assert!(matches!(
+        btw_pane.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, text, .. },
+        }] if session_id == &SessionId::from("s1")
+            && tab_id == "btw-1"
+            && text == "side note"
+    ));
+}
+
+#[test]
+fn switching_session_isolates_attachment_drafts_and_empty_caption_enter_sends() {
+    let s1 = sample_session("s1", 1, "One");
+    let s2 = sample_session("s2", 2, "Two");
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    app.view.queued_attachments.push(AttachmentPayload {
+        filename: "shot.png".into(),
+        mime_type: "image/png".into(),
+        base64_data: "iVBORw0KGgo=".into(),
+    });
+    let _ = app.select_viewed_session(&s2.id, 100);
+    assert!(app.view.queued_attachments.is_empty());
+    assert_eq!(app.view.attachment_drafts.get(&s1.id).map(Vec::len), Some(1));
+
+    let _ = app.select_viewed_session(&s1.id, 110);
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 120);
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::SendPrompt { session_id, req }]
+        if session_id == &s1.id && req.text.is_empty() && req.attachments.len() == 1
+    ));
+    assert!(app.view.queued_attachments.is_empty());
+}
+
+#[test]
+fn triage_editor_submits_patch_triage_cas() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut s2 = sample_session("s2", 2, "Blocker");
+    s2.phase = SessionPhase::Working;
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    app.open_triage_editor(s1.id.clone());
+    assert!(matches!(app.modal, AppModal::TriageEditor(_)));
+
+    // Toggle parked on Parked field
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
+    // Tab -> Cluster, type "auth"
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
+    for ch in "auth".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 21);
+    }
+    // Tab -> WaitingOn, toggle s2
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 30);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 31);
+    // Enter -> PatchTriage
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
+    assert_eq!(app.modal, AppModal::None);
+    match cmds.as_slice() {
+        [HubCommand::PatchTriage { session_id, req }] => {
+            assert_eq!(session_id, &s1.id);
+            assert_eq!(req.expected_triage_rev, 1);
+            assert_eq!(req.parked, Some(true));
+            assert_eq!(req.cluster, Some(Some("auth".to_string())));
+            assert_eq!(req.waiting_on, Some(BTreeSet::from([s2.id.clone()])));
+        }
+        other => panic!("expected PatchTriage, got {other:?}"),
+    }
+}
+
+#[test]
+fn bare_alt_toggles_leader_and_release_filtered() {
+    let mut app = App::new("/tmp".to_string());
+    let press_alt = KeyEvent::new_with_kind(
+        KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+        KeyModifiers::ALT,
+        KeyEventKind::Press,
+    );
+    let release_alt = KeyEvent::new_with_kind(
+        KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    );
+    let _ = app.handle_key(press_alt, 1_000);
+    assert_eq!(app.modal, AppModal::None);
+    let _ = app.handle_key(release_alt, 1_200);
+    assert!(app.modal.is_leader());
+
+    let release_x =
+        KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release);
+    let _ = app.handle_key(release_x, 1_210);
+    assert!(app.modal.is_leader());
+}
+
+#[test]
+fn unread_session_emits_mark_read_when_hydrated() {
+    let mut s1 = sample_session("s1", 1, "Unread");
+    s1.unread_done = true;
+    s1.last_completed_turn_seq = 15;
+    s1.last_read_seq = 5;
+
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.begin_hydration(s1.id.clone());
+    let cmds = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 16,
+            summary: s1.clone(),
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                text: "done".into(),
+                thought: None,
+                created_at_ms: 100,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+        },
+        200,
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 16,
+        }] if session_id == &s1.id
+    ));
+}
+
+#[test]
+fn model_picker_pin_emits_pin_or_unpin_and_alt_d_denies_dialog() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    app.replica.models = vec![ModelEntry {
+        id: "m1".into(),
+        name: "Model 1".into(),
+        family: "Gemini".into(),
+        supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+        ..Default::default()
+    }];
+    app.open_model_picker();
+    let pin_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 10);
+    assert!(matches!(
+        pin_cmds.as_slice(),
+        [HubCommand::PinModel(k)] if k == "antigravity/m1"
+    ));
+    app.replica.pinned_model_ids.push("antigravity/m1".into());
+    let unpin_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 20);
+    assert!(matches!(
+        unpin_cmds.as_slice(),
+        [HubCommand::UnpinModel(k)] if k == "antigravity/m1"
+    ));
+
+    app.modal = AppModal::None;
+    app.replica.pending_dialogs.push(DialogRequest {
+        request_id: "dlg1".into(),
+        session_id: "s1".into(),
+        toast_id: "t1".into(),
+        title: "Allow?".into(),
+        prompt: "Run?".into(),
+        options: vec!["Allow".into(), "Deny".into()],
+        created_at_ms: 1,
+    });
+    let deny = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 30);
+    assert!(matches!(
+        deny.as_slice(),
+        [HubCommand::ReplyDialog { request_id, choice }] if request_id == "dlg1" && choice == "Deny"
+    ));
+}
+
+#[test]
+fn apply_envelope_resyncs_on_epoch_mismatch_and_prunes_deleted_modal_target() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.open_confirm_delete(s1.id.clone(), s1.title.clone(), s1.rev);
+
+    let resync = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 99,
+            seq: 1,
+            payload: HubPayload::SessionRemoved {
+                session_id: "s1".into(),
+            },
+        },
+        10,
+    );
+    assert!(matches!(resync.as_slice(), [HubCommand::RequestBootstrap]));
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 5,
+            payload: HubPayload::SessionRemoved {
+                session_id: "s1".into(),
+            },
+        },
+        20,
+    );
+    assert_eq!(app.modal, AppModal::None);
+    assert!(!app.replica.sessions.contains_key(&s1.id));
+}
+
+#[test]
+fn archive_during_freeze_keeps_tombstone_and_blocks_digit_jump() {
+    let s1 = sample_session("s1", 1, "First");
+    let s2 = sample_session("s2", 2, "Second");
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    // Focus left sidebar at t=1_000 -> freezes FrozenSlotMap for 1,500ms.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    assert!(app.view.frozen_slots.is_frozen(1_000));
+    assert_eq!(app.sidebar_sessions(1_000).len(), 2);
+
+    // Archive s1 via SSE SessionUpsert at t=1_200 (during freeze window).
+    let mut s1_arch = s1.clone();
+    s1_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 1_200,
+        parked_before_archive: false,
+    };
+    s1_arch.bucket = None;
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionUpsert { session: s1_arch },
+        },
+        1_200,
+    );
+
+    // During freeze window (t=1_200): s1 remains as a tombstone in sidebar_sessions so s2
+    // does not shift up into row 0.
+    let frozen_sidebar = app.sidebar_sessions(1_200);
+    assert_eq!(frozen_sidebar.len(), 2);
+    assert_eq!(frozen_sidebar[0].id, s1.id);
+    assert_eq!(frozen_sidebar[1].id, s2.id);
+    assert!(app.view.frozen_slots.is_tombstoned(&s1.id));
+
+    // Pressing '1' in sidebar MUST NOT jump to tombstoned s1 (nor shift '1' to s2)!
+    let jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_250);
+    assert!(jump1.is_empty());
+    assert_ne!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+
+    // Pressing '1' in switcher MUST ALSO block jumping to tombstoned s1!
+    app.open_switcher("", 1_300);
+    let sw_jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_310);
+    assert!(sw_jump1.is_empty());
+    assert!(app.modal.is_switcher());
+
+    // Pressing '2' in switcher jumps cleanly to active s2!
+    let sw_jump2 = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 1_320);
+    assert!(matches!(
+        sw_jump2.as_slice(),
+        [HubCommand::LoadSessionDetail(id)] if id == &s2.id
+    ));
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+
+    // Once freeze expires (t=3_000), flushing drops tombstoned s1 from sidebar_sessions.
+    app.flush_expired_freezes(3_000);
+    let post_sidebar = app.sidebar_sessions(3_000);
+    assert_eq!(post_sidebar.len(), 1);
+    assert_eq!(post_sidebar[0].id, s2.id);
+}
+
+#[test]
+fn left_sidebar_direct_triage_hotkeys_and_filters_preserve_slots_without_false_tombstones() {
+    let mut s1 = sample_session("s1", 1, "Auth");
+    s1.triage.cluster = Some("auth".into());
+    s1.triage.rev = 2;
+    s1.bucket = Some(TriageBucket::Idle);
+
+    let mut s2 = sample_session("s2", 2, "Runner");
+    s2.triage.cluster = Some("infra".into());
+    s2.phase = SessionPhase::Working;
+    s2.bucket = Some(TriageBucket::Running);
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+
+    // Move cursor to s1 (Running s2 is row 0, Idle s1 is row 1) and press 'p' -> direct park toggle CAS.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_010);
+    let park_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 1_020);
+    assert!(matches!(
+        park_cmds.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+        if session_id == &s1.id
+            && req.expected_triage_rev == 2
+            && req.parked == Some(true)
+            && req.cluster.is_none()
+            && req.waiting_on.is_none()
+    ));
+
+    // Direct 'c' opens TriageEditor on Cluster field; 'w' opens on WaitingOn field.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 1_030);
+    assert!(matches!(
+        app.modal,
+        AppModal::TriageEditor(ref te)
+        if te.session_id == s1.id && te.active_field == TriageEditorField::Cluster
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_035);
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), 1_040);
+    assert!(matches!(
+        app.modal,
+        AppModal::TriageEditor(ref te)
+        if te.session_id == s1.id && te.active_field == TriageEditorField::WaitingOn
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_045);
+
+    // Pressing 'C' filters immediately to first sorted cluster ("auth" -> only s1),
+    // and s2 MUST NOT linger as a false tombstone!
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT), 1_050);
+    assert_eq!(app.view.cluster_filter.as_deref(), Some("auth"));
+    let auth_rows = app.sidebar_sessions(1_050);
+    assert_eq!(auth_rows.len(), 1);
+    assert_eq!(auth_rows[0].id, s1.id);
+    assert!(!app.view.frozen_slots.is_tombstoned(&s2.id));
+
+    // Pressing 'C' again cycles to "infra" (hiding s1 in slot 1, showing only s2 in slot 2).
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT), 1_060);
+    assert_eq!(app.view.cluster_filter.as_deref(), Some("infra"));
+    let infra_rows = app.sidebar_sessions(1_060);
+    assert_eq!(infra_rows.len(), 1);
+    assert_eq!(infra_rows[0].id, s2.id);
+
+    // Pressing '1' while filtered to "infra" MUST still jump to slot-1 session s1 (not s2)!
+    let jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_070);
+    assert!(matches!(
+        jump1.as_slice(),
+        [HubCommand::LoadSessionDetail(id)] if id == &s1.id
+    ));
+
+    // Refocus sidebar and press '0' -> clears filters immediately.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_080);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE), 1_090);
+    assert_eq!(app.view.cluster_filter, None);
+    assert_eq!(app.view.triage_bucket_filter, None);
+    assert_eq!(app.sidebar_sessions(1_090).len(), 2);
+}
+
+#[test]
+fn triage_editor_includes_failed_existing_blocker_and_reopens_on_cas_conflict() {
+    let mut s1 = sample_session("s1", 1, "Dependent");
+    let mut s2 = sample_session("s2", 2, "Failed Blocker");
+    s2.phase = SessionPhase::Failed;
+    s1.triage.rev = 3;
+    s1.triage.waiting_on = BTreeSet::from([s2.id.clone()]);
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+    app.open_triage_editor(s1.id.clone());
+    match &app.modal {
+        AppModal::TriageEditor(te) => {
+            assert!(
+                te.candidate_sessions.iter().any(|(id, _)| id == &s2.id),
+                "existing failed blocker in waiting_on must remain visible so user can uncheck it"
+            );
+        }
+        other => panic!("expected TriageEditor, got {other:?}"),
+    }
+
+    // Submit editor, then simulate 409 CAS conflict returning latest rev=8.
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+    let req = match cmds.as_slice() {
+        [HubCommand::PatchTriage { req, .. }] => req.clone(),
+        other => panic!("expected PatchTriage, got {other:?}"),
+    };
+    assert_eq!(app.modal, AppModal::None);
+
+    let mut latest = s1.clone();
+    latest.triage.rev = 8;
+    app.on_patch_triage_error(
+        &s1.id,
+        &req,
+        Some(latest),
+        "patch_triage conflict (409 Conflict): stale triage_rev (latest rev=8)".into(),
+        120,
+    );
+    assert_eq!(app.replica.sessions[&s1.id].triage.rev, 8);
+    match &app.modal {
+        AppModal::TriageEditor(te) => {
+            assert_eq!(te.expected_triage_rev, 8);
+            assert!(
+                te.error_notice
+                    .as_deref()
+                    .is_some_and(|e| e.contains("latest rev=8"))
+            );
+        }
+        other => panic!("expected reopened TriageEditor with refreshed rev, got {other:?}"),
+    }
+}
+
+#[test]
+fn concurrent_second_elicitation_preserves_in_progress_form_input() {
+    let s1 = sample_session("s1", 1, "One");
+    let mut app = seed_app(vec![s1]);
+
+    let mk_elicit = |id: &str| agy_protocol::session::ElicitationRequest {
+        request_id: id.into(),
+        session_id: "s1".into(),
+        toast_id: format!("t-{id}"),
+        title: "Input".into(),
+        message: "Branch?".into(),
+        url: None,
+        is_url: false,
+        fields: vec![agy_protocol::session::ElicitField {
+            name: "branch".into(),
+            label: "Branch".into(),
+            required: true,
+            kind: ElicitFieldKind::Text {
+                max_len: None,
+                pattern: None,
+            },
+        }],
+        created_at_ms: 10,
+    };
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::ElicitationRequested {
+                elicitation: mk_elicit("el-1"),
+            },
+        },
+        20,
+    );
+    for ch in "feat/wip".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 30);
+    }
+
+    // Second elicitation arrives while user is typing in el-1: MUST NOT wipe el-1's editor!
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 3,
+            payload: HubPayload::ElicitationRequested {
+                elicitation: mk_elicit("el-2"),
+            },
+        },
+        40,
+    );
+    match &app.modal {
+        AppModal::Elicitation {
+            request_id,
+            text_editor,
+            ..
+        } => {
+            assert_eq!(request_id, "el-1");
+            assert_eq!(text_editor.text, "feat/wip");
+        }
+        other => panic!("expected el-1 Elicitation modal preserved, got {other:?}"),
+    }
+}
+
+#[test]
+fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived() {
+    let s1 = sample_session("s1", 1, "Viewed");
+    let mut s2 = sample_session("s2", 2, "Unread Switch");
+    s2.unread_done = true;
+    s2.last_completed_turn_seq = 12;
+    s2.last_read_seq = 4;
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    // 1. Live SSE SessionUpsert marking viewed active session unread auto-emits MarkRead.
+    let mut s1_done = s1.clone();
+    s1_done.unread_done = true;
+    s1_done.last_completed_turn_seq = 5;
+    let cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 5,
+            payload: HubPayload::SessionUpsert {
+                session: s1_done.clone(),
+            },
+        },
+        200,
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 5,
+        }] if session_id == &s1.id
+    ));
+
+    // Unrelated update with same unread state must not spam MarkRead.
+    let mut s1_title = s1_done;
+    s1_title.title = "Renamed".into();
+    let spam_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 6,
+            payload: HubPayload::SessionUpsert { session: s1_title },
+        },
+        210,
+    );
+    assert!(spam_cmds.is_empty());
+
+    // 2. Switching to unread s2 emits ONLY LoadSessionDetail; apply_session_detail emits MarkRead once.
+    let switch_cmds = app.select_viewed_session(&s2.id, 220);
+    assert!(matches!(
+        switch_cmds.as_slice(),
+        [HubCommand::LoadSessionDetail(id)] if id == &s2.id
+    ));
+    let detail_cmds = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 12,
+            summary: s2.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+        },
+        230,
+    );
+    assert!(matches!(
+        detail_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 12,
+        }] if session_id == &s2.id
+    ));
+
+    // 3. coalesce_batch_commands keeps only one MarkRead per session with max up_to_seq.
+    let coalesced = coalesce_batch_commands(vec![
+        HubCommand::MarkRead {
+            session_id: s2.id.clone(),
+            up_to_seq: 10,
+        },
+        HubCommand::MarkRead {
+            session_id: s2.id.clone(),
+            up_to_seq: 14,
+        },
+    ]);
+    assert!(matches!(
+        coalesced.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 14,
+        }] if session_id == &s2.id
+    ));
+
+    // 4. Archived session emits zero MarkRead on apply_session_detail and apply_envelope.
+    let mut s_arch = sample_session("s-arch", 3, "Archived");
+    s_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 240,
+        parked_before_archive: false,
+    };
+    s_arch.unread_done = true;
+    s_arch.last_completed_turn_seq = 20;
+    app.replica.begin_hydration(s_arch.id.clone());
+    let arch_det_cmds = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 20,
+            summary: s_arch.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+        },
+        250,
+    );
+    assert!(arch_det_cmds.is_empty());
+
+    let arch_sse_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 21,
+            payload: HubPayload::SessionUpsert { session: s_arch },
+        },
+        260,
+    );
+    assert!(
+        !arch_sse_cmds
+            .iter()
+            .any(|c| matches!(c, HubCommand::MarkRead { .. })),
+        "archived session must never emit MarkRead, got {arch_sse_cmds:?}"
+    );
+}
+
+#[test]
+fn bootstrap_prunes_deleted_drafts_and_restore_failed_prompt_ignores_deleted_session() {
+    let s1 = sample_session("s1", 1, "Alive");
+    let ghost = SessionId::from("ghost");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view
+        .session_drafts
+        .insert(ghost.clone(), ("old draft".into(), 3));
+    app.view.btw_drafts.insert(ghost.clone(), ("old btw".into(), 2));
+    app.view.attachment_drafts.insert(
+        ghost.clone(),
+        vec![AttachmentPayload {
+            filename: "a.png".into(),
+            mime_type: "image/png".into(),
+            base64_data: "AAAA".into(),
+        }],
+    );
+    app.view.home_guard_approved_sessions.insert(ghost.clone());
+
+    app.restore_failed_prompt(
+        &ghost,
+        "should drop".into(),
+        vec![AttachmentPayload {
+            filename: "b.png".into(),
+            mime_type: "image/png".into(),
+            base64_data: "BBBB".into(),
+        }],
+    );
+    assert_eq!(
+        app.view.session_drafts.get(&ghost).map(|(t, _)| t.as_str()),
+        Some("old draft")
+    );
+
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 2,
+        snapshot_seq: 1,
+        sessions: vec![s1],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+    });
+    assert!(!app.view.session_drafts.contains_key(&ghost));
+    assert!(!app.view.btw_drafts.contains_key(&ghost));
+    assert!(!app.view.attachment_drafts.contains_key(&ghost));
+    assert!(!app.view.home_guard_approved_sessions.contains(&ghost));
+
+    app.restore_failed_prompt(&ghost, "dropped".into(), Vec::new());
+    assert!(!app.view.session_drafts.contains_key(&ghost));
+}
+
+#[test]
+fn viewed_archive_and_removal_without_fallback_cancels_hydration_and_resets_scroll() {
+    let s1 = sample_session("s1", 1, "Only");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.begin_hydration(s1.id.clone());
+    app.view.scroll_offset_from_bottom = 9;
+    app.view.margin_scroll = 7;
+    app.view.btw_scroll = 5;
+
+    let mut s1_arch = s1.clone();
+    s1_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 50,
+        parked_before_archive: false,
+    };
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionUpsert { session: s1_arch },
+        },
+        50,
+    );
+    assert_eq!(app.view.viewed_session_id, None);
+    assert!(!app.replica.is_hydrating(&s1.id));
+    assert_eq!(app.view.scroll_offset_from_bottom, 0);
+    assert_eq!(app.view.margin_scroll, 0);
+    assert_eq!(app.view.btw_scroll, 0);
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("archived"))
+    );
+
+    let mut app2 = seed_app(vec![s1.clone()]);
+    app2.replica.begin_hydration(s1.id.clone());
+    app2.view.scroll_offset_from_bottom = 4;
+    app2.view.margin_scroll = 6;
+    app2.view.btw_scroll = 3;
+    let _ = app2.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionRemoved {
+                session_id: s1.id.0.clone(),
+            },
+        },
+        60,
+    );
+    assert_eq!(app2.view.viewed_session_id, None);
+    assert!(!app2.replica.is_hydrating(&s1.id));
+    assert_eq!(app2.view.scroll_offset_from_bottom, 0);
+    assert_eq!(app2.view.margin_scroll, 0);
+    assert_eq!(app2.view.btw_scroll, 0);
+}
+
+#[test]
+fn margin_dock_g_then_k_scrolls_up_immediately_after_render() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.full_margin.sess_summary = Some("Long overview".into());
+        det.full_margin.diag_ok = false;
+        det.full_margin.diag_errors = 4;
+        det.full_margin.diag_items = (0..4)
+            .map(|i| agy_protocol::session::DiagAlert {
+                file: format!("file{i}.rs"),
+                summary: "error".into(),
+            })
+            .collect();
+        det.full_margin.watchdog_ok = false;
+        det.full_margin.watchdog_alert = Some("watch alert".into());
+    }
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &theme,
+            100,
+        ));
+    })
+    .unwrap();
+    let frame_out = out.unwrap();
+    let expected_max = frame_out.margin_max_scroll.expect("margin rendered");
+    assert!(expected_max > 0);
+    app.apply_frame_output(frame_out);
+
+    app.set_focus(FocusPane::RightDock);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), 110);
+    assert_eq!(app.view.margin_scroll, expected_max);
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 120);
+    assert_eq!(app.view.margin_scroll, expected_max - 1);
+}
+
+#[test]
+fn left_cursor_clamps_on_shrink_and_triage_editor_prunes_archived_and_preserves_focus_on_409() {
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.triage.rev = 2;
+    let mut s2 = sample_session("s2", 2, "Blocker");
+    s2.bucket = Some(TriageBucket::Running);
+    s2.phase = SessionPhase::Working;
+    let mut s3 = sample_session("s3", 3, "Other");
+    s3.bucket = Some(TriageBucket::Idle);
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone(), s3.clone()]);
+    app.view.left_cursor_idx = 2;
+
+    // Archive s3 -> sidebar shrinks to 2 items, left_cursor_idx clamps to 1.
+    let mut s3_arch = s3.clone();
+    s3_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 10,
+        parked_before_archive: false,
+    };
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionUpsert {
+                session: s3_arch.clone(),
+            },
+        },
+        10,
+    );
+    app.flush_expired_freezes(2_000);
+    assert_eq!(app.view.left_cursor_idx, 1);
+
+    // Open TriageEditor on WaitingOn field with s2 selected in waiting_on.
+    app.open_triage_editor_with_field(s1.id.clone(), TriageEditorField::WaitingOn);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 2_010);
+
+    // Archive s2 via SSE -> removed from both candidate_sessions and waiting_on.
+    let mut s2_arch = s2.clone();
+    s2_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 2_020,
+        parked_before_archive: false,
+    };
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 3,
+            payload: HubPayload::SessionUpsert { session: s2_arch },
+        },
+        2_020,
+    );
+    match &app.modal {
+        AppModal::TriageEditor(te) => {
+            assert!(!te.candidate_sessions.iter().any(|(id, _)| id == &s2.id));
+            assert!(!te.waiting_on.contains(&s2.id));
+        }
+        other => panic!("expected TriageEditor, got {other:?}"),
+    }
+
+    // Submit from WaitingOn field and simulate 409 conflict -> preserves active_field.
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 2_030);
+    let req = match cmds.as_slice() {
+        [HubCommand::PatchTriage { req, .. }] => req.clone(),
+        other => panic!("expected PatchTriage, got {other:?}"),
+    };
+    let mut latest = s1.clone();
+    latest.triage.rev = 9;
+    app.on_patch_triage_error(&s1.id, &req, Some(latest), "stale rev".into(), 2_040);
+    match &app.modal {
+        AppModal::TriageEditor(te) => {
+            assert_eq!(te.active_field, TriageEditorField::WaitingOn);
+            assert_eq!(te.expected_triage_rev, 9);
+        }
+        other => panic!("expected reopened TriageEditor, got {other:?}"),
+    }
+
+    // Sidebar 'p' quick-park 409 surfaces status_banner.
+    app.modal = AppModal::None;
+    let park_req = PatchTriageRequest {
+        expected_triage_rev: 2,
+        parked: Some(true),
+        cluster: None,
+        waiting_on: None,
+    };
+    app.on_patch_triage_error(
+        &s1.id,
+        &park_req,
+        None,
+        "patch_triage conflict (409 Conflict)".into(),
+        2_050,
+    );
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("409 Conflict"))
+    );
+}
+
+#[test]
+fn orchestrator_preview_effort_returns_none_and_effort_commands_guard_capabilities() {
+    let orch = ModelEntry {
+        id: "gemini-pro-orchestrator-neon".into(),
+        name: "Orchestrator (Neon)".into(),
+        family: "Antigravity".into(),
+        supported_efforts: vec![EffortLevel::Low, EffortLevel::High],
+        default_effort: Some(EffortLevel::High),
+        ..Default::default()
+    };
+    let limited = ModelEntry {
+        id: "m-limited".into(),
+        name: "Limited".into(),
+        family: "Antigravity".into(),
+        supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium],
+        default_effort: Some(EffortLevel::Medium),
+        ..Default::default()
+    };
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.model_id = "m-missing".into();
+    s1.model_name = "Missing Caps".into();
+
+    let mut app = seed_app(vec![s1.clone()]);
+    assert_eq!(app.preview_effort_opt(&orch, EffortLevel::High), None);
+    assert_eq!(
+        crate::ui::preview_effort_opt(&app.view, &orch, EffortLevel::High),
+        None
+    );
+
+    // Missing model capabilities: cycle_active_effort must be a safe no-op with notice.
+    let cycle_cmds = app.cycle_active_effort();
+    assert!(cycle_cmds.is_empty());
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("unavailable"))
+    );
+
+    // SlashCommand::Effort(Some(Max)) clamps to Medium with notice.
+    app.replica.models = vec![limited];
+    if let Some(s) = app.replica.sessions.get_mut(&s1.id) {
+        s.model_id = "m-limited".into();
+        s.model_name = "Limited".into();
+    }
+    let clamp_cmds = app.dispatch_slash_command(SlashCommand::Effort(Some(EffortLevel::Max)), 10);
+    assert!(matches!(
+        clamp_cmds.as_slice(),
+        [HubCommand::PatchModel { req, .. }] if req.desired_effort == Some(EffortLevel::Medium)
+    ));
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("using medium"))
+    );
+}
