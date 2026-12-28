@@ -25,10 +25,68 @@ use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 
-const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn systemd_listen_contains_socket(listen_output: &str, sock_path: &Path) -> bool {
+    listen_output
+        .split_whitespace()
+        .any(|tok| Path::new(tok) == sock_path)
+}
+
+async fn run_systemctl_user(args: &[&str]) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let fut = cmd.output();
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("systemctl {} spawn failed: {e}", args.join(" "))),
+        Err(_) => Err(format!("systemctl {} timed out", args.join(" "))),
+    }
+}
+
+async fn systemd_manages_unix_socket_async(sock_path: &Path) -> bool {
+    let Ok(active) = run_systemctl_user(&["is-active", "--quiet", "agy-hub.socket"]).await else {
+        return false;
+    };
+    if !active.status.success() {
+        return false;
+    }
+    let Ok(out) = run_systemctl_user(&["show", "-p", "Listen", "--value", "agy-hub.socket"]).await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    systemd_listen_contains_socket(&String::from_utf8_lossy(&out.stdout), sock_path)
+}
+
+fn canonicalize_sock_path(path: &Path) -> PathBuf {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(canon_parent) => canon_parent.join(name),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn is_connect_socket_missing_or_refused(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.starts_with("uds connect ")
+        && (lower.contains("no such file")
+            || lower.contains("refused")
+            || lower.contains("enoent")
+            || lower.contains("econnrefused"))
+}
 
 pub fn resolve_hub_binary_path(current_exe: Option<&Path>, home: Option<&Path>) -> PathBuf {
     if let Some(sibling) = current_exe
@@ -185,19 +243,61 @@ impl HubClient {
     }
 
     pub async fn ensure_hub_running(&self) -> Result<(), String> {
-        if self.health().await.is_ok() {
-            return Ok(());
-        }
-        if matches!(self.transport, Transport::Unix(_)) {
-            let _ = tokio::process::Command::new("systemctl")
-                .args(["--user", "start", "agy-hub.socket"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        let mut last_err = match self.health().await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if let Transport::Unix(ref sock_path) = self.transport {
+            let is_default_sock =
+                canonicalize_sock_path(sock_path) == canonicalize_sock_path(&resolve_default_sock_path());
+            if is_default_sock {
+                let _ = run_systemctl_user(&["start", "agy-hub.socket"]).await;
+                if systemd_manages_unix_socket_async(sock_path).await {
+                    if sock_path.exists() {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            match self.health().await {
+                                Ok(()) => return Ok(()),
+                                Err(e) => last_err = e,
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                    let should_restart =
+                        !sock_path.exists() || is_connect_socket_missing_or_refused(&last_err);
+                    if !should_restart {
+                        return Err(last_err);
+                    }
+                    match run_systemctl_user(&["restart", "agy-hub.socket"]).await {
+                        Ok(out) if out.status.success() => {}
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            return Err(format!(
+                                "systemctl --user restart agy-hub.socket failed ({}): {}",
+                                out.status,
+                                if stderr.is_empty() { &last_err } else { &stderr }
+                            ));
+                        }
+                        Err(e) => return Err(format!("{e} (last health error: {last_err})")),
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    loop {
+                        match self.health().await {
+                            Ok(()) => return Ok(()),
+                            Err(e) => last_err = e,
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(last_err);
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
 
-            if self.health().await.is_ok() {
+            if let Ok(()) = self.health().await {
                 return Ok(());
             }
 
@@ -210,14 +310,19 @@ impl HubClient {
                 .stderr(Stdio::null())
                 .spawn();
 
-            for _ in 0..30 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if self.health().await.is_ok() {
-                    return Ok(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match self.health().await {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = e,
                 }
+                if std::time::Instant::now() >= deadline {
+                    return Err(last_err);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        self.health().await
+        Err(last_err)
     }
 
     async fn send_raw(
@@ -1233,7 +1338,7 @@ mod tests {
 
         assert!(res.is_err());
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < Duration::from_millis(2500),
             "health() took {elapsed:?}"
         );
         server.abort();

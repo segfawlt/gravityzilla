@@ -2736,3 +2736,64 @@ for raw in sys.stdin:
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[test]
+fn systemd_listen_matching_checks_exact_socket_path() {
+    let listen = "/run/user/1000/agy/hub.sock (Stream)\n127.0.0.1:8788 (Stream)\n/run/user/1000/agy/peers.sock (Stream)\n";
+    assert!(systemd_listen_contains_socket(
+        listen,
+        Path::new("/run/user/1000/agy/hub.sock")
+    ));
+    assert!(systemd_listen_contains_socket(
+        listen,
+        Path::new("/run/user/1000/agy/peers.sock")
+    ));
+    assert!(!systemd_listen_contains_socket(
+        listen,
+        Path::new("/tmp/isolated/agy/hub.sock")
+    ));
+    assert!(!systemd_listen_contains_socket(
+        listen,
+        Path::new("/run/user/1000/agy/hub.sock2")
+    ));
+}
+
+#[tokio::test]
+async fn shutdown_wait_keeps_server_alive_until_shutdown_signal_fires() {
+    let paths = temp_paths("shutdown-wait");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("op@tail.net"))),
+        Duration::from_secs(300),
+        true,
+    )
+    .unwrap();
+    let mut rx = ctx.shutdown_tx.subscribe();
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_task = alive.clone();
+    let handle = tokio::spawn(async move {
+        let _ = rx.changed().await;
+        alive_task.store(false, Ordering::SeqCst);
+    });
+
+    let wait_ctx = ctx.clone();
+    let drain_task = tokio::spawn(async move {
+        wait_for_shutdown(&wait_ctx.shutdown_tx).await;
+        shutdown_servers_and_flush(&wait_ctx, vec![handle]).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        alive.load(Ordering::SeqCst),
+        "server handle must remain alive while shutdown_tx is false"
+    );
+    assert!(!drain_task.is_finished());
+
+    let _ = ctx.shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), drain_task)
+        .await
+        .expect("drain task must finish after shutdown signal")
+        .unwrap();
+    assert!(!alive.load(Ordering::SeqCst));
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

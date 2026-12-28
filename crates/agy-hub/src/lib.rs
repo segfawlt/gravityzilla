@@ -302,7 +302,47 @@ pub struct StandaloneUdsListeners {
     pub peers_listener: StdUnixListener,
 }
 
+pub fn systemd_listen_contains_socket(listen_output: &str, sock_path: &Path) -> bool {
+    listen_output
+        .split_whitespace()
+        .any(|tok| Path::new(tok) == sock_path)
+}
+
+pub fn systemd_manages_any_unix_socket(sock_paths: &[&Path]) -> bool {
+    let active = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "agy-hub.socket"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !matches!(active, Ok(s) if s.success()) {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "Listen", "--value", "agy-hub.socket"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let listen = String::from_utf8_lossy(&out.stdout);
+    sock_paths
+        .iter()
+        .any(|path| systemd_listen_contains_socket(&listen, path))
+}
+
 pub fn bind_standalone_uds(paths: &AgyHubPaths) -> io::Result<StandaloneUdsListeners> {
+    if systemd_manages_any_unix_socket(&[&paths.sock_path, &paths.peers_sock_path]) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "agy-hub.socket is active in systemd --user; refusing standalone unlink of systemd socket",
+        ));
+    }
+
     fs::create_dir_all(&paths.runtime_dir)?;
     fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700))?;
 
@@ -847,6 +887,15 @@ impl AppContext {
     }
 }
 
+pub async fn wait_for_shutdown(shutdown_tx: &watch::Sender<bool>) {
+    let mut rx = shutdown_tx.subscribe();
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 pub async fn run_daemon() -> io::Result<()> {
     let inherited = take_systemd_listen_fds()?;
     let systemd_managed = inherited.is_systemd_managed();
@@ -856,6 +905,51 @@ pub async fn run_daemon() -> io::Result<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
 
+    let mut _lock: Option<InstanceLock> = None;
+    let mut hub_listeners: Vec<PeerCredUnixListener> = Vec::new();
+    let mut peers_listeners: Vec<PeerCredUnixListener> = Vec::new();
+    let mut tcp_listeners: Vec<TailscaleWhoisTcpListener> = Vec::new();
+
+    if systemd_managed {
+        _lock = Some(acquire_instance_lock(&paths.lock_path)?);
+        for std_unix in inherited.unix {
+            match classify_systemd_unix_listener(&std_unix)? {
+                SystemdUnixKind::OperatorHub => {
+                    hub_listeners.push(PeerCredUnixListener::from_std(std_unix)?);
+                }
+                SystemdUnixKind::AgentPeers => {
+                    peers_listeners.push(PeerCredUnixListener::from_std(std_unix)?);
+                }
+            }
+        }
+        for std_tcp in inherited.tcp {
+            tcp_listeners.push(TailscaleWhoisTcpListener::from_std(std_tcp)?);
+        }
+    } else {
+        let standalone = bind_standalone_uds(&paths)?;
+        _lock = Some(standalone.lock);
+        hub_listeners.push(PeerCredUnixListener::from_std(standalone.hub_listener)?);
+        peers_listeners.push(PeerCredUnixListener::from_std(standalone.peers_listener)?);
+        if let Ok(tcp_addr) = std::env::var("AGY_HUB_TCP_BIND")
+            && !tcp_addr.trim().is_empty()
+        {
+            let parsed: SocketAddr = tcp_addr.trim().parse().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid AGY_HUB_TCP_BIND: {e}"),
+                )
+            })?;
+            if !parsed.ip().is_loopback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AGY_HUB_TCP_BIND must be a loopback address",
+                ));
+            }
+            let tokio_tcp = TcpListener::bind(parsed).await?;
+            tcp_listeners.push(TailscaleWhoisTcpListener::from_tokio(tokio_tcp));
+        }
+    }
+
     let mut ctx = AppContext::new(
         &paths,
         Arc::new(SystemTailscaleProvider),
@@ -863,7 +957,6 @@ pub async fn run_daemon() -> io::Result<()> {
         systemd_managed,
     )?;
     ctx.warn_missing_acp_bin = true;
-    ctx.run_boot_recovery().await;
 
     let quota_ctx = ctx.clone();
     tokio::spawn(async move {
@@ -910,50 +1003,6 @@ pub async fn run_daemon() -> io::Result<()> {
             });
         }
     });
-
-    let mut _lock: Option<InstanceLock> = None;
-    let mut hub_listeners: Vec<PeerCredUnixListener> = Vec::new();
-    let mut peers_listeners: Vec<PeerCredUnixListener> = Vec::new();
-    let mut tcp_listeners: Vec<TailscaleWhoisTcpListener> = Vec::new();
-
-    if systemd_managed {
-        for std_unix in inherited.unix {
-            match classify_systemd_unix_listener(&std_unix)? {
-                SystemdUnixKind::OperatorHub => {
-                    hub_listeners.push(PeerCredUnixListener::from_std(std_unix)?);
-                }
-                SystemdUnixKind::AgentPeers => {
-                    peers_listeners.push(PeerCredUnixListener::from_std(std_unix)?);
-                }
-            }
-        }
-        for std_tcp in inherited.tcp {
-            tcp_listeners.push(TailscaleWhoisTcpListener::from_std(std_tcp)?);
-        }
-    } else {
-        let standalone = bind_standalone_uds(&paths)?;
-        _lock = Some(standalone.lock);
-        hub_listeners.push(PeerCredUnixListener::from_std(standalone.hub_listener)?);
-        peers_listeners.push(PeerCredUnixListener::from_std(standalone.peers_listener)?);
-        if let Ok(tcp_addr) = std::env::var("AGY_HUB_TCP_BIND")
-            && !tcp_addr.trim().is_empty()
-        {
-            let parsed: SocketAddr = tcp_addr.trim().parse().map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid AGY_HUB_TCP_BIND: {e}"),
-                )
-            })?;
-            if !parsed.ip().is_loopback() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "AGY_HUB_TCP_BIND must be a loopback address",
-                ));
-            }
-            let tokio_tcp = TcpListener::bind(parsed).await?;
-            tcp_listeners.push(TailscaleWhoisTcpListener::from_tokio(tokio_tcp));
-        }
-    }
 
     let sig_tx = ctx.shutdown_tx.clone();
     tokio::spawn(async move {
@@ -1022,6 +1071,12 @@ pub async fn run_daemon() -> io::Result<()> {
         }));
     }
 
+    let recovery_ctx = ctx.clone();
+    tokio::spawn(async move {
+        recovery_ctx.run_boot_recovery().await;
+    });
+
+    wait_for_shutdown(&ctx.shutdown_tx).await;
     shutdown_servers_and_flush(&ctx, handles).await;
     Ok(())
 }

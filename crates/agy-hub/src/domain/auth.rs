@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -244,26 +245,40 @@ pub trait TailscaleStatusProvider: Send + Sync + 'static {
         &self,
         peer_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+
+    fn whois_ip_login(
+        &self,
+        peer_ip: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        self.whois_login(SocketAddr::new(peer_ip, 0))
+    }
 }
 
-pub fn normalize_whois_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            None => addr,
-        },
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
     }
 }
 
+pub fn normalize_whois_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(normalize_ip(addr.ip()), addr.port())
+}
+
 fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(mapped) => mapped.is_loopback(),
-            None => v6.is_loopback(),
-        },
-    }
+    normalize_ip(ip).is_loopback()
+}
+
+fn parse_whois_login(val: &serde_json::Value) -> Result<String, String> {
+    val.get("UserProfile")
+        .and_then(|u| u.get("LoginName"))
+        .and_then(|l| l.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_string)
+        .ok_or_else(|| "missing UserProfile.LoginName".to_string())
 }
 
 async fn run_tailscale_json(args: &[&str], label: &str) -> Result<serde_json::Value, String> {
@@ -356,22 +371,30 @@ impl TailscaleStatusProvider for SystemTailscaleProvider {
         Box::pin(async move {
             let addr_str = normalized.to_string();
             let val = run_tailscale_json(&["whois", "--json", &addr_str], "whois").await?;
-            let login = val
-                .get("UserProfile")
-                .and_then(|u| u.get("LoginName"))
-                .and_then(|l| l.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-                .ok_or_else(|| "missing UserProfile.LoginName".to_string())?;
-            Ok(login.to_string())
+            parse_whois_login(&val)
+        })
+    }
+
+    fn whois_ip_login(
+        &self,
+        peer_ip: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        let normalized_ip = normalize_ip(peer_ip);
+        Box::pin(async move {
+            let ip_str = normalized_ip.to_string();
+            let val = run_tailscale_json(&["whois", "--json", &ip_str], "whois").await?;
+            parse_whois_login(&val)
         })
     }
 }
+
+const MAX_IP_WHOIS_CACHE_ENTRIES: usize = 256;
 
 pub struct CachedTailscaleAuth {
     provider: Arc<dyn TailscaleStatusProvider>,
     ttl: Duration,
     cache: Mutex<Option<(Instant, String)>>,
+    ip_cache: Mutex<HashMap<IpAddr, (Instant, String)>>,
 }
 
 impl CachedTailscaleAuth {
@@ -380,6 +403,7 @@ impl CachedTailscaleAuth {
             provider,
             ttl,
             cache: Mutex::new(None),
+            ip_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -402,14 +426,143 @@ impl CachedTailscaleAuth {
             _ => None,
         }
     }
+
+    pub async fn whois_ip_login(&self, peer_ip: IpAddr) -> Result<String, String> {
+        let key = normalize_ip(peer_ip);
+        {
+            let guard = self.ip_cache.lock().await;
+            if let Some((fetched_at, login)) = guard.get(&key)
+                && fetched_at.elapsed() < self.ttl
+            {
+                return Ok(login.clone());
+            }
+        }
+        let res = self.provider.whois_ip_login(key).await;
+        if let Ok(ref login) = res
+            && !login.trim().is_empty()
+        {
+            let mut guard = self.ip_cache.lock().await;
+            let ttl = self.ttl;
+            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+            if guard.len() >= MAX_IP_WHOIS_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, (Instant::now(), login.clone()));
+        }
+        res
+    }
+}
+
+fn format_proc_net_v4(ip: Ipv4Addr, port: u16) -> String {
+    format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip.octets()))
+}
+
+fn format_proc_net_v6(ip: Ipv6Addr, port: u16) -> String {
+    let o = ip.octets();
+    let w0 = u32::from_ne_bytes([o[0], o[1], o[2], o[3]]);
+    let w1 = u32::from_ne_bytes([o[4], o[5], o[6], o[7]]);
+    let w2 = u32::from_ne_bytes([o[8], o[9], o[10], o[11]]);
+    let w3 = u32::from_ne_bytes([o[12], o[13], o[14], o[15]]);
+    format!("{w0:08X}{w1:08X}{w2:08X}{w3:08X}:{port:04X}")
+}
+
+fn parse_proc_net_tcp_peer_uid(
+    table: &str,
+    expected_local_hex: &str,
+    expected_rem_hex: &str,
+) -> Option<u32> {
+    for line in table.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else {
+            continue;
+        };
+        let Some(local) = cols.next() else {
+            continue;
+        };
+        let Some(rem) = cols.next() else {
+            continue;
+        };
+        let Some(state) = cols.next() else {
+            continue;
+        };
+        if state != "01"
+            || !local.eq_ignore_ascii_case(expected_local_hex)
+            || !rem.eq_ignore_ascii_case(expected_rem_hex)
+        {
+            continue;
+        }
+        // Columns after state (3): tx:rx(4), tr:tm(5), retrnsmt(6), uid(7).
+        let uid_str = cols.nth(3)?;
+        return uid_str.parse::<u32>().ok();
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_loopback_peer_uid(peer_addr: SocketAddr, local_addr: SocketAddr) -> Option<u32> {
+    if let (SocketAddr::V4(p), SocketAddr::V4(l)) = (peer_addr, local_addr) {
+        let p_hex = format_proc_net_v4(*p.ip(), p.port());
+        let l_hex = format_proc_net_v4(*l.ip(), l.port());
+        if let Ok(table) = fs::read_to_string("/proc/net/tcp")
+            && let Some(uid) = parse_proc_net_tcp_peer_uid(&table, &p_hex, &l_hex)
+        {
+            return Some(uid);
+        }
+    }
+    let (p_v6, l_v6) = match (peer_addr, local_addr) {
+        (SocketAddr::V6(p), SocketAddr::V6(l)) => (p, l),
+        (SocketAddr::V4(p), SocketAddr::V4(l)) => (
+            std::net::SocketAddrV6::new(p.ip().to_ipv6_mapped(), p.port(), 0, 0),
+            std::net::SocketAddrV6::new(l.ip().to_ipv6_mapped(), l.port(), 0, 0),
+        ),
+        _ => return None,
+    };
+    let p_hex = format_proc_net_v6(*p_v6.ip(), p_v6.port());
+    let l_hex = format_proc_net_v6(*l_v6.ip(), l_v6.port());
+    let table = fs::read_to_string("/proc/net/tcp6").ok()?;
+    parse_proc_net_tcp_peer_uid(&table, &p_hex, &l_hex)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lookup_loopback_peer_uid(_peer_addr: SocketAddr, _local_addr: SocketAddr) -> Option<u32> {
+    None
+}
+
+fn extract_forwarded_tailscale_ip(
+    headers: &HeaderMap,
+) -> Result<Option<IpAddr>, &'static str> {
+    let mut last_val: Option<&str> = None;
+    for val in headers.get_all("x-forwarded-for") {
+        let txt = val.to_str().map_err(|_| "invalid x-forwarded-for utf8")?;
+        if txt.chars().any(char::is_control) {
+            return Err("control character in x-forwarded-for");
+        }
+        last_val = Some(txt);
+    }
+    let Some(raw) = last_val else {
+        return Ok(None);
+    };
+    let Some(candidate) = raw.rsplit(',').map(str::trim).find(|s| !s.is_empty()) else {
+        return Err("empty x-forwarded-for");
+    };
+    let ip = candidate
+        .parse::<IpAddr>()
+        .or_else(|_| candidate.parse::<SocketAddr>().map(|sa| sa.ip()))
+        .map_err(|_| "unparseable x-forwarded-for ip")?;
+    if is_loopback_ip(ip) {
+        return Err("loopback x-forwarded-for rejected");
+    }
+    Ok(Some(ip))
 }
 
 /// Per-accepted `TcpStream` peer metadata carrying a connection-scoped mutex cache
-/// for `tailscale whois --json 127.0.0.1:<peer_port>` verification (zero global port TTL map).
+/// for `tailscale whois --json 127.0.0.1:<peer_port>` verification (zero global port TTL map),
+/// plus Linux loopback peer UID detection for root-owned `tailscaled` HTTP reverse proxies.
 /// Errors are never cached so transient CLI failures cannot poison keep-alive connections.
 #[derive(Clone, Debug)]
 pub struct TailscalePeerInfo {
     pub peer_addr: SocketAddr,
+    peer_uid: Option<u32>,
     whois_login: Arc<Mutex<Option<String>>>,
 }
 
@@ -417,6 +570,28 @@ impl TailscalePeerInfo {
     pub fn new(peer_addr: SocketAddr) -> Self {
         Self {
             peer_addr: normalize_whois_addr(peer_addr),
+            peer_uid: None,
+            whois_login: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn from_accepted(peer_addr: SocketAddr, peer_uid: Option<u32>) -> Self {
+        Self {
+            peer_addr: normalize_whois_addr(peer_addr),
+            peer_uid,
+            whois_login: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn is_privileged_proxy_peer(&self) -> bool {
+        self.peer_uid == Some(0) && unsafe { libc::geteuid() } != 0
+    }
+
+    #[cfg(test)]
+    pub fn with_privileged_proxy_for_test(peer_addr: SocketAddr) -> Self {
+        Self {
+            peer_addr: normalize_whois_addr(peer_addr),
+            peer_uid: Some(0),
             whois_login: Arc::new(Mutex::new(None)),
         }
     }
@@ -470,7 +645,18 @@ impl axum::serve::Listener for TailscaleWhoisTcpListener {
         loop {
             match self.inner.accept().await {
                 Ok((stream, peer_addr)) => {
-                    return (stream, TailscalePeerInfo::new(peer_addr));
+                    let norm_peer = normalize_whois_addr(peer_addr);
+                    let norm_local = stream.local_addr().ok().map(normalize_whois_addr);
+                    let peer_uid = match norm_local {
+                        Some(local) => tokio::task::spawn_blocking(move || {
+                            lookup_loopback_peer_uid(norm_peer, local)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    };
+                    return (stream, TailscalePeerInfo::from_accepted(norm_peer, peer_uid));
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -525,6 +711,30 @@ pub async fn tailscale_auth_middleware(
             }
         };
 
+    if peer.is_privileged_proxy_peer() {
+        let xff_ip = match extract_forwarded_tailscale_ip(req.headers()) {
+            Ok(ip_opt) => ip_opt,
+            Err(_) => return (StatusCode::FORBIDDEN, JsonError("unauthorized")).into_response(),
+        };
+        return match xff_ip {
+            Some(ip) => match auth.whois_ip_login(ip).await {
+                Ok(whois_user)
+                    if !whois_user.trim().is_empty()
+                        && whois_user.trim().eq_ignore_ascii_case(&header_login) =>
+                {
+                    next.run(req).await
+                }
+                Ok(_) => (StatusCode::FORBIDDEN, JsonError("unauthorized")).into_response(),
+                Err(_) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    JsonError("tailscale unavailable"),
+                )
+                    .into_response(),
+            },
+            None => next.run(req).await,
+        };
+    }
+
     match peer.cached_or_whois_login(auth.provider()).await {
         Ok(whois_user)
             if !whois_user.trim().is_empty()
@@ -533,7 +743,10 @@ pub async fn tailscale_auth_middleware(
             next.run(req).await
         }
         Ok(_) => (StatusCode::FORBIDDEN, JsonError("unauthorized")).into_response(),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, JsonError("tailscale unavailable"))
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            JsonError("tailscale unavailable"),
+        )
             .into_response(),
     }
 }
@@ -545,8 +758,6 @@ impl IntoResponse for JsonError {
         axum::Json(serde_json::json!({ "error": self.0 })).into_response()
     }
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -844,5 +1055,258 @@ mod tests {
         assert!(reply_str.starts_with("uid:"));
         accept_task.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_net_tcp_parser_identifies_root_peer_and_ignores_non_established() {
+        let table_v4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2254 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1 0 100 0 0 10 0
+   1: 0100007F:A50E 0100007F:2254 01 00000000:00000000 00:00000000 00000000     0        0 101 1 0 100 0 0 10 0
+   2: 0100007F:B111 0100007F:2254 01 00000000:00000000 00:00000000 00000000  1000        0 102 1 0 100 0 0 10 0
+   3: 0100007F:C222 0100007F:2254 06 00000000:00000000 00:00000000 00000000     0        0 103 1 0 100 0 0 10 0
+";
+        let server_hex = format_proc_net_v4(Ipv4Addr::LOCALHOST, 8788);
+        assert_eq!(server_hex, "0100007F:2254");
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(
+                table_v4,
+                &format_proc_net_v4(Ipv4Addr::LOCALHOST, 0xA50E),
+                &server_hex
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(
+                table_v4,
+                &format_proc_net_v4(Ipv4Addr::LOCALHOST, 0xB111),
+                &server_hex
+            ),
+            Some(1000)
+        );
+        // TIME_WAIT (06) and LISTEN (0A) are ignored.
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(
+                table_v4,
+                &format_proc_net_v4(Ipv4Addr::LOCALHOST, 0xC222),
+                &server_hex
+            ),
+            None
+        );
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(table_v4, &server_hex, "00000000:0000"),
+            None
+        );
+
+        let mapped_v6 = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        let client_v6_hex = format_proc_net_v6(mapped_v6, 0x9C09);
+        let server_v6_hex = format_proc_net_v6(mapped_v6, 8788);
+        assert_eq!(client_v6_hex, "0000000000000000FFFF00000100007F:9C09");
+        let table_v6 = format!(
+            "  sl local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n   0: {client_v6_hex} {server_v6_hex} 01 00000000:00000000 00:00000000 00000000     0        0 200 1 0\n"
+        );
+        assert_eq!(
+            parse_proc_net_tcp_peer_uid(&table_v6, &client_v6_hex, &server_v6_hex),
+            Some(0)
+        );
+    }
+
+    struct IpMockTailscaleProvider {
+        owner: String,
+        ip_calls: Mutex<Vec<IpAddr>>,
+        ip_results: RwLock<HashMap<IpAddr, Result<String, String>>>,
+        port_calls: AtomicUsize,
+    }
+
+    impl TailscaleStatusProvider for IpMockTailscaleProvider {
+        fn fetch_self_login(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            let owner = self.owner.clone();
+            Box::pin(async move { Ok(owner) })
+        }
+
+        fn whois_login(
+            &self,
+            _peer_addr: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            self.port_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("peer not found".into()) })
+        }
+
+        fn whois_ip_login(
+            &self,
+            peer_ip: IpAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            Box::pin(async move {
+                self.ip_calls.lock().await.push(peer_ip);
+                self.ip_results
+                    .read()
+                    .unwrap()
+                    .get(&peer_ip)
+                    .cloned()
+                    .unwrap_or_else(|| Err("peer not found".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn privileged_proxy_peer_verifies_xff_ip_caches_per_ip_and_blocks_spoofed_prefix() {
+        let phone_ip: IpAddr = "100.98.208.66".parse().unwrap();
+        let spoof_ip: IpAddr = "100.64.0.99".parse().unwrap();
+        let guest_ip: IpAddr = "100.77.1.2".parse().unwrap();
+        let err_ip: IpAddr = "100.88.2.3".parse().unwrap();
+
+        let mut results = HashMap::new();
+        results.insert(phone_ip, Ok("op@tail.net".into()));
+        results.insert(spoof_ip, Ok("attacker@other".into()));
+        results.insert(guest_ip, Ok("guest@tail.net".into()));
+        results.insert(err_ip, Err("tailscale timeout".into()));
+
+        let provider = Arc::new(IpMockTailscaleProvider {
+            owner: "op@tail.net".into(),
+            ip_calls: Mutex::new(Vec::new()),
+            ip_results: RwLock::new(results),
+            port_calls: AtomicUsize::new(0),
+        });
+        let auth = Arc::new(CachedTailscaleAuth::new(
+            provider.clone(),
+            Duration::from_secs(60),
+        ));
+
+        let app = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                auth.clone(),
+                tailscale_auth_middleware,
+            ));
+
+        struct PrivilegedTestListener(TcpListener);
+        impl axum::serve::Listener for PrivilegedTestListener {
+            type Io = TcpStream;
+            type Addr = TailscalePeerInfo;
+
+            async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+                let (stream, addr) = self.0.accept().await.unwrap();
+                (stream, TailscalePeerInfo::with_privileged_proxy_for_test(addr))
+            }
+
+            fn local_addr(&self) -> io::Result<Self::Addr> {
+                self.0
+                    .local_addr()
+                    .map(TailscalePeerInfo::with_privileged_proxy_for_test)
+            }
+        }
+
+        impl<'a> Connected<IncomingStream<'a, PrivilegedTestListener>> for TailscalePeerInfo {
+            fn connect_info(target: IncomingStream<'a, PrivilegedTestListener>) -> Self {
+                target.remote_addr().clone()
+            }
+        }
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let bound_addr = std_listener.local_addr().unwrap();
+        let listener = PrivilegedTestListener(TcpListener::from_std(std_listener).unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<TailscalePeerInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let stream = TcpStream::connect(bound_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut call_with_xff = |xff: Option<&str>| {
+            let mut builder = HyperRequest::builder()
+                .uri("/ok")
+                .header("host", "127.0.0.1")
+                .header("tailscale-user-login", "op@tail.net");
+            if let Some(val) = xff {
+                builder = builder.header("x-forwarded-for", val);
+            }
+            let req = builder
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let fut = sender.send_request(req);
+            async move {
+                let resp = fut.await.unwrap();
+                let status = resp.status();
+                let _ = resp.into_body().collect().await;
+                status
+            }
+        };
+
+        // Rightmost XFF IP (phone_ip) wins over spoofed prefix and is cached across requests.
+        assert_eq!(
+            call_with_xff(Some("100.64.0.99, 100.98.208.66")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call_with_xff(Some("100.98.208.66")).await,
+            StatusCode::OK
+        );
+        assert_eq!(*provider.ip_calls.lock().await, vec![phone_ip]);
+        assert_eq!(provider.port_calls.load(Ordering::SeqCst), 0);
+
+        // Loopback XFF is rejected with 403.
+        assert_eq!(call_with_xff(Some("127.0.0.1")).await, StatusCode::FORBIDDEN);
+        assert_eq!(call_with_xff(Some("::1")).await, StatusCode::FORBIDDEN);
+        // Empty/invalid XFF is rejected with 403.
+        assert_eq!(call_with_xff(Some("  ")).await, StatusCode::FORBIDDEN);
+        assert_eq!(call_with_xff(Some("not-an-ip")).await, StatusCode::FORBIDDEN);
+
+        // Mismatched peer login returns 403.
+        assert_eq!(call_with_xff(Some("100.77.1.2")).await, StatusCode::FORBIDDEN);
+
+        // Transient whois error returns 503 and is NOT cached.
+        assert_eq!(
+            call_with_xff(Some("100.88.2.3")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        provider
+            .ip_results
+            .write()
+            .unwrap()
+            .insert(err_ip, Ok("op@tail.net".into()));
+        assert_eq!(call_with_xff(Some("100.88.2.3")).await, StatusCode::OK);
+        assert_eq!(
+            provider
+                .ip_calls
+                .lock()
+                .await
+                .iter()
+                .filter(|&&ip| ip == err_ip)
+                .count(),
+            2
+        );
+
+        // Root tailscaled proxy without XFF passes because Tailscale-User-Login matched owner.
+        assert_eq!(call_with_xff(None).await, StatusCode::OK);
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_loopback_proc_net_tcp_lookup_matches_current_euid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let connect_task = tokio::spawn(async move {
+            let _client = TcpStream::connect(listen_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let (server_stream, peer_addr) = listener.accept().await.unwrap();
+        let local_addr = server_stream.local_addr().unwrap();
+        let uid = lookup_loopback_peer_uid(peer_addr, local_addr);
+        assert_eq!(uid, Some(unsafe { libc::geteuid() }));
+        let _ = connect_task.await;
     }
 }
