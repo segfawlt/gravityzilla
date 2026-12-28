@@ -1,6 +1,6 @@
 # gravityzilla
 
-Unified headless **Antigravity (`agy`) CLI/ACP harness** and **Pi (`pi`) ACP + TUI package** in a single repository.
+Headless **Antigravity (`agy`) CLI/ACP harness**, **pure-Rust multi-client daemon and TUI (`crates/`)**, and portable **Pi (`pi`) ACP + TUI package** in a single repository.
 Inspired by [claudzilla](https://github.com/HT0710/claudzilla).
 
 > **Alpha:** Expect rough edges — personal Linux tooling (`x86_64`, `aarch64`) for the `agy` harness; the `pi/` package targets cross-platform Node `>= 22.23.5` and `@earendil-works/pi-coding-agent >= 1.10.0`.
@@ -47,14 +47,22 @@ Full flags, target paths, RTK detection, and manual steps: [docs/INSTALL.md](./d
 
 ```text
 gravityzilla/
-├── package.json                 # Root Pi package manifest (@segfawlt/gravityzilla)
-├── install.sh                   # Interactive/CLI installer for agy harness + optional pi-setup
+├── Cargo.toml                   # Rust workspace manifest (edition 2024, 5 crates)
+├── package.json                 # Root Pi package manifest & unified verify scripts
+├── install.sh                   # Interactive/CLI installer for agy harness, Rust binaries, & optional pi-setup
+├── systemd/                     # Socket-activated user units: agy-hub.socket, agy-hub.service
+├── crates/
+│   ├── agy-protocol/            # Pure serde wire DTOs and triage schemas (zero runtime deps)
+│   ├── agy-core/                # Shared config, model catalog, margin reader, quota parser, file guards
+│   ├── agy-hub/                 # Session daemon (agy-hub) and Tailscale helper (agy-remote)
+│   ├── agy-tui/                 # Native Ratatui client (agy-tui) talking to agy-hub over sockets
+│   └── agy-ctl/                 # Scoped peer CLI and stdio MCP server (agy-ctl)
 ├── config/
 │   ├── GEMINI.md                # Global agent rules & git/verification contract
 │   ├── mcp_config.json          # Base MCP config
-│   ├── skills/                  # 24 portable cross-agent skills (linked into ~/.agents/skills/ and agy)
+│   ├── skills/                  # 24 portable cross-agent skills (23 core + ship; linked into ~/.agents/skills/ and agy)
 │   ├── agy-skills/              # 5 Antigravity-only skills (linked into ~/.gemini/{config,antigravity-cli}/skills/)
-│   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright
+│   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright, agy-ctl
 ├── bin/                         # agy-pstack, agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
 ├── config-extra/                # agy-pstack, rtk, and agy-stats config templates
 ├── templates/                   # agy CLI settings.json template
@@ -105,17 +113,19 @@ Portable cross-agent skills live in `config/skills/` and deploy into `~/.agents/
 
 ---
 
-## Layer 2: Pure-Rust Hub & Custom TUI (`crates/`)
+## Layers 2–4: Pure-Rust Hub, Custom TUI & Peer Control (`crates/`)
 
-The Rust workspace replaces `InteractiveMode` and the `tmux` pool with three binaries: `agy-hub`, `agy-tui`, and `agy-remote`.
-`agy-hub` runs as a single user daemon that multiplexes `agy acp` sessions over Unix and loopback sockets.
+The Rust workspace builds four binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) across five crates.
+`agy-hub` multiplexes `agy acp` sessions over Unix and loopback sockets with triage state, windowed transcript pagination, live read-only multi-turn `/btw` side chats, and remote `:8788` web-chat filtering.
 
 | Component | Path / Binary | Role |
 | :--- | :--- | :--- |
-| **Core Library** | `crates/agy-core` | Shared protocol types, state machines, quota parser, and `openat` `O_NOFOLLOW` file guards |
-| **Session Daemon** | `agy-hub` | Manages ACP processes, session state, and socket listeners on `%t/agy/hub.sock` and `127.0.0.1:8788` |
-| **Custom TUI** | `agy-tui` | Native Ratatui client with direct layout control, Telescope switcher, quota picker, and floating toasts |
-| **Remote Exposure** | `agy-remote` | Exposes the loopback hub to Tailscale clients via `tailscale serve --https=9443` |
+| **Wire Protocol** | `crates/agy-protocol` | Pure `serde` DTOs, SSE event payloads, and triage schemas with zero async runtime deps |
+| **Core Library** | `crates/agy-core` | Config paths, model catalog, margin parser, quota formatter, and `openat` `O_NOFOLLOW` file guards |
+| **Session Daemon** | `crates/agy-hub` (`agy-hub`) | Coordinator, routers, stores, live `/btw` runner, and listeners on `%t/agy/hub.sock`, `%t/agy/peers.sock`, and `127.0.0.1:8788` |
+| **Custom TUI** | `crates/agy-tui` (`agy-tui`) | Native Ratatui client with queries, input handlers, reducers, modal views, switcher, quota picker, and toasts |
+| **Peer CLI / MCP** | `crates/agy-ctl` (`agy-ctl`) | Scoped peer-session inspection and organizer triage CLI/stdio MCP client over `peers.sock` |
+| **Remote Helper** | `crates/agy-hub` (`agy-remote`) | Non-blocking Tailscale helper (`on`, `fg`, `off`, `status [--json]`) forwarding HTTPS `:9443` to `127.0.0.1:8788` |
 
 ### Systemd Socket Activation
 
@@ -174,21 +184,22 @@ cargo test --workspace
 
 - **Node.js:** `>= 22.23.5`
 - **Python:** `>= 3.11` (for `agy` hooks and diagnostics)
+- **Rust:** `>= 1.85` (Rust 2024 edition, `cargo` and `clippy` for `crates/`)
 - **Tools:** `git`, `curl`, `agy`, optional `@earendil-works/pi-coding-agent >= 1.10.0`, `tmux >= 3.2`, `sqlite3`
 
-Run the full verification suite from repo root:
+Run the full monorepo verification suite from repo root:
 
 ```bash
-# Pi ACP bridge + all 10 extension suites + clean-room package smoke test
+# Single command: Biome/tsc, Pi ACP + extension tests, all 6 harness suites, clippy + Rust tests
+npm run verify
+
+# Or run individual checks
 npm run check
 npm test
 npm run test:package
+npm run test:harness
+npm run test:rust
 
-# Headless agy harness checks & unit suites
-bash -n install.sh
+# Installer drift check
 ./install.sh --status --json
-node --test config/plugins/margin/tests/margin.test.mjs
-python3 -m unittest discover -s config/plugins/diagnostics/tests -v
-python3 -m unittest discover -s config/plugins/memory/tests -v
-python3 -m unittest discover -s config/plugins/watchdog/tests -v
 ```

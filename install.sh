@@ -498,13 +498,20 @@ probe_all_components() {
   if command -v cargo >/dev/null 2>&1; then
     cargo_ver="$(cargo --version 2>/dev/null | head -n1 || echo "installed")"
   fi
+  local tui_present=0 tui_bin
+  for tui_bin in agy-hub agy-tui agy-remote agy-ctl; do
+    if [[ -e "$HOME/.local/bin/$tui_bin" || -L "$HOME/.local/bin/$tui_bin" ]]; then
+      tui_present=$((tui_present + 1))
+    fi
+  done
+  is_link_or_copy_present "$HOME/.gemini/config/plugins/agy-ctl" && tui_present=$((tui_present + 1))
+  is_link_or_copy_present "$HOME/.config/systemd/user/agy-hub.socket" && tui_present=$((tui_present + 1))
+  is_link_or_copy_present "$HOME/.config/systemd/user/agy-hub.service" && tui_present=$((tui_present + 1))
   COMP_DETECTED[agy-tui]="cargo: $cargo_ver"
-  if [[ -e "$HOME/.local/bin/agy-hub" || -L "$HOME/.local/bin/agy-hub" ]] \
-    && [[ -e "$HOME/.local/bin/agy-tui" || -L "$HOME/.local/bin/agy-tui" ]] \
-    && [[ -e "$HOME/.local/bin/agy-remote" || -L "$HOME/.local/bin/agy-remote" ]] \
-    && [[ -e "$HOME/.local/bin/agy-ctl" || -L "$HOME/.local/bin/agy-ctl" ]] \
-    && is_link_or_copy_present "$HOME/.gemini/config/plugins/agy-ctl"; then
+  if [[ "$tui_present" -eq 7 ]]; then
     COMP_INSTALLED[agy-tui]="installed"
+  elif [[ "$tui_present" -gt 0 ]]; then
+    COMP_INSTALLED[agy-tui]="partial ($tui_present/7)"
   else
     COMP_INSTALLED[agy-tui]="not installed"
   fi
@@ -1069,7 +1076,10 @@ run_status_human() {
   if should_check_comp agy-tui; then
     echo "-- [agy-tui] (detected: ${COMP_DETECTED[agy-tui]}):"
     for b in agy-hub agy-tui agy-remote agy-ctl; do
-      if [[ -e "$HOME/.local/bin/$b" || -L "$HOME/.local/bin/$b" ]]; then
+      if [[ -L "$HOME/.local/bin/$b" && ! -e "$HOME/.local/bin/$b" ]]; then
+        printf '  %b[DRIFT]%b   ~/.local/bin/%s (broken symlink)\n' "$C_YELLOW" "$C_RST" "$b"
+        DRIFT_COUNT=$((DRIFT_COUNT + 1))
+      elif [[ -e "$HOME/.local/bin/$b" ]]; then
         printf '  %b[OK]%b      ~/.local/bin/%s\n' "$C_GREEN" "$C_RST" "$b"
       else
         printf '  %b[MISSING]%b ~/.local/bin/%s\n' "$C_RED" "$C_RST" "$b"
@@ -1330,6 +1340,9 @@ deploy_entry() {
       else
         rm -f "$dest"
       fi
+    elif [[ -f "$MANIFEST_FILE" ]] && grep -qxF "$dest" "$MANIFEST_FILE" 2>/dev/null; then
+      rm -rf "$dest"
+      remove_from_manifest "$dest"
     elif [[ "$FORCE" == false ]]; then
       printf '  %b[SKIP]%b    %s already exists (preserving; re-run with --force to back up and replace)\n' "$C_DIM" "$C_RST" "$dest"
       SKIP_COUNT=$((SKIP_COUNT + 1))

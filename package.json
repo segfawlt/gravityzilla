@@ -21,6 +21,9 @@
 		"test": "vitest run --config vitest.config.ts --root pi/pi-antigravity-cli-acp && node pi/scripts/run-extension-tests.mjs",
 		"test:acp": "vitest run --config vitest.config.ts --root pi/pi-antigravity-cli-acp",
 		"test:extensions": "node pi/scripts/run-extension-tests.mjs",
+		"test:harness": "bash -n install.sh && node --test config/plugins/margin/tests/*.test.mjs && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/memory/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests",
+		"test:rust": "cargo clippy --workspace --all-targets -- -D warnings && TERM=xterm-256color cargo test --workspace --quiet",
+		"verify": "npm run check && npm test && npm run test:harness && npm run test:rust",
 		"test:package": "node pi/scripts/smoke-package.ts",
 		"pack:check": "npm pack --dry-run --ignore-scripts"
 	},

@@ -88,6 +88,9 @@ for (const file of testFiles) {
 		TEMP: tmpDir,
 		TMP: tmpDir,
 	};
+	delete env.TMUX;
+	delete env.TMUX_PANE;
+	delete env.PI_MUX_TMUX_SOCKET;
 
 	try {
 		const res = spawnSync(process.execPath, ["--test", file], {
