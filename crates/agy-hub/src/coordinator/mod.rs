@@ -54,7 +54,7 @@ pub(crate) struct ActiveTurn {
 }
 
 pub(crate) struct ActiveBtwTask {
-    pub(crate) abort_handle: AbortHandle,
+    pub(crate) abort_handle: Option<AbortHandle>,
     pub(crate) aborted: Arc<AtomicBool>,
     pub(crate) turn_gen: u64,
     pub(crate) child_pid: Option<u32>,
@@ -142,28 +142,61 @@ impl SessionCoordinator {
         f(&mut guard)
     }
 
-    pub(super) fn alloc_btw_turn_gen(&self, sid: &SessionId) -> u64 {
-        self.with_runtime_mut(|rt_map| {
-            let rt = rt_map.entry(sid.clone()).or_default();
-            rt.next_btw_turn_gen = rt.next_btw_turn_gen.saturating_add(1).max(1);
-            rt.next_btw_turn_gen
-        })
-    }
-
-    pub(super) fn insert_btw_task(
+    pub(super) fn reserve_btw_task(
         &self,
         sid: &SessionId,
         tab_id: String,
-        task: ActiveBtwTask,
-    ) -> Option<u32> {
+    ) -> (u64, Arc<AtomicBool>, Option<u32>) {
         self.with_runtime_mut(|rt_map| {
             let rt = rt_map.entry(sid.clone()).or_default();
-            let prev = rt.btw_tasks.insert(tab_id, task);
-            prev.and_then(|t| {
+            rt.next_btw_turn_gen = rt.next_btw_turn_gen.saturating_add(1).max(1);
+            let turn_gen = rt.next_btw_turn_gen;
+            let aborted = Arc::new(AtomicBool::new(false));
+            let prev = rt.btw_tasks.insert(
+                tab_id,
+                ActiveBtwTask {
+                    abort_handle: None,
+                    aborted: aborted.clone(),
+                    turn_gen,
+                    child_pid: None,
+                },
+            );
+            let prev_pid = prev.and_then(|t| {
                 t.aborted.store(true, Ordering::Release);
-                t.abort_handle.abort();
+                if let Some(h) = t.abort_handle {
+                    h.abort();
+                }
                 t.child_pid
-            })
+            });
+            (turn_gen, aborted, prev_pid)
+        })
+    }
+
+    pub(super) fn attach_btw_abort_handle(
+        &self,
+        sid: &SessionId,
+        tab_id: &str,
+        turn_gen: u64,
+        handle: AbortHandle,
+    ) -> bool {
+        self.with_runtime_mut(|rt_map| {
+            let Some(task) = rt_map.get_mut(sid).and_then(|rt| rt.btw_tasks.get_mut(tab_id)) else {
+                return false;
+            };
+            if task.turn_gen != turn_gen || task.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            task.abort_handle = Some(handle);
+            true
+        })
+    }
+
+    pub(super) fn is_btw_task_owner(&self, sid: &SessionId, tab_id: &str, turn_gen: u64) -> bool {
+        self.with_runtime(|rt_map| {
+            rt_map
+                .get(sid)
+                .and_then(|rt| rt.btw_tasks.get(tab_id))
+                .is_some_and(|t| t.turn_gen == turn_gen && !t.aborted.load(Ordering::Acquire))
         })
     }
 
@@ -202,7 +235,9 @@ impl SessionCoordinator {
         self.with_runtime_mut(|rt_map| {
             let task = rt_map.get_mut(sid)?.btw_tasks.remove(tab_id)?;
             task.aborted.store(true, Ordering::Release);
-            task.abort_handle.abort();
+            if let Some(h) = task.abort_handle {
+                h.abort();
+            }
             task.child_pid
         })
     }
@@ -216,7 +251,9 @@ impl SessionCoordinator {
                 .into_values()
                 .filter_map(|task| {
                     task.aborted.store(true, Ordering::Release);
-                    task.abort_handle.abort();
+                    if let Some(h) = task.abort_handle {
+                        h.abort();
+                    }
                     task.child_pid
                 })
                 .collect()
@@ -229,7 +266,9 @@ impl SessionCoordinator {
             for rt in rt_map.values_mut() {
                 for task in std::mem::take(&mut rt.btw_tasks).into_values() {
                     task.aborted.store(true, Ordering::Release);
-                    task.abort_handle.abort();
+                    if let Some(h) = task.abort_handle {
+                        h.abort();
+                    }
                     if let Some(pid) = task.child_pid {
                         pids.push(pid);
                     }

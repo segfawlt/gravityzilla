@@ -18,7 +18,7 @@ use agy_protocol::wire::{
 use http::StatusCode;
 
 use crate::coordinator::{
-    ActiveBtwTask, CoordinatorErr, abort_session_runtime,
+    CoordinatorErr, abort_session_runtime,
     cleanup_session_dialogs_and_elicitations,
 };
 use crate::domain::triage::TriageDag;
@@ -1222,9 +1222,23 @@ impl AppContext {
         resolve_agy_cli_binary()
     }
 
-    fn spawn_live_btw_turn(&self, sid: SessionId, initial: LiveBtwLaunch) {
-        let turn_gen = self.coordinator.alloc_btw_turn_gen(&sid);
-        let aborted = Arc::new(AtomicBool::new(false));
+    fn find_session_model(
+        meta: &crate::store::meta_store::MetaState,
+        provider_slug: &str,
+        model_id: &str,
+    ) -> Option<agy_protocol::session::ModelEntry> {
+        let canonical = format!("{provider_slug}/{model_id}");
+        meta.find_model(&canonical)
+            .or_else(|| meta.find_model(model_id))
+    }
+
+    fn spawn_live_btw_turn(
+        &self,
+        sid: SessionId,
+        initial: LiveBtwLaunch,
+        turn_gen: u64,
+        aborted: Arc<AtomicBool>,
+    ) {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let ctx = self.clone();
         let sid_for_reg = sid.clone();
@@ -1275,10 +1289,12 @@ impl AppContext {
                     &run_req,
                     move |pid| ctx_pid.coordinator.set_btw_child_pid(&sid_pid, &tab_pid, turn_gen, pid),
                     move |ev| {
-                        if aborted_ev.load(Ordering::Acquire) {
+                        let mut meta = ctx_ev.meta_store.write();
+                        if aborted_ev.load(Ordering::Acquire)
+                            || !ctx_ev.coordinator.is_btw_task_owner(&sid_ev, &tab_ev, turn_gen)
+                        {
                             return;
                         }
-                        let mut meta = ctx_ev.meta_store.write();
                         let Some(entry) = meta.sessions.get_mut(&sid_ev) else {
                             return;
                         };
@@ -1358,18 +1374,11 @@ impl AppContext {
                 let now = now_ms();
                 let (next_launch, persisted_opt) = {
                     let mut meta = ctx.meta_store.write();
-                    let still_owner = ctx.coordinator.with_runtime(|rt_map| {
-                        rt_map
-                            .get(&sid)
-                            .and_then(|rt| rt.btw_tasks.get(&cur.tab_id))
-                            .is_some_and(|t| {
-                                t.turn_gen == turn_gen && !t.aborted.load(Ordering::Acquire)
-                            })
-                    });
+                    let still_owner = ctx.coordinator.is_btw_task_owner(&sid, &cur.tab_id, turn_gen);
                     if !still_owner || !meta.sessions.contains_key(&sid) {
                         break;
                     }
-                    let (next_q_opt, cwd, model_id, effort, updated_cid) = {
+                    let (next_q_opt, cwd, provider_slug, model_id, effort, updated_cid) = {
                         let entry = meta.sessions.get_mut(&sid).unwrap();
                         let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == cur.tab_id)
                         else {
@@ -1431,18 +1440,20 @@ impl AppContext {
                             tab.working = false;
                             None
                         };
+                        let updated_cid = tab.conversation_id.clone();
                         entry.rev = entry.rev.saturating_add(1);
                         entry.updated_at_ms = now;
                         (
                             next_q,
                             PathBuf::from(&entry.cwd),
+                            entry.effective_provider_slug().to_string(),
                             entry.model_id.clone(),
                             entry.effective_effort,
-                            tab.conversation_id.clone(),
+                            updated_cid,
                         )
                     };
 
-                    let model = meta.find_model(&model_id);
+                    let model = Self::find_session_model(&meta, &provider_slug, &model_id);
                     let next_launch = if let Some(next_q) = next_q_opt {
                         let user_id = meta.alloc_id("bmsg");
                         let reply_id = meta.alloc_id("bmsg");
@@ -1494,37 +1505,21 @@ impl AppContext {
                     let entry = &meta.sessions[&sid];
                     let tabs = entry.btw_tabs.clone();
                     let active_tab = entry.active_btw_tab.clone();
-                    if next_launch.is_some() {
-                        meta.emit(HubPayload::BtwDelta {
-                            session_id: sid.0.clone(),
-                            tab_id: cur.tab_id.clone(),
-                            message_id: cur.asst_msg_id.clone(),
-                            text_delta: String::new(),
-                            thought_delta: None,
-                            tool_call: None,
-                            done: true,
-                        });
-                        meta.emit(HubPayload::BtwUpdated {
-                            session_id: sid.0.clone(),
-                            tabs,
-                            active_tab,
-                        });
-                    } else {
-                        meta.emit(HubPayload::BtwUpdated {
-                            session_id: sid.0.clone(),
-                            tabs,
-                            active_tab,
-                        });
-                        meta.emit(HubPayload::BtwDelta {
-                            session_id: sid.0.clone(),
-                            tab_id: cur.tab_id.clone(),
-                            message_id: cur.asst_msg_id.clone(),
-                            text_delta: String::new(),
-                            thought_delta: None,
-                            tool_call: None,
-                            done: true,
-                        });
-                    }
+                    // Emit done delta before BtwUpdated so clients applying snapshots keep tab.working accurate for queued follow-ups.
+                    meta.emit(HubPayload::BtwDelta {
+                        session_id: sid.0.clone(),
+                        tab_id: cur.tab_id.clone(),
+                        message_id: cur.asst_msg_id.clone(),
+                        text_delta: String::new(),
+                        thought_delta: None,
+                        tool_call: None,
+                        done: true,
+                    });
+                    meta.emit(HubPayload::BtwUpdated {
+                        session_id: sid.0.clone(),
+                        tabs,
+                        active_tab,
+                    });
                     meta.mark_dirty(true);
                     meta.idle_notify.notify_waiters();
                     (next_launch, Some(meta.to_persisted_meta_file()))
@@ -1539,20 +1534,15 @@ impl AppContext {
             }
         });
 
-        let prev_pid = self.coordinator.insert_btw_task(
-            &sid_for_reg,
-            tab_id_for_reg,
-            ActiveBtwTask {
-                abort_handle: handle.abort_handle(),
-                aborted,
-                turn_gen,
-                child_pid: None,
-            },
-        );
-        if let Some(pid) = prev_pid {
-            kill_process_group(pid);
+        let abort_handle = handle.abort_handle();
+        if self
+            .coordinator
+            .attach_btw_abort_handle(&sid_for_reg, &tab_id_for_reg, turn_gen, abort_handle)
+        {
+            let _ = ready_tx.send(());
+        } else {
+            handle.abort();
         }
-        let _ = ready_tx.send(());
     }
 
     pub(crate) async fn btw_action_op(
@@ -1746,7 +1736,7 @@ impl AppContext {
             let mut dirty = true;
             let mut kill_pid: Option<u32> = None;
             let mut clean_cid: Option<String> = None;
-            let mut launch_opt: Option<LiveBtwLaunch> = None;
+            let mut launch_opt: Option<(LiveBtwLaunch, u64, Arc<AtomicBool>)> = None;
 
             match req {
                 BtwActionRequest::NewTab { model_id } => {
@@ -1836,15 +1826,16 @@ impl AppContext {
                 } => {
                     let (_, display_text) = format_prompt_display_text(&text, &attachments);
                     if let Some(bin) = btw_bin.clone() {
-                        let (cwd, model_id, effort) = {
+                        let (cwd, provider_slug, model_id, effort) = {
                             let entry = &meta.sessions[&sid];
                             (
                                 PathBuf::from(&entry.cwd),
+                                entry.effective_provider_slug().to_string(),
                                 entry.model_id.clone(),
                                 entry.effective_effort,
                             )
                         };
-                        let model = meta.find_model(&model_id);
+                        let model = Self::find_session_model(&meta, &provider_slug, &model_id);
                         let is_working = meta.sessions[&sid]
                             .btw_tabs
                             .iter()
@@ -1893,17 +1884,24 @@ impl AppContext {
                             entry.active_btw_tab = Some(tab_id.clone());
                             entry.rev = entry.rev.saturating_add(1);
                             entry.updated_at_ms = now;
-                            launch_opt = Some(LiveBtwLaunch {
-                                bin,
-                                cwd,
-                                tab_id,
-                                question: display_text,
-                                asst_msg_id: reply_id,
-                                prior_messages,
-                                conversation_id,
-                                model,
-                                effort: Some(effort),
-                            });
+                            let (turn_gen, aborted, prev_pid) =
+                                self.coordinator.reserve_btw_task(&sid, tab_id.clone());
+                            kill_pid = prev_pid;
+                            launch_opt = Some((
+                                LiveBtwLaunch {
+                                    bin,
+                                    cwd,
+                                    tab_id,
+                                    question: display_text,
+                                    asst_msg_id: reply_id,
+                                    prior_messages,
+                                    conversation_id,
+                                    model,
+                                    effort: Some(effort),
+                                },
+                                turn_gen,
+                                aborted,
+                            ));
                         }
                         meta.idle_notify.notify_waiters();
                     } else {
@@ -1977,8 +1975,8 @@ impl AppContext {
         if let Some(p) = persisted_opt {
             self.persist_meta_snapshot(&p);
         }
-        if let Some(launch) = launch_opt {
-            self.spawn_live_btw_turn(sid, launch);
+        if let Some((launch, turn_gen, aborted)) = launch_opt {
+            self.spawn_live_btw_turn(sid, launch, turn_gen, aborted);
         }
         Ok(resp_obj)
     }

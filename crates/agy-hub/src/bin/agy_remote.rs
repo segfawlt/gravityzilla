@@ -190,23 +190,35 @@ async fn main() {
         }
         RemoteCmd::Off => {
             let off_args = build_serve_off_args(REMOTE_HTTPS_PORT);
-            let status = run_tailscale(&off_args).expect("failed to execute tailscale serve off");
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            match run_tailscale(&off_args) {
+                Ok(status) if status.success() => {}
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(err) => {
+                    eprintln!("failed to execute tailscale serve off: {err}");
+                    std::process::exit(1);
+                }
             }
         }
         RemoteCmd::Status { json: false } => {
             let status_args = build_serve_status_args();
-            let status =
-                run_tailscale(&status_args).expect("failed to execute tailscale serve status");
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            match run_tailscale(&status_args) {
+                Ok(status) if status.success() => {}
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(err) => {
+                    eprintln!("failed to execute tailscale serve status: {err}");
+                    std::process::exit(1);
+                }
             }
         }
         RemoteCmd::Status { json: true } => {
             let status_args = build_serve_status_json_args();
-            let output = run_tailscale_capture(&status_args)
-                .expect("failed to execute tailscale serve status --json");
+            let output = match run_tailscale_capture(&status_args) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("failed to execute tailscale serve status --json: {err}");
+                    std::process::exit(1);
+                }
+            };
             let stdout = String::from_utf8_lossy(&output.stdout);
             println!(
                 "{}",

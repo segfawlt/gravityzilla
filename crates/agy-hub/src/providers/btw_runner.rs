@@ -51,6 +51,7 @@ pub enum BtwStreamEvent {
 pub struct BtwRunOutcome {
     pub result: Result<BtwTurnResult, String>,
     pub emitted_text_delta: bool,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +97,7 @@ pub fn map_effort_to_agy(effort: EffortLevel) -> &'static str {
     }
 }
 
-pub fn build_main_context_snapshot(
+fn format_recent_dialogue(
     messages: &[ChatMessage],
     max_turns: usize,
     max_chars: usize,
@@ -140,6 +141,14 @@ pub fn build_main_context_snapshot(
     kept.join("\n")
 }
 
+pub fn build_main_context_snapshot(
+    messages: &[ChatMessage],
+    max_turns: usize,
+    max_chars: usize,
+) -> String {
+    format_recent_dialogue(messages, max_turns, max_chars)
+}
+
 fn build_btw_system_prompt(snapshot: &str) -> String {
     let mut parts = vec![
         "You are answering a read-only /btw side question while the user's main coding session stays separate. Give a complete, clear answer (and inspect files with read-only tools when helpful). Do not edit files or run mutating commands.".to_string(),
@@ -162,26 +171,14 @@ pub fn build_btw_prompt(
         return clean_q.to_string();
     }
     let mut parts = vec![build_btw_system_prompt(snapshot)];
-    let mut history_lines = Vec::new();
-    for msg in prior_messages {
-        let role_label = match msg.role {
-            MessageRole::User => "user",
-            MessageRole::Assistant => "assistant",
-            MessageRole::Tool | MessageRole::System => continue,
-        };
-        let text = msg.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        history_lines.push(format!(
-            "[{role_label}]: {}",
-            clip_chars(text, MAX_BTW_MSG_CHARS)
-        ));
-    }
-    if !history_lines.is_empty() {
+    let history = format_recent_dialogue(
+        prior_messages,
+        DEFAULT_BTW_MAX_TURNS,
+        DEFAULT_BTW_MAX_CHARS,
+    );
+    if !history.is_empty() {
         parts.push(format!(
-            "<side_chat_history>\n{}\n</side_chat_history>",
-            history_lines.join("\n")
+            "<side_chat_history>\n{history}\n</side_chat_history>"
         ));
     }
     parts.push(format!("Question: {clean_q}"));
@@ -619,6 +616,7 @@ async fn run_btw_cli_turn_once(
         return BtwRunOutcome {
             result: Err("Aborted".into()),
             emitted_text_delta: false,
+            retryable: false,
         };
     }
 
@@ -646,6 +644,7 @@ async fn run_btw_cli_turn_once(
             return BtwRunOutcome {
                 result: Err(format!("failed to spawn btw worker: {e}")),
                 emitted_text_delta: false,
+                retryable: false,
             };
         }
     };
@@ -658,6 +657,7 @@ async fn run_btw_cli_turn_once(
         return BtwRunOutcome {
             result: Err("Aborted".into()),
             emitted_text_delta: false,
+            retryable: false,
         };
     }
 
@@ -707,6 +707,7 @@ async fn run_btw_cli_turn_once(
             return BtwRunOutcome {
                 result: Err("btw worker stdout unavailable".into()),
                 emitted_text_delta: false,
+                retryable: false,
             };
         }
     };
@@ -719,12 +720,22 @@ async fn run_btw_cli_turn_once(
     let mut final_result: Option<BtwTurnResult> = None;
     let mut stdout_fallback = Vec::<String>::new();
 
+    let mut stdout_read_err: Option<std::io::Error> = None;
+
     let run_io = async {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
-        while let Ok(Some(line_bytes)) =
-            read_bounded_line(&mut reader, &mut buf, MAX_NDJSON_LINE_BYTES).await
-        {
+        loop {
+            let line_bytes = match read_bounded_line(&mut reader, &mut buf, MAX_NDJSON_LINE_BYTES)
+                .await
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(e) => {
+                    stdout_read_err = Some(e);
+                    break;
+                }
+            };
             if req.aborted.load(Ordering::Acquire) {
                 if let Some(pid) = child_pid {
                     kill_process_group(pid);
@@ -808,6 +819,7 @@ async fn run_btw_cli_turn_once(
             return BtwRunOutcome {
                 result: Err(format!("btw worker wait error: {e}")),
                 emitted_text_delta,
+                retryable: false,
             };
         }
         Err(_) => {
@@ -821,6 +833,7 @@ async fn run_btw_cli_turn_once(
                     req.timeout.as_secs().max(1)
                 )),
                 emitted_text_delta,
+                retryable: false,
             };
         }
     };
@@ -829,12 +842,21 @@ async fn run_btw_cli_turn_once(
         return BtwRunOutcome {
             result: Err("Aborted".into()),
             emitted_text_delta,
+            retryable: false,
         };
     }
     if overflowed.load(Ordering::Acquire) {
         return BtwRunOutcome {
             result: Err(format!("agy btw output exceeded {max_bytes} bytes.")),
             emitted_text_delta,
+            retryable: false,
+        };
+    }
+    if let Some(e) = stdout_read_err {
+        return BtwRunOutcome {
+            result: Err(format!("btw worker stdout read error: {e}")),
+            emitted_text_delta,
+            retryable: false,
         };
     }
 
@@ -901,9 +923,11 @@ async fn run_btw_cli_turn_once(
         }
     };
 
+    let retryable = result.is_err();
     BtwRunOutcome {
         result,
         emitted_text_delta,
+        retryable,
     }
 }
 
@@ -923,6 +947,7 @@ pub async fn run_btw_turn_with_fallback(
         let first = run_btw_cli_turn_once(req, &prompt, Some(cid), &mut on_pid, &mut on_event).await;
         if first.result.is_ok()
             || first.emitted_text_delta
+            || !first.retryable
             || req.aborted.load(Ordering::Acquire)
         {
             return first;
@@ -1069,5 +1094,36 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(parse_btw_stream_line(r#"{"event":"result","result":{"conversation_id":"cid-9","status":"SUCCESS","response":"done"}}"#).is_some());
+    }
+
+    #[test]
+    fn caps_side_chat_history_in_first_turn_prompt() {
+        let many: Vec<ChatMessage> = (0..80)
+            .map(|i| msg(MessageRole::User, &format!("msg-{i:02} {}", "x".repeat(1_500))))
+            .collect();
+        let prompt = build_btw_prompt("q?", "", true, &many);
+        assert!(prompt.len() < 16_000, "prompt too large: {}", prompt.len());
+        assert!(prompt.contains("msg-79"));
+        assert!(!prompt.contains("msg-00"));
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_non_retryable_spawn_failure() {
+        let req = BtwRunRequest {
+            bin: PathBuf::from("/nonexistent/agy-btw-missing-bin"),
+            cwd: PathBuf::from("."),
+            question: "hi".into(),
+            snapshot: String::new(),
+            prior_messages: Vec::new(),
+            conversation_id: Some("cid-stale".into()),
+            model: None,
+            effort: None,
+            timeout: Duration::from_secs(2),
+            max_output_bytes: 1024,
+            aborted: Arc::new(AtomicBool::new(false)),
+        };
+        let outcome = run_btw_turn_with_fallback(&req, |_| true, |_| {}).await;
+        assert!(outcome.result.is_err());
+        assert!(!outcome.retryable);
     }
 }
