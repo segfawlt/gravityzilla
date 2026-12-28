@@ -1,0 +1,1050 @@
+package io.github.segfawlt.gravityzilla.app
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.github.segfawlt.gravityzilla.net.AgyHttpException
+import io.github.segfawlt.gravityzilla.net.AgyRemoteClient
+import io.github.segfawlt.gravityzilla.net.AgySseListener
+import io.github.segfawlt.gravityzilla.net.TriagePatchResult
+import io.github.segfawlt.gravityzilla.net.normalizeHubBaseUrl
+import io.github.segfawlt.gravityzilla.replica.FrameCoalescer
+import io.github.segfawlt.gravityzilla.replica.OutboxValidator
+import io.github.segfawlt.gravityzilla.replica.ReplicaEffect
+import io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot
+import io.github.segfawlt.gravityzilla.replica.ReplicaStore
+import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
+import io.github.segfawlt.gravityzilla.wire.BtwActionRequest
+import io.github.segfawlt.gravityzilla.wire.CasOutcome
+import io.github.segfawlt.gravityzilla.wire.CreateSessionRequest
+import io.github.segfawlt.gravityzilla.wire.EffortLevel
+import io.github.segfawlt.gravityzilla.wire.ElicitationReplyAction
+import io.github.segfawlt.gravityzilla.wire.ElicitationReplyRequest
+import io.github.segfawlt.gravityzilla.wire.FolderCandidateDto
+import io.github.segfawlt.gravityzilla.wire.HubEnvelope
+import io.github.segfawlt.gravityzilla.wire.LaunchCwdAction
+import io.github.segfawlt.gravityzilla.wire.PatchSessionModelRequest
+import io.github.segfawlt.gravityzilla.wire.PatchTriageRequest
+import io.github.segfawlt.gravityzilla.wire.PermissionMode
+import io.github.segfawlt.gravityzilla.wire.PromptDelivery
+import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
+import io.github.segfawlt.gravityzilla.wire.SessionId
+import io.github.segfawlt.gravityzilla.wire.TriState
+import io.github.segfawlt.gravityzilla.wire.parseFolderInput
+import java.io.Closeable
+import java.util.UUID
+import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonElement
+import okhttp3.ConnectionPool
+
+enum class ConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    LIVE,
+    RECONNECTING,
+    AUTH_ERROR,
+}
+
+enum class ActiveWorkspaceTab {
+    SESSION,
+    BTW,
+}
+
+data class PendingOutboxPrompt(
+    val sessionId: SessionId,
+    val clientMsgId: String,
+    val text: String,
+    val delivery: PromptDelivery,
+    val attachments: List<AttachmentPayload>,
+    val errorMessage: String? = null,
+    val sending: Boolean = false,
+)
+
+data class AppUiState(
+    val serverUrl: String = "",
+    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val connectionMessage: String? = null,
+    val isAppForeground: Boolean = true,
+    val preferDarkTheme: Boolean = true,
+    val viewedSessionId: SessionId? = null,
+    val activeTab: ActiveWorkspaceTab = ActiveWorkspaceTab.SESSION,
+    val loadingDetail: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val replica: ReplicaSnapshot = ReplicaSnapshot(),
+    val promptDrafts: Map<String, String> = emptyMap(),
+    val btwDrafts: Map<String, String> = emptyMap(),
+    val pendingAttachments: Map<String, List<AttachmentPayload>> = emptyMap(),
+    val pendingOutbox: PendingOutboxPrompt? = null,
+    val folderCandidates: List<FolderCandidateDto> = emptyList(),
+    val loadingFolders: Boolean = false,
+    val snackbarMessage: String? = null,
+    val btwSummaryNotice: String? = null,
+) {
+    fun currentPromptDraft(): String =
+        viewedSessionId?.let { promptDrafts[it.value] }.orEmpty()
+
+    fun currentBtwDraft(): String =
+        viewedSessionId?.let { btwDrafts[it.value] }.orEmpty()
+
+    fun currentAttachments(): List<AttachmentPayload> =
+        viewedSessionId?.let { pendingAttachments[it.value] }.orEmpty()
+}
+
+class AgySessionCoordinator(
+    private val scope: CoroutineScope,
+    private val prefs: ClientPrefsRepository,
+    private val sharedPool: ConnectionPool = ConnectionPool(),
+    private val backgroundGraceMs: Long = 5_000L,
+    private val clientFactory: (String, ConnectionPool) -> AgyRemoteClient = { url, pool ->
+        AgyRemoteClient(baseUrl = url, sharedPool = pool)
+    },
+) {
+    private val coalescer = FrameCoalescer()
+    val replicaStore = ReplicaStore(coalescer = coalescer)
+
+    private val _uiState = MutableStateFlow(AppUiState())
+    val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
+
+    private val bootstrapMutex = Mutex()
+    private var client: AgyRemoteClient? = null
+    private var connectionGen: Long = 0L
+    private var connectJob: Job? = null
+    private var sseHandle: Closeable? = null
+    private var reconnectJob: Job? = null
+    private var backgroundDisconnectJob: Job? = null
+    private var draftPersistJob: Job? = null
+    private var hydrationJob: Job? = null
+    private val lastMarkedReadByEpochSession = java.util.concurrent.ConcurrentHashMap<Pair<Long, SessionId>, Long>()
+
+    init {
+        scope.launch {
+            coalescer.coalescedFlow().collect { (snap, _) ->
+                _uiState.update { it.copy(replica = snap) }
+                maybeSendForegroundMarkRead()
+            }
+        }
+        scope.launch {
+            val saved = prefs.loadOnce()
+            _uiState.update {
+                it.copy(
+                    serverUrl = saved.serverUrl,
+                    preferDarkTheme = saved.preferDarkTheme,
+                    viewedSessionId = saved.viewedSessionId?.let(::SessionId),
+                    promptDrafts = saved.promptDrafts,
+                    btwDrafts = saved.btwDrafts,
+                )
+            }
+            if (saved.serverUrl.isNotBlank()) {
+                connect(saved.serverUrl)
+            }
+        }
+    }
+
+    fun setThemePreference(preferDark: Boolean) {
+        _uiState.update { it.copy(preferDarkTheme = preferDark) }
+        scope.launch { prefs.savePreferDarkTheme(preferDark) }
+    }
+
+    fun setActiveTab(tab: ActiveWorkspaceTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun clearBtwSummaryNotice() {
+        _uiState.update { it.copy(btwSummaryNotice = null) }
+    }
+
+    fun onForegroundChanged(isForeground: Boolean) {
+        _uiState.update { it.copy(isAppForeground = isForeground) }
+        if (isForeground) {
+            backgroundDisconnectJob?.cancel()
+            backgroundDisconnectJob = null
+            if (client != null && sseHandle == null && reconnectJob?.isActive != true) {
+                startSseStream(attempt = 0)
+            }
+            maybeSendForegroundMarkRead()
+        } else {
+            backgroundDisconnectJob?.cancel()
+            backgroundDisconnectJob = scope.launch {
+                delay(backgroundGraceMs)
+                if (!_uiState.value.isAppForeground) {
+                    closeSseStream()
+                }
+            }
+        }
+    }
+
+    fun connect(rawUrl: String) {
+        val normalized = normalizeHubBaseUrl(rawUrl).getOrElse { err ->
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    connectionMessage = err.message,
+                    snackbarMessage = err.message,
+                )
+            }
+            return
+        }
+
+        connectJob?.cancel()
+        hydrationJob?.cancel()
+        closeSseStream()
+        val gen = ++connectionGen
+        lastMarkedReadByEpochSession.clear()
+
+        val remote = runCatching { clientFactory(normalized, sharedPool) }.getOrElse { err ->
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.DISCONNECTED,
+                    connectionMessage = err.message,
+                )
+            }
+            return
+        }
+        client = remote
+        _uiState.update {
+            it.copy(
+                serverUrl = normalized,
+                connectionStatus = ConnectionStatus.CONNECTING,
+                connectionMessage = "Connecting over Tailscale...",
+            )
+        }
+        connectJob = scope.launch {
+            prefs.saveServerUrl(normalized)
+            runCatching { remote.health() }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (connectionGen == gen && client === remote) {
+                        handleTransportError(err)
+                    }
+                    return@launch
+                }
+            if (connectionGen == gen && client === remote) {
+                resyncBootstrapAndHydrate(openSseAfter = true, expectedGen = gen, expectedRemote = remote)
+            }
+        }
+    }
+
+    fun disconnect() {
+        connectionGen++
+        connectJob?.cancel()
+        connectJob = null
+        hydrationJob?.cancel()
+        hydrationJob = null
+        closeSseStream()
+        client = null
+        lastMarkedReadByEpochSession.clear()
+        _uiState.update {
+            it.copy(
+                connectionStatus = ConnectionStatus.DISCONNECTED,
+                connectionMessage = "Disconnected",
+            )
+        }
+    }
+
+    suspend fun resyncBootstrapAndHydrate(
+        openSseAfter: Boolean,
+        expectedGen: Long = connectionGen,
+        expectedRemote: AgyRemoteClient? = client,
+    ) {
+        val remote = expectedRemote ?: return
+        bootstrapMutex.withLock {
+            if (connectionGen != expectedGen || client !== remote) return
+            val prevEpoch = replicaStore.current().hubEpoch
+            val boot = runCatching { remote.bootstrap() }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                if (connectionGen == expectedGen && client === remote) {
+                    handleTransportError(err)
+                }
+                return
+            }
+            if (connectionGen != expectedGen || client !== remote) return
+            if (prevEpoch != 0L && prevEpoch != boot.hubEpoch) {
+                lastMarkedReadByEpochSession.clear()
+            }
+            replicaStore.applyBootstrap(boot)
+            val snap = replicaStore.current()
+
+            val currentViewed = _uiState.value.viewedSessionId
+                ?.takeIf { id -> snap.sessions[id]?.lifecycle?.isActive == true }
+                ?: snap.activeSessionsSorted().firstOrNull()?.id
+
+            _uiState.update {
+                it.copy(
+                    replica = snap,
+                    viewedSessionId = currentViewed,
+                    connectionStatus = ConnectionStatus.LIVE,
+                    connectionMessage = null,
+                )
+            }
+            prefs.saveViewedSessionId(currentViewed?.value)
+
+            if (openSseAfter && _uiState.value.isAppForeground && connectionGen == expectedGen && client === remote) {
+                startSseStream(attempt = 0)
+            }
+            if (currentViewed != null && connectionGen == expectedGen && client === remote) {
+                hydrateSessionInternal(currentViewed)
+            }
+        }
+    }
+
+    fun selectSession(sessionId: SessionId) {
+        val changed = _uiState.value.viewedSessionId != sessionId
+        _uiState.update {
+            it.copy(
+                viewedSessionId = sessionId,
+                activeTab = if (changed) ActiveWorkspaceTab.SESSION else it.activeTab,
+                btwSummaryNotice = null,
+            )
+        }
+        hydrationJob?.cancel()
+        hydrationJob = scope.launch {
+            prefs.saveViewedSessionId(sessionId.value)
+            hydrateSessionInternal(sessionId)
+        }
+    }
+
+    private suspend fun hydrateSessionInternal(sessionId: SessionId) {
+        val remote = client ?: return
+        replicaStore.beginHydration(sessionId)
+        _uiState.update { it.copy(loadingDetail = true) }
+        val result = runCatching { remote.getSession(sessionId.value, limit = 80) }
+        if (_uiState.value.viewedSessionId == sessionId) {
+            _uiState.update { it.copy(loadingDetail = false) }
+        }
+
+        result.onSuccess { fetched ->
+            val applied = replicaStore.finishHydration(
+                envelope = fetched.envelope,
+                headerCursor = fetched.headerSnapshotSeq,
+                nowMs = System.currentTimeMillis(),
+            )
+            if (applied) {
+                _uiState.update { it.copy(replica = replicaStore.current()) }
+                maybeSendForegroundMarkRead()
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            replicaStore.cancelHydrationIf(sessionId)
+            if (_uiState.value.viewedSessionId == sessionId) {
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "Failed to load session") }
+            }
+        }
+    }
+
+    fun loadOlderMessages() {
+        val remote = client ?: return
+        val detail = replicaStore.current().activeDetail ?: return
+        if (!detail.hasOlder || _uiState.value.loadingOlder) return
+        val oldestId = detail.messages.firstOrNull()?.id ?: return
+
+        _uiState.update { it.copy(loadingOlder = true) }
+        scope.launch {
+            runCatching {
+                remote.getSession(
+                    sessionId = detail.summary.id.value,
+                    limit = 80,
+                    beforeId = oldestId,
+                )
+            }.onSuccess { page ->
+                replicaStore.prependOlderPage(page.envelope)
+                _uiState.update {
+                    it.copy(replica = replicaStore.current(), loadingOlder = false)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        loadingOlder = false,
+                        snackbarMessage = err.message ?: "Could not load earlier history",
+                    )
+                }
+            }
+        }
+    }
+
+    fun updatePromptDraft(text: String) {
+        val sid = _uiState.value.viewedSessionId?.value ?: return
+        _uiState.update {
+            it.copy(promptDrafts = it.promptDrafts + (sid to text))
+        }
+        scheduleDraftPersist()
+    }
+
+    fun updateBtwDraft(text: String) {
+        val sid = _uiState.value.viewedSessionId?.value ?: return
+        _uiState.update {
+            it.copy(btwDrafts = it.btwDrafts + (sid to text))
+        }
+        scheduleDraftPersist()
+    }
+
+    fun addAttachment(attachment: AttachmentPayload) {
+        val sid = _uiState.value.viewedSessionId?.value ?: return
+        val current = _uiState.value.pendingAttachments[sid].orEmpty()
+        if (current.size >= OutboxValidator.MAX_ATTACHMENTS) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Maximum ${OutboxValidator.MAX_ATTACHMENTS} attachments allowed")
+            }
+            return
+        }
+        val candidate = current + attachment
+        val totalBytes = candidate.sumOf { it.base64Data.encodeToByteArray().size.toLong() }
+        if (totalBytes > OutboxValidator.MAX_BASE64_UTF8_BYTES) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Attachments exceed 14 MB wire limit")
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(pendingAttachments = it.pendingAttachments + (sid to candidate))
+        }
+    }
+
+    fun removeAttachment(index: Int) {
+        val sid = _uiState.value.viewedSessionId?.value ?: return
+        val current = _uiState.value.pendingAttachments[sid].orEmpty()
+        if (index !in current.indices) return
+        val next = current.toMutableList().apply { removeAt(index) }
+        _uiState.update {
+            it.copy(pendingAttachments = it.pendingAttachments + (sid to next))
+        }
+    }
+
+    fun sendCurrentPrompt(delivery: PromptDelivery = PromptDelivery.IMMEDIATE_OR_QUEUE) {
+        val sid = _uiState.value.viewedSessionId ?: return
+        val text = _uiState.value.currentPromptDraft()
+        val attachments = _uiState.value.currentAttachments()
+
+        val reusedClientMsgId = _uiState.value.pendingOutbox
+            ?.takeIf { it.sessionId == sid && it.text == text && it.errorMessage != null }
+            ?.clientMsgId
+            ?: UUID.randomUUID().toString()
+
+        val req = SendPromptRequest(
+            clientMsgId = reusedClientMsgId,
+            text = text,
+            delivery = delivery,
+            attachments = attachments,
+        )
+        OutboxValidator.validatePrompt(req).onFailure { err ->
+            _uiState.update { it.copy(snackbarMessage = err.message) }
+            return
+        }
+
+        val outboxEntry = PendingOutboxPrompt(
+            sessionId = sid,
+            clientMsgId = reusedClientMsgId,
+            text = text,
+            delivery = delivery,
+            attachments = attachments,
+            sending = true,
+        )
+        _uiState.update { it.copy(pendingOutbox = outboxEntry) }
+        dispatchOutboxPrompt(outboxEntry)
+    }
+
+    fun retryFailedPrompt() {
+        val failed = _uiState.value.pendingOutbox ?: return
+        if (failed.sending) return
+        val retrying = failed.copy(sending = true, errorMessage = null)
+        _uiState.update { it.copy(pendingOutbox = retrying) }
+        dispatchOutboxPrompt(retrying)
+    }
+
+    fun dismissFailedPrompt() {
+        _uiState.update { it.copy(pendingOutbox = null) }
+    }
+
+    private fun dispatchOutboxPrompt(entry: PendingOutboxPrompt) {
+        val remote = client ?: run {
+            _uiState.update {
+                it.copy(
+                    pendingOutbox = entry.copy(
+                        sending = false,
+                        errorMessage = "Not connected to agy-hub",
+                    ),
+                )
+            }
+            return
+        }
+        scope.launch {
+            runCatching {
+                remote.sendPrompt(
+                    sessionId = entry.sessionId.value,
+                    req = SendPromptRequest(
+                        clientMsgId = entry.clientMsgId,
+                        text = entry.text,
+                        delivery = entry.delivery,
+                        attachments = entry.attachments,
+                    ),
+                )
+            }.onSuccess { ack ->
+                ack.session?.let { replicaStore.updateSummary(it) }
+                _uiState.update {
+                    it.copy(
+                        replica = replicaStore.current(),
+                        pendingOutbox = null,
+                        promptDrafts = it.promptDrafts - entry.sessionId.value,
+                        pendingAttachments = it.pendingAttachments - entry.sessionId.value,
+                    )
+                }
+                scheduleDraftPersist()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        pendingOutbox = entry.copy(
+                            sending = false,
+                            errorMessage = err.message ?: "Send failed; tap Retry to resend safely",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelActiveTurn() {
+        val remote = client ?: return
+        val sid = _uiState.value.viewedSessionId ?: return
+        scope.launch {
+            runCatching { remote.cancelTurn(sid.value) }
+                .onSuccess { summary ->
+                    replicaStore.updateSummary(summary)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Cancel failed") }
+                }
+        }
+    }
+
+    fun patchSessionModel(
+        modelId: String? = null,
+        desiredEffort: EffortLevel? = null,
+        mode: PermissionMode? = null,
+        locked: Boolean? = null,
+        forceInterrupt: Boolean = false,
+    ) {
+        val remote = client ?: return
+        val sid = _uiState.value.viewedSessionId ?: return
+        val snap = replicaStore.current()
+        val summary = snap.sessions[sid] ?: return
+        val req = PatchSessionModelRequest(
+            expectedRev = summary.rev,
+            modelId = modelId,
+            desiredEffort = desiredEffort,
+            mode = mode,
+            locked = locked,
+            forceInterruptExpectedSeq = if (forceInterrupt) snap.lastSeq else null,
+        )
+        scope.launch {
+            runCatching { remote.patchModel(sid.value, req) }
+                .onSuccess { updated ->
+                    replicaStore.updateSummary(updated)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
+                }
+        }
+    }
+
+    fun togglePinModel(canonicalOrRawModelId: String) {
+        val remote = client ?: return
+        val currentlyPinned = replicaStore.current().pinnedModelIds.contains(canonicalOrRawModelId)
+        scope.launch {
+            runCatching {
+                if (currentlyPinned) {
+                    remote.unpinModel(canonicalOrRawModelId)
+                } else {
+                    remote.pinModel(canonicalOrRawModelId)
+                }
+            }.onSuccess { updatedPins ->
+                replicaStore.updatePinnedModels(updatedPins)
+                _uiState.update { it.copy(replica = replicaStore.current()) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "Pin update failed") }
+            }
+        }
+    }
+
+    fun refreshFolders(query: String = "") {
+        val remote = client ?: return
+        val currentCwd = _uiState.value.viewedSessionId
+            ?.let { replicaStore.current().sessions[it]?.cwd }
+        _uiState.update { it.copy(loadingFolders = true) }
+        scope.launch {
+            runCatching { remote.getFolders(query = query, cwd = currentCwd) }
+                .onSuccess { list ->
+                    _uiState.update { it.copy(folderCandidates = list, loadingFolders = false) }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            loadingFolders = false,
+                            snackbarMessage = err.message ?: "Failed to browse folders",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun launchOrCreateSession(
+        rawFolderInput: String,
+        title: String? = null,
+        modelId: String? = null,
+        parentId: String? = null,
+    ) {
+        val remote = client ?: return
+        val parsed = parseFolderInput(rawFolderInput)
+        if (parsed.pathQuery.isBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "Project path is required") }
+            return
+        }
+        scope.launch {
+            if (parsed.worktreeSlug == null && parentId == null && title.isNullOrBlank()) {
+                val action = runCatching { remote.resolveLaunchCwd(parsed.pathQuery) }.getOrNull()
+                when (action) {
+                    is LaunchCwdAction.ActivateExisting -> {
+                        selectSession(SessionId(action.sessionId))
+                        return@launch
+                    }
+                    is LaunchCwdAction.CreateIn -> {
+                        action.archiveIdleHomeId?.let { idleId ->
+                            runCatching { remote.archiveSession(idleId) }
+                        }
+                        createSessionDirect(
+                            remote = remote,
+                            cwd = action.cwd,
+                            worktreeSlug = null,
+                            title = null,
+                            modelId = modelId,
+                            parentId = null,
+                        )
+                        return@launch
+                    }
+                    else -> Unit
+                }
+            }
+            createSessionDirect(
+                remote = remote,
+                cwd = parsed.pathQuery,
+                worktreeSlug = parsed.worktreeSlug,
+                title = title?.trim()?.takeIf { it.isNotEmpty() },
+                modelId = modelId,
+                parentId = parentId,
+            )
+        }
+    }
+
+    private suspend fun createSessionDirect(
+        remote: AgyRemoteClient,
+        cwd: String,
+        worktreeSlug: String?,
+        title: String?,
+        modelId: String?,
+        parentId: String?,
+    ) {
+        runCatching {
+            remote.createSession(
+                CreateSessionRequest(
+                    cwd = cwd,
+                    title = title,
+                    autoWorktreeSlug = worktreeSlug,
+                    parentId = parentId,
+                    modelId = modelId,
+                    organizerTriage = false,
+                ),
+            )
+        }.onSuccess { created ->
+            replicaStore.updateSummary(created)
+            _uiState.update { it.copy(replica = replicaStore.current()) }
+            selectSession(created.id)
+        }.onFailure { err ->
+            _uiState.update { it.copy(snackbarMessage = err.message ?: "Create session failed") }
+        }
+    }
+
+    fun renameSession(sessionId: SessionId, newTitle: String) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching { remote.renameSession(sessionId.value, newTitle) }
+                .onSuccess { summary ->
+                    replicaStore.updateSummary(summary)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Rename failed") }
+                }
+        }
+    }
+
+    fun archiveSession(sessionId: SessionId) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching { remote.archiveSession(sessionId.value) }
+                .onSuccess { summary ->
+                    replicaStore.updateSummary(summary)
+                    val snap = replicaStore.current()
+                    val nextViewed = if (_uiState.value.viewedSessionId == sessionId) {
+                        snap.activeSessionsSorted().firstOrNull()?.id
+                    } else {
+                        _uiState.value.viewedSessionId
+                    }
+                    _uiState.update {
+                        it.copy(
+                            replica = snap,
+                            viewedSessionId = nextViewed,
+                            snackbarMessage = "Archived \"${summary.title}\"",
+                        )
+                    }
+                    if (nextViewed != null && nextViewed != sessionId) {
+                        hydrateSessionInternal(nextViewed)
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Archive failed") }
+                }
+        }
+    }
+
+    fun unarchiveSession(sessionId: SessionId) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching { remote.unarchiveSession(sessionId.value) }
+                .onSuccess { summary ->
+                    replicaStore.updateSummary(summary)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                    selectSession(summary.id)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Unarchive failed") }
+                }
+        }
+    }
+
+    fun deleteSession(sessionId: SessionId) {
+        val remote = client ?: return
+        val rev = replicaStore.current().sessions[sessionId]?.rev
+        scope.launch {
+            runCatching { remote.deleteSession(sessionId.value, expectedRev = rev) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Delete failed") }
+                }
+        }
+    }
+
+    fun patchTriage(
+        sessionId: SessionId,
+        parked: Boolean? = null,
+        cluster: TriState<String> = TriState.Unchanged,
+        waitingOn: Set<SessionId>? = null,
+    ) {
+        val remote = client ?: return
+        val summary = replicaStore.current().sessions[sessionId] ?: return
+        val req = PatchTriageRequest(
+            expectedTriageRev = summary.triage.rev,
+            parked = parked,
+            cluster = cluster,
+            waitingOn = waitingOn,
+        )
+        scope.launch {
+            runCatching { remote.patchTriage(sessionId.value, req) }
+                .onSuccess { result ->
+                    when (result) {
+                        is TriagePatchResult.Applied -> {
+                            replicaStore.updateSummary(result.summary)
+                            _uiState.update { it.copy(replica = replicaStore.current()) }
+                        }
+                        is TriagePatchResult.Conflict -> {
+                            replicaStore.updateSummary(result.latest)
+                            _uiState.update {
+                                it.copy(
+                                    replica = replicaStore.current(),
+                                    snackbarMessage = "Triage updated elsewhere (rev ${result.latest.triage.rev}); refreshed latest state",
+                                )
+                            }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Triage update failed") }
+                }
+        }
+    }
+
+    fun replyDialog(requestId: String, choice: String) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching { remote.replyDialog(requestId, choice) }
+                .onSuccess { outcome -> handleCasFeedback("Approval", outcome) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Dialog reply failed") }
+                }
+        }
+    }
+
+    fun replyElicitation(
+        requestId: String,
+        action: ElicitationReplyAction,
+        values: Map<String, JsonElement> = emptyMap(),
+    ) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching {
+                remote.replyElicitation(
+                    requestId = requestId,
+                    req = ElicitationReplyRequest(action = action, values = values),
+                )
+            }.onSuccess { outcome ->
+                handleCasFeedback("Form response", outcome)
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "Elicitation reply failed") }
+            }
+        }
+    }
+
+    fun triggerToastAction(toastId: String, actionId: String, undoToken: String? = null) {
+        val remote = client ?: return
+        scope.launch {
+            runCatching { remote.toastAction(toastId, actionId, undoToken) }
+                .onSuccess { outcome -> handleCasFeedback("Action", outcome) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Toast action failed") }
+                }
+        }
+    }
+
+    fun runBtwAction(action: BtwActionRequest) {
+        val remote = client ?: return
+        val sid = _uiState.value.viewedSessionId ?: return
+        scope.launch {
+            runCatching { remote.btwAction(sid.value, action) }
+                .onSuccess { resp ->
+                    replicaStore.updateBtwTabs(sid, resp.tabs, resp.activeTab)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                    if (action is BtwActionRequest.Prompt) {
+                        _uiState.update {
+                            it.copy(btwDrafts = it.btwDrafts - sid.value)
+                        }
+                        scheduleDraftPersist()
+                    }
+                    resp.summaryText?.takeIf { it.isNotBlank() }?.let { summary ->
+                        _uiState.update { it.copy(btwSummaryNotice = summary) }
+                    }
+                    resp.promotedSession?.let { promoted ->
+                        replicaStore.updateSummary(promoted)
+                        _uiState.update {
+                            it.copy(
+                                replica = replicaStore.current(),
+                                snackbarMessage = "Promoted /btw tab to \"${promoted.title}\"",
+                            )
+                        }
+                        selectSession(promoted.id)
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
+                }
+        }
+    }
+
+    private fun handleCasFeedback(label: String, outcome: CasOutcome) {
+        when (outcome) {
+            CasOutcome.APPLIED -> Unit
+            CasOutcome.CONFLICT -> _uiState.update {
+                it.copy(snackbarMessage = "$label already answered on another device")
+            }
+            CasOutcome.GONE -> _uiState.update {
+                it.copy(snackbarMessage = "$label expired or was canceled")
+            }
+        }
+    }
+
+    private fun maybeSendForegroundMarkRead() {
+        val remote = client ?: return
+        val gen = connectionGen
+        val state = _uiState.value
+        val epoch = replicaStore.current().hubEpoch
+        if (epoch <= 0L) return
+        val cmd = replicaStore.computeMarkReadIfForeground(
+            isAppForeground = state.isAppForeground,
+            viewedSessionId = state.viewedSessionId,
+        ) ?: return
+
+        val key = epoch to cmd.sessionId
+        val prevMarked = lastMarkedReadByEpochSession[key] ?: 0L
+        if (cmd.upToSeq <= prevMarked) return
+        lastMarkedReadByEpochSession[key] = cmd.upToSeq
+
+        scope.launch {
+            runCatching { remote.markSessionRead(cmd.sessionId.value, cmd.upToSeq) }
+                .onSuccess { summary ->
+                    if (connectionGen == gen && client === remote) {
+                        replicaStore.updateSummary(summary)
+                    }
+                }
+                .onFailure {
+                    lastMarkedReadByEpochSession.remove(key, cmd.upToSeq)
+                }
+        }
+    }
+
+    private fun startSseStream(attempt: Int) {
+        val remote = client ?: return
+        if (!_uiState.value.isAppForeground) return
+        sseHandle?.close()
+        sseHandle = null
+        val cursor = replicaStore.current().sseCursor()
+
+        sseHandle = remote.openEventsStream(
+            sinceCursor = cursor,
+            listener = object : AgySseListener {
+                override fun onOpen() {
+                    reconnectJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.LIVE,
+                            connectionMessage = null,
+                        )
+                    }
+                }
+
+                override fun onEnvelope(envelope: HubEnvelope, eventId: String?) {
+                    val effect = replicaStore.applyEnvelope(
+                        env = envelope,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                    when (effect) {
+                        ReplicaEffect.ResyncBootstrap -> {
+                            scope.launch { resyncBootstrapAndHydrate(openSseAfter = false) }
+                        }
+                        is ReplicaEffect.SessionRemoved -> {
+                            if (_uiState.value.viewedSessionId == effect.sessionId) {
+                                val next = replicaStore.current().activeSessionsSorted().firstOrNull()?.id
+                                _uiState.update { it.copy(viewedSessionId = next) }
+                                if (next != null) {
+                                    scope.launch { hydrateSessionInternal(next) }
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+
+                override fun onClosed() {
+                    scheduleReconnect(attempt + 1, null)
+                }
+
+                override fun onFailure(error: Throwable, httpStatus: Int?) {
+                    if (httpStatus == 403) {
+                        handleTransportError(error)
+                    } else {
+                        scheduleReconnect(attempt + 1, error)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun scheduleReconnect(nextAttempt: Int, error: Throwable?) {
+        sseHandle?.close()
+        sseHandle = null
+        if (!_uiState.value.isAppForeground || client == null) return
+
+        val baseDelay = (500L * (1L shl nextAttempt.coerceAtMost(5))).coerceAtMost(15_000L)
+        val jitter = Random.nextLong(0L, 400L)
+        _uiState.update {
+            it.copy(
+                connectionStatus = ConnectionStatus.RECONNECTING,
+                connectionMessage = error?.message ?: "Reconnecting live stream...",
+            )
+        }
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(baseDelay + jitter)
+            if (_uiState.value.isAppForeground && client != null) {
+                startSseStream(nextAttempt)
+            }
+        }
+    }
+
+    private fun closeSseStream() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        sseHandle?.close()
+        sseHandle = null
+    }
+
+    private fun handleTransportError(err: Throwable) {
+        val (status, message) = when (err) {
+            is AgyHttpException.TailscaleIdentityRejected ->
+                ConnectionStatus.AUTH_ERROR to
+                    "Tailscale identity rejected (403). Confirm Tailscale VPN is logged into your owner tailnet and Funnel is off."
+            is AgyHttpException.TailscaleUnavailable ->
+                ConnectionStatus.RECONNECTING to
+                    "Host Tailscale daemon unavailable (503). Verify tailscaled and agy-remote on your PC."
+            else ->
+                ConnectionStatus.DISCONNECTED to
+                    (err.message ?: "Cannot reach host; check Tailscale VPN and `agy-remote status`")
+        }
+        _uiState.update {
+            it.copy(
+                connectionStatus = status,
+                connectionMessage = message,
+                snackbarMessage = message,
+            )
+        }
+    }
+
+    fun close() {
+        connectionGen++
+        connectJob?.cancel()
+        connectJob = null
+        backgroundDisconnectJob?.cancel()
+        backgroundDisconnectJob = null
+        hydrationJob?.cancel()
+        hydrationJob = null
+        draftPersistJob?.cancel()
+        draftPersistJob = null
+        closeSseStream()
+        client = null
+        lastMarkedReadByEpochSession.clear()
+        sharedPool.evictAll()
+    }
+
+    private fun scheduleDraftPersist() {
+        draftPersistJob?.cancel()
+        draftPersistJob = scope.launch {
+            delay(350L)
+            val s = _uiState.value
+            prefs.saveDrafts(s.promptDrafts, s.btwDrafts)
+        }
+    }
+}
+
+class AgyViewModel(application: Application) : AndroidViewModel(application) {
+    val coordinator = AgySessionCoordinator(
+        scope = viewModelScope,
+        prefs = DataStorePrefsRepository(application),
+    )
+    val uiState: StateFlow<AppUiState> = coordinator.uiState
+
+    override fun onCleared() {
+        coordinator.close()
+        super.onCleared()
+    }
+}

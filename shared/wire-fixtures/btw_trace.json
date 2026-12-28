@@ -1,0 +1,83 @@
+{
+  "delta": {
+    "hub_epoch": 9,
+    "payload": {
+      "done": true,
+      "message_id": "btw-a1",
+      "session_id": "sess-1",
+      "tab_id": "btw-1",
+      "text_delta": "Yes, bootstrap_remote passes include_web_chats=false.",
+      "thought_delta": "Checking sse.rs:97.",
+      "type": "btw_delta"
+    },
+    "seq": 30
+  },
+  "requests": [
+    {
+      "action": "new_tab",
+      "model_id": "antigravity/gemini-2.5-pro"
+    },
+    {
+      "action": "select_tab",
+      "tab_id": "btw-1"
+    },
+    {
+      "action": "prompt",
+      "attachments": [
+        {
+          "base64_data": "aGVsbG8=",
+          "filename": "note.txt",
+          "mime_type": "text/plain"
+        }
+      ],
+      "tab_id": "btw-1",
+      "text": "Verify remote filtering."
+    },
+    {
+      "action": "abort_tab",
+      "tab_id": "btw-1"
+    },
+    {
+      "action": "summarize_tab",
+      "tab_id": "btw-1"
+    },
+    {
+      "action": "promote_tab",
+      "tab_id": "btw-1"
+    },
+    {
+      "action": "clear_tab",
+      "tab_id": "btw-1"
+    },
+    {
+      "action": "close_tab",
+      "tab_id": "btw-1"
+    }
+  ],
+  "response": {
+    "active_tab": "btw-1",
+    "promoted_session": null,
+    "summary_text": "Remote bootstrap strips web_chats.",
+    "tabs": [
+      {
+        "conversation_id": "conv-btw-1",
+        "id": "btw-1",
+        "index": 1,
+        "messages": [
+          {
+            "created_at_ms": 1767000030000,
+            "id": "btw-u1",
+            "is_recovered": false,
+            "role": "user",
+            "text": "Does remote filter web_chats?",
+            "thought": null,
+            "tool_calls": []
+          }
+        ],
+        "model_name": "Gemini 2.5 Pro",
+        "queued_prompts": [],
+        "working": true
+      }
+    ]
+  }
+}

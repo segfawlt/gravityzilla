@@ -1,0 +1,196 @@
+[
+  {
+    "hub_epoch": 9,
+    "seq": 21,
+    "payload": {
+      "type": "turn_delta",
+      "session_id": "sess-1",
+      "message_id": "a-1",
+      "text_delta": " STALE_SHOULD_DROP",
+      "thought_delta": null
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 23,
+    "payload": {
+      "type": "turn_delta",
+      "session_id": "sess-1",
+      "message_id": "a-1",
+      "text_delta": "",
+      "thought_delta": " Next edit wire_fixtures.rs."
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 24,
+    "payload": {
+      "type": "message_appended",
+      "session_id": "sess-1",
+      "message": {
+        "id": "a-1",
+        "role": "assistant",
+        "text": "Checking router handlers now.",
+        "thought": "First inspect routes in remote_tcp.rs. Next edit wire_fixtures.rs.",
+        "created_at_ms": 1767000021000,
+        "tool_calls": [
+          {
+            "id": "tc-1",
+            "kind": "read",
+            "verb_done": "Read",
+            "verb_active": "Reading",
+            "badge_glyph": "R",
+            "badge_role": "read",
+            "target": "crates/agy-hub/src/routers/remote_tcp.rs",
+            "line_range": "1-45",
+            "added": 0,
+            "removed": 0,
+            "status": "done",
+            "error_preview": null,
+            "raw_output": "pub fn build_remote_tcp_router(...)",
+            "expanded": false
+          },
+          {
+            "id": "tc-2",
+            "kind": "edit",
+            "verb_done": "Edited",
+            "verb_active": "Editing",
+            "badge_glyph": "E",
+            "badge_role": "edit",
+            "target": "crates/agy-protocol/tests/wire_fixtures.rs",
+            "line_range": "1-80",
+            "added": 80,
+            "removed": 0,
+            "status": "done",
+            "error_preview": null,
+            "raw_output": "@@ -0,0 +1,80 @@\n+use agy_protocol...",
+            "expanded": true
+          }
+        ],
+        "is_recovered": false
+      }
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 25,
+    "payload": {
+      "type": "turn_delta",
+      "session_id": "sess-1",
+      "message_id": "a-1",
+      "text_delta": " All checks passed.",
+      "thought_delta": null
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 26,
+    "payload": {
+      "type": "toast",
+      "event": {
+        "kind": "resolve",
+        "toast_id": "toast-1",
+        "by_action": "allow_once"
+      }
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 27,
+    "payload": {
+      "type": "dialog_resolved",
+      "request_id": "dlg-1",
+      "choice": "allow_once"
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 28,
+    "payload": {
+      "type": "margin_updated",
+      "session_id": "sess-1",
+      "margin": {
+        "topic": "android remote client",
+        "ask": "build android client over tailscale",
+        "take_label": "hydrate safely",
+        "take_ok": true,
+        "outcome_label": "verified",
+        "diag_ok": false,
+        "watchdog_ok": true,
+        "used_counts": {
+          "agents": 1,
+          "files": 3,
+          "shell": 2
+        },
+        "sess_summary": "Streaming SSE and CAS endpoints verified.",
+        "topics": [
+          "tailscale",
+          "sse"
+        ],
+        "wants": "ship mobile session control",
+        "take": {
+          "stance": "aligned",
+          "label": "hydrate safely",
+          "why": "x-agy-snapshot-seq avoids duplicate deltas"
+        },
+        "steps": [
+          {
+            "text": "export golden wire fixtures",
+            "status": "done"
+          },
+          {
+            "text": "verify replica hydration buffer",
+            "status": "in_progress"
+          }
+        ],
+        "outcome": {
+          "kind": "needs_input",
+          "mark": "?",
+          "label": "verified",
+          "summary": "Awaiting approval on shell action",
+          "has_follow_up_pause": true
+        },
+        "used_details": {
+          "files": {
+            "count": 3,
+            "agent_count": 1,
+            "items": [
+              {
+                "name": "crates/agy-protocol/src/wire.rs",
+                "paste_path": "crates/agy-protocol/src/wire.rs:394"
+              }
+            ]
+          }
+        },
+        "diag_enabled": true,
+        "diag_errors": 1,
+        "diag_items": [
+          {
+            "file": "src/main.rs",
+            "summary": "unused import"
+          }
+        ],
+        "watchdog_enabled": true,
+        "watchdog_status": "healthy",
+        "watchdog_alert": null,
+        "elapsed_ms": 14200,
+        "last_step_at_ms": 1767000050000,
+        "playwright_enabled": false,
+        "used_new_items": {
+          "files": [
+            "wire.rs"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "hub_epoch": 9,
+    "seq": 29,
+    "payload": {
+      "type": "snapshot_required",
+      "hub_epoch": 9,
+      "latest_seq": 99
+    }
+  }
+]

@@ -1,0 +1,452 @@
+{
+  "hub_epoch": 9,
+  "snapshot_seq": 20,
+  "sessions": [
+    {
+      "id": "sess-1",
+      "rev": 7,
+      "title": "Refactor remote TCP router",
+      "repo_group": "gravityzilla",
+      "cwd": "/home/segfawlt/Projects/gravityzilla",
+      "parent_id": null,
+      "lifecycle": {
+        "kind": "active",
+        "slot_number": 1,
+        "parked": false
+      },
+      "phase": "working",
+      "triage": {
+        "rev": 4,
+        "cluster": "mobile",
+        "waiting_on": [
+          "sess-2"
+        ],
+        "alert": {
+          "kind": "unblocked_by",
+          "session_id": "sess-0"
+        },
+        "updated_by": {
+          "type": "remote_client"
+        },
+        "updated_at_ms": 1767000010000
+      },
+      "bucket": "running",
+      "organizer_triage": false,
+      "started_work_at_ms": 1767000012000,
+      "updated_at_ms": 1767000050000,
+      "message_count": 4,
+      "touched": true,
+      "last_completed_turn_seq": 18,
+      "last_read_seq": 15,
+      "unread_done": true,
+      "has_pending_prompt": false,
+      "model_id": "gemini-2.5-pro",
+      "model_name": "Gemini 2.5 Pro",
+      "desired_effort": "high",
+      "effective_effort": "high",
+      "mode": "auto",
+      "model_locked_by": null,
+      "queued_switch": {
+        "model_id": "carbon:tasks",
+        "desired_effort": "max",
+        "effective_effort": "xhigh",
+        "expected_seq": 20
+      },
+      "context_tokens": 48500,
+      "max_context_tokens": 1000000,
+      "git": {
+        "branch": "feat/android-client",
+        "added": 142,
+        "modified": 19,
+        "is_auto_worktree": true,
+        "worktree_path": "/home/segfawlt/Projects/gravityzilla/.worktrees/android"
+      },
+      "margin_preview": {
+        "goal": "ship mobile session control",
+        "stance": "aligned",
+        "take_label": "hydrate safely",
+        "take_ok": true,
+        "outcome_label": "verified",
+        "outcome_kind": "needs_input",
+        "steps_done": 1,
+        "steps_total": 2,
+        "diag_errors": 1,
+        "watchdog_ok": true
+      },
+      "last_message_preview": "Verifying SSE hydration sequence...",
+      "provider": "antigravity_acp",
+      "provider_slug": "antigravity",
+      "acp_session_id": "acp-9901",
+      "bg_tasks": [
+        {
+          "id": "bg-1",
+          "description": "cargo test --workspace",
+          "running": true,
+          "updated_at_ms": 1767000045000
+        }
+      ],
+      "queued_prompts": [
+        "Run clippy after tests finish"
+      ],
+      "post_compact_stale": false,
+      "gw_status": {
+        "phase": "delegating",
+        "subagents_running": 1,
+        "subagents_total": 2,
+        "steps_count": 6,
+        "subagents": [
+          {
+            "cid": "c_worker1",
+            "title": "Wire Auditor",
+            "running": true,
+            "done": false,
+            "steps_count": 3
+          }
+        ]
+      },
+      "busy_step": "Running cargo test"
+    },
+    {
+      "id": "sess-2",
+      "rev": 2,
+      "title": "Investigate Tailscale keep-alive",
+      "repo_group": "gravityzilla",
+      "cwd": "/home/segfawlt/Projects/gravityzilla",
+      "parent_id": null,
+      "lifecycle": {
+        "kind": "active",
+        "slot_number": 2,
+        "parked": true
+      },
+      "phase": "idle",
+      "triage": {
+        "rev": 1,
+        "cluster": null,
+        "waiting_on": [],
+        "alert": null,
+        "updated_by": {
+          "type": "manual_tui"
+        },
+        "updated_at_ms": 0
+      },
+      "bucket": "parked",
+      "organizer_triage": false,
+      "started_work_at_ms": null,
+      "updated_at_ms": 1767000005000,
+      "message_count": 2,
+      "touched": true,
+      "last_completed_turn_seq": 0,
+      "last_read_seq": 0,
+      "unread_done": false,
+      "has_pending_prompt": false,
+      "model_id": "carbon:tasks",
+      "model_name": "Gemini Carbon Tasks",
+      "desired_effort": "medium",
+      "effective_effort": "medium",
+      "mode": "default",
+      "model_locked_by": null,
+      "queued_switch": null,
+      "context_tokens": 0,
+      "max_context_tokens": 0,
+      "git": {
+        "branch": null,
+        "added": 0,
+        "modified": 0,
+        "is_auto_worktree": false,
+        "worktree_path": null
+      },
+      "margin_preview": {
+        "goal": null,
+        "stance": null,
+        "take_label": null,
+        "take_ok": true,
+        "outcome_label": null,
+        "outcome_kind": null,
+        "steps_done": 0,
+        "steps_total": 0,
+        "diag_errors": 0,
+        "watchdog_ok": true
+      },
+      "last_message_preview": null,
+      "provider": "gemini_web_tasks",
+      "acp_session_id": null,
+      "bg_tasks": [],
+      "queued_prompts": [],
+      "post_compact_stale": false,
+      "gw_status": null,
+      "busy_step": null
+    },
+    {
+      "id": "sess-3",
+      "rev": 3,
+      "title": "Old spike",
+      "repo_group": "scratch",
+      "cwd": "/tmp/scratch",
+      "parent_id": null,
+      "lifecycle": {
+        "kind": "archived",
+        "archived_at_ms": 1766999000000,
+        "parked_before_archive": true
+      },
+      "phase": "aborted",
+      "triage": {
+        "rev": 1,
+        "cluster": null,
+        "waiting_on": [],
+        "alert": null,
+        "updated_by": {
+          "type": "manual_tui"
+        },
+        "updated_at_ms": 0
+      },
+      "bucket": null,
+      "organizer_triage": false,
+      "started_work_at_ms": null,
+      "updated_at_ms": 1766999000000,
+      "message_count": 0,
+      "touched": false,
+      "last_completed_turn_seq": 0,
+      "last_read_seq": 0,
+      "unread_done": false,
+      "has_pending_prompt": false,
+      "model_id": "",
+      "model_name": "",
+      "desired_effort": "medium",
+      "effective_effort": "medium",
+      "mode": "default",
+      "model_locked_by": null,
+      "queued_switch": null,
+      "context_tokens": 0,
+      "max_context_tokens": 0,
+      "git": {
+        "branch": null,
+        "added": 0,
+        "modified": 0,
+        "is_auto_worktree": false,
+        "worktree_path": null
+      },
+      "margin_preview": {
+        "goal": null,
+        "stance": null,
+        "take_label": null,
+        "take_ok": true,
+        "outcome_label": null,
+        "outcome_kind": null,
+        "steps_done": 0,
+        "steps_total": 0,
+        "diag_errors": 0,
+        "watchdog_ok": true
+      },
+      "last_message_preview": null,
+      "provider": "antigravity_acp",
+      "acp_session_id": null,
+      "bg_tasks": [],
+      "queued_prompts": [],
+      "post_compact_stale": false,
+      "gw_status": null,
+      "busy_step": null
+    }
+  ],
+  "models": [
+    {
+      "id": "gemini-2.5-pro",
+      "name": "Gemini 2.5 Pro",
+      "family": "gemini-2.5",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "quota_group_key": "pro",
+      "leaving_soon": false,
+      "provider": "antigravity_acp",
+      "provider_source": "built-in",
+      "default_effort": "high"
+    },
+    {
+      "id": "carbon:tasks",
+      "name": "Gemini Carbon Tasks",
+      "family": "gemini-4",
+      "supported_efforts": [
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "quota_group_key": null,
+      "leaving_soon": false,
+      "provider": "gemini_web_tasks",
+      "provider_slug": "gemini-web",
+      "provider_source": "extension",
+      "default_effort": "high"
+    }
+  ],
+  "pinned_model_ids": [
+    "antigravity/gemini-2.5-pro"
+  ],
+  "quota": {
+    "groups": [
+      {
+        "key": "pro",
+        "name": "Gemini Pro",
+        "short_name": "Pro",
+        "buckets": [
+          {
+            "id": "5h",
+            "window": "5h",
+            "remaining_pct": 74,
+            "reset_at_ms": 1767018000000,
+            "disabled": false
+          }
+        ]
+      }
+    ],
+    "fetched_at_ms": 1767000040000
+  },
+  "active_toasts": [
+    {
+      "id": "toast-1",
+      "dedupe_key": "perm:dlg-1",
+      "session_id": "sess-1",
+      "severity": "action_required",
+      "title": "Permission required",
+      "body": "Run cargo test --workspace",
+      "progress_pct": null,
+      "repeat_count": 1,
+      "actions": [
+        {
+          "id": "allow_once",
+          "label": "Allow",
+          "hotkey_hint": "Alt+A",
+          "dialog_request_id": "dlg-1",
+          "undo_token": null
+        },
+        {
+          "id": "deny",
+          "label": "Deny",
+          "hotkey_hint": "Alt+D",
+          "dialog_request_id": "dlg-1",
+          "undo_token": null
+        }
+      ],
+      "created_at_ms": 1767000048000,
+      "updated_at_ms": 1767000048000,
+      "expires_at_ms": null,
+      "resolved": false
+    }
+  ],
+  "toast_inbox": [
+    {
+      "id": "toast-1",
+      "dedupe_key": "perm:dlg-1",
+      "session_id": "sess-1",
+      "severity": "action_required",
+      "title": "Permission required",
+      "body": "Run cargo test --workspace",
+      "progress_pct": null,
+      "repeat_count": 1,
+      "actions": [
+        {
+          "id": "allow_once",
+          "label": "Allow",
+          "hotkey_hint": "Alt+A",
+          "dialog_request_id": "dlg-1",
+          "undo_token": null
+        },
+        {
+          "id": "deny",
+          "label": "Deny",
+          "hotkey_hint": "Alt+D",
+          "dialog_request_id": "dlg-1",
+          "undo_token": null
+        }
+      ],
+      "created_at_ms": 1767000048000,
+      "updated_at_ms": 1767000048000,
+      "expires_at_ms": null,
+      "resolved": false
+    }
+  ],
+  "pending_dialogs": [
+    {
+      "request_id": "dlg-1",
+      "session_id": "sess-1",
+      "toast_id": "toast-1",
+      "title": "Allow shell command?",
+      "prompt": "cargo test --workspace --locked",
+      "options": [
+        "allow_once",
+        "allow_session",
+        "deny"
+      ],
+      "created_at_ms": 1767000048000
+    }
+  ],
+  "pending_elicitations": [
+    {
+      "request_id": "elic-1",
+      "session_id": "sess-1",
+      "toast_id": "toast-2",
+      "is_url": false,
+      "title": "Select deployment options",
+      "message": "Provide target parameters before continuing.",
+      "url": null,
+      "fields": [
+        {
+          "name": "host",
+          "label": "Tailscale Host",
+          "required": true,
+          "kind": {
+            "type": "text",
+            "max_len": 128,
+            "pattern": "^[a-z0-9.-]+$"
+          }
+        },
+        {
+          "name": "port",
+          "label": "HTTPS Port",
+          "required": true,
+          "kind": {
+            "type": "number"
+          }
+        },
+        {
+          "name": "verify_tls",
+          "label": "Verify Let's Encrypt TLS",
+          "required": false,
+          "kind": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "abis",
+          "label": "Target ABIs",
+          "required": true,
+          "kind": {
+            "type": "enum",
+            "options": [
+              "arm64-v8a",
+              "x86_64"
+            ],
+            "multi": true
+          }
+        }
+      ],
+      "created_at_ms": 1767000049000
+    }
+  ],
+  "web_chats": [],
+  "available_commands": [
+    "/btw",
+    "/compact",
+    "/stats"
+  ],
+  "saved_model_efforts": {
+    "antigravity/gemini-2.5-pro": "high"
+  },
+  "runtime_config": {
+    "auto_compact_enabled": true,
+    "auto_compact_threshold_pct": 30,
+    "gemini_web_enabled": true,
+    "hidden_providers": []
+  }
+}

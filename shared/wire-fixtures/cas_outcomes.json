@@ -1,0 +1,11 @@
+{
+  "applied": {
+    "outcome": "applied"
+  },
+  "conflict": {
+    "outcome": "conflict"
+  },
+  "gone": {
+    "outcome": "gone"
+  }
+}

@@ -1,0 +1,242 @@
+{
+  "hub_epoch": 9,
+  "snapshot_seq": 22,
+  "summary": {
+    "id": "sess-1",
+    "rev": 7,
+    "title": "Refactor remote TCP router",
+    "repo_group": "gravityzilla",
+    "cwd": "/home/segfawlt/Projects/gravityzilla",
+    "parent_id": null,
+    "lifecycle": {
+      "kind": "active",
+      "slot_number": 1,
+      "parked": false
+    },
+    "phase": "working",
+    "triage": {
+      "rev": 4,
+      "cluster": "mobile",
+      "waiting_on": [
+        "sess-2"
+      ],
+      "alert": {
+        "kind": "unblocked_by",
+        "session_id": "sess-0"
+      },
+      "updated_by": {
+        "type": "remote_client"
+      },
+      "updated_at_ms": 1767000010000
+    },
+    "bucket": "running",
+    "organizer_triage": false,
+    "started_work_at_ms": 1767000012000,
+    "updated_at_ms": 1767000050000,
+    "message_count": 4,
+    "touched": true,
+    "last_completed_turn_seq": 18,
+    "last_read_seq": 15,
+    "unread_done": true,
+    "has_pending_prompt": false,
+    "model_id": "gemini-2.5-pro",
+    "model_name": "Gemini 2.5 Pro",
+    "desired_effort": "high",
+    "effective_effort": "high",
+    "mode": "auto",
+    "model_locked_by": null,
+    "queued_switch": {
+      "model_id": "carbon:tasks",
+      "desired_effort": "max",
+      "effective_effort": "xhigh",
+      "expected_seq": 20
+    },
+    "context_tokens": 48500,
+    "max_context_tokens": 1000000,
+    "git": {
+      "branch": "feat/android-client",
+      "added": 142,
+      "modified": 19,
+      "is_auto_worktree": true,
+      "worktree_path": "/home/segfawlt/Projects/gravityzilla/.worktrees/android"
+    },
+    "margin_preview": {
+      "goal": "ship mobile session control",
+      "stance": "aligned",
+      "take_label": "hydrate safely",
+      "take_ok": true,
+      "outcome_label": "verified",
+      "outcome_kind": "needs_input",
+      "steps_done": 1,
+      "steps_total": 2,
+      "diag_errors": 1,
+      "watchdog_ok": true
+    },
+    "last_message_preview": "Verifying SSE hydration sequence...",
+    "provider": "antigravity_acp",
+    "provider_slug": "antigravity",
+    "acp_session_id": "acp-9901",
+    "bg_tasks": [
+      {
+        "id": "bg-1",
+        "description": "cargo test --workspace",
+        "running": true,
+        "updated_at_ms": 1767000045000
+      }
+    ],
+    "queued_prompts": [
+      "Run clippy after tests finish"
+    ],
+    "post_compact_stale": false,
+    "gw_status": {
+      "phase": "delegating",
+      "subagents_running": 1,
+      "subagents_total": 2,
+      "steps_count": 6,
+      "subagents": [
+        {
+          "cid": "c_worker1",
+          "title": "Wire Auditor",
+          "running": true,
+          "done": false,
+          "steps_count": 3
+        }
+      ]
+    },
+    "busy_step": "Running cargo test"
+  },
+  "messages": [
+    {
+      "id": "u-1",
+      "role": "user",
+      "text": "Inspect remote_tcp.rs and run tests.",
+      "thought": null,
+      "created_at_ms": 1767000020000,
+      "tool_calls": [],
+      "is_recovered": false
+    },
+    {
+      "id": "a-1",
+      "role": "assistant",
+      "text": "Checking router handlers now.",
+      "thought": "First inspect routes in remote_tcp.rs.",
+      "created_at_ms": 1767000021000,
+      "tool_calls": [
+        {
+          "id": "tc-1",
+          "kind": "read",
+          "verb_done": "Read",
+          "verb_active": "Reading",
+          "badge_glyph": "R",
+          "badge_role": "read",
+          "target": "crates/agy-hub/src/routers/remote_tcp.rs",
+          "line_range": "1-45",
+          "added": 0,
+          "removed": 0,
+          "status": "done",
+          "error_preview": null,
+          "raw_output": "pub fn build_remote_tcp_router(...)",
+          "expanded": false
+        }
+      ],
+      "is_recovered": false
+    }
+  ],
+  "btw_tabs": [
+    {
+      "id": "btw-1",
+      "index": 1,
+      "model_name": "Gemini 2.5 Pro",
+      "messages": [
+        {
+          "id": "btw-u1",
+          "role": "user",
+          "text": "Does remote filter web_chats?",
+          "thought": null,
+          "created_at_ms": 1767000030000,
+          "tool_calls": [],
+          "is_recovered": false
+        }
+      ],
+      "working": true,
+      "queued_prompts": [],
+      "conversation_id": "conv-btw-1"
+    }
+  ],
+  "active_btw_tab": "btw-1",
+  "full_margin": {
+    "topic": "android remote client",
+    "ask": "build android client over tailscale",
+    "take_label": "hydrate safely",
+    "take_ok": true,
+    "outcome_label": "verified",
+    "diag_ok": false,
+    "watchdog_ok": true,
+    "used_counts": {
+      "agents": 1,
+      "files": 3,
+      "shell": 2
+    },
+    "sess_summary": "Streaming SSE and CAS endpoints verified.",
+    "topics": [
+      "tailscale",
+      "sse"
+    ],
+    "wants": "ship mobile session control",
+    "take": {
+      "stance": "aligned",
+      "label": "hydrate safely",
+      "why": "x-agy-snapshot-seq avoids duplicate deltas"
+    },
+    "steps": [
+      {
+        "text": "export golden wire fixtures",
+        "status": "done"
+      },
+      {
+        "text": "verify replica hydration buffer",
+        "status": "in_progress"
+      }
+    ],
+    "outcome": {
+      "kind": "needs_input",
+      "mark": "?",
+      "label": "verified",
+      "summary": "Awaiting approval on shell action",
+      "has_follow_up_pause": true
+    },
+    "used_details": {
+      "files": {
+        "count": 3,
+        "agent_count": 1,
+        "items": [
+          {
+            "name": "crates/agy-protocol/src/wire.rs",
+            "paste_path": "crates/agy-protocol/src/wire.rs:394"
+          }
+        ]
+      }
+    },
+    "diag_enabled": true,
+    "diag_errors": 1,
+    "diag_items": [
+      {
+        "file": "src/main.rs",
+        "summary": "unused import"
+      }
+    ],
+    "watchdog_enabled": true,
+    "watchdog_status": "healthy",
+    "watchdog_alert": null,
+    "elapsed_ms": 14200,
+    "last_step_at_ms": 1767000050000,
+    "playwright_enabled": false,
+    "used_new_items": {
+      "files": [
+        "wire.rs"
+      ]
+    }
+  },
+  "has_older": true,
+  "total_messages": 6
+}

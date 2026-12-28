@@ -1,0 +1,770 @@
+package io.github.segfawlt.gravityzilla.replica
+
+import io.github.segfawlt.gravityzilla.wire.BootstrapResponse
+import io.github.segfawlt.gravityzilla.wire.BtwTab
+import io.github.segfawlt.gravityzilla.wire.ChatMessage
+import io.github.segfawlt.gravityzilla.wire.DialogRequest
+import io.github.segfawlt.gravityzilla.wire.EffortLevel
+import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
+import io.github.segfawlt.gravityzilla.wire.HubEnvelope
+import io.github.segfawlt.gravityzilla.wire.HubPayload
+import io.github.segfawlt.gravityzilla.wire.MarginSummary
+import io.github.segfawlt.gravityzilla.wire.MessageRole
+import io.github.segfawlt.gravityzilla.wire.ModelEntry
+import io.github.segfawlt.gravityzilla.wire.PublicRuntimeConfig
+import io.github.segfawlt.gravityzilla.wire.QuotaSnapshot
+import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
+import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
+import io.github.segfawlt.gravityzilla.wire.SessionId
+import io.github.segfawlt.gravityzilla.wire.SessionPhase
+import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
+import io.github.segfawlt.gravityzilla.wire.ToastEvent
+import io.github.segfawlt.gravityzilla.wire.ToastRecord
+import io.github.segfawlt.gravityzilla.wire.TriageBucket
+import io.github.segfawlt.gravityzilla.wire.deriveTriageBucketWithOutcome
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+sealed interface ReplicaEffect {
+    data object None : ReplicaEffect
+    data object ResyncBootstrap : ReplicaEffect
+    data class SessionRemoved(val sessionId: SessionId) : ReplicaEffect
+    data object ToastUpdated : ReplicaEffect
+    data object DialogChanged : ReplicaEffect
+    data object ElicitationChanged : ReplicaEffect
+}
+
+data class MarkReadCommand(
+    val sessionId: SessionId,
+    val upToSeq: Long,
+)
+
+object OutboxValidator {
+    const val MAX_ATTACHMENTS: Int = 4
+    const val MAX_BASE64_UTF8_BYTES: Int = 14_000_000
+
+    fun validatePrompt(req: SendPromptRequest): Result<SendPromptRequest> {
+        if (req.clientMsgId.isBlank()) {
+            return Result.failure(IllegalArgumentException("client_msg_id must not be blank"))
+        }
+        if (req.text.trim().isEmpty() && req.attachments.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Prompt text or attachment is required"))
+        }
+        if (req.attachments.size > MAX_ATTACHMENTS) {
+            return Result.failure(
+                IllegalArgumentException("Too many attachments (max $MAX_ATTACHMENTS)"),
+            )
+        }
+        val totalBytes = req.attachments.sumOf { it.base64Data.encodeToByteArray().size.toLong() }
+        if (totalBytes > MAX_BASE64_UTF8_BYTES) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Attachments exceed ${MAX_BASE64_UTF8_BYTES} UTF-8 base64 byte limit",
+                ),
+            )
+        }
+        return Result.success(req)
+    }
+}
+
+fun parseSnapshotCursorHeader(header: String?): Pair<Long, Long>? {
+    val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val idx = raw.indexOf(':')
+    if (idx <= 0 || idx >= raw.length - 1) return null
+    val epoch = raw.substring(0, idx).toLongOrNull() ?: return null
+    val seq = raw.substring(idx + 1).toLongOrNull() ?: return null
+    return if (epoch >= 0L && seq >= 0L) epoch to seq else null
+}
+
+data class ReplicaSnapshot(
+    val hubEpoch: Long = 0L,
+    val lastSeq: Long = 0L,
+    val sessions: Map<SessionId, SessionSummaryLite> = emptyMap(),
+    val activeDetail: SessionDetailEnvelope? = null,
+    val liveThinkingMsgId: String? = null,
+    val models: List<ModelEntry> = emptyList(),
+    val pinnedModelIds: List<String> = emptyList(),
+    val quota: QuotaSnapshot = QuotaSnapshot(),
+    val activeToasts: List<ToastRecord> = emptyList(),
+    val toastInbox: List<ToastRecord> = emptyList(),
+    val pendingDialogs: List<DialogRequest> = emptyList(),
+    val pendingElicitations: List<ElicitationRequest> = emptyList(),
+    val availableCommands: List<String> = emptyList(),
+    val savedModelEfforts: Map<String, EffortLevel> = emptyMap(),
+    val runtimeConfig: PublicRuntimeConfig = PublicRuntimeConfig(),
+) {
+    fun sseCursor(): String? = if (hubEpoch > 0L) "$hubEpoch:$lastSeq" else null
+
+    fun activeSessionsSorted(): List<SessionSummaryLite> =
+        sessions.values
+            .filter { it.lifecycle.isActive }
+            .sortedWith(
+                compareBy<SessionSummaryLite> { it.lifecycle.slotNumberOrNull ?: Int.MAX_VALUE }
+                    .thenBy { it.id.value },
+            )
+
+    fun archivedSessionsSorted(): List<SessionSummaryLite> =
+        sessions.values
+            .filter { it.lifecycle.isArchived }
+            .sortedByDescending { it.updatedAtMs }
+
+    fun sessionsByTriageBucket(): Map<TriageBucket, List<SessionSummaryLite>> =
+        activeSessionsSorted()
+            .mapNotNull { s ->
+                val bucket = s.bucket ?: deriveTriageBucketWithOutcome(
+                    lifecycle = s.lifecycle,
+                    phase = s.phase,
+                    hasPendingPrompt = s.hasPendingPrompt,
+                    unreadDone = s.unreadDone,
+                    hasBgTasks = s.bgTasks.any { it.running },
+                    alert = s.triage.alert,
+                    outcomeKind = s.marginPreview.outcomeKind,
+                )
+                bucket?.let { it to s }
+            }
+            .groupBy({ it.first }, { it.second })
+
+    fun needsDecisionCountExcluding(viewedSessionId: SessionId?): Int =
+        sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION]
+            .orEmpty()
+            .count { it.id != viewedSessionId }
+}
+
+class ReplicaStore(
+    initial: ReplicaSnapshot = ReplicaSnapshot(),
+    private val coalescer: FrameCoalescer? = null,
+) {
+    private val lock = Any()
+    private val _snapshot = MutableStateFlow(initial)
+    val snapshot: StateFlow<ReplicaSnapshot> = _snapshot.asStateFlow()
+
+    private var hydratingSession: Pair<SessionId, MutableList<HubEnvelope>>? = null
+
+    fun current(): ReplicaSnapshot = _snapshot.value
+
+    fun applyBootstrap(boot: BootstrapResponse) {
+        synchronized(lock) {
+            val sessionMap = boot.sessions.associateBy { it.id }
+            hydratingSession = null
+
+            val prevDetail = _snapshot.value.activeDetail
+            var nextDetail: SessionDetailEnvelope? = null
+            var nextThinking = _snapshot.value.liveThinkingMsgId
+            if (prevDetail != null && prevDetail.hubEpoch == boot.hubEpoch) {
+                val freshSummary = sessionMap[prevDetail.summary.id]
+                if (freshSummary != null) {
+                    if (freshSummary.phase != SessionPhase.WORKING) {
+                        nextThinking = null
+                    }
+                    nextDetail = prevDetail.copy(summary = freshSummary)
+                } else {
+                    nextThinking = null
+                }
+            } else {
+                nextThinking = null
+            }
+
+            _snapshot.value = ReplicaSnapshot(
+                hubEpoch = boot.hubEpoch,
+                lastSeq = boot.snapshotSeq,
+                sessions = sessionMap,
+                activeDetail = nextDetail,
+                liveThinkingMsgId = nextThinking,
+                models = boot.models,
+                pinnedModelIds = boot.pinnedModelIds,
+                quota = boot.quota,
+                activeToasts = boot.activeToasts,
+                toastInbox = boot.toastInbox,
+                pendingDialogs = boot.pendingDialogs,
+                pendingElicitations = boot.pendingElicitations,
+                availableCommands = boot.availableCommands,
+                savedModelEfforts = boot.savedModelEfforts,
+                runtimeConfig = boot.runtimeConfig,
+            )
+            coalescer?.recordStructureDirty(_snapshot.value)
+        }
+    }
+
+    fun beginHydration(sessionId: SessionId) {
+        synchronized(lock) {
+            hydratingSession = sessionId to mutableListOf()
+        }
+    }
+
+    fun cancelHydrationIf(sessionId: SessionId) {
+        synchronized(lock) {
+            if (hydratingSession?.first == sessionId) {
+                hydratingSession = null
+            }
+        }
+    }
+
+    fun isHydrating(sessionId: SessionId): Boolean =
+        synchronized(lock) { hydratingSession?.first == sessionId }
+
+    fun finishHydration(
+        envelope: SessionDetailEnvelope,
+        headerCursor: String? = null,
+        nowMs: Long = 0L,
+    ): Boolean {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            if (cur.hubEpoch != 0L && envelope.hubEpoch != cur.hubEpoch) {
+                return false
+            }
+            val pending = hydratingSession ?: return false
+            if (pending.first != envelope.summary.id) {
+                return false
+            }
+            hydratingSession = null
+
+            val effectiveSeq = parseSnapshotCursorHeader(headerCursor)
+                ?.takeIf { it.first == envelope.hubEpoch }
+                ?.second
+                ?.let { maxOf(it, envelope.snapshotSeq) }
+                ?: envelope.snapshotSeq
+
+            val nextEpoch = if (cur.hubEpoch == 0L) envelope.hubEpoch else cur.hubEpoch
+            val nextThinking = if (envelope.summary.phase != SessionPhase.WORKING) {
+                null
+            } else {
+                cur.liveThinkingMsgId
+            }
+
+            _snapshot.value = cur.copy(
+                hubEpoch = nextEpoch,
+                lastSeq = maxOf(cur.lastSeq, effectiveSeq),
+                sessions = cur.sessions + (envelope.summary.id to envelope.summary),
+                activeDetail = envelope.copy(snapshotSeq = effectiveSeq),
+                liveThinkingMsgId = nextThinking,
+            )
+
+            val newer = pending.second
+                .filter { it.hubEpoch == envelope.hubEpoch && it.seq > effectiveSeq }
+                .sortedBy { it.seq }
+
+            for (bufferedEnv in newer) {
+                applyDetailOrGlobalLocked(bufferedEnv.hubEpoch, bufferedEnv.seq, bufferedEnv.payload, nowMs)
+            }
+
+            _snapshot.value.activeDetail?.let { latestDetail ->
+                _snapshot.value = _snapshot.value.copy(
+                    sessions = _snapshot.value.sessions + (latestDetail.summary.id to latestDetail.summary),
+                )
+            }
+            coalescer?.recordDirty(_snapshot.value, sessionId = envelope.summary.id, structureDirty = true)
+            return true
+        }
+    }
+
+    fun applyEnvelope(env: HubEnvelope, nowMs: Long = 0L): ReplicaEffect {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val isSnapshotRequired = env.payload is HubPayload.SnapshotRequired
+            if (cur.hubEpoch != 0L && env.hubEpoch != cur.hubEpoch) {
+                return ReplicaEffect.ResyncBootstrap
+            }
+            if (cur.hubEpoch != 0L &&
+                env.hubEpoch == cur.hubEpoch &&
+                env.seq <= cur.lastSeq &&
+                !isSnapshotRequired
+            ) {
+                return ReplicaEffect.None
+            }
+
+            val nextSeq = if (!isSnapshotRequired && env.seq > cur.lastSeq) env.seq else cur.lastSeq
+            _snapshot.value = cur.copy(hubEpoch = env.hubEpoch, lastSeq = nextSeq)
+
+            val targetSid = payloadSessionId(env.payload)
+            val hydrating = hydratingSession
+            if (targetSid != null && hydrating != null && hydrating.first.value == targetSid) {
+                when (val p = env.payload) {
+                    is HubPayload.SessionUpsert -> {
+                        _snapshot.value = _snapshot.value.copy(
+                            sessions = _snapshot.value.sessions + (p.session.id to p.session),
+                        )
+                        hydrating.second.add(env)
+                        coalescer?.recordDirty(_snapshot.value, sessionId = p.session.id)
+                        return ReplicaEffect.None
+                    }
+                    is HubPayload.MarginUpdated -> {
+                        val existing = _snapshot.value.sessions[p.sessionId]
+                        if (existing != null) {
+                            _snapshot.value = _snapshot.value.copy(
+                                sessions = _snapshot.value.sessions +
+                                    (p.sessionId to existing.copy(marginPreview = p.margin.toPreview())),
+                            )
+                        }
+                        hydrating.second.add(env)
+                        coalescer?.recordDirty(_snapshot.value, sessionId = p.sessionId)
+                        return ReplicaEffect.None
+                    }
+                    is HubPayload.MessageAppended,
+                    is HubPayload.TurnDelta,
+                    is HubPayload.BtwUpdated,
+                    is HubPayload.BtwDelta -> {
+                        hydrating.second.add(env)
+                        return ReplicaEffect.None
+                    }
+                    is HubPayload.SessionRemoved -> {
+                        hydratingSession = null
+                    }
+                    else -> Unit
+                }
+            }
+
+            return applyDetailOrGlobalLocked(env.hubEpoch, env.seq, env.payload, nowMs)
+        }
+    }
+
+    fun prependOlderPage(page: SessionDetailEnvelope): Int {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            if (cur.hubEpoch != 0L && page.hubEpoch != cur.hubEpoch) return 0
+            val det = cur.activeDetail ?: return 0
+            if (det.hubEpoch != page.hubEpoch || det.summary.id != page.summary.id) return 0
+
+            val seen = det.messages.mapTo(HashSet()) { it.id }
+            val prepended = page.messages.filter { seen.add(it.id) }
+            if (prepended.isEmpty() && det.hasOlder == page.hasOlder) return 0
+
+            val nextDetail = det.copy(
+                messages = prepended + det.messages,
+                hasOlder = page.hasOlder,
+                totalMessages = maxOf(det.totalMessages, page.totalMessages),
+            )
+            _snapshot.value = cur.copy(activeDetail = nextDetail)
+            coalescer?.recordDirty(_snapshot.value, sessionId = det.summary.id, structureDirty = true)
+            return prepended.size
+        }
+    }
+
+    fun updateSummary(summary: SessionSummaryLite) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val nextDetail = cur.activeDetail?.let { det ->
+                if (det.summary.id == summary.id) det.copy(summary = summary) else det
+            }
+            val nextThinking = if (cur.activeDetail?.summary?.id == summary.id &&
+                summary.phase != SessionPhase.WORKING
+            ) {
+                null
+            } else {
+                cur.liveThinkingMsgId
+            }
+            _snapshot.value = cur.copy(
+                sessions = cur.sessions + (summary.id to summary),
+                activeDetail = nextDetail,
+                liveThinkingMsgId = nextThinking,
+            )
+            coalescer?.recordDirty(_snapshot.value, sessionId = summary.id)
+        }
+    }
+
+    fun updateMargin(sessionId: SessionId, margin: MarginSummary) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val preview = margin.toPreview()
+            val updatedSessions = cur.sessions[sessionId]?.let { s ->
+                cur.sessions + (sessionId to s.copy(marginPreview = preview))
+            } ?: cur.sessions
+            val nextDetail = cur.activeDetail?.let { det ->
+                if (det.summary.id == sessionId) {
+                    det.copy(
+                        summary = det.summary.copy(marginPreview = preview),
+                        fullMargin = margin,
+                    )
+                } else {
+                    det
+                }
+            }
+            _snapshot.value = cur.copy(sessions = updatedSessions, activeDetail = nextDetail)
+            coalescer?.recordDirty(_snapshot.value, sessionId = sessionId)
+        }
+    }
+
+    fun updatePinnedModels(pinnedIds: List<String>) {
+        synchronized(lock) {
+            _snapshot.value = _snapshot.value.copy(pinnedModelIds = pinnedIds)
+            coalescer?.recordStructureDirty(_snapshot.value)
+        }
+    }
+
+    fun updateBtwTabs(sessionId: SessionId, tabs: List<BtwTab>, activeTab: String?) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val det = cur.activeDetail ?: return
+            if (det.summary.id != sessionId) return
+            _snapshot.value = cur.copy(
+                activeDetail = det.copy(btwTabs = tabs, activeBtwTab = activeTab),
+            )
+            coalescer?.recordDirty(_snapshot.value, sessionId = sessionId, structureDirty = true)
+        }
+    }
+
+    fun computeMarkReadIfForeground(
+        isAppForeground: Boolean,
+        viewedSessionId: SessionId?,
+        minSeqFloor: Long = 0L,
+    ): MarkReadCommand? {
+        if (!isAppForeground || viewedSessionId == null) return null
+        synchronized(lock) {
+            if (hydratingSession?.first == viewedSessionId) return null
+            val cur = _snapshot.value
+            val det = cur.activeDetail ?: return null
+            if (det.summary.id != viewedSessionId || (cur.hubEpoch != 0L && det.hubEpoch != cur.hubEpoch)) {
+                return null
+            }
+            val summary = cur.sessions[viewedSessionId] ?: det.summary
+            if (summary.lifecycle.isArchived) return null
+            val hasUnread = summary.unreadDone || summary.lastCompletedTurnSeq > summary.lastReadSeq
+            if (!hasUnread) return null
+            val upToSeq = maxOf(summary.lastCompletedTurnSeq, det.snapshotSeq, minSeqFloor)
+            return MarkReadCommand(sessionId = viewedSessionId, upToSeq = upToSeq)
+        }
+    }
+
+    private fun applyDetailOrGlobalLocked(
+        hubEpoch: Long,
+        seq: Long,
+        payload: HubPayload,
+        nowMs: Long,
+    ): ReplicaEffect {
+        val cur = _snapshot.value
+        return when (payload) {
+            is HubPayload.SnapshotRequired -> ReplicaEffect.ResyncBootstrap
+
+            is HubPayload.SessionUpsert -> {
+                val sid = payload.session.id
+                val det = cur.activeDetail
+                val updateDet = det != null && det.summary.id == sid && !isStaleForDetail(det, hubEpoch, seq)
+                val nextThinking = if (updateDet && payload.session.phase != SessionPhase.WORKING) {
+                    null
+                } else {
+                    cur.liveThinkingMsgId
+                }
+                _snapshot.value = cur.copy(
+                    sessions = cur.sessions + (sid to payload.session),
+                    activeDetail = if (updateDet) det!!.copy(summary = payload.session) else det,
+                    liveThinkingMsgId = nextThinking,
+                )
+                coalescer?.recordDirty(_snapshot.value, sessionId = sid)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.SessionRemoved -> {
+                val sid = SessionId(payload.sessionId)
+                if (hydratingSession?.first == sid) {
+                    hydratingSession = null
+                }
+                val clearDetail = cur.activeDetail?.summary?.id == sid
+                _snapshot.value = cur.copy(
+                    sessions = cur.sessions - sid,
+                    activeDetail = if (clearDetail) null else cur.activeDetail,
+                    liveThinkingMsgId = if (clearDetail) null else cur.liveThinkingMsgId,
+                )
+                coalescer?.recordDirty(_snapshot.value, sessionId = sid, structureDirty = true)
+                ReplicaEffect.SessionRemoved(sid)
+            }
+
+            is HubPayload.MarginUpdated -> {
+                val sid = payload.sessionId
+                val preview = payload.margin.toPreview()
+                val updatedSessions = cur.sessions[sid]?.let { s ->
+                    cur.sessions + (sid to s.copy(marginPreview = preview))
+                } ?: cur.sessions
+                val det = cur.activeDetail
+                val nextDetail = if (det != null && det.summary.id == sid && !isStaleForDetail(det, hubEpoch, seq)) {
+                    det.copy(
+                        summary = det.summary.copy(marginPreview = preview),
+                        fullMargin = payload.margin,
+                    )
+                } else {
+                    det
+                }
+                _snapshot.value = cur.copy(sessions = updatedSessions, activeDetail = nextDetail)
+                coalescer?.recordDirty(_snapshot.value, sessionId = sid)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.MessageAppended -> {
+                val det = cur.activeDetail
+                if (det != null && det.summary.id.value == payload.sessionId && !isStaleForDetail(det, hubEpoch, seq)) {
+                    val idx = det.messages.indexOfFirst { it.id == payload.message.id }
+                    val nextMessages = if (idx >= 0) {
+                        val existing = det.messages[idx]
+                        val nextText = if (payload.message.text.length >= existing.text.length) {
+                            payload.message.text
+                        } else {
+                            existing.text
+                        }
+                        val nextThought = when {
+                            payload.message.thought == null -> existing.thought
+                            existing.thought == null ||
+                                payload.message.thought!!.length >= existing.thought!!.length ->
+                                payload.message.thought
+                            else -> existing.thought
+                        }
+                        val merged = existing.copy(
+                            text = nextText,
+                            thought = nextThought,
+                            toolCalls = payload.message.toolCalls,
+                            isRecovered = payload.message.isRecovered,
+                        )
+                        det.messages.toMutableList().apply { set(idx, merged) }
+                    } else {
+                        det.messages + payload.message
+                    }
+                    _snapshot.value = cur.copy(activeDetail = det.copy(messages = nextMessages))
+                    coalescer?.recordDirty(
+                        _snapshot.value,
+                        sessionId = det.summary.id,
+                        messageId = payload.message.id,
+                    )
+                }
+                ReplicaEffect.None
+            }
+
+            is HubPayload.TurnDelta -> {
+                val det = cur.activeDetail
+                if (det != null && det.summary.id.value == payload.sessionId && !isStaleForDetail(det, hubEpoch, seq)) {
+                    val nextThinking = when {
+                        !payload.thoughtDelta.isNullOrEmpty() && payload.textDelta.isEmpty() ->
+                            payload.messageId
+                        payload.textDelta.isNotEmpty() && cur.liveThinkingMsgId == payload.messageId ->
+                            null
+                        else -> cur.liveThinkingMsgId
+                    }
+                    val idx = det.messages.indexOfFirst { it.id == payload.messageId }
+                    val nextMessages = if (idx >= 0) {
+                        val existing = det.messages[idx]
+                        val nextThought = if (payload.thoughtDelta != null) {
+                            (existing.thought ?: "") + payload.thoughtDelta!!
+                        } else {
+                            existing.thought
+                        }
+                        val updated = existing.copy(
+                            text = existing.text + payload.textDelta,
+                            thought = nextThought,
+                        )
+                        det.messages.toMutableList().apply { set(idx, updated) }
+                    } else {
+                        det.messages + ChatMessage(
+                            id = payload.messageId,
+                            role = MessageRole.ASSISTANT,
+                            text = payload.textDelta,
+                            thought = payload.thoughtDelta,
+                            createdAtMs = nowMs,
+                        )
+                    }
+                    _snapshot.value = cur.copy(
+                        activeDetail = det.copy(messages = nextMessages),
+                        liveThinkingMsgId = nextThinking,
+                    )
+                    coalescer?.recordDirty(
+                        _snapshot.value,
+                        sessionId = det.summary.id,
+                        messageId = payload.messageId,
+                    )
+                }
+                ReplicaEffect.None
+            }
+
+            is HubPayload.BtwUpdated -> {
+                val det = cur.activeDetail
+                if (det != null && det.summary.id.value == payload.sessionId && !isStaleForDetail(det, hubEpoch, seq)) {
+                    _snapshot.value = cur.copy(
+                        activeDetail = det.copy(
+                            btwTabs = payload.tabs,
+                            activeBtwTab = payload.activeTab,
+                        ),
+                    )
+                    coalescer?.recordDirty(_snapshot.value, sessionId = det.summary.id)
+                }
+                ReplicaEffect.None
+            }
+
+            is HubPayload.BtwDelta -> {
+                val det = cur.activeDetail
+                if (det != null && det.summary.id.value == payload.sessionId && !isStaleForDetail(det, hubEpoch, seq)) {
+                    val tabIdx = det.btwTabs.indexOfFirst { it.id == payload.tabId }
+                    if (tabIdx >= 0) {
+                        val tab = det.btwTabs[tabIdx]
+                        val hasUpdate = payload.textDelta.isNotEmpty() ||
+                            !payload.thoughtDelta.isNullOrEmpty() ||
+                            payload.toolCall != null
+                        val msgIdx = tab.messages.indexOfFirst { it.id == payload.messageId }
+                        val nextMsgs = when {
+                            msgIdx >= 0 -> {
+                                val ex = tab.messages[msgIdx]
+                                val nextThought = if (payload.thoughtDelta != null) {
+                                    (ex.thought ?: "") + payload.thoughtDelta!!
+                                } else {
+                                    ex.thought
+                                }
+                                val nextTools = payload.toolCall?.let { tc ->
+                                    val tcIdx = ex.toolCalls.indexOfFirst { it.id == tc.id }
+                                    if (tcIdx >= 0) {
+                                        ex.toolCalls.toMutableList().apply { set(tcIdx, tc) }
+                                    } else {
+                                        ex.toolCalls + tc
+                                    }
+                                } ?: ex.toolCalls
+                                tab.messages.toMutableList().apply {
+                                    set(
+                                        msgIdx,
+                                        ex.copy(
+                                            text = ex.text + payload.textDelta,
+                                            thought = nextThought,
+                                            toolCalls = nextTools,
+                                        ),
+                                    )
+                                }
+                            }
+                            hasUpdate -> tab.messages + ChatMessage(
+                                id = payload.messageId,
+                                role = MessageRole.ASSISTANT,
+                                text = payload.textDelta,
+                                thought = payload.thoughtDelta,
+                                createdAtMs = nowMs,
+                                toolCalls = listOfNotNull(payload.toolCall),
+                            )
+                            else -> tab.messages
+                        }
+                        val updatedTab = tab.copy(
+                            messages = nextMsgs,
+                            working = if (payload.done) false else tab.working,
+                        )
+                        val nextTabs = det.btwTabs.toMutableList().apply { set(tabIdx, updatedTab) }
+                        _snapshot.value = cur.copy(activeDetail = det.copy(btwTabs = nextTabs))
+                        coalescer?.recordDirty(
+                            _snapshot.value,
+                            sessionId = det.summary.id,
+                            messageId = payload.messageId,
+                        )
+                    }
+                }
+                ReplicaEffect.None
+            }
+
+            is HubPayload.Toast -> {
+                when (val ev = payload.event) {
+                    is ToastEvent.Upsert -> {
+                        val rec = ev.record
+                        val nextActive = if (rec.resolved) {
+                            cur.activeToasts.filterNot { it.id == rec.id }
+                        } else {
+                            val pos = cur.activeToasts.indexOfFirst {
+                                it.id == rec.id || (rec.dedupeKey != null && it.dedupeKey == rec.dedupeKey)
+                            }
+                            if (pos >= 0) {
+                                cur.activeToasts.toMutableList().apply { set(pos, rec) }
+                            } else {
+                                cur.activeToasts + rec
+                            }
+                        }
+                        val inboxPos = cur.toastInbox.indexOfFirst { it.id == rec.id }
+                        val nextInbox = if (inboxPos >= 0) {
+                            cur.toastInbox.toMutableList().apply { set(inboxPos, rec) }
+                        } else {
+                            (listOf(rec) + cur.toastInbox).take(200)
+                        }
+                        _snapshot.value = cur.copy(activeToasts = nextActive, toastInbox = nextInbox)
+                    }
+                    is ToastEvent.Resolve -> {
+                        val nextActive = cur.activeToasts.filterNot { it.id == ev.toastId }
+                        val nextInbox = cur.toastInbox.map {
+                            if (it.id == ev.toastId) it.copy(resolved = true) else it
+                        }
+                        _snapshot.value = cur.copy(activeToasts = nextActive, toastInbox = nextInbox)
+                    }
+                    is ToastEvent.Snapshot -> {
+                        _snapshot.value = cur.copy(activeToasts = ev.active, toastInbox = ev.inbox)
+                    }
+                }
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.ToastUpdated
+            }
+
+            is HubPayload.DialogRequested -> {
+                if (cur.pendingDialogs.none { it.requestId == payload.dialog.requestId }) {
+                    _snapshot.value = cur.copy(pendingDialogs = cur.pendingDialogs + payload.dialog)
+                    coalescer?.recordStructureDirty(_snapshot.value)
+                }
+                ReplicaEffect.DialogChanged
+            }
+
+            is HubPayload.DialogResolved -> {
+                _snapshot.value = cur.copy(
+                    pendingDialogs = cur.pendingDialogs.filterNot { it.requestId == payload.requestId },
+                )
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.DialogChanged
+            }
+
+            is HubPayload.ElicitationRequested -> {
+                if (cur.pendingElicitations.none { it.requestId == payload.elicitation.requestId }) {
+                    _snapshot.value = cur.copy(
+                        pendingElicitations = cur.pendingElicitations + payload.elicitation,
+                    )
+                    coalescer?.recordStructureDirty(_snapshot.value)
+                }
+                ReplicaEffect.ElicitationChanged
+            }
+
+            is HubPayload.ElicitationResolved -> {
+                _snapshot.value = cur.copy(
+                    pendingElicitations = cur.pendingElicitations.filterNot {
+                        it.requestId == payload.requestId
+                    },
+                )
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.ElicitationChanged
+            }
+
+            is HubPayload.QuotaUpdated -> {
+                _snapshot.value = cur.copy(quota = payload.quota)
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.CatalogUpdated -> {
+                _snapshot.value = cur.copy(
+                    models = payload.models,
+                    pinnedModelIds = payload.pinnedModelIds,
+                )
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.ConfigUpdated -> {
+                _snapshot.value = cur.copy(runtimeConfig = payload.config)
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.CommandsUpdated -> {
+                _snapshot.value = cur.copy(availableCommands = payload.commands)
+                coalescer?.recordStructureDirty(_snapshot.value)
+                ReplicaEffect.None
+            }
+
+            is HubPayload.WebChatsUpdated -> ReplicaEffect.None
+        }
+    }
+
+    private fun isStaleForDetail(det: SessionDetailEnvelope, hubEpoch: Long, seq: Long): Boolean =
+        det.hubEpoch != hubEpoch || seq <= det.snapshotSeq
+
+    private fun payloadSessionId(payload: HubPayload): String? = when (payload) {
+        is HubPayload.SessionUpsert -> payload.session.id.value
+        is HubPayload.SessionRemoved -> payload.sessionId
+        is HubPayload.MessageAppended -> payload.sessionId
+        is HubPayload.TurnDelta -> payload.sessionId
+        is HubPayload.BtwUpdated -> payload.sessionId
+        is HubPayload.BtwDelta -> payload.sessionId
+        is HubPayload.MarginUpdated -> payload.sessionId.value
+        else -> null
+    }
+}

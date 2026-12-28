@@ -1,0 +1,424 @@
+package io.github.segfawlt.gravityzilla.replica
+
+import io.github.segfawlt.gravityzilla.wire.AgyWireJson
+import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
+import io.github.segfawlt.gravityzilla.wire.BootstrapResponse
+import io.github.segfawlt.gravityzilla.wire.ChatMessage
+import io.github.segfawlt.gravityzilla.wire.HubEnvelope
+import io.github.segfawlt.gravityzilla.wire.HubPayload
+import io.github.segfawlt.gravityzilla.wire.LifecycleStateDto
+import io.github.segfawlt.gravityzilla.wire.MessageRole
+import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
+import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
+import io.github.segfawlt.gravityzilla.wire.SessionId
+import io.github.segfawlt.gravityzilla.wire.SessionPhase
+import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
+import io.github.segfawlt.gravityzilla.wire.ToolCallView
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import kotlinx.serialization.builtins.ListSerializer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReplicaStoreTest {
+    private fun fixturePath(name: String): Path {
+        val candidates = listOf(
+            Paths.get("..", "..", "..", "shared", "wire-fixtures", name),
+            Paths.get("..", "shared", "wire-fixtures", name),
+            Paths.get("shared", "wire-fixtures", name),
+        )
+        return candidates.firstOrNull { Files.exists(it) }
+            ?: error("Missing shared/wire-fixtures/$name")
+    }
+
+    private fun readFixture(name: String): String = Files.readString(fixturePath(name))
+
+    private fun sampleSummary(
+        id: String,
+        slot: Int = 1,
+        phase: SessionPhase = SessionPhase.WORKING,
+        unreadDone: Boolean = false,
+        lastCompletedSeq: Long = 0L,
+        lastReadSeq: Long = 0L,
+    ): SessionSummaryLite = SessionSummaryLite(
+        id = SessionId(id),
+        rev = 1L,
+        title = "Session $id",
+        repoGroup = "gravityzilla",
+        cwd = "/tmp/proj",
+        lifecycle = LifecycleStateDto.Active(slotNumber = slot, parked = false),
+        phase = phase,
+        unreadDone = unreadDone,
+        lastCompletedTurnSeq = lastCompletedSeq,
+        lastReadSeq = lastReadSeq,
+        messageCount = 1,
+        touched = true,
+    )
+
+    @Test
+    fun hydrationBuffersNewerSseDropsStaleSeqAndRejectsPostRemove() {
+        val store = ReplicaStore()
+        val s1 = sampleSummary("s1", slot = 1, phase = SessionPhase.WORKING)
+        store.applyEnvelope(
+            HubEnvelope(hubEpoch = 4L, seq = 10L, payload = HubPayload.SessionUpsert(s1)),
+            nowMs = 900L,
+        )
+
+        store.beginHydration(SessionId("s1"))
+        assertTrue(store.isHydrating(SessionId("s1")))
+
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 4L,
+                seq = 11L,
+                payload = HubPayload.TurnDelta(
+                    sessionId = "s1",
+                    messageId = "msg-1",
+                    textDelta = "STALE_DELTA ",
+                ),
+            ),
+            nowMs = 1_000L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 4L,
+                seq = 14L,
+                payload = HubPayload.TurnDelta(
+                    sessionId = "s1",
+                    messageId = "msg-1",
+                    textDelta = " NEW_TAIL",
+                ),
+            ),
+            nowMs = 1_010L,
+        )
+
+        // Header x-agy-snapshot-seq: 4:13 overrides envelope snapshotSeq=12 so seq<=13 drops and seq=14 replays
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 4L,
+                seq = 13L,
+                payload = HubPayload.TurnDelta(
+                    sessionId = "s1",
+                    messageId = "msg-1",
+                    textDelta = "HEADER_COVERED ",
+                ),
+            ),
+            nowMs = 1_005L,
+        )
+
+        // Stale epoch must be rejected without clearing active hydration
+        assertFalse(
+            store.finishHydration(
+                envelope = SessionDetailEnvelope(
+                    hubEpoch = 3L,
+                    snapshotSeq = 12L,
+                    summary = s1,
+                    messages = emptyList(),
+                    btwTabs = emptyList(),
+                ),
+                headerCursor = "3:12",
+                nowMs = 1_015L,
+            ),
+        )
+        assertTrue(store.isHydrating(SessionId("s1")))
+
+        val applied = store.finishHydration(
+            envelope = SessionDetailEnvelope(
+                hubEpoch = 4L,
+                snapshotSeq = 12L,
+                summary = s1,
+                messages = listOf(
+                    ChatMessage(
+                        id = "msg-1",
+                        role = MessageRole.ASSISTANT,
+                        text = "SNAPSHOT_BASE",
+                        createdAtMs = 950L,
+                    ),
+                ),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "4:13",
+            nowMs = 1_020L,
+        )
+        assertTrue(applied)
+        assertFalse(store.isHydrating(SessionId("s1")))
+        val detail = store.current().activeDetail!!
+        assertEquals(1, detail.messages.size)
+        assertEquals("SNAPSHOT_BASE NEW_TAIL", detail.messages[0].text)
+        assertEquals("4:14", store.current().sseCursor())
+
+        // Post-SessionRemoved resurrection check
+        store.beginHydration(SessionId("s1"))
+        val removedEffect = store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 4L,
+                seq = 15L,
+                payload = HubPayload.SessionRemoved(sessionId = "s1"),
+            ),
+            nowMs = 1_030L,
+        )
+        assertEquals(ReplicaEffect.SessionRemoved(SessionId("s1")), removedEffect)
+        assertFalse(store.isHydrating(SessionId("s1")))
+        assertFalse(
+            store.finishHydration(
+                envelope = SessionDetailEnvelope(
+                    hubEpoch = 4L,
+                    snapshotSeq = 14L,
+                    summary = s1,
+                    messages = emptyList(),
+                    btwTabs = emptyList(),
+                ),
+                nowMs = 1_040L,
+            ),
+        )
+        assertNull(store.current().activeDetail)
+        assertFalse(store.current().sessions.containsKey(SessionId("s1")))
+    }
+
+    @Test
+    fun messageAppendedMonotonicUpsertPreservesTextAndUpdatesToolCalls() {
+        val boot = AgyWireJson.decodeFromString(BootstrapResponse.serializer(), readFixture("bootstrap.json"))
+        val detail = AgyWireJson.decodeFromString(
+            SessionDetailEnvelope.serializer(),
+            readFixture("session_detail.json"),
+        )
+        val trace = AgyWireJson.decodeFromString(
+            ListSerializer(HubEnvelope.serializer()),
+            readFixture("sse_hydration_trace.json"),
+        )
+
+        val store = ReplicaStore()
+        store.applyBootstrap(boot)
+        store.beginHydration(SessionId("sess-1"))
+
+        // Feed seq=21 (stale relative to detail snapshotSeq=22) and seq=23 (thought-only TurnDelta) during hydration
+        store.applyEnvelope(trace[0], nowMs = 1_000L)
+        store.applyEnvelope(trace[1], nowMs = 1_005L)
+
+        assertTrue(store.finishHydration(detail, headerCursor = "9:22", nowMs = 1_010L))
+        // Thought-only delta at seq=23 must arm liveThinkingMsgId while dropping seq=21
+        assertEquals("a-1", store.current().liveThinkingMsgId)
+        assertFalse(store.current().activeDetail!!.messages[1].text.contains("STALE_SHOULD_DROP"))
+
+        // seq=24: same-ID MessageAppended with 2 tool calls; must upsert in place without duplicating message a-1
+        store.applyEnvelope(trace[2], nowMs = 1_020L)
+        val afterToolUpsert = store.current().activeDetail!!
+        assertEquals(2, afterToolUpsert.messages.size)
+        assertEquals(2, afterToolUpsert.messages[1].toolCalls.size)
+        assertEquals("tc-2", afterToolUpsert.messages[1].toolCalls[1].id)
+
+        // Ensure shorter incoming text on same-ID MessageAppended never truncates longer streamed text
+        store.applyEnvelope(trace[3], nowMs = 1_025L) // seq=25 text delta -> clears liveThinkingMsgId
+        assertNull(store.current().liveThinkingMsgId)
+        val fullStreamedText = store.current().activeDetail!!.messages[1].text
+        assertTrue(fullStreamedText.endsWith("All checks passed."))
+
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 9L,
+                seq = 25L, // duplicate seq ignored
+                payload = HubPayload.TurnDelta("sess-1", "a-1", "DUP"),
+            ),
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 9L,
+                seq = 26L,
+                payload = HubPayload.MessageAppended(
+                    sessionId = "sess-1",
+                    message = ChatMessage(
+                        id = "a-1",
+                        role = MessageRole.ASSISTANT,
+                        text = "short",
+                        thought = "short",
+                        createdAtMs = 1L,
+                        toolCalls = listOf(ToolCallView(id = "tc-3", status = "running")),
+                    ),
+                ),
+            ),
+        )
+        val preserved = store.current().activeDetail!!.messages[1]
+        assertEquals(fullStreamedText, preserved.text)
+        assertEquals("tc-3", preserved.toolCalls.single().id)
+
+        // Second-step thought-only TurnDelta re-arms liveThinkingMsgId even after earlier text exists
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 9L,
+                seq = 27L,
+                payload = HubPayload.TurnDelta(
+                    sessionId = "sess-1",
+                    messageId = "a-1",
+                    textDelta = "",
+                    thoughtDelta = " Step 2 reasoning...",
+                ),
+            ),
+        )
+        assertEquals("a-1", store.current().liveThinkingMsgId)
+
+        // SnapshotRequired triggers ResyncBootstrap without advancing lastSeq to 99
+        val resync = store.applyEnvelope(trace.last(), nowMs = 1_050L)
+        assertEquals(ReplicaEffect.ResyncBootstrap, resync)
+        assertEquals(27L, store.current().lastSeq)
+    }
+
+    @Test
+    fun markReadFiresStrictlyWhenForegroundAndViewed() {
+        val store = ReplicaStore()
+        val s1 = sampleSummary(
+            id = "s1",
+            phase = SessionPhase.IDLE,
+            unreadDone = true,
+            lastCompletedSeq = 30L,
+            lastReadSeq = 20L,
+        )
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 2L,
+                snapshotSeq = 32L,
+                summary = s1,
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "2:32",
+        )
+
+        // Backgrounded phone MUST NEVER emit MarkReadCommand (protects desktop unread_done)
+        assertNull(
+            store.computeMarkReadIfForeground(
+                isAppForeground = false,
+                viewedSessionId = SessionId("s1"),
+            ),
+        )
+        // Different viewed session MUST NEVER emit MarkReadCommand
+        assertNull(
+            store.computeMarkReadIfForeground(
+                isAppForeground = true,
+                viewedSessionId = SessionId("s2"),
+            ),
+        )
+        // Foreground + matching hydrated session emits upToSeq = max(30, 32) = 32
+        val cmd = store.computeMarkReadIfForeground(
+            isAppForeground = true,
+            viewedSessionId = SessionId("s1"),
+        )
+        assertNotNull(cmd)
+        assertEquals(SessionId("s1"), cmd!!.sessionId)
+        assertEquals(32L, cmd.upToSeq)
+    }
+
+    @Test
+    fun outboxValidatorAndFrameCoalescerEnforceBounds() {
+        assertTrue(
+            OutboxValidator.validatePrompt(
+                SendPromptRequest(clientMsgId = "", text = "hi"),
+            ).isFailure,
+        )
+        assertTrue(
+            OutboxValidator.validatePrompt(
+                SendPromptRequest(
+                    clientMsgId = "uuid-1",
+                    text = "hi",
+                    attachments = List(5) {
+                        AttachmentPayload("f$it.png", "image/png", "YWJj")
+                    },
+                ),
+            ).isFailure,
+        )
+        val huge = "A".repeat(7_000_001)
+        assertTrue(
+            OutboxValidator.validatePrompt(
+                SendPromptRequest(
+                    clientMsgId = "uuid-2",
+                    text = "hi",
+                    attachments = listOf(
+                        AttachmentPayload("a.bin", "application/octet-stream", huge),
+                        AttachmentPayload("b.bin", "application/octet-stream", huge),
+                    ),
+                ),
+            ).isFailure,
+        )
+        assertTrue(
+            OutboxValidator.validatePrompt(
+                SendPromptRequest(clientMsgId = "uuid-3", text = "ship it"),
+            ).isSuccess,
+        )
+
+        val coalescer = FrameCoalescer()
+        val store = ReplicaStore(coalescer = coalescer)
+        val s1 = sampleSummary("s1", phase = SessionPhase.WORKING)
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 1L,
+                snapshotSeq = 1L,
+                summary = s1,
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+        )
+        coalescer.drainPatch() // clear initial hydration patch
+
+        for (seq in 2L..25L) {
+            store.applyEnvelope(
+                HubEnvelope(
+                    hubEpoch = 1L,
+                    seq = seq,
+                    payload = HubPayload.TurnDelta("s1", "m-burst", "x"),
+                ),
+            )
+        }
+        val drained = coalescer.drainPatch()
+        assertNotNull(drained)
+        assertEquals(setOf(SessionId("s1")), drained!!.second.dirtySessions)
+        assertEquals(setOf("m-burst"), drained.second.dirtyMessages)
+        assertEquals(24, drained.first.activeDetail!!.messages.single().text.length)
+        assertNull(coalescer.drainPatch())
+    }
+
+    @Test
+    fun prependOlderPageDeduplicatesAndPreservesChronology() {
+        val store = ReplicaStore()
+        val s1 = sampleSummary("s1", phase = SessionPhase.IDLE)
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 5L,
+                snapshotSeq = 10L,
+                summary = s1,
+                messages = listOf(
+                    ChatMessage("m-2", MessageRole.USER, "second", createdAtMs = 200L),
+                    ChatMessage("m-3", MessageRole.ASSISTANT, "third", createdAtMs = 300L),
+                ),
+                btwTabs = emptyList(),
+                hasOlder = true,
+                totalMessages = 3,
+            ),
+        )
+        val added = store.prependOlderPage(
+            SessionDetailEnvelope(
+                hubEpoch = 5L,
+                snapshotSeq = 10L,
+                summary = s1,
+                messages = listOf(
+                    ChatMessage("m-1", MessageRole.USER, "first", createdAtMs = 100L),
+                    ChatMessage("m-2", MessageRole.USER, "second-dup", createdAtMs = 200L),
+                ),
+                btwTabs = emptyList(),
+                hasOlder = false,
+                totalMessages = 3,
+            ),
+        )
+        assertEquals(1, added)
+        val msgs = store.current().activeDetail!!.messages
+        assertEquals(listOf("m-1", "m-2", "m-3"), msgs.map { it.id })
+        assertEquals("second", msgs[1].text)
+        assertFalse(store.current().activeDetail!!.hasOlder)
+    }
+}

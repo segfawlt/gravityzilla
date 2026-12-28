@@ -1,0 +1,73 @@
+{
+  "topic": "android remote client",
+  "ask": "build android client over tailscale",
+  "take_label": "hydrate safely",
+  "take_ok": true,
+  "outcome_label": "verified",
+  "diag_ok": false,
+  "watchdog_ok": true,
+  "used_counts": {
+    "agents": 1,
+    "files": 3,
+    "shell": 2
+  },
+  "sess_summary": "Streaming SSE and CAS endpoints verified.",
+  "topics": [
+    "tailscale",
+    "sse"
+  ],
+  "wants": "ship mobile session control",
+  "take": {
+    "stance": "aligned",
+    "label": "hydrate safely",
+    "why": "x-agy-snapshot-seq avoids duplicate deltas"
+  },
+  "steps": [
+    {
+      "text": "export golden wire fixtures",
+      "status": "done"
+    },
+    {
+      "text": "verify replica hydration buffer",
+      "status": "in_progress"
+    }
+  ],
+  "outcome": {
+    "kind": "needs_input",
+    "mark": "?",
+    "label": "verified",
+    "summary": "Awaiting approval on shell action",
+    "has_follow_up_pause": true
+  },
+  "used_details": {
+    "files": {
+      "count": 3,
+      "agent_count": 1,
+      "items": [
+        {
+          "name": "crates/agy-protocol/src/wire.rs",
+          "paste_path": "crates/agy-protocol/src/wire.rs:394"
+        }
+      ]
+    }
+  },
+  "diag_enabled": true,
+  "diag_errors": 1,
+  "diag_items": [
+    {
+      "file": "src/main.rs",
+      "summary": "unused import"
+    }
+  ],
+  "watchdog_enabled": true,
+  "watchdog_status": "healthy",
+  "watchdog_alert": null,
+  "elapsed_ms": 14200,
+  "last_step_at_ms": 1767000050000,
+  "playwright_enabled": false,
+  "used_new_items": {
+    "files": [
+      "wire.rs"
+    ]
+  }
+}

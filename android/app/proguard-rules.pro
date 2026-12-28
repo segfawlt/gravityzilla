@@ -1,0 +1,4 @@
+-keepattributes *Annotation*,InnerClasses,Signature
+-keepclassmembers class io.github.segfawlt.gravityzilla.wire.** { *; }
+-keepnames class kotlinx.serialization.** { *; }
+-dontwarn okhttp3.internal.platform.**

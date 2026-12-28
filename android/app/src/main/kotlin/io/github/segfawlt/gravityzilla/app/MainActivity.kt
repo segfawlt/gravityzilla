@@ -1,0 +1,49 @@
+package io.github.segfawlt.gravityzilla.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
+import io.github.segfawlt.gravityzilla.app.theme.DuxTheme
+import io.github.segfawlt.gravityzilla.app.ui.MainScaffold
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: AgyViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            val state by viewModel.uiState.collectAsState()
+
+            DisposableEffect(Unit) {
+                val processLifecycle = ProcessLifecycleOwner.get().lifecycle
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_START,
+                        Lifecycle.Event.ON_RESUME -> viewModel.coordinator.onForegroundChanged(true)
+                        Lifecycle.Event.ON_STOP -> viewModel.coordinator.onForegroundChanged(false)
+                        else -> Unit
+                    }
+                }
+                processLifecycle.addObserver(observer)
+                onDispose { processLifecycle.removeObserver(observer) }
+            }
+
+            DuxTheme(preferDark = state.preferDarkTheme) {
+                MainScaffold(
+                    state = state,
+                    coordinator = viewModel.coordinator,
+                )
+            }
+        }
+    }
+}

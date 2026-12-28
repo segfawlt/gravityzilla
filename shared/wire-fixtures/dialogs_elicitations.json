@@ -1,0 +1,116 @@
+{
+  "dialog_reply": {
+    "choice": "allow_once"
+  },
+  "elicitation_replies": [
+    {
+      "action": "accept",
+      "values": {
+        "abis": [
+          "arm64-v8a"
+        ],
+        "host": "archlinux.tail2deb33.ts.net",
+        "port": 9443,
+        "verify_tls": true
+      }
+    },
+    {
+      "action": "decline",
+      "values": {}
+    },
+    {
+      "action": "cancel",
+      "values": {}
+    }
+  ],
+  "elicitation_request": {
+    "created_at_ms": 1767000049000,
+    "fields": [
+      {
+        "kind": {
+          "max_len": 128,
+          "pattern": "^[a-z0-9.-]+$",
+          "type": "text"
+        },
+        "label": "Tailscale Host",
+        "name": "host",
+        "required": true
+      },
+      {
+        "kind": {
+          "type": "number"
+        },
+        "label": "HTTPS Port",
+        "name": "port",
+        "required": true
+      },
+      {
+        "kind": {
+          "type": "boolean"
+        },
+        "label": "Verify Let's Encrypt TLS",
+        "name": "verify_tls",
+        "required": false
+      },
+      {
+        "kind": {
+          "multi": true,
+          "options": [
+            "arm64-v8a",
+            "x86_64"
+          ],
+          "type": "enum"
+        },
+        "label": "Target ABIs",
+        "name": "abis",
+        "required": true
+      }
+    ],
+    "is_url": false,
+    "message": "Provide target parameters before continuing.",
+    "request_id": "elic-1",
+    "session_id": "sess-1",
+    "title": "Select deployment options",
+    "toast_id": "toast-2",
+    "url": null
+  },
+  "folders": [
+    {
+      "cwd": "/home/segfawlt/Projects/gravityzilla",
+      "display_path": "~/Projects/gravityzilla",
+      "last_modified_ms": 1767000050000,
+      "markers": [
+        ".git",
+        "Cargo.toml"
+      ],
+      "name": "gravityzilla",
+      "recent_titles": [
+        "Refactor remote TCP router"
+      ],
+      "session_count": 2,
+      "source": "project_root"
+    }
+  ],
+  "launch_actions": [
+    "keep_bootstrap",
+    {
+      "activate_existing": "sess-1"
+    },
+    {
+      "create_in": {
+        "archive_idle_home_id": "sess-0",
+        "cwd": "/home/segfawlt/Projects/gravityzilla"
+      }
+    }
+  ],
+  "send_prompt": {
+    "attachments": [],
+    "client_msg_id": "550e8400-e29b-41d4-a716-446655440000",
+    "delivery": "steer_interrupt",
+    "text": "Ship it"
+  },
+  "toast_reply": {
+    "action_id": "undo",
+    "undo_token": "undo-tok-7"
+  }
+}

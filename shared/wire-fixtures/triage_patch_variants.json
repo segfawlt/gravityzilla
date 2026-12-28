@@ -1,0 +1,21 @@
+[
+  {
+    "expected_triage_rev": 4,
+    "parked": true,
+    "waiting_on": null
+  },
+  {
+    "expected_triage_rev": 5,
+    "parked": null,
+    "cluster": null,
+    "waiting_on": null
+  },
+  {
+    "expected_triage_rev": 6,
+    "parked": false,
+    "cluster": "mobile",
+    "waiting_on": [
+      "sess-2"
+    ]
+  }
+]
