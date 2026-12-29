@@ -125,7 +125,10 @@ pub(crate) async fn bootstrap_remote(State(ctx): State<AppContext>) -> Json<Boot
 }
 
 fn is_hidden_remote_payload(payload: &HubPayload) -> bool {
-    matches!(payload, HubPayload::WebChatsUpdated { .. })
+    matches!(
+        payload,
+        HubPayload::WebChatsUpdated { .. } | HubPayload::FocusSession { .. }
+    )
 }
 
 fn events_sse_inner(

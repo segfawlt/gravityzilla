@@ -139,6 +139,15 @@ fn is_default_gw_action_bar(s: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("alt+g")
 }
 
+fn default_toggle_session_board() -> String {
+    "alt+a".to_string()
+}
+
+fn is_default_toggle_session_board(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("alt+a")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PiKeymapsConfig {
@@ -175,6 +184,11 @@ pub struct PiKeymapsConfig {
         skip_serializing_if = "is_default_gw_action_bar"
     )]
     pub gw_action_bar: String,
+    #[serde(
+        default = "default_toggle_session_board",
+        skip_serializing_if = "is_default_toggle_session_board"
+    )]
+    pub toggle_session_board: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -207,6 +221,7 @@ impl Default for PiKeymapsConfig {
             model_lock: "alt+shift+k".to_string(),
             open_folder: default_open_folder(),
             gw_action_bar: default_gw_action_bar(),
+            toggle_session_board: default_toggle_session_board(),
             extra: BTreeMap::new(),
         }
     }
@@ -307,6 +322,12 @@ impl PiAgyConfig {
             default_gw_action_bar()
         } else {
             gw_action_bar.to_string()
+        };
+        let toggle_session_board = self.keymaps.toggle_session_board.trim();
+        self.keymaps.toggle_session_board = if toggle_session_board.is_empty() {
+            default_toggle_session_board()
+        } else {
+            toggle_session_board.to_string()
         };
     }
 
@@ -427,10 +448,15 @@ mod tests {
         assert_eq!(parsed.auto_compact.crit_pct, None);
         assert_eq!(parsed.session_mux.sidebar_width, None);
         assert_eq!(parsed.margin_overview.sidebar_width, None);
+        assert_eq!(parsed.keymaps.toggle_session_board, "alt+a");
 
         let serialized = serde_json::to_string(&parsed).unwrap();
         assert!(!serialized.contains("warnPct"));
         assert!(!serialized.contains("critPct"));
         assert!(!serialized.contains("sidebarWidth"));
+        assert!(!serialized.contains("toggleSessionBoard"));
+
+        let legacy_keymaps: PiKeymapsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_keymaps.toggle_session_board, "alt+a");
     }
 }

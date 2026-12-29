@@ -11,6 +11,24 @@ pub enum TriageBucket {
     Idle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardDisposition {
+    Later,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardColumn {
+    NeedsDecision,
+    Running,
+    Waiting,
+    Later,
+    Done,
+    Parked,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriageAlert {
@@ -48,6 +66,10 @@ pub struct TriageMeta {
     pub updated_by: TriageActor,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub heavy_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<BoardDisposition>,
 }
 
 impl Default for TriageMeta {
@@ -59,6 +81,8 @@ impl Default for TriageMeta {
             alert: None,
             updated_by: TriageActor::ManualTui,
             updated_at_ms: 0,
+            heavy_next: false,
+            disposition: None,
         }
     }
 }
@@ -113,6 +137,44 @@ pub fn derive_triage_bucket_with_outcome(
         return Some(TriageBucket::NeedsDecision);
     }
     Some(TriageBucket::Idle)
+}
+
+pub fn derive_board_column(s: &crate::session::SessionSummaryLite) -> Option<BoardColumn> {
+    if !s.lifecycle.is_active() {
+        return None;
+    }
+    if s.has_pending_prompt
+        || matches!(s.phase, SessionPhase::WaitingInput | SessionPhase::Failed)
+        || matches!(s.triage.alert, Some(TriageAlert::BlockerFailed { .. }))
+    {
+        return Some(BoardColumn::NeedsDecision);
+    }
+    if s.phase == SessionPhase::Working || s.bg_tasks.iter().any(|t| t.running) {
+        return Some(BoardColumn::Running);
+    }
+    if !s.triage.waiting_on.is_empty() {
+        return Some(BoardColumn::Waiting);
+    }
+    if s.lifecycle.is_parked() {
+        return Some(BoardColumn::Parked);
+    }
+    if s.triage.disposition == Some(BoardDisposition::Done) {
+        return Some(BoardColumn::Done);
+    }
+    if s.triage.disposition == Some(BoardDisposition::Later) {
+        return Some(BoardColumn::Later);
+    }
+    if s.unread_done
+        || matches!(s.triage.alert, Some(TriageAlert::UnblockedBy { .. }))
+        || (s.phase == SessionPhase::Idle
+            && matches!(
+                s.margin_preview.outcome_kind.as_deref(),
+                Some("needs_input" | "blocked")
+            ))
+    {
+        return Some(BoardColumn::NeedsDecision);
+    }
+    Some(BoardColumn::Later)
 }
 
 #[cfg(test)]
@@ -481,9 +543,145 @@ mod tests {
                 caller_session_id: SessionId::from("sess-9"),
             },
             updated_at_ms: 123_456,
+            heavy_next: true,
+            disposition: Some(BoardDisposition::Later),
         };
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: TriageMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, meta);
+    }
+
+    #[test]
+    fn legacy_triage_meta_json_defaults_board_fields() {
+        let legacy = r#"{"rev":2,"cluster":"core","waiting_on":[],"alert":null,"updated_by":{"type":"manual_tui"},"updated_at_ms":42}"#;
+        let parsed: TriageMeta = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.rev, 2);
+        assert_eq!(parsed.cluster.as_deref(), Some("core"));
+        assert!(!parsed.heavy_next);
+        assert_eq!(parsed.disposition, None);
+    }
+
+    #[test]
+    fn derive_board_column_truth_table_all_9_branches() {
+        use crate::session::{BgTaskInfo, SessionSummaryLite};
+
+        let base = || SessionSummaryLite {
+            id: SessionId::from("sess-b"),
+            lifecycle: active(false),
+            phase: SessionPhase::Idle,
+            ..Default::default()
+        };
+
+        // 1. Archived -> None (even with everything urgent set).
+        let mut s = base();
+        s.lifecycle = archived(false);
+        s.has_pending_prompt = true;
+        s.phase = SessionPhase::WaitingInput;
+        assert_eq!(derive_board_column(&s), None);
+
+        // 2. Pending prompt / WaitingInput / Failed / BlockerFailed -> NeedsDecision (even if Working/Waiting/Parked).
+        let mut s = base();
+        s.phase = SessionPhase::Working;
+        s.triage.waiting_on.insert(SessionId::from("sess-w"));
+        s.lifecycle = active(true);
+        s.has_pending_prompt = true;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        let mut s = base();
+        s.phase = SessionPhase::WaitingInput;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        let mut s = base();
+        s.phase = SessionPhase::Failed;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        let mut s = base();
+        s.phase = SessionPhase::Working;
+        s.triage.alert = Some(TriageAlert::BlockerFailed {
+            session_id: SessionId::from("sess-f"),
+        });
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        // 3. Working or running bg task -> Running (even if waiting_on/parked/done).
+        let mut s = base();
+        s.phase = SessionPhase::Working;
+        s.triage.waiting_on.insert(SessionId::from("sess-w"));
+        s.lifecycle = active(true);
+        s.triage.disposition = Some(BoardDisposition::Done);
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Running));
+
+        let mut s = base();
+        s.bg_tasks.push(BgTaskInfo {
+            id: "bg-1".into(),
+            description: "build".into(),
+            running: true,
+            updated_at_ms: 1,
+        });
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Running));
+
+        // Non-running bg task does not force Running.
+        let mut s = base();
+        s.bg_tasks.push(BgTaskInfo {
+            id: "bg-2".into(),
+            description: "done-build".into(),
+            running: false,
+            updated_at_ms: 1,
+        });
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Later));
+
+        // 4. Non-empty waiting_on -> Waiting (wins over Parked/Done/Later/unread_done).
+        let mut s = base();
+        s.triage.waiting_on.insert(SessionId::from("sess-w"));
+        s.lifecycle = active(true);
+        s.triage.disposition = Some(BoardDisposition::Done);
+        s.unread_done = true;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Waiting));
+
+        // 5. Parked -> Parked (wins over Done/Later/unread_done/UnblockedBy).
+        let mut s = base();
+        s.lifecycle = active(true);
+        s.triage.disposition = Some(BoardDisposition::Done);
+        s.unread_done = true;
+        s.triage.alert = Some(TriageAlert::UnblockedBy {
+            session_id: SessionId::from("sess-u"),
+        });
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Parked));
+
+        // 6. disposition == Some(Done) -> Done (wins over unread_done/UnblockedBy).
+        let mut s = base();
+        s.triage.disposition = Some(BoardDisposition::Done);
+        s.unread_done = true;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Done));
+
+        // 7. disposition == Some(Later) -> Later (wins over unread_done/needs_input).
+        let mut s = base();
+        s.triage.disposition = Some(BoardDisposition::Later);
+        s.unread_done = true;
+        s.margin_preview.outcome_kind = Some("needs_input".into());
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Later));
+
+        // 8. unread_done / UnblockedBy / Idle+(needs_input|blocked) -> NeedsDecision.
+        let mut s = base();
+        s.unread_done = true;
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        let mut s = base();
+        s.triage.alert = Some(TriageAlert::UnblockedBy {
+            session_id: SessionId::from("sess-u"),
+        });
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+
+        for kind in ["needs_input", "blocked"] {
+            let mut s = base();
+            s.margin_preview.outcome_kind = Some(kind.into());
+            assert_eq!(derive_board_column(&s), Some(BoardColumn::NeedsDecision));
+        }
+
+        // 9. Fallback -> Later (clean Idle or Aborted).
+        assert_eq!(derive_board_column(&base()), Some(BoardColumn::Later));
+        let mut s = base();
+        s.phase = SessionPhase::Aborted;
+        s.margin_preview.outcome_kind = Some("needs_input".into());
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Later));
     }
 }

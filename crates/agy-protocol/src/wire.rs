@@ -5,7 +5,7 @@ use crate::session::{
     QuotaSnapshot, SessionId, SessionPhase, SessionSummaryLite, ToastEvent, ToastRecord,
     ToolCallView, WebChatImportEntry,
 };
-use crate::triage::TriageBucket;
+use crate::triage::{BoardDisposition, TriageBucket};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +25,10 @@ pub struct PeerSessionView {
     pub cluster: Option<String>,
     #[serde(default)]
     pub waiting_on: BTreeSet<SessionId>,
+    #[serde(default)]
+    pub heavy_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<BoardDisposition>,
     pub git_branch: Option<String>,
     #[serde(default)]
     pub dirty_files: Vec<String>,
@@ -276,6 +280,21 @@ pub struct PatchTriageRequest {
     pub cluster: Option<Option<String>>,
     #[serde(default)]
     pub waiting_on: Option<BTreeSet<SessionId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_next: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub disposition: Option<Option<BoardDisposition>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusSessionRequest {
+    pub origin_client_id: String,
+    #[serde(default)]
+    pub focus_composer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +486,12 @@ pub enum HubPayload {
         session_id: SessionId,
         margin: MarginSummary,
     },
+    FocusSession {
+        session_id: SessionId,
+        origin_client_id: String,
+        focus_seq: u64,
+        focus_composer: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +557,55 @@ mod tests {
         assert!(re_cleared.contains(r#""cluster":null"#));
         let re_set = serde_json::to_string(&set).unwrap();
         assert!(re_set.contains(r#""cluster":"auth""#));
+    }
+
+    #[test]
+    fn patch_triage_request_distinguishes_absent_null_and_some_disposition() {
+        let absent: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1}"#).unwrap();
+        assert_eq!(absent.disposition, None);
+        assert_eq!(absent.heavy_next, None);
+
+        let cleared: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1,"disposition":null}"#).unwrap();
+        assert_eq!(cleared.disposition, Some(None));
+
+        let set: PatchTriageRequest =
+            serde_json::from_str(r#"{"expected_triage_rev":1,"disposition":"done","heavy_next":true}"#)
+                .unwrap();
+        assert_eq!(set.disposition, Some(Some(BoardDisposition::Done)));
+        assert_eq!(set.heavy_next, Some(true));
+
+        let re_absent = serde_json::to_string(&absent).unwrap();
+        assert!(!re_absent.contains("disposition"));
+        assert!(!re_absent.contains("heavy_next"));
+        let re_cleared = serde_json::to_string(&cleared).unwrap();
+        assert!(re_cleared.contains(r#""disposition":null"#));
+        let re_set = serde_json::to_string(&set).unwrap();
+        assert!(re_set.contains(r#""disposition":"done""#));
+        assert!(re_set.contains(r#""heavy_next":true"#));
+
+        let req = FocusSessionRequest {
+            origin_client_id: "tui-1".into(),
+            focus_composer: true,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FocusSessionRequest>(&req_json).unwrap(),
+            req
+        );
+        let focus_ev = HubPayload::FocusSession {
+            session_id: SessionId::from("sess-7"),
+            origin_client_id: "tui-1".into(),
+            focus_seq: 9,
+            focus_composer: true,
+        };
+        let focus_json = serde_json::to_string(&focus_ev).unwrap();
+        assert!(focus_json.contains(r#""type":"focus_session""#));
+        assert_eq!(
+            serde_json::from_str::<HubPayload>(&focus_json).unwrap(),
+            focus_ev
+        );
     }
 
     #[test]

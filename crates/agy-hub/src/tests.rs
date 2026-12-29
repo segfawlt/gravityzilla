@@ -2796,3 +2796,128 @@ async fn shutdown_wait_keeps_server_alive_until_shutdown_signal_fires() {
     assert!(!alive.load(Ordering::SeqCst));
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn turn_start_direct_and_queued_clears_heavy_next_and_disposition() {
+    use agy_protocol::triage::BoardDisposition;
+    use agy_protocol::wire::PatchTriageRequest;
+
+    let paths = temp_paths("rf1-turn-start");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    // Create S1 for direct send_prompt_op.
+    let (c1, b1) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(c1, 201);
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+
+    let patch_body = serde_json::to_string(&PatchTriageRequest {
+        expected_triage_rev: s1.triage.rev,
+        parked: None,
+        cluster: None,
+        waiting_on: None,
+        heavy_next: Some(true),
+        disposition: Some(Some(BoardDisposition::Done)),
+    })
+    .unwrap();
+    let (p1_code, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/triage", s1.id),
+        Some(&patch_body),
+        &[],
+    )
+    .await;
+    assert_eq!(p1_code, 200);
+
+    let mut rx1 = ctx.meta_store.read().tx.subscribe();
+    let (send_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s1.id),
+        Some(r#"{"client_msg_id":"rf1-direct","text":"go"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(send_code, 202);
+
+    let mut saw_direct_cleared = false;
+    while let Ok(env) = rx1.try_recv() {
+        if let HubPayload::SessionUpsert { session } = env.payload
+            && session.id == s1.id
+            && session.phase == SessionPhase::Working
+        {
+            assert!(!session.triage.heavy_next);
+            assert_eq!(session.triage.disposition, None);
+            saw_direct_cleared = true;
+            break;
+        }
+    }
+    assert!(
+        saw_direct_cleared,
+        "expected SessionUpsert clearing heavy_next and disposition on direct turn start"
+    );
+
+    // Create S2 for queued prompt drain via dispatch_next_queued.
+    let (c2, b2) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(c2, 201);
+    let s2: SessionSummaryLite = serde_json::from_str(&b2).unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&s2.id).unwrap();
+        entry.triage.heavy_next = true;
+        entry.triage.disposition = Some(BoardDisposition::Done);
+        entry.phase = SessionPhase::Idle;
+    }
+    ctx.coordinator.test_push_queued_prompt(
+        &s2.id,
+        AcpPromptJob {
+            message_id: "msg-queued-rf1".into(),
+            text: "queued follow-up".into(),
+            attachments: Vec::new(),
+            is_compact: false,
+        },
+    );
+
+    let mut rx2 = ctx.meta_store.read().tx.subscribe();
+    ctx.dispatch_next_queued(s2.id.to_string()).await;
+
+    let mut saw_queued_cleared = false;
+    while let Ok(env) = rx2.try_recv() {
+        if let HubPayload::SessionUpsert { session } = env.payload
+            && session.id == s2.id
+            && session.phase == SessionPhase::Working
+        {
+            assert!(!session.triage.heavy_next);
+            assert_eq!(session.triage.disposition, None);
+            saw_queued_cleared = true;
+            break;
+        }
+    }
+    assert!(
+        saw_queued_cleared,
+        "expected SessionUpsert clearing heavy_next and disposition on queued turn start"
+    );
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

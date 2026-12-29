@@ -1048,6 +1048,8 @@ fn left_cursor_clamps_on_shrink_and_triage_editor_prunes_archived_and_preserves_
         parked: Some(true),
         cluster: None,
         waiting_on: None,
+        heavy_next: None,
+        disposition: None,
     };
     app.on_patch_triage_error(
         &s1.id,

@@ -2227,6 +2227,8 @@ mod tests {
                     parked: Some(true),
                     cluster: None,
                     waiting_on: None,
+                    heavy_next: None,
+                    disposition: None,
                 },
             )
             .await

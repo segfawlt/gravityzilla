@@ -1392,6 +1392,8 @@ async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_to
         parked: Some(true),
         cluster: Some(Some("auth-v2".into())),
         waiting_on: Some(std::collections::BTreeSet::from([s2.id.clone()])),
+        heavy_next: None,
+        disposition: None,
     };
     let cas_err = client
         .patch_triage_cas(s1.id.as_str(), &stale_req)

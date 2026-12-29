@@ -1054,6 +1054,8 @@ async fn triage_dag_r2_rules_and_triage_skips_jsonl_rewrite_across_restart() {
             parked: Some(true),
             cluster: Some(Some("dag-r2".into())),
             waiting_on: Some(BTreeSet::from([b.id.clone()])),
+            heavy_next: None,
+            disposition: None,
         };
         let (t1_code, t1_body) = http_req_uds(
             &paths.sock_path,
@@ -1083,6 +1085,8 @@ async fn triage_dag_r2_rules_and_triage_skips_jsonl_rewrite_across_restart() {
                     parked: None,
                     cluster: None,
                     waiting_on: Some(BTreeSet::from([a.id.clone()])),
+                    heavy_next: None,
+                    disposition: None,
                 })
                 .unwrap(),
             ),
@@ -1104,6 +1108,8 @@ async fn triage_dag_r2_rules_and_triage_skips_jsonl_rewrite_across_restart() {
                         parked: None,
                         cluster: None,
                         waiting_on: Some(BTreeSet::from([bad_target.clone()])),
+                        heavy_next: None,
+                        disposition: None,
                     })
                     .unwrap(),
                 ),
@@ -1158,6 +1164,8 @@ async fn triage_dag_r2_rules_and_triage_skips_jsonl_rewrite_across_restart() {
                     parked: Some(true),
                     cluster: None,
                     waiting_on: Some(BTreeSet::from([e_del.id.clone()])),
+                    heavy_next: None,
+                    disposition: None,
                 })
                 .unwrap(),
             ),
@@ -3260,6 +3268,150 @@ async fn remote_and_operator_prompt_and_btw_body_limits_are_per_route() {
     )
     .await;
     assert_eq!(p_over_code, 413, "expected >20.5 MiB prompt to return 413");
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn focus_session_operator_local_only_and_hidden_from_remote_sse() {
+    let (_guard, paths) = temp_paths("focus-sse");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+    let hdrs = [("tailscale-user-login", "owner@example.com")];
+
+    let (c1, b1) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(
+            &serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "Focus target" })
+                .to_string(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c1, 201);
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+
+    // Empty origin_client_id -> 400.
+    let (bad_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"  ","focus_composer":false}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(bad_code, 400);
+
+    // Missing session -> 404.
+    let (miss_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions/sess-nonexistent/focus",
+        Some(r#"{"origin_client_id":"board-1","focus_composer":true}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(miss_code, 404);
+
+    // Remote TCP router must reject /focus with 404 or 405.
+    let (remote_code, _) = http_req_tcp(
+        hub.remote_addr,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"board-1","focus_composer":true}"#),
+        &hdrs,
+    )
+    .await;
+    assert!(
+        matches!(remote_code, 404 | 405),
+        "expected remote TCP /focus rejected (404/405), got {remote_code}"
+    );
+
+    // Live SSE: local Unix receives monotonic FocusSession; remote TCP skips FocusSession.
+    let mut op_live = connect_uds_sse(&paths.sock_path, None).await;
+    let mut rm_live = connect_remote_sse(hub.remote_addr, "owner@example.com").await;
+
+    let (f1_code, f1_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"board-1","focus_composer":false}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(f1_code, 200);
+    let f1_json: serde_json::Value = serde_json::from_str(&f1_body).unwrap();
+    assert_eq!(f1_json["ok"], true);
+    assert_eq!(f1_json["focus_seq"], 1);
+
+    let (f2_code, f2_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"board-2","focus_composer":true}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(f2_code, 200);
+    let f2_json: serde_json::Value = serde_json::from_str(&f2_body).unwrap();
+    assert_eq!(f2_json["focus_seq"], 2);
+
+    // Emit a sentinel visible to remote TCP so we can prove both FocusSession events were skipped.
+    {
+        let mut meta = hub.ctx.meta_store.write();
+        meta.emit(HubPayload::CommandsUpdated {
+            commands: vec!["sentinel".into()],
+        });
+    }
+
+    let op_ev1 = read_next_sse_env_generic(&mut op_live).await;
+    assert_eq!(
+        op_ev1.payload,
+        HubPayload::FocusSession {
+            session_id: s1.id.clone(),
+            origin_client_id: "board-1".into(),
+            focus_seq: 1,
+            focus_composer: false,
+        }
+    );
+    let op_ev2 = read_next_sse_env_generic(&mut op_live).await;
+    assert_eq!(
+        op_ev2.payload,
+        HubPayload::FocusSession {
+            session_id: s1.id.clone(),
+            origin_client_id: "board-2".into(),
+            focus_seq: 2,
+            focus_composer: true,
+        }
+    );
+    let rm_ev = read_next_sse_env_generic(&mut rm_live).await;
+    assert!(
+        matches!(rm_ev.payload, HubPayload::CommandsUpdated { .. }),
+        "expected FocusSession filtered from remote SSE, got {:?}",
+        rm_ev.payload
+    );
+
+    // Archived session -> 409.
+    let (arch_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/archive", s1.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(arch_code, 200);
+    let (arch_focus_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"board-1","focus_composer":false}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(arch_focus_code, 409);
 
     hub.shutdown().await;
 }

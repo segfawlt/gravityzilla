@@ -533,3 +533,40 @@ pub(crate) async fn open_web_chat(
         Err(err) => coordinator_err_response(err),
     }
 }
+
+pub(crate) async fn focus_session_operator(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<agy_protocol::wire::FocusSessionRequest>,
+) -> Response {
+    let origin_client_id = req.origin_client_id.trim();
+    if origin_client_id.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "origin_client_id must not be empty");
+    }
+    let focus_seq = {
+        let mut meta = ctx.meta_store.write();
+        let Some(sid) = meta.resolve_session_id(&id) else {
+            return err_json(StatusCode::NOT_FOUND, "not found");
+        };
+        let Some(entry) = meta.sessions.get(&sid) else {
+            return err_json(StatusCode::NOT_FOUND, "not found");
+        };
+        if !entry.lifecycle.is_active() {
+            return err_json(StatusCode::CONFLICT, "session_archived");
+        }
+        meta.next_focus_seq = meta.next_focus_seq.saturating_add(1);
+        let focus_seq = meta.next_focus_seq;
+        meta.emit(HubPayload::FocusSession {
+            session_id: sid,
+            origin_client_id: origin_client_id.to_string(),
+            focus_seq,
+            focus_composer: req.focus_composer,
+        });
+        focus_seq
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "focus_seq": focus_seq })),
+    )
+        .into_response()
+}

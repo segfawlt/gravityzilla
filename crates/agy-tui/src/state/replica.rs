@@ -336,6 +336,7 @@ impl ReplicaStore {
                 self.web_chats = web_chats;
                 ReplicaEffect::None
             }
+            HubPayload::FocusSession { .. } => ReplicaEffect::None,
         }
     }
 

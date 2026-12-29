@@ -133,6 +133,7 @@ impl AppContext {
                     entry.organizer_triage,
                 )
             };
+            TriageDag::on_turn_started(&mut meta, &session_id, now);
             let summary = meta.to_summary_lite(&session_id).unwrap();
 
             meta.emit(HubPayload::MessageAppended {
@@ -546,6 +547,8 @@ impl AppContext {
                 entry.triage.rev = entry.triage.rev.saturating_add(1);
                 entry.triage.updated_at_ms = now;
             }
+            TriageDag::on_turn_started(&mut meta, &sid, now);
+            let entry = meta.sessions.get_mut(&sid).unwrap();
 
             let session_cwd = entry.cwd.clone();
             let turn_model_id = entry.model_id.clone();

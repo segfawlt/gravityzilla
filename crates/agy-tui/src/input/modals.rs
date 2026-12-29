@@ -676,6 +676,8 @@ pub(crate) fn handle_triage_editor_key(app: &mut App, key: KeyEvent) -> Vec<HubC
                     parked: Some(te.parked),
                     cluster: cluster_opt,
                     waiting_on: Some(te.waiting_on.clone()),
+                    heavy_next: None,
+                    disposition: None,
                 },
             };
             app.last_triage_editor_focus = Some(focus);

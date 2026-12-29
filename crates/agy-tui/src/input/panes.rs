@@ -154,6 +154,8 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
                         parked: Some(!s.lifecycle.is_parked()),
                         cluster: None,
                         waiting_on: None,
+                        heavy_next: None,
+                        disposition: None,
                     },
                 })
                 .collect()
