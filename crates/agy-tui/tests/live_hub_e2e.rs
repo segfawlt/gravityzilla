@@ -1785,3 +1785,259 @@ async fn remote_https_tls_pooling_sse_isolation_and_unreachable_fail_fast() {
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_close_undo() {
+    use agy_protocol::wire::FocusSessionRequest;
+    use agy_tui::state::view::FocusPane;
+
+    let base = TempBase::new("board-dual-e2e");
+    let srv = TestHubServer::start(&base, None).await;
+    let client1 = HubClient::from_unix(&srv.paths.sock_path);
+    let client2 = HubClient::from_unix(&srv.paths.sock_path);
+
+    let boot1 = client1.bootstrap().await.unwrap();
+    let since1 = (boot1.hub_epoch, boot1.snapshot_seq);
+    let mut mon1 = App::new(base.0.display().to_string());
+    let _ = mon1.apply_bootstrap(boot1);
+
+    let boot2 = client2.bootstrap().await.unwrap();
+    let since2 = (boot2.hub_epoch, boot2.snapshot_seq);
+    let mut mon2 = App::new(base.0.display().to_string());
+    let _ = mon2.apply_bootstrap(boot2);
+    mon2.view.board_only = true;
+    mon2.view.fullscreen_board = true;
+
+    let (sse_tx1, mut sse_rx1) = mpsc::unbounded_channel();
+    let c1 = client1.clone();
+    let sse_task1 = tokio::spawn(async move {
+        let _ = c1.stream_events(Some(since1), sse_tx1).await;
+    });
+    let (sse_tx2, mut sse_rx2) = mpsc::unbounded_channel();
+    let c2 = client2.clone();
+    let sse_task2 = tokio::spawn(async move {
+        let _ = c2.stream_events(Some(since2), sse_tx2).await;
+    });
+
+    let sa = client1
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Alpha Session".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+    let sb = client1
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Beta Target".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+    let sc = client1
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Gamma Peek".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+
+    drain_until(&mut mon1, &mut sse_rx1, |a| {
+        a.replica.sessions.contains_key(&sa.id)
+            && a.replica.sessions.contains_key(&sb.id)
+            && a.replica.sessions.contains_key(&sc.id)
+    })
+    .await;
+    drain_until(&mut mon2, &mut sse_rx2, |a| {
+        a.replica.sessions.contains_key(&sa.id)
+            && a.replica.sessions.contains_key(&sb.id)
+            && a.replica.sessions.contains_key(&sc.id)
+    })
+    .await;
+
+    mon1.view.viewed_session_id = Some(sa.id.clone());
+    mon2.view.board_cursor_id = Some(sb.id.clone());
+
+    let theme = test_theme();
+    let mut term2 = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term2
+        .draw(|f| {
+            let out = ui::render(f, &mon2.replica, &mon2.view, &mon2.modal, &theme, 2_000);
+            mon2.view.hit_map = out.hit_map;
+        })
+        .unwrap();
+    let txt = screen_text(&term2);
+    assert!(txt.contains("SESSION BOARD"));
+    assert!(txt.contains("--board"));
+
+    // Pin session B with 'f' -> [1ST] (heavy_next = true)
+    let key = |code, mods| KeyEvent::new(code, mods);
+    let f_cmds = mon2.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE), 2_010);
+    for cmd in f_cmds {
+        if let HubCommand::PatchTriage { session_id, req } = cmd {
+            let updated = client2
+                .patch_triage_cas(session_id.as_str(), &req)
+                .await
+                .unwrap();
+            mon2.replica.update_summary(updated);
+        }
+    }
+    assert!(
+        mon2.replica
+            .sessions
+            .get(&sb.id)
+            .is_some_and(|s| s.triage.heavy_next)
+    );
+
+    // Press Enter on B in Monitor-2 -> FocusSession broadcast -> Monitor-1 switches to B + focuses CenterComposer
+    let enter_cmds = mon2.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 2_020);
+    let mut focus_sent = false;
+    for cmd in enter_cmds {
+        if let HubCommand::FocusSession {
+            session_id,
+            focus_composer,
+        } = cmd
+        {
+            client2
+                .focus_session(
+                    session_id.as_str(),
+                    &FocusSessionRequest {
+                        origin_client_id: mon2.view.client_id.clone(),
+                        focus_composer,
+                    },
+                )
+                .await
+                .unwrap();
+            focus_sent = true;
+        }
+    }
+    assert!(focus_sent, "Enter on board should emit FocusSession");
+    drain_until(&mut mon1, &mut sse_rx1, |a| {
+        a.view.viewed_session_id == Some(sb.id.clone())
+    })
+    .await;
+    assert_eq!(mon1.view.focus, FocusPane::CenterComposer);
+    assert!(!mon1.view.fullscreen_board);
+
+    // Monitor-2 ignores its own echo & keeps fullscreen_board = true
+    assert!(mon2.view.fullscreen_board);
+
+    // Submit a prompt on B from Monitor-1 -> hub auto-clears heavy_next on turn start
+    let _ = client1
+        .send_prompt(
+            sb.id.as_str(),
+            &SendPromptRequest {
+                client_msg_id: "board-auto-reset-1".into(),
+                text: "Start work on B".into(),
+                delivery: PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await;
+    drain_until(&mut mon2, &mut sse_rx2, |a| {
+        a.replica
+            .sessions
+            .get(&sb.id)
+            .is_some_and(|s| !s.triage.heavy_next)
+    })
+    .await;
+
+    // Peek Margin Overview on C from Monitor-2 without clobbering Monitor-1's viewed_session_id (B)
+    mon2.view.board_cursor_id = Some(sc.id.clone());
+    let m_cmds = mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_100);
+    for cmd in m_cmds {
+        if let HubCommand::LoadSessionMargin(id) = cmd {
+            let margin = client2.get_session_margin(id.as_str()).await.unwrap();
+            mon2.replica.update_margin(&id, margin);
+        }
+    }
+    assert!(mon2.replica.margin_cache.contains_key(&sc.id));
+    assert_eq!(mon1.view.viewed_session_id, Some(sb.id.clone()));
+
+    term2
+        .draw(|f| {
+            let _ = ui::render(f, &mon2.replica, &mon2.view, &mon2.modal, &theme, 2_110);
+        })
+        .unwrap();
+    assert!(screen_text(&term2).contains("Margin Overview"));
+
+    // Close peek with 'm', mark C Done with 'e', close all Done with 'X', undo with 'u'
+    mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_120);
+    let e_cmds = mon2.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE), 2_130);
+    for cmd in e_cmds {
+        if let HubCommand::PatchTriage { session_id, req } = cmd {
+            let updated = client2
+                .patch_triage_cas(session_id.as_str(), &req)
+                .await
+                .unwrap();
+            mon2.replica.update_summary(updated);
+        }
+    }
+    let big_x_cmds = mon2.handle_key(key(KeyCode::Char('X'), KeyModifiers::SHIFT), 2_140);
+    assert!(!big_x_cmds.is_empty());
+    for cmd in big_x_cmds {
+        if let HubCommand::ArchiveSession(id) = cmd {
+            client2.archive_session(id.as_str()).await.unwrap();
+        }
+    }
+    drain_until(&mut mon2, &mut sse_rx2, |a| {
+        a.replica
+            .sessions
+            .get(&sc.id)
+            .is_some_and(|s| !s.lifecycle.is_active())
+    })
+    .await;
+
+    let undo_cmds = mon2.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 2_150);
+    assert!(!undo_cmds.is_empty());
+    for cmd in undo_cmds {
+        if let HubCommand::UnarchiveSession(id) = cmd {
+            client2.unarchive_session(id.as_str()).await.unwrap();
+        }
+    }
+    drain_until(&mut mon2, &mut sse_rx2, |a| {
+        a.replica
+            .sessions
+            .get(&sc.id)
+            .is_some_and(|s| s.lifecycle.is_active())
+    })
+    .await;
+
+    // Permanent delete via 'd' -> ConfirmDelete ('y') -> DeleteSessionCas
+    mon2.view.board_cursor_id = Some(sc.id.clone());
+    mon2.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE), 2_160);
+    assert!(matches!(mon2.modal, AppModal::ConfirmDelete { .. }));
+    let del_cmds = mon2.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE), 2_170);
+    for cmd in del_cmds {
+        if let HubCommand::DeleteSessionCas {
+            session_id,
+            expected_rev,
+            only_if_empty,
+        } = cmd
+        {
+            client2
+                .delete_session_cas(session_id.as_str(), expected_rev, only_if_empty)
+                .await
+                .unwrap();
+        }
+    }
+    drain_until(&mut mon2, &mut sse_rx2, |a| {
+        !a.replica.sessions.contains_key(&sc.id)
+    })
+    .await;
+
+    sse_task1.abort();
+    sse_task2.abort();
+    srv.shutdown().await;
+}

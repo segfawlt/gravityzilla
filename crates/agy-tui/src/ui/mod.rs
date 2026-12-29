@@ -1,6 +1,7 @@
 pub mod chat_pane;
 pub mod margin_dock;
 pub mod modals;
+pub mod session_board;
 pub mod triage_sidebar;
 
 use agy_protocol::session::{MAX_VISIBLE_TOASTS, SessionPhase, ToastRecord, ToastSeverity};
@@ -281,8 +282,10 @@ pub fn render(
 
     frame.render_widget(Paragraph::new("").style(theme.canvas_style()), area);
 
-    let leader_rail_visible =
-        (modal.is_leader() || view.leader_pinned) && area.width >= 106 && !view.fullscreen_btw;
+    let leader_rail_visible = (modal.is_leader() || view.leader_pinned)
+        && area.width >= 106
+        && !view.fullscreen_btw
+        && !view.fullscreen_board;
 
     if view.fullscreen_btw {
         btw_max_scroll = Some(margin_dock::render_fullscreen_btw(
@@ -295,6 +298,17 @@ pub fn render(
             now_ms,
             &mut hit_map,
         ));
+    } else if view.fullscreen_board {
+        session_board::render_session_board(
+            frame,
+            area,
+            replica,
+            view,
+            modal,
+            theme,
+            now_ms,
+            &mut hit_map,
+        );
     } else {
         let slots = split_workspace_v6_with_widths(
             area,

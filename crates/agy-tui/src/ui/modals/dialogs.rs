@@ -94,7 +94,7 @@ pub(super) fn render_keymap_help_modal(
     view: &ClientViewState,
     th: &ThemeStyles,
 ) {
-    let modal = centered_rect(area, 64, 66, 46, 13);
+    let modal = centered_rect(area, 68, 78, 52, 22);
     let inner = render_rounded_modal_frame(frame, modal, "Keymap Reference", th, true);
     let km = &view.ui_config.keymaps;
     let lines = vec![
@@ -110,6 +110,20 @@ pub(super) fn render_keymap_help_modal(
         Line::from(format!("Focus right:  {}", km.focus_margin_sidebar)),
         Line::from(format!("Toggle /btw:  {}", km.toggle_btw)),
         Line::from(format!("Full /btw:    {}", km.fullscreen_btw)),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("Session Board ({} / --board)", km.toggle_session_board),
+            th.modal_heading_style(),
+        )),
+        Line::from("  h/j/k/l       Move cursor · {/} prev/next repo · g/G top/bottom"),
+        Line::from("  Enter / Space Open+focus chat / peek sync"),
+        Line::from("  f / m         Toggle [1ST] priority / Margin peek (Ctrl+d/u scroll)"),
+        Line::from("  w / W         Edit wait DAG / clear waiting_on"),
+        Line::from("  r / e / a     Mark Later / Done / Active"),
+        Line::from("  p / P         Toggle parked / toggle Parked drawer"),
+        Line::from("  v / z / Tab   Visual range / fold repo / toggle L-Tree"),
+        Line::from("  x / X / u / d Close / close Done / undo close / Delete"),
+        Line::from("  / / ?         Filter sessions / Keymap help"),
         Line::from(Span::styled("Esc close", th.modal_muted_style())),
     ];
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
