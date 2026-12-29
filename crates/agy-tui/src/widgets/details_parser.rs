@@ -9,6 +9,24 @@ pub enum MessageSegment {
     },
 }
 
+fn consume_st_terminated_bytes(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() {
+        if bytes[*i] == 0x07 {
+            *i += 1;
+            break;
+        }
+        if bytes[*i] == 0x1b && *i + 1 < bytes.len() && bytes[*i + 1] == b'\\' {
+            *i += 2;
+            break;
+        }
+        if bytes[*i] == 0xc2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0x9c {
+            *i += 2;
+            break;
+        }
+        *i += 1;
+    }
+}
+
 pub fn strip_ansi_and_controls(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -37,22 +55,12 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
                         }
                     }
                 }
-                b']' => {
+                b']' | b'P' | b'X' | b'^' | b'_' => {
                     i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
+                    consume_st_terminated_bytes(bytes, &mut i);
                 }
                 _ => {
-                    i += 1;
+                    i += raw[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
             continue;
@@ -79,6 +87,14 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
                     break;
                 }
             }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}'
+        ) {
+            i += ch.len_utf8();
+            consume_st_terminated_bytes(bytes, &mut i);
             continue;
         }
         if ch == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&ch) {
@@ -398,5 +414,24 @@ Tail prose";
     fn strips_ansi_csi_osc_and_control_bytes() {
         let dirty = "hello \x1b[31mred\x1b[0m \x1b]52;c;YWJj\x07world\x00\x08\x7f\u{0085}\u{009b}31mX\u{009b}0m!\n\tok";
         assert_eq!(strip_ansi_and_controls(dirty), "hello red worldX!\n\tok");
+    }
+
+    #[test]
+    fn strips_dcs_apc_pm_sos_and_c1_introducers() {
+        assert_eq!(strip_ansi_and_controls("\x1bP1$r0m\x1b\\ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\x1b_Gf=100;payload\x1b\\ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\x1b^secret\x1b\\ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\x1bXdata\x07ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\x1b]0;title\u{009c}ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\u{0090}dcs\u{009c}ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\u{0098}sos\u{009c}ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\u{009d}osc\u{009c}ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\u{009e}pm\u{009c}ok"), "ok");
+        assert_eq!(strip_ansi_and_controls("\u{009f}apc\u{009c}ok"), "ok");
+    }
+
+    #[test]
+    fn bare_esc_before_multibyte_utf8_advances_cleanly() {
+        assert_eq!(strip_ansi_and_controls("\x1bé\x1b中ok"), "ok");
     }
 }

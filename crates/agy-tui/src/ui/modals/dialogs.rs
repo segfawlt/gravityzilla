@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::markdown::{pad_line_full_width, wrap_words_by_width};
 use crate::queries::used::{active_used_items, canonical_used_row_summary};
@@ -133,19 +133,21 @@ pub(super) fn render_elicitation_modal(
         .iter()
         .find(|r| r.request_id == request_id)
         .or_else(|| replica.pending_elicitations.first());
-    let title = req_opt.map(|r| r.title.as_str()).unwrap_or("Elicitation");
-    let inner = render_rounded_modal_frame(frame, modal, title, th, true);
+    let title = req_opt
+        .map(|r| strip_ansi_and_controls(&r.title))
+        .unwrap_or_else(|| "Elicitation".to_string());
+    let inner = render_rounded_modal_frame(frame, modal, &title, th, true);
     let row_w = inner.width as usize;
     let mut lines = Vec::new();
     let mut active_cursor: Option<(u16, u16)> = None;
     if let Some(req) = req_opt {
         lines.push(Line::from(Span::styled(
-            req.message.clone(),
+            strip_ansi_and_controls(&req.message),
             th.modal_muted_style(),
         )));
         if let Some(ref url) = req.url {
             lines.push(Line::from(Span::styled(
-                format!("URL: {url}"),
+                format!("URL: {}", strip_ansi_and_controls(url)),
                 Style::default().fg(to_ratatui_color(p.accent_primary)),
             )));
         }
@@ -158,6 +160,9 @@ pub(super) fn render_elicitation_modal(
                 th.modal_style()
             };
             let req_mark = if field.required { "*" } else { "" };
+            let label_clean = strip_ansi_and_controls(&field.label);
+            let name_clean = strip_ansi_and_controls(&field.name);
+            let label_part = format!("{label_clean}{req_mark} ({name_clean}): ");
             let val_str = match &field.kind {
                 ElicitFieldKind::Boolean => {
                     let b = values
@@ -191,10 +196,11 @@ pub(super) fn render_elicitation_modal(
                                 } else {
                                     "[ ]"
                                 };
+                                let opt_clean = strip_ansi_and_controls(opt);
                                 if active && oi == opt_focus {
-                                    format!(">{mark} {opt}<")
+                                    format!(">{mark} {opt_clean}<")
                                 } else {
-                                    format!("{mark} {opt}")
+                                    format!("{mark} {opt_clean}")
                                 }
                             })
                             .collect::<Vec<_>>()
@@ -204,35 +210,63 @@ pub(super) fn render_elicitation_modal(
                             .get(&field.name)
                             .and_then(|v| v.as_str())
                             .unwrap_or_else(|| options.first().map(String::as_str).unwrap_or(""));
-                        format!("< {cur} >")
+                        format!("< {} >", strip_ansi_and_controls(cur))
                     }
                 }
                 _ => {
-                    let shown = if active {
-                        text_editor.text().to_string()
+                    if active {
+                        let raw_text = text_editor.text();
+                        let cur_byte = clamp_char_boundary(raw_text, text_editor.cursor);
+                        let clean_before = strip_ansi_and_controls(&raw_text[..cur_byte]);
+                        let clean_after = strip_ansi_and_controls(&raw_text[cur_byte..]);
+                        let shown = format!("{clean_before}{clean_after}");
+                        let cur_byte = clean_before.len();
+                        let row_y = inner.y + lines.len() as u16;
+                        let label_w = label_part.width();
+                        let mut cur_col_in_shown = shown[..cur_byte].width();
+                        if label_w + cur_col_in_shown >= row_w {
+                            let avail_w = row_w.saturating_sub(label_w);
+                            if avail_w == 0 {
+                                active_cursor =
+                                    Some((inner.x + inner.width.saturating_sub(1), row_y));
+                                shown
+                            } else {
+                                let target_w = avail_w.saturating_sub(1);
+                                let mut start_byte = 0;
+                                while start_byte < cur_byte && cur_col_in_shown > target_w {
+                                    let Some(ch) = shown[start_byte..].chars().next() else {
+                                        break;
+                                    };
+                                    cur_col_in_shown = cur_col_in_shown.saturating_sub(
+                                        UnicodeWidthChar::width(ch).unwrap_or(0),
+                                    );
+                                    start_byte += ch.len_utf8();
+                                }
+                                let col_x = inner.x + (label_w + cur_col_in_shown) as u16;
+                                active_cursor = Some((
+                                    col_x.min(inner.x + inner.width.saturating_sub(1)),
+                                    row_y,
+                                ));
+                                shown[start_byte..].to_string()
+                            }
+                        } else {
+                            let col_x = inner.x + (label_w + cur_col_in_shown) as u16;
+                            active_cursor = Some((
+                                col_x.min(inner.x + inner.width.saturating_sub(1)),
+                                row_y,
+                            ));
+                            shown
+                        }
                     } else {
                         match values.get(&field.name) {
-                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(serde_json::Value::String(s)) => strip_ansi_and_controls(s),
                             Some(serde_json::Value::Number(n)) => n.to_string(),
                             _ => String::new(),
                         }
-                    };
-                    if active {
-                        let label_part = format!("{}{} ({}): ", field.label, req_mark, field.name);
-                        let row_y = inner.y + lines.len() as u16;
-                        let cur_byte = clamp_char_boundary(shown.as_str(), text_editor.cursor);
-                        let col_x = inner.x
-                            + (label_part.width() + shown[..cur_byte].width()) as u16;
-                        active_cursor =
-                            Some((col_x.min(inner.x + inner.width.saturating_sub(1)), row_y));
                     }
-                    shown
                 }
             };
-            let raw = Line::from(trunc_to_width(
-                &format!("{}{} ({}): {val_str}", field.label, req_mark, field.name),
-                row_w,
-            ));
+            let raw = Line::from(trunc_to_width(&format!("{label_part}{val_str}"), row_w));
             let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
             lines.push(padded);
         }
@@ -583,4 +617,167 @@ pub(super) fn render_saved_acp_sessions_modal(
         .style(th.modal_style()),
         chunks[1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::dms_theme::default_ghostty_fallback_palette;
+    use agy_protocol::session::{ElicitField, ElicitationRequest};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn elicitation_modal_sanitizes_ansi_and_windows_long_active_input() {
+        let th = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut replica = ReplicaStore::new();
+        let long_input = format!("{}TAIL_END", "a".repeat(80));
+        replica.pending_elicitations.push(ElicitationRequest {
+            request_id: "req-1".to_string(),
+            session_id: "sess-1".to_string(),
+            toast_id: "toast-1".to_string(),
+            is_url: false,
+            title: "\x1b[31mAuth\x1b[0m \x1b]0;spoof\x07Title".to_string(),
+            message: "\x1bP1$r0m\x1b\\Enter secret\x1b_Gf=100;x\x1b\\:".to_string(),
+            url: Some("https://example.com/\x1b[32mpath\x1b[0m".to_string()),
+            fields: vec![
+                ElicitField {
+                    name: "tok\x1b[1m".to_string(),
+                    label: "Token\x1b^hidden\x1b\\".to_string(),
+                    required: true,
+                    kind: ElicitFieldKind::Text {
+                        max_len: None,
+                        pattern: None,
+                    },
+                },
+                ElicitField {
+                    name: "env".to_string(),
+                    label: "Env".to_string(),
+                    required: false,
+                    kind: ElicitFieldKind::Enum {
+                        options: vec!["\x1b[33mprod\x1b[0m".to_string()],
+                        multi: false,
+                    },
+                },
+            ],
+            created_at_ms: 0,
+        });
+
+        let mut editor = TextEditor::new();
+        editor.set_text(long_input.clone());
+        editor.cursor = long_input.len();
+
+        let area = Rect::new(0, 0, 72, 20);
+        let modal = centered_rect(area, 68, 62, 44, 12);
+        let inner = Rect::new(
+            modal.x + 1,
+            modal.y + 1,
+            modal.width.saturating_sub(2),
+            modal.height.saturating_sub(2),
+        );
+
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let values = BTreeMap::new();
+        terminal
+            .draw(|f| {
+                render_elicitation_modal(f, area, &replica, "req-1", 0, &values, &editor, &th);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut full = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                full.push_str(buf[(x, y)].symbol());
+            }
+            full.push('\n');
+        }
+        assert!(!full.contains('\x1b'));
+        assert!(!full.contains('\x07'));
+        assert!(full.contains("Auth Title"));
+        assert!(full.contains("Enter secret:"));
+        assert!(full.contains("TAIL_END"));
+        assert!(full.contains("< prod >"));
+
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert!(cursor.x >= inner.x && cursor.x < inner.x + inner.width);
+        assert!(cursor.y >= inner.y && cursor.y < inner.y + inner.height);
+    }
+
+    #[test]
+    fn elicitation_modal_sanitizes_prefilled_text_field_and_bounds_cursor() {
+        let th = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut replica = ReplicaStore::new();
+        let dirty = "\x1b]52;c;evil\x07safe_val".to_string();
+        replica.pending_elicitations.push(ElicitationRequest {
+            request_id: "req-2".to_string(),
+            session_id: "sess-1".to_string(),
+            toast_id: "toast-2".to_string(),
+            is_url: false,
+            title: "Input".to_string(),
+            message: "Msg".to_string(),
+            url: None,
+            fields: vec![
+                ElicitField {
+                    name: "f1".to_string(),
+                    label: "Active".to_string(),
+                    required: true,
+                    kind: ElicitFieldKind::Text {
+                        max_len: None,
+                        pattern: None,
+                    },
+                },
+                ElicitField {
+                    name: "f2".to_string(),
+                    label: "Inactive".to_string(),
+                    required: false,
+                    kind: ElicitFieldKind::Text {
+                        max_len: None,
+                        pattern: None,
+                    },
+                },
+            ],
+            created_at_ms: 0,
+        });
+
+        let mut editor = TextEditor::new();
+        editor.set_text(dirty.clone());
+        editor.cursor = dirty.len();
+        let mut values = BTreeMap::new();
+        values.insert("f2".to_string(), serde_json::Value::String(dirty));
+
+        let area = Rect::new(0, 0, 72, 20);
+        let modal = centered_rect(area, 68, 62, 44, 12);
+        let inner = Rect::new(
+            modal.x + 1,
+            modal.y + 1,
+            modal.width.saturating_sub(2),
+            modal.height.saturating_sub(2),
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|f| {
+                render_elicitation_modal(f, area, &replica, "req-2", 0, &values, &editor, &th);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut full = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                full.push_str(buf[(x, y)].symbol());
+            }
+            full.push('\n');
+        }
+        assert!(!full.contains('\x1b'));
+        assert!(!full.contains('\x07'));
+        assert!(!full.contains("evil"));
+        assert!(full.matches("safe_val").count() >= 2);
+
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert!(cursor.x >= inner.x && cursor.x < inner.x + inner.width);
+        assert!(cursor.y >= inner.y && cursor.y < inner.y + inner.height);
+    }
 }
