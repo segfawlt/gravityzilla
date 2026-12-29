@@ -181,4 +181,21 @@ class AgyRemoteClientTest {
         assertEquals("9:23", receivedId)
         assertTrue(received?.payload is HubPayload.TurnDelta)
     }
+
+    @Test
+    fun casPostThrowsOnMalformed200BodyInsteadOfFakingApplied() = runBlocking {
+        val client = AgyRemoteClient(server.url("/").toString())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html>proxy</html>"),
+        )
+        val result = runCatching { client.replyDialog("dlg-bad", "allow_once") }
+        assertTrue(
+            "Expected SerializationException on malformed HTTP 200 CAS body, got: $result",
+            result.exceptionOrNull() is kotlinx.serialization.SerializationException,
+        )
+    }
 }
+

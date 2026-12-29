@@ -190,8 +190,11 @@ class ReplicaStore(
         }
     }
 
-    fun beginHydration(sessionId: SessionId) {
+    fun beginHydration(sessionId: SessionId, resetBuffer: Boolean = true) {
         synchronized(lock) {
+            if (!resetBuffer && hydratingSession?.first == sessionId) {
+                return
+            }
             hydratingSession = sessionId to mutableListOf()
         }
     }
@@ -230,7 +233,10 @@ class ReplicaStore(
                 ?: envelope.snapshotSeq
 
             val nextEpoch = if (cur.hubEpoch == 0L) envelope.hubEpoch else cur.hubEpoch
-            val nextThinking = if (envelope.summary.phase != SessionPhase.WORKING) {
+            val baseSummary = cur.sessions[envelope.summary.id]
+                ?.takeIf { it.rev > envelope.summary.rev }
+                ?: envelope.summary
+            val nextThinking = if (baseSummary.phase != SessionPhase.WORKING) {
                 null
             } else {
                 cur.liveThinkingMsgId
@@ -239,8 +245,8 @@ class ReplicaStore(
             _snapshot.value = cur.copy(
                 hubEpoch = nextEpoch,
                 lastSeq = maxOf(cur.lastSeq, effectiveSeq),
-                sessions = cur.sessions + (envelope.summary.id to envelope.summary),
-                activeDetail = envelope.copy(snapshotSeq = effectiveSeq),
+                sessions = cur.sessions + (envelope.summary.id to baseSummary),
+                activeDetail = envelope.copy(summary = baseSummary, snapshotSeq = effectiveSeq),
                 liveThinkingMsgId = nextThinking,
             )
 
@@ -253,8 +259,16 @@ class ReplicaStore(
             }
 
             _snapshot.value.activeDetail?.let { latestDetail ->
+                val sid = latestDetail.summary.id
+                val existingSummary = _snapshot.value.sessions[sid]
+                val unifiedSummary = if (existingSummary != null && existingSummary.rev > latestDetail.summary.rev) {
+                    existingSummary
+                } else {
+                    latestDetail.summary
+                }
                 _snapshot.value = _snapshot.value.copy(
-                    sessions = _snapshot.value.sessions + (latestDetail.summary.id to latestDetail.summary),
+                    sessions = _snapshot.value.sessions + (sid to unifiedSummary),
+                    activeDetail = latestDetail.copy(summary = unifiedSummary),
                 )
             }
             btwStateVersion++

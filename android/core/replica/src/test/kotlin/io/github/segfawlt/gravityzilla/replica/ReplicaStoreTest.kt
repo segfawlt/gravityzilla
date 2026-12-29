@@ -545,4 +545,91 @@ class ReplicaStoreTest {
         assertEquals("Newer rev 6", store.current().sessions[s1.id]?.title)
         assertEquals(6L, store.current().sessions[s1.id]?.rev)
     }
+
+    @Test
+    fun finishHydrationPreservesNewerSessionSummaryRevAndReplaysBufferedEnvelopes() {
+        val store = ReplicaStore()
+        val staleSummary = SessionSummaryLite(
+            id = SessionId("s1"),
+            rev = 1L,
+            title = "Stale rev 1",
+            repoGroup = "gravityzilla",
+            cwd = "/tmp/proj",
+            lifecycle = LifecycleStateDto.Active(slotNumber = 1, parked = false),
+            phase = SessionPhase.IDLE,
+            unreadDone = false,
+            lastCompletedTurnSeq = 1L,
+            lastReadSeq = 1L,
+        )
+        val baseBoot = AgyWireJson.decodeFromString(BootstrapResponse.serializer(), readFixture("bootstrap.json"))
+        store.applyBootstrap(
+            baseBoot.copy(
+                hubEpoch = 10L,
+                snapshotSeq = 2L,
+                sessions = listOf(staleSummary),
+            ),
+        )
+        store.beginHydration(SessionId("s1"))
+
+        val newerSummary = staleSummary.copy(
+            rev = 2L,
+            title = "Post-restart",
+            unreadDone = true,
+            lastCompletedTurnSeq = 3L,
+            lastReadSeq = 1L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 10L,
+                seq = 3L,
+                payload = HubPayload.SessionUpsert(newerSummary),
+            ),
+        )
+        // Re-entering hydration with resetBuffer = false must preserve already-buffered envelopes
+        store.beginHydration(SessionId("s1"), resetBuffer = false)
+        assertEquals(2L, store.current().sessions[SessionId("s1")]?.rev)
+
+        val applied = store.finishHydration(
+            envelope = SessionDetailEnvelope(
+                hubEpoch = 10L,
+                snapshotSeq = 2L,
+                summary = staleSummary,
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "10:2",
+        )
+        assertTrue(applied)
+        assertEquals(2L, store.current().sessions[SessionId("s1")]?.rev)
+        assertEquals("Post-restart", store.current().sessions[SessionId("s1")]?.title)
+        assertTrue(store.current().sessions[SessionId("s1")]?.unreadDone == true)
+        assertEquals(2L, store.current().activeDetail?.summary?.rev)
+        assertEquals("Post-restart", store.current().activeDetail?.summary?.title)
+
+        val cmd = store.computeMarkReadIfForeground(
+            isAppForeground = true,
+            viewedSessionId = SessionId("s1"),
+        )
+        assertNotNull(cmd)
+        assertEquals(3L, cmd!!.upToSeq)
+
+        // Also test when a newer rev=4 summary is already in cur.sessions WITHOUT a matching newer buffered envelope
+        store.updateSummary(newerSummary.copy(rev = 4L, title = "Already rev 4"))
+        store.beginHydration(SessionId("s1"))
+        val applied2 = store.finishHydration(
+            envelope = SessionDetailEnvelope(
+                hubEpoch = 10L,
+                snapshotSeq = 3L,
+                summary = newerSummary.copy(rev = 3L, title = "Stale hydration rev 3", unreadDone = false),
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "10:3",
+        )
+        assertTrue(applied2)
+        assertEquals(4L, store.current().sessions[SessionId("s1")]?.rev)
+        assertEquals("Already rev 4", store.current().sessions[SessionId("s1")]?.title)
+        assertEquals(4L, store.current().activeDetail?.summary?.rev)
+    }
 }
+

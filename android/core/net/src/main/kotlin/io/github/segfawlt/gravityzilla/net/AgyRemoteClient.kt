@@ -436,9 +436,7 @@ class AgyRemoteClient(
         return restClient.newCall(req).awaitResponse { resp ->
             val raw = resp.body?.string().orEmpty()
             when (resp.code) {
-                200 -> runCatching {
-                    AgyWireJson.decodeFromString(CasOutcomeEnvelope.serializer(), raw).outcome
-                }.getOrDefault(CasOutcome.APPLIED)
+                200 -> AgyWireJson.decodeFromString(CasOutcomeEnvelope.serializer(), raw).outcome
                 409 -> CasOutcome.CONFLICT
                 410 -> CasOutcome.GONE
                 else -> throw classifyError(resp.code, raw)

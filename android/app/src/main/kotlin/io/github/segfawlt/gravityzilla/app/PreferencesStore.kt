@@ -144,7 +144,11 @@ class DataStorePrefsRepository(context: Context) : ClientPrefsRepository {
 
     private fun decodeMap(raw: String?): Map<String, String> {
         if (raw.isNullOrBlank()) return emptyMap()
-        return runCatching { AgyWireJson.decodeFromString(mapSer, raw) }.getOrDefault(emptyMap())
+        return runCatching { AgyWireJson.decodeFromString(mapSer, raw) }
+            .onFailure { err ->
+                runCatching { android.util.Log.w("PreferencesStore", "Corrupt drafts JSON; resetting map", err) }
+            }
+            .getOrDefault(emptyMap())
     }
 }
 
