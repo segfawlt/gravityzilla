@@ -11,13 +11,14 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 23] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 24] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
-    SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status]", summary: "Open session switcher or manage workspaces" },
+    SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
     SlashCommandSpec { name: "models", usage: "/models [query]", summary: "Open model picker seeded with query" },
-    SlashCommandSpec { name: "effort", usage: "/effort [off|low|medium|high]", summary: "Set or cycle thinking effort" },
-    SlashCommandSpec { name: "margin", usage: "/margin [focus|show|hide|refresh]", summary: "Toggle or control margin sidebar" },
+    SlashCommandSpec { name: "usage", usage: "/usage", summary: "Open detailed quota and context usage window" },
+    SlashCommandSpec { name: "effort", usage: "/effort [off|minimal|low|medium|high|xhigh|max]", summary: "Set or cycle thinking effort" },
+    SlashCommandSpec { name: "margin", usage: "/margin [toggle|focus|show|hide|refresh]", summary: "Toggle or control margin sidebar" },
     SlashCommandSpec { name: "keys", usage: "/keys [pin|close]", summary: "Open, pin, or close keymap overlay" },
     SlashCommandSpec { name: "btw", usage: "/btw [question]", summary: "Toggle /btw dock or send side question" },
     SlashCommandSpec { name: "mode", usage: "/mode [auto|plan|default|lock|unlock|status]", summary: "Inspect, set, or lock permission mode" },
@@ -160,6 +161,7 @@ pub enum SlashCommand {
     Sessions(Option<WorkspaceActionRequest>),
     Switch { query: String },
     Models { query: String },
+    Usage,
     OpenFolder {
         path: Option<String>,
         worktree_slug: Option<String>,
@@ -297,6 +299,7 @@ pub fn parse_slash_command(
         "models" | "model" => Ok(SlashCommand::Models {
             query: rest.to_string(),
         }),
+        "usage" => Ok(SlashCommand::Usage),
         "folder" | "cd" => Ok(parse_open_folder(rest)),
         "new" => parse_new_session(rest),
         "clear" => Ok(SlashCommand::ClearSession),
@@ -510,7 +513,7 @@ fn parse_margin(rest: &str) -> Result<SlashCommand, String> {
         "show" => MarginCmdAction::Show,
         "hide" => MarginCmdAction::Hide,
         "refresh" => MarginCmdAction::Refresh,
-        _ => return Err("Usage: /margin [focus|show|hide|refresh]".to_string()),
+        _ => return Err("Usage: /margin [toggle|focus|show|hide|refresh]".to_string()),
     };
     Ok(SlashCommand::Margin(action))
 }
@@ -746,16 +749,18 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_23_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 23);
+    fn catalog_has_all_24_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 24);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
+        assert!(all.iter().any(|(u, _)| u == "/usage"));
 
         let filtered = autocomplete_slash_commands("/sw", &dyn_cmds);
         assert_eq!(filtered.len(), 2);
         assert!(autocomplete_slash_commands("/switch foo", &dyn_cmds).is_empty());
+        assert_eq!(autocomplete_slash_commands("/us", &dyn_cmds).len(), 1);
     }
 
     #[test]
@@ -995,7 +1000,8 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 23);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 24);
+        assert_eq!(p("/usage"), SlashCommand::Usage);
         assert_eq!(
             p("/model gem"),
             SlashCommand::Models {

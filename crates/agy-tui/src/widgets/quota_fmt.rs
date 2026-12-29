@@ -35,27 +35,40 @@ pub fn format_quota_reset(
     }
 }
 
-pub fn quota_severity(remaining_pct: u8) -> QuotaSeverity {
-    match remaining_pct {
-        0..=25 => QuotaSeverity::CriticalRed,
-        26..=50 => QuotaSeverity::WarningAmber,
-        _ => QuotaSeverity::HealthyBlue,
+pub fn quota_severity_with(remaining_pct: u8, warn_pct: u8, crit_pct: u8) -> QuotaSeverity {
+    if remaining_pct <= crit_pct {
+        QuotaSeverity::CriticalRed
+    } else if remaining_pct <= warn_pct {
+        QuotaSeverity::WarningAmber
+    } else {
+        QuotaSeverity::HealthyBlue
     }
 }
 
-pub fn render_quota_bar_10(remaining_pct: u8) -> String {
+pub fn quota_severity(remaining_pct: u8) -> QuotaSeverity {
+    quota_severity_with(remaining_pct, 50, 25)
+}
+
+pub fn render_quota_bar_n(remaining_pct: u8, cells: usize) -> String {
+    if cells == 0 {
+        return "[]".to_string();
+    }
     let f = match remaining_pct {
         0 => 0,
-        1..=9 => 1,
-        100..=u8::MAX => 10,
-        p => usize::from(p / 10),
+        1..=9 => 1.min(cells),
+        100..=u8::MAX => cells,
+        p => ((usize::from(p) * cells) / 100).clamp(1, cells),
     };
     let mut s = String::from("[");
-    for i in 0..10 {
+    for i in 0..cells {
         s.push(if i < f { '█' } else { '░' });
     }
     s.push(']');
     s
+}
+
+pub fn render_quota_bar_10(remaining_pct: u8) -> String {
+    render_quota_bar_n(remaining_pct, 10)
 }
 
 pub fn quota_window_label(window: &str) -> &str {

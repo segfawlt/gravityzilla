@@ -7,7 +7,7 @@ pub use modal::{
 };
 pub use replica::{ReplicaEffect, ReplicaStore};
 pub use view::{
-    BareAltDetector, ClientViewState, DisplaySwitcherItem, FocusPane, FrameOutput, FrozenSlotMap,
-    PaneDragSelection, PaneId, PickerRow, RightDockMode, RightDockTabHit, TYPING_FREEZE_WINDOW_MS,
-    UiHitMap,
+    BareAltDetector, ClientViewState, DisplaySwitcherItem, DividerDragSide, FocusPane,
+    FrameOutput, FrozenSlotMap, PaneDragSelection, PaneId, PickerRow, RightDockMode,
+    RightDockTabHit, TYPING_FREEZE_WINDOW_MS, UiHitMap,
 };

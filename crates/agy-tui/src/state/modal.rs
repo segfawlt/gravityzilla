@@ -129,6 +129,13 @@ pub enum AppModal {
     HomeDirGuard {
         selected_idx: usize,
     },
+    Usage(UsageModalState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UsageModalState {
+    pub cursor_idx: usize,
+    pub refresh_started_at_ms: Option<u64>,
 }
 
 impl AppModal {

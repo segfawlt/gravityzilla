@@ -35,6 +35,9 @@ impl RgbColor {
 
     pub fn from_hex(raw: &str) -> Option<Self> {
         let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -769,5 +772,22 @@ palette = 6=#22d3ee
             assert_eq!(p, default_ghostty_fallback_palette(false));
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn from_hex_rejects_multibyte_utf8_without_panicking() {
+        for bad in ["#éa", "éa", "#日本語", "ééé"] {
+            assert_eq!(RgbColor::from_hex(bad), None);
+        }
+        assert_eq!(RgbColor::from_hex("#fff"), Some(RgbColor(255, 255, 255)));
+        assert_eq!(RgbColor::from_hex("0af"), Some(RgbColor(0, 170, 255)));
+        assert_eq!(
+            RgbColor::from_hex("#1a2b3c"),
+            Some(RgbColor(0x1a, 0x2b, 0x3c))
+        );
+        assert_eq!(
+            RgbColor::from_hex("1a2b3c"),
+            Some(RgbColor(0x1a, 0x2b, 0x3c))
+        );
     }
 }

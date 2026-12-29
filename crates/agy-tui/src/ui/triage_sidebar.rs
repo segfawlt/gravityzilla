@@ -176,21 +176,31 @@ fn margin_preview_lines(
     if let Some(ref outcome) = mp.outcome_label
         && !outcome.trim().is_empty()
     {
-        parts.push((
-            strip_ansi_and_controls(outcome.trim()),
-            th.muted_style(),
-        ));
+        let st = if mp.outcome_kind.is_some() {
+            th.tone_style(
+                crate::queries::telemetry::outcome_tone(mp.outcome_kind.as_deref(), None),
+                false,
+            )
+        } else {
+            th.muted_style()
+        };
+        parts.push((strip_ansi_and_controls(outcome.trim()), st));
     }
-    if mp.diag_errors > 0 {
+    if !mp.diag_ok || mp.diag_errors > 0 {
+        let label = if mp.diag_errors > 0 {
+            format!("diag:{}", mp.diag_errors)
+        } else {
+            "!diag".to_string()
+        };
         parts.push((
-            format!("diag:{}", mp.diag_errors),
-            Style::default().fg(to_ratatui_color(p.alert_red)),
+            label,
+            th.tone_style(crate::theme::SemanticTone::CriticalRed, false),
         ));
     }
     if !mp.watchdog_ok {
         parts.push((
             "!watch".to_string(),
-            Style::default().fg(to_ratatui_color(p.alert_amber)),
+            th.tone_style(crate::theme::SemanticTone::WarningAmber, false),
         ));
     }
     if !parts.is_empty() {
@@ -198,13 +208,13 @@ fn margin_preview_lines(
         let mut used = 0usize;
         for (idx, (txt, st)) in parts.into_iter().enumerate() {
             let sep = if idx > 0 { " · " } else { "" };
-            let rem = budget.saturating_sub(used + sep.len());
+            let rem = budget.saturating_sub(used + sep.width());
             if rem == 0 {
                 break;
             }
             if !sep.is_empty() {
                 spans.push(Span::styled(sep, th.muted_style()));
-                used += sep.len();
+                used += sep.width();
             }
             let fit = trunc_to_width(&txt, rem);
             used += fit.width();
@@ -577,6 +587,7 @@ mod tests {
             outcome_kind: None,
             steps_done: 2,
             steps_total: 4,
+            diag_ok: true,
             diag_errors: 0,
             watchdog_ok: true,
         };

@@ -139,6 +139,8 @@ impl PaneDragSelection {
     }
 
     pub fn extract_text(&self, rendered_pane_lines: &[String]) -> String {
+        use unicode_width::UnicodeWidthChar;
+
         if self.bounds.width == 0 || self.bounds.height == 0 {
             return String::new();
         }
@@ -151,7 +153,6 @@ impl PaneDragSelection {
                 .get(rel_row)
                 .map(String::as_str)
                 .unwrap_or("");
-            let chars: Vec<char> = line.chars().collect();
             let start_c = if abs_row == sr {
                 usize::from(sc.saturating_sub(self.bounds.x))
             } else {
@@ -164,9 +165,27 @@ impl PaneDragSelection {
                 pane_w
             }
             .min(pane_w);
-            let slice_end = end_c.min(chars.len());
-            let slice_start = start_c.min(slice_end);
-            let segment: String = chars[slice_start..slice_end].iter().collect();
+            let mut segment = String::new();
+            let mut col = 0usize;
+            let mut last_selected = false;
+            for ch in line.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w == 0 {
+                    if last_selected {
+                        segment.push(ch);
+                    }
+                    continue;
+                }
+                if col >= end_c {
+                    break;
+                }
+                let ch_end = col.saturating_add(w);
+                last_selected = ch_end > start_c && col < end_c;
+                if last_selected {
+                    segment.push(ch);
+                }
+                col = ch_end;
+            }
             out.push(segment.trim_end_matches(' ').to_string());
         }
         out.join("\n")
@@ -255,6 +274,12 @@ pub enum PickerRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DividerDragSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriageEditorHit {
     Parked,
     Cluster,
@@ -264,9 +289,17 @@ pub enum TriageEditorHit {
 #[derive(Debug, Clone, Default)]
 pub struct UiHitMap {
     pub pane_rects: [Rect; 3],
+    pub slot_left: Option<Rect>,
+    pub slot_center: Rect,
+    pub slot_right: Option<Rect>,
     pub pane_lines: [Vec<String>; 3],
     pub code_copy_hitboxes: Vec<(Rect, String)>,
     pub scroll_pill_rect: Option<Rect>,
+    pub usage_hud_rect: Option<Rect>,
+    pub usage_modal_rect: Option<Rect>,
+    pub usage_row_hitboxes: Vec<(Rect, usize)>,
+    pub left_rule_rect: Option<Rect>,
+    pub right_rule_rect: Option<Rect>,
     pub details_hitboxes: Vec<(Rect, String, bool)>,
     pub last_detail_key: Option<(String, bool)>,
     pub left_card_hitboxes: Vec<(Rect, SessionId)>,
@@ -489,6 +522,11 @@ pub struct ClientViewState {
     pub kitty_enhanced: bool,
     pub bare_alt: BareAltDetector,
     pub drag_selection: PaneDragSelection,
+    pub divider_drag: Option<DividerDragSide>,
+    pub(crate) divider_drag_origin: Option<Option<u16>>,
+    pub divider_width_dirty: bool,
+    pub last_divider_click: Option<(DividerDragSide, u64)>,
+    pub env_thresholds: crate::queries::telemetry::EnvThresholdOverrides,
     pub hit_map: UiHitMap,
 }
 
@@ -535,8 +573,40 @@ impl ClientViewState {
             kitty_enhanced: false,
             bare_alt: BareAltDetector::new(),
             drag_selection: PaneDragSelection::default(),
+            divider_drag: None,
+            divider_drag_origin: None,
+            divider_width_dirty: false,
+            last_divider_click: None,
+            env_thresholds: crate::queries::telemetry::EnvThresholdOverrides::from_env(),
             hit_map: UiHitMap::default(),
         }
+    }
+
+    pub fn refresh_env_thresholds(&mut self) {
+        self.env_thresholds = crate::queries::telemetry::EnvThresholdOverrides::from_env();
+    }
+
+    pub fn cancel_divider_drag(&mut self) {
+        self.divider_drag = None;
+        self.divider_drag_origin = None;
+        self.divider_width_dirty = false;
+        self.last_divider_click = None;
+        self.drag_selection.active = false;
+    }
+
+    pub fn apply_incoming_ui_config(&mut self, mut incoming: PiAgyConfig) {
+        incoming.normalize();
+        match self.divider_drag {
+            Some(DividerDragSide::Left) => {
+                incoming.session_mux.sidebar_width = self.ui_config.session_mux.sidebar_width;
+            }
+            Some(DividerDragSide::Right) => {
+                incoming.margin_overview.sidebar_width =
+                    self.ui_config.margin_overview.sidebar_width;
+            }
+            None => {}
+        }
+        self.ui_config = incoming;
     }
 
     pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {
@@ -803,5 +873,72 @@ mod tests {
         assert!(!view.btw_drafts.contains_key(&s2));
         view.switch_session_draft(None);
         assert!(view.btw_editor.text.is_empty());
+    }
+
+    #[test]
+    fn extract_text_handles_double_width_cjk_columns() {
+        let lines = vec!["你好世界abc".to_string()];
+        let bounds = Rect::new(0, 0, 20, 1);
+
+        let sel_mid = PaneDragSelection {
+            pane: PaneId::CenterChat,
+            bounds,
+            anchor_col: 2,
+            anchor_row: 0,
+            head_col: 5,
+            head_row: 0,
+            active: true,
+        };
+        assert_eq!(sel_mid.extract_text(&lines), "好世");
+
+        let sel_tail = PaneDragSelection {
+            pane: PaneId::CenterChat,
+            bounds,
+            anchor_col: 8,
+            anchor_row: 0,
+            head_col: 10,
+            head_row: 0,
+            active: true,
+        };
+        assert_eq!(sel_tail.extract_text(&lines), "abc");
+
+        let sel_overlap = PaneDragSelection {
+            pane: PaneId::CenterChat,
+            bounds,
+            anchor_col: 1,
+            anchor_row: 0,
+            head_col: 9,
+            head_row: 0,
+            active: true,
+        };
+        assert_eq!(sel_overlap.extract_text(&lines), "你好世界ab");
+    }
+
+    #[test]
+    fn extract_text_preserves_combining_marks() {
+        let lines = vec!["e\u{0301}x\u{0308}".to_string()];
+        let bounds = Rect::new(0, 0, 10, 1);
+
+        let sel_first = PaneDragSelection {
+            pane: PaneId::CenterChat,
+            bounds,
+            anchor_col: 0,
+            anchor_row: 0,
+            head_col: 0,
+            head_row: 0,
+            active: true,
+        };
+        assert_eq!(sel_first.extract_text(&lines), "e\u{0301}");
+
+        let sel_second = PaneDragSelection {
+            pane: PaneId::CenterChat,
+            bounds,
+            anchor_col: 1,
+            anchor_row: 0,
+            head_col: 1,
+            head_row: 0,
+            active: true,
+        };
+        assert_eq!(sel_second.extract_text(&lines), "x\u{0308}");
     }
 }

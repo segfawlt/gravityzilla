@@ -87,7 +87,7 @@ async fn execute_hub_command(
                 return false;
             }
             if let Ok(cfg) = client.get_config().await {
-                app.view.ui_config = cfg;
+                app.view.apply_incoming_ui_config(cfg);
             }
             match client.bootstrap().await {
                 Ok(boot) => {
@@ -271,7 +271,11 @@ async fn execute_hub_command(
             }
         }
         HubCommand::PostConfig(cfg) => match client.post_config(&cfg).await {
-            Ok(saved) => app.view.ui_config = saved,
+            Ok(saved) => app.view.apply_incoming_ui_config(saved),
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::FetchUiConfig => match client.get_config().await {
+            Ok(cfg) => app.view.apply_incoming_ui_config(cfg),
             Err(err) => set_error(app, err),
         },
         HubCommand::BtwAction { session_id, req } => {
@@ -311,6 +315,7 @@ async fn execute_hub_command(
             Ok(resp) => {
                 app.view.status_banner = Some(resp.message);
                 if !resp.saved_sessions.is_empty() {
+                    app.view.cancel_divider_drag();
                     app.modal = AppModal::SavedAcpSessions {
                         entries: resp.saved_sessions,
                         cursor_idx: 0,
@@ -363,7 +368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::with_home_dir(cwd.clone(), home_dir);
 
     if let Ok(cfg) = client.get_config().await {
-        app.view.ui_config = cfg;
+        app.view.apply_incoming_ui_config(cfg);
     }
 
     let boot = client.bootstrap().await.map_err(io::Error::other)?;

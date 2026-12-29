@@ -184,12 +184,20 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
                 }
             }
         }
+        AppModal::Usage(us) => {
+            us.refresh_started_at_ms = None;
+            let len = crate::reduce::action::usage_navigable_row_count(&app.replica, &app.view);
+            us.cursor_idx = us.cursor_idx.min(len.saturating_sub(1));
+        }
         _ => {}
     }
     if let Some(first_elic) = app.replica.pending_elicitations.first().cloned()
         && !app.modal.is_open()
     {
         crate::reduce::action::open_elicitation_modal(app, &first_elic);
+    }
+    if app.modal.is_open() {
+        app.view.cancel_divider_drag();
     }
 
     if let Some(vid) = app.view.viewed_session_id.clone() {
@@ -236,6 +244,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     let env_seq = env.seq;
     let prev_epoch = app.replica.hub_epoch;
     let prev_seq = app.replica.last_seq;
+    let is_quota_updated = matches!(&env.payload, HubPayload::QuotaUpdated { .. });
+    let is_config_updated = matches!(&env.payload, HubPayload::ConfigUpdated { .. });
+    let envelope_accepted = prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq);
     let upsert_prev = match &env.payload {
         HubPayload::SessionUpsert { session } => {
             let prev = app.replica.sessions.get(&session.id);
@@ -249,6 +260,17 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     };
     let effect = app.replica.apply_envelope(env, now_ms);
     let mut cmds = Vec::new();
+    if envelope_accepted
+        && is_quota_updated
+        && let AppModal::Usage(us) = &mut app.modal
+    {
+        us.refresh_started_at_ms = None;
+        let len = crate::reduce::action::usage_navigable_row_count(&app.replica, &app.view);
+        us.cursor_idx = us.cursor_idx.min(len.saturating_sub(1));
+    }
+    if envelope_accepted && is_config_updated {
+        cmds.push(HubCommand::FetchUiConfig);
+    }
 
     match effect {
         ReplicaEffect::ResyncBootstrap => {
@@ -425,6 +447,14 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         let all = app.replica.all_sessions_sorted();
         app.view.switcher.ingest_live_sessions(all, now_ms);
     }
+    if let AppModal::Usage(ref mut us) = app.modal {
+        let len = crate::reduce::action::usage_navigable_row_count(&app.replica, &app.view);
+        us.cursor_idx = us.cursor_idx.min(len.saturating_sub(1));
+    }
+    if app.modal.is_open() {
+        app.view.cancel_divider_drag();
+        app.view.drag_selection.active = false;
+    }
     cmds
 }
 
@@ -484,6 +514,7 @@ pub(crate) fn on_patch_triage_error(app: &mut App,
         } else {
             raw_cursor.min(candidates.len() - 1)
         };
+        app.view.cancel_divider_drag();
         app.modal = AppModal::TriageEditor(TriageEditorState {
             session_id: session_id.clone(),
             expected_triage_rev: summary.triage.rev,

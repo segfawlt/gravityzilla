@@ -1453,3 +1453,60 @@ async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_to
     sse_task.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_two_client_config_updated_preserves_sidebar_widths() {
+    let base = TempBase::new("rf5-config-sync");
+    let srv = TestHubServer::start(&base, None).await;
+    let client1 = HubClient::from_unix(&srv.paths.sock_path);
+    let client2 = HubClient::from_unix(&srv.paths.sock_path);
+
+    let boot2 = client2.bootstrap().await.unwrap();
+    let since2 = (boot2.hub_epoch, boot2.snapshot_seq);
+    let cfg2_init = client2.get_config().await.unwrap();
+    let mut app2 = App::new(base.0.display().to_string());
+    app2.view.apply_incoming_ui_config(cfg2_init);
+    let _ = app2.apply_bootstrap(boot2);
+
+    let (sse_tx2, mut sse_rx2) = mpsc::unbounded_channel();
+    let sse_client2 = client2.clone();
+    let sse_task2 = tokio::spawn(async move {
+        let _ = sse_client2.stream_events(Some(since2), sse_tx2).await;
+    });
+
+    let mut cfg1 = client1.get_config().await.unwrap();
+    cfg1.session_mux.sidebar_width = Some(30);
+    cfg1.margin_overview.sidebar_width = Some(40);
+    let saved1 = client1.post_config(&cfg1).await.unwrap();
+    assert_eq!(saved1.session_mux.sidebar_width, Some(30));
+    assert_eq!(saved1.margin_overview.sidebar_width, Some(40));
+
+    let mut saw_fetch_ui_config = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_fetch_ui_config {
+        let env = tokio::time::timeout(Duration::from_millis(500), sse_rx2.recv())
+            .await
+            .expect("SSE timeout waiting for ConfigUpdated")
+            .expect("SSE channel closed");
+        let cmds = app2.apply_envelope(env, 1_000);
+        if cmds.contains(&HubCommand::FetchUiConfig) {
+            saw_fetch_ui_config = true;
+            let fetched = client2.get_config().await.unwrap();
+            app2.view.apply_incoming_ui_config(fetched);
+        }
+    }
+    assert!(saw_fetch_ui_config, "expected ConfigUpdated to emit FetchUiConfig");
+    assert_eq!(app2.view.ui_config.session_mux.sidebar_width, Some(30));
+    assert_eq!(app2.view.ui_config.margin_overview.sidebar_width, Some(40));
+
+    app2.view.ui_config.auto_compact.warn_pct = Some(72);
+    let _ = client2.post_config(&app2.view.ui_config).await.unwrap();
+
+    let final_hub_cfg = client1.get_config().await.unwrap();
+    assert_eq!(final_hub_cfg.auto_compact.warn_pct, Some(72));
+    assert_eq!(final_hub_cfg.session_mux.sidebar_width, Some(30));
+    assert_eq!(final_hub_cfg.margin_overview.sidebar_width, Some(40));
+
+    sse_task2.abort();
+    srv.shutdown().await;
+}

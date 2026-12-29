@@ -105,6 +105,7 @@ pub enum HubCommand {
         into_btw: bool,
         media_only: bool,
     },
+    FetchUiConfig,
     ReloadConfig,
     Quit,
 }

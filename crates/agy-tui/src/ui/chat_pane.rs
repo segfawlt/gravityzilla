@@ -17,7 +17,7 @@ use crate::markdown::{
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
-use crate::theme::{ThemeStyles, to_ratatui_color};
+use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::ui::margin_dock::render_pinned_quota_hud;
 use crate::queries::catalog::session_supports_reasoning;
 use crate::queries::sessions::{
@@ -836,6 +836,7 @@ pub fn render_center_chat(
             view,
             th,
             now_ms,
+            hit_map,
         );
     }
 }
@@ -864,7 +865,20 @@ fn render_footer_bar(
         .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
         .map(|d| &d.full_margin);
 
-    let (r1_left, r1_right, r2_left, r2_right) = if let Some(s) = summary {
+    let mut l1_spans: Vec<Span<'static>> = Vec::new();
+    let mut r1_spans: Vec<Span<'static>> = Vec::new();
+    let mut l2_spans: Vec<Span<'static>> = Vec::new();
+    let mut r2_spans: Vec<Span<'static>> = Vec::new();
+
+    if let Some(b) = vim_badge {
+        l1_spans.push(Span::styled(
+            format!("[{b}] "),
+            th.tone_style(SemanticTone::AccentPrimary, true),
+        ));
+    }
+    l1_spans.push(Span::styled("? for shortcuts", th.muted_style()));
+
+    if let Some(s) = summary {
         let branch = strip_ansi_and_controls(s.git.branch.as_deref().unwrap_or("main"));
         let dir_raw = Path::new(&s.cwd)
             .file_name()
@@ -872,108 +886,150 @@ fn render_footer_bar(
             .unwrap_or(&s.cwd);
         let dir = strip_ansi_and_controls(dir_raw);
         let model_clean = strip_ansi_and_controls(&s.model_name);
-        let lock = if s.model_locked_by.is_some() {
-            " [LOCK]"
-        } else {
-            ""
+        let mode_tone = match s.mode {
+            PermissionMode::Auto => SemanticTone::AccentPrimary,
+            PermissionMode::Plan => SemanticTone::WarningAmber,
+            PermissionMode::Default => SemanticTone::AccentSecondary,
         };
-        let q = s
-            .queued_switch
-            .as_ref()
-            .map(|sw| format!(" -> next:{}", strip_ansi_and_controls(&sw.model_id)))
-            .unwrap_or_default();
-        let pct = if s.max_context_tokens > 0 {
-            ((s.context_tokens as u128 * 100) / s.max_context_tokens as u128).min(100)
-        } else {
-            0
-        };
-        let diag_errs = detail_margin
-            .map(|m| m.diag_errors)
-            .unwrap_or(s.margin_preview.diag_errors);
-        let diag_ok = detail_margin
-            .map(|m| m.diag_ok)
-            .unwrap_or(s.margin_preview.diag_errors == 0);
-        let watch_ok = detail_margin
-            .map(|m| m.watchdog_ok)
-            .unwrap_or(s.margin_preview.watchdog_ok);
-        let pw_on = detail_margin.is_some_and(|m| m.playwright_enabled);
-
-        let d_flag = if diag_ok {
-            "✓".to_string()
-        } else {
-            format!("✗{diag_errs}")
-        };
-        let w_flag = if watch_ok {
-            "✓".to_string()
-        } else {
-            "!alert".to_string()
-        };
-        let pw_flag = if pw_on { " │ pw: ON" } else { "" };
-
-        let mut l1 = String::new();
-        if let Some(b) = vim_badge {
-            l1.push_str(&format!("[{b}] "));
+        r1_spans.push(Span::styled(
+            s.mode.as_str().to_string(),
+            th.tone_style(mode_tone, false),
+        ));
+        r1_spans.push(Span::styled(" · ", th.muted_style()));
+        r1_spans.push(Span::styled(
+            model_clean,
+            Style::default().fg(to_ratatui_color(p.text_primary)),
+        ));
+        if session_supports_reasoning(replica, s) {
+            r1_spans.push(Span::styled(" · ", th.muted_style()));
+            r1_spans.push(Span::styled(
+                s.effective_effort.as_str().to_string(),
+                th.tone_style(SemanticTone::AccentPrimary, false),
+            ));
         }
-        l1.push_str("? for shortcuts");
-        let r1_full = if session_supports_reasoning(replica, s) {
-            format!(
-                "{} · {} · {}{}{q}",
-                s.mode.as_str(),
-                model_clean,
-                s.effective_effort.as_str(),
-                lock
-            )
-        } else {
-            format!("{} · {}{lock}{q}", s.mode.as_str(), model_clean)
-        };
-        let r1 = trunc_to_width(&r1_full, w.saturating_sub(l1.width() + 1));
-        let used_k = s.context_tokens / 1000;
-        let max_k = view.ui_config.auto_compact.threshold_tokens / 1000;
-        let l2 = format!(
-            "ctx: {used_k}k/{max_k}k ({pct}%) │ diag: {d_flag} │ watch: {w_flag}{pw_flag}"
+        if s.model_locked_by.is_some() {
+            r1_spans.push(Span::styled(
+                " [LOCK]",
+                th.tone_style(SemanticTone::WarningAmber, false),
+            ));
+        }
+        if let Some(ref sw) = s.queued_switch {
+            r1_spans.push(Span::styled(
+                format!(" -> next:{}", strip_ansi_and_controls(&sw.model_id)),
+                th.muted_style(),
+            ));
+        }
+
+        let ctx = crate::queries::telemetry::context_telemetry(
+            s,
+            &view.ui_config.auto_compact,
+            &view.env_thresholds,
         );
-        let r2_full = format!("{dir} ({branch})");
-        let r2 = trunc_to_width(&r2_full, w.saturating_sub(l2.width() + 1));
-        (l1, r1, l2, r2)
-    } else {
-        let mut l1 = String::new();
-        if let Some(b) = vim_badge {
-            l1.push_str(&format!("[{b}] "));
+        let health = crate::queries::telemetry::health_telemetry(Some(s), detail_margin);
+
+        l2_spans.push(Span::styled("ctx: ", th.muted_style()));
+        l2_spans.push(Span::styled(
+            format!("{}k/{}k ({}%)", ctx.used_k, ctx.denom_k, ctx.pct),
+            th.tone_style(ctx.tone, ctx.tone == SemanticTone::CriticalRed),
+        ));
+        l2_spans.push(Span::styled(" │ diag: ", th.muted_style()));
+        let d_flag = if health.diag_ok {
+            "✓".to_string()
+        } else if health.diag_errors > 0 {
+            format!("✗{}", health.diag_errors)
+        } else {
+            "✗".to_string()
+        };
+        l2_spans.push(Span::styled(
+            d_flag,
+            th.tone_style(health.diag_tone, !health.diag_ok),
+        ));
+        l2_spans.push(Span::styled(" │ watch: ", th.muted_style()));
+        let w_flag = if health.watch_ok { "✓" } else { "!alert" };
+        l2_spans.push(Span::styled(
+            w_flag,
+            th.tone_style(health.watch_tone, !health.watch_ok),
+        ));
+        if health.pw_on {
+            l2_spans.push(Span::styled(" │ ", th.muted_style()));
+            l2_spans.push(Span::styled(
+                "pw: ON",
+                th.tone_style(SemanticTone::AccentSecondary, false),
+            ));
         }
-        l1.push_str("? for shortcuts");
-        (l1, "idle".into(), "ctx: 0%".into(), "no session".into())
-    };
+
+        r2_spans.push(Span::styled(format!("{dir} ({branch})"), th.muted_style()));
+        if s.git.added > 0 {
+            r2_spans.push(Span::styled(
+                format!(" +{}", s.git.added),
+                th.tone_style(SemanticTone::HealthyGreen, false),
+            ));
+        }
+        if s.git.modified > 0 {
+            r2_spans.push(Span::styled(
+                format!(" ~{}", s.git.modified),
+                th.tone_style(SemanticTone::WarningAmber, false),
+            ));
+        }
+    } else {
+        r1_spans.push(Span::styled("idle", th.muted_style()));
+        l2_spans.push(Span::styled("ctx: 0%", th.muted_style()));
+        r2_spans.push(Span::styled("no session", th.muted_style()));
+    }
 
     if compact || area.height == 1 {
-        let merged = format!("{r1_left} │ {r1_right} │ {r2_left}");
+        let mut merged_spans = Vec::new();
+        merged_spans.extend(l1_spans);
+        merged_spans.push(Span::styled(" │ ", th.muted_style()));
+        merged_spans.extend(r1_spans);
+        merged_spans.push(Span::styled(" │ ", th.muted_style()));
+        merged_spans.extend(l2_spans);
+        let clipped = clip_spans_to_width(merged_spans, w);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                trunc_to_width(&merged, area.width as usize),
-                th.muted_style(),
-            )))
-            .style(th.canvas_style()),
+            Paragraph::new(Line::from(clipped)).style(th.canvas_style()),
             area,
         );
         return;
     }
 
-    let gap1 = w.saturating_sub(r1_left.width() + r1_right.width()).max(1);
-    let gap2 = w.saturating_sub(r2_left.width() + r2_right.width()).max(1);
-    let line1 = Line::from(vec![
-        Span::styled(r1_left, th.muted_style()),
-        Span::raw(" ".repeat(gap1)),
-        Span::styled(
-            r1_right,
-            Style::default().fg(to_ratatui_color(p.text_primary)),
-        ),
-    ]);
-    let line2 = Line::from(vec![
-        Span::styled(r2_left, th.muted_style()),
-        Span::raw(" ".repeat(gap2)),
-        Span::styled(r2_right, th.muted_style()),
-    ]);
+    let l1_w: usize = l1_spans.iter().map(|s| s.content.width()).sum();
+    let r1_clipped = clip_spans_to_width(r1_spans, w.saturating_sub(l1_w + 1));
+    let r1_w: usize = r1_clipped.iter().map(|s| s.content.width()).sum();
+    let gap1 = w.saturating_sub(l1_w + r1_w).max(1);
+    l1_spans.push(Span::raw(" ".repeat(gap1)));
+    l1_spans.extend(r1_clipped);
+
+    let l2_w: usize = l2_spans.iter().map(|s| s.content.width()).sum();
+    let r2_clipped = clip_spans_to_width(r2_spans, w.saturating_sub(l2_w + 1));
+    let r2_w: usize = r2_clipped.iter().map(|s| s.content.width()).sum();
+    let gap2 = w.saturating_sub(l2_w + r2_w).max(1);
+    l2_spans.push(Span::raw(" ".repeat(gap2)));
+    l2_spans.extend(r2_clipped);
+
     frame.render_widget(
-        Paragraph::new(vec![line1, line2]).style(th.canvas_style()),
+        Paragraph::new(vec![Line::from(l1_spans), Line::from(l2_spans)]).style(th.canvas_style()),
         area,
     );
+}
+
+fn clip_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<'static>> {
+    let mut rem = max_w;
+    let mut out = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if rem == 0 {
+            break;
+        }
+        let sw = sp.content.width();
+        if sw <= rem {
+            out.push(sp);
+            rem -= sw;
+        } else {
+            let cut = trunc_to_width(&sp.content, rem);
+            if !cut.is_empty() {
+                out.push(Span::styled(cut, sp.style));
+            }
+            break;
+        }
+    }
+    out
 }

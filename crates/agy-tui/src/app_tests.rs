@@ -1117,3 +1117,1528 @@ fn orchestrator_preview_effort_returns_none_and_effort_commands_guard_capabiliti
             .is_some_and(|b| b.contains("using medium"))
     );
 }
+
+#[test]
+fn collapsed_hud_shows_weekly_only_while_model_picker_shows_both_and_disabled_is_off() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    app.replica.quota = QuotaSnapshot {
+        fetched_at_ms: 1_000_000,
+        groups: vec![
+            QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "GEM".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gem-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 80,
+                        reset_at_ms: Some(1_000_000 + 3_600_000),
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "gem-wk".into(),
+                        window: "wk".into(),
+                        remaining_pct: 64,
+                        reset_at_ms: Some(1_000_000 + 86_400_000),
+                        disabled: false,
+                    },
+                ],
+            },
+            QuotaGroup {
+                key: "claude".into(),
+                name: "Claude".into(),
+                short_name: "CLD".into(),
+                buckets: vec![QuotaBucket {
+                    id: "cld-wk".into(),
+                    window: "wk".into(),
+                    remaining_pct: 0,
+                    reset_at_ms: None,
+                    disabled: true,
+                }],
+            },
+        ],
+    };
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut hit_map = crate::state::view::UiHitMap::default();
+    let mut term = Terminal::new(TestBackend::new(36, 3)).unwrap();
+    term.draw(|f| {
+        crate::ui::margin_dock::render_pinned_quota_hud(
+            f,
+            Rect::new(0, 0, 36, 3),
+            &app.replica,
+            &app.view,
+            &th,
+            1_000_000,
+            &mut hit_map,
+        );
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let mut hud_txt = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            hud_txt.push_str(buf[(x, y)].symbol());
+        }
+        hud_txt.push('\n');
+    }
+    assert!(hud_txt.contains("64%"), "expected weekly pct in HUD: {hud_txt}");
+    assert!(hud_txt.contains("off"), "expected disabled bucket as off: {hud_txt}");
+    assert!(!hud_txt.contains("5h"), "HUD must not show 5h: {hud_txt}");
+    assert!(!hud_txt.contains("1h"), "HUD must not show reset timer: {hud_txt}");
+    assert!(!hud_txt.contains("1d"), "HUD must not show reset timer: {hud_txt}");
+    assert_eq!(hit_map.usage_hud_rect, Some(Rect::new(0, 0, 36, 3)));
+
+    let picker_line = crate::ui::margin_dock::quota_hud_line(
+        &app.replica,
+        &th,
+        "gemini",
+        "Gemini",
+        60,
+        1_000_000,
+    );
+    let picker_txt: String = picker_line
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(picker_txt.contains("5h"), "model picker line must keep 5h: {picker_txt}");
+    assert!(picker_txt.contains("wk"), "model picker line must keep wk: {picker_txt}");
+}
+
+#[test]
+fn usage_modal_lifecycle_hud_click_shadowing_refresh_and_outside_click() {
+    use agy_protocol::wire::AgyCommandRequest;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    assert_eq!(app.replica.quota.fetched_at_ms, 0);
+
+    let cmds = app.dispatch_slash_command(SlashCommand::Usage, 1_000);
+    assert!(matches!(app.modal, AppModal::Usage(_)));
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+    ));
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.refresh_started_at_ms, Some(1_000));
+    }
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    let mut frame_out = None;
+    term.draw(|f| {
+        frame_out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_500,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(frame_out.unwrap());
+    let modal_rect = app.view.hit_map.usage_modal_rect.expect("usage_modal_rect");
+    let outside_col = modal_rect.x.saturating_sub(1);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: outside_col,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_600,
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    let mut frame_out2 = None;
+    term.draw(|f| {
+        frame_out2 = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            2_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(frame_out2.unwrap());
+    let hud_rect = app.view.hit_map.usage_hud_rect.expect("usage_hud_rect");
+    app.modal = AppModal::KeymapHelp;
+    let shadowed = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hud_rect.x,
+            row: hud_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_100,
+    );
+    assert!(shadowed.is_empty());
+    assert_eq!(app.modal, AppModal::KeymapHelp);
+
+    app.modal = AppModal::None;
+    let hud_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hud_rect.x,
+            row: hud_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_200,
+    );
+    assert!(matches!(app.modal, AppModal::Usage(_)));
+    assert!(matches!(
+        hud_cmds.as_slice(),
+        [HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+    ));
+
+    let env = HubEnvelope {
+        hub_epoch: 1,
+        seq: 2,
+        payload: HubPayload::QuotaUpdated {
+            quota: QuotaSnapshot {
+                fetched_at_ms: 2_300,
+                groups: Vec::new(),
+            },
+        },
+    };
+    let _ = app.apply_envelope(env, 2_300);
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.refresh_started_at_ms, None);
+    } else {
+        panic!("expected Usage modal to remain open");
+    }
+
+    let r_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 5_000);
+    assert!(matches!(
+        r_cmds.as_slice(),
+        [HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+    ));
+    app.flush_expired_freezes(20_000);
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.refresh_started_at_ms, None);
+    }
+}
+
+#[test]
+fn env_thresholds_dynamically_shift_ctx_and_quota_rendering() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.context_tokens = 120_000;
+    s1.max_context_tokens = 350_000;
+    let mut app = seed_app(vec![s1]);
+    app.replica.quota = QuotaSnapshot {
+        fetched_at_ms: 1_000,
+        groups: vec![QuotaGroup {
+            key: "gemini".into(),
+            name: "Gemini".into(),
+            short_name: "GEM".into(),
+            buckets: vec![QuotaBucket {
+                id: "gem-wk".into(),
+                window: "wk".into(),
+                remaining_pct: 40,
+                reset_at_ms: None,
+                disabled: false,
+            }],
+        }],
+    };
+    app.view.env_thresholds = crate::queries::telemetry::EnvThresholdOverrides {
+        ctx_threshold_tokens: Some(150_000),
+        ctx_warn_pct: Some(50),
+        ctx_crit_pct: Some(75),
+        quota_warn_pct: Some(80),
+        quota_crit_pct: Some(45),
+    };
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let mut txt = String::new();
+    let mut ctx_fg = None;
+    let mut gem_pct_fg = None;
+    for y in 0..buf.area.height {
+        let mut row = String::new();
+        for x in 0..buf.area.width {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        if let Some(byte_idx) = row.find("120k/150k (80%)") {
+            let col = row[..byte_idx].chars().count() as u16;
+            ctx_fg = Some(buf[(col, y)].fg);
+        }
+        if let Some(byte_idx) = row.find("40%") {
+            let col = row[..byte_idx].chars().count() as u16;
+            gem_pct_fg = Some(buf[(col, y)].fg);
+        }
+        txt.push_str(&row);
+        txt.push('\n');
+    }
+    assert!(txt.contains("120k/150k (80%)"), "expected env ctx denom: {txt}");
+    let red = crate::theme::to_ratatui_color(th.palette.alert_red);
+    assert_eq!(ctx_fg, Some(red));
+    assert_eq!(gem_pct_fg, Some(red));
+}
+
+#[test]
+fn divider_drag_resizes_sidebars_clamping_center_and_double_click_resets() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            100,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+    let left_rule = app.view.hit_map.left_rule_rect.expect("left_rule");
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: left_rule.x,
+            row: left_rule.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 90,
+            row: left_rule.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_050,
+    );
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 90,
+            row: left_rule.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_100,
+    );
+    assert!(matches!(up_cmds.as_slice(), [HubCommand::PostConfig(_)]));
+    let slots = crate::ui::split_workspace_v6_with_widths(
+        ratatui::layout::Rect::new(0, 0, 120, 30),
+        true,
+        true,
+        RightDockMode::Margin,
+        false,
+        app.view.ui_config.session_mux.sidebar_width,
+        app.view.ui_config.margin_overview.sidebar_width,
+    );
+    assert!(slots.center.width >= 36);
+
+    let mut out2 = None;
+    term.draw(|f| {
+        out2 = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_200,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out2.unwrap());
+    let lr2 = app.view.hit_map.left_rule_rect.expect("left_rule 2");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_000,
+    );
+    let dbl_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_200,
+    );
+    assert_eq!(app.view.ui_config.session_mux.sidebar_width, None);
+    assert!(matches!(dbl_cmds.as_slice(), [HubCommand::PostConfig(_)]));
+}
+
+#[test]
+fn elicitation_closes_on_reply_empty_enum_ignores_chars_and_f10_uses_active_cwd() {
+    use agy_protocol::session::{ElicitField, ElicitationRequest};
+    use agy_protocol::wire::AgyCommandRequest;
+
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.cwd = "/tmp/active-project".into();
+    let mut app = seed_app(vec![s1]);
+    app.view.default_cwd = "/tmp/default-cwd".into();
+    app.view.home_dir = Some("/home/tester".into());
+
+    let req = ElicitationRequest {
+        request_id: "e1".into(),
+        session_id: "s1".into(),
+        toast_id: "t1".into(),
+        is_url: false,
+        title: "Choose".into(),
+        message: "msg".into(),
+        url: None,
+        fields: vec![ElicitField {
+            name: "choice".into(),
+            label: "Choice".into(),
+            kind: ElicitFieldKind::Enum {
+                options: Vec::new(),
+                multi: true,
+            },
+            required: false,
+        }],
+        created_at_ms: 10,
+    };
+    app.replica.pending_elicitations = vec![req.clone()];
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 10);
+    if let AppModal::Elicitation { text_editor, .. } = &app.modal {
+        assert!(text_editor.text.is_empty());
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    assert_eq!(app.modal, AppModal::None);
+
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 30);
+    assert_eq!(app.modal, AppModal::None);
+
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 40);
+    assert_eq!(app.modal, AppModal::None);
+
+    let sess_cmds = app.dispatch_slash_command(
+        SlashCommand::Agy(crate::commands::AgyCmdAction::Sessions),
+        50,
+    );
+    assert!(matches!(
+        sess_cmds.as_slice(),
+        [HubCommand::AgyCommand(AgyCommandRequest::ListSavedSessions { cwd })]
+            if cwd == "/tmp/active-project"
+    ));
+    let gw_cmds = app.dispatch_slash_command(
+        SlashCommand::Gw(crate::commands::GwCmdAction::Open("cid-1".into())),
+        60,
+    );
+    assert!(matches!(
+        gw_cmds.as_slice(),
+        [HubCommand::OpenWebChat(r)] if r.cwd == "/tmp/active-project"
+    ));
+}
+
+#[test]
+fn right_divider_drag_tracks_1_to_1_in_margin_and_btw_and_clamps_center() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+
+    for mode in [RightDockMode::Margin, RightDockMode::Btw] {
+        let s1 = sample_session("s1", 1, "Main");
+        let mut app = seed_app(vec![s1]);
+        app.view.show_left_sidebar = true;
+        app.view.show_right_dock = true;
+        app.view.right_dock_mode = mode;
+
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                100,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+        let rr = app.view.hit_map.right_rule_rect.expect("right_rule");
+        let target_x = 96u16;
+
+        let _ = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rr.x,
+                row: rr.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            1_000,
+        );
+        let _ = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: target_x,
+                row: rr.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            1_050,
+        );
+        let mut out_target = None;
+        term.draw(|f| {
+            out_target = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_060,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out_target.unwrap());
+        assert_eq!(
+            app.view.hit_map.right_rule_rect.expect("rr target").x,
+            target_x,
+            "mode={mode:?} should track 1:1"
+        );
+        assert!(app.view.hit_map.slot_center.width >= 36);
+
+        for extreme_x in [0u16, 999u16] {
+            let _ = app.handle_mouse_at(
+                MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: extreme_x,
+                    row: rr.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                1_070,
+            );
+            let mut out_ext = None;
+            term.draw(|f| {
+                out_ext = Some(crate::ui::render(
+                    f,
+                    &app.replica,
+                    &app.view,
+                    &app.modal,
+                    &th,
+                    1_080,
+                ));
+            })
+            .unwrap();
+            app.apply_frame_output(out_ext.unwrap());
+            assert!(
+                app.view.hit_map.slot_center.width >= 36,
+                "mode={mode:?} extreme_x={extreme_x} center={}",
+                app.view.hit_map.slot_center.width
+            );
+        }
+        let up_cmds = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: target_x,
+                row: rr.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            1_100,
+        );
+        assert!(
+            up_cmds
+                .iter()
+                .any(|c| matches!(c, HubCommand::PostConfig(_))),
+            "mode={mode:?} should persist PostConfig on mouse-up"
+        );
+    }
+}
+
+#[test]
+fn modal_open_mid_drag_tears_down_divider_drag_without_post_config() {
+    use agy_protocol::session::ElicitationRequest;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            100,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+    let lr = app.view.hit_map.left_rule_rect.expect("left_rule");
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr.x,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 4,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_010,
+    );
+    assert!(app.view.divider_drag.is_some());
+    assert!(app.view.divider_width_dirty);
+
+    let _ = app.dispatch_slash_command(SlashCommand::Usage, 1_020);
+    assert!(matches!(app.modal, AppModal::Usage(_)));
+    assert_eq!(app.view.divider_drag, None);
+    assert!(!app.view.divider_width_dirty);
+    let drag_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 10,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_030,
+    );
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lr.x + 10,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_040,
+    );
+    assert!(drag_cmds.is_empty());
+    assert!(up_cmds.is_empty());
+
+    app.modal = AppModal::None;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr.x,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 5,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_010,
+    );
+    assert!(app.view.divider_drag.is_some());
+    assert!(app.view.divider_width_dirty);
+
+    let req = ElicitationRequest {
+        request_id: "e-mid".into(),
+        session_id: "s1".into(),
+        toast_id: "t-mid".into(),
+        is_url: false,
+        title: "Mid Drag".into(),
+        message: "Confirm".into(),
+        url: None,
+        fields: Vec::new(),
+        created_at_ms: 2_020,
+    };
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::ElicitationRequested { elicitation: req },
+        },
+        2_020,
+    );
+    assert!(matches!(app.modal, AppModal::Elicitation { .. }));
+    assert_eq!(app.view.divider_drag, None);
+    assert!(!app.view.divider_width_dirty);
+    let drag2 = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 12,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_030,
+    );
+    let up2 = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lr.x + 12,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_040,
+    );
+    assert!(drag2.is_empty());
+    assert!(up2.is_empty());
+
+    app.modal = AppModal::None;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr.x,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        3_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 3,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        3_010,
+    );
+    assert!(app.view.divider_drag.is_some());
+    assert!(app.view.divider_width_dirty);
+    app.view.ui_config.keymaps.leader_mode = "alt+space".into();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 3_020);
+    assert!(app.modal.is_leader());
+    assert_eq!(app.view.divider_drag, None);
+    assert!(!app.view.divider_width_dirty);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 3_025);
+    assert!(!app.modal.is_open());
+    let up3 = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lr.x + 6,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        3_030,
+    );
+    assert!(up3.is_empty(), "keyboard-opened and closed modal must not leak stale PostConfig");
+}
+
+#[test]
+fn usage_modal_row_click_updates_cursor_and_r_shows_refreshing_until_quota_updated() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup};
+    use agy_protocol::wire::AgyCommandRequest;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let snap = QuotaSnapshot {
+        fetched_at_ms: 1_000,
+        groups: vec![QuotaGroup {
+            key: "gemini".into(),
+            name: "Gemini".into(),
+            short_name: "GEM".into(),
+            buckets: vec![
+                QuotaBucket {
+                    id: "gem-5h".into(),
+                    window: "5h".into(),
+                    remaining_pct: 80,
+                    reset_at_ms: Some(2_000_000),
+                    disabled: false,
+                },
+                QuotaBucket {
+                    id: "gem-wk".into(),
+                    window: "wk".into(),
+                    remaining_pct: 64,
+                    reset_at_ms: Some(3_000_000),
+                    disabled: false,
+                },
+            ],
+        }],
+    };
+    app.replica.quota = snap.clone();
+    let _ = app.dispatch_slash_command(SlashCommand::Usage, 1_100);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_100,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+    let (row_rect, row_idx) = app
+        .view
+        .hit_map
+        .usage_row_hitboxes
+        .iter()
+        .copied()
+        .find(|(_, idx)| *idx == 2)
+        .expect("bucket row hitbox");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row_rect.x + 1,
+            row: row_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_150,
+    );
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.cursor_idx, row_idx);
+    } else {
+        panic!("expected Usage modal");
+    }
+
+    let r_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 1_200);
+    assert!(matches!(
+        r_cmds.as_slice(),
+        [HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+    ));
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_250);
+    })
+    .unwrap();
+    let buf_text = |t: &Terminal<TestBackend>| {
+        let b = t.backend().buffer();
+        let mut s = String::new();
+        for y in 0..b.area.height {
+            for x in 0..b.area.width {
+                s.push_str(b[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    };
+    assert!(buf_text(&term).contains("refreshing"));
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::QuotaUpdated { quota: snap },
+        },
+        1_300,
+    );
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_350);
+    })
+    .unwrap();
+    assert!(!buf_text(&term).contains("refreshing"));
+}
+
+#[test]
+fn rf1_divider_drag_invalidates_double_click_and_noop_double_click_skips_post_config() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let render_once = |t: &mut Terminal<TestBackend>, a: &mut App, now: u64| {
+        let mut out = None;
+        t.draw(|f| {
+            out = Some(crate::ui::render(f, &a.replica, &a.view, &a.modal, &th, now));
+        })
+        .unwrap();
+        a.apply_frame_output(out.unwrap());
+    };
+
+    render_once(&mut term, &mut app, 100);
+    let lr = app.view.hit_map.left_rule_rect.expect("left_rule");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr.x,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr.x + 4,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_050,
+    );
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lr.x + 4,
+            row: lr.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_100,
+    );
+    assert!(matches!(up_cmds.as_slice(), [HubCommand::PostConfig(_)]));
+    let dragged_width = app.view.ui_config.session_mux.sidebar_width;
+    assert!(dragged_width.is_some());
+
+    render_once(&mut term, &mut app, 1_150);
+    let lr2 = app.view.hit_map.left_rule_rect.expect("left_rule 2");
+    let click_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_200,
+    );
+    assert!(click_cmds.is_empty());
+    assert_eq!(app.view.ui_config.session_mux.sidebar_width, dragged_width);
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_000,
+    );
+    let dbl_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        2_200,
+    );
+    assert_eq!(app.view.ui_config.session_mux.sidebar_width, None);
+    assert!(matches!(dbl_cmds.as_slice(), [HubCommand::PostConfig(_)]));
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        3_000,
+    );
+    let noop_dbl_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr2.x,
+            row: lr2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        3_200,
+    );
+    assert!(noop_dbl_cmds.is_empty());
+    assert_eq!(app.view.ui_config.session_mux.sidebar_width, None);
+
+    // Round-trip drag (+4 then back to origin) skips PostConfig while clearing last_divider_click.
+    render_once(&mut term, &mut app, 3_500);
+    let lr3 = app.view.hit_map.left_rule_rect.expect("left_rule 3");
+    app.view.ui_config.session_mux.sidebar_width = Some(lr3.x);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr3.x,
+            row: lr3.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        4_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr3.x + 4,
+            row: lr3.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        4_050,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: lr3.x,
+            row: lr3.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        4_075,
+    );
+    let roundtrip_up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lr3.x,
+            row: lr3.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        4_100,
+    );
+    assert!(roundtrip_up_cmds.is_empty());
+    assert!(app.view.last_divider_click.is_none());
+
+    // Single divider click followed by open_model_picker cancels drag and clears last_divider_click.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lr3.x,
+            row: lr3.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_000,
+    );
+    assert!(app.view.last_divider_click.is_some());
+    crate::reduce::action::open_model_picker(&mut app);
+    assert!(app.view.divider_drag.is_none());
+    assert!(app.view.divider_drag_origin.is_none());
+    assert!(app.view.last_divider_click.is_none());
+}
+
+#[test]
+fn rf3_usage_modal_clamps_on_session_remove_archive_and_supports_page_keys() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup, QuotaSnapshot};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let s1_id = s1.id.clone();
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
+    app.replica.quota = QuotaSnapshot {
+        groups: vec![QuotaGroup {
+            key: "gemini".to_string(),
+            name: "Gemini".to_string(),
+            short_name: "GEM".to_string(),
+            buckets: vec![
+                QuotaBucket {
+                    id: "gem-5h".to_string(),
+                    window: "5h".to_string(),
+                    remaining_pct: 80,
+                    reset_at_ms: None,
+                    disabled: false,
+                },
+                QuotaBucket {
+                    id: "gem-wk".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_pct: 40,
+                    reset_at_ms: None,
+                    disabled: false,
+                },
+            ],
+        }],
+        fetched_at_ms: 1_000,
+    };
+
+    let _ = crate::reduce::action::open_usage_modal(&mut app, 1_100);
+    if let AppModal::Usage(ref mut us) = app.modal {
+        us.cursor_idx = 2;
+    } else {
+        panic!("expected Usage modal");
+    }
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionRemoved {
+                session_id: s1_id.to_string(),
+            },
+        },
+        1_200,
+    );
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.cursor_idx, 1);
+    } else {
+        panic!("expected Usage modal");
+    }
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_250);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("› wk"));
+
+    let mut archived = s1;
+    archived.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 1_300,
+        parked_before_archive: false,
+    };
+    app.replica.sessions.insert(s1_id.clone(), archived.clone());
+    app.view.viewed_session_id = Some(s1_id);
+    if let AppModal::Usage(ref mut us) = app.modal {
+        us.cursor_idx = 2;
+    }
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 3,
+            payload: HubPayload::SessionUpsert { session: archived },
+        },
+        1_300,
+    );
+    if let AppModal::Usage(ref us) = app.modal {
+        assert_eq!(us.cursor_idx, 1);
+    } else {
+        panic!("expected Usage modal");
+    }
+
+    let extra_buckets: Vec<QuotaBucket> = (0..8)
+        .map(|i| QuotaBucket {
+            id: format!("gem-{i}"),
+            window: "5h".to_string(),
+            remaining_pct: 70,
+            reset_at_ms: None,
+            disabled: false,
+        })
+        .collect();
+    app.replica.quota.groups[0].buckets = extra_buckets;
+    if let AppModal::Usage(ref mut us) = app.modal {
+        us.cursor_idx = 0;
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 1_400);
+    assert!(matches!(app.modal, AppModal::Usage(ref us) if us.cursor_idx == 5));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 1_450);
+    assert!(matches!(app.modal, AppModal::Usage(ref us) if us.cursor_idx == 7));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), 1_500);
+    assert!(matches!(app.modal, AppModal::Usage(ref us) if us.cursor_idx == 2));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), 1_550);
+    assert!(matches!(app.modal, AppModal::Usage(ref us) if us.cursor_idx == 0));
+}
+
+#[test]
+fn rf4_non_pane_click_and_modal_open_clear_pane_drag_selection() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 100));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    let center = app.view.hit_map.pane_rects[1];
+    let left_rule = app.view.hit_map.left_rule_rect.expect("left_rule");
+    let hud = app.view.hit_map.usage_hud_rect.expect("usage_hud");
+
+    let begin_drag = |a: &mut App| {
+        let _ = a.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: center.x + 1,
+                row: center.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            1_000,
+        );
+        assert!(a.view.drag_selection.active);
+    };
+
+    begin_drag(&mut app);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: left_rule.x,
+            row: left_rule.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_050,
+    );
+    assert!(!app.view.drag_selection.active);
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: center.x + 5,
+            row: center.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_060,
+    );
+    assert!(!up_cmds.iter().any(|c| matches!(c, HubCommand::CopyOsc52(_))));
+
+    begin_drag(&mut app);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hud.x + 1,
+            row: hud.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_100,
+    );
+    assert!(!app.view.drag_selection.active);
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: center.x + 5,
+            row: center.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_110,
+    );
+    assert!(!up_cmds.iter().any(|c| matches!(c, HubCommand::CopyOsc52(_))));
+    app.modal = AppModal::None;
+
+    begin_drag(&mut app);
+    let _ = crate::reduce::action::open_usage_modal(&mut app, 1_200);
+    assert!(!app.view.drag_selection.active);
+    let up_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: center.x + 5,
+            row: center.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_210,
+    );
+    assert!(!up_cmds.iter().any(|c| matches!(c, HubCommand::CopyOsc52(_))));
+    app.modal = AppModal::None;
+
+    begin_drag(&mut app);
+    crate::reduce::action::open_model_picker(&mut app);
+    assert!(!app.view.drag_selection.active);
+    app.modal = AppModal::None;
+
+    begin_drag(&mut app);
+    app.open_switcher("", 1_300);
+    assert!(!app.view.drag_selection.active);
+}
+
+#[test]
+fn rf5_coalesce_fetch_ui_config_and_preserve_active_divider_drag() {
+    use agy_protocol::config_dto::PiAgyConfig;
+
+    let deduped = coalesce_batch_commands(vec![
+        HubCommand::FetchUiConfig,
+        HubCommand::FetchUiConfig,
+    ]);
+    assert_eq!(deduped, vec![HubCommand::FetchUiConfig]);
+
+    let suppressed = coalesce_batch_commands(vec![
+        HubCommand::FetchUiConfig,
+        HubCommand::RequestBootstrap,
+        HubCommand::FetchUiConfig,
+    ]);
+    assert_eq!(suppressed, vec![HubCommand::RequestBootstrap]);
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    app.view.divider_drag = Some(crate::state::view::DividerDragSide::Left);
+    app.view.ui_config.session_mux.sidebar_width = Some(28);
+    app.view.ui_config.margin_overview.sidebar_width = Some(30);
+
+    let mut incoming = PiAgyConfig::default();
+    incoming.session_mux.sidebar_width = Some(40);
+    incoming.margin_overview.sidebar_width = Some(42);
+    incoming.auto_compact.warn_pct = Some(73);
+
+    app.view.apply_incoming_ui_config(incoming);
+    assert_eq!(app.view.ui_config.session_mux.sidebar_width, Some(28));
+    assert_eq!(app.view.ui_config.margin_overview.sidebar_width, Some(42));
+    assert_eq!(app.view.ui_config.auto_compact.warn_pct, Some(73));
+}
+
+#[test]
+fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
+    use agy_protocol::session::{MarginPreview, QuotaBucket, QuotaGroup, QuotaSnapshot};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Main")]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(true),
+    );
+    let mut s_narrow = sample_session("s2", 2, "Narrow");
+    s_narrow.margin_preview = MarginPreview {
+        outcome_label: Some("ok".to_string()),
+        outcome_kind: Some("success".to_string()),
+        diag_ok: true,
+        diag_errors: 0,
+        watchdog_ok: false,
+        ..Default::default()
+    };
+    let mut term = Terminal::new(TestBackend::new(16, 12)).unwrap();
+    app.replica.sessions.clear();
+    app.replica
+        .sessions
+        .insert(s_narrow.id.clone(), s_narrow.clone());
+    app.view.viewed_session_id = Some(s_narrow.id.clone());
+    app.sync_frozen_slots(100);
+    term.draw(|f| {
+        let mut hm = crate::state::view::UiHitMap::default();
+        let _ = crate::ui::triage_sidebar::render_triage_sidebar(
+            f,
+            f.area(),
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            100,
+            &mut hm,
+        );
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let mut narrow_screen = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            narrow_screen.push_str(buf[(x, y)].symbol());
+        }
+        narrow_screen.push('\n');
+    }
+    assert!(
+        narrow_screen.contains("ok · !watch"),
+        "expected full 'ok · !watch' in 11-col inner budget, got:\n{narrow_screen}"
+    );
+
+    let mut s_bold = sample_session("s3", 3, "Bold");
+    s_bold.margin_preview = MarginPreview {
+        diag_ok: false,
+        diag_errors: 0,
+        watchdog_ok: false,
+        ..Default::default()
+    };
+    app.replica.sessions.clear();
+    app.replica.sessions.insert(s_bold.id.clone(), s_bold);
+    app.sync_frozen_slots(100);
+    let mut term_wide = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    term_wide
+        .draw(|f| {
+            let mut hm = crate::state::view::UiHitMap::default();
+            let _ = crate::ui::triage_sidebar::render_triage_sidebar(
+                f,
+                f.area(),
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                100,
+                &mut hm,
+            );
+        })
+        .unwrap();
+    let wb = term_wide.backend().buffer();
+    let mut diag_bold = false;
+    let mut watch_bold = false;
+    for y in 0..wb.area.height {
+        let row: String = (0..wb.area.width).map(|x| wb[(x, y)].symbol()).collect();
+        if let Some(byte_idx) = row.find("!diag") {
+            let x = row[..byte_idx].width() as u16;
+            diag_bold = wb[(x, y)].modifier.contains(Modifier::BOLD);
+        }
+        if let Some(byte_idx) = row.find("!watch") {
+            let x = row[..byte_idx].width() as u16;
+            watch_bold = wb[(x, y)].modifier.contains(Modifier::BOLD);
+        }
+    }
+    assert!(diag_bold, "!diag should be BOLD when no_bg = true");
+    assert!(watch_bold, "!watch should be BOLD when no_bg = true");
+
+    app.replica.quota = QuotaSnapshot {
+        groups: vec![QuotaGroup {
+            key: "claude".to_string(),
+            name: "Claude".to_string(),
+            short_name: "CLD".to_string(),
+            buckets: vec![QuotaBucket {
+                id: "cld-wk".to_string(),
+                window: "weekly".to_string(),
+                remaining_pct: 40,
+                reset_at_ms: None,
+                disabled: false,
+            }],
+        }],
+        fetched_at_ms: 1_000,
+    };
+    let _ = crate::reduce::action::open_usage_modal(&mut app, 1_100);
+    let mut term_usage = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term_usage
+        .draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_100);
+        })
+        .unwrap();
+    let ub = term_usage.backend().buffer();
+    let mut pct_bold = false;
+    for y in 0..ub.area.height {
+        let row: String = (0..ub.area.width).map(|x| ub[(x, y)].symbol()).collect();
+        if let Some(byte_idx) = row.find("40%") {
+            let x = row[..byte_idx].width() as u16;
+            pct_bold = ub[(x, y)].modifier.contains(Modifier::BOLD);
+        }
+    }
+    assert!(pct_bold, "WarningAmber quota pct should be BOLD when no_bg = true");
+
+    let missing_12 = crate::ui::margin_dock::quota_weekly_hud_line(
+        &app.replica,
+        &app.view,
+        &th,
+        "gemini",
+        "Gemini",
+        12,
+    );
+    let missing_12_text: String = missing_12.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(missing_12_text, "Gem --%");
+    assert!(missing_12_text.width() <= 12);
+
+    let trunc_5 = crate::ui::margin_dock::quota_weekly_hud_line(
+        &app.replica,
+        &app.view,
+        &th,
+        "gemini",
+        "Gemini",
+        5,
+    );
+    let trunc_5_text: String = trunc_5.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(trunc_5_text, "Gem -");
+    assert!(trunc_5_text.width() <= 5);
+
+    for w in 1u16..=25 {
+        app.replica.quota.groups[0].buckets[0].remaining_pct = 100;
+        app.replica.quota.groups[0].buckets[0].disabled = false;
+        let enabled_line = crate::ui::margin_dock::quota_weekly_hud_line(
+            &app.replica,
+            &app.view,
+            &th,
+            "claude",
+            "Claude",
+            w,
+        );
+        let enabled_text: String = enabled_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            enabled_text.width() <= w as usize,
+            "enabled overflow at w={w}: {enabled_text:?}"
+        );
+
+        app.replica.quota.groups[0].buckets[0].disabled = true;
+        let disabled_line = crate::ui::margin_dock::quota_weekly_hud_line(
+            &app.replica,
+            &app.view,
+            &th,
+            "claude",
+            "Claude",
+            w,
+        );
+        let disabled_text: String = disabled_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            disabled_text.width() <= w as usize,
+            "disabled overflow at w={w}: {disabled_text:?}"
+        );
+
+        let missing_line = crate::ui::margin_dock::quota_weekly_hud_line(
+            &app.replica,
+            &app.view,
+            &th,
+            "gemini",
+            "Gemini",
+            w,
+        );
+        let missing_text: String = missing_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            missing_text.width() <= w as usize,
+            "missing overflow at w={w}: {missing_text:?}"
+        );
+    }
+
+    let off_12 = crate::ui::margin_dock::quota_weekly_hud_line(
+        &app.replica,
+        &app.view,
+        &th,
+        "claude",
+        "Claude",
+        12,
+    );
+    let off_12_text: String = off_12.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(off_12_text, "Cld off");
+    assert!(off_12_text.width() <= 12);
+}

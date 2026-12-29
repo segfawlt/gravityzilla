@@ -17,7 +17,14 @@ use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
+
+static ACTIVE_TTY_GUARD: AtomicBool = AtomicBool::new(false);
+static ACTIVE_KITTY_GUARD: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: Once = Once::new();
 
 pub const BARE_ALT_MAX_MS: u64 = 250;
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
@@ -41,6 +48,36 @@ pub struct TerminalGuard {
     restored: bool,
 }
 
+pub(crate) fn restore_terminal_from_atomics() -> bool {
+    let was_tty = ACTIVE_TTY_GUARD.swap(false, Ordering::SeqCst);
+    let was_kitty = ACTIVE_KITTY_GUARD.swap(false, Ordering::SeqCst);
+    if !was_tty {
+        return false;
+    }
+    let mut stdout = io::stdout();
+    if was_kitty {
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
+    true
+}
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = restore_terminal_from_atomics();
+            prev(info);
+        }));
+    });
+}
+
 impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -50,23 +87,32 @@ impl TerminalGuard {
             false
         };
         if is_tty {
+            install_terminal_panic_hook();
             enable_raw_mode()?;
+            ACTIVE_TTY_GUARD.store(true, Ordering::SeqCst);
             let mut stdout = io::stdout();
-            execute!(
+            if let Err(e) = execute!(
                 stdout,
                 EnterAlternateScreen,
                 EnableMouseCapture,
                 EnableBracketedPaste
-            )?;
+            ) {
+                let _ = restore_terminal_from_atomics();
+                return Err(e);
+            }
             if kitty_keyboard {
-                execute!(
+                ACTIVE_KITTY_GUARD.store(true, Ordering::SeqCst);
+                if let Err(e) = execute!(
                     stdout,
                     PushKeyboardEnhancementFlags(
                         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                             | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
                             | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                     )
-                )?;
+                ) {
+                    let _ = restore_terminal_from_atomics();
+                    return Err(e);
+                }
             }
         }
         Ok(Self {
@@ -83,6 +129,10 @@ impl TerminalGuard {
             return;
         }
         self.restored = true;
+        if self.caps.is_tty {
+            ACTIVE_TTY_GUARD.store(false, Ordering::SeqCst);
+            ACTIVE_KITTY_GUARD.store(false, Ordering::SeqCst);
+        }
         let mut stdout = io::stdout();
         if self.caps.kitty_keyboard {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
@@ -252,7 +302,6 @@ impl PaneDragSelection {
                 .get(rel_row)
                 .map(String::as_str)
                 .unwrap_or("");
-            let chars: Vec<char> = line.chars().collect();
             let start_c = if abs_row == sr {
                 usize::from(sc.saturating_sub(self.bounds.x))
             } else {
@@ -265,9 +314,27 @@ impl PaneDragSelection {
                 pane_w
             }
             .min(pane_w);
-            let slice_end = end_c.min(chars.len());
-            let slice_start = start_c.min(slice_end);
-            let segment: String = chars[slice_start..slice_end].iter().collect();
+            let mut segment = String::new();
+            let mut col = 0usize;
+            let mut last_selected = false;
+            for ch in line.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w == 0 {
+                    if last_selected {
+                        segment.push(ch);
+                    }
+                    continue;
+                }
+                if col >= end_c {
+                    break;
+                }
+                let ch_end = col.saturating_add(w);
+                last_selected = ch_end > start_c && col < end_c;
+                if last_selected {
+                    segment.push(ch);
+                }
+                col = ch_end;
+            }
             out.push(segment.trim_end_matches(' ').to_string());
         }
         out.join("\n")
@@ -1157,5 +1224,40 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_drag_selection_slices_cjk_by_display_width() {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 2,
+        };
+        let lines = vec!["你好世界abc".to_string()];
+
+        let mut sel_ascii = PaneDragSelection::begin(PaneId::CenterChat, bounds, 8, 0).unwrap();
+        sel_ascii.update_drag(10, 0);
+        assert_eq!(sel_ascii.extract_text(&lines), "abc");
+
+        let mut sel_cjk = PaneDragSelection::begin(PaneId::CenterChat, bounds, 0, 0).unwrap();
+        sel_cjk.update_drag(3, 0);
+        assert_eq!(sel_cjk.extract_text(&lines), "你好");
+
+        let combining = vec!["e\u{0301}x\u{0308}".to_string()];
+        let sel_first = PaneDragSelection::begin(PaneId::CenterChat, bounds, 0, 0).unwrap();
+        assert_eq!(sel_first.extract_text(&combining), "e\u{0301}");
+        let sel_second = PaneDragSelection::begin(PaneId::CenterChat, bounds, 1, 0).unwrap();
+        assert_eq!(sel_second.extract_text(&combining), "x\u{0308}");
+    }
+
+    #[test]
+    fn restore_terminal_from_atomics_is_idempotent_without_tty() {
+        ACTIVE_TTY_GUARD.store(false, Ordering::SeqCst);
+        ACTIVE_KITTY_GUARD.store(true, Ordering::SeqCst);
+        assert!(!restore_terminal_from_atomics());
+        assert!(!ACTIVE_TTY_GUARD.load(Ordering::SeqCst));
+        assert!(!ACTIVE_KITTY_GUARD.load(Ordering::SeqCst));
+        assert!(!restore_terminal_from_atomics());
     }
 }

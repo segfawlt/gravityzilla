@@ -16,13 +16,14 @@ use crate::widgets::picker_state::clamp_effort;
 
 pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u64) -> Vec<HubCommand> {
     let drains = command_drains_attachments(&cmd);
-    match cmd {
+    let cmds = match cmd {
         SlashCommand::Agy(action) => match action {
             AgyCmdAction::Status => vec![HubCommand::AgyCommand(AgyCommandRequest::AuthStatus)],
             AgyCmdAction::Sessions => {
                 crate::reduce::action::open_switcher(app, "", now_ms);
+                let cwd = active_non_home_cwd(app);
                 vec![HubCommand::AgyCommand(AgyCommandRequest::ListSavedSessions {
-                    cwd: app.view.default_cwd.clone(),
+                    cwd,
                 })]
             }
             AgyCmdAction::Login => {
@@ -66,6 +67,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
             Vec::new()
         }
+        SlashCommand::Usage => crate::reduce::action::open_usage_modal(app, now_ms),
         SlashCommand::OpenFolder {
             path,
             worktree_slug,
@@ -187,6 +189,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             })]
         }
         SlashCommand::Reload => {
+            app.view.refresh_env_thresholds();
             app.view.status_banner = Some("Reloading configuration...".to_string());
             vec![HubCommand::ReloadConfig]
         }
@@ -529,7 +532,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
             GwCmdAction::Open(cid) => vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                 cid,
-                cwd: app.view.default_cwd.clone(),
+                cwd: active_non_home_cwd(app),
             })],
             GwCmdAction::OpenActive => {
                 if let Some(cid) = crate::queries::sessions::active_summary(&app.replica, &app.view).and_then(|s| {
@@ -539,7 +542,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 }) {
                     vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                         cid,
-                        cwd: app.view.default_cwd.clone(),
+                        cwd: active_non_home_cwd(app),
                     })]
                 } else {
                     crate::reduce::action::open_switcher(app, "@", now_ms);
@@ -620,5 +623,18 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 },
             }]
         }
+    };
+    if app.modal.is_open() {
+        app.view.cancel_divider_drag();
     }
+    cmds
+}
+
+fn active_non_home_cwd(app: &App) -> String {
+    if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
+        && !crate::queries::sessions::is_active_cwd_home(&app.replica, &app.view)
+    {
+        return active.cwd.clone();
+    }
+    app.view.default_cwd.clone()
 }
