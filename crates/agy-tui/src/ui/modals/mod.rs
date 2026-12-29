@@ -4,6 +4,7 @@ mod leader;
 mod model_picker;
 mod switcher;
 mod triage_editor;
+mod usage;
 
 pub use leader::render_far_right_leader_rail;
 
@@ -25,6 +26,7 @@ use leader::render_leader_overlay;
 use model_picker::render_model_picker_modal;
 use switcher::render_switcher_modal;
 use triage_editor::render_triage_editor_modal;
+use usage::render_usage_modal;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_modal(
@@ -122,6 +124,9 @@ pub fn render_modal(
         } => render_saved_acp_sessions_modal(frame, area, entries, *cursor_idx, th),
         AppModal::HomeDirGuard { selected_idx } => {
             render_home_dir_guard_modal(frame, area, *selected_idx, th, hit_map)
+        }
+        AppModal::Usage(us) => {
+            render_usage_modal(frame, area, replica, view, us, th, now_ms, hit_map)
         }
     }
 }

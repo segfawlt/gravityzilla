@@ -64,7 +64,20 @@ pub fn split_workspace_v6(
     right_mode: RightDockMode,
     leader_rail: bool,
 ) -> WorkspaceSlotsV6 {
+    split_workspace_v6_with_widths(area, show_left, show_right, right_mode, leader_rail, None, None)
+}
+
+pub fn split_workspace_v6_with_widths(
+    area: Rect,
+    show_left: bool,
+    show_right: bool,
+    right_mode: RightDockMode,
+    leader_rail: bool,
+    custom_left_w: Option<u16>,
+    custom_right_w: Option<u16>,
+) -> WorkspaceSlotsV6 {
     let cols = area.width as u32;
+    let min_center = 36u16;
     if area.width >= 106 {
         let compact_w = ((cols * 16) / 100).clamp(22, 25) as u16;
         let effective_left = if leader_rail && show_right {
@@ -78,35 +91,22 @@ pub fn split_workspace_v6(
 
         let (left_w, left_rule_w, center_w, right_rule_w, right_w) =
             if show_right && right_mode == RightDockMode::Btw {
-                let lw = if effective_left { compact_w } else { 0 };
-                let lrw = u16::from(effective_left);
-                let rem = avail_after_far.saturating_sub(lw + lrw + 1);
-                let cw = rem / 2;
-                let rw = rem.saturating_sub(cw);
-                (lw, lrw, cw, 1, rw)
-            } else {
-                let both = effective_left && show_right;
                 let mut lw = if effective_left {
-                    if both {
-                        ((cols * 23) / 100).clamp(26, 34) as u16
-                    } else {
-                        ((cols * 24) / 100).clamp(26, 36) as u16
-                    }
-                } else {
-                    0
-                };
-                let mut rw = if show_right {
-                    if both {
-                        ((cols * 23) / 100).clamp(31, 36) as u16
-                    } else {
-                        ((cols * 26) / 100).clamp(31, 44) as u16
-                    }
+                    custom_left_w
+                        .map(|w| w.clamp(18, 80))
+                        .unwrap_or(compact_w)
                 } else {
                     0
                 };
                 let lrw = u16::from(effective_left);
-                let rrw = u16::from(show_right);
-                let min_center = 36u16;
+                let mut rw = if let Some(crw) = custom_right_w {
+                    crw.clamp(22, 90)
+                } else {
+                    let rem = avail_after_far.saturating_sub(lw + lrw + 1);
+                    let cw = rem / 2;
+                    rem.saturating_sub(cw)
+                };
+                let rrw = 1u16;
                 let mut used = lw + lrw + rw + rrw;
                 if avail_after_far < used + min_center {
                     let mut deficit = (used + min_center).saturating_sub(avail_after_far);
@@ -115,8 +115,50 @@ pub fn split_workspace_v6(
                         rw -= cut;
                         deficit -= cut;
                     }
-                    if deficit > 0 && lw > 20 {
-                        let cut = deficit.min(lw - 20);
+                    if deficit > 0 && lw > 18 {
+                        let cut = deficit.min(lw - 18);
+                        lw -= cut;
+                    }
+                    used = lw + lrw + rw + rrw;
+                }
+                let cw = avail_after_far.saturating_sub(used);
+                (lw, lrw, cw, rrw, rw)
+            } else {
+                let both = effective_left && show_right;
+                let mut lw = if effective_left {
+                    custom_left_w.map(|w| w.clamp(18, 80)).unwrap_or_else(|| {
+                        if both {
+                            ((cols * 23) / 100).clamp(26, 34) as u16
+                        } else {
+                            ((cols * 24) / 100).clamp(26, 36) as u16
+                        }
+                    })
+                } else {
+                    0
+                };
+                let mut rw = if show_right {
+                    custom_right_w.map(|w| w.clamp(22, 90)).unwrap_or_else(|| {
+                        if both {
+                            ((cols * 23) / 100).clamp(31, 36) as u16
+                        } else {
+                            ((cols * 26) / 100).clamp(31, 44) as u16
+                        }
+                    })
+                } else {
+                    0
+                };
+                let lrw = u16::from(effective_left);
+                let rrw = u16::from(show_right);
+                let mut used = lw + lrw + rw + rrw;
+                if avail_after_far < used + min_center {
+                    let mut deficit = (used + min_center).saturating_sub(avail_after_far);
+                    if rw > 22 {
+                        let cut = deficit.min(rw - 22);
+                        rw -= cut;
+                        deficit -= cut;
+                    }
+                    if deficit > 0 && lw > 18 {
+                        let cut = deficit.min(lw - 18);
                         lw -= cut;
                     }
                     used = lw + lrw + rw + rrw;
@@ -177,8 +219,12 @@ pub fn split_workspace_v6(
             far_right,
         }
     } else if area.width >= 80 && show_right {
-        let right_w = ((cols * 28) / 100).clamp(28, 34) as u16;
-        let right_w = right_w.min(area.width.saturating_sub(41));
+        let default_rw = ((cols * 28) / 100).clamp(28, 34) as u16;
+        let max_rw = area.width.saturating_sub(min_center + 1);
+        let right_w = custom_right_w
+            .map(|w| w.clamp(22, 90))
+            .unwrap_or(default_rw)
+            .min(max_rw);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -250,13 +296,20 @@ pub fn render(
             &mut hit_map,
         ));
     } else {
-        let slots = split_workspace_v6(
+        let slots = split_workspace_v6_with_widths(
             area,
             view.show_left_sidebar,
             view.show_right_dock,
             view.right_dock_mode,
             leader_rail_visible,
+            view.ui_config.session_mux.sidebar_width,
+            view.ui_config.margin_overview.sidebar_width,
         );
+        hit_map.slot_left = slots.left;
+        hit_map.slot_center = slots.center;
+        hit_map.slot_right = slots.right;
+        hit_map.left_rule_rect = slots.left_rule;
+        hit_map.right_rule_rect = slots.right_rule;
         if let Some(left) = slots.left {
             let (max_sc, rows) = triage_sidebar::render_triage_sidebar(
                 frame,
@@ -272,10 +325,16 @@ pub fn render(
             left_row_count = Some(rows);
         }
         if let Some(lr) = slots.left_rule {
-            render_vertical_rule(frame, lr, theme.rule_style(view.focus == FocusPane::LeftSessions));
+            let active = view.focus == FocusPane::LeftSessions
+                || (!modal.is_open()
+                    && view.divider_drag == Some(crate::state::view::DividerDragSide::Left));
+            render_vertical_rule(frame, lr, theme.rule_style(active));
         }
         if let Some(rr) = slots.right_rule {
-            render_vertical_rule(frame, rr, theme.rule_style(view.focus == FocusPane::RightDock));
+            let active = view.focus == FocusPane::RightDock
+                || (!modal.is_open()
+                    && view.divider_drag == Some(crate::state::view::DividerDragSide::Right));
+            render_vertical_rule(frame, rr, theme.rule_style(active));
         }
         if let Some(right) = slots.right {
             let (mm, bm) = margin_dock::render_right_dock(

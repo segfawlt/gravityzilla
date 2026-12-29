@@ -311,6 +311,7 @@ async fn execute_hub_command(
             Ok(resp) => {
                 app.view.status_banner = Some(resp.message);
                 if !resp.saved_sessions.is_empty() {
+                    app.view.cancel_divider_drag();
                     app.modal = AppModal::SavedAcpSessions {
                         entries: resp.saved_sessions,
                         cursor_idx: 0,

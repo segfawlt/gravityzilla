@@ -8,12 +8,20 @@ pub const AUTO_COMPACT_DEFAULT_TOKENS: u64 = 300_000;
 pub const GEMINI_WEB_MIN_TIMEOUT_MS: u64 = 5_000;
 pub const GEMINI_WEB_DEFAULT_TIMEOUT_MS: u64 = 1_200_000;
 pub const DEFAULT_GEMINI_WEB_URL: &str = "http://127.0.0.1:8787";
+pub const SIDEBAR_LEFT_MIN_WIDTH: u16 = 18;
+pub const SIDEBAR_LEFT_MAX_WIDTH: u16 = 80;
+pub const SIDEBAR_RIGHT_MIN_WIDTH: u16 = 22;
+pub const SIDEBAR_RIGHT_MAX_WIDTH: u16 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoCompactConfig {
     pub enabled: bool,
     pub threshold_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crit_pct: Option<u8>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -23,6 +31,8 @@ impl Default for AutoCompactConfig {
         Self {
             enabled: true,
             threshold_tokens: AUTO_COMPACT_DEFAULT_TOKENS,
+            warn_pct: None,
+            crit_pct: None,
             extra: BTreeMap::new(),
         }
     }
@@ -94,6 +104,8 @@ impl GeminiWebConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionMuxConfig {
     pub sidebar_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
     pub archived_sessions: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -103,6 +115,8 @@ pub struct SessionMuxConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct MarginOverviewConfig {
     pub sidebar_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -236,6 +250,26 @@ impl PiAgyConfig {
             .auto_compact
             .threshold_tokens
             .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
+        if let Some(warn) = self.auto_compact.warn_pct {
+            self.auto_compact.warn_pct = Some(warn.clamp(1, 99));
+        }
+        if let Some(crit) = self.auto_compact.crit_pct {
+            let crit_min = self
+                .auto_compact
+                .warn_pct
+                .unwrap_or(65)
+                .saturating_add(1)
+                .min(100);
+            self.auto_compact.crit_pct = Some(crit.clamp(crit_min, 100));
+        }
+        if let Some(w) = self.session_mux.sidebar_width {
+            self.session_mux.sidebar_width =
+                Some(w.clamp(SIDEBAR_LEFT_MIN_WIDTH, SIDEBAR_LEFT_MAX_WIDTH));
+        }
+        if let Some(w) = self.margin_overview.sidebar_width {
+            self.margin_overview.sidebar_width =
+                Some(w.clamp(SIDEBAR_RIGHT_MIN_WIDTH, SIDEBAR_RIGHT_MAX_WIDTH));
+        }
         self.gemini_web.timeout_ms = self.gemini_web.timeout_ms.max(GEMINI_WEB_MIN_TIMEOUT_MS);
         self.model_effort.hidden_providers =
             normalize_sorted_dedup_list(std::mem::take(&mut self.model_effort.hidden_providers));
@@ -347,5 +381,56 @@ mod tests {
         assert_eq!(pub_cfg.auto_compact_threshold_pct, 95);
         assert!(!pub_cfg.gemini_web_enabled);
         assert_eq!(pub_cfg.hidden_providers, vec!["gemini-web", "external"]);
+    }
+
+    #[test]
+    fn normalize_clamps_thresholds_and_sidebar_widths() {
+        let mut cfg = PiAgyConfig::default();
+        cfg.auto_compact.warn_pct = Some(0);
+        cfg.auto_compact.crit_pct = Some(0);
+        cfg.session_mux.sidebar_width = Some(5);
+        cfg.margin_overview.sidebar_width = Some(200);
+        cfg.normalize();
+        assert_eq!(cfg.auto_compact.warn_pct, Some(1));
+        assert_eq!(cfg.auto_compact.crit_pct, Some(2));
+        assert_eq!(cfg.session_mux.sidebar_width, Some(SIDEBAR_LEFT_MIN_WIDTH));
+        assert_eq!(
+            cfg.margin_overview.sidebar_width,
+            Some(SIDEBAR_RIGHT_MAX_WIDTH)
+        );
+
+        cfg.auto_compact.warn_pct = Some(120);
+        cfg.auto_compact.crit_pct = Some(50);
+        cfg.session_mux.sidebar_width = Some(120);
+        cfg.margin_overview.sidebar_width = Some(10);
+        cfg.normalize();
+        assert_eq!(cfg.auto_compact.warn_pct, Some(99));
+        assert_eq!(cfg.auto_compact.crit_pct, Some(100));
+        assert_eq!(cfg.session_mux.sidebar_width, Some(SIDEBAR_LEFT_MAX_WIDTH));
+        assert_eq!(
+            cfg.margin_overview.sidebar_width,
+            Some(SIDEBAR_RIGHT_MIN_WIDTH)
+        );
+
+        let mut crit_only = PiAgyConfig::default();
+        crit_only.auto_compact.crit_pct = Some(40);
+        crit_only.normalize();
+        assert_eq!(crit_only.auto_compact.warn_pct, None);
+        assert_eq!(crit_only.auto_compact.crit_pct, Some(66));
+    }
+
+    #[test]
+    fn legacy_json_round_trip_omits_unset_optional_fields() {
+        let legacy = r#"{"autoCompact":{"enabled":true,"thresholdTokens":300000},"sessionMux":{"sidebarHidden":false},"marginOverview":{"sidebarHidden":true}}"#;
+        let parsed: PiAgyConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.auto_compact.warn_pct, None);
+        assert_eq!(parsed.auto_compact.crit_pct, None);
+        assert_eq!(parsed.session_mux.sidebar_width, None);
+        assert_eq!(parsed.margin_overview.sidebar_width, None);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("warnPct"));
+        assert!(!serialized.contains("critPct"));
+        assert!(!serialized.contains("sidebarWidth"));
     }
 }

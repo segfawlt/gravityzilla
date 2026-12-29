@@ -40,6 +40,7 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
     let field_count = req_opt.as_ref().map(|r| r.fields.len()).unwrap_or(0);
 
     if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        app.modal = AppModal::None;
         return vec![HubCommand::ReplyElicitation {
             request_id: req_id,
             req: ElicitationReplyRequest {
@@ -111,13 +112,16 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
     };
 
     match key.code {
-        KeyCode::Esc => vec![HubCommand::ReplyElicitation {
-            request_id: req_id,
-            req: ElicitationReplyRequest {
-                action: ElicitationReplyAction::Cancel,
-                values: BTreeMap::new(),
-            },
-        }],
+        KeyCode::Esc => {
+            app.modal = AppModal::None;
+            vec![HubCommand::ReplyElicitation {
+                request_id: req_id,
+                req: ElicitationReplyRequest {
+                    action: ElicitationReplyAction::Cancel,
+                    values: BTreeMap::new(),
+                },
+            }]
+        }
         KeyCode::Tab | KeyCode::Down => {
             commit_editor(*field_idx, values, text_editor);
             if field_count > 0 {
@@ -136,11 +140,13 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
         }
         KeyCode::Enter => {
             commit_editor(*field_idx, values, text_editor);
+            let accepted_values = values.clone();
+            app.modal = AppModal::None;
             vec![HubCommand::ReplyElicitation {
                 request_id: req_id,
                 req: ElicitationReplyRequest {
                     action: ElicitationReplyAction::Accept,
-                    values: values.clone(),
+                    values: accepted_values,
                 },
             }]
         }
@@ -155,39 +161,41 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
                         values.insert(field.name.clone(), serde_json::Value::Bool(!cur));
                         return Vec::new();
                     }
-                    ElicitFieldKind::Enum { options, multi } if !options.is_empty() => {
-                        if *multi {
-                            let opt_idx = text_editor.cursor % options.len();
-                            let target_opt = &options[opt_idx];
-                            let mut selected: BTreeSet<String> = values
-                                .get(&field.name)
-                                .and_then(serde_json::Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(serde_json::Value::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if !selected.remove(target_opt) {
-                                selected.insert(target_opt.clone());
+                    ElicitFieldKind::Enum { options, multi } => {
+                        if !options.is_empty() {
+                            if *multi {
+                                let opt_idx = text_editor.cursor % options.len();
+                                let target_opt = &options[opt_idx];
+                                let mut selected: BTreeSet<String> = values
+                                    .get(&field.name)
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !selected.remove(target_opt) {
+                                    selected.insert(target_opt.clone());
+                                }
+                                let ordered: Vec<serde_json::Value> = options
+                                    .iter()
+                                    .filter(|o| selected.contains(o.as_str()))
+                                    .cloned()
+                                    .map(serde_json::Value::String)
+                                    .collect();
+                                values
+                                    .insert(field.name.clone(), serde_json::Value::Array(ordered));
+                            } else {
+                                let cur = values
+                                    .get(&field.name)
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let idx = options.iter().position(|o| o == cur).unwrap_or(0);
+                                let next = options[(idx + 1) % options.len()].clone();
+                                values.insert(field.name.clone(), serde_json::Value::String(next));
                             }
-                            let ordered: Vec<serde_json::Value> = options
-                                .iter()
-                                .filter(|o| selected.contains(o.as_str()))
-                                .cloned()
-                                .map(serde_json::Value::String)
-                                .collect();
-                            values
-                                .insert(field.name.clone(), serde_json::Value::Array(ordered));
-                        } else {
-                            let cur = values
-                                .get(&field.name)
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            let idx = options.iter().position(|o| o == cur).unwrap_or(0);
-                            let next = options[(idx + 1) % options.len()].clone();
-                            values.insert(field.name.clone(), serde_json::Value::String(next));
                         }
                         return Vec::new();
                     }
@@ -199,53 +207,60 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
             Vec::new()
         }
         _ => {
-            if let Some(ElicitFieldKind::Enum { options, multi }) = req_opt
+            if let Some(kind) = req_opt
                 .as_ref()
                 .and_then(|r| r.fields.get(*field_idx))
                 .map(|f| &f.kind)
-                && *multi
-                && !options.is_empty()
             {
-                let field_name = req_opt.as_ref().unwrap().fields[*field_idx].name.clone();
-                match key.code {
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        let cur = text_editor.cursor % options.len();
-                        text_editor.cursor = (cur + options.len() - 1) % options.len();
-                        return Vec::new();
-                    }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        let cur = text_editor.cursor % options.len();
-                        text_editor.cursor = (cur + 1) % options.len();
-                        return Vec::new();
-                    }
-                    KeyCode::Char(ch @ '1'..='9') if !ctrl => {
-                        let idx = usize::from((ch as u8) - b'1');
-                        if let Some(target_opt) = options.get(idx) {
-                            text_editor.cursor = idx;
-                            let mut selected: BTreeSet<String> = values
-                                .get(&field_name)
-                                .and_then(serde_json::Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(serde_json::Value::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if !selected.remove(target_opt) {
-                                selected.insert(target_opt.clone());
+                match kind {
+                    ElicitFieldKind::Boolean => return Vec::new(),
+                    ElicitFieldKind::Enum { options, multi } => {
+                        if *multi && !options.is_empty() {
+                            let field_name = req_opt.as_ref().unwrap().fields[*field_idx].name.clone();
+                            match key.code {
+                                KeyCode::Left | KeyCode::Char('h') => {
+                                    let cur = text_editor.cursor % options.len();
+                                    text_editor.cursor = (cur + options.len() - 1) % options.len();
+                                }
+                                KeyCode::Right | KeyCode::Char('l') => {
+                                    let cur = text_editor.cursor % options.len();
+                                    text_editor.cursor = (cur + 1) % options.len();
+                                }
+                                KeyCode::Char(ch @ '1'..='9') if !ctrl => {
+                                    let idx = usize::from((ch as u8) - b'1');
+                                    if let Some(target_opt) = options.get(idx) {
+                                        text_editor.cursor = idx;
+                                        let mut selected: BTreeSet<String> = values
+                                            .get(&field_name)
+                                            .and_then(serde_json::Value::as_array)
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(serde_json::Value::as_str)
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if !selected.remove(target_opt) {
+                                            selected.insert(target_opt.clone());
+                                        }
+                                        let ordered: Vec<serde_json::Value> = options
+                                            .iter()
+                                            .filter(|o| selected.contains(o.as_str()))
+                                            .cloned()
+                                            .map(serde_json::Value::String)
+                                            .collect();
+                                        values.insert(
+                                            field_name,
+                                            serde_json::Value::Array(ordered),
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
-                            let ordered: Vec<serde_json::Value> = options
-                                .iter()
-                                .filter(|o| selected.contains(o.as_str()))
-                                .cloned()
-                                .map(serde_json::Value::String)
-                                .collect();
-                            values.insert(field_name, serde_json::Value::Array(ordered));
                         }
                         return Vec::new();
                     }
-                    _ => return Vec::new(),
+                    _ => {}
                 }
             }
             if crate::input::keymap::apply_readline_key(text_editor, key, app.view.kitty_enhanced) {
@@ -260,6 +275,42 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
             }
             Vec::new()
         }
+    }
+}
+
+pub(crate) fn handle_usage_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    let len = crate::reduce::action::usage_navigable_row_count(&app.replica, &app.view);
+    let AppModal::Usage(us) = &mut app.modal else {
+        return Vec::new();
+    };
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') | KeyCode::Enter => {
+            app.modal = AppModal::None;
+            Vec::new()
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if len > 0 {
+                us.cursor_idx = (us.cursor_idx + 1).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            us.cursor_idx = us.cursor_idx.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            us.cursor_idx = 0;
+            Vec::new()
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            us.cursor_idx = len.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Char('r' | 'R') => {
+            us.refresh_started_at_ms = Some(now_ms);
+            vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+        }
+        _ => Vec::new(),
     }
 }
 

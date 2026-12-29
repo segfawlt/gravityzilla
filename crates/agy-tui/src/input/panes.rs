@@ -727,8 +727,20 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
         return handle_btw_key(app, key);
     }
     match app.view.focus {
-        FocusPane::LeftSessions => return handle_left_sidebar_key(app, key, now_ms),
-        FocusPane::RightDock => return handle_right_dock_key(app, key),
+        FocusPane::LeftSessions => {
+            let cmds = handle_left_sidebar_key(app, key, now_ms);
+            if app.modal.is_open() {
+                app.view.cancel_divider_drag();
+            }
+            return cmds;
+        }
+        FocusPane::RightDock => {
+            let cmds = handle_right_dock_key(app, key);
+            if app.modal.is_open() {
+                app.view.cancel_divider_drag();
+            }
+            return cmds;
+        }
         FocusPane::CenterComposer => {}
     }
 

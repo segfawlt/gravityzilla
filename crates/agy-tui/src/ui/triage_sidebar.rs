@@ -176,16 +176,23 @@ fn margin_preview_lines(
     if let Some(ref outcome) = mp.outcome_label
         && !outcome.trim().is_empty()
     {
-        parts.push((
-            strip_ansi_and_controls(outcome.trim()),
-            th.muted_style(),
-        ));
+        let st = if mp.outcome_kind.is_some() {
+            th.tone_style(
+                crate::queries::telemetry::outcome_tone(mp.outcome_kind.as_deref(), None),
+                false,
+            )
+        } else {
+            th.muted_style()
+        };
+        parts.push((strip_ansi_and_controls(outcome.trim()), st));
     }
-    if mp.diag_errors > 0 {
-        parts.push((
-            format!("diag:{}", mp.diag_errors),
-            Style::default().fg(to_ratatui_color(p.alert_red)),
-        ));
+    if !mp.diag_ok || mp.diag_errors > 0 {
+        let label = if mp.diag_errors > 0 {
+            format!("diag:{}", mp.diag_errors)
+        } else {
+            "!diag".to_string()
+        };
+        parts.push((label, Style::default().fg(to_ratatui_color(p.alert_red))));
     }
     if !mp.watchdog_ok {
         parts.push((
@@ -577,6 +584,7 @@ mod tests {
             outcome_kind: None,
             steps_done: 2,
             steps_total: 4,
+            diag_ok: true,
             diag_errors: 0,
             watchdog_ok: true,
         };

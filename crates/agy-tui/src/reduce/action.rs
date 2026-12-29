@@ -6,13 +6,13 @@ use agy_protocol::session::{
     SessionSummaryLite,
 };
 use agy_protocol::wire::{
-    ActionReplyRequest, CreateSessionRequest, PatchSessionModelRequest,
+    ActionReplyRequest, AgyCommandRequest, CreateSessionRequest, PatchSessionModelRequest,
 };
 
 use crate::app::{App, HubCommand};
 use crate::state::modal::{
     AppModal, FolderPickerState, ModelPickerState, PendingFolderDraft, TriageEditorField,
-    TriageEditorState,
+    TriageEditorState, UsageModalState,
 };
 use crate::state::view::{FocusPane, FrameOutput, PickerRow, RightDockMode};
 use crate::widgets::picker_state::{
@@ -163,6 +163,12 @@ pub(crate) fn flush_expired_freezes(app: &mut App, now_ms: u64) {
     {
         app.view.switcher.flush_pending(now_ms);
     }
+    if let AppModal::Usage(us) = &mut app.modal
+        && let Some(started) = us.refresh_started_at_ms
+        && now_ms.saturating_sub(started) >= 15_000
+    {
+        us.refresh_started_at_ms = None;
+    }
 }
 
 pub(crate) fn take_unsent_home_draft_if_any(app: &mut App) -> Option<(String, Vec<AttachmentPayload>)> {
@@ -280,6 +286,7 @@ pub(crate) fn take_pending_draft_for_session(app: &mut App, summary: &SessionSum
 }
 
 pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
+    app.view.cancel_divider_drag();
     app.view.visual_select.clear();
     app.view.switcher.active_session_id = app
         .view
@@ -303,6 +310,7 @@ pub(crate) fn open_folder_picker(app: &mut App,
     return_to_web_chat: bool,
     _now_ms: u64,
 ) -> Vec<HubCommand> {
+    app.view.cancel_divider_drag();
     app.view.visual_select.clear();
     let cur_cwd = app
         .active_summary()
@@ -329,6 +337,7 @@ pub(crate) fn open_folder_picker(app: &mut App,
 }
 
 pub(crate) fn open_model_picker(app: &mut App) {
+    app.view.cancel_divider_drag();
     app.view.visual_select.clear();
     let mut mp = ModelPickerState::default();
     if let Some((desired, active_model_id)) = app
@@ -344,6 +353,30 @@ pub(crate) fn open_model_picker(app: &mut App) {
         }
     }
     app.modal = AppModal::ModelPicker(mp);
+}
+
+pub(crate) fn usage_navigable_row_count(
+    replica: &crate::state::replica::ReplicaStore,
+    view: &crate::state::view::ClientViewState,
+) -> usize {
+    let ctx_row = usize::from(crate::queries::sessions::active_summary(replica, view).is_some());
+    let bucket_rows: usize = replica.quota.groups.iter().map(|g| g.buckets.len()).sum();
+    (ctx_row + bucket_rows).max(1)
+}
+
+pub(crate) fn open_usage_modal(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    app.view.cancel_divider_drag();
+    app.view.visual_select.clear();
+    let needs_refresh = app.replica.quota.fetched_at_ms == 0;
+    app.modal = AppModal::Usage(UsageModalState {
+        cursor_idx: 0,
+        refresh_started_at_ms: needs_refresh.then_some(now_ms),
+    });
+    if needs_refresh {
+        vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)]
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn open_triage_editor(app: &mut App, session_id: SessionId) {
@@ -364,6 +397,7 @@ pub(crate) fn open_triage_editor_with_field(app: &mut App,
     else {
         return;
     };
+    app.view.cancel_divider_drag();
     let candidates = crate::queries::sessions::triage_editor_candidates(&app.replica, &session_id, &summary.triage.waiting_on);
     let cluster_editor =
         TextEditor::with_text(summary.triage.cluster.clone().unwrap_or_default());
@@ -391,6 +425,7 @@ pub(crate) fn clear_triage_editor_focus(app: &mut App, session_id: &SessionId) {
 }
 
 pub(crate) fn open_elicitation_modal(app: &mut App, req: &agy_protocol::session::ElicitationRequest) {
+    app.view.cancel_divider_drag();
     let mut values = BTreeMap::new();
     for field in &req.fields {
         match &field.kind {
@@ -433,6 +468,7 @@ pub(crate) fn open_elicitation_modal(app: &mut App, req: &agy_protocol::session:
 }
 
 pub(crate) fn open_rename_modal(app: &mut App, session_id: SessionId, current_title: String) {
+    app.view.cancel_divider_drag();
     app.modal = AppModal::Rename {
         session_id,
         editor: TextEditor::with_text(current_title),
@@ -440,6 +476,7 @@ pub(crate) fn open_rename_modal(app: &mut App, session_id: SessionId, current_ti
 }
 
 pub(crate) fn open_confirm_delete(app: &mut App, session_id: SessionId, title: String, rev: u64) {
+    app.view.cancel_divider_drag();
     app.modal = AppModal::ConfirmDelete {
         targets: vec![(session_id, title, rev)],
     };
@@ -449,6 +486,7 @@ pub(crate) fn open_confirm_delete_many(app: &mut App, targets: Vec<(SessionId, S
     if targets.is_empty() {
         return;
     }
+    app.view.cancel_divider_drag();
     app.modal = AppModal::ConfirmDelete { targets };
 }
 
@@ -520,6 +558,15 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
         {
             *item_cursor_idx =
                 (*item_cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        }
+        return;
+    }
+    if matches!(app.modal, AppModal::Usage(_)) {
+        let len = usage_navigable_row_count(&app.replica, &app.view);
+        if len > 0
+            && let AppModal::Usage(ref mut us) = app.modal
+        {
+            us.cursor_idx = (us.cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
         }
         return;
     }

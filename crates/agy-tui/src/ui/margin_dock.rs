@@ -9,8 +9,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, RightDockMode, RightDockTabHit, UiHitMap};
-use crate::theme::{ThemeStyles, to_ratatui_color};
+use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::queries::sessions::{active_summary, attributed_working_session, shortcuts_visible};
+use crate::queries::telemetry::{
+    TelemetryThresholds, health_telemetry, outcome_tone, select_weekly_bucket, session_phase_tone,
+};
 use crate::queries::used::canonical_used_row_summary;
 use crate::ui::{
     LABEL_COL, format_elapsed, format_quota_clock, inner_h_margin, line_plain_text,
@@ -19,7 +22,8 @@ use crate::ui::{
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::quota_fmt::{
-    format_quota_reset, quota_severity, quota_window_label, render_quota_bar_10,
+    format_quota_reset, quota_severity, quota_severity_with, quota_window_label,
+    render_quota_bar_10, render_quota_bar_n,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -88,6 +92,7 @@ pub fn render_fullscreen_btw(
         view,
         th,
         now_ms,
+        hit_map,
     );
     btw_max_scroll
 }
@@ -274,6 +279,7 @@ pub fn render_right_dock(
         view,
         th,
         now_ms,
+        hit_map,
     );
     (margin_max, btw_max)
 }
@@ -311,13 +317,9 @@ fn render_margin_body(
         .as_ref()
         .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
         .map(|d| &d.full_margin);
+    let health = health_telemetry(summary, detail_margin);
 
     if let Some(s) = summary {
-        let bg_tag = if s.bg_tasks.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} bg", s.bg_tasks.len())
-        };
         let phase_txt = match s.phase {
             SessionPhase::Working => "working",
             SessionPhase::WaitingInput => "input",
@@ -330,8 +332,27 @@ fn render_margin_body(
             .slot_number()
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
-        let sess_val = format!("{slot_str}{phase_txt}{bg_tag}");
-        lines.push(margin_label_row("SESS", Span::raw(sess_val), th));
+        let phase_tone = session_phase_tone(s.phase, s.unread_done);
+        let mut sess_spans = vec![
+            Span::styled(format!("{:<LABEL_COL$}", "SESS"), th.muted_style()),
+            Span::styled(
+                format!("{slot_str}{phase_txt}"),
+                th.tone_style(
+                    phase_tone,
+                    matches!(
+                        s.phase,
+                        SessionPhase::Working | SessionPhase::WaitingInput
+                    ),
+                ),
+            ),
+        ];
+        if !s.bg_tasks.is_empty() {
+            sess_spans.push(Span::styled(
+                format!(" · {} bg", s.bg_tasks.len()),
+                th.tone_style(SemanticTone::AccentSecondary, false),
+            ));
+        }
+        lines.push(Line::from(sess_spans));
 
         if let Some(m) = detail_margin {
             let topic_txt = strip_ansi_and_controls(m.topic.as_deref().unwrap_or("—"));
@@ -407,7 +428,7 @@ fn render_margin_body(
             let used_rows = (0..7)
                 .filter(|&i| canonical_used_row_summary(replica, view, i).1 > 0)
                 .count();
-            let alert_rows = usize::from(!m.diag_ok) + usize::from(!m.watchdog_ok);
+            let alert_rows = usize::from(!health.diag_ok) + usize::from(!health.watch_ok);
             let reserved = used_rows + alert_rows + usize::from(alert_rows > 0 || used_rows > 0);
             let slack = (area.height as usize).saturating_sub(lines.len() + reserved);
             let plan_cap = if m.outcome.is_some() || m.outcome_label.is_some() {
@@ -434,11 +455,18 @@ fn render_margin_body(
             if let Some(ref out) = m.outcome {
                 let sum = strip_ansi_and_controls(out.summary.as_deref().unwrap_or(&out.label));
                 let mark = strip_ansi_and_controls(&out.mark);
-                lines.push(margin_label_row("RES", Span::raw(format!("{mark} {sum}")), th));
-            } else if let Some(ref lbl) = m.outcome_label {
+                let tone = outcome_tone(Some(&out.kind), Some(&mark));
                 lines.push(margin_label_row(
                     "RES",
-                    Span::raw(strip_ansi_and_controls(lbl)),
+                    Span::styled(format!("{mark} {sum}"), th.tone_style(tone, false)),
+                    th,
+                ));
+            } else if let Some(ref lbl) = m.outcome_label {
+                let clean = strip_ansi_and_controls(lbl);
+                let tone = outcome_tone(None, clean.chars().next().map(|c| c.to_string()).as_deref());
+                lines.push(margin_label_row(
+                    "RES",
+                    Span::styled(clean, th.tone_style(tone, false)),
                     th,
                 ));
             }
@@ -452,39 +480,47 @@ fn render_margin_body(
                 }
                 let lbl = if first_used { "USED" } else { "" };
                 first_used = false;
-                let sub_tag = if agent_cnt > 0 {
-                    format!(" ({agent_cnt} sub)")
-                } else {
-                    String::new()
-                };
-                let new_tag = if let Some(first_new) = new_items.first() {
-                    format!(" +{}", strip_ansi_and_controls(first_new))
-                } else {
-                    String::new()
-                };
-                let row_txt = if show_used_nums {
-                    format!("[{}] {cat:<9} {cnt}{sub_tag}{new_tag}", i + 1)
-                } else {
-                    format!("{cat:<9} {cnt}{sub_tag}{new_tag}")
-                };
                 let val_w = (area.width as usize).saturating_sub(LABEL_COL);
-                let clipped = trunc_to_width(&row_txt, val_w);
-                lines.push(margin_label_row(
-                    lbl,
-                    Span::styled(clipped, th.canvas_style()),
-                    th,
-                ));
+                let base_txt = if show_used_nums {
+                    format!("[{}] {cat:<9} {cnt}", i + 1)
+                } else {
+                    format!("{cat:<9} {cnt}")
+                };
+                let mut rem = val_w;
+                let mut row_spans = vec![Span::styled(format!("{lbl:<LABEL_COL$}"), th.muted_style())];
+                let base_cut = trunc_to_width(&base_txt, rem);
+                rem = rem.saturating_sub(base_cut.width());
+                row_spans.push(Span::styled(base_cut, th.canvas_style()));
+                if agent_cnt > 0 && rem > 0 {
+                    let sub_cut = trunc_to_width(&format!(" ({agent_cnt} sub)"), rem);
+                    rem = rem.saturating_sub(sub_cut.width());
+                    row_spans.push(Span::styled(
+                        sub_cut,
+                        th.tone_style(SemanticTone::AccentPrimary, false),
+                    ));
+                }
+                if let Some(first_new) = new_items.first()
+                    && rem > 0
+                {
+                    let new_cut =
+                        trunc_to_width(&format!(" +{}", strip_ansi_and_controls(first_new)), rem);
+                    row_spans.push(Span::styled(
+                        new_cut,
+                        th.tone_style(SemanticTone::HealthyGreen, false),
+                    ));
+                }
+                lines.push(Line::from(row_spans));
             }
 
-            if !m.diag_ok || !m.watchdog_ok {
+            if !health.diag_ok || !health.watch_ok {
                 lines.push(Line::from(Span::styled(
                     "─".repeat(area.width as usize),
                     th.rule_style(false),
                 )));
-                if !m.diag_ok {
+                if !health.diag_ok {
                     lines.push(Line::from(Span::styled(
-                        format!("! diag ({})", m.diag_errors),
-                        Style::default().fg(to_ratatui_color(p.alert_red)),
+                        format!("! diag ({})", health.diag_errors),
+                        th.tone_style(SemanticTone::CriticalRed, true),
                     )));
                     for item in m.diag_items.iter().take(4) {
                         let f_clean = strip_ansi_and_controls(&item.file);
@@ -495,13 +531,13 @@ fn render_margin_body(
                         )));
                     }
                 }
-                if !m.watchdog_ok {
+                if !health.watch_ok {
                     let alert = strip_ansi_and_controls(
-                        m.watchdog_alert.as_deref().unwrap_or("watchdog alert"),
+                        health.watch_alert.as_deref().unwrap_or("watchdog alert"),
                     );
                     lines.push(Line::from(Span::styled(
                         format!("! {alert}"),
-                        Style::default().fg(to_ratatui_color(p.alert_amber)),
+                        th.tone_style(SemanticTone::WarningAmber, false),
                     )));
                 }
             }
@@ -749,6 +785,72 @@ pub(crate) fn quota_hud_line(
     compact_line
 }
 
+pub(crate) fn quota_weekly_hud_line(
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    th: &ThemeStyles,
+    group_key: &str,
+    label: &str,
+    avail_width: u16,
+) -> Line<'static> {
+    let short_label = if group_key.eq_ignore_ascii_case("gemini") {
+        "Gem".to_string()
+    } else if group_key.eq_ignore_ascii_case("claude") {
+        "Cld".to_string()
+    } else {
+        trunc_to_width(label, 3)
+    };
+    let Some(g) = replica
+        .quota
+        .groups
+        .iter()
+        .find(|g| g.key.eq_ignore_ascii_case(group_key))
+    else {
+        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
+    };
+    let Some(b) = select_weekly_bucket(g) else {
+        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
+    };
+    if b.disabled {
+        return Line::from(Span::styled(format!("{label:<6} off"), th.muted_style()));
+    }
+    let thresholds = TelemetryThresholds::resolve(&view.ui_config.auto_compact, &view.env_thresholds);
+    let sev = quota_severity_with(
+        b.remaining_pct,
+        thresholds.quota_warn_pct,
+        thresholds.quota_crit_pct,
+    );
+    let bar_style = Style::default().fg(th.quota_color(sev));
+    let pct_style = Style::default()
+        .fg(th.quota_color(sev))
+        .add_modifier(Modifier::BOLD);
+    let w = avail_width as usize;
+    if w == 0 || w >= 24 {
+        Line::from(vec![
+            Span::styled(format!("{label:<6} "), th.muted_style()),
+            Span::styled(render_quota_bar_10(b.remaining_pct), bar_style),
+            Span::styled(format!(" {:>3}%", b.remaining_pct), pct_style),
+        ])
+    } else if w >= 21 {
+        Line::from(vec![
+            Span::styled(format!("{short_label:<3} "), th.muted_style()),
+            Span::styled(render_quota_bar_10(b.remaining_pct), bar_style),
+            Span::styled(format!(" {:>3}%", b.remaining_pct), pct_style),
+        ])
+    } else if w >= 16 {
+        Line::from(vec![
+            Span::styled(format!("{short_label:<3} "), th.muted_style()),
+            Span::styled(render_quota_bar_n(b.remaining_pct, 6), bar_style),
+            Span::styled(format!(" {:>3}%", b.remaining_pct), pct_style),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!("{short_label:<3} "), th.muted_style()),
+            Span::styled(format!("{}%", b.remaining_pct), pct_style),
+        ])
+    }
+}
+
 pub(crate) fn render_pinned_quota_hud(
     frame: &mut Frame,
     area: Rect,
@@ -756,75 +858,84 @@ pub(crate) fn render_pinned_quota_hud(
     view: &ClientViewState,
     th: &ThemeStyles,
     now_ms: u64,
+    hit_map: &mut UiHitMap,
 ) {
     if area.height < 3 || area.width == 0 {
         return;
     }
-    let p = &th.palette;
-    let gemini_line = quota_hud_line(replica, th, "gemini", "Gemini", area.width, now_ms);
-    let claude_line = quota_hud_line(replica, th, "claude", "Claude", area.width, now_ms);
+    hit_map.usage_hud_rect = Some(area);
+    let gemini_line = quota_weekly_hud_line(replica, view, th, "gemini", "Gemini", area.width);
+    let claude_line = quota_weekly_hud_line(replica, view, th, "claude", "Claude", area.width);
     let summary = active_summary(replica, view);
-    let (diag_ok, watch_ok, done_steps, total_steps) = summary
-        .map(|s| {
-            (
-                s.margin_preview.diag_errors == 0,
-                s.margin_preview.watchdog_ok,
-                s.margin_preview.steps_done,
-                s.margin_preview.steps_total,
-            )
-        })
-        .unwrap_or((true, true, 0, 0));
-    let d_flag = if diag_ok { "d✓" } else { "d·" };
-    let w_flag = if watch_ok { "w✓" } else { "w·" };
-    let step_tag = if total_steps > 0 {
-        format!(" {done_steps}/{total_steps}")
+    let detail_margin = replica
+        .active_detail
+        .as_ref()
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .map(|d| &d.full_margin);
+    let health = health_telemetry(summary, detail_margin);
+
+    let (d_flag, d_style) = if health.diag_ok {
+        ("d✓".to_string(), th.tone_style(SemanticTone::HealthyGreen, false))
+    } else if health.diag_errors > 0 {
+        (
+            format!("d✗{}", health.diag_errors),
+            th.tone_style(SemanticTone::CriticalRed, true),
+        )
     } else {
-        String::new()
+        ("d✗".to_string(), th.tone_style(SemanticTone::CriticalRed, true))
+    };
+    let (w_flag, w_style) = if health.watch_ok {
+        ("w✓", th.tone_style(SemanticTone::HealthyGreen, false))
+    } else {
+        ("w!", th.tone_style(SemanticTone::WarningAmber, true))
     };
     let clock = format_quota_clock(replica, now_ms);
-    let status_line = if let Some(worker) = attributed_working_session(replica, view) {
+
+    let mut status_spans: Vec<Span<'static>> = Vec::new();
+    if let Some(worker) = attributed_working_session(replica, view) {
         let elapsed = format_elapsed(worker.started_work_at_ms, now_ms);
         let slot = worker
             .lifecycle
             .slot_number()
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
-        Line::from(vec![
-            Span::styled(
-                format!("{slot}working · {elapsed}"),
-                Style::default()
-                    .fg(to_ratatui_color(p.accent_primary))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" · {d_flag} · {w_flag}{step_tag} {clock}"),
-                th.muted_style(),
-            ),
-        ])
+        status_spans.push(Span::styled(
+            format!("{slot}working · {elapsed}"),
+            th.tone_style(SemanticTone::AccentPrimary, true),
+        ));
     } else if let Some(active) = summary {
-        let state_txt = match active.phase {
-            SessionPhase::Aborted => "aborted",
-            SessionPhase::Failed => "failed",
-            SessionPhase::WaitingInput => "waiting",
-            _ => "idle",
-        };
         let slot = active
             .lifecycle
             .slot_number()
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
-        Line::from(Span::styled(
-            format!("{slot}{state_txt} · {d_flag} · {w_flag}{step_tag} {clock}"),
-            th.muted_style(),
-        ))
+        let (state_txt, st_style) = match active.phase {
+            SessionPhase::Aborted => ("aborted", th.tone_style(SemanticTone::CriticalRed, true)),
+            SessionPhase::Failed => ("failed", th.tone_style(SemanticTone::CriticalRed, true)),
+            SessionPhase::WaitingInput => {
+                ("waiting", th.tone_style(SemanticTone::WarningAmber, true))
+            }
+            _ => ("idle", th.muted_style()),
+        };
+        status_spans.push(Span::styled(format!("{slot}{state_txt}"), st_style));
     } else {
-        Line::from(Span::styled(
-            format!("idle · {d_flag} · {w_flag} {clock}"),
-            th.muted_style(),
-        ))
-    };
+        status_spans.push(Span::styled("idle", th.muted_style()));
+    }
+    status_spans.push(Span::styled(" · ", th.muted_style()));
+    status_spans.push(Span::styled(d_flag, d_style));
+    status_spans.push(Span::styled(" · ", th.muted_style()));
+    status_spans.push(Span::styled(w_flag, w_style));
+    if health.steps_total > 0 {
+        status_spans.push(Span::styled(
+            format!(" {}/{}", health.steps_done, health.steps_total),
+            th.tone_style(health.steps_tone, false),
+        ));
+    }
+    status_spans.push(Span::styled(format!(" {clock}"), th.muted_style()));
+
     frame.render_widget(
-        Paragraph::new(vec![gemini_line, claude_line, status_line]).style(th.canvas_style()),
+        Paragraph::new(vec![gemini_line, claude_line, Line::from(status_spans)])
+            .style(th.canvas_style()),
         area,
     );
 }

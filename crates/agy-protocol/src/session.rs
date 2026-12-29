@@ -498,6 +498,8 @@ pub struct MarginPreview {
     pub steps_done: u16,
     #[serde(default)]
     pub steps_total: u16,
+    #[serde(default = "default_true")]
+    pub diag_ok: bool,
     #[serde(default)]
     pub diag_errors: u32,
     #[serde(default = "default_true")]
@@ -515,6 +517,7 @@ impl Default for MarginPreview {
             outcome_kind: None,
             steps_done: 0,
             steps_total: 0,
+            diag_ok: true,
             diag_errors: 0,
             watchdog_ok: true,
         }
@@ -582,6 +585,7 @@ impl MarginSummary {
             outcome_kind,
             steps_done,
             steps_total,
+            diag_ok: self.diag_ok && diag_errors == 0,
             diag_errors,
             watchdog_ok: self.watchdog_ok,
         }
@@ -1003,10 +1007,21 @@ mod tests {
         assert_eq!(preview.outcome_kind.as_deref(), Some("done"));
         assert_eq!(preview.steps_done, 2);
         assert_eq!(preview.steps_total, 3);
+        assert!(!preview.diag_ok);
         assert_eq!(preview.diag_errors, 1);
         assert!(!preview.watchdog_ok);
         assert_eq!(MarginPreview::from(&m), preview);
         assert_eq!(MarginSummary::default().to_preview(), MarginPreview::default());
+
+        let diag_failed_only = MarginSummary {
+            diag_ok: false,
+            diag_errors: 0,
+            diag_items: Vec::new(),
+            ..Default::default()
+        };
+        let diag_failed_preview = diag_failed_only.to_preview();
+        assert!(!diag_failed_preview.diag_ok);
+        assert_eq!(diag_failed_preview.diag_errors, 0);
 
         let blank_kind = MarginSummary {
             outcome: Some(MarginOutcome {
@@ -1020,6 +1035,7 @@ mod tests {
         let legacy_json = r#"{"goal":"g","take_ok":true,"steps_done":0,"steps_total":0,"diag_errors":0,"watchdog_ok":true}"#;
         let legacy: MarginPreview = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.outcome_kind, None);
+        assert!(legacy.diag_ok);
     }
 
     #[test]

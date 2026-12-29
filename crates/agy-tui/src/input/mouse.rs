@@ -26,6 +26,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal.is_open() {
+                app.view.cancel_divider_drag();
                 match &mut app.modal {
                     AppModal::Leader { .. } => {
                         let hit = app
@@ -151,6 +152,26 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                             None => {}
                         }
                     }
+                    AppModal::Usage(us) => {
+                        let in_modal = app
+                            .view
+                            .hit_map
+                            .usage_modal_rect
+                            .is_some_and(|r| rect_contains(r, col, row));
+                        if !in_modal {
+                            app.modal = AppModal::None;
+                            return Vec::new();
+                        }
+                        if let Some((_, idx)) = app
+                            .view
+                            .hit_map
+                            .usage_row_hitboxes
+                            .iter()
+                            .find(|(r, _)| rect_contains(*r, col, row))
+                        {
+                            us.cursor_idx = *idx;
+                        }
+                    }
                     _ => {}
                 }
                 return Vec::new();
@@ -168,6 +189,52 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                     return crate::input::modals::handle_leader_key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
                         now_ms,);
                 }
+            }
+
+            let rule_hit = [
+                (
+                    crate::state::view::DividerDragSide::Left,
+                    app.view.hit_map.left_rule_rect,
+                ),
+                (
+                    crate::state::view::DividerDragSide::Right,
+                    app.view.hit_map.right_rule_rect,
+                ),
+            ]
+            .into_iter()
+            .find_map(|(side, opt)| opt.filter(|r| rect_contains(*r, col, row)).map(|_| side));
+            if let Some(side) = rule_hit {
+                let is_dbl = app.view.last_divider_click.is_some_and(|(ps, pt)| {
+                    ps == side && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                });
+                if is_dbl {
+                    match side {
+                        crate::state::view::DividerDragSide::Left => {
+                            app.view.ui_config.session_mux.sidebar_width = None;
+                        }
+                        crate::state::view::DividerDragSide::Right => {
+                            app.view.ui_config.margin_overview.sidebar_width = None;
+                        }
+                    }
+                    app.view.divider_drag = None;
+                    app.view.divider_width_dirty = false;
+                    app.view.last_divider_click = None;
+                    app.view.ui_config.normalize();
+                    return vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))];
+                }
+                app.view.divider_drag = Some(side);
+                app.view.divider_width_dirty = false;
+                app.view.last_divider_click = Some((side, now_ms));
+                return Vec::new();
+            }
+
+            if app
+                .view
+                .hit_map
+                .usage_hud_rect
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                return crate::reduce::action::open_usage_modal(app, now_ms);
             }
 
             if app
@@ -297,6 +364,61 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if app.modal.is_open() {
+                app.view.cancel_divider_drag();
+                return Vec::new();
+            }
+            if let Some(side) = app.view.divider_drag {
+                let min_center = 36u16;
+                match side {
+                    crate::state::view::DividerDragSide::Left => {
+                        let (Some(left_slot), Some(_)) = (
+                            app.view.hit_map.slot_left,
+                            app.view.hit_map.left_rule_rect,
+                        ) else {
+                            app.view.cancel_divider_drag();
+                            return Vec::new();
+                        };
+                        let center_slot = app.view.hit_map.slot_center;
+                        let span = (center_slot.x + center_slot.width).saturating_sub(left_slot.x);
+                        let max_allowed = span.saturating_sub(min_center + 1).clamp(
+                            agy_protocol::config_dto::SIDEBAR_LEFT_MIN_WIDTH,
+                            agy_protocol::config_dto::SIDEBAR_LEFT_MAX_WIDTH,
+                        );
+                        let new_w = col.saturating_sub(left_slot.x).clamp(
+                            agy_protocol::config_dto::SIDEBAR_LEFT_MIN_WIDTH,
+                            max_allowed,
+                        );
+                        if app.view.ui_config.session_mux.sidebar_width != Some(new_w) {
+                            app.view.ui_config.session_mux.sidebar_width = Some(new_w);
+                            app.view.divider_width_dirty = true;
+                        }
+                    }
+                    crate::state::view::DividerDragSide::Right => {
+                        let (Some(right_slot), Some(_)) = (
+                            app.view.hit_map.slot_right,
+                            app.view.hit_map.right_rule_rect,
+                        ) else {
+                            app.view.cancel_divider_drag();
+                            return Vec::new();
+                        };
+                        let center_slot = app.view.hit_map.slot_center;
+                        let right_outer_edge = right_slot.x + right_slot.width;
+                        let span = right_outer_edge.saturating_sub(center_slot.x);
+                        let max_allowed = span.saturating_sub(min_center + 1).clamp(
+                            agy_protocol::config_dto::SIDEBAR_RIGHT_MIN_WIDTH,
+                            agy_protocol::config_dto::SIDEBAR_RIGHT_MAX_WIDTH,
+                        );
+                        let raw_w = right_outer_edge.saturating_sub(col.saturating_add(1));
+                        let new_w = raw_w.clamp(
+                            agy_protocol::config_dto::SIDEBAR_RIGHT_MIN_WIDTH,
+                            max_allowed,
+                        );
+                        if app.view.ui_config.margin_overview.sidebar_width != Some(new_w) {
+                            app.view.ui_config.margin_overview.sidebar_width = Some(new_w);
+                            app.view.divider_width_dirty = true;
+                        }
+                    }
+                }
                 return Vec::new();
             }
             if app.view.drag_selection.active {
@@ -305,6 +427,18 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
             Vec::new()
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            if app.modal.is_open() {
+                app.view.cancel_divider_drag();
+                return Vec::new();
+            }
+            if app.view.divider_drag.take().is_some() {
+                if app.view.divider_width_dirty {
+                    app.view.divider_width_dirty = false;
+                    app.view.ui_config.normalize();
+                    return vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))];
+                }
+                return Vec::new();
+            }
             if app.view.drag_selection.active {
                 let _ = app.view.drag_selection.update_drag(col, row);
                 let pane_idx = match app.view.drag_selection.pane {

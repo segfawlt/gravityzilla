@@ -162,10 +162,19 @@ pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_e
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    let cmds = handle_key_inner(app, key, now_ms);
+    if app.modal.is_open() {
+        app.view.cancel_divider_drag();
+    }
+    cmds
+}
+
+fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     if app.view.bare_alt.on_key_event(&key, now_ms) {
         app.modal = if app.modal.is_leader() {
             AppModal::None
         } else {
+            app.view.cancel_divider_drag();
             app.view.frozen_slots.freeze(now_ms);
             AppModal::Leader { group_filter: None }
         };
@@ -334,6 +343,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> 
             AppModal::AttachmentPreview { .. } => crate::input::modals::handle_attachment_preview_key(app, key),
             AppModal::SavedAcpSessions { .. } => crate::input::modals::handle_saved_sessions_key(app, key),
             AppModal::HomeDirGuard { .. } => crate::input::modals::handle_home_dir_guard_key(app, key, now_ms),
+            AppModal::Usage(_) => crate::input::modals::handle_usage_key(app, key, now_ms),
             AppModal::None => unreachable!(),
         };
     }

@@ -22,6 +22,16 @@ pub fn to_ratatui_color(c: RgbColor) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTone {
+    HealthyGreen,
+    AccentPrimary,
+    AccentSecondary,
+    WarningAmber,
+    CriticalRed,
+    NeutralMuted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeStyles {
     pub palette: UiPalette,
@@ -245,6 +255,29 @@ impl ThemeStyles {
             QuotaSeverity::WarningAmber => to_ratatui_color(self.palette.alert_amber),
             QuotaSeverity::HealthyBlue => to_ratatui_color(self.palette.accent_primary),
         }
+    }
+
+    pub fn tone_color(&self, tone: SemanticTone) -> Color {
+        let rgb = match tone {
+            SemanticTone::HealthyGreen => self.palette.alert_green,
+            SemanticTone::AccentPrimary => self.palette.accent_primary,
+            SemanticTone::AccentSecondary => self.palette.accent_secondary,
+            SemanticTone::WarningAmber => self.palette.alert_amber,
+            SemanticTone::CriticalRed => self.palette.alert_red,
+            SemanticTone::NeutralMuted => self.palette.text_muted,
+        };
+        to_ratatui_color(rgb)
+    }
+
+    pub fn tone_style(&self, tone: SemanticTone, bold: bool) -> Style {
+        let mut s = Style::default().fg(self.tone_color(tone));
+        if bold
+            || (self.palette.no_bg
+                && matches!(tone, SemanticTone::WarningAmber | SemanticTone::CriticalRed))
+        {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        s
     }
 
     pub fn toast_color(&self, severity: ToastSeverity) -> Color {
