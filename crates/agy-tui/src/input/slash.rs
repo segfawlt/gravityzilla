@@ -81,9 +81,15 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 .unwrap_or_else(|| app.view.default_cwd.clone());
             let expanded =
                 expand_folder_query_path(raw.trim(), &base_cwd, app.view.home_dir.as_deref());
-            if expanded.is_dir() {
+            if app.view.is_remote || expanded.is_dir() {
                 let target_str = expanded.display().to_string();
-                crate::reduce::action::stage_pending_folder_draft(app, crate::queries::sessions::normalize_clean_path(&expanded));
+                crate::reduce::action::stage_pending_folder_draft(
+                    app,
+                    crate::queries::sessions::normalize_clean_path_for_mode(
+                        &expanded,
+                        app.view.is_remote,
+                    ),
+                );
                 crate::reduce::action::create_new_session_in_cwd(app, target_str, worktree_slug)
             } else {
                 let mut cmds = crate::reduce::action::open_folder_picker(app, true, false, now_ms);
@@ -561,7 +567,13 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 Vec::new()
             }
         },
-        SlashCommand::GeminiWebConfig(action) => match action {
+        SlashCommand::GeminiWebConfig(action) => {
+            if app.view.is_remote && !matches!(action, GeminiWebConfigAction::Show) {
+                app.view.status_banner =
+                    Some("Gemini Web config requires local operator socket.".to_string());
+                return Vec::new();
+            }
+            match action {
             GeminiWebConfigAction::Show => {
                 app.view.status_banner = Some(format!(
                     "GW url={} timeout={}ms",
@@ -591,7 +603,8 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 app.view.ui_config.normalize();
                 vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))]
             }
-        },
+            }
+        }
         SlashCommand::GeminiWebStatus => {
             app.view.status_banner = Some(format!(
                 "Gemini Web URL: {} ({} chats)",

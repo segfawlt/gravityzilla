@@ -65,8 +65,32 @@ pub(crate) async fn health(State(ctx): State<AppContext>) -> Json<serde_json::Va
     }))
 }
 
+fn resolve_local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for writes up to `buf.len()` bytes; we bound the slice by the
+    // first NUL byte or `buf.len()` instead of assuming NUL-termination on truncation.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn build_bootstrap_response(ctx: &AppContext, include_web_chats: bool) -> BootstrapResponse {
     let now = now_ms();
+    let host_home_dir = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| std::path::PathBuf::from(h).display().to_string());
+    let host_name = resolve_local_hostname();
     let meta = ctx.meta_store.read();
     BootstrapResponse {
         hub_epoch: meta.hub_epoch,
@@ -87,6 +111,8 @@ fn build_bootstrap_response(ctx: &AppContext, include_web_chats: bool) -> Bootst
         available_commands: meta.available_commands.clone(),
         saved_model_efforts: meta.catalog_slices.saved_model_efforts.clone(),
         runtime_config: PublicRuntimeConfig::from(&meta.runtime_config),
+        host_home_dir,
+        host_name,
     }
 }
 

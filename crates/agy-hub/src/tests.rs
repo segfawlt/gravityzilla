@@ -2073,7 +2073,6 @@ async fn per_connection_tailscale_whois_and_standalone_dual_uds() {
     let tcp_addr = spawn_remote_tcp(ctx.clone()).await;
 
     let hdrs = [("Tailscale-User-Login", "owner@example.com")];
-    // Remote :8788 forbids organizer_triage: true (403) and omits /v1/config & /v1/peers (404).
     let (org_remote_code, _) = http_req_tcp(
         tcp_addr,
         "POST",
@@ -2085,7 +2084,7 @@ async fn per_connection_tailscale_whois_and_standalone_dual_uds() {
     assert_eq!(org_remote_code, 403);
     assert_eq!(
         http_req_tcp(tcp_addr, "GET", "/v1/config", None, &hdrs).await.0,
-        404
+        200
     );
     assert_eq!(
         http_req_tcp(tcp_addr, "GET", "/v1/peers", None, &hdrs).await.0,

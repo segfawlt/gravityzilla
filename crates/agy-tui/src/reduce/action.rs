@@ -286,7 +286,12 @@ pub(crate) fn take_pending_draft_for_session(app: &mut App, summary: &SessionSum
         .view
         .pending_folder_draft
         .as_ref()
-        .is_some_and(|p| crate::queries::sessions::normalize_clean_path(Path::new(&summary.cwd)) == p.target_cwd);
+        .is_some_and(|p| {
+            crate::queries::sessions::normalize_clean_path_for_mode(
+                Path::new(&summary.cwd),
+                app.view.is_remote,
+            ) == p.target_cwd
+        });
     if matches && let Some(pending) = app.view.pending_folder_draft.take() {
         restore_carried_draft(app, Some((pending.text, pending.attachments)));
     }

@@ -1015,7 +1015,7 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
     } else {
         let exp =
             expand_folder_query_path(raw_trimmed, &cur_cwd, app.view.home_dir.as_deref());
-        exp.is_dir().then(|| exp.display().to_string())
+        (app.view.is_remote || exp.is_dir()).then(|| exp.display().to_string())
     };
     let resolved_cwd = sel_cand
         .map(|c| c.cwd)
@@ -1030,7 +1030,7 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
             }
         });
 
-    if resolved_cwd.is_empty() || !Path::new(&resolved_cwd).is_dir() {
+    if resolved_cwd.is_empty() || (!app.view.is_remote && !Path::new(&resolved_cwd).is_dir()) {
         let shown = if raw_trimmed.is_empty() {
             resolved_cwd.as_str()
         } else {
@@ -1052,7 +1052,13 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
         return Vec::new();
     }
 
-    crate::reduce::action::stage_pending_folder_draft(app, crate::queries::sessions::normalize_clean_path(Path::new(&resolved_cwd)));
+    crate::reduce::action::stage_pending_folder_draft(
+        app,
+        crate::queries::sessions::normalize_clean_path_for_mode(
+            Path::new(&resolved_cwd),
+            app.view.is_remote,
+        ),
+    );
     crate::reduce::action::create_new_session_in_cwd(app, resolved_cwd, parsed.worktree_slug)
 }
 
@@ -1678,7 +1684,11 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                 .or_else(|| {
                     crate::queries::sessions::active_summary(&app.replica, &app.view)
                         .filter(|s| {
-                            !crate::queries::sessions::is_home_dir(Path::new(&s.cwd), app.view.home_dir.as_deref())
+                            !crate::queries::sessions::is_home_dir_for_mode(
+                                Path::new(&s.cwd),
+                                app.view.home_dir.as_deref(),
+                                app.view.is_remote,
+                            )
                         })
                         .map(|s| s.cwd.clone())
                 })

@@ -1510,3 +1510,276 @@ async fn live_two_client_config_updated_preserves_sidebar_widths() {
     sse_task2.abort();
     srv.shutdown().await;
 }
+
+struct CountingTlsListener {
+    inner: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    accept_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl axum::serve::Listener for CountingTlsListener {
+    type Io = tokio_rustls::server::TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Ok((tcp, peer_addr)) = self.inner.accept().await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            self.accept_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(tls) = self.acceptor.accept(tcp).await {
+                return (tls, peer_addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+fn generate_self_signed_tls_material(
+    dir: &std::path::Path,
+) -> (
+    rustls_pki_types::CertificateDer<'static>,
+    rustls_pki_types::PrivateKeyDer<'static>,
+    tokio_rustls::rustls::RootCertStore,
+) {
+    let cert_pem = dir.join("cert.pem");
+    let key_pem = dir.join("key.pem");
+    let cert_der_path = dir.join("cert.der");
+    let key_der_path = dir.join("key.der");
+
+    let req_out = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+        ])
+        .arg(&key_pem)
+        .arg("-out")
+        .arg(&cert_pem)
+        .args([
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-addext",
+            "keyUsage=critical,digitalSignature",
+            "-addext",
+            "extendedKeyUsage=serverAuth",
+        ])
+        .output()
+        .expect("spawn openssl req");
+    assert!(
+        req_out.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&req_out.stderr)
+    );
+
+    let cert_conv = std::process::Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(&cert_pem)
+        .args(["-outform", "DER", "-out"])
+        .arg(&cert_der_path)
+        .output()
+        .expect("spawn openssl x509");
+    assert!(
+        cert_conv.status.success(),
+        "openssl x509 failed: {}",
+        String::from_utf8_lossy(&cert_conv.stderr)
+    );
+
+    let key_conv = std::process::Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+        .arg(&key_pem)
+        .args(["-outform", "DER", "-out"])
+        .arg(&key_der_path)
+        .output()
+        .expect("spawn openssl pkcs8");
+    assert!(
+        key_conv.status.success(),
+        "openssl pkcs8 failed: {}",
+        String::from_utf8_lossy(&key_conv.stderr)
+    );
+
+    let cert_bytes = fs::read(&cert_der_path).unwrap();
+    let key_bytes = fs::read(&key_der_path).unwrap();
+    let cert_der = rustls_pki_types::CertificateDer::from(cert_bytes);
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(key_bytes),
+    );
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    (cert_der, key_der, roots)
+}
+
+#[tokio::test]
+async fn remote_https_tls_pooling_sse_isolation_and_unreachable_fail_fast() {
+    let base = TempBase::new("remote-tls");
+    let workspace_dir = base.0.join("workspace");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let paths = base.paths();
+    fs::create_dir_all(&paths.state_dir).unwrap();
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(StaticTailscaleProvider),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+
+    let (cert_der, key_der, roots) = generate_self_signed_tls_material(&base.0);
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let mut server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = CountingTlsListener {
+        inner: tcp,
+        acceptor,
+        accept_count: accept_count.clone(),
+    };
+
+    let router = build_remote_tcp_router(ctx.clone()).layer(axum::middleware::from_fn(
+        |mut req: Request<axum::body::Body>, next: axum::middleware::Next| async move {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                TailscalePeerInfo::new(SocketAddr::from(([127, 0, 0, 1], 1))),
+            ));
+            req.headers_mut().insert(
+                "tailscale-user-login",
+                http::HeaderValue::from_static("segfawlt@github"),
+            );
+            next.run(req).await
+        },
+    ));
+    let mut shutdown_rx = ctx.shutdown_tx.subscribe();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+    });
+
+    let client = HubClient::from_https_with_roots(
+        &format!("https://127.0.0.1:{port}"),
+        roots.clone(),
+        true,
+    )
+    .unwrap();
+
+    client.health().await.unwrap();
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let created = client
+        .create_session(&CreateSessionRequest {
+            cwd: workspace_dir.display().to_string(),
+            title: Some("Remote TLS".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+        })
+        .await
+        .unwrap();
+    let _ = client.mark_read(created.id.as_str(), 1).await.unwrap();
+    let mut cfg = client.get_config().await.unwrap();
+    cfg.auto_compact.enabled = false;
+    let saved_cfg = client.post_config(&cfg).await.unwrap();
+    assert!(!saved_cfg.auto_compact.enabled);
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "all sequential REST calls must reuse the single pooled TLS connection"
+    );
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    let sse_ready_deadline = Instant::now() + Duration::from_secs(3);
+    while ctx.active_sse_clients.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < sse_ready_deadline,
+            "timed out waiting for TLS SSE client to register"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let renamed = client
+        .rename_session(
+            created.id.as_str(),
+            &RenameSessionRequest {
+                title: "Remote TLS Renamed".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.title, "Remote TLS Renamed");
+
+    let mut saw_rename = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_rename {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for TLS SSE rename update");
+        let env = tokio::time::timeout(rem, sse_rx.recv())
+            .await
+            .expect("SSE timeout")
+            .expect("SSE closed");
+        if let HubPayload::SessionUpsert { session } = env.payload
+            && session.id == created.id
+            && session.title == "Remote TLS Renamed"
+        {
+            saw_rename = true;
+        }
+    }
+
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        2,
+        "expected exactly 2 TCP accepts: 1 pooled REST + 1 dedicated SSE"
+    );
+
+    sse_task.abort();
+    let _ = ctx.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_client = HubClient::from_https_with_roots(
+        &format!("https://127.0.0.1:{dead_port}"),
+        roots,
+        true,
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert!(dead_client.ensure_hub_running().await.is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "unreachable remote ensure_hub_running took {:?}",
+        start.elapsed()
+    );
+}

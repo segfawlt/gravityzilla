@@ -9,7 +9,7 @@ use agy_protocol::wire::{
     LaunchCwdAction, RenameSessionRequest,
 };
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
-use agy_tui::client::HubClient;
+use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
 use agy_tui::state::AppModal;
 use agy_tui::terminal_io::{ClipboardPaste as IoClipboardPaste, TerminalGuard, probe_system_clipboard, write_osc52_to};
 use agy_tui::theme::ThemeStyles;
@@ -270,13 +270,30 @@ async fn execute_hub_command(
                 Ok(_) => {}
             }
         }
-        HubCommand::PostConfig(cfg) => match client.post_config(&cfg).await {
-            Ok(saved) => app.view.apply_incoming_ui_config(saved),
-            Err(err) => set_error(app, err),
-        },
+        HubCommand::PostConfig(cfg) => {
+            if app.view.is_remote && !app.view.ui_config_loaded {
+                match client.get_config().await {
+                    Ok(fresh) => {
+                        app.view.apply_incoming_ui_config(fresh);
+                        app.view.status_banner =
+                            Some("Host config loaded; please retry change.".to_string());
+                    }
+                    Err(err) => set_error(app, err),
+                }
+            } else {
+                match client.post_config(&cfg).await {
+                    Ok(saved) => app.view.apply_incoming_ui_config(saved),
+                    Err(err) => set_error(app, err),
+                }
+            }
+        }
         HubCommand::FetchUiConfig => match client.get_config().await {
             Ok(cfg) => app.view.apply_incoming_ui_config(cfg),
-            Err(err) => set_error(app, err),
+            Err(err) => {
+                if !app.view.is_remote || app.view.ui_config_loaded {
+                    set_error(app, err);
+                }
+            }
         },
         HubCommand::BtwAction { session_id, req } => {
             if let Err((status, err)) = client.btw_action_with_status(session_id.as_str(), &req).await
@@ -355,60 +372,119 @@ async fn execute_hub_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = HubClient::resolve_default().map_err(io::Error::other)?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let remote_target = match parse_tui_cli_args(&args) {
+        Ok(TuiCliAction::Help) => {
+            println!("usage: agy-tui [-r|--remote <tailscale-host-or-https-url>]");
+            return Ok(());
+        }
+        Ok(TuiCliAction::Run { remote_target }) => remote_target,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+
+    let client =
+        HubClient::resolve_with_cli_remote(remote_target.as_deref()).map_err(io::Error::other)?;
     client.ensure_hub_running().await.map_err(io::Error::other)?;
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "/tmp".to_string());
-    let home_dir = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let mut app = App::with_home_dir(cwd.clone(), home_dir);
+    let sse_cursor: Arc<Mutex<Option<(u64, u64)>>>;
+    let mut app = if client.is_remote() {
+        let mut app = App::with_home_dir(String::new(), None);
+        app.view.is_remote = true;
+        app.view.switcher.is_remote = true;
+        app.view.ui_config_loaded = false;
 
-    if let Ok(cfg) = client.get_config().await {
-        app.view.apply_incoming_ui_config(cfg);
-    }
-
-    let boot = client.bootstrap().await.map_err(io::Error::other)?;
-    let sse_cursor: Arc<Mutex<Option<(u64, u64)>>> =
-        Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
-    let _ = app.apply_bootstrap(boot);
-
-    match client.resolve_launch_cwd(&cwd).await {
-        Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
-        Ok(LaunchCwdAction::ActivateExisting(id)) => {
-            let sid = SessionId::from(id.as_str());
-            let _ = app.select_viewed_session(&sid, now_ms());
+        if let Ok(cfg) = client.get_config().await {
+            app.view.apply_incoming_ui_config(cfg);
         }
-        Ok(LaunchCwdAction::CreateIn {
-            cwd: target_cwd,
-            archive_idle_home_id,
-        }) => {
-            match client
-                .create_session(&CreateSessionRequest {
-                    cwd: target_cwd,
-                    title: None,
-                    auto_worktree_slug: None,
-                    parent_id: None,
-                    model_id: None,
-                    organizer_triage: false,
-                })
-                .await
+
+        let boot = client.bootstrap().await.map_err(io::Error::other)?;
+        let boot_host_name = boot.host_name.clone();
+        sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
+        let _ = app.apply_bootstrap(boot);
+
+        if app.view.default_cwd.is_empty() {
+            app.view.default_cwd = app
+                .active_summary()
+                .map(|s| s.cwd.clone())
+                .unwrap_or_else(|| "/tmp".to_string());
+        }
+        let authority = client.remote_display_label().unwrap_or_default();
+        let label = match boot_host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            Some(host)
+                if !authority.is_empty()
+                    && !authority
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(host) =>
             {
-                Ok(created) => {
-                    let cid = created.id.clone();
-                    app.replica.update_summary(created);
-                    let _ = app.select_viewed_session(&cid, now_ms());
-                    if let Some(idle_id) = archive_idle_home_id {
-                        let _ = client.archive_session(&idle_id).await;
+                format!("{host} @ {authority}")
+            }
+            Some(host) if authority.is_empty() => host.to_string(),
+            _ => authority,
+        };
+        app.view.status_banner = Some(format!("Connected to remote hub ({label})"));
+        app
+    } else {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/tmp".to_string());
+        let home_dir = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let mut app = App::with_home_dir(cwd.clone(), home_dir);
+
+        if let Ok(cfg) = client.get_config().await {
+            app.view.apply_incoming_ui_config(cfg);
+        }
+
+        let boot = client.bootstrap().await.map_err(io::Error::other)?;
+        sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
+        let _ = app.apply_bootstrap(boot);
+
+        match client.resolve_launch_cwd(&cwd).await {
+            Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
+            Ok(LaunchCwdAction::ActivateExisting(id)) => {
+                let sid = SessionId::from(id.as_str());
+                let _ = app.select_viewed_session(&sid, now_ms());
+            }
+            Ok(LaunchCwdAction::CreateIn {
+                cwd: target_cwd,
+                archive_idle_home_id,
+            }) => {
+                match client
+                    .create_session(&CreateSessionRequest {
+                        cwd: target_cwd,
+                        title: None,
+                        auto_worktree_slug: None,
+                        parent_id: None,
+                        model_id: None,
+                        organizer_triage: false,
+                    })
+                    .await
+                {
+                    Ok(created) => {
+                        let cid = created.id.clone();
+                        app.replica.update_summary(created);
+                        let _ = app.select_viewed_session(&cid, now_ms());
+                        if let Some(idle_id) = archive_idle_home_id {
+                            let _ = client.archive_session(&idle_id).await;
+                        }
                     }
+                    Err(err) => set_error(&mut app, err),
                 }
-                Err(err) => set_error(&mut app, err),
             }
         }
-    }
+        app
+    };
 
     if let Some(viewed_id) = app.view.viewed_session_id.clone() {
         fetch_and_apply_detail(&client, &mut app, &viewed_id, &sse_cursor).await;
