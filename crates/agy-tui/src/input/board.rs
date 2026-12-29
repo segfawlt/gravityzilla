@@ -27,6 +27,20 @@ pub(crate) fn maybe_load_cursor_margin(app: &App) -> Option<HubCommand> {
     Some(HubCommand::LoadSessionMargin(cid.clone()))
 }
 
+fn close_fullscreen_board(app: &mut App) {
+    app.view.fullscreen_board = false;
+    app.view.board_visual.clear();
+    app.view.board_filter_open = false;
+    app.view.board_margin_peek_open = false;
+    app.view.board_margin_scroll = 0;
+    app.view.last_board_card_click = None;
+}
+
+fn resume_board_scroll_follow(app: &mut App) {
+    app.view.board_scroll_follow_cursor = true;
+    app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+}
+
 pub(crate) fn toggle_fullscreen_btw(app: &mut App) {
     if app.view.board_only {
         app.view.fullscreen_btw = false;
@@ -35,12 +49,7 @@ pub(crate) fn toggle_fullscreen_btw(app: &mut App) {
     app.view.fullscreen_btw = !app.view.fullscreen_btw;
     if app.view.fullscreen_btw {
         app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
-        app.view.fullscreen_board = false;
-        app.view.board_margin_peek_open = false;
-        app.view.board_margin_scroll = 0;
-        app.view.board_filter_open = false;
-        app.view.board_visual.clear();
-        app.view.last_board_card_click = None;
+        close_fullscreen_board(app);
     }
 }
 
@@ -67,12 +76,7 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         }
         maybe_load_cursor_margin(app).into_iter().collect()
     } else if !app.view.board_only {
-        app.view.fullscreen_board = false;
-        app.view.board_visual.clear();
-        app.view.board_filter_open = false;
-        app.view.board_margin_peek_open = false;
-        app.view.board_margin_scroll = 0;
-        app.view.last_board_card_click = None;
+        close_fullscreen_board(app);
         app.set_focus(FocusPane::CenterComposer);
         Vec::new()
     } else {
@@ -305,8 +309,7 @@ fn jump_repo(hier: &BoardHierarchy, cur_id: &SessionId, delta: isize) -> Option<
 fn set_cursor_and_maybe_load_margin(app: &mut App, next_id: SessionId) -> Vec<HubCommand> {
     let changed = app.view.board_cursor_id.as_ref() != Some(&next_id);
     app.view.board_cursor_id = Some(next_id);
-    app.view.board_scroll_follow_cursor = true;
-    app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+    resume_board_scroll_follow(app);
     if changed && app.view.board_margin_peek_open {
         app.view.board_margin_scroll = 0;
         return maybe_load_cursor_margin(app).into_iter().collect();
@@ -321,32 +324,27 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
         KeyCode::Esc => {
             app.view.board_filter_editor.clear();
             app.view.board_filter_open = false;
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Enter => {
             app.view.board_filter_open = false;
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Char('u' | 'U') if ctrl => {
             app.view.board_filter_editor.clear();
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Backspace => {
             app.view.board_filter_editor.backspace();
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Delete => {
             app.view.board_filter_editor.delete_forward();
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Left => app.view.board_filter_editor.move_left(),
@@ -355,8 +353,7 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
         KeyCode::End => app.view.board_filter_editor.move_line_end(),
         KeyCode::Char(ch) if !ctrl && !alt => {
             app.view.board_filter_editor.insert_char(ch);
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
             let _ = resolve_cursor_id(app, &hier);
         }
@@ -395,8 +392,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
 
         KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
@@ -413,8 +409,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
@@ -431,8 +426,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
@@ -449,8 +443,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
@@ -488,12 +481,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
-            app.view.board_scroll_y = 0;
-            current_selection_order(app, &hier, &cur)
+            let cmds = current_selection_order(app, &hier, &cur)
                 .first()
                 .cloned()
                 .map(|nid| set_cursor_and_maybe_load_margin(app, nid))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = 0;
+            cmds
         }
         KeyCode::Char('G') | KeyCode::End if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
@@ -740,8 +735,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 BoardViewMode::PairedColumns => BoardViewMode::LTree,
                 BoardViewMode::LTree => BoardViewMode::PairedColumns,
             };
-            app.view.board_scroll_follow_cursor = true;
-            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
+            resume_board_scroll_follow(app);
             app.view.board_visual.clear();
             Vec::new()
         }
@@ -762,7 +756,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             } else if !app.view.board_filter_editor.text.is_empty() {
                 app.view.board_filter_editor.clear();
             } else if !app.view.board_only {
-                app.view.fullscreen_board = false;
+                close_fullscreen_board(app);
                 app.set_focus(FocusPane::CenterComposer);
             }
             Vec::new()
@@ -781,7 +775,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 app.should_quit = true;
                 vec![HubCommand::Quit]
             } else {
-                app.view.fullscreen_board = false;
+                close_fullscreen_board(app);
                 app.set_focus(FocusPane::CenterComposer);
                 Vec::new()
             }

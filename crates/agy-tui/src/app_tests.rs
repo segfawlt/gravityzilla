@@ -3572,6 +3572,7 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 5;
     app.view.board_filter_open = true;
     app.view.board_visual.toggle(s1.id.0.clone());
     app.view.last_board_card_click = Some((
@@ -3586,11 +3587,15 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     assert!(app.view.fullscreen_btw);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
     assert!(!app.view.board_filter_open);
     assert!(!app.view.board_visual.is_active());
     assert!(app.view.last_board_card_click.is_none());
 
     // Pressing j/x while fullscreen_btw is open must NOT drive the hidden board.
+    let cursor_before = app.view.board_cursor_id.clone();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_080);
+    assert_eq!(app.view.board_cursor_id, cursor_before);
     let cmds_x = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_100);
     assert!(!cmds_x.iter().any(|c| matches!(c, HubCommand::ArchiveSession(_))));
 
@@ -3599,7 +3604,20 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     assert!(app.view.fullscreen_board);
     assert!(!app.view.fullscreen_btw);
 
-    // board_only ignores fullscreen_btw toggle.
+    // Exiting Board with Esc must also clear board_margin_scroll and last_board_card_click.
+    app.view.board_margin_scroll = 5;
+    app.view.last_board_card_click = Some((
+        s1.id.clone(),
+        ratatui::layout::Rect::new(0, 0, 10, 3),
+        1_160,
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_170);
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // Re-open Board and check board_only ignores fullscreen_btw toggle.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_200);
     app.view.board_only = true;
     app.modal = crate::state::modal::AppModal::Leader { group_filter: None };
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_250);
@@ -3632,7 +3650,17 @@ fn board_rf2_mouse_wheel_detaches_scroll_follow_until_keyboard_move() {
         .unwrap();
     };
 
+    // Pressing g must reset scroll_y to 0 even when top card l1 is already in viewport.
+    app.view.board_scroll_y = 1;
+    app.view.board_scroll_follow_cursor = false;
     render_once(&mut term, &mut app);
+    assert_eq!(app.view.hit_map.board_rendered_scroll_y, 1);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 990);
+    render_once(&mut term, &mut app);
+    assert_eq!(
+        app.view.hit_map.board_rendered_scroll_y, 0,
+        "g must reset scroll_y to 0 to reveal top repo header"
+    );
     assert!(app.view.board_scroll_follow_cursor);
 
     let scroll_down = crossterm::event::MouseEvent {
