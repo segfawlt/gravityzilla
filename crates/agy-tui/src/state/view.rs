@@ -578,7 +578,7 @@ pub struct ClientViewState {
     pub board_margin_scroll: u16,
     pub board_scroll_y: u16,
     pub board_close_undo: Vec<Vec<SessionId>>,
-    pub last_board_card_click: Option<(SessionId, u64)>,
+    pub last_board_card_click: Option<(SessionId, Rect, u64)>,
 }
 
 impl ClientViewState {

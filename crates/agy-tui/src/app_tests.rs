@@ -3249,7 +3249,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 4;
-    app.view.last_board_card_click = Some((s1.id.clone(), 900));
+    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 900));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
@@ -3261,7 +3261,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.view.board_cursor_id = Some(s2.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 3;
-    app.view.last_board_card_click = Some((s2.id.clone(), 1_100));
+    app.view.last_board_card_click = Some((s2.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_100));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
@@ -3273,7 +3273,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 5;
-    app.view.last_board_card_click = Some((s1.id.clone(), 1_300));
+    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_300));
     let _ = app.apply_envelope(
         HubEnvelope {
             hub_epoch: 1,
@@ -3293,3 +3293,69 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     assert!(app.view.last_board_card_click.is_none());
 }
 
+
+#[test]
+fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s_open = sample_session("s-open", 1, "Open");
+    let mut s_gamma = sample_session("s-gamma", 2, "Gamma Unread");
+    s_gamma.unread_done = true;
+    let mut s_delta = sample_session("s-delta", 3, "Delta Waiting");
+    s_delta.has_pending_prompt = true;
+
+    app.replica.sessions.insert(s_open.id.clone(), s_open.clone());
+    app.replica.sessions.insert(s_gamma.id.clone(), s_gamma.clone());
+    app.replica.sessions.insert(s_delta.id.clone(), s_delta.clone());
+    app.view.viewed_session_id = Some(s_open.id.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s_open.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    let gamma_rect = app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, id)| id == &s_gamma.id)
+        .map(|(r, _, _)| *r)
+        .expect("gamma rendered in NeedsDecision");
+
+    let left_down = |col: u16, row: u16| crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: col,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+
+    // Click 1 at t=1000 selects gamma; MarkRead clears unread_done and re-renders board,
+    // moving gamma to Later and shifting delta into NeedsDecision before Click 2 arrives.
+    let _ = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_000);
+    app.replica.sessions.get_mut(&s_gamma.id).unwrap().unread_done = false;
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_040);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    // Click 2 at t=1080 (80ms later) at original coordinates still opens gamma into chat composer!
+    let cmds2 = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_080);
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_gamma.id));
+    assert!(cmds2.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: true,
+        } if session_id == &s_gamma.id
+    )));
+}
