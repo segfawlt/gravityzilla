@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,6 +42,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +62,7 @@ import io.github.segfawlt.gravityzilla.ui.markdown.DiffPreview
 import io.github.segfawlt.gravityzilla.ui.markdown.MarkdownBlocksView
 import io.github.segfawlt.gravityzilla.ui.motion.motionPressable
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.ui.readableColumn
 import kotlinx.coroutines.launch
 
@@ -65,14 +72,15 @@ fun SessionTranscriptView(
     errorText: String?,
     onLoadOlder: () -> Unit,
     modifier: Modifier = Modifier,
+    sessionId: String? = null,
     unreadDone: Boolean = false,
-    listState: LazyListState = rememberLazyListState(),
+    listState: LazyListState = remember(sessionId) { LazyListState() },
 ) {
     val colors = OpenCodeTheme.colors
     val scope = rememberCoroutineScope()
     val entries = remember(transcript.entries) { transcript.entries.distinctBy { it.stableKey } }
 
-    val isNearBottom by remember {
+    val isNearBottom by remember(listState) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -81,14 +89,27 @@ fun SessionTranscriptView(
         }
     }
 
-    var seenCount by remember(entries.firstOrNull()?.stableKey) { mutableStateOf(entries.size) }
-    LaunchedEffect(entries.size) {
-        if (entries.isNotEmpty() && isNearBottom) {
+    var seenCount by remember(sessionId) { mutableIntStateOf(entries.size) }
+    var prevFirstKey by remember(sessionId) { mutableStateOf(entries.firstOrNull()?.stableKey) }
+    var prevLastKey by remember(sessionId) { mutableStateOf(entries.lastOrNull()?.stableKey) }
+    var prevSize by remember(sessionId) { mutableIntStateOf(entries.size) }
+
+    LaunchedEffect(sessionId, entries.size, entries.firstOrNull()?.stableKey, entries.lastOrNull()?.stableKey) {
+        val firstKey = entries.firstOrNull()?.stableKey
+        val lastKey = entries.lastOrNull()?.stableKey
+        val prepended = entries.size > prevSize && firstKey != prevFirstKey && lastKey == prevLastKey
+        if (prepended) {
+            val delta = entries.size - prevSize
+            seenCount = (seenCount + delta).coerceAtMost(entries.size)
+        } else if (entries.isNotEmpty() && isNearBottom) {
             listState.animateScrollToItem(entries.lastIndex + if (transcript.hasOlder) 1 else 0)
             seenCount = entries.size
         } else if (entries.size < seenCount) {
             seenCount = entries.size
         }
+        prevFirstKey = firstKey
+        prevLastKey = lastKey
+        prevSize = entries.size
     }
     val hasNewBelow = !isNearBottom && entries.size > seenCount
     val unreadBoundaryIndex = when {
@@ -148,8 +169,7 @@ fun SessionTranscriptView(
                 }
             }
 
-            items(items = entries, key = { it.stableKey }) { entry ->
-                val idx = entries.indexOf(entry)
+            itemsIndexed(items = entries, key = { _, it -> it.stableKey }) { idx, entry ->
                 Column(modifier = Modifier.readableColumn(), verticalArrangement = Arrangement.spacedBy(OpenCodeSpacing.s8)) {
                     if (idx == unreadBoundaryIndex) {
                         NewMessagesMark()
@@ -206,10 +226,15 @@ fun SessionTranscriptView(
             val shape = CircleShape
             Row(
                 modifier = Modifier
+                    .openCodeTapTarget()
                     .motionPressable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() })
                     .clip(shape)
                     .background(colors.groupedCard)
                     .openCodeHairline(shape)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = if (hasNewBelow) "Scroll to new messages" else "Scroll to latest message"
+                    }
                     .clickable {
                         scope.launch {
                             val target = (entries.size - 1 + if (transcript.hasOlder) 1 else 0).coerceAtLeast(0)
@@ -330,6 +355,11 @@ private fun ThinkingDisclosureRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .openCodeTapTarget()
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                }
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -373,6 +403,11 @@ private fun ToolGroupRow(entry: TranscriptEntry.ToolGroup) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .openCodeTapTarget()
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                }
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -423,6 +458,11 @@ private fun ProjectedToolCallRow(tool: ProjectedToolRow) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .openCodeTapTarget()
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                }
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

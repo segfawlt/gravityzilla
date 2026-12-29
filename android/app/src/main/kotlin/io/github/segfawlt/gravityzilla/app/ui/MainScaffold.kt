@@ -35,12 +35,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -69,11 +69,11 @@ fun MainScaffold(
     coordinator: AgySessionCoordinator,
 ) {
     val colors = OpenCodeTheme.colors
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var drawerOpen by remember { mutableStateOf(false) }
     var btwDrawerOpen by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
-    var bgExpanded by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var bgExpanded by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -112,7 +112,8 @@ fun MainScaffold(
             onBack = { showSettings = false },
             modifier = Modifier
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
         )
         return
     }
@@ -149,6 +150,7 @@ fun MainScaffold(
                 viewedSessionId = state.viewedSessionId,
                 serverUrl = state.serverUrl,
                 connectionStatus = state.connectionStatus,
+                hasConnectionError = projection.header.hasConnectionError,
                 searchQuery = searchQuery,
                 folderCandidates = state.folderCandidates,
                 loadingFolders = state.loadingFolders,
@@ -233,15 +235,21 @@ fun MainScaffold(
                                 color = colors.secondaryText,
                                 modifier = Modifier.padding(top = 6.dp, bottom = 14.dp),
                             )
+                            if (projection.header.hasConnectionError && !projection.header.connectionErrorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = projection.header.connectionErrorMessage,
+                                    style = OpenCodeTextStyles.caption1,
+                                    color = colors.destructive,
+                                    modifier = Modifier.padding(bottom = 12.dp),
+                                )
+                            }
                             io.github.segfawlt.gravityzilla.ui.OpenCodePrimaryButton(onClick = { showSettings = true }) { Text("Open Settings") }
                         }
                     } else {
                         SessionTranscriptView(
+                            sessionId = viewed?.id?.value,
                             transcript = projection.transcript,
-                            errorText = state.connectionMessage?.takeIf {
-                                state.connectionStatus == ConnectionStatus.AUTH_ERROR ||
-                                    (state.replica.sessions.isEmpty() && state.connectionStatus == ConnectionStatus.RECONNECTING)
-                            },
+                            errorText = projection.header.connectionErrorMessage,
                             unreadDone = viewed?.unreadDone == true,
                             onLoadOlder = { coordinator.loadOlderMessages() },
                             modifier = Modifier.weight(1f),
@@ -364,7 +372,6 @@ private fun SessionHeaderBar(
         ) {
             AgentActivityOrb(
                 activity = header.activity,
-                isDark = colors.isDark,
             )
 
             Column(modifier = Modifier.weight(1f, fill = false)) {
@@ -401,17 +408,18 @@ private fun SessionHeaderBar(
             }
         }
 
-        ServerConnectionPill(
-            status = header.connectionStatus,
-            onClick = onOpenSettings,
-        )
+        if (header.hasConnectionError) {
+            ServerConnectionPill(
+                status = header.connectionStatus,
+                onClick = onOpenSettings,
+            )
+        }
     }
 }
 
 @Composable
 private fun AgentActivityOrb(
     activity: AgentActivityState,
-    isDark: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = OpenCodeTheme.colors
@@ -445,23 +453,10 @@ private fun AgentActivityOrb(
         AgentActivityState.Done -> colors.diffAddedText
         AgentActivityState.Idle -> colors.secondaryText
     }
-    val glowAlphaBase = if (isDark) 0.42f else 0.28f
 
     Canvas(modifier = modifier.size(20.dp)) {
         val center = Offset(size.width / 2f, size.height / 2f)
         val pulse = if (animating) 0.78f + 0.22f * ((sin(pulsePhase) + 1f) * 0.5f) else 1f
-        val maxRadius = size.minDimension * 0.5f
-
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(coreColor.copy(alpha = glowAlphaBase * pulse), coreColor.copy(alpha = 0f)),
-                center = center,
-                radius = maxRadius,
-            ),
-            radius = maxRadius,
-            center = center,
-        )
-
         val dotRadius = 1.15.dp.toPx()
         val spacing = size.minDimension / 4f
         for (gx in -1..1) {
@@ -488,25 +483,18 @@ private fun ServerConnectionPill(
     onClick: () -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
-    val dotColor = when (status) {
-        ConnectionStatus.LIVE -> colors.diffAddedText
-        ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> colors.warning
-        ConnectionStatus.AUTH_ERROR -> colors.destructive
-        ConnectionStatus.DISCONNECTED -> colors.secondaryText
-    }
-    val label = when (status) {
-        ConnectionStatus.LIVE -> "Live"
-        ConnectionStatus.CONNECTING -> "Connecting"
-        ConnectionStatus.RECONNECTING -> "Reconnecting"
-        ConnectionStatus.AUTH_ERROR -> "Auth error"
-        ConnectionStatus.DISCONNECTED -> "Offline"
-    }
+    val label = if (status == ConnectionStatus.AUTH_ERROR) "Auth error" else "Connection error"
     val pillShape = RoundedCornerShape(OpenCodeRadius.control)
     Row(
         modifier = Modifier
+            .openCodeTapTarget()
             .clip(pillShape)
             .background(colors.codeBand)
             .openCodeHairline(pillShape)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "$label. Open Settings"
+            }
             .clickable { onClick() }
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -516,12 +504,12 @@ private fun ServerConnectionPill(
             modifier = Modifier
                 .size(6.dp)
                 .clip(CircleShape)
-                .background(dotColor),
+                .background(colors.destructive),
         )
         Text(
             text = label,
             style = OpenCodeTextStyles.caption2,
-            color = colors.secondaryText,
+            color = colors.destructive,
             maxLines = 1,
         )
     }

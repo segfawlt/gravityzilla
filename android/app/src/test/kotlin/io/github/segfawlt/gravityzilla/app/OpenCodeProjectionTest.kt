@@ -384,4 +384,188 @@ class OpenCodeProjectionTest {
         assertEquals("0% left", b[5].statusLabel)
         assertEquals("100% left", b[6].statusLabel)
     }
+
+    @Test
+    fun headerHidesConnectionErrorForLiveConnectingOfflineAndSilentReconnectAndShowsOnlyOnActualErrors() {
+        fun headerFor(status: ConnectionStatus, message: String?) = OpenCodeScreenProjector.project(
+            AppUiState(
+                connectionStatus = status,
+                connectionMessage = message,
+            ),
+        ).header
+
+        val live = headerFor(ConnectionStatus.LIVE, null)
+        assertFalse(live.hasConnectionError)
+        assertEquals(null, live.connectionErrorMessage)
+
+        val liveWithText = headerFor(ConnectionStatus.LIVE, "Connected")
+        assertFalse(liveWithText.hasConnectionError)
+        assertEquals(null, liveWithText.connectionErrorMessage)
+
+        val connecting = headerFor(ConnectionStatus.CONNECTING, "Connecting...")
+        assertFalse(connecting.hasConnectionError)
+        assertEquals(null, connecting.connectionErrorMessage)
+
+        val cleanOffline = headerFor(ConnectionStatus.DISCONNECTED, null)
+        assertFalse(cleanOffline.hasConnectionError)
+        assertEquals(null, cleanOffline.connectionErrorMessage)
+
+        val legacyOffline = headerFor(ConnectionStatus.DISCONNECTED, "Disconnected")
+        assertFalse(legacyOffline.hasConnectionError)
+        assertEquals(null, legacyOffline.connectionErrorMessage)
+
+        val silentReconnect = headerFor(ConnectionStatus.RECONNECTING, "Reconnecting live stream...")
+        assertFalse(silentReconnect.hasConnectionError)
+        assertEquals(null, silentReconnect.connectionErrorMessage)
+
+        val authError = headerFor(ConnectionStatus.AUTH_ERROR, "Invalid token")
+        assertTrue(authError.hasConnectionError)
+        assertEquals("Invalid token", authError.connectionErrorMessage)
+
+        val authErrorNoMsg = headerFor(ConnectionStatus.AUTH_ERROR, null)
+        assertTrue(authErrorNoMsg.hasConnectionError)
+        assertEquals(null, authErrorNoMsg.connectionErrorMessage)
+
+        val failedReconnect = headerFor(ConnectionStatus.RECONNECTING, "HTTP 503 Service Unavailable")
+        assertTrue(failedReconnect.hasConnectionError)
+        assertEquals("HTTP 503 Service Unavailable", failedReconnect.connectionErrorMessage)
+
+        val failedDisconnect = headerFor(ConnectionStatus.DISCONNECTED, "Invalid server URL")
+        assertTrue(failedDisconnect.hasConnectionError)
+        assertEquals("Invalid server URL", failedDisconnect.connectionErrorMessage)
+    }
+
+    @Test
+    fun elicitationFormValidationEnforcesRequiredNumericMaxLenAndPattern() {
+        val textField = ElicitField(
+            name = "branch",
+            label = "Branch",
+            required = true,
+            kind = ElicitFieldKind.Text(maxLen = 8, pattern = "^[a-z0-9-]+$"),
+        )
+        val numField = ElicitField(
+            name = "retries",
+            label = "Retries",
+            required = true,
+            kind = ElicitFieldKind.Number,
+        )
+        val optNumField = ElicitField(
+            name = "timeout",
+            label = "Timeout",
+            required = false,
+            kind = ElicitFieldKind.Number,
+        )
+        val enumField = ElicitField(
+            name = "env",
+            label = "Environment",
+            required = true,
+            kind = ElicitFieldKind.EnumKind(options = listOf("dev", "prod"), multi = false),
+        )
+        val boolField = ElicitField(
+            name = "confirm",
+            label = "Confirm",
+            required = true,
+            kind = ElicitFieldKind.BooleanKind,
+        )
+        val fields = listOf(textField, numField, optNumField, enumField, boolField)
+
+        assertTrue(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "fix-1", "retries" to "3", "timeout" to ""),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        // Missing required text
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "   ", "retries" to "3"),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        // Exceeds maxLen
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "too-long-name", "retries" to "3"),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        // Pattern mismatch
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "BAD!", "retries" to "3"),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        // Invalid required number
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "fix-1", "retries" to "abc"),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        // Invalid optional number
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "fix-1", "retries" to "3", "timeout" to "nan-x"),
+                enumValues = mapOf("env" to setOf("dev")),
+            ),
+        )
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = fields,
+                textValues = mapOf("branch" to "fix-1", "retries" to "3"),
+                enumValues = emptyMap(),
+            ),
+        )
+        val badRegexField = ElicitField(
+            name = "note",
+            label = "Note",
+            required = true,
+            kind = ElicitFieldKind.Text(maxLen = 32, pattern = "[unclosed"),
+        )
+        assertTrue(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = listOf(badRegexField),
+                textValues = mapOf("note" to "anything"),
+                enumValues = emptyMap(),
+            ),
+        )
+        val redosField = ElicitField(
+            name = "payload",
+            label = "Payload",
+            required = true,
+            kind = ElicitFieldKind.Text(maxLen = 64, pattern = "(a+)+$"),
+        )
+        val startNs = System.nanoTime()
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = listOf(redosField),
+                textValues = mapOf("payload" to ("a".repeat(40) + "!")),
+                enumValues = emptyMap(),
+            ),
+        )
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("ReDoS regex check took ${elapsedMs}ms, expected < 500ms", elapsedMs < 500L)
+
+        val bounded = io.github.segfawlt.gravityzilla.app.ui.BoundedCharSequence("abcdef", IntArray(1), maxSteps = 3)
+        val sub1 = bounded.subSequence(1, 5)
+        val sub2 = sub1.subSequence(0, 4)
+        sub2[0]
+        sub1[1]
+        bounded[2]
+        var exceeded = false
+        try {
+            sub2[3]
+        } catch (_: io.github.segfawlt.gravityzilla.app.ui.RegexStepBudgetExceededException) {
+            exceeded = true
+        }
+        assertTrue("Expected nested subSequence reads to share step budget and throw", exceeded)
+        assertFalse(io.github.segfawlt.gravityzilla.app.ui.matchesElicitPatternSafely("a".repeat(1_025), "a"))
+    }
 }

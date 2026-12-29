@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,10 +57,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.app.ConnectionStatus
 import io.github.segfawlt.gravityzilla.ui.OpenCodeAlertDialog
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
@@ -170,6 +179,7 @@ fun SessionDrawerContainer(
     viewedSessionId: SessionId?,
     serverUrl: String,
     connectionStatus: ConnectionStatus,
+    hasConnectionError: Boolean = false,
     searchQuery: String,
     folderCandidates: List<FolderCandidateDto>,
     loadingFolders: Boolean,
@@ -299,6 +309,7 @@ fun SessionDrawerContainer(
                     viewedSessionId = viewedSessionId,
                     serverUrl = serverUrl,
                     connectionStatus = connectionStatus,
+                    hasConnectionError = hasConnectionError,
                     searchQuery = searchQuery,
                     onSearchQueryChange = onSearchQueryChange,
                     onSelectSession = onSelectSession,
@@ -624,6 +635,7 @@ fun SessionDrawerContainer(
                         viewedSessionId = viewedSessionId,
                         serverUrl = serverUrl,
                         connectionStatus = connectionStatus,
+                        hasConnectionError = hasConnectionError,
                         searchQuery = searchQuery,
                         onSearchQueryChange = onSearchQueryChange,
                         onSelectSession = {
@@ -783,6 +795,7 @@ private fun DrawerPanelContent(
     viewedSessionId: SessionId?,
     serverUrl: String,
     connectionStatus: ConnectionStatus,
+    hasConnectionError: Boolean = false,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onSelectSession: (SessionId) -> Unit,
@@ -806,32 +819,38 @@ private fun DrawerPanelContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val dotColor = when (connectionStatus) {
-                ConnectionStatus.LIVE -> colors.diffAddedText
-                ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> colors.warning
-                ConnectionStatus.AUTH_ERROR -> colors.destructive
-                ConnectionStatus.DISCONNECTED -> colors.secondaryText
-            }
+            val hostLabel = serverUrl.ifBlank { "Connect host" }
             val pillShape = RoundedCornerShape(OpenCodeRadius.control)
             Row(
                 modifier = Modifier
                     .weight(1f)
+                    .openCodeTapTarget()
                     .clip(pillShape)
                     .background(colors.groupedCard)
                     .openCodeHairline(pillShape)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = if (hasConnectionError) {
+                            "$hostLabel, connection error. Open Settings"
+                        } else {
+                            "$hostLabel. Open Settings"
+                        }
+                    }
                     .clickable { onOpenSettings() }
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(dotColor),
-                )
+                if (hasConnectionError) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.destructive),
+                    )
+                }
                 Text(
-                    text = serverUrl.ifBlank { "Connect host" },
+                    text = hostLabel,
                     style = OpenCodeTextStyles.caption2,
                     color = colors.text,
                     maxLines = 1,
@@ -840,10 +859,15 @@ private fun DrawerPanelContent(
             }
             Box(
                 modifier = Modifier
+                    .openCodeTapTarget()
                     .size(34.dp)
                     .clip(CircleShape)
                     .background(colors.groupedCard)
                     .openCodeHairline(CircleShape)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "New session"
+                    }
                     .clickable { onOpenNewSession() },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1105,6 +1129,10 @@ private fun CatchUpStack(
     val top = remaining.first()
     val peek = remaining.getOrNull(1)
     var offsetX by remember(top.sessionId.value) { mutableFloatStateOf(0f) }
+    val currentRemaining by rememberUpdatedState(remaining)
+    val currentDismissedIds by rememberUpdatedState(dismissedIds)
+    val currentOnOpen by rememberUpdatedState(onOpen)
+    val currentOnPark by rememberUpdatedState(onPark)
     val cardShape = RoundedCornerShape(OpenCodeRadius.card)
 
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -1137,9 +1165,9 @@ private fun CatchUpStack(
                         },
                         onDragEnd = {
                             when {
-                                offsetX >= swipeThresholdPx -> onOpen(top.sessionId)
-                                offsetX <= -swipeThresholdPx && remaining.size > 1 -> {
-                                    dismissedIds = dismissedIds + top.sessionId.value
+                                offsetX >= swipeThresholdPx -> currentOnOpen(top.sessionId)
+                                offsetX <= -swipeThresholdPx && currentRemaining.size > 1 -> {
+                                    dismissedIds = currentDismissedIds + top.sessionId.value
                                 }
                             }
                             offsetX = 0f
@@ -1147,7 +1175,7 @@ private fun CatchUpStack(
                         onDragCancel = { offsetX = 0f },
                     )
                 }
-                .clickable { onOpen(top.sessionId) }
+                .clickable { currentOnOpen(top.sessionId) }
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -1168,8 +1196,10 @@ private fun CatchUpStack(
                             style = OpenCodeTextStyles.caption2,
                             color = colors.secondaryText,
                             modifier = Modifier
+                                .openCodeTapTarget()
                                 .clip(RoundedCornerShape(OpenCodeRadius.control))
                                 .background(colors.groupedCard)
+                                .semantics { role = Role.Button }
                                 .clickable { dismissedIds = dismissedIds + top.sessionId.value }
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                         )
@@ -1179,10 +1209,12 @@ private fun CatchUpStack(
                         style = OpenCodeTextStyles.caption2,
                         color = colors.secondaryText,
                         modifier = Modifier
+                            .openCodeTapTarget()
                             .clip(RoundedCornerShape(OpenCodeRadius.control))
                             .background(colors.groupedCard)
+                            .semantics { role = Role.Button }
                             .clickable {
-                                onPark(top.sessionId)
+                                currentOnPark(top.sessionId)
                                 dismissedIds = dismissedIds + top.sessionId.value
                             }
                             .padding(horizontal = 8.dp, vertical = 2.dp),
@@ -1218,9 +1250,9 @@ private fun BucketHeader(label: String, count: Int) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = label.uppercase(),
-            style = OpenCodeTextStyles.caption2,
-            color = colors.secondaryText,
+            text = label,
+            style = OpenCodeTextStyles.caption1.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.text,
         )
         Text(
             text = count.toString(),
@@ -1285,13 +1317,24 @@ private fun SessionDrawerRowItem(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            OpenCodeIcon(
-                symbol = SFSymbol.Ellipsis,
-                contentDescription = null,
-                size = OpenCodeIconSize.Small.dp,
-                tint = colors.secondaryText,
-                modifier = Modifier.clickable { menuOpen = true },
-            )
+            Box(
+                modifier = Modifier
+                    .openCodeTapTarget()
+                    .clip(CircleShape)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Session options"
+                    }
+                    .clickable { menuOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                OpenCodeIcon(
+                    symbol = SFSymbol.Ellipsis,
+                    contentDescription = null,
+                    size = OpenCodeIconSize.Small.dp,
+                    tint = colors.secondaryText,
+                )
+            }
         }
 
         DropdownMenu(
@@ -1332,6 +1375,8 @@ private fun TriageEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1425,6 +1470,8 @@ private fun ArchivedSessionsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1466,9 +1513,9 @@ private fun FolderBrowserSheet(
     onLaunch: (cwd: String, title: String?) -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
-    var pathQuery by remember { mutableStateOf("") }
-    var worktreeSlug by remember { mutableStateOf("") }
-    var title by remember { mutableStateOf("") }
+    var pathQuery by rememberSaveable { mutableStateOf("") }
+    var worktreeSlug by rememberSaveable { mutableStateOf("") }
+    var title by rememberSaveable { mutableStateOf("") }
     val uniqueCandidates = remember(candidates) { candidates.distinctBy { it.cwd } }
     val composedLaunchInput = remember(pathQuery, worktreeSlug) {
         val base = pathQuery.trim()
@@ -1488,6 +1535,8 @@ private fun FolderBrowserSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {

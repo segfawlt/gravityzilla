@@ -19,6 +19,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
@@ -28,6 +32,7 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 
 @Composable
 fun BackgroundWorkPanel(
@@ -51,6 +56,11 @@ fun BackgroundWorkPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .openCodeTapTarget()
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                }
                 .clickable { onToggleExpanded() }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

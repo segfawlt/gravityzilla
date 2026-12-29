@@ -106,6 +106,8 @@ data class OpenCodeHeaderSlice(
     val sideQuestionCount: Int,
     val sideQuestionWorking: Boolean = false,
     val connectionStatus: ConnectionStatus,
+    val hasConnectionError: Boolean = false,
+    val connectionErrorMessage: String? = null,
     val providerSlug: String,
     val modelName: String,
 )
@@ -380,6 +382,7 @@ object OpenCodeScreenProjector {
             summaryNotice = state.btwSummaryNotice,
         )
 
+        val hasConnError = isConnectionErrorState(state.connectionStatus, state.connectionMessage)
         val header = OpenCodeHeaderSlice(
             title = viewed?.title?.ifBlank { "Untitled session" } ?: "Sessions",
             subtitle = viewed?.let { s ->
@@ -395,6 +398,8 @@ object OpenCodeScreenProjector {
             sideQuestionCount = btwTabs.size,
             sideQuestionWorking = btwTabs.any { it.working },
             connectionStatus = state.connectionStatus,
+            hasConnectionError = hasConnError,
+            connectionErrorMessage = state.connectionMessage?.takeIf { hasConnError },
             providerSlug = viewed?.effectiveProviderSlug().orEmpty(),
             modelName = viewed?.modelName?.ifBlank { viewed.modelId }.orEmpty(),
         )
@@ -542,3 +547,10 @@ object OpenCodeScreenProjector {
         }
     }
 }
+
+internal fun isConnectionErrorState(status: ConnectionStatus, message: String?): Boolean =
+    status == ConnectionStatus.AUTH_ERROR ||
+        ((status == ConnectionStatus.RECONNECTING || status == ConnectionStatus.DISCONNECTED) &&
+            !message.isNullOrBlank() &&
+            message != "Disconnected" &&
+            message != "Reconnecting live stream...")

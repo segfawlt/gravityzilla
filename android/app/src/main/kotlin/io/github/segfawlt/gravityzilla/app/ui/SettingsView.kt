@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,7 +67,7 @@ fun SettingsView(
 ) {
     val colors = OpenCodeTheme.colors
     var urlInput by remember(serverUrl) { mutableStateOf(serverUrl) }
-    var themeQuery by remember { mutableStateOf("") }
+    var themeQuery by rememberSaveable { mutableStateOf("") }
     val filteredThemes = remember(themeQuery) {
         val q = themeQuery.trim().lowercase()
         if (q.isEmpty()) AppTheme.entries else AppTheme.entries.filter { it.title.lowercase().contains(q) }
@@ -96,18 +97,18 @@ fun SettingsView(
                         placeholder = "https://your-host.tailnet.ts.net:9443",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!connectionMessage.isNullOrBlank()) {
+                    if (isConnectionErrorState(connectionStatus, connectionMessage) && !connectionMessage.isNullOrBlank()) {
                         Text(
                             text = connectionMessage,
                             style = OpenCodeTextStyles.caption2,
-                            color = if (connectionStatus == ConnectionStatus.AUTH_ERROR) colors.destructive else colors.secondaryText,
+                            color = colors.destructive,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OpenCodePrimaryButton(
                             onClick = { onConnect(urlInput) },
                             enabled = urlInput.isNotBlank(),
-                        ) { Text(if (connectionStatus == ConnectionStatus.LIVE) "Reconnect" else "Connect") }
+                        ) { Text(if (connectionStatus != ConnectionStatus.DISCONNECTED) "Reconnect" else "Connect") }
                         if (connectionStatus != ConnectionStatus.DISCONNECTED) {
                             OpenCodeSecondaryButton(onClick = onDisconnect) { Text("Disconnect") }
                         }

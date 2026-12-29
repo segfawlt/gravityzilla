@@ -10,10 +10,14 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
@@ -23,7 +27,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIconSize
@@ -48,6 +54,72 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 
+internal class RegexStepBudgetExceededException : RuntimeException()
+
+internal class BoundedCharSequence(
+    private val delegate: CharSequence,
+    private val steps: IntArray,
+    private val maxSteps: Int,
+) : CharSequence {
+    override val length: Int get() = delegate.length
+
+    override fun get(index: Int): Char {
+        if (++steps[0] > maxSteps) throw RegexStepBudgetExceededException()
+        return delegate[index]
+    }
+
+    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+        BoundedCharSequence(delegate.subSequence(startIndex, endIndex), steps, maxSteps)
+
+    override fun toString(): String {
+        steps[0] += delegate.length
+        if (steps[0] > maxSteps) throw RegexStepBudgetExceededException()
+        return delegate.toString()
+    }
+}
+
+internal fun matchesElicitPatternSafely(
+    pattern: String,
+    value: String,
+    maxSteps: Int = 50_000,
+): Boolean {
+    if (pattern.length > 1_024 || value.length > 4_096) return false
+    val bounded = BoundedCharSequence(value, IntArray(1), maxSteps)
+    return try {
+        java.util.regex.Pattern.compile(pattern).matcher(bounded).find()
+    } catch (_: java.util.regex.PatternSyntaxException) {
+        true
+    } catch (_: RegexStepBudgetExceededException) {
+        false
+    }
+}
+
+internal fun isElicitationFormValid(
+    fields: List<ElicitField>,
+    textValues: Map<String, String>,
+    enumValues: Map<String, Set<String>>,
+): Boolean = fields.all { field ->
+    when (val kind = field.kind) {
+        is ElicitFieldKind.Text -> {
+            val value = textValues[field.name].orEmpty()
+            val reqOk = !field.required || value.isNotBlank()
+            val lenOk = kind.maxLen == null || value.length <= kind.maxLen!!
+            val patternOk = kind.pattern.isNullOrBlank() || value.isEmpty() ||
+                matchesElicitPatternSafely(kind.pattern!!, value)
+            reqOk && lenOk && patternOk
+        }
+        ElicitFieldKind.Number -> {
+            val value = textValues[field.name].orEmpty()
+            if (field.required) value.toDoubleOrNull() != null
+            else value.isBlank() || value.toDoubleOrNull() != null
+        }
+        is ElicitFieldKind.EnumKind -> {
+            !field.required || enumValues[field.name].orEmpty().isNotEmpty()
+        }
+        ElicitFieldKind.BooleanKind -> true
+    }
+}
+
 @Composable
 fun RequestDockView(
     slice: OpenCodeRequestDockSlice,
@@ -59,7 +131,10 @@ fun RequestDockView(
     if (!slice.hasAny) return
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(max = 280.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         slice.pendingDialogs.forEach { dialog ->
@@ -142,6 +217,11 @@ private fun ElicitationDockCard(
     val textValues = remember(elicitation.requestId) { mutableStateMapOf<String, String>() }
     val boolValues = remember(elicitation.requestId) { mutableStateMapOf<String, Boolean>() }
     val enumValues = remember(elicitation.requestId) { mutableStateMapOf<String, Set<String>>() }
+    val canSubmit = isElicitationFormValid(
+        fields = elicitation.fields,
+        textValues = textValues,
+        enumValues = enumValues,
+    )
 
     Column(
         modifier = Modifier
@@ -182,6 +262,7 @@ private fun ElicitationDockCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             OpenCodePrimaryButton(
+                enabled = canSubmit,
                 onClick = {
                     val payload = buildMap<String, JsonElement> {
                         elicitation.fields.forEach { field ->
@@ -233,18 +314,37 @@ private fun ElicitFieldInput(
             color = colors.text,
         )
         when (val kind = field.kind) {
-            is ElicitFieldKind.Text -> OpenCodeTextField(
-                value = textValue,
-                onValueChange = onTextChange,
-                placeholder = field.label,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            ElicitFieldKind.Number -> OpenCodeTextField(
-                value = textValue,
-                onValueChange = onTextChange,
-                placeholder = "0",
-                modifier = Modifier.fillMaxWidth(),
-            )
+            is ElicitFieldKind.Text -> {
+                OpenCodeTextField(
+                    value = textValue,
+                    onValueChange = onTextChange,
+                    placeholder = field.label,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (kind.maxLen != null && textValue.length > kind.maxLen!!) {
+                    Text(
+                        text = "Maximum ${kind.maxLen} characters",
+                        style = OpenCodeTextStyles.caption2,
+                        color = colors.destructive,
+                    )
+                }
+            }
+            ElicitFieldKind.Number -> {
+                OpenCodeTextField(
+                    value = textValue,
+                    onValueChange = onTextChange,
+                    placeholder = "0",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (textValue.isNotBlank() && textValue.toDoubleOrNull() == null) {
+                    Text(
+                        text = "Enter a valid number",
+                        style = OpenCodeTextStyles.caption2,
+                        color = colors.destructive,
+                    )
+                }
+            }
             ElicitFieldKind.BooleanKind -> Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -261,19 +361,24 @@ private fun ElicitFieldInput(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 kind.options.forEach { opt ->
-                    val selected = opt in selectedOptions
+                    val isSelected = opt in selectedOptions
                     val chipShape = RoundedCornerShape(OpenCodeRadius.control)
                     Text(
                         text = opt,
                         style = OpenCodeTextStyles.caption2,
-                        color = if (selected) colors.accent else colors.text,
+                        color = if (isSelected) colors.accent else colors.text,
                         modifier = Modifier
+                            .openCodeTapTarget()
                             .clip(chipShape)
-                            .background(if (selected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
+                            .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
                             .openCodeHairline(chipShape)
+                            .semantics {
+                                role = if (kind.multi) Role.Checkbox else Role.RadioButton
+                                selected = isSelected
+                            }
                             .clickable {
                                 val next = if (kind.multi) {
-                                    if (selected) selectedOptions - opt else selectedOptions + opt
+                                    if (isSelected) selectedOptions - opt else selectedOptions + opt
                                 } else {
                                     setOf(opt)
                                 }

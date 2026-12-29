@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -26,11 +26,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,9 +69,24 @@ fun SideQuestionDrawerContent(
     val caps = slice.capabilities
     val listState = rememberLazyListState()
     val messageCount = active?.messages?.size ?: 0
+    val lastTextLen = active?.messages?.lastOrNull()?.text?.length ?: 0
 
-    LaunchedEffect(active?.id, messageCount) {
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val total = layoutInfo.totalItemsCount
+            total == 0 || lastVisible >= total - 2
+        }
+    }
+
+    LaunchedEffect(active?.id) {
         if (messageCount > 0) {
+            listState.scrollToItem(messageCount - 1)
+        }
+    }
+    LaunchedEffect(messageCount, lastTextLen) {
+        if (messageCount > 0 && isNearBottom) {
             listState.animateScrollToItem(messageCount - 1)
         }
     }
@@ -139,13 +158,18 @@ fun SideQuestionDrawerContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             slice.tabs.forEach { tab ->
-                val selected = tab.id == slice.activeTabId
+                val isSelected = tab.id == slice.activeTabId
                 val chipShape = RoundedCornerShape(OpenCodeRadius.control)
                 Row(
                     modifier = Modifier
+                        .openCodeTapTarget()
                         .clip(chipShape)
-                        .background(if (selected) colors.accent.copy(alpha = 0.16f) else colors.groupedCard)
+                        .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.groupedCard)
                         .openCodeHairline(chipShape)
+                        .semantics(mergeDescendants = false) {
+                            role = Role.Tab
+                            selected = isSelected
+                        }
                         .clickable { onAction(BtwActionRequest.SelectTab(tab.id)) }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -154,14 +178,14 @@ fun SideQuestionDrawerContent(
                     Text(
                         text = "Tab ${tab.index}",
                         style = OpenCodeTextStyles.caption2,
-                        color = if (selected) colors.accent else colors.text,
+                        color = if (isSelected) colors.accent else colors.text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (selected && caps.canCloseTab) {
+                    if (isSelected && caps.canCloseTab) {
                         Box(
                             modifier = Modifier
-                                .openCodeTapTarget(28.dp)
+                                .openCodeTapTarget()
                                 .clip(CircleShape)
                                 .semantics { role = Role.Button }
                                 .clickable { onAction(BtwActionRequest.CloseTab(tab.id)) },
@@ -181,9 +205,11 @@ fun SideQuestionDrawerContent(
                 val chipShape = RoundedCornerShape(OpenCodeRadius.control)
                 Row(
                     modifier = Modifier
+                        .openCodeTapTarget()
                         .clip(chipShape)
                         .background(colors.groupedCard)
                         .openCodeHairline(chipShape)
+                        .semantics(mergeDescendants = true) { role = Role.Button }
                         .clickable { onAction(BtwActionRequest.NewTab()) }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -249,7 +275,7 @@ fun SideQuestionDrawerContent(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(items = active.messages, key = { it.id }) { msg ->
+                itemsIndexed(items = active.messages, key = { _, msg -> msg.id }) { idx, msg ->
                     if (msg.role == MessageRole.USER) {
                         val bubbleShape = RoundedCornerShape(OpenCodeRadius.card)
                         Box(
@@ -269,7 +295,10 @@ fun SideQuestionDrawerContent(
                             )
                         }
                     } else {
-                        MarkdownBlocksView(text = msg.text, isStreaming = active.working)
+                        MarkdownBlocksView(
+                            text = msg.text,
+                            isStreaming = active.working && idx == active.messages.lastIndex,
+                        )
                     }
                 }
             }

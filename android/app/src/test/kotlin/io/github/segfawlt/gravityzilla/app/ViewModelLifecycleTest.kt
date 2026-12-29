@@ -938,4 +938,319 @@ class ViewModelLifecycleTest {
         assertEquals(PermissionMode.PLAN, coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode)
         coordinator.close()
     }
+
+    @Test
+    fun staleActionResponseFromSupersededConnectionDoesNotClobberNewConnectionOrStickLoadingFlags() {
+        val oldActionHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val oldServer = MockWebServer()
+        oldServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ok","hub_epoch":5,"seq":10}""")
+                    path == "/v1/bootstrap" -> {
+                        val rawBoot = AgyWireJson.decodeFromString(
+                            BootstrapResponse.serializer(),
+                            readFixture("bootstrap.json"),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody(
+                                AgyWireJson.encodeToString(
+                                    BootstrapResponse.serializer(),
+                                    rawBoot.copy(hubEpoch = 5L, snapshotSeq = 10L),
+                                ),
+                            )
+                    }
+                    path == "/v1/sessions/sess-1/cancel" -> {
+                        oldActionHits.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"id":"sess-1","rev":99,"title":"OLD_HOST_CANCEL","repo_group":"gz","cwd":"/tmp"}""")
+                            .setBodyDelay(250, TimeUnit.MILLISECONDS)
+                    }
+                    path == "/v1/sessions/sess-1/rename" -> {
+                        oldActionHits.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"id":"sess-1","rev":99,"title":"OLD_HOST_RENAME","repo_group":"gz","cwd":"/tmp"}""")
+                            .setBodyDelay(250, TimeUnit.MILLISECONDS)
+                    }
+                    path.startsWith("/v1/sessions/sess-1") && path.contains("before_id=") -> {
+                        oldActionHits.incrementAndGet()
+                        val rawDet = AgyWireJson.decodeFromString(
+                            SessionDetailEnvelope.serializer(),
+                            readFixture("session_detail.json"),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody(
+                                AgyWireJson.encodeToString(
+                                    SessionDetailEnvelope.serializer(),
+                                    rawDet.copy(hubEpoch = 5L, snapshotSeq = 10L),
+                                ),
+                            )
+                            .setBodyDelay(250, TimeUnit.MILLISECONDS)
+                    }
+                    path.startsWith("/v1/sessions/sess-1") -> {
+                        val rawDet = AgyWireJson.decodeFromString(
+                            SessionDetailEnvelope.serializer(),
+                            readFixture("session_detail.json"),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("x-agy-snapshot-seq", "5:10")
+                            .setBody(
+                                AgyWireJson.encodeToString(
+                                    SessionDetailEnvelope.serializer(),
+                                    rawDet.copy(hubEpoch = 5L, snapshotSeq = 10L, hasOlder = true),
+                                ),
+                            )
+                    }
+                    path.startsWith("/v1/folders") -> {
+                        oldActionHits.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""[]""")
+                            .setBodyDelay(400, TimeUnit.MILLISECONDS)
+                    }
+                    path.startsWith("/v1/events") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(": keepalive\n\n")
+                        .setBodyDelay(2, TimeUnit.SECONDS)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        oldServer.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val coordinator = AgySessionCoordinator(
+                scope = scope,
+                prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            )
+            coordinator.connect("http://127.0.0.1:${oldServer.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    coordinator.uiState.value.replica.activeDetail?.hasOlder == true
+            }
+
+            coordinator.cancelActiveTurn()
+            coordinator.renameSession(SessionId("sess-1"), "Should be dropped")
+            coordinator.loadOlderMessages()
+            coordinator.refreshFolders("abc")
+            assertTrue(coordinator.uiState.value.loadingOlder)
+            assertTrue(coordinator.uiState.value.loadingFolders)
+
+            coordinator.connect("http://127.0.0.1:${server.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    coordinator.uiState.value.replica.hubEpoch == 9L &&
+                    coordinator.uiState.value.replica.activeDetail?.hubEpoch == 9L
+            }
+            assertEquals(false, coordinator.uiState.value.loadingOlder)
+            assertEquals(false, coordinator.uiState.value.loadingFolders)
+            assertEquals(false, coordinator.uiState.value.loadingDetail)
+
+            waitUntil(timeoutMs = 3_000L) {
+                oldActionHits.get() >= 3 &&
+                    scope.coroutineContext[kotlinx.coroutines.Job]!!.children.count { it.isActive } <= 1
+            }
+            val currentTitle = coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.title
+            assertTrue("Old host response clobbered new session title: $currentTitle", currentTitle != "OLD_HOST_CANCEL")
+            assertTrue("Old host response clobbered new session title: $currentTitle", currentTitle != "OLD_HOST_RENAME")
+
+            coordinator.disconnect()
+            assertEquals(false, coordinator.uiState.value.loadingOlder)
+            assertEquals(false, coordinator.uiState.value.loadingFolders)
+            assertEquals(false, coordinator.uiState.value.loadingDetail)
+            coordinator.close()
+        } finally {
+            runCatching { oldServer.shutdown() }
+        }
+    }
+
+    @Test
+    fun connectionMessageAndHasConnectionErrorStayEmptyUnlessActualErrorOccurs() {
+        healthDelayMs = 200L
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            reconnectBaseDelayMs = 60_000L,
+        )
+
+        // Initial disconnected state has no error
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertEquals(false, coordinator.uiState.value.hasConnectionError)
+
+        // CONNECTING must not populate connectionMessage or hasConnectionError
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        assertEquals(ConnectionStatus.CONNECTING, coordinator.uiState.value.connectionStatus)
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertEquals(false, coordinator.uiState.value.hasConnectionError)
+
+        // LIVE must not populate connectionMessage or hasConnectionError
+        waitUntil { coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE }
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertEquals(false, coordinator.uiState.value.hasConnectionError)
+
+        // Clean disconnect() must not populate connectionMessage or hasConnectionError
+        coordinator.disconnect()
+        assertEquals(ConnectionStatus.DISCONNECTED, coordinator.uiState.value.connectionStatus)
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertEquals(false, coordinator.uiState.value.hasConnectionError)
+
+        // Invalid URL error sets connectionMessage and hasConnectionError
+        coordinator.connect("http://example.ts.net:9443")
+        assertTrue(coordinator.uiState.value.hasConnectionError)
+        assertNotNull(coordinator.uiState.value.connectionMessage)
+
+        // HTTP 503 sets connectionMessage and hasConnectionError
+        healthDelayMs = 0L
+        healthStatusCode = 503
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil { coordinator.uiState.value.connectionStatus == ConnectionStatus.RECONNECTING }
+        assertTrue(coordinator.uiState.value.hasConnectionError)
+        assertNotNull(coordinator.uiState.value.connectionMessage)
+
+        // HTTP 403 sets AUTH_ERROR, connectionMessage, and hasConnectionError
+        healthStatusCode = 403
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil { coordinator.uiState.value.connectionStatus == ConnectionStatus.AUTH_ERROR }
+        assertTrue(coordinator.uiState.value.hasConnectionError)
+        assertNotNull(coordinator.uiState.value.connectionMessage)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun cleanSseCloseReconnectsWithoutConnectionError() {
+        val cleanCloseServer = MockWebServer()
+        cleanCloseServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ok","hub_epoch":9,"seq":22}""")
+                    path == "/v1/bootstrap" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(readFixture("bootstrap.json"))
+                    path.startsWith("/v1/sessions/sess-1") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("x-agy-snapshot-seq", "9:22")
+                        .setBody(readFixture("session_detail.json"))
+                    path.startsWith("/v1/events") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(": keepalive\n\n")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        cleanCloseServer.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val coordinator = AgySessionCoordinator(
+                scope = scope,
+                prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+                reconnectBaseDelayMs = 60_000L,
+            )
+            coordinator.connect("http://127.0.0.1:${cleanCloseServer.port}")
+            waitUntil(timeoutMs = 3_000L) {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.RECONNECTING
+            }
+            assertNull(coordinator.uiState.value.connectionMessage)
+            assertEquals(false, coordinator.uiState.value.hasConnectionError)
+            coordinator.close()
+        } finally {
+            runCatching { cleanCloseServer.shutdown() }
+        }
+    }
+
+    @Test
+    fun rapidSameSessionRehydrationFencesStaleFailureAndKeepsLoadingUntilLatestCompletes() {
+        val getSessionCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val firstFailReleased = java.util.concurrent.CountDownLatch(1)
+        val secondStarted = java.util.concurrent.CountDownLatch(1)
+        val allowSecondFinish = java.util.concurrent.CountDownLatch(1)
+        val raceServer = MockWebServer()
+        raceServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ok","hub_epoch":9,"seq":22}""")
+                    path == "/v1/bootstrap" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(readFixture("bootstrap.json"))
+                    path.startsWith("/v1/sessions/sess-1") -> {
+                        val callNum = getSessionCalls.incrementAndGet()
+                        when (callNum) {
+                            1 -> MockResponse()
+                                .setResponseCode(200)
+                                .setHeader("x-agy-snapshot-seq", "9:22")
+                                .setBody(readFixture("session_detail.json"))
+                            2 -> {
+                                secondStarted.await(2, TimeUnit.SECONDS)
+                                firstFailReleased.countDown()
+                                MockResponse()
+                                    .setResponseCode(500)
+                                    .setBody("""{"error":"stale failure"}""")
+                            }
+                            else -> {
+                                secondStarted.countDown()
+                                allowSecondFinish.await(3, TimeUnit.SECONDS)
+                                MockResponse()
+                                    .setResponseCode(200)
+                                    .setHeader("x-agy-snapshot-seq", "9:22")
+                                    .setBody(readFixture("session_detail.json"))
+                            }
+                        }
+                    }
+                    path.startsWith("/v1/events") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(": keepalive\n\n")
+                        .setBodyDelay(5, TimeUnit.SECONDS)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        raceServer.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val coordinator = AgySessionCoordinator(
+                scope = scope,
+                prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            )
+            coordinator.connect("http://127.0.0.1:${raceServer.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    getSessionCalls.get() >= 1 &&
+                    !coordinator.uiState.value.loadingDetail
+            }
+
+            coordinator.selectSession(SessionId("sess-1"))
+            waitUntil { getSessionCalls.get() >= 2 }
+            coordinator.selectSession(SessionId("sess-1"))
+
+            assertTrue(firstFailReleased.await(2, TimeUnit.SECONDS))
+            waitUntil { getSessionCalls.get() >= 3 }
+            assertEquals(true, coordinator.uiState.value.loadingDetail)
+            assertNull(coordinator.uiState.value.snackbarMessage)
+
+            allowSecondFinish.countDown()
+            waitUntil { !coordinator.uiState.value.loadingDetail }
+            assertNull(coordinator.uiState.value.snackbarMessage)
+            assertEquals(SessionId("sess-1"), coordinator.uiState.value.replica.activeDetail?.summary?.id)
+            coordinator.close()
+        } finally {
+            allowSecondFinish.countDown()
+            secondStarted.countDown()
+            runCatching { raceServer.shutdown() }
+        }
+    }
 }
+

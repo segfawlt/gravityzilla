@@ -97,6 +97,9 @@ data class AppUiState(
     val snackbarMessage: String? = null,
     val btwSummaryNotice: String? = null,
 ) {
+    val hasConnectionError: Boolean
+        get() = io.github.segfawlt.gravityzilla.app.ui.isConnectionErrorState(connectionStatus, connectionMessage)
+
     fun currentPromptDraft(): String =
         viewedSessionId?.let { promptDrafts[it.value] }.orEmpty()
 
@@ -142,6 +145,9 @@ class AgySessionCoordinator(
     private var backgroundDisconnectJob: Job? = null
     private var draftPersistJob: Job? = null
     private var hydrationJob: Job? = null
+    private var hydrationToken: Long = 0L
+    private var folderJob: Job? = null
+    private var folderRequestToken: Long = 0L
     private val coalescerJob: Job
     private val prefsLoadJob: Job
     @Volatile
@@ -256,7 +262,7 @@ class AgySessionCoordinator(
                 _uiState.update {
                     it.copy(
                         connectionStatus = ConnectionStatus.CONNECTING,
-                        connectionMessage = "Connecting over Tailscale...",
+                        connectionMessage = null,
                     )
                 }
                 startConnectAttemptLocked(gen = gen, remote = remote, persistUrl = false, attempt = 0)
@@ -312,7 +318,7 @@ class AgySessionCoordinator(
                         _uiState.update {
                             it.copy(
                                 connectionStatus = ConnectionStatus.CONNECTING,
-                                connectionMessage = "Connecting over Tailscale...",
+                                connectionMessage = null,
                             )
                         }
                         startConnectAttemptLocked(
@@ -374,6 +380,10 @@ class AgySessionCoordinator(
             resyncJob = null
             hydrationJob?.cancel()
             hydrationJob = null
+            hydrationToken++
+            folderJob?.cancel()
+            folderJob = null
+            folderRequestToken++
             oldToClose = detachSseLocked()
             val gen = ++connectionGen
             bootstrappedGen = 0L
@@ -396,7 +406,10 @@ class AgySessionCoordinator(
                     it.copy(
                         serverUrl = normalized,
                         connectionStatus = ConnectionStatus.CONNECTING,
-                        connectionMessage = "Connecting over Tailscale...",
+                        connectionMessage = null,
+                        loadingDetail = false,
+                        loadingOlder = false,
+                        loadingFolders = false,
                     )
                 }
                 startConnectAttemptLocked(
@@ -455,13 +468,20 @@ class AgySessionCoordinator(
             resyncJob = null
             hydrationJob?.cancel()
             hydrationJob = null
+            hydrationToken++
+            folderJob?.cancel()
+            folderJob = null
+            folderRequestToken++
             val detached = detachSseLocked()
             client = null
             lastMarkedReadByEpochSession.clear()
             _uiState.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.DISCONNECTED,
-                    connectionMessage = "Disconnected",
+                    connectionMessage = null,
+                    loadingDetail = false,
+                    loadingOlder = false,
+                    loadingFolders = false,
                 )
             }
             detached
@@ -519,6 +539,9 @@ class AgySessionCoordinator(
                     ?.takeIf { id -> snap.sessions[id]?.lifecycle?.isActive == true }
                     ?: snap.activeSessionsSorted().firstOrNull()?.id
 
+                if (viewed != null) {
+                    replicaStore.beginHydration(viewed)
+                }
                 hasExplicitSessionSelection = true
                 _uiState.update {
                     it.copy(
@@ -543,8 +566,14 @@ class AgySessionCoordinator(
             synchronized(connectionLock) {
                 if (connectionGen != expectedGen || client !== remote) return
                 hydrationJob?.cancel()
+                val hydToken = ++hydrationToken
                 hydrationJob = scope.launch {
-                    hydrateSessionInternal(sid, expectedGen = expectedGen, expectedRemote = remote)
+                    hydrateSessionInternal(
+                        sid,
+                        expectedGen = expectedGen,
+                        expectedRemote = remote,
+                        expectedHydrationToken = hydToken,
+                    )
                 }
             }
         }
@@ -563,11 +592,20 @@ class AgySessionCoordinator(
         synchronized(connectionLock) {
             val gen = connectionGen
             val remote = client
+            if (remote != null) {
+                replicaStore.beginHydration(sessionId)
+            }
             hydrationJob?.cancel()
+            val hydToken = ++hydrationToken
             hydrationJob = scope.launch {
                 prefs.saveViewedSessionId(sessionId.value)
                 if (remote != null) {
-                    hydrateSessionInternal(sessionId, expectedGen = gen, expectedRemote = remote)
+                    hydrateSessionInternal(
+                        sessionId,
+                        expectedGen = gen,
+                        expectedRemote = remote,
+                        expectedHydrationToken = hydToken,
+                    )
                 }
             }
         }
@@ -577,69 +615,110 @@ class AgySessionCoordinator(
         sessionId: SessionId,
         expectedGen: Long = connectionGen,
         expectedRemote: AgyRemoteClient? = client,
+        expectedHydrationToken: Long = hydrationToken,
     ) {
         val remote = expectedRemote ?: return
-        val activeAtStart = synchronized(connectionLock) { connectionGen == expectedGen && client === remote }
-        if (!activeAtStart) return
-        replicaStore.beginHydration(sessionId)
-        _uiState.update { it.copy(loadingDetail = true) }
-        val result = runCatching { remote.getSession(sessionId.value, limit = 80) }
-        val stillCurrent = synchronized(connectionLock) { connectionGen == expectedGen && client === remote }
-        if (!stillCurrent) return
-        if (_uiState.value.viewedSessionId == sessionId) {
-            _uiState.update { it.copy(loadingDetail = false) }
+        val activeAtStart = synchronized(connectionLock) {
+            if (connectionGen != expectedGen || client !== remote || hydrationToken != expectedHydrationToken) {
+                return@synchronized false
+            }
+            replicaStore.beginHydration(sessionId, resetBuffer = false)
+            _uiState.update { it.copy(loadingDetail = true) }
+            true
         }
+        if (!activeAtStart) return
+        try {
+            val result = runCatching { remote.getSession(sessionId.value, limit = 80) }
+            val stillCurrent = synchronized(connectionLock) {
+                connectionGen == expectedGen && client === remote && hydrationToken == expectedHydrationToken
+            }
+            if (!stillCurrent) return
 
-        result.onSuccess { fetched ->
-            val applied = synchronized(connectionLock) {
-                if (connectionGen != expectedGen || client !== remote) return@synchronized false
-                replicaStore.finishHydration(
-                    envelope = fetched.envelope,
-                    headerCursor = fetched.headerSnapshotSeq,
-                    nowMs = System.currentTimeMillis(),
-                )
+            result.onSuccess { fetched ->
+                val applied = synchronized(connectionLock) {
+                    if (connectionGen != expectedGen || client !== remote || hydrationToken != expectedHydrationToken) {
+                        return@synchronized false
+                    }
+                    replicaStore.finishHydration(
+                        envelope = fetched.envelope,
+                        headerCursor = fetched.headerSnapshotSeq,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                }
+                if (applied) {
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                    maybeSendForegroundMarkRead()
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val fenced = synchronized(connectionLock) {
+                    if (connectionGen != expectedGen || client !== remote || hydrationToken != expectedHydrationToken) {
+                        return@synchronized false
+                    }
+                    replicaStore.cancelHydrationIf(sessionId)
+                    true
+                }
+                if (fenced && _uiState.value.viewedSessionId == sessionId) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Failed to load session") }
+                }
             }
-            if (applied) {
-                _uiState.update { it.copy(replica = replicaStore.current()) }
-                maybeSendForegroundMarkRead()
-            }
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
+        } finally {
             synchronized(connectionLock) {
-                if (connectionGen != expectedGen || client !== remote) return
-                replicaStore.cancelHydrationIf(sessionId)
-            }
-            if (_uiState.value.viewedSessionId == sessionId) {
-                _uiState.update { it.copy(snackbarMessage = err.message ?: "Failed to load session") }
+                if (connectionGen == expectedGen &&
+                    client === remote &&
+                    hydrationToken == expectedHydrationToken &&
+                    _uiState.value.viewedSessionId == sessionId
+                ) {
+                    _uiState.update { it.copy(loadingDetail = false) }
+                }
             }
         }
     }
 
-    fun loadOlderMessages() {
-        val remote = client ?: return
-        val detail = replicaStore.current().activeDetail ?: return
-        if (!detail.hasOlder || _uiState.value.loadingOlder) return
-        val oldestId = detail.messages.firstOrNull()?.id ?: return
+    private data class LoadOlderRequest(
+        val gen: Long,
+        val remote: AgyRemoteClient,
+        val epoch: Long,
+        val sessionId: String,
+        val oldestId: String,
+    )
 
-        _uiState.update { it.copy(loadingOlder = true) }
+    fun loadOlderMessages() {
+        val (gen, remote, epoch, sessionId, oldestId) = synchronized(connectionLock) {
+            val active = client ?: return
+            val snapshot = replicaStore.current()
+            val detail = snapshot.activeDetail ?: return
+            if (!detail.hasOlder || _uiState.value.loadingOlder) return
+            val oldest = detail.messages.firstOrNull()?.id ?: return
+            _uiState.update { it.copy(loadingOlder = true) }
+            LoadOlderRequest(connectionGen, active, snapshot.hubEpoch, detail.summary.id.value, oldest)
+        }
+
         scope.launch {
-            runCatching {
-                remote.getSession(
-                    sessionId = detail.summary.id.value,
-                    limit = 80,
-                    beforeId = oldestId,
-                )
-            }.onSuccess { page ->
-                replicaStore.prependOlderPage(page.envelope)
-                _uiState.update {
-                    it.copy(replica = replicaStore.current(), loadingOlder = false)
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        loadingOlder = false,
-                        snackbarMessage = err.message ?: "Could not load earlier history",
+            try {
+                runCatching {
+                    remote.getSession(
+                        sessionId = sessionId,
+                        limit = 80,
+                        beforeId = oldestId,
                     )
+                }.onSuccess { page ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
+                    replicaStore.prependOlderPage(page.envelope)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update {
+                            it.copy(snackbarMessage = err.message ?: "Could not load earlier history")
+                        }
+                    }
+                }
+            } finally {
+                synchronized(connectionLock) {
+                    if (connectionGen == gen && client === remote) {
+                        _uiState.update { it.copy(loadingOlder = false) }
+                    }
                 }
             }
         }
@@ -741,7 +820,7 @@ class AgySessionCoordinator(
     }
 
     private fun dispatchOutboxPrompt(entry: PendingOutboxPrompt) {
-        val (gen, remote) = synchronized(connectionLock) {
+        val (gen, remote, epoch) = synchronized(connectionLock) {
             val active = client ?: run {
                 _uiState.update {
                     it.copy(
@@ -753,7 +832,7 @@ class AgySessionCoordinator(
                 }
                 return
             }
-            connectionGen to active
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
         }
         scope.launch {
             val summary = replicaStore.current().sessions[entry.sessionId]
@@ -764,7 +843,7 @@ class AgySessionCoordinator(
                         PatchSessionModelRequest(expectedRev = summary.rev, mode = PermissionMode.AUTO),
                     )
                 }.onSuccess { updated ->
-                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                         replicaStore.updateSummary(updated)
                         _uiState.update { it.copy(replica = replicaStore.current()) }
                     }
@@ -772,7 +851,7 @@ class AgySessionCoordinator(
                     if (err is CancellationException) throw err
                 }
             }
-            if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
+            if (synchronized(connectionLock) { !isCurrentLocked(gen, remote, epoch) }) return@launch
             runCatching {
                 remote.sendPrompt(
                     sessionId = entry.sessionId.value,
@@ -784,7 +863,7 @@ class AgySessionCoordinator(
                     ),
                 )
             }.onSuccess { ack ->
-                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
+                if (synchronized(connectionLock) { !isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                 ack.session?.let { replicaStore.updateSummary(it) }
                 mutatedPromptDraftIds.add(entry.sessionId.value)
                 _uiState.update {
@@ -797,7 +876,8 @@ class AgySessionCoordinator(
                 }
                 scheduleDraftPersist()
             }.onFailure { err ->
-                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onFailure
+                if (err is CancellationException) throw err
+                if (synchronized(connectionLock) { !isCurrentLocked(gen, remote, epoch) }) return@onFailure
                 _uiState.update {
                     it.copy(
                         pendingOutbox = entry.copy(
@@ -811,16 +891,23 @@ class AgySessionCoordinator(
     }
 
     fun cancelActiveTurn() {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val sid = _uiState.value.viewedSessionId ?: return
         scope.launch {
             runCatching { remote.cancelTurn(sid.value) }
                 .onSuccess { summary ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     replicaStore.updateSummary(summary)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Cancel failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Cancel failed") }
+                    }
                 }
         }
     }
@@ -832,8 +919,9 @@ class AgySessionCoordinator(
         locked: Boolean? = null,
         forceInterrupt: Boolean = false,
     ) {
-        val (gen, remote) = synchronized(connectionLock) {
-            connectionGen to (client ?: return)
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
         }
         val sid = _uiState.value.viewedSessionId ?: return
         val snap = replicaStore.current()
@@ -850,13 +938,13 @@ class AgySessionCoordinator(
         scope.launch {
             runCatching { remote.patchModel(sid.value, req) }
                 .onSuccess { updated ->
-                    if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     replicaStore.updateSummary(updated)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                         _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
                     }
                 }
@@ -864,7 +952,10 @@ class AgySessionCoordinator(
     }
 
     fun togglePinModel(canonicalOrRawModelId: String) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val currentlyPinned = replicaStore.current().pinnedModelIds.contains(canonicalOrRawModelId)
         scope.launch {
             runCatching {
@@ -874,32 +965,58 @@ class AgySessionCoordinator(
                     remote.pinModel(canonicalOrRawModelId)
                 }
             }.onSuccess { updatedPins ->
+                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                 replicaStore.updatePinnedModels(updatedPins)
                 _uiState.update { it.copy(replica = replicaStore.current()) }
             }.onFailure { err ->
-                _uiState.update { it.copy(snackbarMessage = err.message ?: "Pin update failed") }
+                if (err is CancellationException) throw err
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Pin update failed") }
+                }
             }
         }
     }
 
     fun refreshFolders(query: String = "") {
-        val remote = client ?: return
         val currentCwd = _uiState.value.viewedSessionId
             ?.let { replicaStore.current().sessions[it]?.cwd }
-        _uiState.update { it.copy(loadingFolders = true) }
-        scope.launch {
-            runCatching { remote.getFolders(query = query, cwd = currentCwd) }
-                .onSuccess { list ->
-                    _uiState.update { it.copy(folderCandidates = list, loadingFolders = false) }
-                }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            loadingFolders = false,
-                            snackbarMessage = err.message ?: "Failed to browse folders",
-                        )
+        synchronized(connectionLock) {
+            val remote = client ?: return
+            val gen = connectionGen
+            folderJob?.cancel()
+            val token = ++folderRequestToken
+            _uiState.update { it.copy(loadingFolders = true) }
+            folderJob = scope.launch {
+                try {
+                    runCatching { remote.getFolders(query = query, cwd = currentCwd) }
+                        .onSuccess { list ->
+                            if (!synchronized(connectionLock) {
+                                    isCurrentLocked(gen, remote, epoch = 0L) && folderRequestToken == token
+                                }
+                            ) {
+                                return@onSuccess
+                            }
+                            _uiState.update { it.copy(folderCandidates = list) }
+                        }
+                        .onFailure { err ->
+                            if (err is CancellationException) throw err
+                            if (synchronized(connectionLock) {
+                                    isCurrentLocked(gen, remote, epoch = 0L) && folderRequestToken == token
+                                }
+                            ) {
+                                _uiState.update {
+                                    it.copy(snackbarMessage = err.message ?: "Failed to browse folders")
+                                }
+                            }
+                        }
+                } finally {
+                    synchronized(connectionLock) {
+                        if (isCurrentLocked(gen, remote, epoch = 0L) && folderRequestToken == token) {
+                            _uiState.update { it.copy(loadingFolders = false) }
+                        }
                     }
                 }
+            }
         }
     }
 
@@ -909,7 +1026,10 @@ class AgySessionCoordinator(
         modelId: String? = null,
         parentId: String? = null,
     ) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val parsed = parseFolderInput(rawFolderInput)
         if (parsed.pathQuery.isBlank()) {
             _uiState.update { it.copy(snackbarMessage = "Project path is required") }
@@ -917,7 +1037,10 @@ class AgySessionCoordinator(
         }
         scope.launch {
             if (parsed.worktreeSlug == null && parentId == null && title.isNullOrBlank()) {
-                val action = runCatching { remote.resolveLaunchCwd(parsed.pathQuery) }.getOrNull()
+                val action = runCatching { remote.resolveLaunchCwd(parsed.pathQuery) }
+                    .onFailure { err -> if (err is CancellationException) throw err }
+                    .getOrNull()
+                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
                 when (action) {
                     is LaunchCwdAction.ActivateExisting -> {
                         selectSession(SessionId(action.sessionId))
@@ -926,7 +1049,9 @@ class AgySessionCoordinator(
                     is LaunchCwdAction.CreateIn -> {
                         action.archiveIdleHomeId?.let { idleId ->
                             runCatching { remote.archiveSession(idleId) }
+                                .onFailure { err -> if (err is CancellationException) throw err }
                         }
+                        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
                         createSessionDirect(
                             remote = remote,
                             cwd = action.cwd,
@@ -940,6 +1065,7 @@ class AgySessionCoordinator(
                     else -> Unit
                 }
             }
+            if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
             createSessionDirect(
                 remote = remote,
                 cwd = parsed.pathQuery,
@@ -959,9 +1085,9 @@ class AgySessionCoordinator(
         modelId: String?,
         parentId: String?,
     ) {
-        val expectedGen = synchronized(connectionLock) {
+        val (expectedGen, epoch) = synchronized(connectionLock) {
             if (client !== remote) return
-            connectionGen
+            connectionGen to replicaStore.current().hubEpoch
         }
         runCatching {
             remote.createSession(
@@ -975,7 +1101,7 @@ class AgySessionCoordinator(
                 ),
             )
         }.onSuccess { created ->
-            if (synchronized(connectionLock) { connectionGen != expectedGen || client !== remote }) return@onSuccess
+            if (!synchronized(connectionLock) { isCurrentLocked(expectedGen, remote, epoch) }) return@onSuccess
             val finalSummary = if (created.mode == PermissionMode.DEFAULT) {
                 runCatching {
                     remote.patchModel(
@@ -989,37 +1115,48 @@ class AgySessionCoordinator(
             } else {
                 created
             }
-            if (synchronized(connectionLock) { connectionGen != expectedGen || client !== remote }) return@onSuccess
+            if (!synchronized(connectionLock) { isCurrentLocked(expectedGen, remote, epoch) }) return@onSuccess
             replicaStore.updateSummary(finalSummary)
             _uiState.update { it.copy(replica = replicaStore.current()) }
             selectSession(finalSummary.id)
         }.onFailure { err ->
             if (err is CancellationException) throw err
-            if (synchronized(connectionLock) { connectionGen == expectedGen && client === remote }) {
+            if (synchronized(connectionLock) { isCurrentLocked(expectedGen, remote, epoch) }) {
                 _uiState.update { it.copy(snackbarMessage = err.message ?: "Create session failed") }
             }
         }
     }
 
     fun renameSession(sessionId: SessionId, newTitle: String) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching { remote.renameSession(sessionId.value, newTitle) }
                 .onSuccess { summary ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     replicaStore.updateSummary(summary)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Rename failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Rename failed") }
+                    }
                 }
         }
     }
 
     fun archiveSession(sessionId: SessionId) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching { remote.archiveSession(sessionId.value) }
                 .onSuccess { summary ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     replicaStore.updateSummary(summary)
                     val snap = replicaStore.current()
                     val nextViewed = if (_uiState.value.viewedSessionId == sessionId) {
@@ -1036,45 +1173,67 @@ class AgySessionCoordinator(
                         )
                     }
                     if (nextViewed != null && nextViewed != sessionId) {
-                        val gen = connectionGen
                         synchronized(connectionLock) {
-                            if (connectionGen == gen && client === remote) {
+                            if (isCurrentLocked(gen, remote, epoch)) {
+                                replicaStore.beginHydration(nextViewed)
                                 hydrationJob?.cancel()
+                                val hydToken = ++hydrationToken
                                 hydrationJob = scope.launch {
-                                    hydrateSessionInternal(nextViewed, expectedGen = gen, expectedRemote = remote)
+                                    hydrateSessionInternal(
+                                        nextViewed,
+                                        expectedGen = gen,
+                                        expectedRemote = remote,
+                                        expectedHydrationToken = hydToken,
+                                    )
                                 }
                             }
                         }
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Archive failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Archive failed") }
+                    }
                 }
         }
     }
 
     fun unarchiveSession(sessionId: SessionId) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching { remote.unarchiveSession(sessionId.value) }
                 .onSuccess { summary ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     replicaStore.updateSummary(summary)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                     selectSession(summary.id)
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Unarchive failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Unarchive failed") }
+                    }
                 }
         }
     }
 
     fun deleteSession(sessionId: SessionId) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val rev = replicaStore.current().sessions[sessionId]?.rev
         scope.launch {
             runCatching { remote.deleteSession(sessionId.value, expectedRev = rev) }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Delete failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Delete failed") }
+                    }
                 }
         }
     }
@@ -1085,7 +1244,10 @@ class AgySessionCoordinator(
         cluster: TriState<String> = TriState.Unchanged,
         waitingOn: Set<SessionId>? = null,
     ) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val summary = replicaStore.current().sessions[sessionId] ?: return
         val req = PatchTriageRequest(
             expectedTriageRev = summary.triage.rev,
@@ -1096,6 +1258,7 @@ class AgySessionCoordinator(
         scope.launch {
             runCatching { remote.patchTriage(sessionId.value, req) }
                 .onSuccess { result ->
+                    if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@onSuccess
                     when (result) {
                         is TriagePatchResult.Applied -> {
                             replicaStore.updateSummary(result.summary)
@@ -1113,18 +1276,31 @@ class AgySessionCoordinator(
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Triage update failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Triage update failed") }
+                    }
                 }
         }
     }
 
     fun replyDialog(requestId: String, choice: String) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching { remote.replyDialog(requestId, choice) }
-                .onSuccess { outcome -> handleCasFeedback("Approval", outcome) }
+                .onSuccess { outcome ->
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        handleCasFeedback("Approval", outcome)
+                    }
+                }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Dialog reply failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Dialog reply failed") }
+                    }
                 }
         }
     }
@@ -1134,7 +1310,10 @@ class AgySessionCoordinator(
         action: ElicitationReplyAction,
         values: Map<String, JsonElement> = emptyMap(),
     ) {
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching {
                 remote.replyElicitation(
@@ -1142,9 +1321,14 @@ class AgySessionCoordinator(
                     req = ElicitationReplyRequest(action = action, values = values),
                 )
             }.onSuccess { outcome ->
-                handleCasFeedback("Form response", outcome)
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    handleCasFeedback("Form response", outcome)
+                }
             }.onFailure { err ->
-                _uiState.update { it.copy(snackbarMessage = err.message ?: "Elicitation reply failed") }
+                if (err is CancellationException) throw err
+                if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Elicitation reply failed") }
+                }
             }
         }
     }
@@ -1153,19 +1337,32 @@ class AgySessionCoordinator(
         if (actionId == "dismiss") {
             replicaStore.resolveToastLocal(toastId)
             _uiState.update { it.copy(replica = replicaStore.current()) }
-            val remote = client ?: return
+            val (gen, remote, epoch) = synchronized(connectionLock) {
+                val active = client ?: return
+                Triple(connectionGen, active, replicaStore.current().hubEpoch)
+            }
             scope.launch {
                 runCatching { remote.toastAction(toastId, actionId, undoToken) }
                     .onFailure { err -> if (err is CancellationException) throw err }
             }
             return
         }
-        val remote = client ?: return
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         scope.launch {
             runCatching { remote.toastAction(toastId, actionId, undoToken) }
-                .onSuccess { outcome -> handleCasFeedback("Action", outcome) }
+                .onSuccess { outcome ->
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        handleCasFeedback("Action", outcome)
+                    }
+                }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Toast action failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Toast action failed") }
+                    }
                 }
         }
     }
@@ -1294,11 +1491,15 @@ class AgySessionCoordinator(
         }
     }
 
+    private fun isCurrentLocked(gen: Long, remote: AgyRemoteClient, epoch: Long): Boolean =
+        connectionGen == gen && client === remote && (epoch == 0L || replicaStore.current().hubEpoch == epoch)
+
     private fun maybeSendForegroundMarkRead() {
-        val remote = client ?: return
-        val gen = connectionGen
+        val (gen, remote, epoch) = synchronized(connectionLock) {
+            val active = client ?: return
+            Triple(connectionGen, active, replicaStore.current().hubEpoch)
+        }
         val state = _uiState.value
-        val epoch = replicaStore.current().hubEpoch
         if (epoch <= 0L) return
         val cmd = replicaStore.computeMarkReadIfForeground(
             isAppForeground = state.isAppForeground,
@@ -1313,12 +1514,15 @@ class AgySessionCoordinator(
         scope.launch {
             runCatching { remote.markSessionRead(cmd.sessionId.value, cmd.upToSeq) }
                 .onSuccess { summary ->
-                    if (connectionGen == gen && client === remote) {
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                         replicaStore.updateSummary(summary)
                     }
                 }
-                .onFailure {
-                    lastMarkedReadByEpochSession.remove(key, cmd.upToSeq)
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                        lastMarkedReadByEpochSession.remove(key, cmd.upToSeq)
+                    }
                 }
         }
     }
@@ -1407,12 +1611,15 @@ class AgySessionCoordinator(
                                 if (next != null) {
                                     synchronized(connectionLock) {
                                         if (connectionGen == expectedGen && client === remote) {
+                                            replicaStore.beginHydration(next)
                                             hydrationJob?.cancel()
+                                            val hydToken = ++hydrationToken
                                             hydrationJob = scope.launch {
                                                 hydrateSessionInternal(
                                                     next,
                                                     expectedGen = expectedGen,
                                                     expectedRemote = remote,
+                                                    expectedHydrationToken = hydToken,
                                                 )
                                             }
                                         }
@@ -1516,7 +1723,7 @@ class AgySessionCoordinator(
             _uiState.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.RECONNECTING,
-                    connectionMessage = error?.message ?: "Reconnecting live stream...",
+                    connectionMessage = if (error == null) null else (error.message ?: "Lost live stream connection; retrying..."),
                 )
             }
             reconnectJob?.cancel()
@@ -1582,6 +1789,10 @@ class AgySessionCoordinator(
             backgroundDisconnectJob = null
             hydrationJob?.cancel()
             hydrationJob = null
+            hydrationToken++
+            folderJob?.cancel()
+            folderJob = null
+            folderRequestToken++
             draftPersistJob?.cancel()
             draftPersistJob = null
             val detached = detachSseLocked()

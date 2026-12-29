@@ -32,18 +32,27 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,6 +71,7 @@ import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.fileIconByName
 import io.github.segfawlt.gravityzilla.ui.motion.motionPressable
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.EffortLevel
 import io.github.segfawlt.gravityzilla.wire.ModelEntry
@@ -112,8 +122,19 @@ fun SessionViewComposer(
     var tfv by remember(sessionId) {
         mutableStateOf(TextFieldValue(text = draft, selection = TextRange(draft.length)))
     }
-    if (tfv.text != draft) {
-        tfv = TextFieldValue(text = draft, selection = TextRange(draft.length))
+    var lastEmittedDraft by remember(sessionId) { mutableStateOf(draft) }
+    LaunchedEffect(sessionId, draft) {
+        if (draft != lastEmittedDraft && tfv.text != draft) {
+            lastEmittedDraft = draft
+            tfv = TextFieldValue(
+                text = draft,
+                selection = if (draft.isEmpty()) {
+                    TextRange.Zero
+                } else {
+                    TextRange(tfv.selection.start.coerceIn(0, draft.length), tfv.selection.end.coerceIn(0, draft.length))
+                },
+            )
+        }
     }
 
     val slashToken = remember(tfv.text, tfv.selection.end) {
@@ -218,6 +239,7 @@ fun SessionViewComposer(
                                 val token = slashToken ?: return@clickable
                                 if (cmd == "btw") {
                                     val updated = tfv.text.removeRange(token.startIndex, token.endIndex)
+                                    lastEmittedDraft = updated
                                     tfv = TextFieldValue(updated, TextRange(token.startIndex.coerceAtMost(updated.length)))
                                     onDraftChange(updated)
                                     onOpenBtw()
@@ -225,6 +247,7 @@ fun SessionViewComposer(
                                     val replacement = "/$cmd "
                                     val updated = tfv.text.replaceRange(token.startIndex, token.endIndex, replacement)
                                     val cursor = token.startIndex + replacement.length
+                                    lastEmittedDraft = updated
                                     tfv = TextFieldValue(updated, TextRange(cursor))
                                     onDraftChange(updated)
                                 }
@@ -306,6 +329,7 @@ fun SessionViewComposer(
             BasicTextField(
                 value = tfv,
                 onValueChange = { next ->
+                    lastEmittedDraft = next.text
                     tfv = next
                     onDraftChange(next.text)
                 },
@@ -466,7 +490,9 @@ fun SessionViewComposer(
             onDismiss = { showPicker = false },
             onSelectModel = { id, eff ->
                 onSelectModel(id, eff)
-                showPicker = false
+                if (id != null) {
+                    showPicker = false
+                }
             },
             onTogglePin = onTogglePinModel,
         )
@@ -484,9 +510,11 @@ private fun OnePickerChip(
     val shape = RoundedCornerShape(OpenCodeRadius.control)
     Row(
         modifier = Modifier
+            .openCodeTapTarget()
             .clip(shape)
             .background(colors.codeBand)
             .openCodeHairline(shape)
+            .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable { onClick() }
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -501,7 +529,7 @@ private fun OnePickerChip(
             color = colors.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(120.dp),
+            modifier = Modifier.widthIn(max = 136.dp),
         )
         OpenCodeIcon(
             symbol = SFSymbol.ChevronDown,
@@ -524,8 +552,8 @@ private fun OnePickerSheet(
     onTogglePin: (String) -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
-    var query by remember { mutableStateOf("") }
-    var selectedEffort by remember { mutableStateOf(activeEffort) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var selectedEffort by remember(activeEffort) { mutableStateOf(activeEffort) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val filtered = remember(models, query, pinnedModelIds) {
@@ -553,6 +581,8 @@ private fun OnePickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -567,16 +597,21 @@ private fun OnePickerSheet(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 EffortLevel.entries.forEach { effort ->
-                    val selected = effort == selectedEffort
+                    val isSelected = effort == selectedEffort
                     val shape = RoundedCornerShape(OpenCodeRadius.control)
                     Text(
                         text = effort.name.lowercase().replaceFirstChar { it.uppercase() },
                         style = OpenCodeTextStyles.caption2,
-                        color = if (selected) colors.accent else colors.secondaryText,
+                        color = if (isSelected) colors.accent else colors.secondaryText,
                         modifier = Modifier
+                            .openCodeTapTarget()
                             .clip(shape)
-                            .background(if (selected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
+                            .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
                             .openCodeHairline(shape)
+                            .semantics {
+                                role = Role.RadioButton
+                                selected = isSelected
+                            }
                             .clickable {
                                 selectedEffort = effort
                                 onSelectModel(null, effort)
