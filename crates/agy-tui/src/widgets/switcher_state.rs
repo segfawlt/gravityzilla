@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
 
-fn normalize_clean_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+fn normalize_clean_path_for_mode(path: &Path, is_remote: bool) -> PathBuf {
+    if !is_remote
+        && let Ok(canon) = std::fs::canonicalize(path)
+    {
         return canon;
     }
     normalize_lexical_path(path)
@@ -66,6 +68,7 @@ pub struct SwitcherState {
     pub show_archived: bool,
     pub preview_expanded_narrow: bool,
     pub active_session_id: Option<String>,
+    pub is_remote: bool,
     rows: Vec<SwitcherRow>,
     hidden_empty_count: usize,
     last_interaction_ms: Option<u64>,
@@ -96,6 +99,7 @@ impl Clone for SwitcherState {
             show_archived: self.show_archived,
             preview_expanded_narrow: self.preview_expanded_narrow,
             active_session_id: self.active_session_id.clone(),
+            is_remote: self.is_remote,
             rows: self.rows.clone(),
             hidden_empty_count: self.hidden_empty_count,
             last_interaction_ms: self.last_interaction_ms,
@@ -120,6 +124,7 @@ impl SwitcherState {
             show_archived: false,
             preview_expanded_narrow: false,
             active_session_id: None,
+            is_remote: false,
             rows: Vec::new(),
             hidden_empty_count: 0,
             last_interaction_ms: None,
@@ -341,11 +346,11 @@ impl SwitcherState {
                 sessions.iter().map(|s| (s.id.as_str(), s)).collect();
             let active_cwd_norm = by_id
                 .get(aid)
-                .map(|s| normalize_clean_path(Path::new(&s.cwd)));
+                .map(|s| normalize_clean_path_for_mode(Path::new(&s.cwd), self.is_remote));
             let mut folder_max: HashMap<PathBuf, u64> = HashMap::new();
             for r in &rows {
                 if let Some(s) = by_id.get(r.session_id.as_str()) {
-                    let norm = normalize_clean_path(Path::new(&s.cwd));
+                    let norm = normalize_clean_path_for_mode(Path::new(&s.cwd), self.is_remote);
                     folder_max
                         .entry(norm)
                         .and_modify(|m| *m = (*m).max(s.updated_at_ms))
@@ -362,7 +367,7 @@ impl SwitcherState {
                     let sub = u8::from(s.id.as_str() != aid);
                     (0u8, sub, Reverse(u64::MAX), String::new())
                 } else {
-                    let norm = normalize_clean_path(Path::new(&s.cwd));
+                    let norm = normalize_clean_path_for_mode(Path::new(&s.cwd), self.is_remote);
                     if active_cwd_norm.as_ref().is_some_and(|ac| *ac == norm) {
                         (1u8, 0u8, Reverse(u64::MAX), norm.display().to_string())
                     } else {

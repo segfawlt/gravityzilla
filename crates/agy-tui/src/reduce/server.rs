@@ -44,7 +44,24 @@ pub(crate) fn select_viewed_session(app: &mut App,
 }
 
 pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<HubCommand> {
+    let remote_home = boot.host_home_dir.clone();
     app.replica.apply_bootstrap(boot);
+    app.view.switcher.is_remote = app.view.is_remote;
+    if app.view.is_remote {
+        if let Some(home) = remote_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            app.view.home_dir = Some(std::path::PathBuf::from(home));
+            if app.view.default_cwd.is_empty() {
+                app.view.default_cwd = home.to_string();
+            }
+        }
+        app.view.ui_config.auto_compact.enabled = app.replica.runtime_config.auto_compact_enabled;
+        app.view.ui_config.model_effort.hidden_providers =
+            app.replica.runtime_config.hidden_providers.clone();
+    }
     app.view
         .session_drafts
         .retain(|id, _| app.replica.sessions.contains_key(id));
@@ -269,6 +286,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         us.cursor_idx = us.cursor_idx.min(len.saturating_sub(1));
     }
     if envelope_accepted && is_config_updated {
+        app.view.ui_config.auto_compact.enabled = app.replica.runtime_config.auto_compact_enabled;
+        app.view.ui_config.model_effort.hidden_providers =
+            app.replica.runtime_config.hidden_providers.clone();
         cmds.push(HubCommand::FetchUiConfig);
     }
 

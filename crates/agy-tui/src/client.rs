@@ -1,7 +1,9 @@
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use agy_protocol::config_dto::PiAgyConfig;
 use agy_protocol::session::{
@@ -20,15 +22,521 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use rustls_pki_types::ServerName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+pub const DEFAULT_REMOTE_HTTPS_PORT: u16 = 9443;
+const MAX_IDLE_HTTPS_CONNS: usize = 4;
+const HTTPS_IDLE_TTL: Duration = Duration::from_secs(45);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
+const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_TAILSCALE_STATUS_BYTES: usize = 2 * 1024 * 1024;
+
+type Http1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+pub struct HttpsEndpoint {
+    host: String,
+    port: u16,
+    base_path: String,
+    authority: String,
+    tls_connector: TlsConnector,
+    idle_pool: Mutex<Vec<(Http1Sender, Instant)>>,
+}
+
+impl fmt::Debug for HttpsEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpsEndpoint")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_path", &self.base_path)
+            .field("authority", &self.authority)
+            .finish()
+    }
+}
+
+struct PooledHttpsHandle {
+    endpoint: Arc<HttpsEndpoint>,
+    sender: Option<Http1Sender>,
+}
+
+impl PooledHttpsHandle {
+    fn return_idle(mut self) {
+        if let Some(sender) = self.sender.take()
+            && !sender.is_closed()
+            && let Ok(mut pool) = self.endpoint.idle_pool.lock()
+        {
+            pool.retain(|(s, at)| !s.is_closed() && at.elapsed() < HTTPS_IDLE_TTL);
+            if pool.len() < MAX_IDLE_HTTPS_CONNS {
+                pool.push((sender, Instant::now()));
+            }
+        }
+    }
+}
+
+fn response_requests_close(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub fn is_tailscale_magicdns_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    labels.iter().all(|l| is_valid_dns_label(l))
+        && labels[labels.len() - 2].eq_ignore_ascii_case("ts")
+        && labels[labels.len() - 1].eq_ignore_ascii_case("net")
+}
+
+fn build_tls_connector_with_roots(roots: RootCertStore) -> Result<TlsConnector, String> {
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions failed: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+fn default_webpki_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+impl HttpsEndpoint {
+    pub fn from_https_with_roots(
+        raw_url: &str,
+        roots: RootCertStore,
+        allow_non_ts_net: bool,
+    ) -> Result<Self, String> {
+        let trimmed = raw_url.trim();
+        let rest = trimmed
+            .strip_prefix("https://")
+            .ok_or_else(|| format!("expected https:// URL, got '{trimmed}'"))?;
+        if rest.contains('?') {
+            return Err("https:// hub URL must not contain a query string".to_string());
+        }
+        if rest.contains('#') {
+            return Err("https:// hub URL must not contain a fragment".to_string());
+        }
+        let (authority_raw, path_rest) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
+        };
+        if authority_raw.is_empty() {
+            return Err("https:// hub URL requires a host".to_string());
+        }
+        if authority_raw.contains('@') {
+            return Err("https:// hub URL must not contain credentials".to_string());
+        }
+        if authority_raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("invalid characters in https:// authority '{authority_raw}'"));
+        }
+
+        let (raw_host, port_opt) = if let Some(after_bracket) = authority_raw.strip_prefix('[') {
+            let Some((ipv6_str, tail)) = after_bracket.split_once(']') else {
+                return Err(format!("unclosed IPv6 literal in '{authority_raw}'"));
+            };
+            ipv6_str
+                .parse::<Ipv6Addr>()
+                .map_err(|e| format!("invalid IPv6 host '[{ipv6_str}]': {e}"))?;
+            let port_opt = if tail.is_empty() {
+                None
+            } else if let Some(p_str) = tail.strip_prefix(':') {
+                if p_str.is_empty() {
+                    return Err(format!("empty port in '{authority_raw}'"));
+                }
+                let p: u16 = p_str
+                    .parse()
+                    .map_err(|e| format!("invalid port '{p_str}' in '{authority_raw}': {e}"))?;
+                if p == 0 {
+                    return Err("https:// hub URL port must be non-zero".to_string());
+                }
+                Some(p)
+            } else {
+                return Err(format!("invalid authority '{authority_raw}'"));
+            };
+            (ipv6_str, port_opt)
+        } else if let Some((h, p_str)) = authority_raw.rsplit_once(':') {
+            if h.contains(':') || p_str.is_empty() {
+                return Err(format!("invalid host:port '{authority_raw}'"));
+            }
+            let p: u16 = p_str
+                .parse()
+                .map_err(|e| format!("invalid port '{p_str}' in '{authority_raw}': {e}"))?;
+            if p == 0 {
+                return Err("https:// hub URL port must be non-zero".to_string());
+            }
+            (h, Some(p))
+        } else {
+            (authority_raw, None)
+        };
+
+        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Err("https:// hub URL requires a non-empty host".to_string());
+        }
+        if !allow_non_ts_net && !is_tailscale_magicdns_host(&host) {
+            return Err(format!(
+                "https:// hub URL must target a Tailscale MagicDNS *.ts.net host, got '{host}'"
+            ));
+        }
+        ServerName::try_from(host.clone())
+            .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
+
+        let port = port_opt.unwrap_or(443);
+        let trimmed_path = path_rest.trim_matches('/');
+        let base_path = if trimmed_path.is_empty() {
+            String::new()
+        } else {
+            format!("/{trimmed_path}")
+        };
+        let host_disp = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let authority = if port == 443 {
+            host_disp
+        } else {
+            format!("{host_disp}:{port}")
+        };
+        let tls_connector = build_tls_connector_with_roots(roots)?;
+        Ok(Self {
+            host,
+            port,
+            base_path,
+            authority,
+            tls_connector,
+            idle_pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn target_path(&self, path_and_query: &str) -> String {
+        if self.base_path.is_empty() {
+            path_and_query.to_string()
+        } else if path_and_query.starts_with('/') {
+            format!("{}{path_and_query}", self.base_path)
+        } else {
+            format!("{}/{path_and_query}", self.base_path)
+        }
+    }
+
+    fn pop_idle(&self) -> Option<Http1Sender> {
+        let mut pool = self.idle_pool.lock().ok()?;
+        pool.retain(|(s, at)| !s.is_closed() && at.elapsed() < HTTPS_IDLE_TTL);
+        if let Some(pos) = pool.iter().rposition(|(s, _)| s.is_ready()) {
+            return Some(pool.remove(pos).0);
+        }
+        pool.pop().map(|(s, _)| s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiCliAction {
+    Run { remote_target: Option<String> },
+    Help,
+}
+
+pub fn parse_tui_cli_args(args: &[String]) -> Result<TuiCliAction, String> {
+    let mut remote_target = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(TuiCliAction::Help),
+            "-r" | "--remote" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for {arg}"));
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err(format!("invalid target '{val}' for {arg}"));
+                }
+                remote_target = Some(trimmed.to_string());
+                i += 2;
+            }
+            _ if arg.starts_with("--remote=") => {
+                let val = &arg["--remote=".len()..];
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err(format!("invalid target '{val}' for --remote="));
+                }
+                remote_target = Some(trimmed.to_string());
+                i += 1;
+            }
+            _ => return Err(format!("unknown argument '{arg}'")),
+        }
+    }
+    Ok(TuiCliAction::Run { remote_target })
+}
+
+pub fn resolve_tailscale_host_from_status_json(
+    raw_host: &str,
+    status_json: &str,
+) -> Result<String, String> {
+    let trimmed = raw_host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err("Tailscale host must not be empty".to_string());
+    }
+    if is_tailscale_magicdns_host(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    let val: serde_json::Value = serde_json::from_str(status_json)
+        .map_err(|e| format!("failed to parse tailscale status JSON: {e}"))?;
+
+    let mut saw_host_without_dns = false;
+    let mut hostname_fallback: Option<String> = None;
+    let mut match_entry = |entry: &serde_json::Value| -> Option<String> {
+        let dns = entry
+            .get("DNSName")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('.'))
+            .unwrap_or("");
+        let host_match = entry
+            .get("HostName")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case(trimmed));
+        if !is_tailscale_magicdns_host(dns) {
+            if host_match {
+                saw_host_without_dns = true;
+            }
+            return None;
+        }
+        let first_label_match = dns
+            .split('.')
+            .next()
+            .is_some_and(|lbl| lbl.eq_ignore_ascii_case(trimmed));
+        if first_label_match {
+            return Some(dns.to_ascii_lowercase());
+        }
+        if host_match && hostname_fallback.is_none() {
+            hostname_fallback = Some(dns.to_ascii_lowercase());
+        }
+        None
+    };
+
+    if let Some(self_node) = val.get("Self")
+        && let Some(fqdn) = match_entry(self_node)
+    {
+        return Ok(fqdn);
+    }
+    if let Some(peers) = val.get("Peer").and_then(|v| v.as_object()) {
+        for peer in peers.values() {
+            if let Some(fqdn) = match_entry(peer) {
+                return Ok(fqdn);
+            }
+        }
+    }
+    if let Some(fqdn) = hostname_fallback {
+        return Ok(fqdn);
+    }
+    if saw_host_without_dns {
+        return Err(format!(
+            "Tailscale host '{trimmed}' has no valid MagicDNS name"
+        ));
+    }
+    if is_valid_dns_label(trimmed)
+        && let Some(suffix) = val
+            .get("MagicDNSSuffix")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
+        && suffix.to_ascii_lowercase().ends_with(".ts.net")
+    {
+        let candidate = format!("{trimmed}.{suffix}").to_ascii_lowercase();
+        if is_tailscale_magicdns_host(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "could not resolve Tailscale host '{trimmed}' from tailscale status"
+    ))
+}
+
+pub fn resolve_remote_target_url(
+    target: &str,
+    tailscale_json_loader: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("remote target must not be empty".to_string());
+    }
+    if trimmed.starts_with("unix://")
+        || trimmed.starts_with("http://")
+        || Path::new(trimmed).is_absolute()
+    {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let (authority, path_suffix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.starts_with('[')
+            || rest.contains('?')
+            || rest.contains('#')
+        {
+            return Ok(trimmed.to_string());
+        }
+        let (host, port_suffix) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Ok(trimmed.to_string());
+                }
+                (h, &authority[h.len()..])
+            }
+            None => (authority, ""),
+        };
+        let host_clean = host.trim_end_matches('.');
+        if !host_clean.is_empty() && !host_clean.contains('.') {
+            let status_json = tailscale_json_loader()?;
+            let fqdn = resolve_tailscale_host_from_status_json(host_clean, &status_json)?;
+            return Ok(format!("https://{fqdn}{port_suffix}{path_suffix}"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return Err(format!("invalid remote target '{trimmed}'"));
+    }
+    let (raw_host, port) = if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') || p_str.is_empty() {
+            return Err(format!("invalid host:port remote target '{trimmed}'"));
+        }
+        let port: u16 = p_str
+            .parse()
+            .map_err(|e| format!("invalid port '{p_str}' in remote target '{trimmed}': {e}"))?;
+        if port == 0 {
+            return Err(format!("remote target port must be non-zero in '{trimmed}'"));
+        }
+        (h, port)
+    } else {
+        (trimmed, DEFAULT_REMOTE_HTTPS_PORT)
+    };
+    let host_clean = raw_host.trim_end_matches('.');
+    if host_clean.is_empty() {
+        return Err(format!("invalid remote target '{trimmed}'"));
+    }
+    let fqdn = if is_tailscale_magicdns_host(host_clean) {
+        host_clean.to_ascii_lowercase()
+    } else {
+        let status_json = tailscale_json_loader()?;
+        resolve_tailscale_host_from_status_json(host_clean, &status_json)?
+    };
+    Ok(format!("https://{fqdn}:{port}"))
+}
+
+fn load_tailscale_status_json() -> Result<String, String> {
+    use std::io::Read;
+
+    let mut child = std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run tailscale status --json: {e}"))?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture tailscale status stdout".to_string())?;
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout_pipe
+            .take((MAX_TAILSCALE_STATUS_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        res.map(|_| buf)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + TAILSCALE_STATUS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "tailscale status --json timed out after {TAILSCALE_STATUS_TIMEOUT:?}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on tailscale status --json: {e}"));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(format!(
+            "tailscale status --json failed ({status}): {stderr}"
+        ));
+    }
+    let stdout_bytes = stdout_reader
+        .join()
+        .map_err(|_| "tailscale status stdout reader panicked".to_string())?
+        .map_err(|e| format!("failed reading tailscale status stdout: {e}"))?;
+    if stdout_bytes.len() > MAX_TAILSCALE_STATUS_BYTES {
+        return Err(format!(
+            "tailscale status --json output exceeded {MAX_TAILSCALE_STATUS_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(stdout_bytes)
+        .map_err(|e| format!("tailscale status --json returned invalid UTF-8: {e}"))
+}
 
 fn systemd_listen_contains_socket(listen_output: &str, sock_path: &Path) -> bool {
     listen_output
@@ -152,6 +660,7 @@ fn percent_encode_component(raw: &str) -> String {
 pub enum Transport {
     Unix(PathBuf),
     Tcp(SocketAddr),
+    Https(Arc<HttpsEndpoint>),
 }
 
 #[derive(Debug, Clone)]
@@ -173,8 +682,50 @@ impl HubClient {
     }
 
     pub fn resolve_default() -> Result<Self, String> {
-        let default_sock = resolve_default_sock_path();
-        Self::from_paths(&default_sock)
+        Self::resolve_with_cli_remote(None)
+    }
+
+    pub fn resolve_with_cli_remote(cli_remote: Option<&str>) -> Result<Self, String> {
+        if let Some(raw) = cli_remote.map(str::trim).filter(|s| !s.is_empty()) {
+            let url = resolve_remote_target_url(raw, load_tailscale_status_json)?;
+            return Self::from_url(&url);
+        }
+        if let Some(raw) = std::env::var("AGY_HUB_URL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let url = resolve_remote_target_url(raw, load_tailscale_status_json)?;
+            return Self::from_url(&url);
+        }
+        Self::from_env_with_fallback(
+            None,
+            std::env::var("AGY_HUB_SOCK").ok().as_deref(),
+            &resolve_default_sock_path(),
+        )
+    }
+
+    pub fn from_https_with_roots(
+        raw_url: &str,
+        roots: RootCertStore,
+        allow_non_ts_net: bool,
+    ) -> Result<Self, String> {
+        let ep = HttpsEndpoint::from_https_with_roots(raw_url, roots, allow_non_ts_net)?;
+        Ok(Self {
+            transport: Transport::Https(Arc::new(ep)),
+        })
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self.transport, Transport::Https(_))
+    }
+
+    pub fn remote_display_label(&self) -> Option<String> {
+        match &self.transport {
+            Transport::Https(ep) => Some(ep.authority.clone()),
+            _ => None,
+        }
     }
 
     pub fn from_paths(sock_path: impl AsRef<Path>) -> Result<Self, String> {
@@ -206,10 +757,7 @@ impl HubClient {
     pub fn from_url(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.starts_with("https://") {
-            return Err(
-                "https:// is not supported by local HubClient; connect via unix:// or loopback http://"
-                    .to_string(),
-            );
+            return Self::from_https_with_roots(trimmed, default_webpki_roots(), false);
         }
         if let Some(rest) = trimmed.strip_prefix("unix://") {
             if rest.is_empty() {
@@ -330,11 +878,18 @@ impl HubClient {
         method: Method,
         path_and_query: &str,
         body_bytes: Bytes,
-    ) -> Result<(StatusCode, Incoming), String> {
-        let (status, _headers, body) = self
-            .send_raw_with_headers(method, path_and_query, body_bytes, REQUEST_TIMEOUT)
+    ) -> Result<(StatusCode, Incoming, Option<PooledHttpsHandle>), String> {
+        let (status, _headers, body, pool) = self
+            .send_raw_with_extra_headers(
+                method,
+                path_and_query,
+                body_bytes,
+                &[],
+                REQUEST_TIMEOUT,
+                true,
+            )
             .await?;
-        Ok((status, body))
+        Ok((status, body, pool))
     }
 
     async fn send_raw_with_timeout(
@@ -343,22 +898,36 @@ impl HubClient {
         path_and_query: &str,
         body_bytes: Bytes,
         timeout: Duration,
-    ) -> Result<(StatusCode, Incoming), String> {
-        let (status, _headers, body) = self
-            .send_raw_with_headers(method, path_and_query, body_bytes, timeout)
+    ) -> Result<(StatusCode, Incoming, Option<PooledHttpsHandle>), String> {
+        let (status, _headers, body, pool) = self
+            .send_raw_with_extra_headers(method, path_and_query, body_bytes, &[], timeout, true)
             .await?;
-        Ok((status, body))
+        Ok((status, body, pool))
     }
 
-    async fn send_raw_with_headers(
-        &self,
-        method: Method,
-        path_and_query: &str,
-        body_bytes: Bytes,
-        timeout: Duration,
-    ) -> Result<(StatusCode, HeaderMap, Incoming), String> {
-        self.send_raw_with_extra_headers(method, path_and_query, body_bytes, &[], timeout)
-            .await
+    fn build_request(
+        method: &Method,
+        uri: &str,
+        host_header: &str,
+        body_bytes: &Bytes,
+        extra_headers: &[(&str, String)],
+    ) -> Result<Request<Full<Bytes>>, String> {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header("host", host_header)
+            .header("content-type", "application/json");
+        if !body_bytes.is_empty()
+            || matches!(*method, Method::POST | Method::PUT | Method::PATCH)
+        {
+            builder = builder.header("content-length", body_bytes.len().to_string());
+        }
+        for (name, val) in extra_headers {
+            builder = builder.header(*name, val.as_str());
+        }
+        builder
+            .body(Full::new(body_bytes.clone()))
+            .map_err(|e| format!("request build error: {e}"))
     }
 
     async fn send_raw_with_extra_headers(
@@ -368,23 +937,19 @@ impl HubClient {
         body_bytes: Bytes,
         extra_headers: &[(&str, String)],
         timeout: Duration,
-    ) -> Result<(StatusCode, HeaderMap, Incoming), String> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header("host", "localhost")
-            .header("content-type", "application/json");
-        for (name, val) in extra_headers {
-            builder = builder.header(*name, val.as_str());
-        }
-        let req = builder
-            .body(Full::new(body_bytes))
-            .map_err(|e| format!("request build error: {e}"))?;
-
+        use_pool: bool,
+    ) -> Result<(StatusCode, HeaderMap, Incoming, Option<PooledHttpsHandle>), String> {
         let transport = &self.transport;
         let send_fut = async move {
             match transport {
                 Transport::Unix(sock) => {
+                    let req = Self::build_request(
+                        &method,
+                        path_and_query,
+                        "localhost",
+                        &body_bytes,
+                        extra_headers,
+                    )?;
                     let stream = UnixStream::connect(sock)
                         .await
                         .map_err(|e| format!("uds connect {}: {e}", sock.display()))?;
@@ -400,9 +965,17 @@ impl HubClient {
                         .await
                         .map_err(|e| format!("http1 uds request {path_and_query}: {e}"))?;
                     let (parts, body) = resp.into_parts();
-                    Ok((parts.status, parts.headers, body))
+                    Ok((parts.status, parts.headers, body, None))
                 }
                 Transport::Tcp(addr) => {
+                    let host = addr.to_string();
+                    let req = Self::build_request(
+                        &method,
+                        path_and_query,
+                        &host,
+                        &body_bytes,
+                        extra_headers,
+                    )?;
                     let stream = TcpStream::connect(addr)
                         .await
                         .map_err(|e| format!("tcp connect {addr}: {e}"))?;
@@ -418,7 +991,92 @@ impl HubClient {
                         .await
                         .map_err(|e| format!("http1 tcp request {path_and_query}: {e}"))?;
                     let (parts, body) = resp.into_parts();
-                    Ok((parts.status, parts.headers, body))
+                    Ok((parts.status, parts.headers, body, None))
+                }
+                Transport::Https(ep) => {
+                    let uri = ep.target_path(path_and_query);
+                    let idempotent_retry = matches!(method, Method::GET | Method::HEAD);
+                    if use_pool {
+                        while let Some(mut sender) = ep.pop_idle() {
+                            if sender.ready().await.is_ok() {
+                                let req = Self::build_request(
+                                    &method,
+                                    &uri,
+                                    ep.authority.as_str(),
+                                    &body_bytes,
+                                    extra_headers,
+                                )?;
+                                match sender.send_request(req).await {
+                                    Ok(resp) => {
+                                        let (parts, body) = resp.into_parts();
+                                        let handle = (!response_requests_close(&parts.headers))
+                                            .then(|| PooledHttpsHandle {
+                                                endpoint: Arc::clone(ep),
+                                                sender: Some(sender),
+                                            });
+                                        return Ok((parts.status, parts.headers, body, handle));
+                                    }
+                                    Err(e) if idempotent_retry
+                                        && (e.is_closed()
+                                            || e.is_incomplete_message()
+                                            || e.is_canceled()) =>
+                                    {
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        return Err(format!("http1 https request {uri}: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let req = Self::build_request(
+                        &method,
+                        &uri,
+                        ep.authority.as_str(),
+                        &body_bytes,
+                        extra_headers,
+                    )?;
+                    let tcp = tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        TcpStream::connect((ep.host.as_str(), ep.port)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "tcp connect {}:{} timed out after {CONNECT_TIMEOUT:?}",
+                            ep.host, ep.port
+                        )
+                    })?
+                    .map_err(|e| format!("tcp connect {}:{}: {e}", ep.host, ep.port))?;
+                    let _ = tcp.set_nodelay(true);
+                    let sni = ServerName::try_from(ep.host.clone())
+                        .map_err(|e| format!("invalid TLS server name '{}': {e}", ep.host))?;
+                    let tls = ep
+                        .tls_connector
+                        .connect(sni, tcp)
+                        .await
+                        .map_err(|e| format!("tls connect {}:{}: {e}", ep.host, ep.port))?;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                            .await
+                            .map_err(|e| format!("http1 https handshake: {e}"))?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let resp = sender
+                        .send_request(req)
+                        .await
+                        .map_err(|e| format!("http1 https request {uri}: {e}"))?;
+                    let (parts, body) = resp.into_parts();
+                    let handle = (use_pool && !response_requests_close(&parts.headers)).then(|| {
+                        PooledHttpsHandle {
+                            endpoint: Arc::clone(ep),
+                            sender: Some(sender),
+                        }
+                    });
+                    Ok((parts.status, parts.headers, body, handle))
                 }
             }
         };
@@ -432,11 +1090,15 @@ impl HubClient {
         body: Incoming,
         timeout: Duration,
         label: &str,
+        pool_handle: Option<PooledHttpsHandle>,
     ) -> Result<Bytes, String> {
         let collected = tokio::time::timeout(timeout, body.collect())
             .await
             .map_err(|_| format!("{label}: body timed out after {timeout:?}"))?
             .map_err(|e| format!("{label}: {e}"))?;
+        if let Some(handle) = pool_handle {
+            handle.return_idle();
+        }
         Ok(collected.to_bytes())
     }
 
@@ -446,11 +1108,11 @@ impl HubClient {
         path: &str,
         payload: Option<Bytes>,
     ) -> Result<T, String> {
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(method, path, payload.unwrap_or_default())
             .await?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"), pool)
                 .await?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&collected);
@@ -468,10 +1130,11 @@ impl HubClient {
 
     pub async fn health(&self) -> Result<(), String> {
         let probe = async {
-            let (status, body) = self
+            let (status, body, pool) = self
                 .send_raw_with_timeout(Method::GET, "/v1/health", Bytes::new(), HEALTH_TIMEOUT)
                 .await?;
-            let _ = body.collect().await;
+            let _ = Self::collect_body_with_timeout(body, HEALTH_TIMEOUT, "health body", pool)
+                .await?;
             if status.is_success() {
                 Ok(())
             } else {
@@ -619,16 +1282,20 @@ impl HubClient {
         } else {
             format!("/v1/sessions/{encoded}?{}", params.join("&"))
         };
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(Method::DELETE, &path, Bytes::new())
             .await
             .map_err(|message| HubCasError {
                 message,
                 latest: None,
             })?;
-        let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "delete_session_cas body")
-                .await
+        let collected = Self::collect_body_with_timeout(
+            body,
+            BODY_TIMEOUT,
+            "delete_session_cas body",
+            pool,
+        )
+        .await
                 .map_err(|message| HubCasError {
                     message,
                     latest: None,
@@ -679,13 +1346,17 @@ impl HubClient {
         let encoded = percent_encode_component(session_id);
         let path = format!("/v1/sessions/{encoded}/btw");
         let payload = Self::encode_body(req).map_err(|e| (None, e))?;
-        let (status, body) = self
-            .send_raw(Method::POST, &path, payload)
+        let (status, body, pool) = self
+            .send_raw_with_timeout(Method::POST, &path, payload, UPLOAD_REQUEST_TIMEOUT)
             .await
             .map_err(|e| (None, e))?;
-        let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, &format!("read body {path}"))
-                .await
+        let collected = Self::collect_body_with_timeout(
+            body,
+            BODY_TIMEOUT,
+            &format!("read body {path}"),
+            pool,
+        )
+        .await
                 .map_err(|e| (None, e))?;
         if !status.is_success() {
             let txt = String::from_utf8_lossy(&collected);
@@ -701,14 +1372,16 @@ impl HubClient {
         req: &SendPromptRequest,
     ) -> Result<(), String> {
         let encoded = percent_encode_component(session_id);
-        let (status, body) = self
-            .send_raw(
+        let (status, body, pool) = self
+            .send_raw_with_timeout(
                 Method::POST,
                 &format!("/v1/sessions/{encoded}/prompt"),
                 Self::encode_body(req)?,
+                UPLOAD_REQUEST_TIMEOUT,
             )
             .await?;
-        let collected = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "prompt body").await?;
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "prompt body", pool).await?;
         if status.is_success() {
             Ok(())
         } else {
@@ -739,7 +1412,7 @@ impl HubClient {
             message,
             latest: None,
         })?;
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::PATCH,
                 &format!("/v1/sessions/{encoded}/model"),
@@ -751,7 +1424,7 @@ impl HubClient {
                 latest: None,
             })?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body")
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body", pool)
                 .await
                 .map_err(|message| HubCasError {
                     message,
@@ -784,7 +1457,7 @@ impl HubClient {
         req: &PatchSessionModelRequest,
     ) -> Result<Option<SessionSummaryLite>, String> {
         let encoded = percent_encode_component(session_id);
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::PATCH,
                 &format!("/v1/sessions/{encoded}/model"),
@@ -792,7 +1465,7 @@ impl HubClient {
             )
             .await?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body").await?;
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_model body", pool).await?;
         if status.is_success() {
             let summary = serde_json::from_slice::<SessionSummaryLite>(&collected)
                 .map_err(|e| format!("decode patch_model: {e}"))?;
@@ -827,7 +1500,7 @@ impl HubClient {
             message,
             latest: None,
         })?;
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::PATCH,
                 &format!("/v1/sessions/{encoded}/triage"),
@@ -839,7 +1512,7 @@ impl HubClient {
                 latest: None,
             })?;
         let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_triage body")
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "patch_triage body", pool)
                 .await
                 .map_err(|message| HubCasError {
                     message,
@@ -938,14 +1611,15 @@ impl HubClient {
         req: &DialogReplyRequest,
     ) -> Result<StatusCode, String> {
         let encoded = percent_encode_component(request_id);
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::POST,
                 &format!("/v1/dialogs/{encoded}/reply"),
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_dialog body").await?;
+        let _ =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_dialog body", pool).await?;
         Ok(status)
     }
 
@@ -965,15 +1639,20 @@ impl HubClient {
         req: &ElicitationReplyRequest,
     ) -> Result<(StatusCode, Option<String>), String> {
         let encoded = percent_encode_component(request_id);
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::POST,
                 &format!("/v1/elicitations/{encoded}/reply"),
                 Self::encode_body(req)?,
             )
             .await?;
-        let collected =
-            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_elicitation body").await?;
+        let collected = Self::collect_body_with_timeout(
+            body,
+            BODY_TIMEOUT,
+            "reply_elicitation body",
+            pool,
+        )
+        .await?;
         let detail = if status.is_success() {
             None
         } else {
@@ -1000,14 +1679,15 @@ impl HubClient {
         req: &ActionReplyRequest,
     ) -> Result<StatusCode, String> {
         let encoded = percent_encode_component(toast_id);
-        let (status, body) = self
+        let (status, body, pool) = self
             .send_raw(
                 Method::POST,
                 &format!("/v1/toasts/{encoded}/action"),
                 Self::encode_body(req)?,
             )
             .await?;
-        let _ = Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_action body").await?;
+        let _ =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "reply_action body", pool).await?;
         Ok(status)
     }
 
@@ -1070,13 +1750,14 @@ impl HubClient {
             ),
             None => ("/v1/events".to_string(), Vec::new()),
         };
-        let (status, _headers, mut body) = self
+        let (status, _headers, mut body, _pool) = self
             .send_raw_with_extra_headers(
                 Method::GET,
                 &uri,
                 Bytes::new(),
                 &extra_headers,
                 REQUEST_TIMEOUT,
+                false,
             )
             .await?;
         if !status.is_success() {
@@ -1219,6 +1900,140 @@ mod tests {
     fn from_url_enforces_loopback_http() {
         assert!(HubClient::from_url("http://100.64.0.5:8788").is_err());
         assert!(HubClient::from_url("http://127.0.0.1:8788").is_ok());
+    }
+
+    #[test]
+    fn parse_tui_cli_args_handles_remote_help_and_errors() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_tui_cli_args(&s(&[])).unwrap(),
+            TuiCliAction::Run {
+                remote_target: None
+            }
+        );
+        assert_eq!(
+            parse_tui_cli_args(&s(&["-r", "archlinux"])).unwrap(),
+            TuiCliAction::Run {
+                remote_target: Some("archlinux".into())
+            }
+        );
+        assert_eq!(
+            parse_tui_cli_args(&s(&["--remote", "dell"])).unwrap(),
+            TuiCliAction::Run {
+                remote_target: Some("dell".into())
+            }
+        );
+        assert_eq!(
+            parse_tui_cli_args(&s(&["--remote=https://archlinux.tail2deb33.ts.net:9443"])).unwrap(),
+            TuiCliAction::Run {
+                remote_target: Some("https://archlinux.tail2deb33.ts.net:9443".into())
+            }
+        );
+        assert_eq!(parse_tui_cli_args(&s(&["-h"])).unwrap(), TuiCliAction::Help);
+        assert_eq!(
+            parse_tui_cli_args(&s(&["--help"])).unwrap(),
+            TuiCliAction::Help
+        );
+        assert!(parse_tui_cli_args(&s(&["--unknown"])).is_err());
+        assert!(parse_tui_cli_args(&s(&["-r"])).is_err());
+        assert!(parse_tui_cli_args(&s(&["--remote"])).is_err());
+        assert!(parse_tui_cli_args(&s(&["--remote="])).is_err());
+        assert!(parse_tui_cli_args(&s(&["--remote", "--help"])).is_err());
+    }
+
+    #[test]
+    fn from_url_validates_https_tailscale_magicdns() {
+        let c1 = HubClient::from_url("https://archlinux.tail2deb33.ts.net:9443").unwrap();
+        assert!(c1.is_remote());
+        assert_eq!(
+            c1.remote_display_label().as_deref(),
+            Some("archlinux.tail2deb33.ts.net:9443")
+        );
+
+        let c2 = HubClient::from_url("https://archlinux.tail2deb33.ts.net").unwrap();
+        assert!(c2.is_remote());
+        assert_eq!(
+            c2.remote_display_label().as_deref(),
+            Some("archlinux.tail2deb33.ts.net")
+        );
+
+        assert!(HubClient::from_url("https://evil.com:9443").is_err());
+        assert!(HubClient::from_url("https://ts.net").is_err());
+        assert!(HubClient::from_url("https://evil-ts.net:9443").is_err());
+        assert!(HubClient::from_url("https://user@archlinux.tail2deb33.ts.net:9443").is_err());
+        assert!(HubClient::from_url("https://100.89.47.78:9443").is_err());
+        assert!(HubClient::from_url("http://100.89.47.78:8788").is_err());
+        assert!(HubClient::from_url("https://archlinux.tail2deb33.ts.net:9443?a=1").is_err());
+        assert!(HubClient::from_url("https://archlinux.tail2deb33.ts.net:9443#frag").is_err());
+    }
+
+    #[test]
+    fn tailscale_shorthand_resolution_handles_peers_funnel_trailing_dot_and_suffix() {
+        let status = r#"{
+            "MagicDNSSuffix": "tail2deb33.ts.net",
+            "Self": {
+                "HostName": "dell",
+                "DNSName": "dell-laptop.tail2deb33.ts.net."
+            },
+            "Peer": {
+                "node1": {
+                    "HostName": "archlinux",
+                    "DNSName": "archlinux.tail2deb33.ts.net."
+                },
+                "node2": {
+                    "HostName": "funnel-ingress-node",
+                    "DNSName": ""
+                }
+            }
+        }"#;
+
+        assert_eq!(
+            resolve_tailscale_host_from_status_json("archlinux", status).unwrap(),
+            "archlinux.tail2deb33.ts.net"
+        );
+        assert_eq!(
+            resolve_tailscale_host_from_status_json("dell", status).unwrap(),
+            "dell-laptop.tail2deb33.ts.net"
+        );
+        assert_eq!(
+            resolve_tailscale_host_from_status_json("dell-laptop.", status).unwrap(),
+            "dell-laptop.tail2deb33.ts.net"
+        );
+        assert!(resolve_tailscale_host_from_status_json("funnel-ingress-node", status).is_err());
+
+        assert_eq!(
+            resolve_remote_target_url("archlinux", || Ok(status.to_string())).unwrap(),
+            "https://archlinux.tail2deb33.ts.net:9443"
+        );
+        assert_eq!(
+            resolve_remote_target_url("archlinux:8443", || Ok(status.to_string())).unwrap(),
+            "https://archlinux.tail2deb33.ts.net:8443"
+        );
+        assert_eq!(
+            resolve_remote_target_url("https://archlinux:8443/hub", || Ok(status.to_string()))
+                .unwrap(),
+            "https://archlinux.tail2deb33.ts.net:8443/hub"
+        );
+        assert_eq!(
+            resolve_remote_target_url("https://archlinux", || Ok(status.to_string())).unwrap(),
+            "https://archlinux.tail2deb33.ts.net"
+        );
+
+        let fallback_status = r#"{
+            "MagicDNSSuffix": "tail99.ts.net.",
+            "Self": { "HostName": "laptop", "DNSName": "laptop.tail99.ts.net." },
+            "Peer": {}
+        }"#;
+        assert_eq!(
+            resolve_tailscale_host_from_status_json("workbox", fallback_status).unwrap(),
+            "workbox.tail99.ts.net"
+        );
+
+        let no_suffix = r#"{ "Self": {}, "Peer": {} }"#;
+        assert!(resolve_tailscale_host_from_status_json("missing", no_suffix).is_err());
+        assert!(resolve_remote_target_url("archlinux:abc", || Ok(status.to_string())).is_err());
+        assert!(resolve_remote_target_url("archlinux:0", || Ok(status.to_string())).is_err());
+        assert!(resolve_remote_target_url("user@archlinux", || Ok(status.to_string())).is_err());
     }
 
     #[test]
@@ -1519,5 +2334,29 @@ mod tests {
         assert!(e404.contains("404"), "unexpected 404 error: {e404}");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn cli_rejects_flag_value_dns_label_wins_tie_and_connection_close_detected() {
+        assert!(parse_tui_cli_args(&["--remote=--help".into()]).is_err());
+
+        let colliding = r#"{
+            "Self": {"HostName": "box", "DNSName": "box-1.tail2deb33.ts.net."},
+            "Peer": {
+                "p1": {"HostName": "other", "DNSName": "box.tail2deb33.ts.net."}
+            }
+        }"#;
+        assert_eq!(
+            resolve_tailscale_host_from_status_json("box", colliding).unwrap(),
+            "box.tail2deb33.ts.net"
+        );
+
+        let mut close_hdrs = HeaderMap::new();
+        close_hdrs.insert(http::header::CONNECTION, "keep-alive, Close".parse().unwrap());
+        assert!(response_requests_close(&close_hdrs));
+
+        let mut keep_hdrs = HeaderMap::new();
+        keep_hdrs.insert(http::header::CONNECTION, "keep-alive".parse().unwrap());
+        assert!(!response_requests_close(&keep_hdrs));
     }
 }

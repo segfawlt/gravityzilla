@@ -502,6 +502,10 @@ pub struct BootstrapResponse {
     pub saved_model_efforts: BTreeMap<String, EffortLevel>,
     #[serde(default)]
     pub runtime_config: PublicRuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_home_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -616,13 +620,37 @@ mod tests {
             available_commands: vec![],
             saved_model_efforts: BTreeMap::new(),
             runtime_config: PublicRuntimeConfig::default(),
+            host_home_dir: None,
+            host_name: None,
         };
         let boot_json = serde_json::to_string(&boot).unwrap();
         assert!(!boot_json.contains("active_session_id"));
         assert!(boot_json.contains("runtime_config"));
+        assert!(!boot_json.contains("host_home_dir"));
+        assert!(!boot_json.contains("host_name"));
         assert_eq!(
             serde_json::from_str::<BootstrapResponse>(&boot_json).unwrap(),
             boot
         );
+
+        let boot_with_host = BootstrapResponse {
+            host_home_dir: Some("/home/remote".into()),
+            host_name: Some("archlinux".into()),
+            ..boot
+        };
+        let host_json = serde_json::to_string(&boot_with_host).unwrap();
+        assert!(host_json.contains(r#""host_home_dir":"/home/remote""#));
+        assert!(host_json.contains(r#""host_name":"archlinux""#));
+        assert_eq!(
+            serde_json::from_str::<BootstrapResponse>(&host_json).unwrap(),
+            boot_with_host
+        );
+
+        let mut legacy_val: serde_json::Value = serde_json::from_str(&host_json).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("host_home_dir");
+        legacy_val.as_object_mut().unwrap().remove("host_name");
+        let legacy: BootstrapResponse = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy.host_home_dir, None);
+        assert_eq!(legacy.host_name, None);
     }
 }

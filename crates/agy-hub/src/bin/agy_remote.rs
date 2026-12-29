@@ -69,33 +69,13 @@ fn web_entry_matches(host_port: &str, entry: &Value, port: u16, target_url: &str
 }
 
 pub fn is_serve_active(tailscale_status: &Value, port: u16, target_url: &str) -> bool {
-    let has_port_tcp = tailscale_status
-        .get("TCP")
-        .and_then(Value::as_object)
-        .is_some_and(|tcp| tcp.contains_key(&port.to_string()));
-    let has_web_proxy = tailscale_status
+    tailscale_status
         .get("Web")
         .and_then(Value::as_object)
         .is_some_and(|web| {
             web.iter()
                 .any(|(host_port, entry)| web_entry_matches(host_port, entry, port, target_url))
-        });
-    if has_web_proxy {
-        return true;
-    }
-    has_port_tcp
-        && tailscale_status
-            .get("TCP")
-            .and_then(Value::as_object)
-            .and_then(|tcp| tcp.get(&port.to_string()))
-            .and_then(|cfg| cfg.get("TCPForward").and_then(Value::as_str))
-            .is_some_and(|fwd| {
-                let target_host_port = target_url
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://")
-                    .trim_end_matches('/');
-                fwd.trim() == target_host_port
-            })
+        })
 }
 
 pub fn format_status_json(raw_stdout: &str, port: u16, target_url: &str) -> String {
@@ -324,5 +304,19 @@ mod tests {
             serde_json::from_str(&format_status_json("", 9443, "http://127.0.0.1:8788")).unwrap();
         assert_eq!(empty["active"], false);
         assert!(empty["tailscale_status"].is_null());
+    }
+
+    #[test]
+    fn status_json_rejects_tcp_forward_only_entries() {
+        let tcp_forward_only = r#"{
+            "TCP": {"9443": {"TCPForward": "127.0.0.1:8788"}}
+        }"#;
+        let out: Value = serde_json::from_str(&format_status_json(
+            tcp_forward_only,
+            9443,
+            "http://127.0.0.1:8788",
+        ))
+        .unwrap();
+        assert_eq!(out["active"], false);
     }
 }

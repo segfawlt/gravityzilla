@@ -78,10 +78,13 @@ dependencies = [
  "libc",
  "nucleo-matcher",
  "ratatui",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "unicode-width",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

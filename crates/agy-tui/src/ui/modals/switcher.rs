@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::spinner_frame;
 use crate::markdown::{format_relative_age, pad_line_full_width, strip_ansi_clean};
 use crate::queries::sessions::{
-    active_summary, build_switcher_items, is_active_cwd_home, normalize_clean_path,
+    active_summary, build_switcher_items, is_active_cwd_home, normalize_clean_path_for_mode,
     switcher_section_label,
 };
 use crate::state::replica::ReplicaStore;
@@ -360,11 +360,14 @@ fn render_switcher_list(
         SwitcherMode::Sessions { ref query } if query.trim().is_empty()
     ) && !view.switcher.show_archived;
 
-    let active_cwd_norm = normalize_clean_path(Path::new(
-        active_summary(replica, view)
-            .map(|s| s.cwd.as_str())
-            .unwrap_or(view.default_cwd.as_str()),
-    ));
+    let active_cwd_norm = normalize_clean_path_for_mode(
+        Path::new(
+            active_summary(replica, view)
+                .map(|s| s.cwd.as_str())
+                .unwrap_or(view.default_cwd.as_str()),
+        ),
+        view.is_remote,
+    );
 
     let mut group_counts: HashMap<String, usize> = HashMap::new();
     if grouped_default {
@@ -396,8 +399,9 @@ fn render_switcher_list(
             let grp = switcher_section_label(replica, view, s);
             if last_group.as_deref() != Some(grp.as_str()) {
                 let cnt = group_counts.get(&grp).copied().unwrap_or(1);
-                let is_cur_folder =
-                    grp != "Opened" && normalize_clean_path(Path::new(&s.cwd)) == active_cwd_norm;
+                let is_cur_folder = grp != "Opened"
+                    && normalize_clean_path_for_mode(Path::new(&s.cwd), view.is_remote)
+                        == active_cwd_norm;
                 let mut h_spans = vec![Span::styled(
                     format!("{grp} ({cnt})"),
                     th.modal_heading_style(),

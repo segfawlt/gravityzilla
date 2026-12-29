@@ -78,6 +78,8 @@ fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
         available_commands: Vec::new(),
         saved_model_efforts: BTreeMap::new(),
         runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
     });
     if let Some(s) = sessions.into_iter().next() {
         let _ = app.apply_session_detail(
@@ -760,6 +762,14 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             up_to_seq: 14,
         }] if session_id == &s2.id
     ));
+    assert_eq!(
+        coalesce_batch_commands(vec![HubCommand::FetchUiConfig, HubCommand::FetchUiConfig]),
+        vec![HubCommand::FetchUiConfig]
+    );
+    assert_eq!(
+        coalesce_batch_commands(vec![HubCommand::FetchUiConfig, HubCommand::RequestBootstrap]),
+        vec![HubCommand::RequestBootstrap]
+    );
 
     // 4. Archived session emits zero MarkRead on apply_session_detail and apply_envelope.
     let mut s_arch = sample_session("s-arch", 3, "Archived");
@@ -850,6 +860,8 @@ fn bootstrap_prunes_deleted_drafts_and_restore_failed_prompt_ignores_deleted_ses
         available_commands: Vec::new(),
         saved_model_efforts: BTreeMap::new(),
         runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
     });
     assert!(!app.view.session_drafts.contains_key(&ghost));
     assert!(!app.view.btw_drafts.contains_key(&ghost));
@@ -2641,4 +2653,138 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
     let off_12_text: String = off_12.spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(off_12_text, "Cld off");
     assert!(off_12_text.width() <= 12);
+}
+
+#[test]
+fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_picker() {
+    let mut app = App::with_home_dir(String::new(), None);
+    app.view.is_remote = true;
+    let runtime_cfg = PublicRuntimeConfig {
+        auto_compact_enabled: false,
+        hidden_providers: vec!["gemini-web".into()],
+        ..Default::default()
+    };
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: Vec::new(),
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: runtime_cfg,
+        host_home_dir: Some("/home/remoteuser".into()),
+        host_name: Some("archlinux".into()),
+    });
+
+    assert_eq!(
+        app.view.home_dir.as_deref(),
+        Some(std::path::Path::new("/home/remoteuser"))
+    );
+    assert_eq!(app.view.default_cwd, "/home/remoteuser");
+    assert!(app.view.switcher.is_remote);
+    assert!(!app.view.ui_config.auto_compact.enabled);
+    assert_eq!(
+        app.view.ui_config.model_effort.hidden_providers,
+        vec!["gemini-web".to_string()]
+    );
+
+    let remote_rel = "~/remote-only-dir-not-on-this-machine";
+    let expected = "/home/remoteuser/remote-only-dir-not-on-this-machine";
+
+    let cd_cmds = app.dispatch_slash_command(
+        SlashCommand::OpenFolder {
+            path: Some(remote_rel.into()),
+            worktree_slug: None,
+        },
+        10,
+    );
+    assert!(matches!(
+        cd_cmds.as_slice(),
+        [HubCommand::CreateSession(req)] if req.cwd == expected
+    ));
+
+    app.modal = AppModal::FolderPicker(crate::state::modal::FolderPickerState {
+        candidates: Vec::new(),
+        filtered: Vec::new(),
+        query: remote_rel.into(),
+        selected_idx: 0,
+        started_in_folder_mode: true,
+        return_to_web_chat: false,
+        last_click: None,
+    });
+    let fp_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    assert!(matches!(
+        fp_cmds.as_slice(),
+        [HubCommand::CreateSession(req)] if req.cwd == expected
+    ));
+
+    let updated_cfg = PublicRuntimeConfig {
+        auto_compact_enabled: true,
+        hidden_providers: vec!["external".into()],
+        ..Default::default()
+    };
+    let cfg_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::ConfigUpdated {
+                config: updated_cfg,
+            },
+        },
+        30,
+    );
+    assert!(app.view.ui_config.auto_compact.enabled);
+    assert_eq!(
+        app.view.ui_config.model_effort.hidden_providers,
+        vec!["external".to_string()]
+    );
+    assert!(cfg_cmds.contains(&HubCommand::FetchUiConfig));
+
+    let gw_cmds = app.dispatch_slash_command(
+        SlashCommand::GeminiWebConfig(crate::commands::GeminiWebConfigAction::Url(
+            "http://127.0.0.1:9999".into(),
+        )),
+        40,
+    );
+    assert!(gw_cmds.is_empty());
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("local operator socket"))
+    );
+
+    let sym_base = std::env::temp_dir().join(format!(
+        "agy-tui-remote-draft-sym-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&sym_base);
+    let real_dir = sym_base.join("real");
+    let link_dir = sym_base.join("link");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let link_str = link_dir.display().to_string();
+    app.view.composer_editor.set_text("keep remote draft");
+    app.view.pending_folder_draft = Some(crate::state::modal::PendingFolderDraft {
+        target_cwd: link_dir.clone(),
+        text: "keep remote draft".into(),
+        attachments: Vec::new(),
+    });
+    app.view.composer_editor.set_text(String::new());
+    let created = sample_session("s-sym", 2, "Sym");
+    let mut created_sym = created;
+    created_sym.cwd = link_str;
+    created_sym.message_count = 0;
+    crate::reduce::action::take_pending_draft_for_session(&mut app, &created_sym);
+    assert!(app.view.pending_folder_draft.is_none());
+    assert_eq!(app.view.composer_editor.text, "keep remote draft");
+    let _ = std::fs::remove_dir_all(&sym_base);
 }

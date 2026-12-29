@@ -509,6 +509,7 @@ pub struct ClientViewState {
     pub switcher: SwitcherState,
     pub model_efforts: BTreeMap<String, EffortLevel>,
     pub ui_config: PiAgyConfig,
+    pub ui_config_loaded: bool,
     pub details_expanded: bool,
     pub details_force_collapsed: bool,
     pub details_overrides: HashMap<String, bool>,
@@ -517,6 +518,7 @@ pub struct ClientViewState {
     pub status_banner: Option<String>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
+    pub is_remote: bool,
     pub home_guard_approved_sessions: HashSet<SessionId>,
     pub pending_folder_draft: Option<PendingFolderDraft>,
     pub kitty_enhanced: bool,
@@ -560,6 +562,7 @@ impl ClientViewState {
             switcher: SwitcherState::new(),
             model_efforts: BTreeMap::new(),
             ui_config: PiAgyConfig::default(),
+            ui_config_loaded: true,
             details_expanded: false,
             details_force_collapsed: false,
             details_overrides: HashMap::new(),
@@ -568,6 +571,7 @@ impl ClientViewState {
             status_banner: None,
             default_cwd,
             home_dir,
+            is_remote: false,
             home_guard_approved_sessions: HashSet::new(),
             pending_folder_draft: None,
             kitty_enhanced: false,
@@ -607,6 +611,7 @@ impl ClientViewState {
             None => {}
         }
         self.ui_config = incoming;
+        self.ui_config_loaded = true;
     }
 
     pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {

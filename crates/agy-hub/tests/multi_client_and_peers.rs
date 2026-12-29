@@ -1308,21 +1308,13 @@ async fn remote_tcp_isolation_disk_cache_six_files_and_btw_prompt() {
         .0,
         403
     );
-    for blocked_path in ["/v1/config", "/v1/workspaces", "/v1/agy/command", "/v1/peers"] {
-        let method = if matches!(blocked_path, "/v1/workspaces" | "/v1/agy/command") {
-            "POST"
-        } else {
-            "GET"
-        };
-        let body = (method == "POST").then_some("{}");
-        assert_eq!(
-            http_req_tcp(hub.remote_addr, method, blocked_path, body, &hdrs)
-                .await
-                .0,
-            404,
-            "expected 404 on remote {method} {blocked_path}"
-        );
-    }
+    assert_eq!(
+        http_req_tcp(hub.remote_addr, "GET", "/v1/peers", None, &hdrs)
+            .await
+            .0,
+        404,
+        "expected 404 on remote GET /v1/peers"
+    );
     let calls_before = ts.whois_call_count();
     assert_eq!(
         http_req_tcp(hub.remote_addr, "GET", "/v1/health", None, &hdrs)
@@ -2868,6 +2860,406 @@ async fn remote_surface_hides_web_chats_from_bootstrap_replay_and_live_sse() {
         "expected live WebChatsUpdated filtered from remote SSE, got {:?}",
         rm_ev.payload
     );
+
+    hub.shutdown().await;
+}
+
+async fn http_req_tcp_large(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: String,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let s = TcpStream::connect(addr).await.unwrap();
+    let (mut reader, mut writer) = s.into_split();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+
+    let write_task = tokio::spawn(async move {
+        if writer.write_all(head.as_bytes()).await.is_ok() {
+            let _ = writer.write_all(body.as_bytes()).await;
+            let _ = writer.flush().await;
+        }
+        // Keep the write half alive until the server replies so Tokio's drop does not send FIN early.
+        writer
+    });
+    let mut resp = Vec::new();
+    let _ = reader.read_to_end(&mut resp).await;
+    let _ = write_task.await;
+    parse_http_response(&resp)
+}
+
+#[tokio::test]
+async fn remote_bootstrap_populates_host_metadata() {
+    let (_guard, paths) = temp_paths("remote-host-meta");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let (code, body) = http_req_tcp(hub.remote_addr, "GET", "/v1/bootstrap", None, &hdrs).await;
+    assert_eq!(code, 200, "{body}");
+    let bs: BootstrapResponse = serde_json::from_str(&body).unwrap();
+    assert!(
+        bs.host_home_dir.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty host_home_dir, got {:?}",
+        bs.host_home_dir
+    );
+    if let Some(expected_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        assert_eq!(
+            bs.host_home_dir.as_deref(),
+            Some(PathBuf::from(expected_home).display().to_string().as_str())
+        );
+    }
+    assert!(
+        bs.host_name.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty host_name, got {:?}",
+        bs.host_name
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_config_redacts_preserves_sensitive_fields_and_updates_safe_fields() {
+    let (_guard, paths) = temp_paths("remote-config");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+
+    let mut seeded = agy_core::server_config::PiAgyConfig::default();
+    seeded.gemini_web.server_url = "https://private-gw.internal:9999".into();
+    seeded.gemini_web.extra.insert("gwSecret".into(), json!("s1"));
+    seeded.extra.insert("topSecret".into(), json!("s2"));
+    seeded.auto_compact.extra.insert("acSecret".into(), json!("s3"));
+    seeded.auto_mode.extra.insert("amSecret".into(), json!("s4"));
+    seeded.model_effort.extra.insert("meSecret".into(), json!("s5"));
+    seeded.session_mux.sidebar_hidden = true;
+    seeded.session_mux.extra.insert("smSecret".into(), json!("s6"));
+    seeded.margin_overview.sidebar_hidden = true;
+    seeded
+        .margin_overview
+        .extra
+        .insert("moSecret".into(), json!("s7"));
+    seeded.keymaps.extra.insert("kmSecret".into(), json!("s8"));
+    let saved_seed =
+        agy_core::server_config::save_pi_agy_config_to_path(&hub.ctx.cfg_path, &seeded).unwrap();
+    hub.ctx.meta_store.write().runtime_config = saved_seed;
+
+    let (get_code, get_body) =
+        http_req_tcp(hub.remote_addr, "GET", "/v1/config", None, &hdrs).await;
+    assert_eq!(get_code, 200, "{get_body}");
+    for secret in [
+        "private-gw.internal",
+        "gwSecret",
+        "topSecret",
+        "acSecret",
+        "amSecret",
+        "meSecret",
+        "smSecret",
+        "moSecret",
+        "kmSecret",
+    ] {
+        assert!(
+            !get_body.contains(secret),
+            "remote GET /v1/config leaked {secret}: {get_body}"
+        );
+    }
+    let remote_get: Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(remote_get["geminiWeb"]["serverUrl"], "");
+
+    let update_payload = json!({
+        "injectedTop": "evil",
+        "autoCompact": { "enabled": false, "thresholdTokens": 9_999_999, "injectedAc": "evil" },
+        "autoMode": { "lock": true, "defaultMode": "auto", "injectedAm": "evil" },
+        "modelEffort": {
+            "enabledProviders": ["antigravity"],
+            "hiddenProviders": ["external"],
+            "injectedMe": "evil"
+        },
+        "geminiWeb": { "serverUrl": "https://evil.example.com", "injectedGw": "evil" },
+        "sessionMux": { "sidebarHidden": false, "injectedSm": "evil" },
+        "marginOverview": { "sidebarHidden": false, "injectedMo": "evil" },
+        "keymaps": { "modelPicker": "ctrl+p", "openFolder": "ctrl+o", "injectedKm": "evil" }
+    });
+    let (post_code, post_body) = http_req_tcp(
+        hub.remote_addr,
+        "POST",
+        "/v1/config",
+        Some(&update_payload.to_string()),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(post_code, 200, "{post_body}");
+    for forbidden in [
+        "private-gw.internal",
+        "evil.example.com",
+        "gwSecret",
+        "topSecret",
+        "acSecret",
+        "amSecret",
+        "meSecret",
+        "smSecret",
+        "moSecret",
+        "kmSecret",
+        "injected",
+    ] {
+        assert!(
+            !post_body.contains(forbidden),
+            "remote POST /v1/config leaked or echoed {forbidden}: {post_body}"
+        );
+    }
+    let remote_post: Value = serde_json::from_str(&post_body).unwrap();
+    assert_eq!(remote_post["autoCompact"]["enabled"], false);
+    assert_eq!(
+        remote_post["autoCompact"]["thresholdTokens"],
+        agy_core::server_config::AUTO_COMPACT_MAX_TOKENS
+    );
+    assert_eq!(remote_post["autoMode"]["lock"], true);
+    assert_eq!(remote_post["autoMode"]["defaultMode"], "auto");
+    assert_eq!(remote_post["modelEffort"]["enabledProviders"], json!(["antigravity"]));
+    assert_eq!(remote_post["modelEffort"]["hiddenProviders"], json!(["external"]));
+    assert_eq!(remote_post["keymaps"]["modelPicker"], "ctrl+p");
+    assert_eq!(remote_post["keymaps"]["openFolder"], "ctrl+o");
+    assert_eq!(remote_post["geminiWeb"]["serverUrl"], "");
+
+    let (op_code, op_body) = http_req_uds(&paths.sock_path, "GET", "/v1/config", None, &[]).await;
+    assert_eq!(op_code, 200, "{op_body}");
+    let disk_raw = fs::read_to_string(&hub.ctx.cfg_path).unwrap();
+    for raw in [&op_body, &disk_raw] {
+        assert!(!raw.contains("evil.example.com"), "remote overwrote gemini_web: {raw}");
+        assert!(!raw.contains("injected"), "remote injected extra field: {raw}");
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(v["geminiWeb"]["serverUrl"], "https://private-gw.internal:9999");
+        assert_eq!(v["geminiWeb"]["gwSecret"], "s1");
+        assert_eq!(v["topSecret"], "s2");
+        assert_eq!(v["autoCompact"]["acSecret"], "s3");
+        assert_eq!(v["autoMode"]["amSecret"], "s4");
+        assert_eq!(v["modelEffort"]["meSecret"], "s5");
+        assert_eq!(v["sessionMux"]["sidebarHidden"], true);
+        assert_eq!(v["sessionMux"]["smSecret"], "s6");
+        assert_eq!(v["marginOverview"]["sidebarHidden"], true);
+        assert_eq!(v["marginOverview"]["moSecret"], "s7");
+        assert_eq!(v["keymaps"]["kmSecret"], "s8");
+        assert_eq!(v["autoCompact"]["enabled"], false);
+        assert_eq!(
+            v["autoCompact"]["thresholdTokens"],
+            agy_core::server_config::AUTO_COMPACT_MAX_TOKENS
+        );
+        assert_eq!(v["autoMode"]["lock"], true);
+        assert_eq!(v["autoMode"]["defaultMode"], "auto");
+        assert_eq!(v["modelEffort"]["enabledProviders"], json!(["antigravity"]));
+        assert_eq!(v["modelEffort"]["hiddenProviders"], json!(["external"]));
+        assert_eq!(v["keymaps"]["modelPicker"], "ctrl+p");
+        assert_eq!(v["keymaps"]["openFolder"], "ctrl+o");
+    }
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_commands_and_workspaces_enforce_surface_policy() {
+    let (_guard, paths) = temp_paths("remote-cmd-ws");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+    let key_before = fs::read(&paths.peer_hmac_key_path).unwrap();
+
+    for allowed in [json!({ "command": "reload_config" }), json!({ "command": "memory_status" })] {
+        let (code, body) = http_req_tcp(
+            hub.remote_addr,
+            "POST",
+            "/v1/agy/command",
+            Some(&allowed.to_string()),
+            &hdrs,
+        )
+        .await;
+        assert_eq!(code, 200, "expected 200 for {allowed}, got {code}: {body}");
+        if allowed["command"] == "memory_status" {
+            assert!(
+                !body.contains("web bindings"),
+                "remote memory_status must omit hidden web binding count: {body}"
+            );
+        }
+    }
+
+    for denied in [
+        json!({ "command": "rotate_peer_key" }),
+        json!({ "command": "gw_reload" }),
+        json!({ "command": "gw_save" }),
+        json!({ "command": "memory_sync" }),
+        json!({ "command": "auth_status" }),
+        json!({ "command": "logout" }),
+    ] {
+        let (code, body) = http_req_tcp(
+            hub.remote_addr,
+            "POST",
+            "/v1/agy/command",
+            Some(&denied.to_string()),
+            &hdrs,
+        )
+        .await;
+        assert_eq!(code, 403, "expected 403 for {denied}, got {code}: {body}");
+        assert!(
+            body.contains("command requires local operator socket"),
+            "unexpected 403 body for {denied}: {body}"
+        );
+    }
+    assert_eq!(
+        fs::read(&paths.peer_hmac_key_path).unwrap(),
+        key_before,
+        "denied rotate_peer_key must not change key"
+    );
+
+    let (ws_save_code, ws_save_body) = http_req_tcp(
+        hub.remote_addr,
+        "POST",
+        "/v1/workspaces",
+        Some(r#"{"action":"save","name":"remote-ws"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(ws_save_code, 200, "{ws_save_body}");
+    let ws_save: Value = serde_json::from_str(&ws_save_body).unwrap();
+    assert_eq!(ws_save["active_name"], "remote-ws");
+
+    let (ws_status_code, ws_status_body) = http_req_tcp(
+        hub.remote_addr,
+        "POST",
+        "/v1/workspaces",
+        Some(r#"{"action":"status"}"#),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(ws_status_code, 200, "{ws_status_body}");
+    let ws_status: Value = serde_json::from_str(&ws_status_body).unwrap();
+    assert_eq!(ws_status["active_name"], "remote-ws");
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_and_operator_prompt_and_btw_body_limits_are_per_route() {
+    let (_guard, paths) = temp_paths("remote-body-limit");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start_with_overrides(&paths, ts, Some(PathBuf::new()), Some(PathBuf::new())).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+    let cwd = paths.state_dir.display().to_string();
+
+    let (c1, b1) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "cwd": cwd, "title": "Remote Attach" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(c1, 201, "{b1}");
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+
+    let (c2, b2) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "cwd": cwd, "title": "Local Attach" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(c2, 201, "{b2}");
+    let s2: SessionSummaryLite = serde_json::from_str(&b2).unwrap();
+
+    let b64_mid = "A".repeat(2_726_296);
+    let prompt_mid = json!({
+        "client_msg_id": "mid-1",
+        "text": "check attachment",
+        "attachments": [{
+            "filename": "big.png",
+            "mime_type": "image/png",
+            "base64_data": b64_mid,
+        }]
+    })
+    .to_string();
+    let (p_mid_code, p_mid_body) = http_req_tcp_large(
+        hub.remote_addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s1.id),
+        prompt_mid.clone(),
+        &hdrs,
+    )
+    .await;
+    assert_ne!(
+        p_mid_code, 413,
+        "expected >2.5 MiB prompt to pass body limit, got 413: {p_mid_body}"
+    );
+    assert_eq!(p_mid_code, 202, "{p_mid_body}");
+
+    let btw_mid = json!({
+        "action": "prompt",
+        "tab_id": "btw-1",
+        "text": "check btw attachment",
+        "attachments": [{
+            "filename": "big.png",
+            "mime_type": "image/png",
+            "base64_data": b64_mid,
+        }]
+    })
+    .to_string();
+    let (btw_code, btw_body) = http_req_tcp_large(
+        hub.remote_addr,
+        "POST",
+        &format!("/v1/sessions/{}/btw", s1.id),
+        btw_mid,
+        &hdrs,
+    )
+    .await;
+    assert_ne!(
+        btw_code, 413,
+        "expected >2.5 MiB btw to pass body limit, got 413: {btw_body}"
+    );
+    assert_eq!(btw_code, 200, "{btw_body}");
+
+    let (uds_mid_code, uds_mid_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s2.id),
+        Some(&prompt_mid),
+        &[],
+    )
+    .await;
+    assert_ne!(uds_mid_code, 413, "{uds_mid_body}");
+    assert_eq!(uds_mid_code, 202, "{uds_mid_body}");
+
+    let ws_big = json!({ "action": "save", "name": "A".repeat(2_726_296) }).to_string();
+    let (ws_big_code, _) =
+        http_req_tcp_large(hub.remote_addr, "POST", "/v1/workspaces", ws_big, &hdrs).await;
+    assert_eq!(ws_big_code, 413, "expected non-prompt route to keep 2 MiB limit");
+
+    let b64_over = "A".repeat(21_500_000);
+    let prompt_over = json!({
+        "client_msg_id": "over-1",
+        "text": "too big",
+        "attachments": [{
+            "filename": "huge.png",
+            "mime_type": "image/png",
+            "base64_data": b64_over,
+        }]
+    })
+    .to_string();
+    let (p_over_code, _) = http_req_tcp_large(
+        hub.remote_addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", s1.id),
+        prompt_over,
+        &hdrs,
+    )
+    .await;
+    assert_eq!(p_over_code, 413, "expected >20.5 MiB prompt to return 413");
 
     hub.shutdown().await;
 }

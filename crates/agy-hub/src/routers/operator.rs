@@ -3,7 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use agy_core::server_config::{
-    AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, PiAgyConfig, save_pi_agy_config_to_path,
+    AUTO_COMPACT_MAX_TOKENS, AUTO_COMPACT_MIN_TOKENS, GeminiWebConfig, ModelEffortConfig,
+    PiAgyConfig, PiKeymapsConfig, save_pi_agy_config_to_path,
 };
 use agy_protocol::config_dto::PublicRuntimeConfig;
 use agy_protocol::wire::{
@@ -129,25 +130,33 @@ pub(crate) async fn resolve_launch_cwd_handler(
     Json(resolve_launch_cwd(&req.cwd, home.as_deref(), None, &sessions))
 }
 
-pub(crate) async fn get_config(State(ctx): State<AppContext>) -> Json<PiAgyConfig> {
-    Json(ctx.meta_store.read().runtime_config.clone())
+fn sanitize_config_for_remote(mut cfg: PiAgyConfig) -> PiAgyConfig {
+    cfg.gemini_web = GeminiWebConfig::default();
+    cfg.extra.clear();
+    cfg.auto_compact.extra.clear();
+    cfg.auto_mode.extra.clear();
+    cfg.model_effort.extra.clear();
+    cfg.gemini_web.extra.clear();
+    cfg.session_mux.extra.clear();
+    cfg.margin_overview.extra.clear();
+    cfg.keymaps.extra.clear();
+    cfg
 }
 
-pub(crate) async fn update_config(
-    State(ctx): State<AppContext>,
-    Json(mut cfg): Json<PiAgyConfig>,
-) -> Response {
-    if let Err(msg) = validate_server_url(&cfg.gemini_web.effective_server_url()) {
-        return err_json(StatusCode::BAD_REQUEST, msg);
-    }
-    cfg.auto_compact.threshold_tokens = cfg
-        .auto_compact
-        .threshold_tokens
-        .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
-    let saved = match save_pi_agy_config_to_path(&ctx.cfg_path, &cfg) {
-        Ok(s) => s,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+fn persist_and_emit_config(ctx: &AppContext, cfg: &PiAgyConfig) -> Result<PiAgyConfig, Response> {
+    let _guard = ctx
+        .aux_persist_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    persist_and_emit_config_locked(ctx, cfg)
+}
+
+fn persist_and_emit_config_locked(
+    ctx: &AppContext,
+    cfg: &PiAgyConfig,
+) -> Result<PiAgyConfig, Response> {
+    let saved = save_pi_agy_config_to_path(&ctx.cfg_path, cfg)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ctx.disk_cache.invalidate_all();
     let (catalog_changed, _) = ctx.reload_disk_slices_into_meta();
     let mut meta = ctx.meta_store.write();
@@ -162,7 +171,64 @@ pub(crate) async fn update_config(
     meta.emit(HubPayload::ConfigUpdated {
         config: PublicRuntimeConfig::from(&saved),
     });
-    (StatusCode::OK, Json(saved)).into_response()
+    Ok(saved)
+}
+
+pub(crate) async fn get_config(State(ctx): State<AppContext>) -> Json<PiAgyConfig> {
+    Json(ctx.meta_store.read().runtime_config.clone())
+}
+
+pub(crate) async fn get_config_remote(State(ctx): State<AppContext>) -> Json<PiAgyConfig> {
+    let cfg = ctx.meta_store.read().runtime_config.clone();
+    Json(sanitize_config_for_remote(cfg))
+}
+
+pub(crate) async fn update_config(
+    State(ctx): State<AppContext>,
+    Json(mut cfg): Json<PiAgyConfig>,
+) -> Response {
+    if let Err(msg) = validate_server_url(&cfg.gemini_web.effective_server_url()) {
+        return err_json(StatusCode::BAD_REQUEST, msg);
+    }
+    cfg.auto_compact.threshold_tokens = cfg
+        .auto_compact
+        .threshold_tokens
+        .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
+    match persist_and_emit_config(&ctx, &cfg) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub(crate) async fn update_config_remote(
+    State(ctx): State<AppContext>,
+    Json(incoming): Json<PiAgyConfig>,
+) -> Response {
+    let _guard = ctx
+        .aux_persist_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut merged = ctx.meta_store.read().runtime_config.clone();
+    merged.auto_compact.enabled = incoming.auto_compact.enabled;
+    merged.auto_compact.threshold_tokens = incoming
+        .auto_compact
+        .threshold_tokens
+        .clamp(AUTO_COMPACT_MIN_TOKENS, AUTO_COMPACT_MAX_TOKENS);
+    merged.auto_mode.lock = incoming.auto_mode.lock;
+    merged.auto_mode.default_mode = incoming.auto_mode.default_mode;
+    merged.model_effort = ModelEffortConfig {
+        extra: std::mem::take(&mut merged.model_effort.extra),
+        ..incoming.model_effort
+    };
+    merged.keymaps = PiKeymapsConfig {
+        extra: std::mem::take(&mut merged.keymaps.extra),
+        ..incoming.keymaps
+    };
+    merged.normalize();
+    match persist_and_emit_config_locked(&ctx, &merged) {
+        Ok(saved) => (StatusCode::OK, Json(sanitize_config_for_remote(saved))).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -399,6 +465,40 @@ pub(crate) async fn agy_command(
     match ctx.acp_manager().run_agy_command(&req).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(crate) async fn agy_command_remote(
+    State(ctx): State<AppContext>,
+    Json(req): Json<AgyCommandRequest>,
+) -> Response {
+    match req {
+        AgyCommandRequest::MemoryStatus => {
+            let sess_count = ctx.meta_store.read().sessions.len();
+            (
+                StatusCode::OK,
+                Json(AgyCommandResponse {
+                    message: format!("Memory status: {sess_count} sessions"),
+                    auth_methods: vec![],
+                    saved_sessions: vec![],
+                    loaded_session: None,
+                }),
+            )
+                .into_response()
+        }
+        AgyCommandRequest::ListSavedSessions { .. }
+        | AgyCommandRequest::LoadSavedSession { .. }
+        | AgyCommandRequest::RefreshQuota
+        | AgyCommandRequest::ReloadConfig => agy_command(State(ctx), Json(req)).await,
+        AgyCommandRequest::RotatePeerKey
+        | AgyCommandRequest::AuthStatus
+        | AgyCommandRequest::Logout
+        | AgyCommandRequest::GwReload
+        | AgyCommandRequest::GwSave
+        | AgyCommandRequest::MemorySync => err_json(
+            StatusCode::FORBIDDEN,
+            "command requires local operator socket",
+        ),
     }
 }
 

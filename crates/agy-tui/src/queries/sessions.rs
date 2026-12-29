@@ -25,14 +25,27 @@ pub fn normalize_clean_path(path: &Path) -> PathBuf {
     normalize_lexical_path(path)
 }
 
+pub fn normalize_clean_path_for_mode(path: &Path, is_remote: bool) -> PathBuf {
+    if is_remote {
+        normalize_lexical_path(path)
+    } else {
+        normalize_clean_path(path)
+    }
+}
+
 pub fn is_home_dir(path: &Path, home: Option<&Path>) -> bool {
+    is_home_dir_for_mode(path, home, false)
+}
+
+pub fn is_home_dir_for_mode(path: &Path, home: Option<&Path>, is_remote: bool) -> bool {
     let Some(h) = home else {
         return false;
     };
     if path.as_os_str().is_empty() || h.as_os_str().is_empty() {
         return false;
     }
-    normalize_clean_path(path) == normalize_clean_path(h)
+    normalize_clean_path_for_mode(path, is_remote)
+        == normalize_clean_path_for_mode(h, is_remote)
 }
 
 pub fn is_blank_untitled(s: &SessionSummaryLite) -> bool {
@@ -170,7 +183,7 @@ pub fn is_active_cwd_home(replica: &ReplicaStore, view: &ClientViewState) -> boo
     let cwd = active_summary(replica, view)
         .map(|s| s.cwd.as_str())
         .unwrap_or(view.default_cwd.as_str());
-    is_home_dir(Path::new(cwd), view.home_dir.as_deref())
+    is_home_dir_for_mode(Path::new(cwd), view.home_dir.as_deref(), view.is_remote)
 }
 
 pub fn is_active_session_gw(replica: &ReplicaStore, view: &ClientViewState) -> bool {
@@ -187,7 +200,7 @@ pub fn is_active_session_gw(replica: &ReplicaStore, view: &ClientViewState) -> b
 }
 
 pub fn is_untouched_home_session(view: &ClientViewState, s: &SessionSummaryLite) -> bool {
-    is_home_dir(Path::new(&s.cwd), view.home_dir.as_deref())
+    is_home_dir_for_mode(Path::new(&s.cwd), view.home_dir.as_deref(), view.is_remote)
         && s.message_count == 0
         && !s.touched
         && !view.home_guard_approved_sessions.contains(&s.id)
@@ -393,9 +406,9 @@ pub fn switcher_section_label(
         return "Opened".to_string();
     }
     let active_cwd = active_summary(replica, view)
-        .map(|a| normalize_clean_path(Path::new(&a.cwd)))
-        .unwrap_or_else(|| normalize_clean_path(Path::new(&view.default_cwd)));
-    if normalize_clean_path(Path::new(&s.cwd)) == active_cwd {
+        .map(|a| normalize_clean_path_for_mode(Path::new(&a.cwd), view.is_remote))
+        .unwrap_or_else(|| normalize_clean_path_for_mode(Path::new(&view.default_cwd), view.is_remote));
+    if normalize_clean_path_for_mode(Path::new(&s.cwd), view.is_remote) == active_cwd {
         let name = Path::new(&s.cwd)
             .file_name()
             .and_then(|n| n.to_str())
