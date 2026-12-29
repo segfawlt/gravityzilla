@@ -56,7 +56,7 @@ fun OpenCodePrimaryButton(
     val shape = OpenCodeShape.control
     Row(
         modifier = modifier
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 48.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .motionPressable(interactionSource)
             .clip(shape)
@@ -93,7 +93,7 @@ fun OpenCodeSecondaryButton(
     val shape = OpenCodeShape.control
     Row(
         modifier = modifier
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 48.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .motionPressable(interactionSource)
             .clip(shape)
@@ -141,6 +141,7 @@ fun OpenCodeIconButton(
     }
     Box(
         modifier = modifier
+            .openCodeTapTarget()
             .size(size)
             .alpha(if (enabled) 1f else 0.4f)
             .motionPressable(interactionSource)

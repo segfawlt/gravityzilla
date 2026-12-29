@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +25,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -33,8 +36,8 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
 
-private data class SimpleMermaidNode(val id: String, val label: String)
-private data class SimpleMermaidEdge(val from: String, val to: String, val label: String?)
+internal data class SimpleMermaidNode(val id: String, val label: String)
+internal data class SimpleMermaidEdge(val from: String, val to: String, val label: String?)
 
 /**
  * Lightweight native Compose Canvas Mermaid flowchart/sequence renderer.
@@ -84,31 +87,56 @@ fun MermaidDiagramView(
             )
         } else {
             val (nodes, edges) = parsed
+            val indexById = remember(nodes) { nodes.withIndex().associate { (i, n) -> n.id to i } }
+            val backEdgeCount = remember(edges, indexById) {
+                edges.count { e ->
+                    val fi = indexById[e.from] ?: return@count false
+                    val ti = indexById[e.to] ?: return@count false
+                    fi >= ti
+                }
+            }
+            val hasLabels = remember(edges) { edges.any { !it.label.isNullOrBlank() } }
+            val diagramSummary = remember(nodes, edges) {
+                val nodeNames = nodes.joinToString(", ") { it.label }
+                val edgeNames = edges.joinToString("; ") { e ->
+                    if (!e.label.isNullOrBlank()) "${e.from} to ${e.to} (${e.label})" else "${e.from} to ${e.to}"
+                }
+                if (edgeNames.isNotEmpty()) {
+                    "Mermaid diagram with nodes $nodeNames and edges $edgeNames"
+                } else {
+                    "Mermaid diagram with nodes $nodeNames"
+                }
+            }
             val boxW = 136.dp
             val boxH = 42.dp
-            val gap = 32.dp
+            val gap = 48.dp
+            val topPad = if (hasLabels) 20.dp else 8.dp
+            val backTrackHeight = if (backEdgeCount > 0) (backEdgeCount * 22 + 12).dp else 0.dp
+            val canvasHeight = topPad + boxH + 16.dp + backTrackHeight
             val totalWidth = ((boxW + gap) * nodes.size + 16.dp).coerceAtLeast(240.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .semantics(mergeDescendants = true) { contentDescription = diagramSummary }
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 10.dp, vertical = 12.dp),
             ) {
                 Canvas(
                     modifier = Modifier
                         .width(totalWidth)
-                        .height(boxH + 28.dp),
+                        .height(canvasHeight),
                 ) {
                     val bw = boxW.toPx()
                     val bh = boxH.toPx()
                     val g = gap.toPx()
+                    val topY = topPad.toPx()
                     val strokeColor = colors.border
                     val accentColor = colors.accent
                     val nodePositions = HashMap<String, Offset>()
 
                     nodes.forEachIndexed { idx, node ->
                         val x = 8.dp.toPx() + idx * (bw + g)
-                        val y = 8.dp.toPx()
+                        val y = topY
                         nodePositions[node.id] = Offset(x, y)
                         drawRoundRect(
                             color = colors.canvas,
@@ -125,24 +153,50 @@ fun MermaidDiagramView(
                         )
                     }
 
+                    var backIdx = 0
                     for (edge in edges) {
+                        val fi = indexById[edge.from] ?: continue
+                        val ti = indexById[edge.to] ?: continue
                         val a = nodePositions[edge.from] ?: continue
                         val b = nodePositions[edge.to] ?: continue
-                        val start = Offset(a.x + bw, a.y + bh / 2f)
-                        val end = Offset(b.x, b.y + bh / 2f)
-                        drawLine(accentColor, start, end, strokeWidth = 1.5.dp.toPx())
-                        val arrow = Path().apply {
-                            moveTo(end.x, end.y)
-                            lineTo(end.x - 6.dp.toPx(), end.y - 4.dp.toPx())
-                            lineTo(end.x - 6.dp.toPx(), end.y + 4.dp.toPx())
-                            close()
+                        if (fi < ti) {
+                            val start = Offset(a.x + bw, a.y + bh / 2f)
+                            val end = Offset(b.x, b.y + bh / 2f)
+                            drawLine(accentColor, start, end, strokeWidth = 1.5.dp.toPx())
+                            val arrow = Path().apply {
+                                moveTo(end.x, end.y)
+                                lineTo(end.x - 6.dp.toPx(), end.y - 4.dp.toPx())
+                                lineTo(end.x - 6.dp.toPx(), end.y + 4.dp.toPx())
+                                close()
+                            }
+                            drawPath(arrow, accentColor)
+                        } else {
+                            backIdx++
+                            val trackY = topY + bh + (backIdx * 20).dp.toPx()
+                            val startX = if (fi == ti) a.x + bw * 0.7f else a.x + bw / 2f
+                            val endX = if (fi == ti) a.x + bw * 0.3f else b.x + bw / 2f
+                            val startY = a.y + bh
+                            val endY = b.y + bh
+                            val path = Path().apply {
+                                moveTo(startX, startY)
+                                lineTo(startX, trackY)
+                                lineTo(endX, trackY)
+                                lineTo(endX, endY)
+                            }
+                            drawPath(path, accentColor, style = Stroke(width = 1.5.dp.toPx()))
+                            val arrow = Path().apply {
+                                moveTo(endX, endY)
+                                lineTo(endX - 4.dp.toPx(), endY + 6.dp.toPx())
+                                lineTo(endX + 4.dp.toPx(), endY + 6.dp.toPx())
+                                close()
+                            }
+                            drawPath(arrow, accentColor)
                         }
-                        drawPath(arrow, accentColor)
                     }
                 }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(gap),
-                    modifier = Modifier.padding(start = 8.dp, top = 8.dp),
+                    modifier = Modifier.padding(start = 8.dp, top = topPad),
                 ) {
                     for (node in nodes) {
                         Box(
@@ -165,12 +219,45 @@ fun MermaidDiagramView(
                         }
                     }
                 }
+                var labelBackIdx = 0
+                for (edge in edges) {
+                    val fi = indexById[edge.from] ?: continue
+                    val ti = indexById[edge.to] ?: continue
+                    val labelText = edge.label?.takeIf { it.isNotBlank() }
+                    if (fi >= ti) {
+                        labelBackIdx++
+                    }
+                    if (labelText == null) continue
+                    val xMidDp = if (fi < ti) {
+                        8.dp + (boxW + gap) * fi + boxW + gap / 2 - 20.dp
+                    } else {
+                        val ax = 8.dp + (boxW + gap) * fi + boxW / 2
+                        val bx = 8.dp + (boxW + gap) * ti + boxW / 2
+                        (ax + bx) / 2 - 20.dp
+                    }
+                    val yOffsetDp = if (fi < ti) {
+                        topPad + boxH / 2 - 18.dp
+                    } else {
+                        topPad + boxH + (labelBackIdx * 20).dp - 12.dp
+                    }
+                    Text(
+                        text = labelText,
+                        style = OpenCodeTextStyles.caption2.copy(fontFamily = OpenCodeFonts.monospace),
+                        color = colors.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .offset(x = xMidDp, y = yOffsetDp)
+                            .background(colors.codeBand)
+                            .padding(horizontal = 3.dp),
+                    )
+                }
             }
         }
     }
 }
 
-private fun parseSimpleMermaid(source: String): Pair<List<SimpleMermaidNode>, List<SimpleMermaidEdge>> {
+internal fun parseSimpleMermaid(source: String): Pair<List<SimpleMermaidNode>, List<SimpleMermaidEdge>> {
     val nodeMap = LinkedHashMap<String, SimpleMermaidNode>()
     val edges = ArrayList<SimpleMermaidEdge>()
     val arrowRegex = Regex("""^\s*([A-Za-z0-9_]+)(?:\[([^\]]+)\])?\s*(?:-->|->|==>|-.->)\s*(?:\|([^|]+)\|)?\s*([A-Za-z0-9_]+)(?:\[([^\]]+)\])?""")

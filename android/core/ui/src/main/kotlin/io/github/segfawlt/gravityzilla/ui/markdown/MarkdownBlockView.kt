@@ -6,8 +6,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -20,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -35,6 +39,11 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+
+private fun isSafeLinkScheme(url: String): Boolean {
+    val lower = url.trim().lowercase()
+    return lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("mailto:")
+}
 
 internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedString =
     buildAnnotatedString {
@@ -67,6 +76,10 @@ internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedStri
                     color = if (run.link != null) colors.link else androidx.compose.ui.graphics.Color.Unspecified,
                 )
                 addStyle(style, start, end)
+                val href = run.link
+                if (href != null && isSafeLinkScheme(href)) {
+                    addLink(LinkAnnotation.Url(href), start, end)
+                }
             }
         }
     }
@@ -74,8 +87,8 @@ internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedStri
 @Composable
 fun MarkdownBlocksView(
     text: String,
-    isStreaming: Boolean = false,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
     bodyStyle: TextStyle = OpenCodeTextStyles.body,
 ) {
     val blocks = rememberMarkdownBlocks(text = text, isStreaming = isStreaming)
@@ -94,8 +107,8 @@ fun MarkdownBlocksView(
 @Composable
 fun MarkdownBlockView(
     block: OpenCodeMarkdownBlock,
-    bodyStyle: TextStyle = OpenCodeTextStyles.body,
     modifier: Modifier = Modifier,
+    bodyStyle: TextStyle = OpenCodeTextStyles.body,
 ) {
     val colors = OpenCodeTheme.colors
     when (block) {
@@ -174,14 +187,16 @@ fun MarkdownBlockView(
 
         is OpenCodeMarkdownBlock.BlockQuote -> {
             Row(
-                modifier = modifier.fillMaxWidth(),
+                modifier = modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .width(2.5.dp)
-                        .background(colors.border)
-                        .padding(vertical = 8.dp),
+                        .fillMaxHeight()
+                        .background(colors.border),
                 )
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),

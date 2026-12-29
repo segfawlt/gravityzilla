@@ -35,9 +35,9 @@ fun MarkdownTable(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
             .clip(OpenCodeShape.control)
-            .border(1.dp, colors.border, OpenCodeShape.control),
+            .border(1.dp, colors.border, OpenCodeShape.control)
+            .horizontalScroll(rememberScrollState()),
     ) {
         Row(
             modifier = Modifier

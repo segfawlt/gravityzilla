@@ -121,4 +121,41 @@ class OpenCodeMarkdownTest {
         val blocks = OpenCodeMarkdownBlock.parse(healed)
         assertTrue(blocks.any { it is OpenCodeMarkdownBlock.CodeBlock && it.language == "kotlin" && it.code.contains("val x = 42") })
     }
+
+    @Test
+    fun inlineLinksAttachClickableUrlAnnotationAndMermaidParsesLabelsAndBackEdges() {
+        val colors = io.github.segfawlt.gravityzilla.ui.OpenCodeColors.resolve(
+            io.github.segfawlt.gravityzilla.ui.AppTheme.OpenCode,
+            isDark = true,
+        )
+        val para = OpenCodeMarkdownBlock.parse(
+            "Read [docs](https://example.com/docs), [http](http://example.org/a), [mail](mailto:hi@example.com) or [bad](javascript:alert(1))",
+        )
+            .filterIsInstance<OpenCodeMarkdownBlock.Paragraph>()
+            .single()
+        val annotated = para.content.toAnnotatedString(colors)
+        val links = annotated.getLinkAnnotations(0, annotated.length)
+        assertEquals(3, links.size)
+        val urls = links.map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url }
+        assertEquals(
+            listOf("https://example.com/docs", "http://example.org/a", "mailto:hi@example.com"),
+            urls,
+        )
+
+        val mermaidSource = """
+            graph LR
+            A[Client] -->|send| B[Server]
+            B -->|retry| A
+            A --> A
+        """.trimIndent()
+        val (nodes, edges) = parseSimpleMermaid(mermaidSource)
+        assertEquals(listOf("A", "B"), nodes.map { it.id })
+        assertEquals(3, edges.size)
+        assertEquals("send", edges[0].label)
+        assertEquals("B", edges[1].from)
+        assertEquals("A", edges[1].to)
+        assertEquals("retry", edges[1].label)
+        assertEquals("A", edges[2].from)
+        assertEquals("A", edges[2].to)
+    }
 }

@@ -69,4 +69,35 @@ class OpenCodeThemeTest {
         assertEquals("provider-google", ProviderIcon.assetName("unknown-custom", canonical = "google"))
         assertEquals("provider-synthetic", ProviderIcon.assetName("totally-unknown-provider"))
     }
+
+    @Test
+    fun systemThemeDiffAddedAndRemovedTextStayDistinctAndMeetContrastFloor() {
+        for (isDark in listOf(false, true)) {
+            val colors = OpenCodeColors.resolve(AppTheme.System, isDark = isDark)
+            val canvas = colors.variant.canvas
+            val added = ThemeRGBA(
+                colors.diffAddedText.red.toDouble(),
+                colors.diffAddedText.green.toDouble(),
+                colors.diffAddedText.blue.toDouble(),
+                colors.diffAddedText.alpha.toDouble(),
+            )
+            val removed = ThemeRGBA(
+                colors.diffRemovedText.red.toDouble(),
+                colors.diffRemovedText.green.toDouble(),
+                colors.diffRemovedText.blue.toDouble(),
+                colors.diffRemovedText.alpha.toDouble(),
+            )
+            assertNotEquals("isDark=$isDark diffAddedText must differ from diffRemovedText", colors.diffAddedText, colors.diffRemovedText)
+            assertNotEquals("isDark=$isDark diffAddedText must differ from text", colors.diffAddedText, colors.text)
+            assertNotEquals("isDark=$isDark diffRemovedText must differ from text", colors.diffRemovedText, colors.text)
+            assertTrue(
+                "isDark=$isDark diffAddedText contrast ${added.contrastRatio(canvas)} < 4.5",
+                added.contrastRatio(canvas) >= 4.5,
+            )
+            assertTrue(
+                "isDark=$isDark diffRemovedText contrast ${removed.contrastRatio(canvas)} < 4.5",
+                removed.contrastRatio(canvas) >= 4.5,
+            )
+        }
+    }
 }

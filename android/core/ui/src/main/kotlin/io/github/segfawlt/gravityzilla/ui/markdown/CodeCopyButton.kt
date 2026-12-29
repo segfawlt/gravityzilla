@@ -16,6 +16,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
@@ -23,6 +26,7 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeShape
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import kotlinx.coroutines.delay
 
 @Composable
@@ -43,10 +47,12 @@ fun CodeCopyButton(
 
     Row(
         modifier = modifier
+            .openCodeTapTarget()
             .clip(OpenCodeShape.control)
+            .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable {
-                clipboard.setText(AnnotatedString(text))
-                copied = true
+                runCatching { clipboard.setText(AnnotatedString(text)) }
+                    .onSuccess { copied = true }
             }
             .padding(horizontal = 6.dp, vertical = 3.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),

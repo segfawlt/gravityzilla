@@ -16,7 +16,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -86,9 +91,14 @@ fun <T> OpenCodeSegmentedRow(
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .openCodeTapTarget()
                     .clip(OpenCodeShape.control)
                     .background(if (isSelected) OpenCodeSurfaces.color else colors.canvas.copy(alpha = 0f))
                     .then(if (isSelected) Modifier.openCodeHairline(OpenCodeShape.control) else Modifier)
+                    .semantics {
+                        role = Role.Tab
+                        this.selected = isSelected
+                    }
                     .clickable { onSelect(option) }
                     .padding(horizontal = 8.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
@@ -99,6 +109,8 @@ fun <T> OpenCodeSegmentedRow(
                         fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
                     ),
                     color = if (isSelected) colors.strongText else colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
