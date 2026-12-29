@@ -1,5 +1,8 @@
 package io.github.segfawlt.gravityzilla.app
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,7 +38,31 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 processLifecycle.addObserver(observer)
-                onDispose { processLifecycle.removeObserver(observer) }
+
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                var lastNetwork: Network? = null
+                val networkCallback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        if (lastNetwork == null) {
+                            lastNetwork = network
+                            return
+                        }
+                        if (network != lastNetwork) {
+                            lastNetwork = network
+                            viewModel.coordinator.onNetworkChanged()
+                        }
+                    }
+                }
+                val callbackRegistered = connectivityManager?.let { cm ->
+                    runCatching { cm.registerDefaultNetworkCallback(networkCallback) }.isSuccess
+                } ?: false
+
+                onDispose {
+                    processLifecycle.removeObserver(observer)
+                    if (callbackRegistered) {
+                        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+                    }
+                }
             }
 
             OpenCodeTheme(

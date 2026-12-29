@@ -37,9 +37,18 @@ class ViewModelLifecycleTest {
     private lateinit var scope: CoroutineScope
     private val readCalls = CopyOnWriteArrayList<MarkReadRequest>()
     private val promptCalls = CopyOnWriteArrayList<SendPromptRequest>()
+    private val bootstrapCalls = CopyOnWriteArrayList<String>()
+    private val eventsCalls = CopyOnWriteArrayList<String>()
+    private val requestOrder = CopyOnWriteArrayList<String>()
 
     @Volatile
     private var failNextPrompt: Boolean = false
+
+    @Volatile
+    private var healthStatusCode: Int = 200
+
+    @Volatile
+    private var healthDelayMs: Long = 0L
 
     @Volatile
     private var activeEpoch: Long = 9L
@@ -51,7 +60,12 @@ class ViewModelLifecycleTest {
     fun setUp() {
         readCalls.clear()
         promptCalls.clear()
+        bootstrapCalls.clear()
+        eventsCalls.clear()
+        requestOrder.clear()
         failNextPrompt = false
+        healthStatusCode = 200
+        healthDelayMs = 0L
         activeEpoch = 9L
         activeSnapshotSeq = 22L
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -60,11 +74,27 @@ class ViewModelLifecycleTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
                 return when {
-                    path == "/v1/health" -> MockResponse()
-                        .setResponseCode(200)
-                        .setBody("""{"ok":true,"status":"ok","hub_epoch":$activeEpoch,"seq":$activeSnapshotSeq}""")
+                    path == "/v1/health" -> {
+                        requestOrder.add("health")
+                        val resp = if (healthStatusCode == 200) {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"ok":true,"status":"ok","hub_epoch":$activeEpoch,"seq":$activeSnapshotSeq}""")
+                        } else {
+                            MockResponse()
+                                .setResponseCode(healthStatusCode)
+                                .setBody("""{"error":"tailscale unavailable"}""")
+                        }
+                        if (healthDelayMs > 0L) {
+                            resp.setBodyDelay(healthDelayMs, TimeUnit.MILLISECONDS)
+                        } else {
+                            resp
+                        }
+                    }
 
                     path == "/v1/bootstrap" -> {
+                        bootstrapCalls.add(path)
+                        requestOrder.add("bootstrap")
                         val rawBoot = AgyWireJson.decodeFromString(
                             BootstrapResponse.serializer(),
                             readFixture("bootstrap.json"),
@@ -141,11 +171,15 @@ class ViewModelLifecycleTest {
                             .setBody(AgyWireJson.encodeToString(SessionDetailEnvelope.serializer(), detail))
                     }
 
-                    path.startsWith("/v1/events") -> MockResponse()
-                        .setResponseCode(200)
-                        .setHeader("Content-Type", "text/event-stream")
-                        .setBody(": keepalive\n\n")
-                        .setBodyDelay(2, TimeUnit.SECONDS)
+                    path.startsWith("/v1/events") -> {
+                        eventsCalls.add(path)
+                        requestOrder.add("events:$path")
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(": keepalive\n\n")
+                            .setBodyDelay(2, TimeUnit.SECONDS)
+                    }
 
                     else -> MockResponse().setResponseCode(404)
                 }
@@ -478,5 +512,151 @@ class ViewModelLifecycleTest {
         assertEquals(io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light, state.appearanceColorScheme)
         assertEquals(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact, state.transcriptVerbosity)
         coordinator.close()
+    }
+
+    @Test
+    fun foregroundResumeAfterFailedInitialConnectBootstrapsInsteadOfEmptyLiveSse() {
+        healthStatusCode = 503
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            reconnectBaseDelayMs = 60_000L,
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+
+        waitUntil {
+            coordinator.uiState.value.connectionStatus != ConnectionStatus.CONNECTING &&
+                coordinator.uiState.value.connectionMessage != null
+        }
+        assertTrue(coordinator.uiState.value.connectionStatus != ConnectionStatus.LIVE)
+        assertNull(coordinator.uiState.value.snackbarMessage)
+
+        healthStatusCode = 200
+        coordinator.onForegroundChanged(true)
+
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail != null
+        }
+        assertTrue("Expected bootstrap to run before SSE", bootstrapCalls.isNotEmpty())
+        assertEquals(9L, coordinator.uiState.value.replica.hubEpoch)
+        assertTrue(coordinator.uiState.value.replica.sessions.isNotEmpty())
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertNull(coordinator.uiState.value.snackbarMessage)
+        assertTrue(
+            "Every /v1/events request must include since=9:22, got: $eventsCalls",
+            eventsCalls.isNotEmpty() && eventsCalls.all { it.contains("since=9%3A22") || it.contains("since=9:22") },
+        )
+        coordinator.close()
+    }
+
+    @Test
+    fun foregroundResumeWhileConnectInFlightDoesNotOpenPrematureSse() {
+        healthDelayMs = 250L
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        coordinator.onForegroundChanged(true)
+        coordinator.onForegroundChanged(true)
+
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                eventsCalls.isNotEmpty()
+        }
+        val firstBootstrapIdx = requestOrder.indexOf("bootstrap")
+        val firstEventsIdx = requestOrder.indexOfFirst { it.startsWith("events:") }
+        assertTrue("bootstrap must happen before events: $requestOrder", firstBootstrapIdx in 0 until firstEventsIdx)
+        assertTrue(
+            "No /v1/events request should lack a since cursor: $eventsCalls",
+            eventsCalls.all { it.contains("since=9%3A22") || it.contains("since=9:22") },
+        )
+        coordinator.close()
+    }
+
+    @Test
+    fun networkChangedDuringBackoffImmediatelyRecoversAndBootstraps() {
+        healthStatusCode = 503
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            reconnectBaseDelayMs = 60_000L,
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.RECONNECTING
+        }
+
+        healthStatusCode = 200
+        coordinator.onNetworkChanged()
+
+        waitUntil(timeoutMs = 2_000L) {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.sessions.isNotEmpty()
+        }
+        assertTrue(bootstrapCalls.isNotEmpty())
+        assertNull(coordinator.uiState.value.connectionMessage)
+        assertNull(coordinator.uiState.value.snackbarMessage)
+        coordinator.close()
+    }
+
+    @Test
+    fun staleSseFailureFromSupersededConnectionDoesNotDisruptActiveConnection() {
+        val oldServer = MockWebServer()
+        oldServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ok","hub_epoch":5,"seq":1}""")
+                    path == "/v1/bootstrap" -> {
+                        val rawBoot = AgyWireJson.decodeFromString(
+                            BootstrapResponse.serializer(),
+                            readFixture("bootstrap.json"),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody(AgyWireJson.encodeToString(BootstrapResponse.serializer(), rawBoot.copy(hubEpoch = 5L, snapshotSeq = 1L)))
+                    }
+                    path.startsWith("/v1/events") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(": keepalive\n\n")
+                        .setBodyDelay(150, TimeUnit.MILLISECONDS)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        oldServer.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val coordinator = AgySessionCoordinator(
+                scope = scope,
+                prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            )
+            coordinator.connect("http://127.0.0.1:${oldServer.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    coordinator.uiState.value.replica.hubEpoch == 5L
+            }
+
+            coordinator.connect("http://127.0.0.1:${server.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    coordinator.uiState.value.replica.hubEpoch == 9L
+            }
+            oldServer.shutdown()
+            Thread.sleep(250L)
+
+            assertEquals(ConnectionStatus.LIVE, coordinator.uiState.value.connectionStatus)
+            assertEquals("http://127.0.0.1:${server.port}", coordinator.uiState.value.serverUrl)
+            assertEquals(9L, coordinator.uiState.value.replica.hubEpoch)
+            assertNull(coordinator.uiState.value.connectionMessage)
+            coordinator.close()
+        } finally {
+            runCatching { oldServer.shutdown() }
+        }
     }
 }

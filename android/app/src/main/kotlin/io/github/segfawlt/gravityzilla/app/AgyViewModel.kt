@@ -112,6 +112,7 @@ class AgySessionCoordinator(
     private val prefs: ClientPrefsRepository,
     private val sharedPool: ConnectionPool = ConnectionPool(),
     private val backgroundGraceMs: Long = 5_000L,
+    private val reconnectBaseDelayMs: Long = 500L,
     private val clientFactory: (String, ConnectionPool) -> AgyRemoteClient = { url, pool ->
         AgyRemoteClient(baseUrl = url, sharedPool = pool)
     },
@@ -128,6 +129,10 @@ class AgySessionCoordinator(
     private var client: AgyRemoteClient? = null
     @Volatile
     private var connectionGen: Long = 0L
+    @Volatile
+    private var bootstrappedGen: Long = 0L
+    @Volatile
+    private var activeSseToken: Long = 0L
     private var connectJob: Job? = null
     private var sseHandle: Closeable? = null
     private var reconnectJob: Job? = null
@@ -225,13 +230,102 @@ class AgySessionCoordinator(
         _uiState.update { it.copy(btwSummaryNotice = null) }
     }
 
+    fun onNetworkChanged() {
+        val (gen, remote, oldToClose) = synchronized(connectionLock) {
+            val activeClient = client ?: return
+            if (!_uiState.value.isAppForeground) return
+            val curGen = connectionGen
+            if (_uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                bootstrappedGen == curGen &&
+                sseHandle != null
+            ) {
+                return
+            }
+            connectJob?.cancel()
+            connectJob = null
+            Triple(curGen, activeClient, detachSseLocked())
+        }
+        oldToClose?.close()
+        sharedPool.evictAll()
+
+        val needSse = synchronized(connectionLock) {
+            if (connectionGen != gen || client !== remote || !_uiState.value.isAppForeground) {
+                return
+            }
+            if (bootstrappedGen != gen || replicaStore.current().hubEpoch == 0L) {
+                _uiState.update {
+                    it.copy(
+                        connectionStatus = ConnectionStatus.CONNECTING,
+                        connectionMessage = "Connecting over Tailscale...",
+                    )
+                }
+                startConnectAttemptLocked(gen = gen, remote = remote, persistUrl = false, attempt = 0)
+                false
+            } else {
+                true
+            }
+        }
+        if (needSse) {
+            startSseStream(attempt = 0, expectedGen = gen, expectedRemote = remote)
+        }
+    }
+
     fun onForegroundChanged(isForeground: Boolean) {
         _uiState.update { it.copy(isAppForeground = isForeground) }
         if (isForeground) {
             backgroundDisconnectJob?.cancel()
             backgroundDisconnectJob = null
-            if (client != null && sseHandle == null && reconnectJob?.isActive != true) {
-                startSseStream(attempt = 0)
+
+            var needBootstrap = false
+            var needSse = false
+            var oldToClose: Closeable? = null
+            var targetGen = 0L
+            var targetRemote: AgyRemoteClient? = null
+
+            synchronized(connectionLock) {
+                val remote = client
+                val gen = connectionGen
+                if (remote != null && connectJob?.isActive != true) {
+                    targetGen = gen
+                    targetRemote = remote
+                    if (bootstrappedGen != gen || replicaStore.current().hubEpoch == 0L) {
+                        oldToClose = detachSseLocked()
+                        needBootstrap = true
+                    } else if (sseHandle == null) {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        needSse = true
+                    }
+                }
+            }
+
+            if (needBootstrap && targetRemote != null) {
+                val remote = targetRemote!!
+                oldToClose?.close()
+                sharedPool.evictAll()
+                synchronized(connectionLock) {
+                    if (connectionGen == targetGen &&
+                        client === remote &&
+                        _uiState.value.isAppForeground &&
+                        connectJob?.isActive != true &&
+                        (bootstrappedGen != targetGen || replicaStore.current().hubEpoch == 0L)
+                    ) {
+                        _uiState.update {
+                            it.copy(
+                                connectionStatus = ConnectionStatus.CONNECTING,
+                                connectionMessage = "Connecting over Tailscale...",
+                            )
+                        }
+                        startConnectAttemptLocked(
+                            gen = targetGen,
+                            remote = remote,
+                            persistUrl = false,
+                            attempt = 0,
+                        )
+                    }
+                }
+            } else if (needSse && targetRemote != null) {
+                startSseStream(attempt = 0, expectedGen = targetGen, expectedRemote = targetRemote)
             }
             maybeSendForegroundMarkRead()
         } else {
@@ -260,65 +354,95 @@ class AgySessionCoordinator(
                     it.copy(
                         connectionStatus = ConnectionStatus.DISCONNECTED,
                         connectionMessage = err.message,
-                        snackbarMessage = err.message,
                     )
                 }
             }
             return
         }
 
+        var oldToClose: Closeable? = null
         synchronized(connectionLock) {
             if (onlyIfUntouched && connectionGen != 0L) return
             connectJob?.cancel()
+            connectJob = null
             hydrationJob?.cancel()
-            closeSseStream()
+            hydrationJob = null
+            oldToClose = detachSseLocked()
             val gen = ++connectionGen
+            bootstrappedGen = 0L
             lastMarkedReadByEpochSession.clear()
 
             val remote = runCatching { clientFactory(normalized, sharedPool) }.getOrElse { err ->
+                client = null
                 _uiState.update {
                     it.copy(
                         connectionStatus = ConnectionStatus.DISCONNECTED,
                         connectionMessage = err.message,
                     )
                 }
-                return
+                null
             }
-            client = remote
-            _uiState.update {
-                it.copy(
-                    serverUrl = normalized,
-                    connectionStatus = ConnectionStatus.CONNECTING,
-                    connectionMessage = "Connecting over Tailscale...",
+            if (remote != null) {
+                client = remote
+                _uiState.update {
+                    it.copy(
+                        serverUrl = normalized,
+                        connectionStatus = ConnectionStatus.CONNECTING,
+                        connectionMessage = "Connecting over Tailscale...",
+                    )
+                }
+                startConnectAttemptLocked(
+                    gen = gen,
+                    remote = remote,
+                    persistUrl = !onlyIfUntouched,
+                    attempt = 0,
                 )
             }
-            connectJob = scope.launch {
-                if (!onlyIfUntouched) {
-                    prefs.saveServerUrl(normalized)
-                }
-                runCatching { remote.health() }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        if (connectionGen == gen && client === remote) {
-                            handleTransportError(err)
+        }
+        oldToClose?.close()
+    }
+
+    private fun startConnectAttemptLocked(
+        gen: Long,
+        remote: AgyRemoteClient,
+        persistUrl: Boolean,
+        attempt: Int,
+    ) {
+        connectJob?.cancel()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        connectJob = scope.launch {
+            if (persistUrl) {
+                prefs.saveServerUrl(remote.normalizedBaseUrl)
+            }
+            runCatching { remote.health() }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (connectionGen == gen && client === remote) {
+                        val shouldRetry = err !is AgyHttpException.TailscaleIdentityRejected &&
+                            _uiState.value.isAppForeground
+                        handleTransportError(err, retrying = shouldRetry)
+                        if (shouldRetry) {
+                            scheduleConnectRetry(gen = gen, remote = remote, nextAttempt = attempt + 1, error = err)
                         }
-                        return@launch
                     }
-                if (connectionGen == gen && client === remote) {
-                    resyncBootstrapAndHydrate(openSseAfter = true, expectedGen = gen, expectedRemote = remote)
+                    return@launch
                 }
+            if (connectionGen == gen && client === remote) {
+                resyncBootstrapAndHydrate(openSseAfter = true, expectedGen = gen, expectedRemote = remote)
             }
         }
     }
 
     fun disconnect() {
-        synchronized(connectionLock) {
+        val oldToClose = synchronized(connectionLock) {
             connectionGen++
+            bootstrappedGen = 0L
             connectJob?.cancel()
             connectJob = null
             hydrationJob?.cancel()
             hydrationJob = null
-            closeSseStream()
+            val detached = detachSseLocked()
             client = null
             lastMarkedReadByEpochSession.clear()
             _uiState.update {
@@ -327,7 +451,9 @@ class AgySessionCoordinator(
                     connectionMessage = "Disconnected",
                 )
             }
+            detached
         }
+        oldToClose?.close()
     }
 
     suspend fun resyncBootstrapAndHydrate(
@@ -342,7 +468,18 @@ class AgySessionCoordinator(
             val boot = runCatching { remote.bootstrap() }.getOrElse { err ->
                 if (err is CancellationException) throw err
                 if (connectionGen == expectedGen && client === remote) {
-                    handleTransportError(err)
+                    val shouldRetry = openSseAfter &&
+                        err !is AgyHttpException.TailscaleIdentityRejected &&
+                        _uiState.value.isAppForeground
+                    handleTransportError(err, retrying = shouldRetry)
+                    if (shouldRetry) {
+                        scheduleConnectRetry(
+                            gen = expectedGen,
+                            remote = remote,
+                            nextAttempt = 1,
+                            error = err,
+                        )
+                    }
                 }
                 return
             }
@@ -351,6 +488,7 @@ class AgySessionCoordinator(
                 lastMarkedReadByEpochSession.keys.removeAll { it.first != boot.hubEpoch }
             }
             replicaStore.applyBootstrap(boot)
+            bootstrappedGen = expectedGen
             val snap = replicaStore.current()
 
             val currentViewed = _uiState.value.viewedSessionId
@@ -369,7 +507,7 @@ class AgySessionCoordinator(
             prefs.saveViewedSessionId(currentViewed?.value)
 
             if (openSseAfter && _uiState.value.isAppForeground && connectionGen == expectedGen && client === remote) {
-                startSseStream(attempt = 0)
+                startSseStream(attempt = 0, expectedGen = expectedGen, expectedRemote = remote)
             }
             if (currentViewed != null && connectionGen == expectedGen && client === remote) {
                 hydrateSessionInternal(currentViewed)
@@ -984,18 +1122,53 @@ class AgySessionCoordinator(
         }
     }
 
-    private fun startSseStream(attempt: Int) {
-        val remote = client ?: return
+    private fun startSseStream(
+        attempt: Int,
+        expectedGen: Long = connectionGen,
+        expectedRemote: AgyRemoteClient? = client,
+    ) {
+        val remote = expectedRemote ?: return
         if (!_uiState.value.isAppForeground) return
-        sseHandle?.close()
-        sseHandle = null
-        val cursor = replicaStore.current().sseCursor()
 
-        sseHandle = remote.openEventsStream(
+        val (shouldBootstrap, oldToClose, token) = synchronized(connectionLock) {
+            if (connectionGen != expectedGen || client !== remote) return
+            if (bootstrappedGen != expectedGen || replicaStore.current().hubEpoch == 0L) {
+                if (connectJob?.isActive != true) {
+                    startConnectAttemptLocked(
+                        gen = expectedGen,
+                        remote = remote,
+                        persistUrl = false,
+                        attempt = attempt,
+                    )
+                }
+                Triple(true, null, 0L)
+            } else {
+                val detached = detachSseLocked()
+                Triple(false, detached, activeSseToken)
+            }
+        }
+        oldToClose?.close()
+        if (shouldBootstrap) return
+
+        val stillCurrent = synchronized(connectionLock) {
+            connectionGen == expectedGen &&
+                client === remote &&
+                activeSseToken == token &&
+                _uiState.value.isAppForeground
+        }
+        if (!stillCurrent) return
+
+        val cursor = replicaStore.current().sseCursor()
+        val handle = remote.openEventsStream(
             sinceCursor = cursor,
             listener = object : AgySseListener {
                 override fun onOpen() {
-                    reconnectJob?.cancel()
+                    synchronized(connectionLock) {
+                        if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                        if (bootstrappedGen != expectedGen || replicaStore.current().hubEpoch == 0L) return
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                    }
                     _uiState.update {
                         it.copy(
                             connectionStatus = ConnectionStatus.LIVE,
@@ -1005,13 +1178,20 @@ class AgySessionCoordinator(
                 }
 
                 override fun onEnvelope(envelope: HubEnvelope, eventId: String?) {
+                    if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
                     val effect = replicaStore.applyEnvelope(
                         env = envelope,
                         nowMs = System.currentTimeMillis(),
                     )
                     when (effect) {
                         ReplicaEffect.ResyncBootstrap -> {
-                            scope.launch { resyncBootstrapAndHydrate(openSseAfter = false) }
+                            scope.launch {
+                                resyncBootstrapAndHydrate(
+                                    openSseAfter = false,
+                                    expectedGen = expectedGen,
+                                    expectedRemote = remote,
+                                )
+                            }
                         }
                         is ReplicaEffect.SessionRemoved -> {
                             if (_uiState.value.viewedSessionId == effect.sessionId) {
@@ -1028,73 +1208,140 @@ class AgySessionCoordinator(
                 }
 
                 override fun onClosed() {
-                    scheduleReconnect(attempt + 1, null)
+                    if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                    scheduleReconnect(expectedGen, remote, attempt + 1, null)
                 }
 
                 override fun onFailure(error: Throwable, httpStatus: Int?) {
+                    if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
                     if (httpStatus == 403) {
-                        handleTransportError(error)
+                        handleTransportError(error, retrying = false)
                     } else {
-                        scheduleReconnect(attempt + 1, error)
+                        scheduleReconnect(expectedGen, remote, attempt + 1, error)
                     }
                 }
             },
         )
+        val racedHandle = synchronized(connectionLock) {
+            if (connectionGen == expectedGen &&
+                client === remote &&
+                activeSseToken == token &&
+                _uiState.value.isAppForeground
+            ) {
+                sseHandle = handle
+                null
+            } else {
+                handle
+            }
+        }
+        racedHandle?.close()
     }
 
-    private fun scheduleReconnect(nextAttempt: Int, error: Throwable?) {
-        sseHandle?.close()
-        sseHandle = null
-        if (!_uiState.value.isAppForeground || client == null) return
+    private fun computeRetryDelayMs(nextAttempt: Int): Long {
+        val baseDelay = (reconnectBaseDelayMs * (1L shl nextAttempt.coerceAtMost(5))).coerceAtMost(15_000L)
+        val jitter = if (baseDelay > 0L) Random.nextLong(0L, minOf(400L, baseDelay)) else 0L
+        return baseDelay + jitter
+    }
 
-        val baseDelay = (500L * (1L shl nextAttempt.coerceAtMost(5))).coerceAtMost(15_000L)
-        val jitter = Random.nextLong(0L, 400L)
+    private fun scheduleConnectRetry(
+        gen: Long,
+        remote: AgyRemoteClient,
+        nextAttempt: Int,
+        error: Throwable?,
+    ) {
+        val delayMs = computeRetryDelayMs(nextAttempt)
+        synchronized(connectionLock) {
+            if (connectionGen != gen || client !== remote || !_uiState.value.isAppForeground) return
+            reconnectJob?.cancel()
+            reconnectJob = scope.launch {
+                delay(delayMs)
+                synchronized(connectionLock) {
+                    if (connectionGen != gen || client !== remote || !_uiState.value.isAppForeground) return@launch
+                    if (connectJob?.isActive == true) return@launch
+                    startConnectAttemptLocked(
+                        gen = gen,
+                        remote = remote,
+                        persistUrl = false,
+                        attempt = nextAttempt,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnect(
+        expectedGen: Long,
+        remote: AgyRemoteClient,
+        nextAttempt: Int,
+        error: Throwable?,
+    ) {
+        val oldToClose = synchronized(connectionLock) {
+            if (connectionGen != expectedGen || client !== remote || !_uiState.value.isAppForeground) return
+            detachSseLocked()
+        }
+        oldToClose?.close()
+
+        val delayMs = computeRetryDelayMs(nextAttempt)
         _uiState.update {
             it.copy(
                 connectionStatus = ConnectionStatus.RECONNECTING,
                 connectionMessage = error?.message ?: "Reconnecting live stream...",
             )
         }
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            delay(baseDelay + jitter)
-            if (_uiState.value.isAppForeground && client != null) {
-                startSseStream(nextAttempt)
+        synchronized(connectionLock) {
+            if (connectionGen != expectedGen || client !== remote || !_uiState.value.isAppForeground) return
+            reconnectJob?.cancel()
+            reconnectJob = scope.launch {
+                delay(delayMs)
+                if (connectionGen == expectedGen && client === remote && _uiState.value.isAppForeground) {
+                    startSseStream(
+                        attempt = nextAttempt,
+                        expectedGen = expectedGen,
+                        expectedRemote = remote,
+                    )
+                }
             }
         }
     }
 
-    private fun closeSseStream() {
+    private fun detachSseLocked(): Closeable? {
+        activeSseToken++
         reconnectJob?.cancel()
         reconnectJob = null
-        sseHandle?.close()
+        val old = sseHandle
         sseHandle = null
+        return old
     }
 
-    private fun handleTransportError(err: Throwable) {
+    private fun closeSseStream() {
+        val old = synchronized(connectionLock) { detachSseLocked() }
+        old?.close()
+    }
+
+    private fun handleTransportError(err: Throwable, retrying: Boolean) {
         val (status, message) = when (err) {
             is AgyHttpException.TailscaleIdentityRejected ->
                 ConnectionStatus.AUTH_ERROR to
                     "Tailscale identity rejected (403). Confirm Tailscale VPN is logged into your owner tailnet and Funnel is off."
             is AgyHttpException.TailscaleUnavailable ->
-                ConnectionStatus.RECONNECTING to
+                (if (retrying) ConnectionStatus.RECONNECTING else ConnectionStatus.DISCONNECTED) to
                     "Host Tailscale daemon unavailable (503). Verify tailscaled and agy-remote on your PC."
             else ->
-                ConnectionStatus.DISCONNECTED to
+                (if (retrying) ConnectionStatus.RECONNECTING else ConnectionStatus.DISCONNECTED) to
                     (err.message ?: "Cannot reach host; check Tailscale VPN and `agy-remote status`")
         }
         _uiState.update {
             it.copy(
                 connectionStatus = status,
                 connectionMessage = message,
-                snackbarMessage = message,
             )
         }
     }
 
     fun close() {
-        synchronized(connectionLock) {
+        val oldToClose = synchronized(connectionLock) {
             connectionGen++
+            bootstrappedGen = 0L
             coalescerJob.cancel()
             prefsLoadJob.cancel()
             connectJob?.cancel()
@@ -1105,10 +1352,12 @@ class AgySessionCoordinator(
             hydrationJob = null
             draftPersistJob?.cancel()
             draftPersistJob = null
-            closeSseStream()
+            val detached = detachSseLocked()
             client = null
             lastMarkedReadByEpochSession.clear()
+            detached
         }
+        oldToClose?.close()
         sharedPool.evictAll()
     }
 

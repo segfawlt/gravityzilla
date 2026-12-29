@@ -81,14 +81,6 @@ fun MainScaffold(
         OpenCodeScreenProjector.project(state = state, searchQuery = searchQuery)
     }
 
-    LaunchedEffect(state.snackbarMessage) {
-        val msg = state.snackbarMessage
-        if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
-            coordinator.clearSnackbar()
-        }
-    }
-
     if (showSettings) {
         BackHandler(enabled = true) { showSettings = false }
         SettingsView(
@@ -109,6 +101,14 @@ fun MainScaffold(
                 .navigationBarsPadding(),
         )
         return
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            coordinator.clearSnackbar()
+        }
     }
 
     // Registered before SessionDrawerContainer so drawer BackHandler runs with higher precedence.
@@ -203,7 +203,8 @@ fun MainScaffold(
                         SessionTranscriptView(
                             transcript = projection.transcript,
                             errorText = state.connectionMessage?.takeIf {
-                                state.connectionStatus == ConnectionStatus.AUTH_ERROR
+                                state.connectionStatus == ConnectionStatus.AUTH_ERROR ||
+                                    (state.replica.sessions.isEmpty() && state.connectionStatus == ConnectionStatus.RECONNECTING)
                             },
                             unreadDone = viewed?.unreadDone == true,
                             onLoadOlder = { coordinator.loadOlderMessages() },
