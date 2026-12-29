@@ -3,6 +3,7 @@ package io.github.segfawlt.gravityzilla.replica
 import io.github.segfawlt.gravityzilla.wire.AgyWireJson
 import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.BootstrapResponse
+import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.ChatMessage
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
@@ -13,6 +14,8 @@ import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
 import io.github.segfawlt.gravityzilla.wire.SessionId
 import io.github.segfawlt.gravityzilla.wire.SessionPhase
 import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
+import io.github.segfawlt.gravityzilla.wire.ToastRecord
+import io.github.segfawlt.gravityzilla.wire.ToastSeverity
 import io.github.segfawlt.gravityzilla.wire.ToolCallView
 import java.nio.file.Files
 import java.nio.file.Path
@@ -420,5 +423,107 @@ class ReplicaStoreTest {
         assertEquals(listOf("m-1", "m-2", "m-3"), msgs.map { it.id })
         assertEquals("second", msgs[1].text)
         assertFalse(store.current().activeDetail!!.hasOlder)
+    }
+
+    @Test
+    fun resolveToastLocalRemovesActiveToastAndMarksInboxResolved() {
+        val warn = ToastRecord(
+            id = "t-warn",
+            severity = ToastSeverity.WARNING,
+            title = "Reopened fresh ACP session (saved state diverged)",
+            body = "Saved session replayed 1 user turns; expected 2",
+            createdAtMs = 10L,
+            updatedAtMs = 10L,
+            resolved = false,
+        )
+        val other = ToastRecord(
+            id = "t-other",
+            severity = ToastSeverity.INFO,
+            title = "Other notice",
+            body = "Keep active",
+            createdAtMs = 11L,
+            updatedAtMs = 11L,
+            resolved = false,
+        )
+        val coalescer = FrameCoalescer()
+        val store = ReplicaStore(
+            initial = ReplicaSnapshot(
+                hubEpoch = 1L,
+                lastSeq = 1L,
+                activeToasts = listOf(warn, other),
+                toastInbox = listOf(warn, other),
+            ),
+            coalescer = coalescer,
+        )
+
+        store.resolveToastLocal("t-warn")
+        assertEquals(listOf("t-other"), store.current().activeToasts.map { it.id })
+        assertTrue(store.current().toastInbox.first { it.id == "t-warn" }.resolved)
+        assertFalse(store.current().toastInbox.first { it.id == "t-other" }.resolved)
+        assertNotNull(coalescer.drainPatch())
+
+        // Repeating or unknown ID is a safe no-op
+        store.resolveToastLocal("t-warn")
+        store.resolveToastLocal("missing-id")
+        assertEquals(listOf("t-other"), store.current().activeToasts.map { it.id })
+        assertNull(coalescer.drainPatch())
+    }
+
+    @Test
+    fun updateBtwTabsIfUnchangedRejectsStaleHttpResponseAfterSseDelta() {
+        val s1 = sampleSummary("s1", phase = SessionPhase.IDLE)
+        val tabA = BtwTab(id = "tabA", index = 2, modelName = "gemini", messages = emptyList(), working = true)
+        val tabB = BtwTab(id = "tabB", index = 3, modelName = "gemini", messages = emptyList(), working = false)
+        val store = ReplicaStore()
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 1L,
+                snapshotSeq = 5L,
+                summary = s1,
+                messages = emptyList(),
+                btwTabs = listOf(tabA, tabB),
+                activeBtwTab = "tabA",
+            ),
+        )
+        val versionBeforeHttp = store.btwStateVersion()
+
+        // SSE delivers assistant delta + done + tab switch before stale HTTP response returns
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 1L,
+                seq = 6L,
+                payload = HubPayload.BtwDelta(
+                    sessionId = "s1",
+                    tabId = "tabA",
+                    messageId = "b-msg-1",
+                    textDelta = "Hello",
+                    done = true,
+                ),
+            ),
+        )
+        assertFalse(
+            store.updateBtwTabsIfUnchanged(
+                sessionId = s1.id,
+                tabs = listOf(tabA.copy(working = true), tabB),
+                activeTab = "tabA",
+                expectedBtwVersion = versionBeforeHttp,
+            ),
+        )
+        val afterA = store.current().activeDetail!!.btwTabs.first { it.id == "tabA" }
+        assertFalse(afterA.working)
+        assertEquals("Hello", afterA.messages.single().text)
+
+        // Fresh version applies cleanly
+        val currentVersion = store.btwStateVersion()
+        assertTrue(
+            store.updateBtwTabsIfUnchanged(
+                sessionId = s1.id,
+                tabs = listOf(afterA, tabB),
+                activeTab = "tabB",
+                expectedBtwVersion = currentVersion,
+            ),
+        )
+        assertEquals("tabB", store.current().activeDetail!!.activeBtwTab)
     }
 }

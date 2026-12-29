@@ -40,13 +40,9 @@ class MainActivity : ComponentActivity() {
                 processLifecycle.addObserver(observer)
 
                 val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                var lastNetwork: Network? = null
+                var lastNetwork: Network? = runCatching { connectivityManager?.activeNetwork }.getOrNull()
                 val networkCallback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (lastNetwork == null) {
-                            lastNetwork = network
-                            return
-                        }
                         if (network != lastNetwork) {
                             lastNetwork = network
                             viewModel.coordinator.onNetworkChanged()

@@ -79,6 +79,7 @@ data class OpenCodeHeaderSlice(
     val contextLabel: String,
     val bgWorkCount: Int,
     val sideQuestionCount: Int,
+    val sideQuestionWorking: Boolean = false,
     val connectionStatus: ConnectionStatus,
     val providerSlug: String,
     val modelName: String,
@@ -327,6 +328,7 @@ object OpenCodeScreenProjector {
             contextLabel = contextLabel,
             bgWorkCount = bgSlice.runningCount,
             sideQuestionCount = btwTabs.size,
+            sideQuestionWorking = btwTabs.any { it.working },
             connectionStatus = state.connectionStatus,
             providerSlug = viewed?.effectiveProviderSlug().orEmpty(),
             modelName = viewed?.modelName?.ifBlank { viewed.modelId }.orEmpty(),
@@ -341,10 +343,21 @@ object OpenCodeScreenProjector {
             verbosity = state.transcriptVerbosity,
         )
 
+        val coveredToastIds = buildSet {
+            snap.pendingDialogs.forEach { if (it.toastId.isNotBlank()) add(it.toastId) }
+            snap.pendingElicitations.forEach { if (it.toastId.isNotBlank()) add(it.toastId) }
+        }
+        val visibleToasts = snap.activeToasts.filterNot { toast ->
+            toast.resolved ||
+                toast.id in coveredToastIds ||
+                toast.actions.any { it.dialogRequestId != null } ||
+                toast.dedupeKey?.startsWith("dialog:") == true ||
+                toast.dedupeKey?.startsWith("elicit:") == true
+        }
         val dock = OpenCodeRequestDockSlice(
             pendingDialogs = snap.pendingDialogs,
             pendingElicitations = snap.pendingElicitations,
-            activeToasts = snap.activeToasts,
+            activeToasts = visibleToasts,
         )
 
         return OpenCodeScreenProjection(

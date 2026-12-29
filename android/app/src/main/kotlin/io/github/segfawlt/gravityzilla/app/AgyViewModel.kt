@@ -133,7 +133,10 @@ class AgySessionCoordinator(
     private var bootstrappedGen: Long = 0L
     @Volatile
     private var activeSseToken: Long = 0L
+    @Volatile
+    private var sseAttempt: Int = 0
     private var connectJob: Job? = null
+    private var resyncJob: Job? = null
     private var sseHandle: Closeable? = null
     private var reconnectJob: Job? = null
     private var backgroundDisconnectJob: Job? = null
@@ -151,6 +154,7 @@ class AgySessionCoordinator(
     private var hasExplicitVerbosity: Boolean = false
     private val mutatedPromptDraftIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val mutatedBtwDraftIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val btwSubmittingSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<SessionId>()
     private val lastMarkedReadByEpochSession = java.util.concurrent.ConcurrentHashMap<Pair<Long, SessionId>, Long>()
 
     init {
@@ -235,14 +239,10 @@ class AgySessionCoordinator(
             val activeClient = client ?: return
             if (!_uiState.value.isAppForeground) return
             val curGen = connectionGen
-            if (_uiState.value.connectionStatus == ConnectionStatus.LIVE &&
-                bootstrappedGen == curGen &&
-                sseHandle != null
-            ) {
-                return
-            }
             connectJob?.cancel()
             connectJob = null
+            resyncJob?.cancel()
+            resyncJob = null
             Triple(curGen, activeClient, detachSseLocked())
         }
         oldToClose?.close()
@@ -273,9 +273,6 @@ class AgySessionCoordinator(
     fun onForegroundChanged(isForeground: Boolean) {
         _uiState.update { it.copy(isAppForeground = isForeground) }
         if (isForeground) {
-            backgroundDisconnectJob?.cancel()
-            backgroundDisconnectJob = null
-
             var needBootstrap = false
             var needSse = false
             var oldToClose: Closeable? = null
@@ -283,6 +280,8 @@ class AgySessionCoordinator(
             var targetRemote: AgyRemoteClient? = null
 
             synchronized(connectionLock) {
+                backgroundDisconnectJob?.cancel()
+                backgroundDisconnectJob = null
                 val remote = client
                 val gen = connectionGen
                 if (remote != null && connectJob?.isActive != true) {
@@ -329,11 +328,17 @@ class AgySessionCoordinator(
             }
             maybeSendForegroundMarkRead()
         } else {
-            backgroundDisconnectJob?.cancel()
-            backgroundDisconnectJob = scope.launch {
-                delay(backgroundGraceMs)
-                if (!_uiState.value.isAppForeground) {
-                    closeSseStream()
+            synchronized(connectionLock) {
+                val gen = connectionGen
+                backgroundDisconnectJob?.cancel()
+                backgroundDisconnectJob = scope.launch {
+                    delay(backgroundGraceMs)
+                    val shouldClose = synchronized(connectionLock) {
+                        connectionGen == gen && !_uiState.value.isAppForeground
+                    }
+                    if (shouldClose) {
+                        closeSseStream()
+                    }
                 }
             }
         }
@@ -365,11 +370,14 @@ class AgySessionCoordinator(
             if (onlyIfUntouched && connectionGen != 0L) return
             connectJob?.cancel()
             connectJob = null
+            resyncJob?.cancel()
+            resyncJob = null
             hydrationJob?.cancel()
             hydrationJob = null
             oldToClose = detachSseLocked()
             val gen = ++connectionGen
             bootstrappedGen = 0L
+            sseAttempt = 0
             lastMarkedReadByEpochSession.clear()
 
             val remote = runCatching { clientFactory(normalized, sharedPool) }.getOrElse { err ->
@@ -418,13 +426,15 @@ class AgySessionCoordinator(
             runCatching { remote.health() }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (connectionGen == gen && client === remote) {
-                        val shouldRetry = err !is AgyHttpException.TailscaleIdentityRejected &&
+                    val shouldRetry = synchronized(connectionLock) {
+                        if (connectionGen != gen || client !== remote) return@launch
+                        val retry = err !is AgyHttpException.TailscaleIdentityRejected &&
                             _uiState.value.isAppForeground
-                        handleTransportError(err, retrying = shouldRetry)
-                        if (shouldRetry) {
-                            scheduleConnectRetry(gen = gen, remote = remote, nextAttempt = attempt + 1, error = err)
-                        }
+                        handleTransportErrorLocked(err, retrying = retry)
+                        retry
+                    }
+                    if (shouldRetry) {
+                        scheduleConnectRetry(gen = gen, remote = remote, nextAttempt = attempt + 1, error = err)
                     }
                     return@launch
                 }
@@ -438,8 +448,11 @@ class AgySessionCoordinator(
         val oldToClose = synchronized(connectionLock) {
             connectionGen++
             bootstrappedGen = 0L
+            sseAttempt = 0
             connectJob?.cancel()
             connectJob = null
+            resyncJob?.cancel()
+            resyncJob = null
             hydrationJob?.cancel()
             hydrationJob = null
             val detached = detachSseLocked()
@@ -462,55 +475,77 @@ class AgySessionCoordinator(
         expectedRemote: AgyRemoteClient? = client,
     ) {
         val remote = expectedRemote ?: return
+        var sessionToHydrate: SessionId? = null
+        var openSseNow = false
         bootstrapMutex.withLock {
-            if (connectionGen != expectedGen || client !== remote) return
+            synchronized(connectionLock) {
+                if (connectionGen != expectedGen || client !== remote) return
+            }
             val prevEpoch = replicaStore.current().hubEpoch
             val boot = runCatching { remote.bootstrap() }.getOrElse { err ->
                 if (err is CancellationException) throw err
-                if (connectionGen == expectedGen && client === remote) {
-                    val shouldRetry = openSseAfter &&
-                        err !is AgyHttpException.TailscaleIdentityRejected &&
+                var oldToClose: Closeable? = null
+                val shouldRetry = synchronized(connectionLock) {
+                    if (connectionGen != expectedGen || client !== remote) return
+                    val retry = err !is AgyHttpException.TailscaleIdentityRejected &&
                         _uiState.value.isAppForeground
-                    handleTransportError(err, retrying = shouldRetry)
-                    if (shouldRetry) {
-                        scheduleConnectRetry(
-                            gen = expectedGen,
-                            remote = remote,
-                            nextAttempt = 1,
-                            error = err,
-                        )
+                    if (retry && !openSseAfter) {
+                        bootstrappedGen = 0L
+                        oldToClose = detachSseLocked()
                     }
+                    handleTransportErrorLocked(err, retrying = retry)
+                    retry
+                }
+                oldToClose?.close()
+                if (shouldRetry) {
+                    scheduleConnectRetry(
+                        gen = expectedGen,
+                        remote = remote,
+                        nextAttempt = 1,
+                        error = err,
+                    )
                 }
                 return
             }
-            if (connectionGen != expectedGen || client !== remote) return
-            if (prevEpoch != 0L && prevEpoch != boot.hubEpoch) {
-                lastMarkedReadByEpochSession.keys.removeAll { it.first != boot.hubEpoch }
-            }
-            replicaStore.applyBootstrap(boot)
-            bootstrappedGen = expectedGen
-            val snap = replicaStore.current()
+            val currentViewed = synchronized(connectionLock) {
+                if (connectionGen != expectedGen || client !== remote) return
+                if (prevEpoch != 0L && prevEpoch != boot.hubEpoch) {
+                    lastMarkedReadByEpochSession.keys.removeAll { it.first != boot.hubEpoch }
+                }
+                replicaStore.applyBootstrap(boot)
+                bootstrappedGen = expectedGen
+                val snap = replicaStore.current()
+                val viewed = _uiState.value.viewedSessionId
+                    ?.takeIf { id -> snap.sessions[id]?.lifecycle?.isActive == true }
+                    ?: snap.activeSessionsSorted().firstOrNull()?.id
 
-            val currentViewed = _uiState.value.viewedSessionId
-                ?.takeIf { id -> snap.sessions[id]?.lifecycle?.isActive == true }
-                ?: snap.activeSessionsSorted().firstOrNull()?.id
-
-            hasExplicitSessionSelection = true
-            _uiState.update {
-                it.copy(
-                    replica = snap,
-                    viewedSessionId = currentViewed,
-                    connectionStatus = ConnectionStatus.LIVE,
-                    connectionMessage = null,
-                )
+                hasExplicitSessionSelection = true
+                _uiState.update {
+                    it.copy(
+                        replica = snap,
+                        viewedSessionId = viewed,
+                        connectionStatus = ConnectionStatus.LIVE,
+                        connectionMessage = null,
+                    )
+                }
+                openSseNow = openSseAfter && _uiState.value.isAppForeground
+                viewed
             }
             prefs.saveViewedSessionId(currentViewed?.value)
+            sessionToHydrate = currentViewed
+        }
 
-            if (openSseAfter && _uiState.value.isAppForeground && connectionGen == expectedGen && client === remote) {
-                startSseStream(attempt = 0, expectedGen = expectedGen, expectedRemote = remote)
-            }
-            if (currentViewed != null && connectionGen == expectedGen && client === remote) {
-                hydrateSessionInternal(currentViewed)
+        if (openSseNow) {
+            startSseStream(attempt = 0, expectedGen = expectedGen, expectedRemote = remote)
+        }
+        val sid = sessionToHydrate
+        if (sid != null && synchronized(connectionLock) { connectionGen == expectedGen && client === remote }) {
+            synchronized(connectionLock) {
+                if (connectionGen != expectedGen || client !== remote) return
+                hydrationJob?.cancel()
+                hydrationJob = scope.launch {
+                    hydrateSessionInternal(sid, expectedGen = expectedGen, expectedRemote = remote)
+                }
             }
         }
     }
@@ -525,35 +560,55 @@ class AgySessionCoordinator(
                 btwSummaryNotice = null,
             )
         }
-        hydrationJob?.cancel()
-        hydrationJob = scope.launch {
-            prefs.saveViewedSessionId(sessionId.value)
-            hydrateSessionInternal(sessionId)
+        synchronized(connectionLock) {
+            val gen = connectionGen
+            val remote = client
+            hydrationJob?.cancel()
+            hydrationJob = scope.launch {
+                prefs.saveViewedSessionId(sessionId.value)
+                if (remote != null) {
+                    hydrateSessionInternal(sessionId, expectedGen = gen, expectedRemote = remote)
+                }
+            }
         }
     }
 
-    private suspend fun hydrateSessionInternal(sessionId: SessionId) {
-        val remote = client ?: return
+    private suspend fun hydrateSessionInternal(
+        sessionId: SessionId,
+        expectedGen: Long = connectionGen,
+        expectedRemote: AgyRemoteClient? = client,
+    ) {
+        val remote = expectedRemote ?: return
+        val activeAtStart = synchronized(connectionLock) { connectionGen == expectedGen && client === remote }
+        if (!activeAtStart) return
         replicaStore.beginHydration(sessionId)
         _uiState.update { it.copy(loadingDetail = true) }
         val result = runCatching { remote.getSession(sessionId.value, limit = 80) }
+        val stillCurrent = synchronized(connectionLock) { connectionGen == expectedGen && client === remote }
+        if (!stillCurrent) return
         if (_uiState.value.viewedSessionId == sessionId) {
             _uiState.update { it.copy(loadingDetail = false) }
         }
 
         result.onSuccess { fetched ->
-            val applied = replicaStore.finishHydration(
-                envelope = fetched.envelope,
-                headerCursor = fetched.headerSnapshotSeq,
-                nowMs = System.currentTimeMillis(),
-            )
+            val applied = synchronized(connectionLock) {
+                if (connectionGen != expectedGen || client !== remote) return@synchronized false
+                replicaStore.finishHydration(
+                    envelope = fetched.envelope,
+                    headerCursor = fetched.headerSnapshotSeq,
+                    nowMs = System.currentTimeMillis(),
+                )
+            }
             if (applied) {
                 _uiState.update { it.copy(replica = replicaStore.current()) }
                 maybeSendForegroundMarkRead()
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
-            replicaStore.cancelHydrationIf(sessionId)
+            synchronized(connectionLock) {
+                if (connectionGen != expectedGen || client !== remote) return
+                replicaStore.cancelHydrationIf(sessionId)
+            }
             if (_uiState.value.viewedSessionId == sessionId) {
                 _uiState.update { it.copy(snackbarMessage = err.message ?: "Failed to load session") }
             }
@@ -930,7 +985,15 @@ class AgySessionCoordinator(
                         )
                     }
                     if (nextViewed != null && nextViewed != sessionId) {
-                        hydrateSessionInternal(nextViewed)
+                        val gen = connectionGen
+                        synchronized(connectionLock) {
+                            if (connectionGen == gen && client === remote) {
+                                hydrationJob?.cancel()
+                                hydrationJob = scope.launch {
+                                    hydrateSessionInternal(nextViewed, expectedGen = gen, expectedRemote = remote)
+                                }
+                            }
+                        }
                     }
                 }
                 .onFailure { err ->
@@ -1036,6 +1099,16 @@ class AgySessionCoordinator(
     }
 
     fun triggerToastAction(toastId: String, actionId: String, undoToken: String? = null) {
+        if (actionId == "dismiss") {
+            replicaStore.resolveToastLocal(toastId)
+            _uiState.update { it.copy(replica = replicaStore.current()) }
+            val remote = client ?: return
+            scope.launch {
+                runCatching { remote.toastAction(toastId, actionId, undoToken) }
+                    .onFailure { err -> if (err is CancellationException) throw err }
+            }
+            return
+        }
         val remote = client ?: return
         scope.launch {
             runCatching { remote.toastAction(toastId, actionId, undoToken) }
@@ -1046,18 +1119,92 @@ class AgySessionCoordinator(
         }
     }
 
-    fun runBtwAction(action: BtwActionRequest) {
-        val remote = client ?: return
+    fun submitBtwPrompt() {
         val sid = _uiState.value.viewedSessionId ?: return
+        val rawDraft = _uiState.value.currentBtwDraft()
+        val trimmed = rawDraft.trim()
+        val detail = replicaStore.current().activeDetail?.takeIf { it.summary.id == sid }
+        val existingTabId = detail?.activeBtwTab
+            ?.takeIf { id -> detail.btwTabs.any { it.id == id } }
+            ?: detail?.btwTabs?.firstOrNull()?.id
+
+        if (existingTabId != null) {
+            if (trimmed.isNotEmpty()) {
+                runBtwAction(BtwActionRequest.Prompt(tabId = existingTabId, text = trimmed), submittedDraft = rawDraft)
+            }
+            return
+        }
+        if (trimmed.isEmpty()) {
+            runBtwAction(BtwActionRequest.NewTab())
+            return
+        }
+        val (gen, remote) = synchronized(connectionLock) {
+            connectionGen to (client ?: return)
+        }
+        if (!btwSubmittingSessions.add(sid)) return
+        scope.launch {
+            try {
+                val versionBeforeCreate = replicaStore.btwStateVersion()
+                val created = remote.btwAction(sid.value, BtwActionRequest.NewTab())
+                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
+                if (replicaStore.updateBtwTabsIfUnchanged(sid, created.tabs, created.activeTab, versionBeforeCreate)) {
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }
+                val newTabId = created.activeTab ?: created.tabs.lastOrNull()?.id
+                    ?: error("Failed to create /btw tab")
+                val versionBeforePrompt = replicaStore.btwStateVersion()
+                val resp = remote.btwAction(
+                    sid.value,
+                    BtwActionRequest.Prompt(tabId = newTabId, text = trimmed),
+                )
+                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
+                if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, versionBeforePrompt)) {
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                }
+                mutatedBtwDraftIds.add(sid.value)
+                _uiState.update { cur ->
+                    val nextDrafts = if (cur.btwDrafts[sid.value] == rawDraft) {
+                        cur.btwDrafts - sid.value
+                    } else {
+                        cur.btwDrafts
+                    }
+                    cur.copy(btwDrafts = nextDrafts)
+                }
+                scheduleDraftPersist()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
+                }
+            } finally {
+                btwSubmittingSessions.remove(sid)
+            }
+        }
+    }
+
+    fun runBtwAction(action: BtwActionRequest, submittedDraft: String? = null) {
+        val (gen, remote) = synchronized(connectionLock) {
+            connectionGen to (client ?: return)
+        }
+        val sid = _uiState.value.viewedSessionId ?: return
+        val versionBefore = replicaStore.btwStateVersion()
         scope.launch {
             runCatching { remote.btwAction(sid.value, action) }
                 .onSuccess { resp ->
-                    replicaStore.updateBtwTabs(sid, resp.tabs, resp.activeTab)
-                    _uiState.update { it.copy(replica = replicaStore.current()) }
+                    if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
+                    if (replicaStore.updateBtwTabsIfUnchanged(sid, resp.tabs, resp.activeTab, versionBefore)) {
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
+                    }
                     if (action is BtwActionRequest.Prompt) {
                         mutatedBtwDraftIds.add(sid.value)
-                        _uiState.update {
-                            it.copy(btwDrafts = it.btwDrafts - sid.value)
+                        _uiState.update { cur ->
+                            val nextDrafts = if (submittedDraft == null || cur.btwDrafts[sid.value] == submittedDraft) {
+                                cur.btwDrafts - sid.value
+                            } else {
+                                cur.btwDrafts
+                            }
+                            cur.copy(btwDrafts = nextDrafts)
                         }
                         scheduleDraftPersist()
                     }
@@ -1076,7 +1223,10 @@ class AgySessionCoordinator(
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "/btw action failed") }
+                    }
                 }
         }
     }
@@ -1166,14 +1316,15 @@ class AgySessionCoordinator(
                     synchronized(connectionLock) {
                         if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
                         if (bootstrappedGen != expectedGen || replicaStore.current().hubEpoch == 0L) return
+                        sseAttempt = 0
                         reconnectJob?.cancel()
                         reconnectJob = null
-                    }
-                    _uiState.update {
-                        it.copy(
-                            connectionStatus = ConnectionStatus.LIVE,
-                            connectionMessage = null,
-                        )
+                        _uiState.update {
+                            it.copy(
+                                connectionStatus = ConnectionStatus.LIVE,
+                                connectionMessage = null,
+                            )
+                        }
                     }
                 }
 
@@ -1185,12 +1336,16 @@ class AgySessionCoordinator(
                     )
                     when (effect) {
                         ReplicaEffect.ResyncBootstrap -> {
-                            scope.launch {
-                                resyncBootstrapAndHydrate(
-                                    openSseAfter = false,
-                                    expectedGen = expectedGen,
-                                    expectedRemote = remote,
-                                )
+                            synchronized(connectionLock) {
+                                if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                                resyncJob?.cancel()
+                                resyncJob = scope.launch {
+                                    resyncBootstrapAndHydrate(
+                                        openSseAfter = false,
+                                        expectedGen = expectedGen,
+                                        expectedRemote = remote,
+                                    )
+                                }
                             }
                         }
                         is ReplicaEffect.SessionRemoved -> {
@@ -1199,7 +1354,18 @@ class AgySessionCoordinator(
                                 hasExplicitSessionSelection = true
                                 _uiState.update { it.copy(viewedSessionId = next) }
                                 if (next != null) {
-                                    scope.launch { hydrateSessionInternal(next) }
+                                    synchronized(connectionLock) {
+                                        if (connectionGen == expectedGen && client === remote) {
+                                            hydrationJob?.cancel()
+                                            hydrationJob = scope.launch {
+                                                hydrateSessionInternal(
+                                                    next,
+                                                    expectedGen = expectedGen,
+                                                    expectedRemote = remote,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1208,16 +1374,28 @@ class AgySessionCoordinator(
                 }
 
                 override fun onClosed() {
-                    if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
-                    scheduleReconnect(expectedGen, remote, attempt + 1, null)
+                    val nextAttempt = synchronized(connectionLock) {
+                        if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                        ++sseAttempt
+                    }
+                    scheduleReconnect(expectedGen, remote, nextAttempt, null)
                 }
 
                 override fun onFailure(error: Throwable, httpStatus: Int?) {
-                    if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
                     if (httpStatus == 403) {
-                        handleTransportError(error, retrying = false)
+                        val oldToClose = synchronized(connectionLock) {
+                            if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                            val detached = detachSseLocked()
+                            handleTransportErrorLocked(error, retrying = false)
+                            detached
+                        }
+                        oldToClose?.close()
                     } else {
-                        scheduleReconnect(expectedGen, remote, attempt + 1, error)
+                        val nextAttempt = synchronized(connectionLock) {
+                            if (connectionGen != expectedGen || client !== remote || activeSseToken != token) return
+                            ++sseAttempt
+                        }
+                        scheduleReconnect(expectedGen, remote, nextAttempt, error)
                     }
                 }
             },
@@ -1282,14 +1460,14 @@ class AgySessionCoordinator(
         oldToClose?.close()
 
         val delayMs = computeRetryDelayMs(nextAttempt)
-        _uiState.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.RECONNECTING,
-                connectionMessage = error?.message ?: "Reconnecting live stream...",
-            )
-        }
         synchronized(connectionLock) {
             if (connectionGen != expectedGen || client !== remote || !_uiState.value.isAppForeground) return
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.RECONNECTING,
+                    connectionMessage = error?.message ?: "Reconnecting live stream...",
+                )
+            }
             reconnectJob?.cancel()
             reconnectJob = scope.launch {
                 delay(delayMs)
@@ -1318,7 +1496,7 @@ class AgySessionCoordinator(
         old?.close()
     }
 
-    private fun handleTransportError(err: Throwable, retrying: Boolean) {
+    private fun handleTransportErrorLocked(err: Throwable, retrying: Boolean) {
         val (status, message) = when (err) {
             is AgyHttpException.TailscaleIdentityRejected ->
                 ConnectionStatus.AUTH_ERROR to
@@ -1342,10 +1520,13 @@ class AgySessionCoordinator(
         val oldToClose = synchronized(connectionLock) {
             connectionGen++
             bootstrappedGen = 0L
+            sseAttempt = 0
             coalescerJob.cancel()
             prefsLoadJob.cancel()
             connectJob?.cancel()
             connectJob = null
+            resyncJob?.cancel()
+            resyncJob = null
             backgroundDisconnectJob?.cancel()
             backgroundDisconnectJob = null
             hydrationJob?.cancel()

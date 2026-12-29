@@ -140,8 +140,11 @@ class ReplicaStore(
     val snapshot: StateFlow<ReplicaSnapshot> = _snapshot.asStateFlow()
 
     private var hydratingSession: Pair<SessionId, MutableList<HubEnvelope>>? = null
+    private var btwStateVersion: Long = 0L
 
     fun current(): ReplicaSnapshot = _snapshot.value
+
+    fun btwStateVersion(): Long = synchronized(lock) { btwStateVersion }
 
     fun applyBootstrap(boot: BootstrapResponse) {
         synchronized(lock) {
@@ -174,7 +177,7 @@ class ReplicaStore(
                 models = boot.models,
                 pinnedModelIds = boot.pinnedModelIds,
                 quota = boot.quota,
-                activeToasts = boot.activeToasts,
+                activeToasts = boot.activeToasts.filterNot { it.resolved },
                 toastInbox = boot.toastInbox,
                 pendingDialogs = boot.pendingDialogs,
                 pendingElicitations = boot.pendingElicitations,
@@ -182,6 +185,7 @@ class ReplicaStore(
                 savedModelEfforts = boot.savedModelEfforts,
                 runtimeConfig = boot.runtimeConfig,
             )
+            btwStateVersion++
             coalescer?.recordStructureDirty(_snapshot.value)
         }
     }
@@ -253,6 +257,7 @@ class ReplicaStore(
                     sessions = _snapshot.value.sessions + (latestDetail.summary.id to latestDetail.summary),
                 )
             }
+            btwStateVersion++
             coalescer?.recordDirty(_snapshot.value, sessionId = envelope.summary.id, structureDirty = true)
             return true
         }
@@ -391,6 +396,19 @@ class ReplicaStore(
         }
     }
 
+    fun resolveToastLocal(toastId: String) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val nextActive = cur.activeToasts.filterNot { it.id == toastId }
+            val nextInbox = cur.toastInbox.map {
+                if (it.id == toastId && !it.resolved) it.copy(resolved = true) else it
+            }
+            if (nextActive.size == cur.activeToasts.size && nextInbox == cur.toastInbox) return
+            _snapshot.value = cur.copy(activeToasts = nextActive, toastInbox = nextInbox)
+            coalescer?.recordStructureDirty(_snapshot.value)
+        }
+    }
+
     fun updateBtwTabs(sessionId: SessionId, tabs: List<BtwTab>, activeTab: String?) {
         synchronized(lock) {
             val cur = _snapshot.value
@@ -399,7 +417,28 @@ class ReplicaStore(
             _snapshot.value = cur.copy(
                 activeDetail = det.copy(btwTabs = tabs, activeBtwTab = activeTab),
             )
+            btwStateVersion++
             coalescer?.recordDirty(_snapshot.value, sessionId = sessionId, structureDirty = true)
+        }
+    }
+
+    fun updateBtwTabsIfUnchanged(
+        sessionId: SessionId,
+        tabs: List<BtwTab>,
+        activeTab: String?,
+        expectedBtwVersion: Long,
+    ): Boolean {
+        synchronized(lock) {
+            if (btwStateVersion != expectedBtwVersion) return false
+            val cur = _snapshot.value
+            val det = cur.activeDetail ?: return false
+            if (det.summary.id != sessionId) return false
+            _snapshot.value = cur.copy(
+                activeDetail = det.copy(btwTabs = tabs, activeBtwTab = activeTab),
+            )
+            btwStateVersion++
+            coalescer?.recordDirty(_snapshot.value, sessionId = sessionId, structureDirty = true)
+            return true
         }
     }
 
@@ -580,6 +619,7 @@ class ReplicaStore(
                             activeBtwTab = payload.activeTab,
                         ),
                     )
+                    btwStateVersion++
                     coalescer?.recordDirty(_snapshot.value, sessionId = det.summary.id)
                 }
                 ReplicaEffect.None
@@ -638,6 +678,7 @@ class ReplicaStore(
                         )
                         val nextTabs = det.btwTabs.toMutableList().apply { set(tabIdx, updatedTab) }
                         _snapshot.value = cur.copy(activeDetail = det.copy(btwTabs = nextTabs))
+                        btwStateVersion++
                         coalescer?.recordDirty(
                             _snapshot.value,
                             sessionId = det.summary.id,
@@ -680,7 +721,10 @@ class ReplicaStore(
                         _snapshot.value = cur.copy(activeToasts = nextActive, toastInbox = nextInbox)
                     }
                     is ToastEvent.Snapshot -> {
-                        _snapshot.value = cur.copy(activeToasts = ev.active, toastInbox = ev.inbox)
+                        _snapshot.value = cur.copy(
+                            activeToasts = ev.active.filterNot { it.resolved },
+                            toastInbox = ev.inbox,
+                        )
                     }
                 }
                 coalescer?.recordStructureDirty(_snapshot.value)

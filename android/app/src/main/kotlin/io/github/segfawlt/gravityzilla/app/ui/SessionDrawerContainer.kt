@@ -6,8 +6,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -45,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.app.ConnectionStatus
@@ -71,6 +74,79 @@ import io.github.segfawlt.gravityzilla.wire.TriState
 import io.github.segfawlt.gravityzilla.wire.parseFolderInput
 import kotlin.math.roundToInt
 
+enum class DrawerDragTarget {
+    NONE,
+    IGNORE,
+    LEFT,
+    RIGHT,
+}
+
+const val RIGHT_EDGE_EXCLUSION_DP = 28f
+const val DRAWER_COMMIT_FRACTION = 0.28f
+
+fun resolveInitialDrawerDragTarget(
+    startX: Float,
+    dragDeltaX: Float,
+    containerWidthPx: Float,
+    rightEdgeExclusionPx: Float,
+    leftOpen: Boolean,
+    rightOpen: Boolean,
+    leftEnabled: Boolean,
+    rightEnabled: Boolean,
+): DrawerDragTarget {
+    if (leftOpen) return if (leftEnabled) DrawerDragTarget.LEFT else DrawerDragTarget.IGNORE
+    if (rightOpen) return if (rightEnabled) DrawerDragTarget.RIGHT else DrawerDragTarget.IGNORE
+    if (dragDeltaX > 0f) {
+        return if (leftEnabled) DrawerDragTarget.LEFT else DrawerDragTarget.IGNORE
+    }
+    if (dragDeltaX < 0f) {
+        if (!rightEnabled) return DrawerDragTarget.IGNORE
+        return if (startX >= containerWidthPx - rightEdgeExclusionPx) {
+            DrawerDragTarget.IGNORE
+        } else {
+            DrawerDragTarget.RIGHT
+        }
+    }
+    return DrawerDragTarget.NONE
+}
+
+fun stepDrawerDrag(
+    target: DrawerDragTarget,
+    currentOffsetPx: Float,
+    dragAmountX: Float,
+    leftWidthPx: Float,
+    rightWidthPx: Float,
+): Float = when (target) {
+    DrawerDragTarget.LEFT -> (currentOffsetPx + dragAmountX).coerceIn(-leftWidthPx, 0f)
+    DrawerDragTarget.RIGHT -> (currentOffsetPx - dragAmountX).coerceIn(0f, rightWidthPx)
+    DrawerDragTarget.NONE,
+    DrawerDragTarget.IGNORE,
+    -> currentOffsetPx
+}
+
+fun settleDrawerDrag(
+    target: DrawerDragTarget,
+    offsetPx: Float,
+    leftWidthPx: Float,
+    rightWidthPx: Float,
+    wasOpen: Boolean = false,
+    commitFraction: Float = DRAWER_COMMIT_FRACTION,
+): Boolean = when (target) {
+    DrawerDragTarget.LEFT -> if (wasOpen) {
+        offsetPx > -leftWidthPx * commitFraction
+    } else {
+        offsetPx >= -leftWidthPx * (1f - commitFraction)
+    }
+    DrawerDragTarget.RIGHT -> if (wasOpen) {
+        offsetPx > rightWidthPx * (1f - commitFraction)
+    } else {
+        offsetPx >= rightWidthPx * commitFraction
+    }
+    DrawerDragTarget.NONE,
+    DrawerDragTarget.IGNORE,
+    -> false
+}
+
 @Composable
 fun SessionDrawerContainer(
     drawerOpen: Boolean,
@@ -92,6 +168,10 @@ fun SessionDrawerContainer(
     onPatchTriage: (SessionId, Boolean?, TriState<String>, Set<SessionId>?) -> Unit,
     onRefreshFolders: (String) -> Unit,
     onLaunchSession: (cwd: String, title: String?) -> Unit,
+    rightDrawerOpen: Boolean = false,
+    onRightDrawerOpenChange: (Boolean) -> Unit = {},
+    rightDrawerEnabled: Boolean = false,
+    rightDrawerContent: @Composable () -> Unit = {},
     content: @Composable (usesSidebar: Boolean) -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
@@ -103,10 +183,22 @@ fun SessionDrawerContainer(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val usesSidebar = maxWidth >= 840.dp
         val drawerWidth = 308.dp
+        val rightDrawerWidth = minOf(360.dp, (maxWidth - 36.dp).coerceAtLeast(260.dp))
         val density = LocalDensity.current
+        val containerWidthPx = with(density) { maxWidth.toPx() }
         val drawerWidthPx = with(density) { drawerWidth.toPx() }
-        var dragOffsetPx by remember(drawerOpen) { mutableFloatStateOf(if (drawerOpen) 0f else -drawerWidthPx) }
+        val rightDrawerWidthPx = with(density) { rightDrawerWidth.toPx() }
+        val rightEdgeExclusionPx = with(density) { RIGHT_EDGE_EXCLUSION_DP.dp.toPx() }
+        var dragOffsetPx by remember(drawerOpen, drawerWidthPx) {
+            mutableFloatStateOf(if (drawerOpen) 0f else -drawerWidthPx)
+        }
+        var rightRevealPx by remember(rightDrawerOpen, rightDrawerWidthPx, rightDrawerEnabled) {
+            mutableFloatStateOf(if (rightDrawerOpen && rightDrawerEnabled) rightDrawerWidthPx else 0f)
+        }
 
+        BackHandler(enabled = rightDrawerOpen) {
+            onRightDrawerOpenChange(false)
+        }
         BackHandler(enabled = !usesSidebar && drawerOpen) {
             onDrawerOpenChange(false)
         }
@@ -140,24 +232,162 @@ fun SessionDrawerContainer(
                         .fillMaxHeight()
                         .background(colors.border),
                 )
-                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                val mainPaneWidthPx = (containerWidthPx - drawerWidthPx).coerceAtLeast(0f)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .pointerInput(rightDrawerOpen, rightDrawerEnabled, rightDrawerWidthPx, mainPaneWidthPx) {
+                            var dragStartX = 0f
+                            var dragTarget = DrawerDragTarget.NONE
+                            detectHorizontalDragGestures(
+                                onDragStart = { start ->
+                                    dragStartX = start.x
+                                    dragTarget = DrawerDragTarget.NONE
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    if (dragTarget == DrawerDragTarget.NONE) {
+                                        dragTarget = resolveInitialDrawerDragTarget(
+                                            startX = dragStartX,
+                                            dragDeltaX = dragAmount,
+                                            containerWidthPx = mainPaneWidthPx,
+                                            rightEdgeExclusionPx = rightEdgeExclusionPx,
+                                            leftOpen = false,
+                                            rightOpen = rightDrawerOpen,
+                                            leftEnabled = false,
+                                            rightEnabled = rightDrawerEnabled,
+                                        )
+                                    }
+                                    if (dragTarget == DrawerDragTarget.RIGHT) {
+                                        change.consume()
+                                        rightRevealPx = stepDrawerDrag(
+                                            target = dragTarget,
+                                            currentOffsetPx = rightRevealPx,
+                                            dragAmountX = dragAmount,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                        )
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (dragTarget == DrawerDragTarget.RIGHT) {
+                                        val open = settleDrawerDrag(
+                                            target = dragTarget,
+                                            offsetPx = rightRevealPx,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                            wasOpen = rightDrawerOpen,
+                                        )
+                                        onRightDrawerOpenChange(open)
+                                        rightRevealPx = if (open) rightDrawerWidthPx else 0f
+                                    }
+                                    dragTarget = DrawerDragTarget.NONE
+                                },
+                                onDragCancel = {
+                                    rightRevealPx = if (rightDrawerOpen) rightDrawerWidthPx else 0f
+                                    dragTarget = DrawerDragTarget.NONE
+                                },
+                            )
+                        },
+                ) {
                     content(true)
+
+                    if (rightDrawerOpen || rightRevealPx > 1f) {
+                        RightDrawerOverlay(
+                            rightDrawerWidth = rightDrawerWidth,
+                            rightDrawerWidthPx = rightDrawerWidthPx,
+                            rightRevealPx = rightRevealPx,
+                            onDismiss = { onRightDrawerOpenChange(false) },
+                            content = rightDrawerContent,
+                        )
+                    }
                 }
             }
         } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(drawerOpen) {
+                    .pointerInput(drawerOpen, rightDrawerOpen, rightDrawerEnabled, drawerWidthPx, rightDrawerWidthPx, containerWidthPx) {
+                        var dragStartX = 0f
+                        var dragTarget = DrawerDragTarget.NONE
                         detectHorizontalDragGestures(
-                            onHorizontalDrag = { _, dragAmount ->
-                                val next = (dragOffsetPx + dragAmount).coerceIn(-drawerWidthPx, 0f)
-                                dragOffsetPx = next
+                            onDragStart = { start ->
+                                dragStartX = start.x
+                                dragTarget = DrawerDragTarget.NONE
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                if (dragTarget == DrawerDragTarget.NONE) {
+                                    dragTarget = resolveInitialDrawerDragTarget(
+                                        startX = dragStartX,
+                                        dragDeltaX = dragAmount,
+                                        containerWidthPx = containerWidthPx,
+                                        rightEdgeExclusionPx = rightEdgeExclusionPx,
+                                        leftOpen = drawerOpen,
+                                        rightOpen = rightDrawerOpen,
+                                        leftEnabled = true,
+                                        rightEnabled = rightDrawerEnabled,
+                                    )
+                                }
+                                when (dragTarget) {
+                                    DrawerDragTarget.LEFT -> {
+                                        change.consume()
+                                        dragOffsetPx = stepDrawerDrag(
+                                            target = dragTarget,
+                                            currentOffsetPx = dragOffsetPx,
+                                            dragAmountX = dragAmount,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                        )
+                                    }
+                                    DrawerDragTarget.RIGHT -> {
+                                        change.consume()
+                                        rightRevealPx = stepDrawerDrag(
+                                            target = dragTarget,
+                                            currentOffsetPx = rightRevealPx,
+                                            dragAmountX = dragAmount,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                        )
+                                    }
+                                    DrawerDragTarget.NONE,
+                                    DrawerDragTarget.IGNORE,
+                                    -> Unit
+                                }
                             },
                             onDragEnd = {
-                                val open = dragOffsetPx > -drawerWidthPx * 0.45f
-                                onDrawerOpenChange(open)
-                                dragOffsetPx = if (open) 0f else -drawerWidthPx
+                                when (dragTarget) {
+                                    DrawerDragTarget.LEFT -> {
+                                        val open = settleDrawerDrag(
+                                            target = dragTarget,
+                                            offsetPx = dragOffsetPx,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                            wasOpen = drawerOpen,
+                                        )
+                                        onDrawerOpenChange(open)
+                                        dragOffsetPx = if (open) 0f else -drawerWidthPx
+                                    }
+                                    DrawerDragTarget.RIGHT -> {
+                                        val open = settleDrawerDrag(
+                                            target = dragTarget,
+                                            offsetPx = rightRevealPx,
+                                            leftWidthPx = drawerWidthPx,
+                                            rightWidthPx = rightDrawerWidthPx,
+                                            wasOpen = rightDrawerOpen,
+                                        )
+                                        onRightDrawerOpenChange(open)
+                                        rightRevealPx = if (open) rightDrawerWidthPx else 0f
+                                    }
+                                    DrawerDragTarget.NONE,
+                                    DrawerDragTarget.IGNORE,
+                                    -> Unit
+                                }
+                                dragTarget = DrawerDragTarget.NONE
+                            },
+                            onDragCancel = {
+                                dragOffsetPx = if (drawerOpen) 0f else -drawerWidthPx
+                                rightRevealPx = if (rightDrawerOpen) rightDrawerWidthPx else 0f
+                                dragTarget = DrawerDragTarget.NONE
                             },
                         )
                     },
@@ -205,6 +435,16 @@ fun SessionDrawerContainer(
                             .width(drawerWidth)
                             .fillMaxHeight()
                             .background(colors.codeBand),
+                    )
+                }
+
+                if (rightDrawerOpen || rightRevealPx > 1f) {
+                    RightDrawerOverlay(
+                        rightDrawerWidth = rightDrawerWidth,
+                        rightDrawerWidthPx = rightDrawerWidthPx,
+                        rightRevealPx = rightRevealPx,
+                        onDismiss = { onRightDrawerOpenChange(false) },
+                        content = rightDrawerContent,
                     )
                 }
             }
@@ -269,6 +509,46 @@ fun SessionDrawerContainer(
                 showNewSessionSheet = false
             },
         )
+    }
+}
+
+@Composable
+private fun BoxScope.RightDrawerOverlay(
+    rightDrawerWidth: Dp,
+    rightDrawerWidthPx: Float,
+    rightRevealPx: Float,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val scrimAlpha = (rightRevealPx / rightDrawerWidthPx).coerceIn(0f, 1f) * 0.45f
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.canvas.copy(alpha = scrimAlpha))
+            .clickable { onDismiss() },
+    )
+    Row(
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .offset { IntOffset((rightDrawerWidthPx - rightRevealPx).roundToInt(), 0) }
+            .width(rightDrawerWidth)
+            .fillMaxHeight()
+            .background(colors.codeBand)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
+    ) {
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(colors.border),
+        )
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            content()
+        }
     }
 }
 

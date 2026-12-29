@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -43,6 +44,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.app.AgySessionCoordinator
@@ -57,6 +63,7 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.motion.rememberReduceMotion
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.ui.readableColumn
 import io.github.segfawlt.gravityzilla.wire.PermissionMode
 import kotlinx.coroutines.launch
@@ -71,14 +78,23 @@ fun MainScaffold(
     val colors = OpenCodeTheme.colors
     var searchQuery by remember { mutableStateOf("") }
     var drawerOpen by remember { mutableStateOf(false) }
+    var btwDrawerOpen by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var btwExpanded by remember { mutableStateOf(false) }
     var bgExpanded by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
 
     val projection = remember(state, searchQuery) {
         OpenCodeScreenProjector.project(state = state, searchQuery = searchQuery)
+    }
+
+    LaunchedEffect(state.viewedSessionId) {
+        btwDrawerOpen = false
+    }
+
+    LaunchedEffect(drawerOpen, btwDrawerOpen) {
+        focusManager.clearFocus()
     }
 
     if (showSettings) {
@@ -113,7 +129,6 @@ fun MainScaffold(
 
     // Registered before SessionDrawerContainer so drawer BackHandler runs with higher precedence.
     BackHandler(enabled = bgExpanded) { bgExpanded = false }
-    BackHandler(enabled = btwExpanded) { btwExpanded = false }
 
     val viewed = state.viewedSessionId?.let { state.replica.sessions[it] } ?: state.replica.activeDetail?.summary
 
@@ -128,7 +143,10 @@ fun MainScaffold(
         ) {
             SessionDrawerContainer(
                 drawerOpen = drawerOpen,
-                onDrawerOpenChange = { drawerOpen = it },
+                onDrawerOpenChange = { open ->
+                    drawerOpen = open
+                    if (open) btwDrawerOpen = false
+                },
                 drawerSlice = projection.drawer,
                 viewedSessionId = state.viewedSessionId,
                 serverUrl = state.serverUrl,
@@ -155,6 +173,23 @@ fun MainScaffold(
                 onLaunchSession = { cwd, title ->
                     coordinator.launchOrCreateSession(rawFolderInput = cwd, title = title)
                 },
+                rightDrawerOpen = btwDrawerOpen,
+                onRightDrawerOpenChange = { open ->
+                    btwDrawerOpen = open
+                    if (open) drawerOpen = false
+                },
+                rightDrawerEnabled = viewed != null,
+                rightDrawerContent = {
+                    SideQuestionDrawerContent(
+                        slice = projection.sideQuestions,
+                        draft = state.currentBtwDraft(),
+                        onDraftChange = { coordinator.updateBtwDraft(it) },
+                        onSubmitPrompt = { coordinator.submitBtwPrompt() },
+                        onAction = { coordinator.runBtwAction(it) },
+                        onDismissSummaryNotice = { coordinator.clearBtwSummaryNotice() },
+                        onClose = { btwDrawerOpen = false },
+                    )
+                },
             ) { usesSidebar ->
                 Column(
                     modifier = Modifier
@@ -166,7 +201,17 @@ fun MainScaffold(
                         header = projection.header,
                         usesSidebar = usesSidebar,
                         needsDecisionBadgeCount = projection.drawer.needsDecisionBadgeCount,
-                        onOpenDrawer = { drawerOpen = true },
+                        hasActiveSession = viewed != null,
+                        btwOpen = btwDrawerOpen,
+                        onToggleBtw = {
+                            val next = !btwDrawerOpen
+                            btwDrawerOpen = next
+                            if (next) drawerOpen = false
+                        },
+                        onOpenDrawer = {
+                            btwDrawerOpen = false
+                            drawerOpen = true
+                        },
                         onOpenSettings = { showSettings = true },
                     )
 
@@ -225,16 +270,6 @@ fun MainScaffold(
                             onToggleExpanded = { bgExpanded = !bgExpanded },
                             modifier = Modifier.readableColumn(),
                         )
-                        SideQuestionPanel(
-                            slice = projection.sideQuestions,
-                            expanded = btwExpanded,
-                            draft = state.currentBtwDraft(),
-                            onToggleExpanded = { btwExpanded = !btwExpanded },
-                            onDraftChange = { coordinator.updateBtwDraft(it) },
-                            onAction = { coordinator.runBtwAction(it) },
-                            onDismissSummaryNotice = { coordinator.clearBtwSummaryNotice() },
-                            modifier = Modifier.readableColumn(),
-                        )
                         RequestDockView(
                             slice = projection.requestDock,
                             onReplyDialog = { reqId, choice -> coordinator.replyDialog(reqId, choice) },
@@ -267,7 +302,10 @@ fun MainScaffold(
                             onCancelTurn = { coordinator.cancelActiveTurn() },
                             onRetryOutbox = { coordinator.retryFailedPrompt() },
                             onDismissOutbox = { coordinator.dismissFailedPrompt() },
-                            onOpenBtw = { btwExpanded = true },
+                            onOpenBtw = {
+                                drawerOpen = false
+                                btwDrawerOpen = true
+                            },
                             onSelectModel = { id, eff, mode ->
                                 coordinator.patchSessionModel(modelId = id, desiredEffort = eff, mode = mode)
                             },
@@ -286,6 +324,9 @@ private fun SessionHeaderBar(
     header: OpenCodeHeaderSlice,
     usesSidebar: Boolean,
     needsDecisionBadgeCount: Int,
+    hasActiveSession: Boolean,
+    btwOpen: Boolean,
+    onToggleBtw: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -307,7 +348,7 @@ private fun SessionHeaderBar(
             ) {
                 OpenCodeIcon(
                     symbol = SFSymbol.SidebarLeft,
-                    contentDescription = null,
+                    contentDescription = "Open sessions drawer",
                     size = OpenCodeIconSize.Medium.dp,
                     tint = colors.text,
                 )
@@ -377,6 +418,15 @@ private fun SessionHeaderBar(
             }
         }
 
+        if (hasActiveSession) {
+            BtwToggleButton(
+                count = header.sideQuestionCount,
+                working = header.sideQuestionWorking,
+                open = btwOpen,
+                onClick = onToggleBtw,
+            )
+        }
+
         Box(
             modifier = Modifier
                 .size(34.dp)
@@ -386,9 +436,85 @@ private fun SessionHeaderBar(
         ) {
             OpenCodeIcon(
                 symbol = SFSymbol.Gearshape,
-                contentDescription = null,
+                contentDescription = "Settings",
                 size = OpenCodeIconSize.Small.dp,
                 tint = colors.secondaryText,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BtwToggleButton(
+    count: Int,
+    working: Boolean,
+    open: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val tint = if (open || working || count > 0) colors.accent else colors.secondaryText
+    val label = buildString {
+        append("Side questions (/btw)")
+        if (count > 0) append(", $count tabs")
+        if (working) append(", running")
+    }
+    if (count > 0 || open) {
+        val pillShape = RoundedCornerShape(OpenCodeRadius.control)
+        Row(
+            modifier = Modifier
+                .openCodeTapTarget()
+                .clip(pillShape)
+                .background(if (open) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
+                .openCodeHairline(pillShape)
+                .semantics {
+                    contentDescription = label
+                    role = Role.Button
+                }
+                .clickable { onClick() }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (working) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = colors.accent,
+                )
+            } else {
+                OpenCodeIcon(
+                    symbol = SFSymbol.BubbleLeft,
+                    contentDescription = null,
+                    size = OpenCodeIconSize.Small.dp,
+                    tint = tint,
+                )
+            }
+            if (count > 0) {
+                Text(
+                    text = count.toString(),
+                    style = OpenCodeTextStyles.caption2,
+                    color = if (open || working) colors.accent else colors.text,
+                    maxLines = 1,
+                )
+            }
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .openCodeTapTarget()
+                .clip(CircleShape)
+                .semantics {
+                    contentDescription = label
+                    role = Role.Button
+                }
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            OpenCodeIcon(
+                symbol = SFSymbol.BubbleLeft,
+                contentDescription = null,
+                size = OpenCodeIconSize.Small.dp,
+                tint = tint,
             )
         }
     }

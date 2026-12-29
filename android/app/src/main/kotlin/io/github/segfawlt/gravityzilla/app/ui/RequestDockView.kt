@@ -4,12 +4,15 @@ package io.github.segfawlt.gravityzilla.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,6 +21,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIconSize
@@ -30,6 +36,7 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.wire.DialogRequest
 import io.github.segfawlt.gravityzilla.wire.ElicitField
 import io.github.segfawlt.gravityzilla.wire.ElicitFieldKind
@@ -304,11 +311,33 @@ private fun ToastDockCard(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = toast.title,
-            style = OpenCodeTextStyles.caption1,
-            color = accentColor,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = toast.title,
+                style = OpenCodeTextStyles.caption1,
+                color = accentColor,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .openCodeTapTarget()
+                    .clip(CircleShape)
+                    .semantics { role = Role.Button }
+                    .clickable { onAction(toast.id, "dismiss", null) },
+                contentAlignment = Alignment.Center,
+            ) {
+                OpenCodeIcon(
+                    symbol = SFSymbol.Xmark,
+                    contentDescription = "Dismiss notification",
+                    size = OpenCodeIconSize.Small.dp,
+                    tint = colors.secondaryText,
+                )
+            }
+        }
         if (toast.body.isNotBlank()) {
             Text(
                 text = toast.body,

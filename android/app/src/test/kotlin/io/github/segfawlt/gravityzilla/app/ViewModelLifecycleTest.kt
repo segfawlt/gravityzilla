@@ -1,8 +1,12 @@
 package io.github.segfawlt.gravityzilla.app
 
 import io.github.segfawlt.gravityzilla.replica.ReplicaEffect
+import io.github.segfawlt.gravityzilla.wire.ActionReplyRequest
 import io.github.segfawlt.gravityzilla.wire.AgyWireJson
 import io.github.segfawlt.gravityzilla.wire.BootstrapResponse
+import io.github.segfawlt.gravityzilla.wire.BtwActionRequest
+import io.github.segfawlt.gravityzilla.wire.BtwActionResponse
+import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
 import io.github.segfawlt.gravityzilla.wire.MarkReadRequest
@@ -10,6 +14,8 @@ import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
 import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
 import io.github.segfawlt.gravityzilla.wire.SessionId
 import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
+import io.github.segfawlt.gravityzilla.wire.ToastRecord
+import io.github.segfawlt.gravityzilla.wire.ToastSeverity
 import io.github.segfawlt.gravityzilla.wire.TriState
 import java.io.File
 import java.net.InetAddress
@@ -40,6 +46,8 @@ class ViewModelLifecycleTest {
     private val bootstrapCalls = CopyOnWriteArrayList<String>()
     private val eventsCalls = CopyOnWriteArrayList<String>()
     private val requestOrder = CopyOnWriteArrayList<String>()
+    private val toastActionCalls = CopyOnWriteArrayList<Pair<String, ActionReplyRequest>>()
+    private val btwActionCalls = CopyOnWriteArrayList<BtwActionRequest>()
 
     @Volatile
     private var failNextPrompt: Boolean = false
@@ -56,6 +64,18 @@ class ViewModelLifecycleTest {
     @Volatile
     private var activeSnapshotSeq: Long = 22L
 
+    @Volatile
+    private var bootstrapActiveToasts: List<ToastRecord>? = null
+
+    @Volatile
+    private var detailBtwTabsOverride: List<BtwTab>? = null
+
+    @Volatile
+    private var toastActionStatusCode: Int = 200
+
+    @Volatile
+    private var btwDelayMs: Long = 0L
+
     @Before
     fun setUp() {
         readCalls.clear()
@@ -63,11 +83,17 @@ class ViewModelLifecycleTest {
         bootstrapCalls.clear()
         eventsCalls.clear()
         requestOrder.clear()
+        toastActionCalls.clear()
+        btwActionCalls.clear()
         failNextPrompt = false
         healthStatusCode = 200
         healthDelayMs = 0L
         activeEpoch = 9L
         activeSnapshotSeq = 22L
+        bootstrapActiveToasts = null
+        detailBtwTabsOverride = null
+        toastActionStatusCode = 200
+        btwDelayMs = 0L
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
@@ -110,10 +136,50 @@ class ViewModelLifecycleTest {
                             hubEpoch = activeEpoch,
                             snapshotSeq = activeSnapshotSeq,
                             sessions = adjustedSessions,
+                            activeToasts = bootstrapActiveToasts ?: rawBoot.activeToasts,
                         )
                         MockResponse()
                             .setResponseCode(200)
                             .setBody(AgyWireJson.encodeToString(BootstrapResponse.serializer(), boot))
+                    }
+
+                    path.startsWith("/v1/toasts/") && path.endsWith("/action") -> {
+                        val toastId = path.removePrefix("/v1/toasts/").removeSuffix("/action")
+                        val parsed = AgyWireJson.decodeFromString(
+                            ActionReplyRequest.serializer(),
+                            request.body.readUtf8(),
+                        )
+                        toastActionCalls.add(toastId to parsed)
+                        MockResponse()
+                            .setResponseCode(toastActionStatusCode)
+                            .setBody(if (toastActionStatusCode == 200) """{"outcome":"applied"}""" else """{"outcome":"conflict"}""")
+                    }
+
+                    path == "/v1/sessions/sess-1/btw" -> {
+                        val parsed = AgyWireJson.decodeFromString(
+                            BtwActionRequest.serializer(),
+                            request.body.readUtf8(),
+                        )
+                        btwActionCalls.add(parsed)
+                        val tab = BtwTab(
+                            id = "btw-new-1",
+                            index = 0,
+                            modelName = "gemini",
+                            messages = emptyList(),
+                            working = parsed is BtwActionRequest.Prompt,
+                        )
+                        val resp = BtwActionResponse(
+                            tabs = listOf(tab),
+                            activeTab = tab.id,
+                        )
+                        val mock = MockResponse()
+                            .setResponseCode(200)
+                            .setBody(AgyWireJson.encodeToString(BtwActionResponse.serializer(), resp))
+                        if (btwDelayMs > 0L) {
+                            mock.setBodyDelay(btwDelayMs, TimeUnit.MILLISECONDS)
+                        } else {
+                            mock
+                        }
                     }
 
                     path.startsWith("/v1/sessions/sess-1/read") -> {
@@ -164,6 +230,7 @@ class ViewModelLifecycleTest {
                             hubEpoch = activeEpoch,
                             snapshotSeq = activeSnapshotSeq,
                             summary = adjSummary,
+                            btwTabs = detailBtwTabsOverride ?: rawDet.btwTabs,
                         )
                         MockResponse()
                             .setResponseCode(200)
@@ -658,5 +725,116 @@ class ViewModelLifecycleTest {
         } finally {
             runCatching { oldServer.shutdown() }
         }
+    }
+
+    @Test
+    fun dismissToastRemovesCardImmediatelyAndSuppressesConflictSnackbar() {
+        bootstrapActiveToasts = listOf(
+            ToastRecord(
+                id = "t-diverged",
+                severity = ToastSeverity.WARNING,
+                title = "Reopened fresh ACP session (saved state diverged)",
+                body = "Saved replayed 1 user turns; expected 2",
+                createdAtMs = 1L,
+                updatedAtMs = 1L,
+            ),
+        )
+        toastActionStatusCode = 409
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeToasts.any { it.id == "t-diverged" }
+        }
+
+        coordinator.triggerToastAction("t-diverged", "dismiss", null)
+        assertTrue(coordinator.uiState.value.replica.activeToasts.none { it.id == "t-diverged" })
+        waitUntil { toastActionCalls.isNotEmpty() }
+        assertEquals("t-diverged", toastActionCalls.single().first)
+        assertEquals("dismiss", toastActionCalls.single().second.actionId)
+        assertNull(coordinator.uiState.value.snackbarMessage)
+        coordinator.close()
+    }
+
+    @Test
+    fun submitBtwPromptWithoutExistingTabAutoCreatesTabAndSendsPrompt() {
+        detailBtwTabsOverride = emptyList()
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1")
+        }
+
+        coordinator.updateBtwDraft("Explain reconnect")
+        coordinator.submitBtwPrompt()
+
+        waitUntil { btwActionCalls.size == 2 }
+        assertTrue(btwActionCalls[0] is BtwActionRequest.NewTab)
+        val prompt = btwActionCalls[1] as BtwActionRequest.Prompt
+        assertEquals("btw-new-1", prompt.tabId)
+        assertEquals("Explain reconnect", prompt.text)
+        waitUntil {
+            coordinator.uiState.value.replica.activeDetail?.btwTabs?.any { it.id == "btw-new-1" } == true &&
+                coordinator.uiState.value.currentBtwDraft() == ""
+        }
+        coordinator.close()
+    }
+
+    @Test
+    fun onNetworkChangedDuringLiveRecyclesSseWithCursor() {
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                eventsCalls.isNotEmpty()
+        }
+        val beforeCount = eventsCalls.size
+
+        coordinator.onNetworkChanged()
+        waitUntil(timeoutMs = 2_000L) { eventsCalls.size > beforeCount }
+        assertTrue(
+            "Recycled /v1/events must include since cursor: $eventsCalls",
+            eventsCalls.last().contains("since=9%3A22") || eventsCalls.last().contains("since=9:22"),
+        )
+        assertEquals(ConnectionStatus.LIVE, coordinator.uiState.value.connectionStatus)
+        coordinator.close()
+    }
+
+    @Test
+    fun submitBtwPromptPreventsDoubleTapAndPreservesNewDraftText() {
+        detailBtwTabsOverride = emptyList()
+        btwDelayMs = 150L
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1")
+        }
+
+        coordinator.updateBtwDraft("First question")
+        coordinator.submitBtwPrompt()
+        coordinator.submitBtwPrompt()
+        coordinator.updateBtwDraft("Second draft typed mid-flight")
+
+        waitUntil { btwActionCalls.size >= 2 }
+        Thread.sleep(200L)
+        assertEquals(2, btwActionCalls.size)
+        assertTrue(btwActionCalls[0] is BtwActionRequest.NewTab)
+        assertEquals("First question", (btwActionCalls[1] as BtwActionRequest.Prompt).text)
+        assertEquals("Second draft typed mid-flight", coordinator.uiState.value.currentBtwDraft())
+        coordinator.close()
     }
 }

@@ -194,4 +194,107 @@ class OpenCodeProjectionTest {
         val projectionFields = proj::class.java.declaredFields.map { it.name.lowercase() }
         assertFalse("Projection must not expose a Margin UI slice", projectionFields.any { it.contains("margin") })
     }
+
+    @Test
+    fun requestDockDeduplicatesDialogAndElicitationToastsAndHeaderTracksBtwWorking() {
+        val s = SessionSummaryLite(id = SessionId("s1"), rev = 1L, title = "Main")
+        val dlg = DialogRequest(
+            requestId = "d1",
+            sessionId = "s1",
+            toastId = "t-dlg",
+            title = "Approve command",
+            prompt = "Run cargo test?",
+            options = listOf("Allow", "Deny"),
+            createdAtMs = 1L,
+        )
+        val elicit = ElicitationRequest(
+            requestId = "e1",
+            sessionId = "s1",
+            toastId = "t-elic",
+            title = "Select env",
+            message = "Pick target",
+            fields = emptyList(),
+            createdAtMs = 2L,
+        )
+        val toastDlg = ToastRecord(
+            id = "t-dlg",
+            severity = ToastSeverity.ACTION_REQUIRED,
+            title = "Approve command",
+            body = "",
+            createdAtMs = 1L,
+            updatedAtMs = 1L,
+        )
+        val toastElic = ToastRecord(
+            id = "t-elic",
+            severity = ToastSeverity.ACTION_REQUIRED,
+            title = "Select env",
+            body = "",
+            createdAtMs = 2L,
+            updatedAtMs = 2L,
+        )
+        val toastResolved = ToastRecord(
+            id = "t-resolved",
+            severity = ToastSeverity.WARNING,
+            title = "Already dismissed",
+            body = "",
+            createdAtMs = 4L,
+            updatedAtMs = 4L,
+            resolved = true,
+        )
+        val toastDialogKey = ToastRecord(
+            id = "t-dlg-key",
+            severity = ToastSeverity.ACTION_REQUIRED,
+            title = "Keyed dialog",
+            body = "",
+            createdAtMs = 5L,
+            updatedAtMs = 5L,
+            dedupeKey = "dialog:d2",
+        )
+        val toastElicitKey = ToastRecord(
+            id = "t-elic-key",
+            severity = ToastSeverity.ACTION_REQUIRED,
+            title = "Keyed elicit",
+            body = "",
+            createdAtMs = 6L,
+            updatedAtMs = 6L,
+            dedupeKey = "elicit:e2",
+        )
+        val toastDiverged = ToastRecord(
+            id = "t-diverged",
+            severity = ToastSeverity.WARNING,
+            title = "Reopened fresh ACP session (saved state diverged)",
+            body = "Saved replayed 1; expected 2",
+            createdAtMs = 3L,
+            updatedAtMs = 3L,
+        )
+        val workingBtw = BtwTab(
+            id = "b-work",
+            index = 2,
+            modelName = "gemini",
+            messages = emptyList(),
+            working = true,
+        )
+        val proj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(
+                        hubEpoch = 1L,
+                        snapshotSeq = 1L,
+                        summary = s,
+                        messages = emptyList(),
+                        btwTabs = listOf(workingBtw),
+                        activeBtwTab = "b-work",
+                    ),
+                    pendingDialogs = listOf(dlg),
+                    pendingElicitations = listOf(elicit),
+                    activeToasts = listOf(toastDlg, toastElic, toastResolved, toastDialogKey, toastElicitKey, toastDiverged),
+                ),
+            ),
+        )
+        assertEquals(listOf("t-diverged"), proj.requestDock.activeToasts.map { it.id })
+        assertEquals(1, proj.header.sideQuestionCount)
+        assertTrue(proj.header.sideQuestionWorking)
+    }
 }
