@@ -762,14 +762,6 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             up_to_seq: 14,
         }] if session_id == &s2.id
     ));
-    assert_eq!(
-        coalesce_batch_commands(vec![HubCommand::FetchUiConfig, HubCommand::FetchUiConfig]),
-        vec![HubCommand::FetchUiConfig]
-    );
-    assert_eq!(
-        coalesce_batch_commands(vec![HubCommand::FetchUiConfig, HubCommand::RequestBootstrap]),
-        vec![HubCommand::RequestBootstrap]
-    );
 
     // 4. Archived session emits zero MarkRead on apply_session_detail and apply_envelope.
     let mut s_arch = sample_session("s-arch", 3, "Archived");

@@ -413,6 +413,10 @@ pub(crate) async fn agy_command(
             };
         }
         AgyCommandRequest::ReloadConfig => {
+            let _guard = ctx
+                .aux_persist_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ctx.disk_cache.invalidate_all();
             let (catalog_changed, config_changed) = ctx.reload_disk_slices_into_meta();
             {

@@ -86,15 +86,21 @@ async fn execute_hub_command(
                 set_error(app, err);
                 return false;
             }
-            if let Ok(cfg) = client.get_config().await {
-                app.view.apply_incoming_ui_config(cfg);
-            }
             match client.bootstrap().await {
                 Ok(boot) => {
                     if let Ok(mut cur) = sse_cursor.lock() {
                         *cur = Some((boot.hub_epoch, boot.snapshot_seq));
                     }
                     let follow_ups = app.apply_bootstrap(boot);
+                    match client.get_config().await {
+                        Ok(cfg) => app.view.apply_incoming_ui_config(cfg),
+                        Err(err) => {
+                            if app.view.is_remote {
+                                app.view.ui_config_loaded = false;
+                            }
+                            set_error(app, err);
+                        }
+                    }
                     for follow in follow_ups {
                         if let HubCommand::LoadSessionDetail(id) = follow {
                             fetch_and_apply_detail(client, app, &id, sse_cursor).await;
@@ -396,14 +402,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.view.switcher.is_remote = true;
         app.view.ui_config_loaded = false;
 
-        if let Ok(cfg) = client.get_config().await {
-            app.view.apply_incoming_ui_config(cfg);
-        }
-
         let boot = client.bootstrap().await.map_err(io::Error::other)?;
         let boot_host_name = boot.host_name.clone();
         sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
         let _ = app.apply_bootstrap(boot);
+
+        if let Ok(cfg) = client.get_config().await {
+            app.view.apply_incoming_ui_config(cfg);
+        }
 
         if app.view.default_cwd.is_empty() {
             app.view.default_cwd = app
@@ -442,13 +448,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(PathBuf::from);
         let mut app = App::with_home_dir(cwd.clone(), home_dir);
 
-        if let Ok(cfg) = client.get_config().await {
-            app.view.apply_incoming_ui_config(cfg);
-        }
-
         let boot = client.bootstrap().await.map_err(io::Error::other)?;
         sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
         let _ = app.apply_bootstrap(boot);
+
+        if let Ok(cfg) = client.get_config().await {
+            app.view.apply_incoming_ui_config(cfg);
+        }
 
         match client.resolve_launch_cwd(&cwd).await {
             Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
