@@ -345,6 +345,19 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                 };
             }
             if app.view.fullscreen_board {
+                if app.view.board_margin_peek_open {
+                    if app
+                        .view
+                        .hit_map
+                        .board_margin_peek_rect
+                        .is_some_and(|r| rect_contains(r, col, row))
+                    {
+                        return Vec::new();
+                    }
+                    app.view.board_margin_peek_open = false;
+                    app.view.board_margin_scroll = 0;
+                    return Vec::new();
+                }
                 if let Some(toggle_rect) = app.view.hit_map.board_parked_toggle
                     && rect_contains(toggle_rect, col, row)
                 {
@@ -372,22 +385,25 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                     .find(|(r, _, _)| rect_contains(*r, col, row))
                     .map(|(_, _, sid)| sid.clone())
                 {
-                    let is_dbl = app.view.last_divider_click.is_none()
-                        && app.view.board_cursor_id.as_ref() == Some(&target_sid)
-                        && app.view.board_margin_peek_open;
-                    app.view.board_cursor_id = Some(target_sid.clone());
-                    let mut cmds = Vec::new();
-                    if app.view.board_margin_peek_open {
-                        app.view.board_margin_scroll = 0;
-                        cmds.extend(crate::input::board::maybe_load_cursor_margin(app));
+                    const BOARD_DBL_CLICK_MS: u64 = 450;
+                    let is_dbl = app.view.last_board_card_click.as_ref().is_some_and(
+                        |(prev_id, prev_ms)| {
+                            prev_id == &target_sid
+                                && now_ms.saturating_sub(*prev_ms) <= BOARD_DBL_CLICK_MS
+                        },
+                    );
+                    if is_dbl {
+                        app.view.last_board_card_click = None;
+                    } else {
+                        app.view.last_board_card_click = Some((target_sid.clone(), now_ms));
                     }
-                    cmds.extend(crate::input::board::open_board_session(
+                    app.view.board_cursor_id = Some(target_sid.clone());
+                    return crate::input::board::open_board_session(
                         app,
                         &target_sid,
                         is_dbl,
                         now_ms,
-                    ));
-                    return cmds;
+                    );
                 }
                 return Vec::new();
             }

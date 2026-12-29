@@ -332,6 +332,7 @@ pub struct UiHitMap {
     pub board_cards: Vec<(Rect, BoardColumn, SessionId)>,
     pub board_repos: Vec<(Rect, String)>,
     pub board_parked_toggle: Option<Rect>,
+    pub board_margin_peek_rect: Option<Rect>,
 }
 
 impl UiHitMap {
@@ -339,6 +340,7 @@ impl UiHitMap {
         self.board_cards.clear();
         self.board_repos.clear();
         self.board_parked_toggle = None;
+        self.board_margin_peek_rect = None;
     }
 }
 
@@ -576,6 +578,7 @@ pub struct ClientViewState {
     pub board_margin_scroll: u16,
     pub board_scroll_y: u16,
     pub board_close_undo: Vec<Vec<SessionId>>,
+    pub last_board_card_click: Option<(SessionId, u64)>,
 }
 
 impl ClientViewState {
@@ -644,6 +647,7 @@ impl ClientViewState {
             board_margin_scroll: 0,
             board_scroll_y: 0,
             board_close_undo: Vec::new(),
+            last_board_card_click: None,
         }
     }
 

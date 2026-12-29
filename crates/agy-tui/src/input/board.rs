@@ -52,6 +52,9 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         app.view.fullscreen_board = false;
         app.view.board_visual.clear();
         app.view.board_filter_open = false;
+        app.view.board_margin_peek_open = false;
+        app.view.board_margin_scroll = 0;
+        app.view.last_board_card_click = None;
         app.set_focus(FocusPane::CenterComposer);
         Vec::new()
     } else {
@@ -83,6 +86,9 @@ pub(crate) fn open_board_session(
             app.view.fullscreen_board = false;
             app.view.board_visual.clear();
             app.view.board_filter_open = false;
+            app.view.board_margin_peek_open = false;
+            app.view.board_margin_scroll = 0;
+            app.view.last_board_card_click = None;
             app.set_focus(FocusPane::CenterComposer);
         } else {
             app.view.viewed_session_id = Some(session_id.clone());

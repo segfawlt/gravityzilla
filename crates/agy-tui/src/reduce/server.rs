@@ -424,6 +424,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 if focus_composer {
                     app.view.fullscreen_board = false;
                     app.view.fullscreen_btw = false;
+                    app.view.board_margin_peek_open = false;
+                    app.view.board_margin_scroll = 0;
+                    app.view.last_board_card_click = None;
                     app.modal = AppModal::None;
                     app.set_focus(FocusPane::CenterComposer);
                 }

@@ -14,9 +14,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::spinner_frame;
 use crate::markdown::pad_line_full_width;
 use crate::queries::sessions::{
-    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection, build_board_hierarchy,
+    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection, board_column_index,
+    build_board_hierarchy,
 };
-use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{BoardViewMode, ClientViewState, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
@@ -30,6 +30,14 @@ const INTER_COL_GAP: u16 = 2;
 const SLIM_COL_WIDTH: u16 = 12;
 const CARD_HEIGHT: u16 = 3;
 const SUBROW_STRIDE: u16 = 4; // 3 card lines + 1 spacer line
+
+struct BoardRenderCtx<'a> {
+    replica: &'a ReplicaStore,
+    view: &'a ClientViewState,
+    visual_ids: &'a HashSet<SessionId>,
+    th: &'a ThemeStyles,
+    now_ms: u64,
+}
 
 fn worktree_slug(s: &SessionSummaryLite) -> String {
     let base = Path::new(&s.cwd)
@@ -165,47 +173,14 @@ fn compute_visual_selected_ids(
             if repo.folded {
                 continue;
             }
-            match cur_col {
-                BoardColumn::NeedsDecision => {
-                    for r in &repo.subrows {
-                        if let Some(ref id) = r.cells[0] {
-                            ids.push(id.clone());
-                        }
+            if let Some(col_idx) = board_column_index(cur_col) {
+                for r in &repo.subrows {
+                    if let Some(ref id) = r.cells[col_idx] {
+                        ids.push(id.clone());
                     }
                 }
-                BoardColumn::Running => {
-                    for r in &repo.subrows {
-                        if let Some(ref id) = r.cells[1] {
-                            ids.push(id.clone());
-                        }
-                    }
-                }
-                BoardColumn::Waiting => {
-                    for r in &repo.subrows {
-                        if let Some(ref id) = r.cells[2] {
-                            ids.push(id.clone());
-                        }
-                    }
-                }
-                BoardColumn::Later => {
-                    for r in &repo.subrows {
-                        if let Some(ref id) = r.cells[3] {
-                            ids.push(id.clone());
-                        }
-                    }
-                }
-                BoardColumn::Done => {
-                    for r in &repo.subrows {
-                        if let Some(ref id) = r.cells[4] {
-                            ids.push(id.clone());
-                        }
-                    }
-                }
-                BoardColumn::Parked => {
-                    if hier.effective_show_parked {
-                        ids.extend(repo.parked_cards.iter().cloned());
-                    }
-                }
+            } else if hier.effective_show_parked {
+                ids.extend(repo.parked_cards.iter().cloned());
             }
         }
         ids
@@ -428,18 +403,20 @@ fn card_line_3_text(
     (parts.join(" · "), diag_str)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_board_card(
     frame: &mut Frame,
     rect: Rect,
     s: &SessionSummaryLite,
     col: BoardColumn,
-    replica: &ReplicaStore,
-    view: &ClientViewState,
-    visual_ids: &HashSet<SessionId>,
-    th: &ThemeStyles,
-    now_ms: u64,
+    ctx: &BoardRenderCtx<'_>,
 ) {
+    let BoardRenderCtx {
+        replica,
+        view,
+        visual_ids,
+        th,
+        now_ms,
+    } = *ctx;
     if rect.width < 4 || rect.height < 1 {
         return;
     }
@@ -754,19 +731,20 @@ fn effective_scroll_for_cursor(
     scroll
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_paired_columns_body(
     frame: &mut Frame,
     body_area: Rect,
     col_rects: &[Rect; 5],
-    replica: &ReplicaStore,
-    view: &ClientViewState,
     hier: &BoardHierarchy,
-    visual_ids: &HashSet<SessionId>,
-    th: &ThemeStyles,
-    now_ms: u64,
+    ctx: &BoardRenderCtx<'_>,
     hit_map: &mut UiHitMap,
 ) {
+    let BoardRenderCtx {
+        replica,
+        view,
+        th,
+        ..
+    } = *ctx;
     let cursor_range = find_cursor_virtual_y_paired(hier, view.board_cursor_id.as_ref());
     let scroll_y =
         effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height);
@@ -835,11 +813,7 @@ fn render_paired_columns_body(
                             card_rect,
                             s,
                             BOARD_MAIN_COLUMNS[ci],
-                            replica,
-                            view,
-                            visual_ids,
-                            th,
-                            now_ms,
+                            ctx,
                         );
                         hit_map
                             .board_cards
@@ -902,11 +876,7 @@ fn render_paired_columns_body(
                             card_rect,
                             s,
                             BoardColumn::Parked,
-                            replica,
-                            view,
-                            visual_ids,
-                            th,
-                            now_ms,
+                            ctx,
                         );
                         hit_map
                             .board_cards
@@ -925,18 +895,20 @@ fn render_paired_columns_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_ltree_body(
     frame: &mut Frame,
     body_area: Rect,
-    replica: &ReplicaStore,
-    view: &ClientViewState,
     hier: &BoardHierarchy,
-    visual_ids: &HashSet<SessionId>,
-    th: &ThemeStyles,
-    now_ms: u64,
+    ctx: &BoardRenderCtx<'_>,
     hit_map: &mut UiHitMap,
 ) {
+    let BoardRenderCtx {
+        replica,
+        view,
+        visual_ids,
+        th,
+        now_ms,
+    } = *ctx;
     let cursor_range = find_cursor_virtual_y_ltree(hier, view.board_cursor_id.as_ref());
     let scroll_y =
         effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height);
@@ -1086,11 +1058,13 @@ fn render_margin_peek_overlay(
     replica: &ReplicaStore,
     view: &ClientViewState,
     th: &ThemeStyles,
+    hit_map: &mut UiHitMap,
 ) {
     let Some(cursor_id) = view.board_cursor_id.as_ref() else {
         return;
     };
     let modal_rect = centered_rect(area, 68, 70, 48, 12);
+    hit_map.board_margin_peek_rect = Some(modal_rect);
     let slug = replica
         .sessions
         .get(cursor_id)
@@ -1182,13 +1156,11 @@ fn render_footer(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_session_board(
     frame: &mut Frame,
     area: Rect,
     replica: &ReplicaStore,
     view: &ClientViewState,
-    _modal: &AppModal,
     th: &ThemeStyles,
     now_ms: u64,
     hit_map: &mut UiHitMap,
@@ -1201,6 +1173,13 @@ pub fn render_session_board(
     let hier = build_board_hierarchy(replica, view, now_ms);
     let is_ltree = area.width < 100 || view.board_view_mode == BoardViewMode::LTree;
     let visual_ids = compute_visual_selected_ids(replica, view, &hier, is_ltree);
+    let ctx = BoardRenderCtx {
+        replica,
+        view,
+        visual_ids: &visual_ids,
+        th,
+        now_ms,
+    };
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -1214,17 +1193,7 @@ pub fn render_session_board(
     render_top_chrome(frame, outer[0], replica, view, &hier, is_ltree, th);
 
     if is_ltree {
-        render_ltree_body(
-            frame,
-            outer[1],
-            replica,
-            view,
-            &hier,
-            &visual_ids,
-            th,
-            now_ms,
-            hit_map,
-        );
+        render_ltree_body(frame, outer[1], &hier, &ctx, hit_map);
     } else if outer[1].height >= 3 {
         let mid = Layout::default()
             .direction(Direction::Vertical)
@@ -1235,24 +1204,13 @@ pub fn render_session_board(
             .split(outer[1]);
         let col_rects = compute_column_rects(mid[0], &hier);
         render_winged_column_headers(frame, mid[0].y, &col_rects, &hier, th);
-        render_paired_columns_body(
-            frame,
-            mid[1],
-            &col_rects,
-            replica,
-            view,
-            &hier,
-            &visual_ids,
-            th,
-            now_ms,
-            hit_map,
-        );
+        render_paired_columns_body(frame, mid[1], &col_rects, &hier, &ctx, hit_map);
     }
 
     render_footer(frame, outer[2], view, &hier, th);
 
     if view.board_margin_peek_open {
-        render_margin_peek_overlay(frame, area, replica, view, th);
+        render_margin_peek_overlay(frame, area, replica, view, th, hit_map);
     }
 }
 
@@ -1351,7 +1309,6 @@ mod tests {
                     frame.area(),
                     replica,
                     view,
-                    &AppModal::None,
                     &theme,
                     5000,
                     &mut hit_map,
@@ -1595,7 +1552,6 @@ mod tests {
                         frame.area(),
                         &replica,
                         &view,
-                        &AppModal::None,
                         &theme,
                         5000,
                         &mut hit_map,

@@ -1934,7 +1934,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
     assert!(mon2.view.fullscreen_board);
 
     // Submit a prompt on B from Monitor-1 -> hub auto-clears heavy_next on turn start
-    let _ = client1
+    client1
         .send_prompt(
             sb.id.as_str(),
             &SendPromptRequest {
@@ -1944,7 +1944,8 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
                 attachments: Vec::new(),
             },
         )
-        .await;
+        .await
+        .expect("send_prompt on monitor 1");
     drain_until(&mut mon2, &mut sse_rx2, |a| {
         a.replica
             .sessions

@@ -9,7 +9,6 @@ pub const CANVAS_BG: Color = Color::Rgb(11, 12, 15);
 pub const MODAL_BG: Color = Color::Rgb(15, 17, 23);
 pub const SELECTED_BG: Color = Color::Rgb(20, 29, 43);
 pub const TOAST_BG: Color = Color::Rgb(24, 34, 52);
-pub const BOARD_OPEN_BG: Color = Color::Rgb(20, 41, 31);
 pub const RULE_FG: Color = Color::Rgb(36, 41, 54);
 pub const ACCENT_LAVENDER: Color = Color::Rgb(183, 148, 244);
 pub const ACCENT_BLUE: Color = Color::Rgb(108, 168, 255);

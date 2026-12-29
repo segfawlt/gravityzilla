@@ -3107,3 +3107,189 @@ fn board_hierarchy_sort_pairing_and_perf() {
     );
 }
 
+#[test]
+fn board_margin_peek_blocks_click_through_dismisses_outside_and_double_click_opens_chat() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut sa = sample_session("s-a", 1, "Alpha");
+    sa.repo_group = "repo".into();
+    sa.phase = SessionPhase::Idle;
+    sa.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+
+    let mut sb = sample_session("s-b", 2, "Beta");
+    sb.repo_group = "repo".into();
+    sb.phase = SessionPhase::Idle;
+    // Waiting (col 2, center) ensures card B sits beneath the centered Margin Overview overlay.
+    sb.triage.waiting_on.insert(sa.id.clone());
+
+    app.replica.sessions.insert(sa.id.clone(), sa.clone());
+    app.replica.sessions.insert(sb.id.clone(), sb.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(sa.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+
+    // Open Margin Overview peek via `m` and render so hit_map has both card rects and peek rect.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 500);
+    assert!(app.view.board_margin_peek_open);
+
+    let mut hit_map = crate::state::view::UiHitMap::default();
+    terminal
+        .draw(|frame| {
+            crate::ui::session_board::render_session_board(
+                frame,
+                frame.area(),
+                &app.replica,
+                &app.view,
+                &theme,
+                500,
+                &mut hit_map,
+            );
+        })
+        .unwrap();
+    app.view.hit_map = hit_map;
+
+    let peek_rect = app
+        .view
+        .hit_map
+        .board_margin_peek_rect
+        .expect("board_margin_peek_rect should be populated when peek is open");
+    let b_rect = app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, sid)| sid == &sb.id)
+        .map(|(r, _, _)| *r)
+        .expect("card B should be rendered");
+
+    // Pick a point inside both peek_rect and card B if overlapping, else inside peek_rect.
+    let inside_col = b_rect.x.max(peek_rect.x);
+    let inside_row = b_rect.y.max(peek_rect.y);
+    let overlap_x = inside_col < peek_rect.x + peek_rect.width
+        && inside_col < b_rect.x + b_rect.width;
+    let overlap_y = inside_row < peek_rect.y + peek_rect.height
+        && inside_row < b_rect.y + b_rect.height;
+    let (click_in_col, click_in_row) = if overlap_x && overlap_y {
+        (inside_col, inside_row)
+    } else {
+        (peek_rect.x + peek_rect.width / 2, peek_rect.y + peek_rect.height / 2)
+    };
+
+    let left_down = |column: u16, row: u16| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Click inside peek overlay must NOT click through onto card B or dismiss peek.
+    let cmds_inside = app.handle_mouse_at(left_down(click_in_col, click_in_row), 600);
+    assert!(app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sa.id));
+    assert!(
+        !cmds_inside
+            .iter()
+            .any(|c| matches!(c, HubCommand::FocusSession { .. }))
+    );
+
+    // 2. Click outside peek overlay (0, 0) dismisses peek without selecting cards underneath.
+    let cmds_outside = app.handle_mouse_at(left_down(0, 0), 700);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sa.id));
+    assert!(
+        !cmds_outside
+            .iter()
+            .any(|c| matches!(c, HubCommand::FocusSession { .. }))
+    );
+
+    // 3. Single-click card B at t=1000 selects B with focus_composer=false and stays on board.
+    let cmds_click1 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sb.id));
+    assert!(app.view.fullscreen_board);
+    assert!(cmds_click1.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: false,
+        } if session_id == &sb.id
+    )));
+
+    // 4. Second click on card B at t=1200 (<= 450ms) opens chat with focus_composer=true.
+    let cmds_click2 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_200);
+    assert!(!app.view.fullscreen_board);
+    assert!(cmds_click2.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: true,
+        } if session_id == &sb.id
+    )));
+}
+
+#[test]
+fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s-1", 1, "One");
+    let s2 = sample_session("s-2", 2, "Two");
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.replica.sessions.insert(s2.id.clone(), s2.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    // (a) Alt+A board exit clears margin peek state and last_board_card_click.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 4;
+    app.view.last_board_card_click = Some((s1.id.clone(), 900));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // (b) Enter open-in-chat exit clears margin peek state and last_board_card_click.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s2.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 3;
+    app.view.last_board_card_click = Some((s2.id.clone(), 1_100));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // (c) Incoming foreign FocusSession { focus_composer: true } clears margin peek state.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 5;
+    app.view.last_board_card_click = Some((s1.id.clone(), 1_300));
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::FocusSession {
+                session_id: s2.id.clone(),
+                origin_client_id: "monitor-2-board".into(),
+                focus_seq: 10,
+                focus_composer: true,
+            },
+        },
+        1_400,
+    );
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+}
+

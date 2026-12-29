@@ -304,7 +304,6 @@ pub fn render(
             area,
             replica,
             view,
-            modal,
             theme,
             now_ms,
             &mut hit_map,

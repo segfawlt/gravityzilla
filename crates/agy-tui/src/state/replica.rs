@@ -173,40 +173,39 @@ impl ReplicaStore {
         }
 
         if let Some(target_sid) = payload_session_id(&env.payload)
-            && let Some((ref hydrating_sid, ref mut buf)) = self.hydrating_session
-            && hydrating_sid.as_str() == target_sid
+            && self
+                .hydrating_session
+                .as_ref()
+                .is_some_and(|(h, _)| h.as_str() == target_sid)
         {
             match &env.payload {
                 HubPayload::SessionUpsert { session } => {
                     self.sessions.insert(session.id.clone(), session.clone());
-                    buf.push(env);
+                    if let Some((_, ref mut buf)) = self.hydrating_session {
+                        buf.push(env);
+                    }
                     return ReplicaEffect::None;
                 }
                 HubPayload::MarginUpdated { session_id, margin } => {
-                    let rev = self.sessions.get(session_id).map(|s| s.rev).unwrap_or(0);
-                    if !self.margin_cache.contains_key(session_id)
-                        && self.margin_cache.len() >= MARGIN_CACHE_MAX
-                        && let Some(evict_id) = self
-                            .margin_cache
-                            .iter()
-                            .min_by_key(|(id, (r, _))| (*r, (*id).clone()))
-                            .map(|(id, _)| id.clone())
-                    {
-                        self.margin_cache.remove(&evict_id);
+                    let sid = session_id.clone();
+                    let m = margin.clone();
+                    let preview = m.to_preview();
+                    self.insert_margin_cache(sid.clone(), m);
+                    if let Some(s) = self.sessions.get_mut(&sid) {
+                        s.margin_preview = preview;
                     }
-                    self.margin_cache
-                        .insert(session_id.clone(), (rev, margin.clone()));
-                    if let Some(s) = self.sessions.get_mut(session_id) {
-                        s.margin_preview = margin.to_preview();
+                    if let Some((_, ref mut buf)) = self.hydrating_session {
+                        buf.push(env);
                     }
-                    buf.push(env);
                     return ReplicaEffect::None;
                 }
                 HubPayload::MessageAppended { .. }
                 | HubPayload::TurnDelta { .. }
                 | HubPayload::BtwUpdated { .. }
                 | HubPayload::BtwDelta { .. } => {
-                    buf.push(env);
+                    if let Some((_, ref mut buf)) = self.hydrating_session {
+                        buf.push(env);
+                    }
                     return ReplicaEffect::None;
                 }
                 HubPayload::SessionRemoved { .. } => {
