@@ -8,7 +8,7 @@ use agy_core::model_catalog::{
 use agy_core::quota::primary_remaining_pct;
 use agy_protocol::session::{
     AttachmentPayload, BtwTab, ChatMessage, EffortLevel, LifecycleState, MessageRole, ModelEntry,
-    PermissionMode, PromptDelivery, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
+    PromptDelivery, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
     ToastAction, ToastRecord, ToastSeverity,
 };
 use agy_protocol::triage::TriageMeta;
@@ -1639,7 +1639,7 @@ impl AppContext {
                     model_name: model_name.clone(),
                     desired_effort: EffortLevel::Medium,
                     effective_effort: EffortLevel::Medium,
-                    mode: PermissionMode::Default,
+                    mode: meta.default_permission_mode(),
                     last_message_preview: last_preview,
                     provider,
                     btw_tabs: vec![BtwTab {

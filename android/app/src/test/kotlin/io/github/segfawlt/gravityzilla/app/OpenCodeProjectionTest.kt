@@ -2,6 +2,7 @@ package io.github.segfawlt.gravityzilla.app
 
 import io.github.segfawlt.gravityzilla.app.ui.ContextRingTint
 import io.github.segfawlt.gravityzilla.app.ui.OpenCodeScreenProjector
+import io.github.segfawlt.gravityzilla.app.ui.QuotaBarTint
 import io.github.segfawlt.gravityzilla.app.ui.TranscriptEntry
 import io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot
 import io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity
@@ -13,6 +14,9 @@ import io.github.segfawlt.gravityzilla.wire.ElicitFieldKind
 import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
 import io.github.segfawlt.gravityzilla.wire.MarginSummary
 import io.github.segfawlt.gravityzilla.wire.MessageRole
+import io.github.segfawlt.gravityzilla.wire.QuotaBucket
+import io.github.segfawlt.gravityzilla.wire.QuotaGroup
+import io.github.segfawlt.gravityzilla.wire.QuotaSnapshot
 import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
 import io.github.segfawlt.gravityzilla.wire.SessionId
 import io.github.segfawlt.gravityzilla.wire.SessionPhase
@@ -296,5 +300,88 @@ class OpenCodeProjectionTest {
         assertEquals(listOf("t-diverged"), proj.requestDock.activeToasts.map { it.id })
         assertEquals(1, proj.header.sideQuestionCount)
         assertTrue(proj.header.sideQuestionWorking)
+    }
+
+    @Test
+    fun headerFallsBackToSessionsAndDrawerFormatsRemainingQuotaPct() {
+        val quota = QuotaSnapshot(
+            groups = listOf(
+                QuotaGroup(
+                    key = "gemini",
+                    name = "Gemini",
+                    shortName = "Gem",
+                    buckets = listOf(
+                        QuotaBucket(id = "5h", window = "5h", remainingPct = 79),
+                        QuotaBucket(id = "wk", window = "weekly", remainingPct = 40),
+                    ),
+                ),
+                QuotaGroup(
+                    key = "claude",
+                    name = "Claude",
+                    shortName = "Cld",
+                    buckets = listOf(
+                        QuotaBucket(id = "5h", window = "5h", remainingPct = 15),
+                        QuotaBucket(id = "wk", window = "weekly", remainingPct = 0, disabled = true),
+                    ),
+                ),
+            ),
+            fetchedAtMs = 1L,
+        )
+        val proj = OpenCodeScreenProjector.project(
+            AppUiState(replica = ReplicaSnapshot(quota = quota)),
+        )
+        assertEquals("Sessions", proj.header.title)
+        assertEquals(2, proj.drawer.quotaGroups.size)
+
+        val gem = proj.drawer.quotaGroups[0]
+        assertEquals("Gem", gem.label)
+        assertEquals("5h", gem.buckets[0].windowLabel)
+        assertEquals("79% left", gem.buckets[0].statusLabel)
+        assertEquals(0.79f, gem.buckets[0].fillFraction, 0.001f)
+        assertEquals(QuotaBarTint.Normal, gem.buckets[0].tint)
+        assertEquals("wk", gem.buckets[1].windowLabel)
+        assertEquals("40% left", gem.buckets[1].statusLabel)
+        assertEquals(QuotaBarTint.Warning, gem.buckets[1].tint)
+
+        val cld = proj.drawer.quotaGroups[1]
+        assertEquals("15% left", cld.buckets[0].statusLabel)
+        assertEquals(QuotaBarTint.Destructive, cld.buckets[0].tint)
+        assertEquals("Off", cld.buckets[1].statusLabel)
+        assertEquals(0f, cld.buckets[1].fillFraction, 0.001f)
+        assertEquals(QuotaBarTint.Disabled, cld.buckets[1].tint)
+
+        val boundaryQuota = QuotaSnapshot(
+            groups = listOf(
+                QuotaGroup(key = "empty", name = "Empty", shortName = "Emp", buckets = emptyList()),
+                QuotaGroup(
+                    key = "bounds",
+                    name = "Bounds",
+                    shortName = "",
+                    buckets = listOf(
+                        QuotaBucket(id = "d25", window = "5h", remainingPct = 25),
+                        QuotaBucket(id = "w26", window = "wk", remainingPct = 26),
+                        QuotaBucket(id = "w50", window = "5h", remainingPct = 50),
+                        QuotaBucket(id = "n51", window = "wk", remainingPct = 51),
+                        QuotaBucket(id = "off", window = "custom", remainingPct = 80, disabled = true),
+                        QuotaBucket(id = "lo", window = "5h", remainingPct = -5),
+                        QuotaBucket(id = "hi", window = "wk", remainingPct = 120),
+                    ),
+                ),
+            ),
+            fetchedAtMs = 2L,
+        )
+        val bProj = OpenCodeScreenProjector.project(AppUiState(replica = ReplicaSnapshot(quota = boundaryQuota)))
+        assertEquals(1, bProj.drawer.quotaGroups.size)
+        val b = bProj.drawer.quotaGroups.single().buckets
+        assertEquals("Bounds", bProj.drawer.quotaGroups.single().label)
+        assertEquals(QuotaBarTint.Destructive, b[0].tint)
+        assertEquals(QuotaBarTint.Warning, b[1].tint)
+        assertEquals(QuotaBarTint.Warning, b[2].tint)
+        assertEquals(QuotaBarTint.Normal, b[3].tint)
+        assertEquals(QuotaBarTint.Disabled, b[4].tint)
+        assertEquals("Off", b[4].statusLabel)
+        assertEquals(0f, b[4].fillFraction, 0.001f)
+        assertEquals("0% left", b[5].statusLabel)
+        assertEquals("100% left", b[6].statusLabel)
     }
 }

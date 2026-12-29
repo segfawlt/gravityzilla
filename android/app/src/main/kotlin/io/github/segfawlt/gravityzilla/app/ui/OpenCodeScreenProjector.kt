@@ -36,6 +36,30 @@ enum class ContextRingTint {
     Destructive,
 }
 
+enum class QuotaBarTint {
+    Normal,
+    Warning,
+    Destructive,
+    Disabled,
+}
+
+@Immutable
+data class DrawerQuotaBucketItem(
+    val id: String,
+    val windowLabel: String,
+    val remainingPct: Int,
+    val statusLabel: String,
+    val fillFraction: Float,
+    val tint: QuotaBarTint,
+)
+
+@Immutable
+data class DrawerQuotaGroupItem(
+    val key: String,
+    val label: String,
+    val buckets: List<DrawerQuotaBucketItem>,
+)
+
 @Immutable
 data class DrawerSessionRow(
     val id: SessionId,
@@ -67,6 +91,7 @@ data class OpenCodeDrawerSlice(
     val archived: List<SessionSummaryLite>,
     val catchUpItems: List<CatchUpItem>,
     val needsDecisionBadgeCount: Int,
+    val quotaGroups: List<DrawerQuotaGroupItem> = emptyList(),
 )
 
 @Immutable
@@ -242,6 +267,45 @@ object OpenCodeScreenProjector {
             )
         }
 
+        val quotaGroups = snap.quota.groups.mapNotNull { group ->
+            val buckets = group.buckets.map { bucket ->
+                if (bucket.disabled) {
+                    DrawerQuotaBucketItem(
+                        id = bucket.id,
+                        windowLabel = formatQuotaWindowLabel(bucket.window),
+                        remainingPct = 0,
+                        statusLabel = "Off",
+                        fillFraction = 0f,
+                        tint = QuotaBarTint.Disabled,
+                    )
+                } else {
+                    val left = bucket.remainingPct.coerceIn(0, 100)
+                    val tint = when {
+                        left <= 25 -> QuotaBarTint.Destructive
+                        left <= 50 -> QuotaBarTint.Warning
+                        else -> QuotaBarTint.Normal
+                    }
+                    DrawerQuotaBucketItem(
+                        id = bucket.id,
+                        windowLabel = formatQuotaWindowLabel(bucket.window),
+                        remainingPct = left,
+                        statusLabel = "$left% left",
+                        fillFraction = left / 100f,
+                        tint = tint,
+                    )
+                }
+            }
+            if (buckets.isEmpty()) {
+                null
+            } else {
+                DrawerQuotaGroupItem(
+                    key = group.key,
+                    label = group.shortName.ifBlank { group.name }.ifBlank { group.key },
+                    buckets = buckets,
+                )
+            }
+        }
+
         val drawer = OpenCodeDrawerSlice(
             needsDecision = needsDecisionRows,
             running = runningRows,
@@ -250,6 +314,7 @@ object OpenCodeScreenProjector {
             archived = archivedRows,
             catchUpItems = catchUp,
             needsDecisionBadgeCount = snap.needsDecisionCountExcluding(state.viewedSessionId),
+            quotaGroups = quotaGroups,
         )
 
         val maxCtx = viewed?.maxContextTokens ?: 0L
@@ -316,7 +381,7 @@ object OpenCodeScreenProjector {
         )
 
         val header = OpenCodeHeaderSlice(
-            title = viewed?.title?.ifBlank { "Untitled session" } ?: "GravityZilla",
+            title = viewed?.title?.ifBlank { "Untitled session" } ?: "Sessions",
             subtitle = viewed?.let { s ->
                 val repo = s.repoGroup.ifBlank { s.cwd.substringAfterLast('/') }
                 val branch = s.git.branch?.takeIf { it.isNotBlank() }
@@ -456,6 +521,16 @@ object OpenCodeScreenProjector {
         status.equals("running", ignoreCase = true) ||
             status.equals("pending", ignoreCase = true) ||
             status.equals("in_progress", ignoreCase = true)
+
+    fun formatQuotaWindowLabel(window: String): String {
+        val trimmed = window.trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("5h") -> "5h"
+            lower.contains("week") || lower == "wk" -> "wk"
+            else -> trimmed
+        }
+    }
 
     fun formatCompactTokens(tokens: Long): String {
         if (tokens < 1_000L) return tokens.toString()

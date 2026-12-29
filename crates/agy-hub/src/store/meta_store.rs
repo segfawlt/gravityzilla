@@ -243,7 +243,7 @@ impl Default for SessionMetaEntry {
             model_name: String::new(),
             desired_effort: EffortLevel::Medium,
             effective_effort: EffortLevel::Medium,
-            mode: PermissionMode::Default,
+            mode: PermissionMode::Auto,
             model_locked_by: None,
             queued_switch: None,
             context_tokens: 0,
@@ -579,6 +579,13 @@ impl MetaState {
         self.persist_gen = self.persist_gen.saturating_add(1);
         self.flush_pending = true;
         true
+    }
+
+    pub fn default_permission_mode(&self) -> PermissionMode {
+        self.runtime_config
+            .auto_mode
+            .default_mode
+            .unwrap_or(PermissionMode::Auto)
     }
 
     pub fn alloc_first_free_slot(&self) -> Option<u16> {

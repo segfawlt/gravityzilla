@@ -141,4 +141,68 @@ class DualDrawerGestureTest {
         )
         assertFalse(settleDrawerDrag(target, closed, leftWidthPx, rightWidthPx, wasOpen = true))
     }
+
+    @Test
+    fun fastFlickOpensOrCancelsDrawersBeforeDistanceThreshold() {
+        val shortLeftOpen = -leftWidthPx + 40f
+        assertTrue(
+            settleDrawerDrag(
+                target = DrawerDragTarget.LEFT,
+                offsetPx = shortLeftOpen,
+                leftWidthPx = leftWidthPx,
+                rightWidthPx = rightWidthPx,
+                wasOpen = false,
+                velocityX = 1800f,
+                flingVelocityPxPerSec = 1560f,
+            ),
+        )
+        val almostOpenLeft = -40f
+        assertFalse(
+            settleDrawerDrag(
+                target = DrawerDragTarget.LEFT,
+                offsetPx = almostOpenLeft,
+                leftWidthPx = leftWidthPx,
+                rightWidthPx = rightWidthPx,
+                wasOpen = true,
+                velocityX = -1800f,
+                flingVelocityPxPerSec = 1560f,
+            ),
+        )
+
+        val shortRightOpen = 40f
+        assertTrue(
+            settleDrawerDrag(
+                target = DrawerDragTarget.RIGHT,
+                offsetPx = shortRightOpen,
+                leftWidthPx = leftWidthPx,
+                rightWidthPx = rightWidthPx,
+                wasOpen = false,
+                velocityX = -1800f,
+                flingVelocityPxPerSec = 1560f,
+            ),
+        )
+        val almostOpenRight = rightWidthPx - 40f
+        assertFalse(
+            settleDrawerDrag(
+                target = DrawerDragTarget.RIGHT,
+                offsetPx = almostOpenRight,
+                leftWidthPx = leftWidthPx,
+                rightWidthPx = rightWidthPx,
+                wasOpen = true,
+                velocityX = 1800f,
+                flingVelocityPxPerSec = 1560f,
+            ),
+        )
+        assertFalse(
+            settleDrawerDrag(
+                target = DrawerDragTarget.LEFT,
+                offsetPx = shortLeftOpen,
+                leftWidthPx = leftWidthPx,
+                rightWidthPx = rightWidthPx,
+                wasOpen = false,
+                velocityX = 1559f,
+                flingVelocityPxPerSec = 1560f,
+            ),
+        )
+    }
 }

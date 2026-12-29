@@ -3,9 +3,11 @@ package io.github.segfawlt.gravityzilla.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,16 +37,22 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -64,6 +72,7 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextField
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
+import io.github.segfawlt.gravityzilla.ui.motion.MotionSpring
 import io.github.segfawlt.gravityzilla.ui.motion.rememberReduceMotion
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
 import io.github.segfawlt.gravityzilla.wire.FolderCandidateDto
@@ -72,6 +81,7 @@ import io.github.segfawlt.gravityzilla.wire.SessionPhase
 import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
 import io.github.segfawlt.gravityzilla.wire.TriState
 import io.github.segfawlt.gravityzilla.wire.parseFolderInput
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 enum class DrawerDragTarget {
@@ -83,6 +93,7 @@ enum class DrawerDragTarget {
 
 const val RIGHT_EDGE_EXCLUSION_DP = 28f
 const val DRAWER_COMMIT_FRACTION = 0.28f
+const val DRAWER_FLING_VELOCITY_DP_PER_SEC = 520f
 
 fun resolveInitialDrawerDragTarget(
     startX: Float,
@@ -130,17 +141,21 @@ fun settleDrawerDrag(
     leftWidthPx: Float,
     rightWidthPx: Float,
     wasOpen: Boolean = false,
+    velocityX: Float = 0f,
+    flingVelocityPxPerSec: Float = 1560f,
     commitFraction: Float = DRAWER_COMMIT_FRACTION,
 ): Boolean = when (target) {
-    DrawerDragTarget.LEFT -> if (wasOpen) {
-        offsetPx > -leftWidthPx * commitFraction
-    } else {
-        offsetPx >= -leftWidthPx * (1f - commitFraction)
+    DrawerDragTarget.LEFT -> when {
+        velocityX >= flingVelocityPxPerSec -> true
+        velocityX <= -flingVelocityPxPerSec -> false
+        wasOpen -> offsetPx > -leftWidthPx * commitFraction
+        else -> offsetPx >= -leftWidthPx * (1f - commitFraction)
     }
-    DrawerDragTarget.RIGHT -> if (wasOpen) {
-        offsetPx > rightWidthPx * (1f - commitFraction)
-    } else {
-        offsetPx >= rightWidthPx * commitFraction
+    DrawerDragTarget.RIGHT -> when {
+        velocityX <= -flingVelocityPxPerSec -> true
+        velocityX >= flingVelocityPxPerSec -> false
+        wasOpen -> offsetPx > rightWidthPx * (1f - commitFraction)
+        else -> offsetPx >= rightWidthPx * commitFraction
     }
     DrawerDragTarget.NONE,
     DrawerDragTarget.IGNORE,
@@ -185,15 +200,89 @@ fun SessionDrawerContainer(
         val drawerWidth = 308.dp
         val rightDrawerWidth = minOf(360.dp, (maxWidth - 36.dp).coerceAtLeast(260.dp))
         val density = LocalDensity.current
+        val scope = rememberCoroutineScope()
+        val reduceMotion = rememberReduceMotion()
+        val drawerSpringSpec = remember(reduceMotion) {
+            MotionSpring(duration = 0.28, bounce = 0.0).animation<Float>(
+                reduceMotion = reduceMotion,
+                visibilityThreshold = 0.5f,
+            )
+        }
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val drawerWidthPx = with(density) { drawerWidth.toPx() }
         val rightDrawerWidthPx = with(density) { rightDrawerWidth.toPx() }
         val rightEdgeExclusionPx = with(density) { RIGHT_EDGE_EXCLUSION_DP.dp.toPx() }
-        var dragOffsetPx by remember(drawerOpen, drawerWidthPx) {
-            mutableFloatStateOf(if (drawerOpen) 0f else -drawerWidthPx)
+        val flingVelocityPx = with(density) { DRAWER_FLING_VELOCITY_DP_PER_SEC.dp.toPx() }
+
+        val leftOffsetAnim = remember { Animatable(if (drawerOpen) 0f else -drawerWidthPx) }
+        val rightRevealAnim = remember {
+            Animatable(if (rightDrawerOpen && rightDrawerEnabled) rightDrawerWidthPx else 0f)
         }
-        var rightRevealPx by remember(rightDrawerOpen, rightDrawerWidthPx, rightDrawerEnabled) {
-            mutableFloatStateOf(if (rightDrawerOpen && rightDrawerEnabled) rightDrawerWidthPx else 0f)
+        var leftInitialized by remember { mutableStateOf(drawerWidthPx > 0f) }
+        var rightInitialized by remember { mutableStateOf(rightDrawerWidthPx > 0f) }
+        var lastLeftWidthPx by remember { mutableFloatStateOf(drawerWidthPx) }
+        var lastRightWidthPx by remember { mutableFloatStateOf(rightDrawerWidthPx) }
+        var isDraggingLeft by remember { mutableStateOf(false) }
+        var isDraggingRight by remember { mutableStateOf(false) }
+        val pendingVelocities = remember { FloatArray(2) }
+
+        val currentDrawerOpen by rememberUpdatedState(drawerOpen)
+        val currentRightDrawerOpen by rememberUpdatedState(rightDrawerOpen)
+        val currentRightDrawerEnabled by rememberUpdatedState(rightDrawerEnabled)
+        val currentOnDrawerOpenChange by rememberUpdatedState(onDrawerOpenChange)
+        val currentOnRightDrawerOpenChange by rememberUpdatedState(onRightDrawerOpenChange)
+        val currentReduceMotion by rememberUpdatedState(reduceMotion)
+        val currentSpringSpec by rememberUpdatedState(drawerSpringSpec)
+
+        LaunchedEffect(drawerOpen, drawerWidthPx, usesSidebar, reduceMotion) {
+            if (drawerWidthPx <= 0f) return@LaunchedEffect
+            val initVel = pendingVelocities[0]
+            pendingVelocities[0] = 0f
+            val widthChanged = drawerWidthPx != lastLeftWidthPx
+            lastLeftWidthPx = drawerWidthPx
+            leftOffsetAnim.updateBounds(lowerBound = -drawerWidthPx, upperBound = 0f)
+            val target = if (drawerOpen) 0f else -drawerWidthPx
+            if (!leftInitialized || usesSidebar || widthChanged) {
+                leftOffsetAnim.snapTo(target)
+                leftInitialized = true
+                return@LaunchedEffect
+            }
+            if (!isDraggingLeft && leftOffsetAnim.targetValue != target) {
+                leftOffsetAnim.animateTo(
+                    targetValue = target,
+                    animationSpec = drawerSpringSpec,
+                    initialVelocity = initVel,
+                )
+            }
+        }
+
+        LaunchedEffect(rightDrawerOpen, rightDrawerEnabled, rightDrawerWidthPx, reduceMotion) {
+            if (rightDrawerWidthPx <= 0f) return@LaunchedEffect
+            val initVel = pendingVelocities[1]
+            pendingVelocities[1] = 0f
+            val widthChanged = rightDrawerWidthPx != lastRightWidthPx
+            lastRightWidthPx = rightDrawerWidthPx
+            rightRevealAnim.updateBounds(lowerBound = 0f, upperBound = rightDrawerWidthPx)
+            val target = if (rightDrawerOpen && rightDrawerEnabled) rightDrawerWidthPx else 0f
+            if (!rightInitialized || widthChanged) {
+                rightRevealAnim.snapTo(target)
+                rightInitialized = true
+                return@LaunchedEffect
+            }
+            if (!isDraggingRight && rightRevealAnim.targetValue != target) {
+                rightRevealAnim.animateTo(
+                    targetValue = target,
+                    animationSpec = drawerSpringSpec,
+                    initialVelocity = initVel,
+                )
+            }
+        }
+
+        val leftVisible by remember(drawerWidthPx) {
+            derivedStateOf { drawerOpen || leftOffsetAnim.value > -drawerWidthPx + 0.5f }
+        }
+        val rightVisible by remember {
+            derivedStateOf { (rightDrawerOpen && rightDrawerEnabled) || rightRevealAnim.value > 0.5f }
         }
 
         BackHandler(enabled = rightDrawerOpen) {
@@ -237,15 +326,20 @@ fun SessionDrawerContainer(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .pointerInput(rightDrawerOpen, rightDrawerEnabled, rightDrawerWidthPx, mainPaneWidthPx) {
+                        .pointerInput(drawerWidthPx, rightDrawerWidthPx, mainPaneWidthPx, rightEdgeExclusionPx, flingVelocityPx) {
                             var dragStartX = 0f
                             var dragTarget = DrawerDragTarget.NONE
+                            var dragOffsetPx = 0f
+                            var velocityTracker = VelocityTracker()
                             detectHorizontalDragGestures(
                                 onDragStart = { start ->
                                     dragStartX = start.x
                                     dragTarget = DrawerDragTarget.NONE
+                                    pendingVelocities[1] = 0f
+                                    velocityTracker = VelocityTracker()
                                 },
                                 onHorizontalDrag = { change, dragAmount ->
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     if (dragTarget == DrawerDragTarget.NONE) {
                                         dragTarget = resolveInitialDrawerDragTarget(
                                             startX = dragStartX,
@@ -253,38 +347,72 @@ fun SessionDrawerContainer(
                                             containerWidthPx = mainPaneWidthPx,
                                             rightEdgeExclusionPx = rightEdgeExclusionPx,
                                             leftOpen = false,
-                                            rightOpen = rightDrawerOpen,
+                                            rightOpen = currentRightDrawerOpen,
                                             leftEnabled = false,
-                                            rightEnabled = rightDrawerEnabled,
+                                            rightEnabled = currentRightDrawerEnabled,
                                         )
+                                        if (dragTarget == DrawerDragTarget.RIGHT) {
+                                            dragOffsetPx = rightRevealAnim.value
+                                        }
                                     }
-                                    if (dragTarget == DrawerDragTarget.RIGHT) {
+                                    if (dragTarget == DrawerDragTarget.RIGHT && rightDrawerWidthPx > 0f) {
                                         change.consume()
-                                        rightRevealPx = stepDrawerDrag(
+                                        isDraggingRight = true
+                                        dragOffsetPx = stepDrawerDrag(
                                             target = dragTarget,
-                                            currentOffsetPx = rightRevealPx,
+                                            currentOffsetPx = dragOffsetPx,
                                             dragAmountX = dragAmount,
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
                                         )
+                                        val snapped = dragOffsetPx
+                                        scope.launch { rightRevealAnim.snapTo(snapped) }
                                     }
                                 },
                                 onDragEnd = {
-                                    if (dragTarget == DrawerDragTarget.RIGHT) {
+                                    if (dragTarget == DrawerDragTarget.RIGHT && rightDrawerWidthPx > 0f) {
+                                        val vx = velocityTracker.calculateVelocity().x
+                                        val wasOpen = currentRightDrawerOpen
                                         val open = settleDrawerDrag(
                                             target = dragTarget,
-                                            offsetPx = rightRevealPx,
+                                            offsetPx = dragOffsetPx,
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
-                                            wasOpen = rightDrawerOpen,
+                                            wasOpen = wasOpen,
+                                            velocityX = vx,
+                                            flingVelocityPxPerSec = flingVelocityPx,
                                         )
-                                        onRightDrawerOpenChange(open)
-                                        rightRevealPx = if (open) rightDrawerWidthPx else 0f
+                                        isDraggingRight = false
+                                        val target = if (open) rightDrawerWidthPx else 0f
+                                        val initVel = if (currentReduceMotion) 0f else -vx
+                                        if (open != wasOpen) {
+                                            pendingVelocities[1] = initVel
+                                            currentOnRightDrawerOpenChange(open)
+                                        } else {
+                                            pendingVelocities[1] = 0f
+                                            scope.launch {
+                                                rightRevealAnim.animateTo(
+                                                    targetValue = target,
+                                                    animationSpec = currentSpringSpec,
+                                                    initialVelocity = initVel,
+                                                )
+                                            }
+                                        }
                                     }
                                     dragTarget = DrawerDragTarget.NONE
                                 },
                                 onDragCancel = {
-                                    rightRevealPx = if (rightDrawerOpen) rightDrawerWidthPx else 0f
+                                    isDraggingRight = false
+                                    pendingVelocities[1] = 0f
+                                    if (dragTarget == DrawerDragTarget.RIGHT && rightDrawerWidthPx > 0f) {
+                                        val target = if (currentRightDrawerOpen && currentRightDrawerEnabled) rightDrawerWidthPx else 0f
+                                        scope.launch {
+                                            rightRevealAnim.animateTo(
+                                                targetValue = target,
+                                                animationSpec = currentSpringSpec,
+                                            )
+                                        }
+                                    }
                                     dragTarget = DrawerDragTarget.NONE
                                 },
                             )
@@ -292,11 +420,11 @@ fun SessionDrawerContainer(
                 ) {
                     content(true)
 
-                    if (rightDrawerOpen || rightRevealPx > 1f) {
+                    if (rightVisible) {
                         RightDrawerOverlay(
                             rightDrawerWidth = rightDrawerWidth,
                             rightDrawerWidthPx = rightDrawerWidthPx,
-                            rightRevealPx = rightRevealPx,
+                            rightRevealPxProvider = { rightRevealAnim.value },
                             onDismiss = { onRightDrawerOpenChange(false) },
                             content = rightDrawerContent,
                         )
@@ -307,30 +435,44 @@ fun SessionDrawerContainer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(drawerOpen, rightDrawerOpen, rightDrawerEnabled, drawerWidthPx, rightDrawerWidthPx, containerWidthPx) {
+                    .pointerInput(drawerWidthPx, rightDrawerWidthPx, containerWidthPx, rightEdgeExclusionPx, flingVelocityPx) {
                         var dragStartX = 0f
                         var dragTarget = DrawerDragTarget.NONE
+                        var dragOffsetPx = 0f
+                        var velocityTracker = VelocityTracker()
                         detectHorizontalDragGestures(
                             onDragStart = { start ->
                                 dragStartX = start.x
                                 dragTarget = DrawerDragTarget.NONE
+                                pendingVelocities[0] = 0f
+                                pendingVelocities[1] = 0f
+                                velocityTracker = VelocityTracker()
                             },
                             onHorizontalDrag = { change, dragAmount ->
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 if (dragTarget == DrawerDragTarget.NONE) {
                                     dragTarget = resolveInitialDrawerDragTarget(
                                         startX = dragStartX,
                                         dragDeltaX = dragAmount,
                                         containerWidthPx = containerWidthPx,
                                         rightEdgeExclusionPx = rightEdgeExclusionPx,
-                                        leftOpen = drawerOpen,
-                                        rightOpen = rightDrawerOpen,
+                                        leftOpen = currentDrawerOpen,
+                                        rightOpen = currentRightDrawerOpen,
                                         leftEnabled = true,
-                                        rightEnabled = rightDrawerEnabled,
+                                        rightEnabled = currentRightDrawerEnabled,
                                     )
+                                    dragOffsetPx = when (dragTarget) {
+                                        DrawerDragTarget.LEFT -> leftOffsetAnim.value
+                                        DrawerDragTarget.RIGHT -> rightRevealAnim.value
+                                        DrawerDragTarget.NONE,
+                                        DrawerDragTarget.IGNORE,
+                                        -> 0f
+                                    }
                                 }
                                 when (dragTarget) {
-                                    DrawerDragTarget.LEFT -> {
+                                    DrawerDragTarget.LEFT -> if (drawerWidthPx > 0f) {
                                         change.consume()
+                                        isDraggingLeft = true
                                         dragOffsetPx = stepDrawerDrag(
                                             target = dragTarget,
                                             currentOffsetPx = dragOffsetPx,
@@ -338,16 +480,21 @@ fun SessionDrawerContainer(
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
                                         )
+                                        val snapped = dragOffsetPx
+                                        scope.launch { leftOffsetAnim.snapTo(snapped) }
                                     }
-                                    DrawerDragTarget.RIGHT -> {
+                                    DrawerDragTarget.RIGHT -> if (rightDrawerWidthPx > 0f) {
                                         change.consume()
-                                        rightRevealPx = stepDrawerDrag(
+                                        isDraggingRight = true
+                                        dragOffsetPx = stepDrawerDrag(
                                             target = dragTarget,
-                                            currentOffsetPx = rightRevealPx,
+                                            currentOffsetPx = dragOffsetPx,
                                             dragAmountX = dragAmount,
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
                                         )
+                                        val snapped = dragOffsetPx
+                                        scope.launch { rightRevealAnim.snapTo(snapped) }
                                     }
                                     DrawerDragTarget.NONE,
                                     DrawerDragTarget.IGNORE,
@@ -355,28 +502,63 @@ fun SessionDrawerContainer(
                                 }
                             },
                             onDragEnd = {
+                                val vx = velocityTracker.calculateVelocity().x
                                 when (dragTarget) {
-                                    DrawerDragTarget.LEFT -> {
+                                    DrawerDragTarget.LEFT -> if (drawerWidthPx > 0f) {
+                                        val wasOpen = currentDrawerOpen
                                         val open = settleDrawerDrag(
                                             target = dragTarget,
                                             offsetPx = dragOffsetPx,
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
-                                            wasOpen = drawerOpen,
+                                            wasOpen = wasOpen,
+                                            velocityX = vx,
+                                            flingVelocityPxPerSec = flingVelocityPx,
                                         )
-                                        onDrawerOpenChange(open)
-                                        dragOffsetPx = if (open) 0f else -drawerWidthPx
+                                        isDraggingLeft = false
+                                        val target = if (open) 0f else -drawerWidthPx
+                                        val initVel = if (currentReduceMotion) 0f else vx
+                                        if (open != wasOpen) {
+                                            pendingVelocities[0] = initVel
+                                            currentOnDrawerOpenChange(open)
+                                        } else {
+                                            pendingVelocities[0] = 0f
+                                            scope.launch {
+                                                leftOffsetAnim.animateTo(
+                                                    targetValue = target,
+                                                    animationSpec = currentSpringSpec,
+                                                    initialVelocity = initVel,
+                                                )
+                                            }
+                                        }
                                     }
-                                    DrawerDragTarget.RIGHT -> {
+                                    DrawerDragTarget.RIGHT -> if (rightDrawerWidthPx > 0f) {
+                                        val wasOpen = currentRightDrawerOpen
                                         val open = settleDrawerDrag(
                                             target = dragTarget,
-                                            offsetPx = rightRevealPx,
+                                            offsetPx = dragOffsetPx,
                                             leftWidthPx = drawerWidthPx,
                                             rightWidthPx = rightDrawerWidthPx,
-                                            wasOpen = rightDrawerOpen,
+                                            wasOpen = wasOpen,
+                                            velocityX = vx,
+                                            flingVelocityPxPerSec = flingVelocityPx,
                                         )
-                                        onRightDrawerOpenChange(open)
-                                        rightRevealPx = if (open) rightDrawerWidthPx else 0f
+                                        isDraggingRight = false
+                                        val target = if (open) rightDrawerWidthPx else 0f
+                                        val initVel = if (currentReduceMotion) 0f else -vx
+                                        if (open != wasOpen) {
+                                            pendingVelocities[1] = initVel
+                                            currentOnRightDrawerOpenChange(open)
+                                        } else {
+                                            pendingVelocities[1] = 0f
+                                            scope.launch {
+                                                rightRevealAnim.animateTo(
+                                                    targetValue = target,
+                                                    animationSpec = currentSpringSpec,
+                                                    initialVelocity = initVel,
+                                                )
+                                            }
+                                        }
                                     }
                                     DrawerDragTarget.NONE,
                                     DrawerDragTarget.IGNORE,
@@ -385,8 +567,33 @@ fun SessionDrawerContainer(
                                 dragTarget = DrawerDragTarget.NONE
                             },
                             onDragCancel = {
-                                dragOffsetPx = if (drawerOpen) 0f else -drawerWidthPx
-                                rightRevealPx = if (rightDrawerOpen) rightDrawerWidthPx else 0f
+                                isDraggingLeft = false
+                                isDraggingRight = false
+                                when (dragTarget) {
+                                    DrawerDragTarget.LEFT -> if (drawerWidthPx > 0f) {
+                                        pendingVelocities[0] = 0f
+                                        val leftTarget = if (currentDrawerOpen) 0f else -drawerWidthPx
+                                        scope.launch {
+                                            leftOffsetAnim.animateTo(
+                                                targetValue = leftTarget,
+                                                animationSpec = currentSpringSpec,
+                                            )
+                                        }
+                                    }
+                                    DrawerDragTarget.RIGHT -> if (rightDrawerWidthPx > 0f) {
+                                        pendingVelocities[1] = 0f
+                                        val rightTarget = if (currentRightDrawerOpen && currentRightDrawerEnabled) rightDrawerWidthPx else 0f
+                                        scope.launch {
+                                            rightRevealAnim.animateTo(
+                                                targetValue = rightTarget,
+                                                animationSpec = currentSpringSpec,
+                                            )
+                                        }
+                                    }
+                                    DrawerDragTarget.NONE,
+                                    DrawerDragTarget.IGNORE,
+                                    -> Unit
+                                }
                                 dragTarget = DrawerDragTarget.NONE
                             },
                         )
@@ -394,13 +601,23 @@ fun SessionDrawerContainer(
             ) {
                 content(false)
 
-                if (drawerOpen || dragOffsetPx > -drawerWidthPx + 1f) {
-                    val scrimAlpha = ((drawerWidthPx + dragOffsetPx) / drawerWidthPx).coerceIn(0f, 1f) * 0.45f
+                if (leftVisible) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(colors.canvas.copy(alpha = scrimAlpha))
-                            .clickable { onDrawerOpenChange(false) },
+                            .graphicsLayer {
+                                alpha = if (drawerWidthPx > 0f) {
+                                    ((drawerWidthPx + leftOffsetAnim.value) / drawerWidthPx).coerceIn(0f, 1f) * 0.45f
+                                } else {
+                                    0f
+                                }
+                            }
+                            .background(colors.canvas)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClickLabel = "Close sessions sidebar",
+                            ) { onDrawerOpenChange(false) },
                     )
                     DrawerPanelContent(
                         drawerSlice = drawerSlice,
@@ -431,18 +648,19 @@ fun SessionDrawerContainer(
                         onArchiveSession = onArchiveSession,
                         onDeleteSession = onDeleteSession,
                         modifier = Modifier
-                            .offset { IntOffset(dragOffsetPx.roundToInt(), 0) }
+                            .graphicsLayer { translationX = leftOffsetAnim.value }
                             .width(drawerWidth)
                             .fillMaxHeight()
-                            .background(colors.codeBand),
+                            .background(colors.codeBand)
+                            .pointerInput(Unit) { detectTapGestures {} },
                     )
                 }
 
-                if (rightDrawerOpen || rightRevealPx > 1f) {
+                if (rightVisible) {
                     RightDrawerOverlay(
                         rightDrawerWidth = rightDrawerWidth,
                         rightDrawerWidthPx = rightDrawerWidthPx,
-                        rightRevealPx = rightRevealPx,
+                        rightRevealPxProvider = { rightRevealAnim.value },
                         onDismiss = { onRightDrawerOpenChange(false) },
                         content = rightDrawerContent,
                     )
@@ -516,29 +734,36 @@ fun SessionDrawerContainer(
 private fun BoxScope.RightDrawerOverlay(
     rightDrawerWidth: Dp,
     rightDrawerWidthPx: Float,
-    rightRevealPx: Float,
+    rightRevealPxProvider: () -> Float,
     onDismiss: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
-    val scrimAlpha = (rightRevealPx / rightDrawerWidthPx).coerceIn(0f, 1f) * 0.45f
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.canvas.copy(alpha = scrimAlpha))
-            .clickable { onDismiss() },
+            .graphicsLayer {
+                alpha = if (rightDrawerWidthPx > 0f) {
+                    (rightRevealPxProvider() / rightDrawerWidthPx).coerceIn(0f, 1f) * 0.45f
+                } else {
+                    0f
+                }
+            }
+            .background(colors.canvas)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClickLabel = "Close side questions",
+            ) { onDismiss() },
     )
     Row(
         modifier = Modifier
             .align(Alignment.CenterEnd)
-            .offset { IntOffset((rightDrawerWidthPx - rightRevealPx).roundToInt(), 0) }
+            .graphicsLayer { translationX = rightDrawerWidthPx - rightRevealPxProvider() }
             .width(rightDrawerWidth)
             .fillMaxHeight()
             .background(colors.codeBand)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) {},
+            .pointerInput(Unit) { detectTapGestures {} },
     ) {
         Box(
             modifier = Modifier
@@ -722,6 +947,10 @@ private fun DrawerPanelContent(
             }
         }
 
+        if (drawerSlice.quotaGroups.isNotEmpty()) {
+            DrawerQuotaCard(groups = drawerSlice.quotaGroups)
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -746,6 +975,113 @@ private fun DrawerPanelContent(
                     size = OpenCodeIconSize.Small.dp,
                     tint = colors.text,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerQuotaCard(
+    groups: List<DrawerQuotaGroupItem>,
+) {
+    val colors = OpenCodeTheme.colors
+    val cardShape = RoundedCornerShape(OpenCodeRadius.card)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(colors.groupedCard)
+            .openCodeHairline(cardShape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        groups.forEach { group ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = group.label,
+                    style = OpenCodeTextStyles.caption2,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(56.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    group.buckets.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pair.forEach { bucket ->
+                                val barColor = when (bucket.tint) {
+                                    QuotaBarTint.Destructive -> colors.destructive
+                                    QuotaBarTint.Warning -> colors.warning
+                                    QuotaBarTint.Normal -> colors.accent
+                                    QuotaBarTint.Disabled -> colors.border
+                                }
+                                val valueColor = when (bucket.tint) {
+                                    QuotaBarTint.Destructive,
+                                    QuotaBarTint.Warning,
+                                    -> barColor
+                                    QuotaBarTint.Normal,
+                                    QuotaBarTint.Disabled,
+                                    -> colors.secondaryText
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.Start),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = bucket.windowLabel,
+                                            style = OpenCodeTextStyles.caption2,
+                                            color = colors.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = bucket.statusLabel,
+                                            style = OpenCodeTextStyles.caption2,
+                                            color = valueColor,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.border),
+                                    ) {
+                                        if (bucket.fillFraction > 0f) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(bucket.fillFraction)
+                                                    .height(4.dp)
+                                                    .clip(CircleShape)
+                                                    .background(barColor),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -795,7 +1131,8 @@ private fun CatchUpStack(
                 .openCodeHairline(cardShape)
                 .pointerInput(top.sessionId.value) {
                     detectHorizontalDragGestures(
-                        onHorizontalDrag = { _, dragAmount ->
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
                             if (!reduceMotion) offsetX += dragAmount
                         },
                         onDragEnd = {

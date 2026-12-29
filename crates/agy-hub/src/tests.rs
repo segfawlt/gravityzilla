@@ -2736,3 +2736,49 @@ for raw in sys.stdin:
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn new_sessions_default_to_auto_and_honor_configured_default_mode() {
+    let paths = temp_paths("default-mode");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+    let cwd = paths.state_dir.to_string_lossy().to_string();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (st_auto, body_auto) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "title": "Default auto" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_auto, 201);
+    let sess_auto: SessionSummaryLite = serde_json::from_str(&body_auto).unwrap();
+    assert_eq!(sess_auto.mode, PermissionMode::Auto);
+
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.runtime_config.auto_mode.default_mode = Some(PermissionMode::Plan);
+    }
+
+    let (st_plan, body_plan) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": cwd, "title": "Configured plan" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(st_plan, 201);
+    let sess_plan: SessionSummaryLite = serde_json::from_str(&body_plan).unwrap();
+    assert_eq!(sess_plan.mode, PermissionMode::Plan);
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

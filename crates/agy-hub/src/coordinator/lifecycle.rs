@@ -6,7 +6,7 @@ use std::time::Duration;
 use agy_core::security::validate_worktree_slug;
 use agy_protocol::session::{
     BtwTab, ChatMessage, EffortLevel, GitSummary, LifecycleState, MarginPreview, MarginSummary,
-    PermissionMode, ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase,
+    ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase,
     SessionSummaryLite,
 };
 use agy_protocol::triage::{TriageActor, TriageMeta};
@@ -295,7 +295,7 @@ impl AppContext {
                         false,
                         EffortLevel::Medium,
                         EffortLevel::Medium,
-                        PermissionMode::Default,
+                        meta.default_permission_mode(),
                     ),
                 };
             let model_provider_slug = model.provider_slug().to_string();
@@ -961,7 +961,7 @@ impl AppContext {
                 model_name: model.name.clone(),
                 desired_effort: EffortLevel::Medium,
                 effective_effort: EffortLevel::Medium,
-                mode: PermissionMode::Default,
+                mode: meta.default_permission_mode(),
                 provider: ProviderKind::AntigravityAcp,
                 provider_slug: Some("antigravity".into()),
                 acp_session_id: Some(trimmed_acp.to_string()),
@@ -1110,7 +1110,7 @@ impl AppContext {
                     model_name: "Carbon Tasks".into(),
                     desired_effort: EffortLevel::Medium,
                     effective_effort: EffortLevel::Medium,
-                    mode: PermissionMode::Default,
+                    mode: meta.default_permission_mode(),
                     last_message_preview: last_preview,
                     provider: ProviderKind::GeminiWebTasks,
                     provider_slug: Some("gemini-web".into()),

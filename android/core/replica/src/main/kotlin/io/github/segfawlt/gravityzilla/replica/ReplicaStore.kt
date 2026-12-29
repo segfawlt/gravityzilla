@@ -348,6 +348,8 @@ class ReplicaStore(
     fun updateSummary(summary: SessionSummaryLite) {
         synchronized(lock) {
             val cur = _snapshot.value
+            val existing = cur.sessions[summary.id]
+            if (existing != null && summary.rev < existing.rev) return
             val nextDetail = cur.activeDetail?.let { det ->
                 if (det.summary.id == summary.id) det.copy(summary = summary) else det
             }

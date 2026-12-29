@@ -65,9 +65,7 @@ import io.github.segfawlt.gravityzilla.ui.openCodeHairline
 import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.EffortLevel
 import io.github.segfawlt.gravityzilla.wire.ModelEntry
-import io.github.segfawlt.gravityzilla.wire.PermissionMode
 import io.github.segfawlt.gravityzilla.wire.PromptDelivery
-import io.github.segfawlt.gravityzilla.wire.QuotaSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,12 +83,10 @@ fun SessionViewComposer(
     availableCommands: List<String>,
     models: List<ModelEntry>,
     pinnedModelIds: List<String>,
-    quota: QuotaSnapshot,
     activeModelId: String?,
     activeModelName: String,
     activeProviderSlug: String,
     activeEffort: EffortLevel?,
-    activeMode: PermissionMode,
     isWorking: Boolean,
     pendingOutbox: PendingOutboxPrompt?,
     onDraftChange: (String) -> Unit,
@@ -102,7 +98,7 @@ fun SessionViewComposer(
     onRetryOutbox: () -> Unit,
     onDismissOutbox: () -> Unit,
     onOpenBtw: () -> Unit,
-    onSelectModel: (modelId: String?, effort: EffortLevel?, mode: PermissionMode?) -> Unit,
+    onSelectModel: (modelId: String?, effort: EffortLevel?) -> Unit,
     onTogglePinModel: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -465,13 +461,11 @@ fun SessionViewComposer(
         OnePickerSheet(
             models = models,
             pinnedModelIds = pinnedModelIds,
-            quota = quota,
             activeModelId = activeModelId,
             activeEffort = activeEffort,
-            activeMode = activeMode,
             onDismiss = { showPicker = false },
-            onSelectModel = { id, eff, mode ->
-                onSelectModel(id, eff, mode)
+            onSelectModel = { id, eff ->
+                onSelectModel(id, eff)
                 showPicker = false
             },
             onTogglePin = onTogglePinModel,
@@ -523,18 +517,15 @@ private fun OnePickerChip(
 private fun OnePickerSheet(
     models: List<ModelEntry>,
     pinnedModelIds: List<String>,
-    quota: QuotaSnapshot,
     activeModelId: String?,
     activeEffort: EffortLevel?,
-    activeMode: PermissionMode,
     onDismiss: () -> Unit,
-    onSelectModel: (String?, EffortLevel?, PermissionMode?) -> Unit,
+    onSelectModel: (String?, EffortLevel?) -> Unit,
     onTogglePin: (String) -> Unit,
 ) {
     val colors = OpenCodeTheme.colors
     var query by remember { mutableStateOf("") }
     var selectedEffort by remember { mutableStateOf(activeEffort) }
-    var selectedMode by remember { mutableStateOf(activeMode) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val filtered = remember(models, query, pinnedModelIds) {
@@ -566,92 +557,10 @@ private fun OnePickerSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Model, Effort & Mode",
+                text = "Model & Effort",
                 style = OpenCodeTextStyles.headline,
                 color = colors.text,
             )
-
-            if (quota.groups.isNotEmpty()) {
-                val quotaShape = RoundedCornerShape(OpenCodeRadius.control)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(quotaShape)
-                        .background(colors.codeBand)
-                        .openCodeHairline(quotaShape)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    quota.groups.forEach { group ->
-                        group.buckets.forEach { bucket ->
-                            val usedPct = (100 - bucket.remainingPct).coerceIn(0, 100)
-                            val barColor = when {
-                                usedPct >= 95 -> colors.destructive
-                                usedPct >= 80 -> colors.warning
-                                else -> colors.accent
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = "${group.shortName.ifBlank { group.name }} · ${bucket.window}",
-                                        style = OpenCodeTextStyles.caption2,
-                                        color = colors.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = "$usedPct% used",
-                                        style = OpenCodeTextStyles.caption2,
-                                        color = if (usedPct >= 80) barColor else colors.secondaryText,
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 4.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.border),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(usedPct / 100f)
-                                            .heightIn(min = 4.dp)
-                                            .clip(CircleShape)
-                                            .background(barColor),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PermissionMode.entries.forEach { mode ->
-                    val selected = mode == selectedMode
-                    val shape = RoundedCornerShape(OpenCodeRadius.control)
-                    Text(
-                        text = mode.name.lowercase().replaceFirstChar { it.uppercase() },
-                        style = OpenCodeTextStyles.caption2,
-                        color = if (selected) colors.accent else colors.secondaryText,
-                        modifier = Modifier
-                            .clip(shape)
-                            .background(if (selected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
-                            .openCodeHairline(shape)
-                            .clickable {
-                                selectedMode = mode
-                                onSelectModel(null, null, mode)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -670,7 +579,7 @@ private fun OnePickerSheet(
                             .openCodeHairline(shape)
                             .clickable {
                                 selectedEffort = effort
-                                onSelectModel(null, effort, null)
+                                onSelectModel(null, effort)
                             }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
@@ -699,7 +608,7 @@ private fun OnePickerSheet(
                             .fillMaxWidth()
                             .clip(rowShape)
                             .background(if (selected) colors.accent.copy(alpha = 0.14f) else colors.canvas)
-                            .clickable { onSelectModel(model.id, selectedEffort, selectedMode) }
+                            .clickable { onSelectModel(model.id, selectedEffort) }
                             .padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),

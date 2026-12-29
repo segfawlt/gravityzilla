@@ -10,6 +10,8 @@ import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
 import io.github.segfawlt.gravityzilla.wire.MarkReadRequest
+import io.github.segfawlt.gravityzilla.wire.PatchSessionModelRequest
+import io.github.segfawlt.gravityzilla.wire.PermissionMode
 import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
 import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
 import io.github.segfawlt.gravityzilla.wire.SessionId
@@ -21,6 +23,7 @@ import java.io.File
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,9 +51,18 @@ class ViewModelLifecycleTest {
     private val requestOrder = CopyOnWriteArrayList<String>()
     private val toastActionCalls = CopyOnWriteArrayList<Pair<String, ActionReplyRequest>>()
     private val btwActionCalls = CopyOnWriteArrayList<BtwActionRequest>()
+    private val modelPatchCalls = CopyOnWriteArrayList<Pair<String, PatchSessionModelRequest>>()
 
     @Volatile
     private var failNextPrompt: Boolean = false
+
+    @Volatile
+    private var sessionModeOverride: PermissionMode? = null
+
+    @Volatile
+    private var lastPatchedMode: PermissionMode? = null
+
+    private val mockSessionRev = AtomicLong(8L)
 
     @Volatile
     private var healthStatusCode: Int = 200
@@ -85,7 +97,11 @@ class ViewModelLifecycleTest {
         requestOrder.clear()
         toastActionCalls.clear()
         btwActionCalls.clear()
+        modelPatchCalls.clear()
         failNextPrompt = false
+        sessionModeOverride = null
+        lastPatchedMode = null
+        mockSessionRev.set(8L)
         healthStatusCode = 200
         healthDelayMs = 0L
         activeEpoch = 9L
@@ -125,12 +141,17 @@ class ViewModelLifecycleTest {
                             BootstrapResponse.serializer(),
                             readFixture("bootstrap.json"),
                         )
-                        val adjustedSessions = if (activeEpoch != 9L) {
-                            rawBoot.sessions.map {
-                                it.copy(lastCompletedTurnSeq = 1L, lastReadSeq = 1L, unreadDone = false)
+                        val adjustedSessions = rawBoot.sessions.map { s ->
+                            val withEpoch = if (activeEpoch != 9L) {
+                                s.copy(lastCompletedTurnSeq = 1L, lastReadSeq = 1L, unreadDone = false)
+                            } else {
+                                s
                             }
-                        } else {
-                            rawBoot.sessions
+                            if (s.id.value == "sess-1" && sessionModeOverride != null) {
+                                withEpoch.copy(mode = sessionModeOverride!!)
+                            } else {
+                                withEpoch
+                            }
                         }
                         val boot = rawBoot.copy(
                             hubEpoch = activeEpoch,
@@ -182,16 +203,34 @@ class ViewModelLifecycleTest {
                         }
                     }
 
+                    path == "/v1/sessions/sess-1/model" -> {
+                        val parsed = AgyWireJson.decodeFromString(
+                            PatchSessionModelRequest.serializer(),
+                            request.body.readUtf8(),
+                        )
+                        modelPatchCalls.add("sess-1" to parsed)
+                        parsed.mode?.let { lastPatchedMode = it }
+                        val modeStr = (lastPatchedMode ?: sessionModeOverride ?: PermissionMode.AUTO).name.lowercase()
+                        val rev = mockSessionRev.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody(
+                                """{"id":"sess-1","rev":$rev,"title":"Auth refactor","repo_group":"gravityzilla","cwd":"/tmp","mode":"$modeStr","triage":{"rev":4,"cluster":"mobile"}}""",
+                            )
+                    }
+
                     path.startsWith("/v1/sessions/sess-1/read") -> {
                         val parsed = AgyWireJson.decodeFromString(
                             MarkReadRequest.serializer(),
                             request.body.readUtf8(),
                         )
                         readCalls.add(parsed)
+                        val modeStr = (lastPatchedMode ?: sessionModeOverride ?: PermissionMode.AUTO).name.lowercase()
+                        val rev = mockSessionRev.incrementAndGet()
                         MockResponse()
                             .setResponseCode(200)
                             .setBody(
-                                """{"id":"sess-1","rev":8,"title":"Auth refactor","repo_group":"gravityzilla","cwd":"/tmp","last_completed_turn_seq":${parsed.upToSeq},"last_read_seq":${parsed.upToSeq},"unread_done":false,"triage":{"rev":4,"cluster":"mobile"}}""",
+                                """{"id":"sess-1","rev":$rev,"title":"Auth refactor","repo_group":"gravityzilla","cwd":"/tmp","mode":"$modeStr","last_completed_turn_seq":${parsed.upToSeq},"last_read_seq":${parsed.upToSeq},"unread_done":false,"triage":{"rev":4,"cluster":"mobile"}}""",
                             )
                     }
 
@@ -221,10 +260,13 @@ class ViewModelLifecycleTest {
                             SessionDetailEnvelope.serializer(),
                             readFixture("session_detail.json"),
                         )
-                        val adjSummary = if (activeEpoch != 9L) {
-                            rawDet.summary.copy(lastCompletedTurnSeq = 1L, lastReadSeq = 1L, unreadDone = false)
-                        } else {
-                            rawDet.summary
+                        val adjSummary = run {
+                            val withEpoch = if (activeEpoch != 9L) {
+                                rawDet.summary.copy(lastCompletedTurnSeq = 1L, lastReadSeq = 1L, unreadDone = false)
+                            } else {
+                                rawDet.summary
+                            }
+                            sessionModeOverride?.let { withEpoch.copy(mode = it) } ?: withEpoch
                         }
                         val detail = rawDet.copy(
                             hubEpoch = activeEpoch,
@@ -835,6 +877,65 @@ class ViewModelLifecycleTest {
         assertTrue(btwActionCalls[0] is BtwActionRequest.NewTab)
         assertEquals("First question", (btwActionCalls[1] as BtwActionRequest.Prompt).text)
         assertEquals("Second draft typed mid-flight", coordinator.uiState.value.currentBtwDraft())
+        coordinator.close()
+    }
+
+    @Test
+    fun defaultModeSessionUpgradesToAutoWhilePlanStaysUntouched() {
+        sessionModeOverride = PermissionMode.DEFAULT
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1") &&
+                coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode == PermissionMode.DEFAULT &&
+                readCalls.isNotEmpty()
+        }
+
+        coordinator.updatePromptDraft("Run check")
+        coordinator.sendCurrentPrompt()
+        waitUntil { promptCalls.isNotEmpty() }
+        assertEquals(1, modelPatchCalls.size)
+        assertEquals(PermissionMode.AUTO, modelPatchCalls[0].second.mode)
+        assertEquals(PermissionMode.AUTO, coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode)
+
+        lastPatchedMode = PermissionMode.PLAN
+        mockSessionRev.set(20L)
+        coordinator.replicaStore.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 9L,
+                seq = 40L,
+                payload = HubPayload.SessionUpsert(
+                    session = SessionSummaryLite(
+                        id = SessionId("sess-1"),
+                        rev = 20L,
+                        title = "Auth refactor",
+                        repoGroup = "gravityzilla",
+                        cwd = "/tmp",
+                        mode = PermissionMode.PLAN,
+                    ),
+                ),
+            ),
+        )
+        waitUntil {
+            coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode == PermissionMode.PLAN
+        }
+
+        coordinator.patchSessionModel(modelId = "gemini-2.5-pro")
+        waitUntil {
+            modelPatchCalls.size == 2 &&
+                coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.rev == 21L
+        }
+        assertNull(modelPatchCalls[1].second.mode)
+        assertEquals(PermissionMode.PLAN, coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode)
+        coordinator.updatePromptDraft("Plan step")
+        coordinator.sendCurrentPrompt()
+        waitUntil { promptCalls.size == 2 }
+        assertEquals(2, modelPatchCalls.size)
+        assertEquals(PermissionMode.PLAN, coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.mode)
         coordinator.close()
     }
 }

@@ -526,4 +526,23 @@ class ReplicaStoreTest {
         )
         assertEquals("tabB", store.current().activeDetail!!.activeBtwTab)
     }
+
+    @Test
+    fun updateSummaryDropsStaleRevisionsAndAppliesEqualOrNewerRevisions() {
+        val store = ReplicaStore()
+        val s1 = SessionSummaryLite(id = SessionId("s1"), rev = 5L, title = "Rev 5")
+        store.updateSummary(s1)
+        assertEquals("Rev 5", store.current().sessions[s1.id]?.title)
+
+        store.updateSummary(s1.copy(rev = 4L, title = "Stale rev 4"))
+        assertEquals("Rev 5", store.current().sessions[s1.id]?.title)
+        assertEquals(5L, store.current().sessions[s1.id]?.rev)
+
+        store.updateSummary(s1.copy(rev = 5L, title = "Equal rev 5"))
+        assertEquals("Equal rev 5", store.current().sessions[s1.id]?.title)
+
+        store.updateSummary(s1.copy(rev = 6L, title = "Newer rev 6"))
+        assertEquals("Newer rev 6", store.current().sessions[s1.id]?.title)
+        assertEquals(6L, store.current().sessions[s1.id]?.rev)
+    }
 }

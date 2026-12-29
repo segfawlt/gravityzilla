@@ -741,18 +741,38 @@ class AgySessionCoordinator(
     }
 
     private fun dispatchOutboxPrompt(entry: PendingOutboxPrompt) {
-        val remote = client ?: run {
-            _uiState.update {
-                it.copy(
-                    pendingOutbox = entry.copy(
-                        sending = false,
-                        errorMessage = "Not connected to agy-hub",
-                    ),
-                )
+        val (gen, remote) = synchronized(connectionLock) {
+            val active = client ?: run {
+                _uiState.update {
+                    it.copy(
+                        pendingOutbox = entry.copy(
+                            sending = false,
+                            errorMessage = "Not connected to agy-hub",
+                        ),
+                    )
+                }
+                return
             }
-            return
+            connectionGen to active
         }
         scope.launch {
+            val summary = replicaStore.current().sessions[entry.sessionId]
+            if (summary != null && summary.mode == PermissionMode.DEFAULT) {
+                runCatching {
+                    remote.patchModel(
+                        entry.sessionId.value,
+                        PatchSessionModelRequest(expectedRev = summary.rev, mode = PermissionMode.AUTO),
+                    )
+                }.onSuccess { updated ->
+                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                        replicaStore.updateSummary(updated)
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                }
+            }
+            if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@launch
             runCatching {
                 remote.sendPrompt(
                     sessionId = entry.sessionId.value,
@@ -764,6 +784,7 @@ class AgySessionCoordinator(
                     ),
                 )
             }.onSuccess { ack ->
+                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
                 ack.session?.let { replicaStore.updateSummary(it) }
                 mutatedPromptDraftIds.add(entry.sessionId.value)
                 _uiState.update {
@@ -776,6 +797,7 @@ class AgySessionCoordinator(
                 }
                 scheduleDraftPersist()
             }.onFailure { err ->
+                if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onFailure
                 _uiState.update {
                     it.copy(
                         pendingOutbox = entry.copy(
@@ -810,26 +832,33 @@ class AgySessionCoordinator(
         locked: Boolean? = null,
         forceInterrupt: Boolean = false,
     ) {
-        val remote = client ?: return
+        val (gen, remote) = synchronized(connectionLock) {
+            connectionGen to (client ?: return)
+        }
         val sid = _uiState.value.viewedSessionId ?: return
         val snap = replicaStore.current()
         val summary = snap.sessions[sid] ?: return
+        val effectiveMode = mode ?: PermissionMode.AUTO.takeIf { summary.mode == PermissionMode.DEFAULT }
         val req = PatchSessionModelRequest(
             expectedRev = summary.rev,
             modelId = modelId,
             desiredEffort = desiredEffort,
-            mode = mode,
+            mode = effectiveMode,
             locked = locked,
             forceInterruptExpectedSeq = if (forceInterrupt) snap.lastSeq else null,
         )
         scope.launch {
             runCatching { remote.patchModel(sid.value, req) }
                 .onSuccess { updated ->
+                    if (synchronized(connectionLock) { connectionGen != gen || client !== remote }) return@onSuccess
                     replicaStore.updateSummary(updated)
                     _uiState.update { it.copy(replica = replicaStore.current()) }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
+                    if (err is CancellationException) throw err
+                    if (synchronized(connectionLock) { connectionGen == gen && client === remote }) {
+                        _uiState.update { it.copy(snackbarMessage = err.message ?: "Model update failed") }
+                    }
                 }
         }
     }
@@ -930,6 +959,10 @@ class AgySessionCoordinator(
         modelId: String?,
         parentId: String?,
     ) {
+        val expectedGen = synchronized(connectionLock) {
+            if (client !== remote) return
+            connectionGen
+        }
         runCatching {
             remote.createSession(
                 CreateSessionRequest(
@@ -942,11 +975,29 @@ class AgySessionCoordinator(
                 ),
             )
         }.onSuccess { created ->
-            replicaStore.updateSummary(created)
+            if (synchronized(connectionLock) { connectionGen != expectedGen || client !== remote }) return@onSuccess
+            val finalSummary = if (created.mode == PermissionMode.DEFAULT) {
+                runCatching {
+                    remote.patchModel(
+                        created.id.value,
+                        PatchSessionModelRequest(expectedRev = created.rev, mode = PermissionMode.AUTO),
+                    )
+                }.getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    created
+                }
+            } else {
+                created
+            }
+            if (synchronized(connectionLock) { connectionGen != expectedGen || client !== remote }) return@onSuccess
+            replicaStore.updateSummary(finalSummary)
             _uiState.update { it.copy(replica = replicaStore.current()) }
-            selectSession(created.id)
+            selectSession(finalSummary.id)
         }.onFailure { err ->
-            _uiState.update { it.copy(snackbarMessage = err.message ?: "Create session failed") }
+            if (err is CancellationException) throw err
+            if (synchronized(connectionLock) { connectionGen == expectedGen && client === remote }) {
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "Create session failed") }
+            }
         }
     }
 
