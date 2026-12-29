@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use agy_protocol::session::{SessionId, SessionPhase, SessionSummaryLite};
-use agy_protocol::triage::{BoardColumn, BoardDisposition, TriageAlert, derive_board_column};
+use agy_protocol::triage::{BoardColumn, BoardDisposition, TriageAlert};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -14,8 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::spinner_frame;
 use crate::markdown::pad_line_full_width;
 use crate::queries::sessions::{
-    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection, board_column_index,
-    build_board_hierarchy,
+    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection, build_board_hierarchy,
 };
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{BoardViewMode, ClientViewState, UiHitMap};
@@ -165,28 +164,12 @@ fn compute_visual_selected_ids(
     let Some(cursor_id) = view.board_cursor_id.as_ref() else {
         return set;
     };
-    let order: Vec<SessionId> = if is_ltree {
-        hier.ltree_order.clone()
-    } else if let Some(cur_col) = replica.sessions.get(cursor_id).and_then(derive_board_column) {
-        let mut ids = Vec::new();
-        for repo in &hier.repos {
-            if repo.folded {
-                continue;
-            }
-            if let Some(col_idx) = board_column_index(cur_col) {
-                for r in &repo.subrows {
-                    if let Some(ref id) = r.cells[col_idx] {
-                        ids.push(id.clone());
-                    }
-                }
-            } else if hier.effective_show_parked {
-                ids.extend(repo.parked_cards.iter().cloned());
-            }
-        }
-        ids
-    } else {
-        hier.visible_ids.clone()
-    };
+    let order = crate::queries::sessions::board_selection_order(
+        replica,
+        hier,
+        is_ltree,
+        Some(cursor_id),
+    );
     if order.is_empty() {
         return set;
     }

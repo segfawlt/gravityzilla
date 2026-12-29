@@ -3359,3 +3359,115 @@ fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card
         } if session_id == &s_gamma.id
     )));
 }
+
+#[test]
+fn board_visual_selection_lock_paired_and_ltree() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut s1 = sample_session("s1", 1, "Later 1");
+    s1.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut s2 = sample_session("s2", 2, "Later 2");
+    s2.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut s3 = sample_session("s3", 3, "Later 3");
+    s3.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut p1 = sample_session("p1", 4, "Parked 1");
+    p1.lifecycle = agy_protocol::session::LifecycleState::Active {
+        slot_number: Some(4),
+        parked: true,
+    };
+    let mut p2 = sample_session("p2", 5, "Parked 2");
+    p2.lifecycle = agy_protocol::session::LifecycleState::Active {
+        slot_number: Some(5),
+        parked: true,
+    };
+    let mut r1 = sample_session("r1", 6, "Running 1");
+    r1.phase = agy_protocol::session::SessionPhase::Working;
+
+    for s in [&s1, &s2, &s3, &p1, &p2, &r1] {
+        app.replica.sessions.insert(s.id.clone(), s.clone());
+    }
+    app.view.fullscreen_board = true;
+    app.view.board_show_parked = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_visual.toggle(s1.id.0.clone());
+    app.view.board_cursor_id = Some(s3.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    fn bar_fg(term: &Terminal<TestBackend>, hit_map: &crate::state::view::UiHitMap, id: &SessionId) -> ratatui::style::Color {
+        let rect = hit_map
+            .board_cards
+            .iter()
+            .find(|(_, _, cid)| cid == id)
+            .map(|(r, _, _)| *r)
+            .expect("card rendered");
+        term.backend().buffer()[(rect.x, rect.y)].fg
+    }
+
+    // PairedColumns: s1..=s3 selected in Later; s2 gets visual accent, r1 and parked cards do not.
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &s2.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &r1.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p1.id),
+        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+    );
+
+    // Parked range selection inside Later column when show_parked is true.
+    app.view.board_visual.clear();
+    app.view.board_cursor_id = Some(p1.id.clone());
+    app.view.board_visual.toggle(p1.id.0.clone());
+    app.view.board_cursor_id = Some(p2.id.clone());
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p1.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p2.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &s1.id),
+        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+    );
+
+    // LTree mode: visual selection walks ltree_order across all visible cards.
+    app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;
+    app.view.board_visual.clear();
+    let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, 1_000);
+    let first = hier.ltree_order.first().unwrap().clone();
+    let mid = hier.ltree_order[1].clone();
+    let last = hier.ltree_order.last().unwrap().clone();
+    app.view.board_cursor_id = Some(first.clone());
+    app.view.board_visual.toggle(first.0.clone());
+    app.view.board_cursor_id = Some(last.clone());
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &mid),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+}
+

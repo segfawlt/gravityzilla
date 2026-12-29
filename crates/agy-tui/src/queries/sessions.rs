@@ -933,3 +933,36 @@ pub fn build_board_hierarchy(
         transitive_dependents,
     }
 }
+
+pub fn board_selection_order(
+    replica: &ReplicaStore,
+    hier: &BoardHierarchy,
+    is_ltree: bool,
+    cursor_id: Option<&SessionId>,
+) -> Vec<SessionId> {
+    if is_ltree {
+        return hier.ltree_order.clone();
+    }
+    let Some(cur_col) = cursor_id
+        .and_then(|cid| replica.sessions.get(cid))
+        .and_then(derive_board_column)
+    else {
+        return hier.visible_ids.clone();
+    };
+    let mut ids = Vec::new();
+    for repo in &hier.repos {
+        if repo.folded {
+            continue;
+        }
+        if let Some(col_idx) = board_column_index(cur_col) {
+            for r in &repo.subrows {
+                if let Some(ref id) = r.cells[col_idx] {
+                    ids.push(id.clone());
+                }
+            }
+        } else if hier.effective_show_parked {
+            ids.extend(repo.parked_cards.iter().cloned());
+        }
+    }
+    ids
+}
