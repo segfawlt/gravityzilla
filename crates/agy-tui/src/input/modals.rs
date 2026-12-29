@@ -298,6 +298,16 @@ pub(crate) fn handle_usage_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec
             us.cursor_idx = us.cursor_idx.saturating_sub(1);
             Vec::new()
         }
+        KeyCode::PageDown => {
+            if len > 0 {
+                us.cursor_idx = (us.cursor_idx + 5).min(len - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::PageUp => {
+            us.cursor_idx = us.cursor_idx.saturating_sub(5);
+            Vec::new()
+        }
         KeyCode::Char('g') | KeyCode::Home => {
             us.cursor_idx = 0;
             Vec::new()

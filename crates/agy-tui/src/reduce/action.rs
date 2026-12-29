@@ -34,6 +34,7 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
         }
     }
     let mut emitted_bootstrap = false;
+    let mut emitted_fetch_ui_config = false;
     let mut seen_details: HashSet<SessionId> = HashSet::new();
     let mut max_mark_read: HashMap<SessionId, u64> = HashMap::new();
     for cmd in &truncated {
@@ -55,6 +56,12 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
             HubCommand::RequestBootstrap => {
                 if !emitted_bootstrap {
                     emitted_bootstrap = true;
+                    out.push(cmd);
+                }
+            }
+            HubCommand::FetchUiConfig => {
+                if !has_bootstrap && !emitted_fetch_ui_config {
+                    emitted_fetch_ui_config = true;
                     out.push(cmd);
                 }
             }
@@ -366,6 +373,7 @@ pub(crate) fn usage_navigable_row_count(
 
 pub(crate) fn open_usage_modal(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
     app.view.cancel_divider_drag();
+    app.view.drag_selection.active = false;
     app.view.visual_select.clear();
     let needs_refresh = app.replica.quota.fetched_at_ms == 0;
     app.modal = AppModal::Usage(UsageModalState {

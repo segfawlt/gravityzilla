@@ -523,6 +523,7 @@ pub struct ClientViewState {
     pub bare_alt: BareAltDetector,
     pub drag_selection: PaneDragSelection,
     pub divider_drag: Option<DividerDragSide>,
+    pub(crate) divider_drag_origin: Option<Option<u16>>,
     pub divider_width_dirty: bool,
     pub last_divider_click: Option<(DividerDragSide, u64)>,
     pub env_thresholds: crate::queries::telemetry::EnvThresholdOverrides,
@@ -573,6 +574,7 @@ impl ClientViewState {
             bare_alt: BareAltDetector::new(),
             drag_selection: PaneDragSelection::default(),
             divider_drag: None,
+            divider_drag_origin: None,
             divider_width_dirty: false,
             last_divider_click: None,
             env_thresholds: crate::queries::telemetry::EnvThresholdOverrides::from_env(),
@@ -586,7 +588,25 @@ impl ClientViewState {
 
     pub fn cancel_divider_drag(&mut self) {
         self.divider_drag = None;
+        self.divider_drag_origin = None;
         self.divider_width_dirty = false;
+        self.last_divider_click = None;
+        self.drag_selection.active = false;
+    }
+
+    pub fn apply_incoming_ui_config(&mut self, mut incoming: PiAgyConfig) {
+        incoming.normalize();
+        match self.divider_drag {
+            Some(DividerDragSide::Left) => {
+                incoming.session_mux.sidebar_width = self.ui_config.session_mux.sidebar_width;
+            }
+            Some(DividerDragSide::Right) => {
+                incoming.margin_overview.sidebar_width =
+                    self.ui_config.margin_overview.sidebar_width;
+            }
+            None => {}
+        }
+        self.ui_config = incoming;
     }
 
     pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {

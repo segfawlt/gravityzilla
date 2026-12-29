@@ -1,3 +1,4 @@
+use agy_protocol::session::QuotaSeverity;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -123,6 +124,8 @@ pub(super) fn render_usage_modal(
     render_modal_divider(frame, modal, chunks[2].y, th);
 
     let body_w = chunks[3].width as usize;
+    let total_nav = crate::reduce::action::usage_navigable_row_count(replica, view);
+    let sel_clamped = us.cursor_idx.min(total_nav.saturating_sub(1));
     let mut body_lines: Vec<UsageBodyLine> = Vec::new();
     let mut next_nav = 0usize;
     let mut nav_to_line: Vec<usize> = Vec::new();
@@ -146,7 +149,7 @@ pub(super) fn render_usage_modal(
         let ctx = context_telemetry(s, &view.ui_config.auto_compact, &view.env_thresholds);
         let idx = next_nav;
         next_nav += 1;
-        let selected = idx == us.cursor_idx;
+        let selected = idx == sel_clamped;
         let status_note = if ctx.post_compact_stale {
             "stale post-compact"
         } else if ctx.pct >= thresholds.ctx_crit_pct {
@@ -237,7 +240,7 @@ pub(super) fn render_usage_modal(
             for b in &group.buckets {
                 let idx = next_nav;
                 next_nav += 1;
-                let selected = idx == us.cursor_idx;
+                let selected = idx == sel_clamped;
                 let cursor = if selected { "› " } else { "  " };
                 let win_lbl = format!("{:<4}", quota_window_label(&b.window));
                 let row_line = if b.disabled {
@@ -262,13 +265,14 @@ pub(super) fn render_usage_modal(
                         thresholds.quota_warn_pct,
                         thresholds.quota_crit_pct,
                     );
-                    let col = th.quota_color(sev);
-                    let bar_style = Style::default().fg(col);
-                    let pct_style = if b.remaining_pct <= thresholds.quota_crit_pct {
-                        Style::default().fg(col).add_modifier(Modifier::BOLD)
-                    } else {
-                        bar_style
+                    let tone = match sev {
+                        QuotaSeverity::HealthyBlue => SemanticTone::AccentPrimary,
+                        QuotaSeverity::WarningAmber => SemanticTone::WarningAmber,
+                        QuotaSeverity::CriticalRed => SemanticTone::CriticalRed,
                     };
+                    let bar_style = Style::default().fg(th.tone_color(tone));
+                    let pct_style =
+                        th.tone_style(tone, b.remaining_pct <= thresholds.quota_crit_pct);
                     let reset_raw =
                         format_quota_reset(b.reset_at_ms, b.remaining_pct, now_ms, false);
                     let reset_note = if b.remaining_pct >= 100 {
@@ -309,11 +313,7 @@ pub(super) fn render_usage_modal(
         }
     }
 
-    let sel_clamped = if nav_to_line.is_empty() {
-        0
-    } else {
-        us.cursor_idx.min(nav_to_line.len() - 1)
-    };
+    let sel_clamped = sel_clamped.min(nav_to_line.len().saturating_sub(1));
     let sel_line_idx = nav_to_line.get(sel_clamped).copied().unwrap_or(0);
     let viewport_h = chunks[3].height as usize;
     let (start, end) = scroll_window_with_headers(body_lines.len(), sel_line_idx, 0, viewport_h);

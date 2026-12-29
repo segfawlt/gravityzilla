@@ -192,12 +192,15 @@ fn margin_preview_lines(
         } else {
             "!diag".to_string()
         };
-        parts.push((label, Style::default().fg(to_ratatui_color(p.alert_red))));
+        parts.push((
+            label,
+            th.tone_style(crate::theme::SemanticTone::CriticalRed, false),
+        ));
     }
     if !mp.watchdog_ok {
         parts.push((
             "!watch".to_string(),
-            Style::default().fg(to_ratatui_color(p.alert_amber)),
+            th.tone_style(crate::theme::SemanticTone::WarningAmber, false),
         ));
     }
     if !parts.is_empty() {
@@ -205,13 +208,13 @@ fn margin_preview_lines(
         let mut used = 0usize;
         for (idx, (txt, st)) in parts.into_iter().enumerate() {
             let sep = if idx > 0 { " · " } else { "" };
-            let rem = budget.saturating_sub(used + sep.len());
+            let rem = budget.saturating_sub(used + sep.width());
             if rem == 0 {
                 break;
             }
             if !sep.is_empty() {
                 spans.push(Span::styled(sep, th.muted_style()));
-                used += sep.len();
+                used += sep.width();
             }
             let fit = trunc_to_width(&txt, rem);
             used += fit.width();

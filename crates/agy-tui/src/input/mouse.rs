@@ -25,6 +25,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
     let row = mouse.row;
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            app.view.drag_selection.active = false;
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
@@ -208,21 +209,44 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                     ps == side && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
                 });
                 if is_dbl {
-                    match side {
-                        crate::state::view::DividerDragSide::Left => {
-                            app.view.ui_config.session_mux.sidebar_width = None;
-                        }
-                        crate::state::view::DividerDragSide::Right => {
-                            app.view.ui_config.margin_overview.sidebar_width = None;
-                        }
-                    }
+                    let changed = match side {
+                        crate::state::view::DividerDragSide::Left => app
+                            .view
+                            .ui_config
+                            .session_mux
+                            .sidebar_width
+                            .take()
+                            .is_some(),
+                        crate::state::view::DividerDragSide::Right => app
+                            .view
+                            .ui_config
+                            .margin_overview
+                            .sidebar_width
+                            .take()
+                            .is_some(),
+                    };
                     app.view.divider_drag = None;
+                    app.view.divider_drag_origin = None;
                     app.view.divider_width_dirty = false;
                     app.view.last_divider_click = None;
-                    app.view.ui_config.normalize();
-                    return vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))];
+                    if changed {
+                        app.view.ui_config.normalize();
+                        return vec![HubCommand::PostConfig(Box::new(
+                            app.view.ui_config.clone(),
+                        ))];
+                    }
+                    return Vec::new();
                 }
+                let origin = match side {
+                    crate::state::view::DividerDragSide::Left => {
+                        app.view.ui_config.session_mux.sidebar_width
+                    }
+                    crate::state::view::DividerDragSide::Right => {
+                        app.view.ui_config.margin_overview.sidebar_width
+                    }
+                };
                 app.view.divider_drag = Some(side);
+                app.view.divider_drag_origin = Some(origin);
                 app.view.divider_width_dirty = false;
                 app.view.last_divider_click = Some((side, now_ms));
                 return Vec::new();
@@ -365,6 +389,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
         MouseEventKind::Drag(MouseButton::Left) => {
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
+                app.view.drag_selection.active = false;
                 return Vec::new();
             }
             if let Some(side) = app.view.divider_drag {
@@ -391,6 +416,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                         if app.view.ui_config.session_mux.sidebar_width != Some(new_w) {
                             app.view.ui_config.session_mux.sidebar_width = Some(new_w);
                             app.view.divider_width_dirty = true;
+                            app.view.last_divider_click = None;
                         }
                     }
                     crate::state::view::DividerDragSide::Right => {
@@ -416,6 +442,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                         if app.view.ui_config.margin_overview.sidebar_width != Some(new_w) {
                             app.view.ui_config.margin_overview.sidebar_width = Some(new_w);
                             app.view.divider_width_dirty = true;
+                            app.view.last_divider_click = None;
                         }
                     }
                 }
@@ -429,13 +456,28 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
         MouseEventKind::Up(MouseButton::Left) => {
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
+                app.view.drag_selection.active = false;
                 return Vec::new();
             }
-            if app.view.divider_drag.take().is_some() {
+            if let Some(side) = app.view.divider_drag.take() {
+                let origin = app.view.divider_drag_origin.take();
                 if app.view.divider_width_dirty {
                     app.view.divider_width_dirty = false;
-                    app.view.ui_config.normalize();
-                    return vec![HubCommand::PostConfig(Box::new(app.view.ui_config.clone()))];
+                    app.view.last_divider_click = None;
+                    let current = match side {
+                        crate::state::view::DividerDragSide::Left => {
+                            app.view.ui_config.session_mux.sidebar_width
+                        }
+                        crate::state::view::DividerDragSide::Right => {
+                            app.view.ui_config.margin_overview.sidebar_width
+                        }
+                    };
+                    if Some(current) != origin {
+                        app.view.ui_config.normalize();
+                        return vec![HubCommand::PostConfig(Box::new(
+                            app.view.ui_config.clone(),
+                        ))];
+                    }
                 }
                 return Vec::new();
             }

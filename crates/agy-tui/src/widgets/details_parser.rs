@@ -27,6 +27,15 @@ fn consume_st_terminated_bytes(bytes: &[u8], i: &mut usize) {
     }
 }
 
+fn consume_csi_bytes(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && (0x20..=0x3f).contains(&bytes[*i]) {
+        *i += 1;
+    }
+    if *i < bytes.len() && (0x40..=0x7e).contains(&bytes[*i]) {
+        *i += 1;
+    }
+}
+
 pub fn strip_ansi_and_controls(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -41,19 +50,7 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
             match bytes[i] {
                 b'[' => {
                     i += 1;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        if b.is_ascii_digit() || b == b';' || b == b'?' {
-                            i += 1;
-                        } else if b.is_ascii_alphabetic() || (0x40..=0x7e).contains(&b) {
-                            i += 1;
-                            break;
-                        } else if (0x20..=0x2f).contains(&b) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    consume_csi_bytes(bytes, &mut i);
                 }
                 b']' | b'P' | b'X' | b'^' | b'_' => {
                     i += 1;
@@ -74,19 +71,7 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
         let ch = raw[i..].chars().next().unwrap();
         if ch == '\u{009b}' {
             i += ch.len_utf8();
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.is_ascii_digit() || b == b';' || b == b'?' {
-                    i += 1;
-                } else if b.is_ascii_alphabetic() || (0x40..=0x7e).contains(&b) {
-                    i += 1;
-                    break;
-                } else if (0x20..=0x2f).contains(&b) {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
+            consume_csi_bytes(bytes, &mut i);
             continue;
         }
         if matches!(
@@ -433,5 +418,16 @@ Tail prose";
     #[test]
     fn bare_esc_before_multibyte_utf8_advances_cleanly() {
         assert_eq!(strip_ansi_and_controls("\x1bé\x1b中ok"), "ok");
+    }
+
+    #[test]
+    fn csi_state_machine_preserves_newlines_and_non_ascii() {
+        assert_eq!(strip_ansi_and_controls("\u{009b}31mhello"), "hello");
+        assert_eq!(strip_ansi_and_controls("\x1b[4:3mhello"), "hello");
+        assert_eq!(strip_ansi_and_controls("\x1b[ 1mhello"), "hello");
+        assert_eq!(strip_ansi_and_controls("\u{009b} 1mhello"), "hello");
+        assert_eq!(strip_ansi_and_controls("\x1b[\nhello"), "\nhello");
+        assert_eq!(strip_ansi_and_controls("\u{009b}\nhello"), "\nhello");
+        assert_eq!(strip_ansi_and_controls("\x1b[éok"), "éok");
     }
 }

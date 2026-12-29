@@ -35,16 +35,27 @@ pub fn strip_ansi_clean(raw: &str) -> String {
         }
     };
 
+    let consume_csi = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while chars
+            .peek()
+            .is_some_and(|&ch| ('\x20'..='\x3f').contains(&ch))
+        {
+            let _ = chars.next();
+        }
+        if chars
+            .peek()
+            .is_some_and(|&ch| ('\x40'..='\x7e').contains(&ch))
+        {
+            let _ = chars.next();
+        }
+    };
+
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             match chars.peek().copied() {
                 Some('[') => {
                     let _ = chars.next();
-                    for next in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&next) {
-                            break;
-                        }
-                    }
+                    consume_csi(&mut chars);
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     let _ = chars.next();
@@ -55,6 +66,11 @@ pub fn strip_ansi_clean(raw: &str) -> String {
                 }
                 None => break,
             }
+            continue;
+        }
+
+        if c == '\u{009b}' {
+            consume_csi(&mut chars);
             continue;
         }
 
@@ -859,5 +875,16 @@ mod tests {
         assert_eq!(strip_ansi_clean("\u{009d}osc\u{009c}ok"), "ok");
         assert_eq!(strip_ansi_clean("\u{009e}pm\u{009c}ok"), "ok");
         assert_eq!(strip_ansi_clean("\u{009f}apc\u{009c}ok"), "ok");
+    }
+
+    #[test]
+    fn strip_ansi_clean_csi_state_machine_preserves_newlines_and_non_ascii() {
+        assert_eq!(strip_ansi_clean("\u{009b}31mhello"), "hello");
+        assert_eq!(strip_ansi_clean("\x1b[4:3mhello"), "hello");
+        assert_eq!(strip_ansi_clean("\x1b[ 1mhello"), "hello");
+        assert_eq!(strip_ansi_clean("\u{009b} 1mhello"), "hello");
+        assert_eq!(strip_ansi_clean("\x1b[\nhello"), "\nhello");
+        assert_eq!(strip_ansi_clean("\u{009b}\nhello"), "\nhello");
+        assert_eq!(strip_ansi_clean("\x1b[éok"), "éok");
     }
 }

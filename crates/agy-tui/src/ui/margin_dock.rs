@@ -800,19 +800,28 @@ pub(crate) fn quota_weekly_hud_line(
     } else {
         trunc_to_width(label, 3)
     };
+    let format_placeholder = |suffix: &str| {
+        let w = avail_width as usize;
+        let text = if w == 0 || w >= 16 {
+            format!("{label:<6} {suffix}")
+        } else {
+            trunc_to_width(&format!("{short_label:<3} {suffix}"), w)
+        };
+        Line::from(Span::styled(text, th.muted_style()))
+    };
     let Some(g) = replica
         .quota
         .groups
         .iter()
         .find(|g| g.key.eq_ignore_ascii_case(group_key))
     else {
-        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
+        return format_placeholder("--%");
     };
     let Some(b) = select_weekly_bucket(g) else {
-        return Line::from(Span::styled(format!("{label:<6} --%"), th.muted_style()));
+        return format_placeholder("--%");
     };
     if b.disabled {
-        return Line::from(Span::styled(format!("{label:<6} off"), th.muted_style()));
+        return format_placeholder("off");
     }
     let thresholds = TelemetryThresholds::resolve(&view.ui_config.auto_compact, &view.env_thresholds);
     let sev = quota_severity_with(
@@ -837,17 +846,25 @@ pub(crate) fn quota_weekly_hud_line(
             Span::styled(render_quota_bar_10(b.remaining_pct), bar_style),
             Span::styled(format!(" {:>3}%", b.remaining_pct), pct_style),
         ])
-    } else if w >= 16 {
+    } else if w >= 17 {
         Line::from(vec![
             Span::styled(format!("{short_label:<3} "), th.muted_style()),
             Span::styled(render_quota_bar_n(b.remaining_pct, 6), bar_style),
             Span::styled(format!(" {:>3}%", b.remaining_pct), pct_style),
         ])
     } else {
-        Line::from(vec![
-            Span::styled(format!("{short_label:<3} "), th.muted_style()),
-            Span::styled(format!("{}%", b.remaining_pct), pct_style),
-        ])
+        let pct_txt = format!("{}%", b.remaining_pct);
+        if w >= 4 + pct_txt.width() {
+            Line::from(vec![
+                Span::styled(format!("{short_label:<3} "), th.muted_style()),
+                Span::styled(pct_txt, pct_style),
+            ])
+        } else {
+            Line::from(Span::styled(
+                trunc_to_width(&format!("{short_label:<3} {pct_txt}"), w),
+                pct_style,
+            ))
+        }
     }
 }
 
