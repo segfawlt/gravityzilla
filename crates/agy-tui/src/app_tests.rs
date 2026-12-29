@@ -1048,6 +1048,8 @@ fn left_cursor_clamps_on_shrink_and_triage_editor_prunes_archived_and_preserves_
         parked: Some(true),
         cluster: None,
         waiting_on: None,
+        heavy_next: None,
+        disposition: None,
     };
     app.on_patch_triage_error(
         &s1.id,
@@ -3192,3 +3194,1083 @@ fn usage_modal_fits_content_on_large_and_clamps_on_tiny_terminals() {
     assert!(rect_sm.height <= 10, "tiny height={}", rect_sm.height);
     assert!(!app.view.hit_map.usage_row_hitboxes.is_empty());
 }
+
+#[test]
+fn board_two_app_instances_have_distinct_client_ids() {
+    let a = App::with_home_dir("/tmp/proj".into(), None);
+    let b = App::with_home_dir("/tmp/proj".into(), None);
+    assert!(!a.view.client_id.is_empty());
+    assert!(!b.view.client_id.is_empty());
+    assert_ne!(a.view.client_id, b.view.client_id);
+}
+
+#[test]
+fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s_a = sample_session("s-a", 1, "Alpha");
+    let s_b = sample_session("s-b", 2, "Beta");
+    app.replica.hub_epoch = 1;
+    app.replica.sessions.insert(s_a.id.clone(), s_a.clone());
+    app.replica.sessions.insert(s_b.id.clone(), s_b.clone());
+    app.view.viewed_session_id = Some(s_a.id.clone());
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s_a.clone(),
+        messages: Vec::new(),
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary {
+            topic: Some("Alpha goal".into()),
+            ..Default::default()
+        },
+        has_older: false,
+        total_messages: 0,
+    });
+
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s_b.id.clone());
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_000);
+    assert!(app.view.board_margin_peek_open);
+    assert_eq!(cmds, vec![HubCommand::LoadSessionMargin(s_b.id.clone())]);
+
+    let margin_b = MarginSummary {
+        topic: Some("Beta goal".into()),
+        ..Default::default()
+    };
+    app.replica.update_margin(&s_b.id, margin_b.clone());
+
+    assert_eq!(
+        app.replica.margin_cache.get(&s_b.id),
+        Some(&(s_b.rev, margin_b))
+    );
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_a.id));
+    let active_det = app.replica.active_detail.as_ref().unwrap();
+    assert_eq!(active_det.summary.id, s_a.id);
+    assert_eq!(active_det.full_margin.topic.as_deref(), Some("Alpha goal"));
+
+    // Pressing m again closes peek without changing viewed_session_id.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_010);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_a.id));
+}
+
+#[test]
+fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s-1", 1, "One");
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.composer_editor.enter_insert_mode();
+
+    // 1. Dialog-first: when pending_dialogs is non-empty, Alt+A replies Allow and keeps board closed.
+    app.replica.pending_dialogs.push(DialogRequest {
+        request_id: "dlg-1".into(),
+        toast_id: "toast-1".into(),
+        session_id: s1.id.to_string(),
+        title: "Permission".into(),
+        prompt: "Allow bash?".into(),
+        options: vec!["Allow".into(), "Deny".into()],
+        created_at_ms: 1_000,
+    });
+    let dlg_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    assert_eq!(
+        dlg_cmds,
+        vec![HubCommand::ReplyDialog {
+            request_id: "dlg-1".into(),
+            choice: "Allow".into(),
+        }]
+    );
+    assert!(!app.view.fullscreen_board);
+    assert!(app.view.composer_editor.text.is_empty());
+
+    // 2. With no pending dialogs (even while composer is in Insert mode), Alt+A opens board cleanly.
+    app.replica.pending_dialogs.clear();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_010);
+    assert!(app.view.fullscreen_board);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
+    assert!(app.view.composer_editor.text.is_empty());
+
+    // 3. Pressing Alt+A again returns to CenterComposer and closes board.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_020);
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+}
+
+#[test]
+fn board_focus_session_echo_suppression_and_cross_monitor() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s-1", 1, "One");
+    let s2 = sample_session("s-2", 2, "Two");
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.replica.sessions.insert(s2.id.clone(), s2.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.fullscreen_board = true;
+
+    let self_client = app.view.client_id.clone();
+
+    // Self-echo must be ignored.
+    let cmds_self = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::FocusSession {
+                session_id: s2.id.clone(),
+                origin_client_id: self_client,
+                focus_seq: 1,
+                focus_composer: true,
+            },
+        },
+        1_000,
+    );
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert!(app.view.fullscreen_board);
+    assert!(!cmds_self.iter().any(|c| matches!(c, HubCommand::LoadSessionDetail(id) if id == &s2.id)));
+
+    // Valid foreign FocusSession switches Monitor-1, closes board, and focuses CenterComposer.
+    let cmds_foreign = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 3,
+            payload: HubPayload::FocusSession {
+                session_id: s2.id.clone(),
+                origin_client_id: "monitor-2-board".into(),
+                focus_seq: 5,
+                focus_composer: true,
+            },
+        },
+        1_010,
+    );
+    assert_eq!(app.view.last_applied_focus_seq, 5);
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(cmds_foreign.iter().any(|c| matches!(c, HubCommand::LoadSessionDetail(id) if id == &s2.id)));
+
+    // Stale focus_seq <= last_applied_focus_seq must be ignored.
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 4,
+            payload: HubPayload::FocusSession {
+                session_id: s1.id.clone(),
+                origin_client_id: "monitor-2-board".into(),
+                focus_seq: 5,
+                focus_composer: true,
+            },
+        },
+        1_020,
+    );
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+
+    // board_only (--board) instance ignores incoming FocusSession completely.
+    let mut board_app = App::with_home_dir("/tmp/proj".into(), None);
+    board_app.view.board_only = true;
+    board_app.view.fullscreen_board = true;
+    board_app.replica.hub_epoch = 1;
+    board_app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    board_app.replica.sessions.insert(s2.id.clone(), s2.clone());
+    board_app.view.viewed_session_id = Some(s1.id.clone());
+    let _ = board_app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 10,
+            payload: HubPayload::FocusSession {
+                session_id: s2.id.clone(),
+                origin_client_id: "other-client".into(),
+                focus_seq: 99,
+                focus_composer: true,
+            },
+        },
+        1_030,
+    );
+    assert_eq!(board_app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert!(board_app.view.fullscreen_board);
+}
+
+#[test]
+fn board_vim_keymap_filter_isolation_retired_keys_and_close_vs_delete() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut blank = sample_session("s-blank", 1, "Blank");
+    blank.message_count = 0;
+    blank.touched = false;
+    blank.phase = SessionPhase::Idle;
+    let mut done_s = sample_session("s-done", 2, "Finished");
+    done_s.phase = SessionPhase::Idle;
+    done_s.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Done);
+    app.replica.sessions.insert(blank.id.clone(), blank.clone());
+    app.replica.sessions.insert(done_s.id.clone(), done_s.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(blank.id.clone());
+
+    // Retired keys o, J, K, n must be no-ops.
+    for ch in ['o', 'J', 'K', 'n'] {
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_000);
+        assert!(cmds.is_empty(), "retired key '{ch}' should emit no commands");
+        assert!(!app.modal.is_open());
+        assert_eq!(app.view.board_cursor_id.as_ref(), Some(&blank.id));
+    }
+
+    // Inline /filter isolates x, d, f, p from board hotkeys.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1_010);
+    assert!(app.view.board_filter_open);
+    for ch in ['x', 'd', 'f', 'p'] {
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_020);
+        assert!(cmds.is_empty());
+        assert!(!app.modal.is_open());
+    }
+    assert_eq!(app.view.board_filter_editor.text, "xdfp");
+    // Esc clears filter text and exits filter input.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_030);
+    assert!(!app.view.board_filter_open);
+    assert!(app.view.board_filter_editor.text.is_empty());
+
+    // x on a blank session MUST emit ArchiveSession (NEVER DeleteSessionCas!).
+    app.view.board_cursor_id = Some(blank.id.clone());
+    let close_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_040);
+    assert_eq!(close_cmds, vec![HubCommand::ArchiveSession(blank.id.clone())]);
+
+    // u pops board_close_undo and emits UnarchiveSession.
+    let undo_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_050);
+    assert_eq!(undo_cmds, vec![HubCommand::UnarchiveSession(blank.id.clone())]);
+
+    // X closes all Done sessions.
+    let done_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT), 1_060);
+    assert_eq!(done_cmds, vec![HubCommand::ArchiveSession(done_s.id.clone())]);
+
+    // d opens AppModal::ConfirmDelete (never deletes directly).
+    app.view.board_cursor_id = Some(blank.id.clone());
+    let del_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), 1_070);
+    assert!(del_cmds.is_empty());
+    assert!(matches!(app.modal, AppModal::ConfirmDelete { .. }));
+}
+
+#[test]
+fn board_hierarchy_sort_pairing_and_perf() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+
+    let mut root_heavy = sample_session("r-heavy", 5, "Heavy root");
+    root_heavy.repo_group = "alpha".into();
+    root_heavy.phase = SessionPhase::Working;
+    root_heavy.triage.heavy_next = true;
+
+    let mut root_high_dep = sample_session("r-dep", 3, "Blocker root");
+    root_high_dep.repo_group = "alpha".into();
+    root_high_dep.phase = SessionPhase::Working;
+
+    let mut waiter1 = sample_session("w-1", 4, "Waiter 1");
+    waiter1.repo_group = "alpha".into();
+    waiter1.phase = SessionPhase::Idle;
+    waiter1.triage.waiting_on.insert(root_high_dep.id.clone());
+
+    let mut waiter2 = sample_session("w-2", 6, "Waiter 2");
+    waiter2.repo_group = "alpha".into();
+    waiter2.phase = SessionPhase::Idle;
+    waiter2.triage.waiting_on.insert(waiter1.id.clone());
+
+    app.replica.sessions.insert(root_heavy.id.clone(), root_heavy.clone());
+    app.replica.sessions.insert(root_high_dep.id.clone(), root_high_dep.clone());
+    app.replica.sessions.insert(waiter1.id.clone(), waiter1.clone());
+    app.replica.sessions.insert(waiter2.id.clone(), waiter2.clone());
+
+    let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, 1_000);
+    let alpha = &hier.repos[0];
+    assert_eq!(alpha.repo_key, "alpha");
+    assert_eq!(hier.transitive_dependents.get(&root_high_dep.id).copied(), Some(2));
+    // First subrow holds the blocker root and its primary waiter on the same row.
+    assert_eq!(alpha.subrows[0].cells[1].as_ref(), Some(&root_high_dep.id));
+    assert_eq!(alpha.subrows[0].cells[2].as_ref(), Some(&waiter1.id));
+    assert!(alpha.connectors.iter().any(|c| matches!(
+        c,
+        crate::queries::sessions::BoardConnector::Horizontal { from_col: 1, to_col: 2, subrow: 0 }
+    )));
+    // Heavy root appears first in L-Tree order despite higher slot number.
+    assert_eq!(hier.ltree_order.first(), Some(&root_heavy.id));
+
+    // Perf check: 50 sessions + 20 DAG edges completes well under 5ms.
+    let mut perf_app = App::with_home_dir("/tmp/proj".into(), None);
+    for i in 0..50u16 {
+        let mut s = sample_session(&format!("p-{i:02}"), i + 1, &format!("Task {i}"));
+        s.repo_group = format!("repo-{}", i % 5);
+        s.phase = if i % 3 == 0 {
+            SessionPhase::Working
+        } else {
+            SessionPhase::Idle
+        };
+        if (10..30).contains(&i) {
+            s.triage.waiting_on.insert(SessionId::from(format!("p-{:02}", i - 10)));
+        }
+        if i == 40 {
+            s.triage.heavy_next = true;
+        }
+        perf_app.replica.sessions.insert(s.id.clone(), s);
+    }
+    let started = std::time::Instant::now();
+    let perf_hier =
+        crate::queries::sessions::build_board_hierarchy(&perf_app.replica, &perf_app.view, 1_000);
+    let elapsed = started.elapsed();
+    assert_eq!(perf_hier.repos.len(), 5);
+    assert!(
+        elapsed.as_millis() < 5,
+        "build_board_hierarchy took {:?} (limit < 5ms)",
+        elapsed
+    );
+}
+
+#[test]
+fn board_margin_peek_blocks_click_through_dismisses_outside_and_double_click_opens_chat() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut sa = sample_session("s-a", 1, "Alpha");
+    sa.repo_group = "repo".into();
+    sa.phase = SessionPhase::Idle;
+    sa.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+
+    let mut sb = sample_session("s-b", 2, "Beta");
+    sb.repo_group = "repo".into();
+    sb.phase = SessionPhase::Idle;
+    // Waiting (col 2, center) ensures card B sits beneath the centered Margin Overview overlay.
+    sb.triage.waiting_on.insert(sa.id.clone());
+
+    app.replica.sessions.insert(sa.id.clone(), sa.clone());
+    app.replica.sessions.insert(sb.id.clone(), sb.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(sa.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+
+    // Open Margin Overview peek via `m` and render so hit_map has both card rects and peek rect.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 500);
+    assert!(app.view.board_margin_peek_open);
+
+    let mut hit_map = crate::state::view::UiHitMap::default();
+    terminal
+        .draw(|frame| {
+            crate::ui::session_board::render_session_board(
+                frame,
+                frame.area(),
+                &app.replica,
+                &app.view,
+                &theme,
+                500,
+                &mut hit_map,
+            );
+        })
+        .unwrap();
+    app.view.hit_map = hit_map;
+
+    let peek_rect = app
+        .view
+        .hit_map
+        .board_margin_peek_rect
+        .expect("board_margin_peek_rect should be populated when peek is open");
+    let b_rect = app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, sid)| sid == &sb.id)
+        .map(|(r, _, _)| *r)
+        .expect("card B should be rendered");
+
+    // Pick a point inside both peek_rect and card B if overlapping, else inside peek_rect.
+    let inside_col = b_rect.x.max(peek_rect.x);
+    let inside_row = b_rect.y.max(peek_rect.y);
+    let overlap_x = inside_col < peek_rect.x + peek_rect.width
+        && inside_col < b_rect.x + b_rect.width;
+    let overlap_y = inside_row < peek_rect.y + peek_rect.height
+        && inside_row < b_rect.y + b_rect.height;
+    let (click_in_col, click_in_row) = if overlap_x && overlap_y {
+        (inside_col, inside_row)
+    } else {
+        (peek_rect.x + peek_rect.width / 2, peek_rect.y + peek_rect.height / 2)
+    };
+
+    let left_down = |column: u16, row: u16| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Click inside peek overlay must NOT click through onto card B or dismiss peek.
+    let cmds_inside = app.handle_mouse_at(left_down(click_in_col, click_in_row), 600);
+    assert!(app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sa.id));
+    assert!(
+        !cmds_inside
+            .iter()
+            .any(|c| matches!(c, HubCommand::FocusSession { .. }))
+    );
+
+    // 2. Click outside peek overlay (0, 0) dismisses peek without selecting cards underneath.
+    let cmds_outside = app.handle_mouse_at(left_down(0, 0), 700);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sa.id));
+    assert!(
+        !cmds_outside
+            .iter()
+            .any(|c| matches!(c, HubCommand::FocusSession { .. }))
+    );
+
+    // 3. Single-click card B at t=1000 selects B with focus_composer=false and stays on board.
+    let cmds_click1 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sb.id));
+    assert!(app.view.fullscreen_board);
+    assert!(cmds_click1.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: false,
+        } if session_id == &sb.id
+    )));
+
+    // 4. Second click on card B at t=1200 (<= 450ms) opens chat with focus_composer=true.
+    let cmds_click2 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_200);
+    assert!(!app.view.fullscreen_board);
+    assert!(cmds_click2.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: true,
+        } if session_id == &sb.id
+    )));
+}
+
+#[test]
+fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s-1", 1, "One");
+    let s2 = sample_session("s-2", 2, "Two");
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.replica.sessions.insert(s2.id.clone(), s2.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    // (a) Alt+A board exit clears margin peek state and last_board_card_click.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 4;
+    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 900));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // (b) Enter open-in-chat exit clears margin peek state and last_board_card_click.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s2.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 3;
+    app.view.last_board_card_click = Some((s2.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_100));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // (c) Incoming foreign FocusSession { focus_composer: true } clears margin peek state.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 5;
+    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_300));
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::FocusSession {
+                session_id: s2.id.clone(),
+                origin_client_id: "monitor-2-board".into(),
+                focus_seq: 10,
+                focus_composer: true,
+            },
+        },
+        1_400,
+    );
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+}
+
+
+#[test]
+fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s_open = sample_session("s-open", 1, "Open");
+    let mut s_gamma = sample_session("s-gamma", 2, "Gamma Unread");
+    s_gamma.unread_done = true;
+    let mut s_delta = sample_session("s-delta", 3, "Delta Waiting");
+    s_delta.has_pending_prompt = true;
+
+    app.replica.sessions.insert(s_open.id.clone(), s_open.clone());
+    app.replica.sessions.insert(s_gamma.id.clone(), s_gamma.clone());
+    app.replica.sessions.insert(s_delta.id.clone(), s_delta.clone());
+    app.view.viewed_session_id = Some(s_open.id.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s_open.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    let gamma_rect = app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, id)| id == &s_gamma.id)
+        .map(|(r, _, _)| *r)
+        .expect("gamma rendered in NeedsDecision");
+
+    let left_down = |col: u16, row: u16| crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: col,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+
+    // Click 1 at t=1000 selects gamma; MarkRead clears unread_done and re-renders board,
+    // moving gamma to Later and shifting delta into NeedsDecision before Click 2 arrives.
+    let _ = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_000);
+    app.replica.sessions.get_mut(&s_gamma.id).unwrap().unread_done = false;
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_040);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    // Click 2 at t=1080 (80ms later) at original coordinates still opens gamma into chat composer!
+    let cmds2 = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_080);
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_gamma.id));
+    assert!(cmds2.iter().any(|c| matches!(
+        c,
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer: true,
+        } if session_id == &s_gamma.id
+    )));
+}
+
+#[test]
+fn board_visual_selection_lock_paired_and_ltree() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut s1 = sample_session("s1", 1, "Later 1");
+    s1.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut s2 = sample_session("s2", 2, "Later 2");
+    s2.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut s3 = sample_session("s3", 3, "Later 3");
+    s3.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+    let mut p1 = sample_session("p1", 4, "Parked 1");
+    p1.lifecycle = agy_protocol::session::LifecycleState::Active {
+        slot_number: Some(4),
+        parked: true,
+    };
+    let mut p2 = sample_session("p2", 5, "Parked 2");
+    p2.lifecycle = agy_protocol::session::LifecycleState::Active {
+        slot_number: Some(5),
+        parked: true,
+    };
+    let mut r1 = sample_session("r1", 6, "Running 1");
+    r1.phase = agy_protocol::session::SessionPhase::Working;
+
+    for s in [&s1, &s2, &s3, &p1, &p2, &r1] {
+        app.replica.sessions.insert(s.id.clone(), s.clone());
+    }
+    app.view.fullscreen_board = true;
+    app.view.board_show_parked = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_visual.toggle(s1.id.0.clone());
+    app.view.board_cursor_id = Some(s3.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    fn bar_fg(term: &Terminal<TestBackend>, hit_map: &crate::state::view::UiHitMap, id: &SessionId) -> ratatui::style::Color {
+        let rect = hit_map
+            .board_cards
+            .iter()
+            .find(|(_, _, cid)| cid == id)
+            .map(|(r, _, _)| *r)
+            .expect("card rendered");
+        term.backend().buffer()[(rect.x, rect.y)].fg
+    }
+
+    // PairedColumns: s1..=s3 selected in Later; s2 gets visual accent, r1 and parked cards do not.
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &s2.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &r1.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p1.id),
+        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+    );
+
+    // Parked range selection inside Later column when show_parked is true.
+    app.view.board_visual.clear();
+    app.view.board_cursor_id = Some(p1.id.clone());
+    app.view.board_visual.toggle(p1.id.0.clone());
+    app.view.board_cursor_id = Some(p2.id.clone());
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p1.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &p2.id),
+        theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
+    );
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &s1.id),
+        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+    );
+
+    // LTree mode: visual selection walks ltree_order across all visible cards.
+    app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;
+    app.view.board_visual.clear();
+    let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, 1_000);
+    let first = hier.ltree_order.first().unwrap().clone();
+    let mid = hier.ltree_order[1].clone();
+    let last = hier.ltree_order.last().unwrap().clone();
+    app.view.board_cursor_id = Some(first.clone());
+    app.view.board_visual.toggle(first.0.clone());
+    app.view.board_cursor_id = Some(last.clone());
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert_eq!(
+        bar_fg(&term, &app.view.hit_map, &mid),
+        theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
+    );
+}
+
+#[test]
+fn board_rf1_unclipped_keyboard_nav_g_and_visual_batch() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    for i in 1..=10u16 {
+        let mut later = sample_session(&format!("l{i}"), i, &format!("Later {i}"));
+        later.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+        app.replica.sessions.insert(later.id.clone(), later);
+
+        let mut running = sample_session(&format!("r{i}"), 10 + i, &format!("Running {i}"));
+        running.phase = agy_protocol::session::SessionPhase::Working;
+        app.replica.sessions.insert(running.id.clone(), running);
+    }
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(SessionId::from("l1"));
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 16)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+            app.view.hit_map = out.hit_map;
+        })
+        .unwrap();
+    };
+
+    render_once(&mut term, &mut app);
+    // Short 140x16 viewport cannot fit all 10 stacked cards.
+    assert!(
+        !app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, id)| id.as_str() == "l10"),
+        "l10 should start off-screen below viewport bottom"
+    );
+
+    // Pressing j 9 times navigates past viewport bottom all the way to l10.
+    for _ in 0..9 {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_000);
+    }
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l10"));
+    render_once(&mut term, &mut app);
+    assert!(
+        app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, id)| id.as_str() == "l10"),
+        "rendering after j to l10 must auto-scroll l10 into viewport"
+    );
+
+    // h from off-screen l10 moves to off-screen neighbor r10.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("r10"));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l10"));
+
+    // g jumps to l1; G jumps directly from l1 to off-screen l10.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l1"));
+    render_once(&mut term, &mut app);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l10"));
+
+    // Visual range from l1 to off-screen l8 batch-patches all 8 cards identically.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 1_000);
+    render_once(&mut term, &mut app);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 1_000);
+    for _ in 0..7 {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_000);
+    }
+    assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l8"));
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), 1_000);
+    let patched: Vec<String> = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            HubCommand::PatchTriage { session_id, .. } => Some(session_id.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        patched,
+        vec!["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"]
+    );
+}
+
+#[test]
+fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s1", 1, "One");
+    let s2 = sample_session("s2", 2, "Two");
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.replica.sessions.insert(s2.id.clone(), s2.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_margin_scroll = 5;
+    app.view.board_filter_open = true;
+    app.view.board_visual.toggle(s1.id.0.clone());
+    app.view.last_board_card_click = Some((
+        s1.id.clone(),
+        ratatui::layout::Rect::new(0, 0, 10, 3),
+        100,
+    ));
+
+    // Trigger fullscreen_btw via leader -> f.
+    app.modal = crate::state::modal::AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_050);
+    assert!(app.view.fullscreen_btw);
+    assert!(!app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(!app.view.board_filter_open);
+    assert!(!app.view.board_visual.is_active());
+    assert!(app.view.last_board_card_click.is_none());
+
+    // Pressing j/x while fullscreen_btw is open must NOT drive the hidden board.
+    let cursor_before = app.view.board_cursor_id.clone();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_080);
+    assert_eq!(app.view.board_cursor_id, cursor_before);
+    let cmds_x = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_100);
+    assert!(!cmds_x.iter().any(|c| matches!(c, HubCommand::ArchiveSession(_))));
+
+    // Pressing Alt+A while fullscreen_btw is true clears fullscreen_btw and opens Board.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_150);
+    assert!(app.view.fullscreen_board);
+    assert!(!app.view.fullscreen_btw);
+
+    // Exiting Board with Esc must also clear board_margin_scroll and last_board_card_click.
+    app.view.board_margin_scroll = 5;
+    app.view.last_board_card_click = Some((
+        s1.id.clone(),
+        ratatui::layout::Rect::new(0, 0, 10, 3),
+        1_160,
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_170);
+    assert!(!app.view.fullscreen_board);
+    assert_eq!(app.view.board_margin_scroll, 0);
+    assert!(app.view.last_board_card_click.is_none());
+
+    // Re-open Board and check board_only ignores fullscreen_btw toggle.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_200);
+    app.view.board_only = true;
+    app.modal = crate::state::modal::AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_250);
+    assert!(!app.view.fullscreen_btw);
+    assert!(app.view.fullscreen_board);
+}
+
+#[test]
+fn board_rf2_mouse_wheel_detaches_scroll_follow_until_keyboard_move() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    for i in 1..=10u16 {
+        let mut s = sample_session(&format!("l{i}"), i, &format!("Later {i}"));
+        s.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+        app.replica.sessions.insert(s.id.clone(), s);
+    }
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(SessionId::from("l1"));
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 16)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+            app.view.hit_map = out.hit_map;
+        })
+        .unwrap();
+    };
+
+    // Pressing g must reset scroll_y to 0 even when top card l1 is already in viewport.
+    app.view.board_scroll_y = 1;
+    app.view.board_scroll_follow_cursor = false;
+    render_once(&mut term, &mut app);
+    assert_eq!(app.view.hit_map.board_rendered_scroll_y, 1);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 990);
+    render_once(&mut term, &mut app);
+    assert_eq!(
+        app.view.hit_map.board_rendered_scroll_y, 0,
+        "g must reset scroll_y to 0 to reveal top repo header"
+    );
+    assert!(app.view.board_scroll_follow_cursor);
+
+    let scroll_down = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: 20,
+        row: 8,
+        modifiers: KeyModifiers::NONE,
+    };
+    for _ in 0..4 {
+        let _ = app.handle_mouse_at(scroll_down, 1_000);
+    }
+    assert!(!app.view.board_scroll_follow_cursor);
+    assert!(app.view.board_scroll_y > 0);
+    let scrolled_y = app.view.board_scroll_y;
+
+    // Re-rendering keeps l1 scrolled out of view while detached.
+    render_once(&mut term, &mut app);
+    assert_eq!(app.view.board_scroll_y, scrolled_y);
+    assert!(
+        !app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, id)| id.as_str() == "l1"),
+        "mouse-scrolled board must not snap back to off-screen cursor l1"
+    );
+
+    // Keyboard cursor move re-enables scroll follow and snaps cursor into view.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_050);
+    assert!(app.view.board_scroll_follow_cursor);
+    render_once(&mut term, &mut app);
+    assert!(
+        app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, id)| id.as_str() == "l2"),
+        "keyboard move must snap cursor l2 back into viewport"
+    );
+
+    // Jumping to bottom with G and scrolling UP 1 notch must step from rendered scroll, not 0.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), 1_100);
+    render_once(&mut term, &mut app);
+    let bottom_scroll = app.view.hit_map.board_rendered_scroll_y;
+    assert!(bottom_scroll > 6, "expected bottom_scroll > 6, got {bottom_scroll}");
+    let scroll_up = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: 20,
+        row: 8,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse_at(scroll_up, 1_150);
+    render_once(&mut term, &mut app);
+    assert_eq!(
+        app.view.hit_map.board_rendered_scroll_y,
+        bottom_scroll - 3,
+        "ScrollUp after G must step by 3 from rendered viewport instead of jumping to 0"
+    );
+}
+
+#[test]
+fn board_rf4c_bootstrap_epoch_resets_focus_seq_and_margin_cache() {
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let mut s1 = sample_session("s1", 1, "One");
+    s1.rev = 1;
+    let mut s2 = sample_session("s2", 2, "Two");
+    s2.rev = 2;
+    let mut s3 = sample_session("s3", 3, "Three");
+    s3.rev = 1;
+
+    let make_boot = |hub_epoch: u64, sessions: Vec<SessionSummaryLite>| BootstrapResponse {
+        hub_epoch,
+        snapshot_seq: 10,
+        sessions,
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    };
+
+    let _ = app.apply_bootstrap(make_boot(1, vec![s1.clone(), s2.clone(), s3.clone()]));
+    app.view.last_applied_focus_seq = 5;
+    app.replica
+        .margin_cache
+        .insert(s1.id.clone(), (1, agy_protocol::session::MarginSummary::default()));
+    app.replica
+        .margin_cache
+        .insert(s2.id.clone(), (2, agy_protocol::session::MarginSummary::default()));
+    app.replica
+        .margin_cache
+        .insert(s3.id.clone(), (1, agy_protocol::session::MarginSummary::default()));
+
+    // Same epoch: keeps s1 (same rev), drops s2 (stale rev 2 -> 3) and s3 (deleted).
+    let mut s2_new = s2.clone();
+    s2_new.rev = 3;
+    let _ = app.apply_bootstrap(make_boot(1, vec![s1.clone(), s2_new]));
+    assert_eq!(app.view.last_applied_focus_seq, 5);
+    assert!(app.replica.margin_cache.contains_key(&s1.id));
+    assert!(!app.replica.margin_cache.contains_key(&s2.id));
+    assert!(!app.replica.margin_cache.contains_key(&s3.id));
+
+    // New epoch: resets last_applied_focus_seq to 0 and clears margin_cache.
+    let _ = app.apply_bootstrap(make_boot(2, vec![s1.clone()]));
+    assert_eq!(app.view.last_applied_focus_seq, 0);
+    assert!(app.replica.margin_cache.is_empty());
+
+    // Post-restart FocusSession { focus_seq: 1 } is now applied.
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 2,
+            seq: 11,
+            payload: HubPayload::FocusSession {
+                session_id: s1.id.clone(),
+                origin_client_id: "other-monitor".to_string(),
+                focus_composer: true,
+                focus_seq: 1,
+            },
+        },
+        2_000,
+    );
+    assert_eq!(app.view.last_applied_focus_seq, 1);
+    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+}
+
+#[test]
+fn board_rf5_session_removed_cleanup_and_ansi_sanitization() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    let s1 = sample_session("s1", 1, "Only");
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+    app.view.board_visual.toggle(s1.id.0.clone());
+    app.view.board_close_undo.push(vec![s1.id.clone()]);
+    app.view.last_board_card_click = Some((
+        s1.id.clone(),
+        ratatui::layout::Rect::new(0, 0, 10, 3),
+        1_000,
+    ));
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: app.replica.hub_epoch,
+            seq: app.replica.last_seq + 1,
+            payload: HubPayload::SessionRemoved {
+                session_id: s1.id.to_string(),
+            },
+        },
+        1_500,
+    );
+    assert!(app.view.board_close_undo.is_empty());
+    assert!(app.view.last_board_card_click.is_none());
+    assert!(!app.view.board_visual.is_active());
+    assert!(!app.view.board_margin_peek_open);
+
+    // ANSI sanitization for repo_group, fallback blocker ID, and fallback cursor ID.
+    let mut dirty = sample_session("\x1b[31mid", 2, "Dirty");
+    dirty.repo_group = "\x1b]52;c;evil\x07repo".to_string();
+    dirty.cwd = String::new();
+    dirty.triage.waiting_on.insert(SessionId::from("\x1b[31mblk"));
+    app.replica.sessions.insert(dirty.id.clone(), dirty.clone());
+    app.view.board_cursor_id = Some(SessionId::from("\x1b[31mcur"));
+    app.view.board_margin_peek_open = true;
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    for mode in [
+        crate::state::view::BoardViewMode::PairedColumns,
+        crate::state::view::BoardViewMode::LTree,
+    ] {
+        app.view.board_view_mode = mode;
+        let width = if mode == crate::state::view::BoardViewMode::LTree { 84 } else { 140 };
+        let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        term.draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 2_000);
+        })
+        .unwrap();
+        for y in 0..term.backend().buffer().area.height {
+            for x in 0..term.backend().buffer().area.width {
+                let sym = term.backend().buffer()[(x, y)].symbol();
+                assert!(
+                    !sym.contains('\x1b') && !sym.contains('\x07'),
+                    "control byte leaked in {mode:?} at ({x},{y}): {sym:?}"
+                );
+            }
+        }
+    }
+}
+

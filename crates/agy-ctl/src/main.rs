@@ -402,6 +402,8 @@ async fn main() -> ExitCode {
                 parked,
                 cluster,
                 waiting_on,
+                heavy_next: None,
+                disposition: None,
             };
             match client.patch_triage(&id, &req).await {
                 Ok(summary) => {

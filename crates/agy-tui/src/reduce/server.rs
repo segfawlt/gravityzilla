@@ -8,6 +8,7 @@ use agy_protocol::wire::{
 use crate::app::{App, HubCommand};
 use crate::state::modal::{AppModal, TriageEditorField, TriageEditorState};
 use crate::state::replica::ReplicaEffect;
+use crate::state::view::FocusPane;
 use crate::widgets::word_edit::TextEditor;
 
 pub(crate) fn dismiss_stale_elicitation(app: &mut App, request_id: &str) {
@@ -43,9 +44,41 @@ pub(crate) fn select_viewed_session(app: &mut App,
     vec![HubCommand::LoadSessionDetail(session_id.clone())]
 }
 
+pub(crate) fn clamp_board_cursor(app: &mut App, now_ms: u64) {
+    let valid = app
+        .view
+        .board_cursor_id
+        .as_ref()
+        .is_some_and(|id| app.replica.sessions.get(id).is_some_and(|s| s.lifecycle.is_active()));
+    if valid {
+        return;
+    }
+    let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, now_ms);
+    app.view.board_cursor_id = hier
+        .visible_ids
+        .first()
+        .cloned()
+        .or_else(|| app.view.viewed_session_id.clone().filter(|id| {
+            app.replica
+                .sessions
+                .get(id)
+                .is_some_and(|s| s.lifecycle.is_active())
+        }))
+        .or_else(|| {
+            app.replica
+                .active_sessions_sorted()
+                .first()
+                .map(|s| s.id.clone())
+        });
+}
+
 pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<HubCommand> {
     let remote_home = boot.host_home_dir.clone();
+    let prev_epoch = app.replica.hub_epoch;
     app.replica.apply_bootstrap(boot);
+    if app.replica.hub_epoch != prev_epoch {
+        app.view.last_applied_focus_seq = 0;
+    }
     app.view.switcher.is_remote = app.view.is_remote;
     if app.view.is_remote {
         if let Some(home) = remote_home
@@ -298,6 +331,29 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         }
         ReplicaEffect::SessionRemoved(removed_id) => {
             app.view.remove_session_drafts(&removed_id);
+            for batch in &mut app.view.board_close_undo {
+                batch.retain(|id| id != &removed_id);
+            }
+            app.view.board_close_undo.retain(|batch| !batch.is_empty());
+            if app
+                .view
+                .last_board_card_click
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == &removed_id)
+            {
+                app.view.last_board_card_click = None;
+            }
+            if app.view.board_visual.anchor_key() == Some(removed_id.as_str()) {
+                app.view.board_visual.clear();
+            }
+            if !app
+                .replica
+                .sessions
+                .values()
+                .any(|s| agy_protocol::triage::derive_board_column(s).is_some())
+            {
+                app.view.board_margin_peek_open = false;
+            }
             if let AppModal::ConfirmDelete { ref mut targets } = app.modal {
                 targets.retain(|(id, _, _)| id != &removed_id);
                 if targets.is_empty() {
@@ -363,6 +419,43 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 if should_open {
                     let first = app.replica.pending_elicitations[0].clone();
                     crate::reduce::action::open_elicitation_modal(app, &first);
+                }
+            }
+        }
+        ReplicaEffect::FocusSession {
+            session_id,
+            origin_client_id,
+            focus_seq,
+            focus_composer,
+        } => {
+            let is_active = app
+                .replica
+                .sessions
+                .get(&session_id)
+                .is_some_and(|s| s.lifecycle.is_active());
+            if !app.view.board_only
+                && origin_client_id != app.view.client_id
+                && focus_seq > app.view.last_applied_focus_seq
+                && is_active
+            {
+                app.view.last_applied_focus_seq = focus_seq;
+                app.view.board_cursor_id = Some(session_id.clone());
+                let detail_matches = app
+                    .replica
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.summary.id == session_id);
+                if app.view.viewed_session_id.as_ref() != Some(&session_id) || !detail_matches {
+                    cmds.extend(select_viewed_session(app, &session_id, now_ms));
+                }
+                if focus_composer {
+                    app.view.fullscreen_board = false;
+                    app.view.fullscreen_btw = false;
+                    app.view.board_margin_peek_open = false;
+                    app.view.board_margin_scroll = 0;
+                    app.view.last_board_card_click = None;
+                    app.modal = AppModal::None;
+                    app.set_focus(FocusPane::CenterComposer);
                 }
             }
         }
@@ -463,6 +556,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     }
 
     crate::reduce::action::sync_frozen_slots(app, now_ms);
+    clamp_board_cursor(app, now_ms);
     if app.modal.is_switcher() {
         let all = app.replica.all_sessions_sorted();
         app.view.switcher.ingest_live_sessions(all, now_ms);

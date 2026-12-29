@@ -676,6 +676,8 @@ pub(crate) fn handle_triage_editor_key(app: &mut App, key: KeyEvent) -> Vec<HubC
                     parked: Some(te.parked),
                     cluster: cluster_opt,
                     waiting_on: Some(te.waiting_on.clone()),
+                    heavy_next: None,
+                    disposition: None,
                 },
             };
             app.last_triage_editor_focus = Some(focus);
@@ -879,10 +881,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('f') => {
-            app.view.fullscreen_btw = !app.view.fullscreen_btw;
-            if app.view.fullscreen_btw {
-                app.view.right_dock_mode = RightDockMode::Btw;
-            }
+            crate::input::board::toggle_fullscreen_btw(app);
             Vec::new()
         }
         KeyCode::Char('x') => {

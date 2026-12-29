@@ -12,10 +12,10 @@ use agy_protocol::session::{
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
-    BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FolderCandidateDto, HubEnvelope,
-    LaunchCwdAction, MarkReadRequest, OpenWebChatRequest, PatchSessionModelRequest,
-    PatchTriageRequest, RenameSessionRequest, ResolveLaunchCwdRequest, SendPromptRequest,
-    SetCapabilitiesRequest, WorkspaceActionRequest, WorkspaceActionResponse,
+    BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest,
+    FolderCandidateDto, HubEnvelope, LaunchCwdAction, MarkReadRequest, OpenWebChatRequest,
+    PatchSessionModelRequest, PatchTriageRequest, RenameSessionRequest, ResolveLaunchCwdRequest,
+    SendPromptRequest, SetCapabilitiesRequest, WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -267,17 +267,25 @@ impl HttpsEndpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiCliAction {
-    Run { remote_target: Option<String> },
+    Run {
+        remote_target: Option<String>,
+        board_only: bool,
+    },
     Help,
 }
 
 pub fn parse_tui_cli_args(args: &[String]) -> Result<TuiCliAction, String> {
     let mut remote_target = None;
+    let mut board_only = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
             "-h" | "--help" => return Ok(TuiCliAction::Help),
+            "--board" => {
+                board_only = true;
+                i += 1;
+            }
             "-r" | "--remote" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(format!("missing value for {arg}"));
@@ -301,7 +309,13 @@ pub fn parse_tui_cli_args(args: &[String]) -> Result<TuiCliAction, String> {
             _ => return Err(format!("unknown argument '{arg}'")),
         }
     }
-    Ok(TuiCliAction::Run { remote_target })
+    if board_only && remote_target.is_some() {
+        return Err("--board cannot be combined with -r/--remote (focus broadcast is local operator-only)".to_string());
+    }
+    Ok(TuiCliAction::Run {
+        remote_target,
+        board_only,
+    })
 }
 
 pub fn resolve_tailscale_host_from_status_json(
@@ -1550,6 +1564,29 @@ impl HubClient {
         .await
     }
 
+    pub async fn focus_session(
+        &self,
+        session_id: &str,
+        req: &FocusSessionRequest,
+    ) -> Result<(), String> {
+        let encoded = percent_encode_component(session_id);
+        let payload = Self::encode_body(req)?;
+        let (status, body, pool) = self
+            .send_raw(
+                Method::POST,
+                &format!("/v1/sessions/{encoded}/focus"),
+                payload,
+            )
+            .await?;
+        let collected =
+            Self::collect_body_with_timeout(body, BODY_TIMEOUT, "focus_session body", pool).await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format_conflict_error("focus_session", status, &collected))
+        }
+    }
+
     pub async fn pin_model(&self, model_id: &str) -> Result<Vec<String>, String> {
         #[derive(serde::Deserialize)]
         struct PinResp {
@@ -1908,25 +1945,36 @@ mod tests {
         assert_eq!(
             parse_tui_cli_args(&s(&[])).unwrap(),
             TuiCliAction::Run {
-                remote_target: None
+                remote_target: None,
+                board_only: false,
+            }
+        );
+        assert_eq!(
+            parse_tui_cli_args(&s(&["--board"])).unwrap(),
+            TuiCliAction::Run {
+                remote_target: None,
+                board_only: true,
             }
         );
         assert_eq!(
             parse_tui_cli_args(&s(&["-r", "archlinux"])).unwrap(),
             TuiCliAction::Run {
-                remote_target: Some("archlinux".into())
+                remote_target: Some("archlinux".into()),
+                board_only: false,
             }
         );
         assert_eq!(
             parse_tui_cli_args(&s(&["--remote", "dell"])).unwrap(),
             TuiCliAction::Run {
-                remote_target: Some("dell".into())
+                remote_target: Some("dell".into()),
+                board_only: false,
             }
         );
         assert_eq!(
             parse_tui_cli_args(&s(&["--remote=https://archlinux.tail2deb33.ts.net:9443"])).unwrap(),
             TuiCliAction::Run {
-                remote_target: Some("https://archlinux.tail2deb33.ts.net:9443".into())
+                remote_target: Some("https://archlinux.tail2deb33.ts.net:9443".into()),
+                board_only: false,
             }
         );
         assert_eq!(parse_tui_cli_args(&s(&["-h"])).unwrap(), TuiCliAction::Help);
@@ -1934,6 +1982,8 @@ mod tests {
             parse_tui_cli_args(&s(&["--help"])).unwrap(),
             TuiCliAction::Help
         );
+        assert!(parse_tui_cli_args(&s(&["--board", "--remote", "archlinux"])).is_err());
+        assert!(parse_tui_cli_args(&s(&["--board", "-r", "archlinux"])).is_err());
         assert!(parse_tui_cli_args(&s(&["--unknown"])).is_err());
         assert!(parse_tui_cli_args(&s(&["-r"])).is_err());
         assert!(parse_tui_cli_args(&s(&["--remote"])).is_err());
@@ -2227,6 +2277,8 @@ mod tests {
                     parked: Some(true),
                     cluster: None,
                     waiting_on: None,
+                    heavy_next: None,
+                    disposition: None,
                 },
             )
             .await

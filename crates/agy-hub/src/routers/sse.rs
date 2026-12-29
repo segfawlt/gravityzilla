@@ -125,7 +125,10 @@ pub(crate) async fn bootstrap_remote(State(ctx): State<AppContext>) -> Json<Boot
 }
 
 fn is_hidden_remote_payload(payload: &HubPayload) -> bool {
-    matches!(payload, HubPayload::WebChatsUpdated { .. })
+    matches!(
+        payload,
+        HubPayload::WebChatsUpdated { .. } | HubPayload::FocusSession { .. }
+    )
 }
 
 fn events_sse_inner(
@@ -169,6 +172,7 @@ fn events_sse_inner(
                     } else {
                         for env in &meta.replay {
                             if env.seq > since_seq
+                                && !matches!(env.payload, HubPayload::FocusSession { .. })
                                 && (!filter_web_chats || !is_hidden_remote_payload(&env.payload))
                             {
                                 preamble.push(env.clone());

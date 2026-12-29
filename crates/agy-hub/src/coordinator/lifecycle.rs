@@ -324,6 +324,8 @@ impl AppContext {
                     alert: None,
                     updated_by: TriageActor::ManualTui,
                     updated_at_ms: now,
+                    heavy_next: false,
+                    disposition: None,
                 },
                 organizer_triage: req.organizer_triage,
                 started_work_at_ms: None,

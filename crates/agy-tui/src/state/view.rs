@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agy_protocol::config_dto::PiAgyConfig;
 use agy_protocol::session::{
     AttachmentPayload, EffortLevel, ModelEntry, SessionId, SessionPhase, SessionSummaryLite,
     ToastRecord, ToastSeverity, WebChatImportEntry,
 };
-use agy_protocol::triage::TriageBucket;
+use agy_protocol::triage::{BoardColumn, TriageBucket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use ratatui::layout::Rect;
 
@@ -287,6 +288,25 @@ pub enum TriageEditorHit {
     WaitingRow(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardViewMode {
+    #[default]
+    PairedColumns,
+    LTree,
+}
+
+static NEXT_CLIENT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_client_id() -> String {
+    let pid = std::process::id();
+    let seq = NEXT_CLIENT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("tui-{pid}-{seq}-{ts_ns}")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UiHitMap {
     pub pane_rects: [Rect; 3],
@@ -311,6 +331,21 @@ pub struct UiHitMap {
     pub picker_row_hitboxes: Vec<(Rect, usize)>,
     pub home_guard_hitboxes: Vec<(Rect, usize)>,
     pub triage_editor_hitboxes: Vec<(Rect, TriageEditorHit)>,
+    pub board_cards: Vec<(Rect, BoardColumn, SessionId)>,
+    pub board_repos: Vec<(Rect, String)>,
+    pub board_parked_toggle: Option<Rect>,
+    pub board_margin_peek_rect: Option<Rect>,
+    pub board_rendered_scroll_y: u16,
+    pub board_max_scroll_y: u16,
+}
+
+impl UiHitMap {
+    pub fn clear_board(&mut self) {
+        self.board_cards.clear();
+        self.board_repos.clear();
+        self.board_parked_toggle = None;
+        self.board_margin_peek_rect = None;
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -533,6 +568,23 @@ pub struct ClientViewState {
     pub last_divider_click: Option<(DividerDragSide, u64)>,
     pub env_thresholds: crate::queries::telemetry::EnvThresholdOverrides,
     pub hit_map: UiHitMap,
+    pub client_id: String,
+    pub last_applied_focus_seq: u64,
+    pub board_only: bool,
+    pub fullscreen_board: bool,
+    pub board_view_mode: BoardViewMode,
+    pub board_cursor_id: Option<SessionId>,
+    pub board_visual: VisualRangeSelection,
+    pub board_show_parked: bool,
+    pub board_folded_repos: HashSet<String>,
+    pub board_filter_open: bool,
+    pub board_filter_editor: TextEditor,
+    pub board_margin_peek_open: bool,
+    pub board_margin_scroll: u16,
+    pub board_scroll_y: u16,
+    pub board_scroll_follow_cursor: bool,
+    pub board_close_undo: Vec<Vec<SessionId>>,
+    pub last_board_card_click: Option<(SessionId, Rect, u64)>,
 }
 
 impl ClientViewState {
@@ -587,6 +639,23 @@ impl ClientViewState {
             last_divider_click: None,
             env_thresholds: crate::queries::telemetry::EnvThresholdOverrides::from_env(),
             hit_map: UiHitMap::default(),
+            client_id: generate_client_id(),
+            last_applied_focus_seq: 0,
+            board_only: false,
+            fullscreen_board: false,
+            board_view_mode: BoardViewMode::PairedColumns,
+            board_cursor_id: None,
+            board_visual: VisualRangeSelection::new(),
+            board_show_parked: false,
+            board_folded_repos: HashSet::new(),
+            board_filter_open: false,
+            board_filter_editor: TextEditor::new(),
+            board_margin_peek_open: false,
+            board_margin_scroll: 0,
+            board_scroll_y: 0,
+            board_scroll_follow_cursor: true,
+            board_close_undo: Vec::new(),
+            last_board_card_click: None,
         }
     }
 

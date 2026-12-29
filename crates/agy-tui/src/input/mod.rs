@@ -1,3 +1,4 @@
+pub mod board;
 pub mod keymap;
 pub mod modals;
 pub mod mouse;

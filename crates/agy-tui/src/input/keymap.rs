@@ -467,10 +467,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.fullscreen_btw) {
-        app.view.fullscreen_btw = !app.view.fullscreen_btw;
-        if app.view.fullscreen_btw {
-            app.view.right_dock_mode = RightDockMode::Btw;
-        }
+        crate::input::board::toggle_fullscreen_btw(app);
         return Vec::new();
     }
     if alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')) {
@@ -506,6 +503,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     if key_matches(&key, &km.toast_deny) && !app.replica.pending_dialogs.is_empty() {
         return crate::reduce::action::reply_newest_dialog(app, 1);
     }
+    if key_matches(&key, &km.toggle_session_board) {
+        return crate::input::board::toggle_session_board(app, now_ms);
+    }
     if key_matches(&key, &km.delete_session) {
         if !app.replica.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
             return crate::reduce::action::reply_newest_dialog(app, 1);
@@ -517,6 +517,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     }
     if key_matches(&key, &km.toast_undo) {
         return crate::reduce::action::trigger_newest_undo(app);
+    }
+    if app.view.fullscreen_board {
+        return crate::input::board::handle_board_key(app, key, now_ms);
     }
 
     crate::input::panes::handle_workspace_key(app, key, now_ms)

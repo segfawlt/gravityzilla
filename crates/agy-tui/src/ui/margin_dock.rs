@@ -1,4 +1,4 @@
-use agy_protocol::session::{MessageRole, SessionPhase};
+use agy_protocol::session::{MarginSummary, MessageRole, SessionPhase};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -291,6 +291,175 @@ fn margin_label_row(label: &str, value: Span<'static>, th: &ThemeStyles) -> Line
     ])
 }
 
+pub(crate) fn build_margin_summary_lines(
+    margin: Option<&MarginSummary>,
+    inner_width: usize,
+    plan_cap: Option<usize>,
+    used_lines: Vec<Line<'static>>,
+    watch_alert: Option<&str>,
+    th: &ThemeStyles,
+) -> Vec<Line<'static>> {
+    let p = &th.palette;
+    let Some(m) = margin else {
+        return vec![Line::from(Span::styled(
+            "No margin telemetry",
+            th.muted_style(),
+        ))];
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let indent_rule = format!(
+        "{}{}",
+        " ".repeat(LABEL_COL),
+        "─".repeat(inner_width.saturating_sub(LABEL_COL))
+    );
+
+    let topic_txt = strip_ansi_and_controls(m.topic.as_deref().unwrap_or("—"));
+    if m.topics.len() >= 2 {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<LABEL_COL$}", "TOPIC"), th.muted_style()),
+            Span::raw(format!("{topic_txt} ")),
+            Span::styled(
+                "show all",
+                Style::default().fg(to_ratatui_color(p.accent_primary)),
+            ),
+        ]));
+    } else {
+        lines.push(margin_label_row("TOPIC", Span::raw(topic_txt), th));
+    }
+    if let Some(ref ss) = m.sess_summary
+        && !ss.trim().is_empty()
+    {
+        lines.push(margin_label_row(
+            "",
+            Span::styled(strip_ansi_and_controls(ss), th.muted_style()),
+            th,
+        ));
+    }
+    lines.push(Line::from(Span::styled(
+        indent_rule.clone(),
+        th.rule_style(false),
+    )));
+    lines.push(margin_label_row(
+        "ASK",
+        Span::raw(strip_ansi_and_controls(
+            m.ask
+                .as_deref()
+                .or(m.wants.as_deref())
+                .unwrap_or("—"),
+        )),
+        th,
+    ));
+
+    let (take_icon, take_color, take_txt) = if let Some(ref tk) = m.take {
+        let (ic, col) = match tk.stance.to_ascii_lowercase().as_str() {
+            "fine" | "ok" | "agree" => ("✓", to_ratatui_color(p.alert_green)),
+            "concern" | "warn" | "pushback" => ("!", to_ratatui_color(p.alert_amber)),
+            "against" | "block" => ("✗", to_ratatui_color(p.alert_red)),
+            _ => ("?", to_ratatui_color(p.text_muted)),
+        };
+        let base_lbl = strip_ansi_and_controls(&tk.label);
+        let combined = if let Some(ref why) = tk.why
+            && !why.trim().is_empty()
+        {
+            format!("{base_lbl} · {}", strip_ansi_and_controls(why))
+        } else {
+            base_lbl
+        };
+        (ic, col, combined)
+    } else if let Some(ref lbl) = m.take_label {
+        let clean_lbl = strip_ansi_and_controls(lbl);
+        if m.take_ok {
+            ("✓", to_ratatui_color(p.alert_green), clean_lbl)
+        } else {
+            ("!", to_ratatui_color(p.alert_amber), clean_lbl)
+        }
+    } else {
+        ("·", to_ratatui_color(p.text_muted), "—".to_string())
+    };
+    lines.push(margin_label_row(
+        "TAKE",
+        Span::styled(format!("{take_icon} {take_txt}"), Style::default().fg(take_color)),
+        th,
+    ));
+    lines.push(Line::from(Span::styled(indent_rule, th.rule_style(false))));
+
+    let cap = plan_cap.unwrap_or(m.steps.len());
+    for (i, step) in m.steps.iter().take(cap).enumerate() {
+        let lbl = if i == 0 { "PLAN" } else { "" };
+        let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
+            "done" | "completed" => ("✓", to_ratatui_color(p.alert_green)),
+            "active" | "in_progress" | "running" | "doing" => {
+                ("▸", to_ratatui_color(p.accent_primary))
+            }
+            _ => ("·", to_ratatui_color(p.text_muted)),
+        };
+        let step_clean = strip_ansi_and_controls(&step.text);
+        lines.push(margin_label_row(
+            lbl,
+            Span::styled(format!("{mark} {step_clean}"), Style::default().fg(col)),
+            th,
+        ));
+    }
+    if let Some(ref out) = m.outcome {
+        let sum = strip_ansi_and_controls(out.summary.as_deref().unwrap_or(&out.label));
+        let mark = strip_ansi_and_controls(&out.mark);
+        let tone = outcome_tone(Some(&out.kind), Some(&mark));
+        lines.push(margin_label_row(
+            "RES",
+            Span::styled(format!("{mark} {sum}"), th.tone_style(tone, false)),
+            th,
+        ));
+    } else if let Some(ref lbl) = m.outcome_label {
+        let clean = strip_ansi_and_controls(lbl);
+        let tone = outcome_tone(None, clean.chars().next().map(|c| c.to_string()).as_deref());
+        lines.push(margin_label_row(
+            "RES",
+            Span::styled(clean, th.tone_style(tone, false)),
+            th,
+        ));
+    }
+
+    lines.extend(used_lines);
+
+    let diag_err_count = m.diag_errors;
+    let has_diag = diag_err_count > 0 || !m.diag_items.is_empty();
+    let has_watch = watch_alert.is_some();
+    if has_diag || has_watch {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(inner_width),
+            th.rule_style(false),
+        )));
+        if has_diag {
+            let shown_cnt = if diag_err_count > 0 {
+                diag_err_count
+            } else {
+                m.diag_items.len() as u32
+            };
+            lines.push(Line::from(Span::styled(
+                format!("! diag ({shown_cnt})"),
+                th.tone_style(SemanticTone::CriticalRed, true),
+            )));
+            for item in m.diag_items.iter().take(4) {
+                let f_clean = strip_ansi_and_controls(&item.file);
+                let s_clean = strip_ansi_and_controls(&item.summary);
+                lines.push(Line::from(Span::styled(
+                    format!("  {f_clean} {s_clean}"),
+                    th.muted_style(),
+                )));
+            }
+        }
+        if let Some(alert) = watch_alert {
+            let clean = strip_ansi_and_controls(alert);
+            lines.push(Line::from(Span::styled(
+                format!("! {clean}"),
+                th.tone_style(SemanticTone::WarningAmber, false),
+            )));
+        }
+    }
+
+    lines
+}
+
 fn render_margin_body(
     frame: &mut Frame,
     area: Rect,
@@ -305,11 +474,6 @@ fn render_margin_body(
         && view.right_dock_mode == RightDockMode::Margin)
         || shortcuts_visible(view, modal);
     let mut lines: Vec<Line> = Vec::new();
-    let indent_rule = format!(
-        "{}{}",
-        " ".repeat(LABEL_COL),
-        "─".repeat((area.width as usize).saturating_sub(LABEL_COL))
-    );
 
     let summary = active_summary(replica, view);
     let detail_margin = replica
@@ -355,122 +519,7 @@ fn render_margin_body(
         lines.push(Line::from(sess_spans));
 
         if let Some(m) = detail_margin {
-            let topic_txt = strip_ansi_and_controls(m.topic.as_deref().unwrap_or("—"));
-            if m.topics.len() >= 2 {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{:<LABEL_COL$}", "TOPIC"), th.muted_style()),
-                    Span::raw(format!("{topic_txt} ")),
-                    Span::styled(
-                        "show all",
-                        Style::default().fg(to_ratatui_color(p.accent_primary)),
-                    ),
-                ]));
-            } else {
-                lines.push(margin_label_row("TOPIC", Span::raw(topic_txt), th));
-            }
-            if let Some(ref ss) = m.sess_summary
-                && !ss.trim().is_empty()
-            {
-                lines.push(margin_label_row(
-                    "",
-                    Span::styled(strip_ansi_and_controls(ss), th.muted_style()),
-                    th,
-                ));
-            }
-            lines.push(Line::from(Span::styled(
-                indent_rule.clone(),
-                th.rule_style(false),
-            )));
-            lines.push(margin_label_row(
-                "ASK",
-                Span::raw(strip_ansi_and_controls(
-                    m.ask
-                        .as_deref()
-                        .or(m.wants.as_deref())
-                        .unwrap_or("—"),
-                )),
-                th,
-            ));
-
-            let (take_icon, take_color, take_txt) = if let Some(ref tk) = m.take {
-                let (ic, col) = match tk.stance.to_ascii_lowercase().as_str() {
-                    "fine" | "ok" | "agree" => ("✓", to_ratatui_color(p.alert_green)),
-                    "concern" | "warn" | "pushback" => ("!", to_ratatui_color(p.alert_amber)),
-                    "against" | "block" => ("✗", to_ratatui_color(p.alert_red)),
-                    _ => ("?", to_ratatui_color(p.text_muted)),
-                };
-                let base_lbl = strip_ansi_and_controls(&tk.label);
-                let combined = if let Some(ref why) = tk.why
-                    && !why.trim().is_empty()
-                {
-                    format!("{base_lbl} · {}", strip_ansi_and_controls(why))
-                } else {
-                    base_lbl
-                };
-                (ic, col, combined)
-            } else if let Some(ref lbl) = m.take_label {
-                let clean_lbl = strip_ansi_and_controls(lbl);
-                if m.take_ok {
-                    ("✓", to_ratatui_color(p.alert_green), clean_lbl)
-                } else {
-                    ("!", to_ratatui_color(p.alert_amber), clean_lbl)
-                }
-            } else {
-                ("·", to_ratatui_color(p.text_muted), "—".to_string())
-            };
-            lines.push(margin_label_row(
-                "TAKE",
-                Span::styled(format!("{take_icon} {take_txt}"), Style::default().fg(take_color)),
-                th,
-            ));
-            lines.push(Line::from(Span::styled(indent_rule, th.rule_style(false))));
-
-            let used_rows = (0..7)
-                .filter(|&i| canonical_used_row_summary(replica, view, i).1 > 0)
-                .count();
-            let alert_rows = usize::from(!health.diag_ok) + usize::from(!health.watch_ok);
-            let reserved = used_rows + alert_rows + usize::from(alert_rows > 0 || used_rows > 0);
-            let slack = (area.height as usize).saturating_sub(lines.len() + reserved);
-            let plan_cap = if m.outcome.is_some() || m.outcome_label.is_some() {
-                slack.saturating_sub(1)
-            } else {
-                slack
-            };
-            for (i, step) in m.steps.iter().take(plan_cap).enumerate() {
-                let lbl = if i == 0 { "PLAN" } else { "" };
-                let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
-                    "done" | "completed" => ("✓", to_ratatui_color(p.alert_green)),
-                    "active" | "in_progress" | "running" | "doing" => {
-                        ("▸", to_ratatui_color(p.accent_primary))
-                    }
-                    _ => ("·", to_ratatui_color(p.text_muted)),
-                };
-                let step_clean = strip_ansi_and_controls(&step.text);
-                lines.push(margin_label_row(
-                    lbl,
-                    Span::styled(format!("{mark} {step_clean}"), Style::default().fg(col)),
-                    th,
-                ));
-            }
-            if let Some(ref out) = m.outcome {
-                let sum = strip_ansi_and_controls(out.summary.as_deref().unwrap_or(&out.label));
-                let mark = strip_ansi_and_controls(&out.mark);
-                let tone = outcome_tone(Some(&out.kind), Some(&mark));
-                lines.push(margin_label_row(
-                    "RES",
-                    Span::styled(format!("{mark} {sum}"), th.tone_style(tone, false)),
-                    th,
-                ));
-            } else if let Some(ref lbl) = m.outcome_label {
-                let clean = strip_ansi_and_controls(lbl);
-                let tone = outcome_tone(None, clean.chars().next().map(|c| c.to_string()).as_deref());
-                lines.push(margin_label_row(
-                    "RES",
-                    Span::styled(clean, th.tone_style(tone, false)),
-                    th,
-                ));
-            }
-
+            let mut used_lines = Vec::new();
             let mut first_used = true;
             for i in 0..7 {
                 let (cat, cnt, agent_cnt, new_items) =
@@ -487,7 +536,8 @@ fn render_margin_body(
                     format!("{cat:<9} {cnt}")
                 };
                 let mut rem = val_w;
-                let mut row_spans = vec![Span::styled(format!("{lbl:<LABEL_COL$}"), th.muted_style())];
+                let mut row_spans =
+                    vec![Span::styled(format!("{lbl:<LABEL_COL$}"), th.muted_style())];
                 let base_cut = trunc_to_width(&base_txt, rem);
                 rem = rem.saturating_sub(base_cut.width());
                 row_spans.push(Span::styled(base_cut, th.canvas_style()));
@@ -509,38 +559,36 @@ fn render_margin_body(
                         th.tone_style(SemanticTone::HealthyGreen, false),
                     ));
                 }
-                lines.push(Line::from(row_spans));
+                used_lines.push(Line::from(row_spans));
             }
-
-            if !health.diag_ok || !health.watch_ok {
-                lines.push(Line::from(Span::styled(
-                    "─".repeat(area.width as usize),
-                    th.rule_style(false),
-                )));
-                if !health.diag_ok {
-                    lines.push(Line::from(Span::styled(
-                        format!("! diag ({})", health.diag_errors),
-                        th.tone_style(SemanticTone::CriticalRed, true),
-                    )));
-                    for item in m.diag_items.iter().take(4) {
-                        let f_clean = strip_ansi_and_controls(&item.file);
-                        let s_clean = strip_ansi_and_controls(&item.summary);
-                        lines.push(Line::from(Span::styled(
-                            format!("  {f_clean} {s_clean}"),
-                            th.muted_style(),
-                        )));
-                    }
-                }
-                if !health.watch_ok {
-                    let alert = strip_ansi_and_controls(
-                        health.watch_alert.as_deref().unwrap_or("watchdog alert"),
-                    );
-                    lines.push(Line::from(Span::styled(
-                        format!("! {alert}"),
-                        th.tone_style(SemanticTone::WarningAmber, false),
-                    )));
-                }
-            }
+            let used_rows = used_lines.len();
+            let alert_rows = usize::from(!health.diag_ok) + usize::from(!health.watch_ok);
+            let reserved = used_rows + alert_rows + usize::from(alert_rows > 0 || used_rows > 0);
+            // Account for TOPIC, optional sess_summary, divider, ASK, TAKE, divider (~5-6 rows).
+            let header_est = 5 + usize::from(
+                m.sess_summary
+                    .as_deref()
+                    .is_some_and(|ss| !ss.trim().is_empty()),
+            );
+            let slack = (area.height as usize).saturating_sub(lines.len() + header_est + reserved);
+            let plan_cap = if m.outcome.is_some() || m.outcome_label.is_some() {
+                slack.saturating_sub(1)
+            } else {
+                slack
+            };
+            let watch_alert = if !health.watch_ok {
+                Some(health.watch_alert.as_deref().unwrap_or("watchdog alert"))
+            } else {
+                None
+            };
+            lines.extend(build_margin_summary_lines(
+                Some(m),
+                area.width as usize,
+                Some(plan_cap),
+                used_lines,
+                watch_alert,
+                th,
+            ));
         } else {
             let mp = &s.margin_preview;
             lines.push(margin_label_row(

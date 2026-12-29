@@ -92,6 +92,24 @@ impl ThemeStyles {
         }
     }
 
+    pub fn open_session_bg(&self) -> Option<Color> {
+        if self.palette.no_bg {
+            None
+        } else {
+            Some(to_ratatui_color(
+                self.palette.canvas_bg.mix(self.palette.alert_green, 0.14),
+            ))
+        }
+    }
+
+    pub fn board_open_card_style(&self) -> Style {
+        let s = Style::default().fg(to_ratatui_color(self.palette.text_primary));
+        match self.open_session_bg() {
+            Some(bg) => s.bg(bg),
+            None => s.add_modifier(Modifier::BOLD),
+        }
+    }
+
     pub fn user_msg_style(&self) -> Style {
         let s = Style::default().fg(to_ratatui_color(self.palette.text_primary));
         if self.palette.no_bg {
@@ -452,5 +470,25 @@ mod tests {
         assert_eq!(styles.modal_heading_style().bg, Some(modal));
         assert_eq!(styles.active_card_style().bg, Some(user_bg));
         assert_eq!(styles.selected_style().bg, Some(selected));
+    }
+
+    #[test]
+    fn board_open_card_style_distinct_and_respects_no_bg() {
+        let dark = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let open_bg = dark.open_session_bg();
+        assert!(open_bg.is_some());
+        assert_ne!(open_bg, dark.selected_style().bg);
+        assert_ne!(open_bg, dark.canvas_style().bg);
+        assert_eq!(dark.board_open_card_style().bg, open_bg);
+
+        let no_bg = ThemeStyles::from_palette(default_ghostty_fallback_palette(true));
+        assert_eq!(no_bg.open_session_bg(), None);
+        assert_eq!(no_bg.board_open_card_style().bg, None);
+        assert!(
+            no_bg
+                .board_open_card_style()
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
     }
 }

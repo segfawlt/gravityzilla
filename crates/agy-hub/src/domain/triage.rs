@@ -111,29 +111,76 @@ impl TriageDag {
             .get_mut(id)
             .ok_or(TriagePatchError::NotFound)?;
 
+        let mut changed = false;
         if let Some(parked_val) = req.parked
             && let LifecycleState::Active { ref mut parked, .. } = entry.lifecycle
         {
-            *parked = parked_val;
+            if *parked != parked_val {
+                *parked = parked_val;
+                changed = true;
+            }
             if parked_val {
-                entry.triage.alert = None;
+                if entry.triage.alert.take().is_some() {
+                    changed = true;
+                }
+                if entry.triage.heavy_next {
+                    entry.triage.heavy_next = false;
+                    changed = true;
+                }
             }
         }
-        if let Some(cluster_val) = next_cluster {
+        if let Some(disp_val) = req.disposition {
+            if entry.triage.disposition != disp_val {
+                entry.triage.disposition = disp_val;
+                changed = true;
+            }
+            if disp_val.is_some()
+                && req.parked.is_none()
+                && let LifecycleState::Active { ref mut parked, .. } = entry.lifecycle
+                && *parked
+            {
+                *parked = false;
+                changed = true;
+            }
+        }
+        if let Some(heavy_next_val) = req.heavy_next {
+            let effective_heavy = if entry.lifecycle.is_parked() {
+                false
+            } else {
+                heavy_next_val
+            };
+            if entry.triage.heavy_next != effective_heavy {
+                entry.triage.heavy_next = effective_heavy;
+                changed = true;
+            }
+        }
+        if let Some(cluster_val) = next_cluster
+            && entry.triage.cluster != cluster_val
+        {
             entry.triage.cluster = cluster_val;
+            changed = true;
         }
         if let Some(targets) = resolved_waiting_on {
             if let Some(TriageAlert::BlockerFailed { ref session_id }) = entry.triage.alert
                 && !targets.contains(session_id)
             {
                 entry.triage.alert = None;
+                changed = true;
             } else if entry.lifecycle.is_parked()
                 && !targets.is_empty()
                 && matches!(entry.triage.alert, Some(TriageAlert::UnblockedBy { .. }))
             {
                 entry.triage.alert = None;
+                changed = true;
             }
-            entry.triage.waiting_on = targets;
+            if entry.triage.waiting_on != targets {
+                entry.triage.waiting_on = targets;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return Ok(entry.to_summary_lite(&meta.toast_engine));
         }
 
         entry.triage.rev = entry.triage.rev.saturating_add(1);
@@ -148,6 +195,21 @@ impl TriageDag {
             session: summary.clone(),
         });
         Ok(summary)
+    }
+
+    pub fn on_turn_started(meta: &mut MetaState, id: &SessionId, now_ms: u64) -> bool {
+        let Some(entry) = meta.sessions.get_mut(id) else {
+            return false;
+        };
+        if !entry.triage.heavy_next && entry.triage.disposition.is_none() {
+            return false;
+        }
+        entry.triage.heavy_next = false;
+        entry.triage.disposition = None;
+        entry.triage.rev = entry.triage.rev.saturating_add(1);
+        entry.triage.updated_by = TriageActor::SystemDag;
+        entry.triage.updated_at_ms = now_ms;
+        true
     }
 
     pub fn settle_on_turn_completed(
@@ -270,13 +332,16 @@ fn prune_and_unblock_dependents(
             );
             let mut promoted_unblocked = false;
             if entry.triage.waiting_on.is_empty() {
+                entry.triage.disposition = None;
                 match entry.lifecycle {
-                    LifecycleState::Active { ref mut parked, .. } if *parked => {
+                    LifecycleState::Active { ref mut parked, .. } => {
                         *parked = false;
-                        entry.triage.alert = Some(TriageAlert::UnblockedBy {
-                            session_id: blocker_id.clone(),
-                        });
-                        promoted_unblocked = true;
+                        if !has_other_failed_blocker {
+                            entry.triage.alert = Some(TriageAlert::UnblockedBy {
+                                session_id: blocker_id.clone(),
+                            });
+                            promoted_unblocked = true;
+                        }
                     }
                     LifecycleState::Archived {
                         ref mut parked_before_archive,
@@ -424,6 +489,8 @@ mod tests {
                 parked: Some(false),
                 cluster: None,
                 waiting_on: None,
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             1_100,
@@ -440,6 +507,8 @@ mod tests {
                 parked: Some(false),
                 cluster: None,
                 waiting_on: None,
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             1_100,
@@ -456,6 +525,8 @@ mod tests {
                 parked: None,
                 cluster: Some(Some("x".repeat(49))),
                 waiting_on: None,
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             1_100,
@@ -474,6 +545,8 @@ mod tests {
                 parked: None,
                 cluster: None,
                 waiting_on: Some(many),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             1_100,
@@ -490,6 +563,8 @@ mod tests {
                     parked: None,
                     cluster: None,
                     waiting_on: Some(BTreeSet::from([bad_target.clone()])),
+                    heavy_next: None,
+                    disposition: None,
                 },
                 TriageActor::ManualTui,
                 1_100,
@@ -514,6 +589,8 @@ mod tests {
                     s_working.clone(),
                     s_waiting.clone(),
                 ])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::OrganizerAgent {
                 caller_session_id: SessionId::from("sess-99"),
@@ -535,6 +612,8 @@ mod tests {
                 parked: None,
                 cluster: None,
                 waiting_on: Some(BTreeSet::from([s_a.clone()])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             1_250,
@@ -595,6 +674,8 @@ mod tests {
                 parked: Some(true),
                 cluster: Some(Some("   ".into())), // empty whitespace normalizes to None
                 waiting_on: Some(BTreeSet::from([s_blk.clone()])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::RemoteClient,
             1_600,
@@ -626,6 +707,8 @@ mod tests {
                 parked: Some(true),
                 cluster: None,
                 waiting_on: Some(BTreeSet::from([SessionId::from("acp-uuid-11")])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::OrganizerAgent {
                 caller_session_id: s_acp_dep.clone(),
@@ -666,6 +749,8 @@ mod tests {
                 parked: Some(true),
                 cluster: None,
                 waiting_on: Some(BTreeSet::from([s_b.clone()])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             2_100,
@@ -701,6 +786,8 @@ mod tests {
                 parked: Some(true),
                 cluster: None,
                 waiting_on: Some(BTreeSet::from([s_b.clone(), s_c.clone()])),
+                heavy_next: None,
+                disposition: None,
             },
             TriageActor::ManualTui,
             2_400,
@@ -718,5 +805,263 @@ mod tests {
                 session_id: s_b.clone()
             })
         );
+    }
+
+    #[test]
+    fn board_triage_heavy_next_disposition_unpark_unblock_and_turn_start() {
+        use agy_protocol::triage::BoardDisposition;
+
+        let mut meta = MetaState::new(1, PiAgyConfig::default(), 3_000);
+        let s_a = add_session(&mut meta, "sess-board-a", 1, SessionPhase::Idle, false, 0);
+        let s_b = add_session(&mut meta, "sess-board-b", 2, SessionPhase::Working, false, 1);
+
+        // Set heavy_next and disposition=Later.
+        let p1 = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: 1,
+                parked: None,
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: Some(Some(BoardDisposition::Later)),
+            },
+            TriageActor::ManualTui,
+            3_100,
+        )
+        .unwrap();
+        assert!(p1.triage.heavy_next);
+        assert_eq!(p1.triage.disposition, Some(BoardDisposition::Later));
+        assert_eq!(p1.triage.rev, 2);
+
+        // No-op patch does not bump rev.
+        let p_noop = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: 2,
+                parked: None,
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: Some(Some(BoardDisposition::Later)),
+            },
+            TriageActor::ManualTui,
+            3_150,
+        )
+        .unwrap();
+        assert_eq!(p_noop.triage.rev, 2);
+
+        // Parking clears heavy_next.
+        let p_parked = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: 2,
+                parked: Some(true),
+                cluster: None,
+                waiting_on: None,
+                heavy_next: None,
+                disposition: None,
+            },
+            TriageActor::ManualTui,
+            3_200,
+        )
+        .unwrap();
+        assert!(p_parked.lifecycle.is_parked());
+        assert!(!p_parked.triage.heavy_next);
+        assert_eq!(p_parked.triage.rev, 3);
+
+        // Setting disposition=Done while parked and req.parked=None unparks cleanly.
+        let p_done = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: 3,
+                parked: None,
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: Some(Some(BoardDisposition::Done)),
+            },
+            TriageActor::ManualTui,
+            3_300,
+        )
+        .unwrap();
+        assert!(!p_done.lifecycle.is_parked());
+        assert!(p_done.triage.heavy_next);
+        assert_eq!(p_done.triage.disposition, Some(BoardDisposition::Done));
+
+        // Link A -> B, then settle B -> clears A's disposition.
+        let p_wait = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: p_done.triage.rev,
+                parked: None,
+                cluster: None,
+                waiting_on: Some(BTreeSet::from([s_b.clone()])),
+                heavy_next: None,
+                disposition: None,
+            },
+            TriageActor::ManualTui,
+            3_400,
+        )
+        .unwrap();
+        assert_eq!(p_wait.triage.disposition, Some(BoardDisposition::Done));
+        let unblocked = TriageDag::settle_on_turn_completed(&mut meta, &s_b, 3_500);
+        assert_eq!(unblocked.len(), 1);
+        assert_eq!(unblocked[0].triage.disposition, None);
+
+        // on_turn_started clears both heavy_next and disposition and bumps triage.rev.
+        let p_rearm = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: unblocked[0].triage.rev,
+                parked: None,
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: Some(Some(BoardDisposition::Later)),
+            },
+            TriageActor::ManualTui,
+            3_600,
+        )
+        .unwrap();
+        assert!(TriageDag::on_turn_started(&mut meta, &s_a, 3_700));
+        let entry = &meta.sessions[&s_a];
+        assert!(!entry.triage.heavy_next);
+        assert_eq!(entry.triage.disposition, None);
+        assert_eq!(entry.triage.rev, p_rearm.triage.rev + 1);
+        assert_eq!(entry.triage.updated_by, TriageActor::SystemDag);
+        // Second call is a no-op returning false.
+        assert!(!TriageDag::on_turn_started(&mut meta, &s_a, 3_800));
+    }
+
+    #[test]
+    fn board_triage_1000_sessions_perf_probe() {
+        use agy_protocol::triage::BoardDisposition;
+
+        let mut meta = MetaState::new(1, PiAgyConfig::default(), 4_000);
+        let ids: Vec<SessionId> = (0..1_000)
+            .map(|i| add_session(&mut meta, &format!("sess-p-{i}"), (i % 9) as u16 + 1, SessionPhase::Idle, false, 0))
+            .collect();
+
+        let start = std::time::Instant::now();
+        for (i, sid) in ids.iter().enumerate() {
+            let rev = meta.sessions[sid].triage.rev;
+            let disp = if i % 2 == 0 {
+                BoardDisposition::Later
+            } else {
+                BoardDisposition::Done
+            };
+            TriageDag::apply_triage_patch(
+                &mut meta,
+                sid,
+                &PatchTriageRequest {
+                    expected_triage_rev: rev,
+                    parked: None,
+                    cluster: None,
+                    waiting_on: None,
+                    heavy_next: Some(true),
+                    disposition: Some(Some(disp)),
+                },
+                TriageActor::ManualTui,
+                4_100,
+            )
+            .unwrap();
+            assert!(TriageDag::on_turn_started(&mut meta, sid, 4_200));
+        }
+        let elapsed = start.elapsed();
+        eprintln!("board_triage_1000_sessions_perf_probe: elapsed={elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "1000-session triage patch + on_turn_started took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rf3a_unparked_waiter_unblocks_to_needs_decision() {
+        use agy_protocol::triage::{BoardColumn, BoardDisposition, derive_board_column};
+
+        let mut meta = MetaState::new(1, PiAgyConfig::default(), 5_000);
+        let s_w = add_session(&mut meta, "sess-rf3a-w", 1, SessionPhase::Idle, false, 0);
+        let s_b = add_session(&mut meta, "sess-rf3a-b", 2, SessionPhase::Working, false, 1);
+
+        let patched = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_w,
+            &PatchTriageRequest {
+                expected_triage_rev: 1,
+                parked: Some(false),
+                cluster: None,
+                waiting_on: Some(BTreeSet::from([s_b.clone()])),
+                heavy_next: None,
+                disposition: Some(Some(BoardDisposition::Done)),
+            },
+            TriageActor::ManualTui,
+            5_100,
+        )
+        .unwrap();
+        assert!(!patched.lifecycle.is_parked());
+        assert!(!patched.unread_done);
+        assert_eq!(patched.triage.disposition, Some(BoardDisposition::Done));
+
+        let unblocked = TriageDag::settle_on_turn_completed(&mut meta, &s_b, 5_200);
+        assert_eq!(unblocked.len(), 1);
+        let w = &unblocked[0];
+        assert!(w.triage.waiting_on.is_empty());
+        assert_eq!(w.triage.disposition, None);
+        assert_eq!(
+            w.triage.alert,
+            Some(TriageAlert::UnblockedBy {
+                session_id: s_b.clone()
+            })
+        );
+        assert_eq!(derive_board_column(w), Some(BoardColumn::NeedsDecision));
+    }
+
+    #[test]
+    fn rf3b_parked_session_clamps_heavy_next_false() {
+        let mut meta = MetaState::new(1, PiAgyConfig::default(), 6_000);
+        let s_a = add_session(&mut meta, "sess-rf3b-a", 1, SessionPhase::Idle, false, 0);
+
+        let res1 = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: 1,
+                parked: Some(true),
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: None,
+            },
+            TriageActor::ManualTui,
+            6_100,
+        )
+        .unwrap();
+        assert!(res1.lifecycle.is_parked());
+        assert!(!res1.triage.heavy_next);
+
+        let res2 = TriageDag::apply_triage_patch(
+            &mut meta,
+            &s_a,
+            &PatchTriageRequest {
+                expected_triage_rev: res1.triage.rev,
+                parked: None,
+                cluster: None,
+                waiting_on: None,
+                heavy_next: Some(true),
+                disposition: None,
+            },
+            TriageActor::ManualTui,
+            6_200,
+        )
+        .unwrap();
+        assert!(res2.lifecycle.is_parked());
+        assert!(!res2.triage.heavy_next);
     }
 }

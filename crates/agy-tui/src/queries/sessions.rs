@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use agy_protocol::session::{
     ChatMessage, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
 };
-use agy_protocol::triage::TriageBucket;
+use agy_protocol::triage::{BoardColumn, TriageBucket, derive_board_column};
 use agy_protocol::wire::{
     FolderCandidateDto, FolderSourceDto, expand_folder_query_path, format_display_path,
     normalize_lexical_path, parse_folder_input,
@@ -417,4 +418,551 @@ pub fn switcher_section_label(
         return name.to_string();
     }
     s.repo_group.clone()
+}
+
+pub const BOARD_MAIN_COLUMNS: [BoardColumn; 5] = [
+    BoardColumn::NeedsDecision,
+    BoardColumn::Running,
+    BoardColumn::Waiting,
+    BoardColumn::Later,
+    BoardColumn::Done,
+];
+
+pub fn board_column_index(col: BoardColumn) -> Option<usize> {
+    match col {
+        BoardColumn::NeedsDecision => Some(0),
+        BoardColumn::Running => Some(1),
+        BoardColumn::Waiting => Some(2),
+        BoardColumn::Later => Some(3),
+        BoardColumn::Done => Some(4),
+        BoardColumn::Parked => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardConnector {
+    Horizontal {
+        from_col: usize,
+        to_col: usize,
+        subrow: usize,
+    },
+    BranchDown {
+        from_subrow: usize,
+        to_subrow: usize,
+        to_col: usize,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardSubrow {
+    pub cells: [Option<SessionId>; 5],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardLTreeNode {
+    pub session_id: SessionId,
+    pub col: BoardColumn,
+    pub depth: usize,
+    pub is_last_sibling: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardRepoSection {
+    pub repo_key: String,
+    pub folded: bool,
+    pub min_slot: u16,
+    pub has_heavy_next: bool,
+    pub subrows: Vec<BoardSubrow>,
+    pub connectors: Vec<BoardConnector>,
+    pub parked_cards: Vec<SessionId>,
+    pub ltree_nodes: Vec<BoardLTreeNode>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardHierarchy {
+    pub repos: Vec<BoardRepoSection>,
+    pub counts: [usize; 5],
+    pub parked_count: usize,
+    pub effective_show_parked: bool,
+    pub ltree_order: Vec<SessionId>,
+    pub visible_ids: Vec<SessionId>,
+    pub filter_query: String,
+    pub transitive_dependents: HashMap<SessionId, usize>,
+}
+
+pub fn board_repo_key(s: &SessionSummaryLite) -> String {
+    let trimmed = s.repo_group.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    Path::new(&s.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&s.cwd)
+        .to_string()
+}
+
+fn board_worktree_slug(s: &SessionSummaryLite) -> &str {
+    Path::new(&s.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+}
+
+fn board_matches_filter(s: &SessionSummaryLite, query_lower: &str, repo_key: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    let wt_slug = board_worktree_slug(s);
+    let goal = s.margin_preview.goal.as_deref().unwrap_or("");
+    let busy = s.busy_step.as_deref().unwrap_or("");
+    let outcome = s.margin_preview.outcome_label.as_deref().unwrap_or("");
+    let hay = format!(
+        "{} {} {} {} {} {}",
+        repo_key, wt_slug, s.title, goal, busy, outcome
+    )
+    .to_ascii_lowercase();
+    tokens.iter().all(|tok| hay.contains(tok))
+}
+
+fn effective_slot_number(
+    s: &SessionSummaryLite,
+    frozen_rev_map: &HashMap<&SessionId, u16>,
+    is_frozen: bool,
+) -> u16 {
+    if is_frozen && let Some(&slot) = frozen_rev_map.get(&s.id) {
+        return slot;
+    }
+    s.lifecycle.slot_number().unwrap_or(u16::MAX)
+}
+
+fn compute_transitive_dependents(
+    active_by_id: &HashMap<SessionId, &SessionSummaryLite>,
+) -> HashMap<SessionId, usize> {
+    let mut rev_edges: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
+    for (waiter_id, s) in active_by_id {
+        for blocker_id in &s.triage.waiting_on {
+            if active_by_id.contains_key(blocker_id) && blocker_id != waiter_id {
+                rev_edges
+                    .entry(blocker_id.clone())
+                    .or_default()
+                    .push(waiter_id.clone());
+            }
+        }
+    }
+    let mut counts = HashMap::with_capacity(active_by_id.len());
+    for root in active_by_id.keys() {
+        let mut visited: HashSet<&SessionId> = HashSet::new();
+        visited.insert(root);
+        let mut queue = VecDeque::new();
+        queue.push_back(root);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(children) = rev_edges.get(cur) {
+                for ch in children {
+                    if visited.insert(ch) {
+                        queue.push_back(ch);
+                    }
+                }
+            }
+        }
+        counts.insert(root.clone(), visited.len().saturating_sub(1));
+    }
+    counts
+}
+
+pub fn build_board_hierarchy(
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    now_ms: u64,
+) -> BoardHierarchy {
+    let filter_query = view.board_filter_editor.text.trim().to_string();
+    let filter_lower = filter_query.to_ascii_lowercase();
+    let is_frozen = view.frozen_slots.is_frozen(now_ms);
+    let frozen_rev_map: HashMap<&SessionId, u16> = if is_frozen {
+        view.frozen_slots
+            .slot_map()
+            .iter()
+            .map(|(slot, id)| (id, *slot))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut active_by_id: HashMap<SessionId, &SessionSummaryLite> = HashMap::new();
+    let mut col_by_id: HashMap<SessionId, BoardColumn> = HashMap::new();
+    let mut repo_by_id: HashMap<SessionId, String> = HashMap::new();
+    for s in replica.sessions.values() {
+        if let Some(col) = derive_board_column(s) {
+            let rk = board_repo_key(s);
+            active_by_id.insert(s.id.clone(), s);
+            col_by_id.insert(s.id.clone(), col);
+            repo_by_id.insert(s.id.clone(), rk);
+        }
+    }
+
+    let transitive_dependents = compute_transitive_dependents(&active_by_id);
+
+    let mut counts = [0usize; 5];
+    let mut parked_count = 0usize;
+    let mut filter_matches_any_parked = false;
+    let mut by_repo: BTreeMap<String, Vec<(&SessionSummaryLite, BoardColumn)>> = BTreeMap::new();
+
+    for (id, s) in &active_by_id {
+        let col = col_by_id[id];
+        let rk = &repo_by_id[id];
+        if !board_matches_filter(s, &filter_lower, rk) {
+            continue;
+        }
+        if let Some(idx) = board_column_index(col) {
+            counts[idx] += 1;
+        } else {
+            parked_count += 1;
+            if !filter_lower.is_empty() {
+                filter_matches_any_parked = true;
+            }
+        }
+        by_repo.entry(rk.clone()).or_default().push((s, col));
+    }
+
+    let effective_show_parked = view.board_show_parked || filter_matches_any_parked;
+
+    let sort_key = |s: &SessionSummaryLite| {
+        let deps = transitive_dependents.get(&s.id).copied().unwrap_or(0);
+        let slot = effective_slot_number(s, &frozen_rev_map, is_frozen);
+        (!s.triage.heavy_next, Reverse(deps), slot, s.id.clone())
+    };
+
+    type RepoEntry<'a> = (String, Vec<(&'a SessionSummaryLite, BoardColumn)>, bool, u16);
+    let mut repo_entries: Vec<RepoEntry<'_>> = Vec::with_capacity(by_repo.len());
+    for (rk, mut items) in by_repo {
+        items.sort_by_key(|(s, _)| sort_key(s));
+        let has_heavy_next = items.iter().any(|(s, _)| s.triage.heavy_next);
+        let min_slot = items
+            .iter()
+            .map(|(s, _)| effective_slot_number(s, &frozen_rev_map, is_frozen))
+            .min()
+            .unwrap_or(u16::MAX);
+        repo_entries.push((rk, items, has_heavy_next, min_slot));
+    }
+    repo_entries.sort_by(|a, b| (!a.2, a.3, &a.0).cmp(&(!b.2, b.3, &b.0)));
+
+    let mut repos = Vec::with_capacity(repo_entries.len());
+    let mut ltree_order = Vec::new();
+    let mut visible_ids = Vec::new();
+
+    for (repo_key, items, has_heavy_next, min_slot) in repo_entries {
+        let folded = view.board_folded_repos.contains(&repo_key);
+        let in_repo_col: HashMap<SessionId, BoardColumn> =
+            items.iter().map(|(s, c)| (s.id.clone(), *c)).collect();
+        let in_repo_summary: HashMap<SessionId, &SessionSummaryLite> =
+            items.iter().map(|(s, _)| (s.id.clone(), *s)).collect();
+
+        let mut parked_cards = Vec::new();
+        let mut children_by_blocker: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
+        let mut primary_blocker: HashMap<SessionId, SessionId> = HashMap::new();
+
+        for (s, col) in &items {
+            if *col == BoardColumn::Parked {
+                parked_cards.push(s.id.clone());
+                continue;
+            }
+            if *col == BoardColumn::Waiting {
+                let mut candidates: Vec<&SessionSummaryLite> = s
+                    .triage
+                    .waiting_on
+                    .iter()
+                    .filter(|bid| *bid != &s.id)
+                    .filter_map(|bid| {
+                        let bcol = in_repo_col.get(bid)?;
+                        if matches!(
+                            bcol,
+                            BoardColumn::NeedsDecision | BoardColumn::Running | BoardColumn::Waiting
+                        ) {
+                            in_repo_summary.get(bid).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort_by_key(|bs| {
+                    let rank = match in_repo_col.get(&bs.id) {
+                        Some(BoardColumn::NeedsDecision) => 0u8,
+                        Some(BoardColumn::Running) => 1u8,
+                        _ => 2u8,
+                    };
+                    (rank, sort_key(bs))
+                });
+                if let Some(best) = candidates.first() {
+                    primary_blocker.insert(s.id.clone(), best.id.clone());
+                    children_by_blocker
+                        .entry(best.id.clone())
+                        .or_default()
+                        .push(s.id.clone());
+                }
+            }
+        }
+        for kids in children_by_blocker.values_mut() {
+            kids.sort_by_key(|kid| {
+                in_repo_summary
+                    .get(kid)
+                    .map(|s| sort_key(s))
+                    .unwrap_or((true, Reverse(0), u16::MAX, kid.clone()))
+            });
+        }
+
+        // Cycle-safe guard: any Waiting node whose blocker chain loops back to itself is treated as a root.
+        let is_paired_root = |id: &SessionId| -> bool {
+            let Some(mut cur) = primary_blocker.get(id) else {
+                return true;
+            };
+            let mut seen = HashSet::new();
+            seen.insert(id);
+            while seen.insert(cur) {
+                let Some(next) = primary_blocker.get(cur) else {
+                    return false;
+                };
+                cur = next;
+            }
+            true
+        };
+
+        let mut subrows: Vec<BoardSubrow> = Vec::new();
+        let mut connectors: Vec<BoardConnector> = Vec::new();
+        let mut ltree_nodes: Vec<BoardLTreeNode> = Vec::new();
+        let mut placed: HashSet<SessionId> = HashSet::new();
+
+        // First place blocker roots that have paired Waiting children, aligning primary waiter on the same subrow.
+        for (s, col) in &items {
+            if *col == BoardColumn::Parked || !is_paired_root(&s.id) || placed.contains(&s.id) {
+                continue;
+            }
+            let has_kids = children_by_blocker.contains_key(&s.id);
+            if !has_kids {
+                continue;
+            }
+            let Some(root_col_idx) = board_column_index(*col) else {
+                continue;
+            };
+            let root_row = subrows.len();
+            let mut row = BoardSubrow::default();
+            row.cells[root_col_idx] = Some(s.id.clone());
+            subrows.push(row);
+            placed.insert(s.id.clone());
+
+            struct WaiterCtx<'a> {
+                children_by_blocker: &'a HashMap<SessionId, Vec<SessionId>>,
+                in_repo_col: &'a HashMap<SessionId, BoardColumn>,
+                subrows: &'a mut Vec<BoardSubrow>,
+                connectors: &'a mut Vec<BoardConnector>,
+                placed: &'a mut HashSet<SessionId>,
+            }
+
+            fn place_waiter_chain(
+                parent_id: &SessionId,
+                parent_row: usize,
+                parent_col_idx: usize,
+                ctx: &mut WaiterCtx<'_>,
+            ) {
+                let Some(kids) = ctx.children_by_blocker.get(parent_id) else {
+                    return;
+                };
+                for (i, kid) in kids.iter().enumerate() {
+                    if !ctx.placed.insert(kid.clone()) {
+                        continue;
+                    }
+                    let kid_col_idx = ctx
+                        .in_repo_col
+                        .get(kid)
+                        .and_then(|c| board_column_index(*c))
+                        .unwrap_or(2);
+                    if i == 0 && ctx.subrows[parent_row].cells[kid_col_idx].is_none() {
+                        ctx.subrows[parent_row].cells[kid_col_idx] = Some(kid.clone());
+                        if parent_col_idx < kid_col_idx {
+                            ctx.connectors.push(BoardConnector::Horizontal {
+                                from_col: parent_col_idx,
+                                to_col: kid_col_idx,
+                                subrow: parent_row,
+                            });
+                        } else {
+                            ctx.connectors.push(BoardConnector::BranchDown {
+                                from_subrow: parent_row,
+                                to_subrow: parent_row,
+                                to_col: kid_col_idx,
+                            });
+                        }
+                        place_waiter_chain(kid, parent_row, kid_col_idx, ctx);
+                    } else {
+                        let new_row = ctx.subrows.len();
+                        let mut br = BoardSubrow::default();
+                        br.cells[kid_col_idx] = Some(kid.clone());
+                        ctx.subrows.push(br);
+                        ctx.connectors.push(BoardConnector::BranchDown {
+                            from_subrow: parent_row,
+                            to_subrow: new_row,
+                            to_col: kid_col_idx,
+                        });
+                        place_waiter_chain(kid, new_row, kid_col_idx, ctx);
+                    }
+                }
+            }
+
+            let mut wctx = WaiterCtx {
+                children_by_blocker: &children_by_blocker,
+                in_repo_col: &in_repo_col,
+                subrows: &mut subrows,
+                connectors: &mut connectors,
+                placed: &mut placed,
+            };
+            place_waiter_chain(&s.id, root_row, root_col_idx, &mut wctx);
+        }
+
+        // Pack remaining independent cards per column into free subrow cells to avoid wasted rows.
+        for (s, col) in &items {
+            if *col == BoardColumn::Parked || placed.contains(&s.id) {
+                continue;
+            }
+            let Some(col_idx) = board_column_index(*col) else {
+                continue;
+            };
+            placed.insert(s.id.clone());
+            if let Some(existing) = subrows.iter_mut().find(|r| r.cells[col_idx].is_none()) {
+                existing.cells[col_idx] = Some(s.id.clone());
+            } else {
+                let mut new_row = BoardSubrow::default();
+                new_row.cells[col_idx] = Some(s.id.clone());
+                subrows.push(new_row);
+            }
+        }
+
+        // Build L-Tree DFS order for this repo.
+        let mut ltree_seen = HashSet::new();
+        let root_ids: Vec<(SessionId, BoardColumn)> = items
+            .iter()
+            .filter(|(s, col)| *col != BoardColumn::Parked && is_paired_root(&s.id))
+            .map(|(s, col)| (s.id.clone(), *col))
+            .collect();
+        struct LTreeCtx<'a> {
+            children_by_blocker: &'a HashMap<SessionId, Vec<SessionId>>,
+            in_repo_col: &'a HashMap<SessionId, BoardColumn>,
+            seen: &'a mut HashSet<SessionId>,
+            out: &'a mut Vec<BoardLTreeNode>,
+        }
+        fn push_ltree(
+            id: &SessionId,
+            col: BoardColumn,
+            depth: usize,
+            is_last_sibling: bool,
+            ctx: &mut LTreeCtx<'_>,
+        ) {
+            if !ctx.seen.insert(id.clone()) {
+                return;
+            }
+            ctx.out.push(BoardLTreeNode {
+                session_id: id.clone(),
+                col,
+                depth,
+                is_last_sibling,
+            });
+            if let Some(kids) = ctx.children_by_blocker.get(id) {
+                for (i, kid) in kids.iter().enumerate() {
+                    let kcol = ctx.in_repo_col.get(kid).copied().unwrap_or(BoardColumn::Waiting);
+                    push_ltree(kid, kcol, depth + 1, i + 1 == kids.len(), ctx);
+                }
+            }
+        }
+        let mut lctx = LTreeCtx {
+            children_by_blocker: &children_by_blocker,
+            in_repo_col: &in_repo_col,
+            seen: &mut ltree_seen,
+            out: &mut ltree_nodes,
+        };
+        for (i, (rid, rcol)) in root_ids.iter().enumerate() {
+            push_ltree(rid, *rcol, 0, i + 1 == root_ids.len(), &mut lctx);
+        }
+        if effective_show_parked {
+            for (i, pid) in parked_cards.iter().enumerate() {
+                if ltree_seen.insert(pid.clone()) {
+                    ltree_nodes.push(BoardLTreeNode {
+                        session_id: pid.clone(),
+                        col: BoardColumn::Parked,
+                        depth: 0,
+                        is_last_sibling: i + 1 == parked_cards.len(),
+                    });
+                }
+            }
+        }
+
+        if !folded {
+            for node in &ltree_nodes {
+                ltree_order.push(node.session_id.clone());
+            }
+            for row in &subrows {
+                for cid in row.cells.iter().flatten() {
+                    visible_ids.push(cid.clone());
+                }
+            }
+            if effective_show_parked {
+                for pid in &parked_cards {
+                    visible_ids.push(pid.clone());
+                }
+            }
+        }
+
+        repos.push(BoardRepoSection {
+            repo_key,
+            folded,
+            min_slot,
+            has_heavy_next,
+            subrows,
+            connectors,
+            parked_cards,
+            ltree_nodes,
+        });
+    }
+
+    BoardHierarchy {
+        repos,
+        counts,
+        parked_count,
+        effective_show_parked,
+        ltree_order,
+        visible_ids,
+        filter_query,
+        transitive_dependents,
+    }
+}
+
+pub fn board_selection_order(
+    replica: &ReplicaStore,
+    hier: &BoardHierarchy,
+    is_ltree: bool,
+    cursor_id: Option<&SessionId>,
+) -> Vec<SessionId> {
+    if is_ltree {
+        return hier.ltree_order.clone();
+    }
+    let Some(cur_col) = cursor_id
+        .and_then(|cid| replica.sessions.get(cid))
+        .and_then(derive_board_column)
+    else {
+        return hier.visible_ids.clone();
+    };
+    let mut ids = Vec::new();
+    for repo in &hier.repos {
+        if repo.folded {
+            continue;
+        }
+        if let Some(col_idx) = board_column_index(cur_col) {
+            for r in &repo.subrows {
+                if let Some(ref id) = r.cells[col_idx] {
+                    ids.push(id.clone());
+                }
+            }
+        } else if hier.effective_show_parked {
+            ids.extend(repo.parked_cards.iter().cloned());
+        }
+    }
+    ids
 }

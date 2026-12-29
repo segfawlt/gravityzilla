@@ -303,6 +303,8 @@ async fn execute_tool_call(
                 parked,
                 cluster,
                 waiting_on,
+                heavy_next: None,
+                disposition: None,
             };
             match client.patch_triage(&sid, &req).await {
                 Ok(summary) => Ok(tool_text_ok(&summary)),
@@ -725,6 +727,8 @@ mod tests {
                                 parked: false,
                                 cluster: Some("ops".into()),
                                 waiting_on: BTreeSet::new(),
+                                heavy_next: false,
+                                disposition: None,
                                 git_branch: Some("main".into()),
                                 dirty_files: vec![],
                                 margin_goal: Some("implement feature".into()),
@@ -750,6 +754,8 @@ mod tests {
                                 parked: false,
                                 cluster: Some("ops".into()),
                                 waiting_on: BTreeSet::new(),
+                                heavy_next: false,
+                                disposition: None,
                                 git_branch: Some("main".into()),
                                 dirty_files: vec!["src/lib.rs".into()],
                                 margin_goal: Some("implement feature".into()),
