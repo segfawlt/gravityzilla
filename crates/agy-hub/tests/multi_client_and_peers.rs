@@ -3415,3 +3415,122 @@ async fn focus_session_operator_local_only_and_hidden_from_remote_sse() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn rf4a_uds_sse_replay_skips_historical_focus_session() {
+    let (_guard, paths) = temp_paths("rf4a-focus-replay");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+
+    let (boot_code, boot_body) = http_req_uds(&paths.sock_path, "GET", "/v1/bootstrap", None, &[]).await;
+    assert_eq!(boot_code, 200);
+    let boot: BootstrapResponse = serde_json::from_str(&boot_body).unwrap();
+
+    let (c1, b1) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(
+            &serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "Focus replay" })
+                .to_string(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c1, 201);
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+
+    let mut op_live = connect_uds_sse(&paths.sock_path, None).await;
+    let (f_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(r#"{"origin_client_id":"board-1","focus_composer":false}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(f_code, 200);
+
+    let live_ev = read_next_sse_env_generic(&mut op_live).await;
+    assert!(matches!(live_ev.payload, HubPayload::FocusSession { .. }));
+
+    {
+        let mut meta = hub.ctx.meta_store.write();
+        meta.emit(HubPayload::CommandsUpdated {
+            commands: vec!["rf4a-sentinel".into()],
+        });
+    }
+
+    let mut op_replay =
+        connect_uds_sse(&paths.sock_path, Some(&format!("{}:0", boot.hub_epoch))).await;
+    let mut saw_commands_updated = false;
+    for _ in 0..8 {
+        let env = read_next_sse_env_generic(&mut op_replay).await;
+        assert!(
+            !matches!(env.payload, HubPayload::FocusSession { .. }),
+            "reconnecting UDS SSE client must not receive replayed FocusSession: {env:?}"
+        );
+        if matches!(env.payload, HubPayload::CommandsUpdated { ref commands } if commands == &vec!["rf4a-sentinel".to_string()])
+        {
+            saw_commands_updated = true;
+            break;
+        }
+    }
+    assert!(saw_commands_updated, "expected sentinel CommandsUpdated during replay");
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn rf4b_focus_session_rejects_oversized_or_control_origin_client_id() {
+    let (_guard, paths) = temp_paths("rf4b-focus-validate");
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start(&paths, ts, Some(PathBuf::new())).await;
+
+    let (c1, b1) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(
+            &serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "Focus validate" })
+                .to_string(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c1, 201);
+    let s1: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+
+    let oversized = serde_json::json!({
+        "origin_client_id": "x".repeat(129),
+        "focus_composer": false
+    })
+    .to_string();
+    let (over_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(&oversized),
+        &[],
+    )
+    .await;
+    assert_eq!(over_code, 400, "origin_client_id > 128 bytes must return 400");
+
+    let ctrl = serde_json::json!({
+        "origin_client_id": "bad\u{001b}client",
+        "focus_composer": false
+    })
+    .to_string();
+    let (ctrl_code, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/focus", s1.id),
+        Some(&ctrl),
+        &[],
+    )
+    .await;
+    assert_eq!(ctrl_code, 400, "origin_client_id with control chars must return 400");
+
+    hub.shutdown().await;
+}
+

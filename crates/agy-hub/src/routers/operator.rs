@@ -540,8 +540,14 @@ pub(crate) async fn focus_session_operator(
     Json(req): Json<agy_protocol::wire::FocusSessionRequest>,
 ) -> Response {
     let origin_client_id = req.origin_client_id.trim();
-    if origin_client_id.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "origin_client_id must not be empty");
+    if origin_client_id.is_empty()
+        || origin_client_id.len() > 128
+        || origin_client_id.chars().any(|c| c.is_control())
+    {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "origin_client_id must be 1..=128 bytes without control characters",
+        );
     }
     let focus_seq = {
         let mut meta = ctx.meta_store.write();

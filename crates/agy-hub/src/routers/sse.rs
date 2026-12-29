@@ -172,6 +172,7 @@ fn events_sse_inner(
                     } else {
                         for env in &meta.replay {
                             if env.seq > since_seq
+                                && !matches!(env.payload, HubPayload::FocusSession { .. })
                                 && (!filter_web_chats || !is_hidden_remote_payload(&env.payload))
                             {
                                 preamble.push(env.clone());
