@@ -24,7 +24,7 @@ use crate::queries::sessions::{
     active_messages, active_summary, is_active_cwd_home, is_detail_open, shortcuts_visible,
 };
 use crate::ui::{
-    inner_h_margin, line_plain_text, phase_badge, render_editor_lines_with_visual,
+    inner_h_margin, line_plain_text, render_editor_lines_with_visual,
     render_horizontal_rule, render_toasts, trunc_to_width,
 };
 use crate::widgets::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
@@ -158,8 +158,6 @@ pub fn render_center_chat(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -171,70 +169,7 @@ pub fn render_center_chat(
         ])
         .split(area);
 
-    let header_inner = inner_h_margin(chunks[0]);
-    let header_line = if let Some(s) = summary {
-        let total_w = header_inner.width as usize;
-        let title_clean = strip_ansi_and_controls(&s.title);
-        let branch = strip_ansi_and_controls(s.git.branch.as_deref().unwrap_or("main"));
-        let model_name = strip_ansi_and_controls(&s.model_name);
-        let lock_tag = if s.model_locked_by.is_some() {
-            " [LOCK]"
-        } else {
-            ""
-        };
-        let queue_tag = s
-            .queued_switch
-            .as_ref()
-            .map(|q| format!(" -> next:{}", strip_ansi_and_controls(&q.model_id)))
-            .unwrap_or_default();
-        let badge = phase_badge(th, s.phase, s.unread_done, s.started_work_at_ms, now_ms);
-        let badge_w = badge.content.width();
-        let slot_prefix = s
-            .lifecycle
-            .slot_number()
-            .map(|n| format!("[{n}] "))
-            .unwrap_or_default();
-        let tail = if session_supports_reasoning(replica, s) {
-            format!("{lock_tag} ({}){queue_tag}", s.effective_effort.as_str())
-        } else {
-            format!("{lock_tag}{queue_tag}")
-        };
-        let rem_for_var =
-            total_w.saturating_sub(slot_prefix.width() + 1 + badge_w + tail.width());
-        let max_title = ((rem_for_var * 2) / 5).max(rem_for_var.min(8));
-        let title_trunc = trunc_to_width(&title_clean, max_title);
-        let title_part = format!("{slot_prefix}{title_trunc} ");
-        let after_badge = total_w.saturating_sub(title_part.width() + badge_w);
-        let tail_fit = trunc_to_width(&tail, after_badge);
-        let mid_budget = after_badge.saturating_sub(tail_fit.width());
-        let mid_full = format!(" · {branch} · {model_name}");
-        let mid = if mid_full.width() <= mid_budget {
-            mid_full
-        } else if mid_budget >= 8 {
-            let avail = mid_budget - 6;
-            let b_t = trunc_to_width(&branch, (avail / 2).max(1));
-            let m_t = trunc_to_width(&model_name, avail.saturating_sub(b_t.width()).max(1));
-            format!(" · {b_t} · {m_t}")
-        } else {
-            String::new()
-        };
-        Line::from(vec![
-            Span::styled(title_part, th.heading_style()),
-            badge,
-            Span::styled(format!("{mid}{tail_fit}"), th.muted_style()),
-        ])
-    } else if show_keys {
-        Line::from(Span::styled("No active session · Alt+N", th.muted_style()))
-    } else {
-        Line::from(Span::styled("No active session", th.muted_style()))
-    };
-    frame.render_widget(
-        Paragraph::new(header_line).style(th.canvas_style()),
-        header_inner,
-    );
-    render_horizontal_rule(frame, chunks[1], th.rule_style(false));
-
-    let transcript_rect = inner_h_margin(chunks[2]);
+    let transcript_rect = inner_h_margin(chunks[0]);
     let t_w = transcript_rect.width as usize;
     let gutter = if t_w < 20 { " " } else { "   " };
     let user_pad_y = usize::from(area.height >= 16 && !p.no_bg);
@@ -705,9 +640,9 @@ pub fn render_center_chat(
         Paragraph::new(slice_lines).style(th.canvas_style()),
         transcript_rect,
     );
-    render_toasts(frame, chunks[2], replica, view, modal, th);
+    render_toasts(frame, chunks[0], replica, view, modal, th, hit_map);
 
-    let gutter_rect = inner_h_margin(chunks[3]);
+    let gutter_rect = inner_h_margin(chunks[1]);
     if view.scroll_offset_from_bottom > 0 && gutter_rect.width > 0 {
         let label = if show_keys {
             " ↓ Jump to latest message · Ctrl+End "
@@ -739,10 +674,10 @@ pub fn render_center_chat(
     }
 
     let comp_focused = view.focus == FocusPane::CenterComposer;
-    render_horizontal_rule(frame, chunks[4], th.rule_style(comp_focused));
+    render_horizontal_rule(frame, chunks[2], th.rule_style(comp_focused));
 
     if status_chips_h > 0 {
-        let chips_inner = inner_h_margin(chunks[5]);
+        let chips_inner = inner_h_margin(chunks[3]);
         let mut chip_spans = Vec::new();
         if let Some(s) = summary {
             if let Some(ref gw) = s.gw_status {
@@ -802,7 +737,7 @@ pub fn render_center_chat(
         );
     }
 
-    let comp_inner = inner_h_margin(chunks[6]);
+    let comp_inner = inner_h_margin(chunks[4]);
     frame.render_widget(
         Paragraph::new(comp_lines).style(th.canvas_style()),
         comp_inner,
@@ -813,21 +748,21 @@ pub fn render_center_chat(
         frame.set_cursor_position((cx, cy));
     }
 
-    render_horizontal_rule(frame, chunks[7], th.rule_style(comp_focused));
+    render_horizontal_rule(frame, chunks[5], th.rule_style(comp_focused));
     render_footer_bar(
         frame,
-        inner_h_margin(chunks[8]),
+        inner_h_margin(chunks[6]),
         replica,
         view,
         th,
         short_mode,
     );
 
-    if include_inline_quota_footer && chunks[9].height >= 4 {
+    if include_inline_quota_footer && chunks[7].height >= 4 {
         let f_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(3)])
-            .split(chunks[9]);
+            .split(chunks[7]);
         render_horizontal_rule(frame, f_chunks[0], th.rule_style(false));
         render_pinned_quota_hud(
             frame,
@@ -876,7 +811,13 @@ fn render_footer_bar(
             th.tone_style(SemanticTone::AccentPrimary, true),
         ));
     }
-    l1_spans.push(Span::styled("? for shortcuts", th.muted_style()));
+    if view.is_remote {
+        l1_spans.push(Span::styled("remote: ", th.muted_style()));
+        l1_spans.push(Span::styled(
+            "ON",
+            th.tone_style(SemanticTone::HealthyGreen, true),
+        ));
+    }
 
     if let Some(s) = summary {
         let branch = strip_ansi_and_controls(s.git.branch.as_deref().unwrap_or("main"));
@@ -932,24 +873,6 @@ fn render_footer_bar(
             format!("{}k/{}k ({}%)", ctx.used_k, ctx.denom_k, ctx.pct),
             th.tone_style(ctx.tone, ctx.tone == SemanticTone::CriticalRed),
         ));
-        l2_spans.push(Span::styled(" │ diag: ", th.muted_style()));
-        let d_flag = if health.diag_ok {
-            "✓".to_string()
-        } else if health.diag_errors > 0 {
-            format!("✗{}", health.diag_errors)
-        } else {
-            "✗".to_string()
-        };
-        l2_spans.push(Span::styled(
-            d_flag,
-            th.tone_style(health.diag_tone, !health.diag_ok),
-        ));
-        l2_spans.push(Span::styled(" │ watch: ", th.muted_style()));
-        let w_flag = if health.watch_ok { "✓" } else { "!alert" };
-        l2_spans.push(Span::styled(
-            w_flag,
-            th.tone_style(health.watch_tone, !health.watch_ok),
-        ));
         if health.pw_on {
             l2_spans.push(Span::styled(" │ ", th.muted_style()));
             l2_spans.push(Span::styled(
@@ -979,8 +902,10 @@ fn render_footer_bar(
 
     if compact || area.height == 1 {
         let mut merged_spans = Vec::new();
-        merged_spans.extend(l1_spans);
-        merged_spans.push(Span::styled(" │ ", th.muted_style()));
+        if !l1_spans.is_empty() {
+            merged_spans.extend(l1_spans);
+            merged_spans.push(Span::styled(" │ ", th.muted_style()));
+        }
         merged_spans.extend(r1_spans);
         merged_spans.push(Span::styled(" │ ", th.muted_style()));
         merged_spans.extend(l2_spans);
@@ -993,10 +918,13 @@ fn render_footer_bar(
     }
 
     let l1_w: usize = l1_spans.iter().map(|s| s.content.width()).sum();
-    let r1_clipped = clip_spans_to_width(r1_spans, w.saturating_sub(l1_w + 1));
+    let min_gap1 = usize::from(l1_w > 0);
+    let r1_clipped = clip_spans_to_width(r1_spans, w.saturating_sub(l1_w + min_gap1));
     let r1_w: usize = r1_clipped.iter().map(|s| s.content.width()).sum();
-    let gap1 = w.saturating_sub(l1_w + r1_w).max(1);
-    l1_spans.push(Span::raw(" ".repeat(gap1)));
+    let gap1 = w.saturating_sub(l1_w + r1_w).max(min_gap1);
+    if gap1 > 0 {
+        l1_spans.push(Span::raw(" ".repeat(gap1)));
+    }
     l1_spans.extend(r1_clipped);
 
     let l2_w: usize = l2_spans.iter().map(|s| s.content.width()).sum();

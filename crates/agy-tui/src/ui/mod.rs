@@ -880,12 +880,15 @@ pub(crate) fn render_toasts(
     view: &ClientViewState,
     modal: &AppModal,
     th: &ThemeStyles,
+    hit_map: &mut UiHitMap,
 ) {
+    hit_map.toast_rects.clear();
     let p = &th.palette;
     let show_keys = shortcuts_visible(view, modal);
     let unresolved: Vec<&ToastRecord> = replica
         .active_toasts
         .iter()
+        .chain(view.local_toasts.iter())
         .filter(|t| !t.resolved)
         .collect();
     if unresolved.is_empty() || transcript_area.width < 16 || transcript_area.height < 2 {
@@ -914,15 +917,20 @@ pub(crate) fn render_toasts(
             ))),
             rect,
         );
+        hit_map.toast_rects.push(rect);
         return;
     }
 
     let raw_w = ((transcript_area.width as u32 * 44) / 100) as u16;
     let strip_w = raw_w
-        .clamp(24, 48)
+        .clamp(30, 48)
         .min(transcript_area.width.saturating_sub(2));
     let inner_w = strip_w.saturating_sub(2) as usize;
-    let mut y = transcript_area.y + 1;
+    let mut y = if transcript_area.y == 0 {
+        0
+    } else {
+        transcript_area.y + 1
+    };
 
     for toast in unresolved.iter().rev().take(MAX_VISIBLE_TOASTS) {
         if y + 3 > transcript_area.y + transcript_area.height {
@@ -947,9 +955,13 @@ pub(crate) fn render_toasts(
             .unwrap_or_default();
         let clean_title = strip_ansi_and_controls(&toast.title);
         let clean_body = strip_ansi_and_controls(&toast.body);
+        let prefix = " ● ";
+        let suffix = format!("{prog}{repeat} ");
+        let max_title_w = inner_w.saturating_sub(1);
+        let avail_title = max_title_w.saturating_sub(prefix.width() + suffix.width());
         let title_str = trunc_to_width(
-            &format!(" ● {clean_title}{prog}{repeat} "),
-            inner_w.saturating_sub(2),
+            &format!("{prefix}{}{suffix}", trunc_to_width(&clean_title, avail_title)),
+            max_title_w,
         );
         let dashes = inner_w.saturating_sub(1 + title_str.width());
         let hints = toast
@@ -997,6 +1009,7 @@ pub(crate) fn render_toasts(
         ];
         frame.render_widget(Clear, rect);
         frame.render_widget(Paragraph::new(lines).style(bg_style), rect);
+        hit_map.toast_rects.push(rect);
         y += 3;
     }
 }

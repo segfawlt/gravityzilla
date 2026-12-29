@@ -176,6 +176,7 @@ pub(crate) fn flush_expired_freezes(app: &mut App, now_ms: u64) {
     {
         us.refresh_started_at_ms = None;
     }
+    app.view.prune_expired_local_toasts(now_ms);
 }
 
 pub(crate) fn take_unsent_home_draft_if_any(app: &mut App) -> Option<(String, Vec<AttachmentPayload>)> {

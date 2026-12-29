@@ -16,7 +16,7 @@ use crate::queries::telemetry::{
 };
 use crate::queries::used::canonical_used_row_summary;
 use crate::ui::{
-    LABEL_COL, format_elapsed, format_quota_clock, inner_h_margin, line_plain_text,
+    LABEL_COL, format_elapsed, inner_h_margin, line_plain_text,
     render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
     wrap_display_width,
 };
@@ -65,7 +65,7 @@ pub fn render_fullscreen_btw(
     render_horizontal_rule(frame, chunks[1], th.rule_style(false));
     let btw_max_scroll =
         render_btw_body(frame, inner_h_margin(chunks[2]), replica, view, th, hit_map);
-    render_toasts(frame, chunks[2], replica, view, modal, th);
+    render_toasts(frame, chunks[2], replica, view, modal, th, hit_map);
     render_horizontal_rule(frame, chunks[3], th.rule_style(false));
     let comp_inner = inner_h_margin(chunks[4]);
     let (ed_lines, _, ed_cur_col) = view
@@ -891,23 +891,6 @@ pub(crate) fn render_pinned_quota_hud(
         .map(|d| &d.full_margin);
     let health = health_telemetry(summary, detail_margin);
 
-    let (d_flag, d_style) = if health.diag_ok {
-        ("d✓".to_string(), th.tone_style(SemanticTone::HealthyGreen, false))
-    } else if health.diag_errors > 0 {
-        (
-            format!("d✗{}", health.diag_errors),
-            th.tone_style(SemanticTone::CriticalRed, true),
-        )
-    } else {
-        ("d✗".to_string(), th.tone_style(SemanticTone::CriticalRed, true))
-    };
-    let (w_flag, w_style) = if health.watch_ok {
-        ("w✓", th.tone_style(SemanticTone::HealthyGreen, false))
-    } else {
-        ("w!", th.tone_style(SemanticTone::WarningAmber, true))
-    };
-    let clock = format_quota_clock(replica, now_ms);
-
     let mut status_spans: Vec<Span<'static>> = Vec::new();
     if let Some(worker) = attributed_working_session(replica, view) {
         let elapsed = format_elapsed(worker.started_work_at_ms, now_ms);
@@ -938,17 +921,13 @@ pub(crate) fn render_pinned_quota_hud(
     } else {
         status_spans.push(Span::styled("idle", th.muted_style()));
     }
-    status_spans.push(Span::styled(" · ", th.muted_style()));
-    status_spans.push(Span::styled(d_flag, d_style));
-    status_spans.push(Span::styled(" · ", th.muted_style()));
-    status_spans.push(Span::styled(w_flag, w_style));
     if health.steps_total > 0 {
+        status_spans.push(Span::styled(" · ", th.muted_style()));
         status_spans.push(Span::styled(
-            format!(" {}/{}", health.steps_done, health.steps_total),
+            format!("{}/{}", health.steps_done, health.steps_total),
             th.tone_style(health.steps_tone, false),
         ));
     }
-    status_spans.push(Span::styled(format!(" {clock}"), th.muted_style()));
 
     frame.render_widget(
         Paragraph::new(vec![gemini_line, claude_line, Line::from(status_spans)])

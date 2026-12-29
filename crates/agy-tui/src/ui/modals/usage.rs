@@ -16,8 +16,8 @@ use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::ui::{
-    centered_rect, format_quota_clock, render_modal_divider, render_rounded_modal_frame,
-    trunc_to_width, truncate_chars,
+    format_quota_clock, render_modal_divider, render_rounded_modal_frame, trunc_to_width,
+    truncate_chars,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::quota_fmt::{
@@ -43,87 +43,17 @@ pub(super) fn render_usage_modal(
     hit_map: &mut UiHitMap,
 ) {
     let p = &th.palette;
-    let modal = centered_rect(area, 78, 72, 52, 14);
-    hit_map.usage_modal_rect = Some(modal);
-    hit_map.usage_row_hitboxes.clear();
-
-    let inner = render_rounded_modal_frame(frame, modal, "", th, true);
-    if inner.height < 6 || inner.width < 16 {
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    let refreshing = us
-        .refresh_started_at_ms
-        .is_some_and(|st| now_ms.saturating_sub(st) < 15_000);
-    let right_meta = if refreshing {
-        format!("{} refreshing…", spinner_frame(now_ms))
+    let max_avail_w = if area.width > 4 {
+        area.width - 2
     } else {
-        format!("updated {}", format_quota_clock(replica, now_ms))
+        area.width
     };
-    let title = "Usage & Context";
-    let gap_w = (chunks[0].width as usize).saturating_sub(title.width() + right_meta.width());
-    let right_style = if refreshing {
-        Style::default()
-            .fg(to_ratatui_color(p.accent_primary))
-            .add_modifier(Modifier::BOLD)
-    } else {
-        th.modal_muted_style()
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(title, th.modal_heading_style()),
-            Span::raw(" ".repeat(gap_w.max(1))),
-            Span::styled(right_meta, right_style),
-        ]))
-        .style(th.modal_style()),
-        chunks[0],
-    );
+    let modal_w = 62u16.min(max_avail_w);
+    let pad = if modal_w >= 6 { 2u16 } else { 1u16 };
+    let body_w = modal_w.saturating_sub(pad * 2) as usize;
 
     let summary = active_summary(replica, view);
     let thresholds = TelemetryThresholds::resolve(&view.ui_config.auto_compact, &view.env_thresholds);
-    let subtitle = if let Some(s) = summary {
-        let ctx = context_telemetry(s, &view.ui_config.auto_compact, &view.env_thresholds);
-        let slot = s
-            .lifecycle
-            .slot_number()
-            .map(|n| format!("#{n} "))
-            .unwrap_or_default();
-        let clean_title = strip_ansi_and_controls(&s.title);
-        let denom_label = if thresholds.ctx_threshold_override.is_some() {
-            format!("env threshold {}k", ctx.denom_k)
-        } else if ctx.is_compact_target {
-            format!("compact threshold {}k", ctx.denom_k)
-        } else {
-            format!("max window {}k", ctx.denom_k)
-        };
-        format!("{slot}{clean_title} · {denom_label}")
-    } else {
-        "No active session".to_string()
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate_chars(&subtitle, chunks[1].width as usize),
-            th.modal_muted_style(),
-        )))
-        .style(th.modal_style()),
-        chunks[1],
-    );
-
-    render_modal_divider(frame, modal, chunks[2].y, th);
-
-    let body_w = chunks[3].width as usize;
     let total_nav = crate::reduce::action::usage_navigable_row_count(replica, view);
     let sel_clamped = us.cursor_idx.min(total_nav.saturating_sub(1));
     let mut body_lines: Vec<UsageBodyLine> = Vec::new();
@@ -151,7 +81,7 @@ pub(super) fn render_usage_modal(
         next_nav += 1;
         let selected = idx == sel_clamped;
         let status_note = if ctx.post_compact_stale {
-            "stale post-compact"
+            "post-compact"
         } else if ctx.pct >= thresholds.ctx_crit_pct {
             "at threshold"
         } else if ctx.pct >= thresholds.ctx_warn_pct {
@@ -159,7 +89,7 @@ pub(super) fn render_usage_modal(
         } else {
             "healthy"
         };
-        let bar = render_quota_bar_n(ctx.pct, 20);
+        let bar = render_quota_bar_n(ctx.pct, 12);
         let cursor = if selected { "› " } else { "  " };
         let pct_style = th.tone_style(ctx.tone, ctx.tone == SemanticTone::CriticalRed);
         let row_line = Line::from(vec![
@@ -171,10 +101,10 @@ pub(super) fn render_usage_modal(
                     th.modal_muted_style()
                 },
             ),
-            Span::styled("Context  ", th.modal_heading_style()),
+            Span::styled("Context ", th.modal_heading_style()),
             Span::styled(bar, pct_style),
             Span::styled(
-                format!("  {}k/{}k ({:>3}%)  ", ctx.used_k, ctx.denom_k, ctx.pct),
+                format!(" {}k/{}k ({:>3}%) ", ctx.used_k, ctx.denom_k, ctx.pct),
                 pct_style,
             ),
             Span::styled(status_note, pct_style),
@@ -255,7 +185,7 @@ pub(super) fn render_usage_modal(
                         ),
                         Span::styled(win_lbl, th.modal_muted_style()),
                         Span::styled(
-                            "[░░░░░░░░░░░░░░░░░░░░]  off  disabled",
+                            "[░░░░░░░░░░░░]  off  disabled",
                             th.modal_muted_style(),
                         ),
                     ])
@@ -294,7 +224,7 @@ pub(super) fn render_usage_modal(
                             },
                         ),
                         Span::styled(win_lbl, th.modal_style()),
-                        Span::styled(render_quota_bar_n(b.remaining_pct, 20), bar_style),
+                        Span::styled(render_quota_bar_n(b.remaining_pct, 12), bar_style),
                         Span::styled(format!(" {:>3}%  ", b.remaining_pct), pct_style),
                         Span::styled(reset_note, th.modal_muted_style()),
                     ])
@@ -312,6 +242,96 @@ pub(super) fn render_usage_modal(
             }
         }
     }
+
+    let desired_h = (body_lines.len() as u16).saturating_add(7).max(8);
+    let max_avail_h = if area.height > 2 {
+        area.height - 2
+    } else {
+        area.height
+    };
+    let modal_h = desired_h.min(max_avail_h).min(area.height);
+    let modal = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    hit_map.usage_modal_rect = Some(modal);
+    hit_map.usage_row_hitboxes.clear();
+
+    let inner = render_rounded_modal_frame(frame, modal, "", th, true);
+    if inner.height < 6 || inner.width < 16 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let refreshing = us
+        .refresh_started_at_ms
+        .is_some_and(|st| now_ms.saturating_sub(st) < 15_000);
+    let right_meta = if refreshing {
+        format!("{} refreshing…", spinner_frame(now_ms))
+    } else {
+        format!("updated {}", format_quota_clock(replica, now_ms))
+    };
+    let title = "Usage & Context";
+    let gap_w = (chunks[0].width as usize).saturating_sub(title.width() + right_meta.width());
+    let right_style = if refreshing {
+        Style::default()
+            .fg(to_ratatui_color(p.accent_primary))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        th.modal_muted_style()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(title, th.modal_heading_style()),
+            Span::raw(" ".repeat(gap_w.max(1))),
+            Span::styled(right_meta, right_style),
+        ]))
+        .style(th.modal_style()),
+        chunks[0],
+    );
+
+    let subtitle = if let Some(s) = summary {
+        let ctx = context_telemetry(s, &view.ui_config.auto_compact, &view.env_thresholds);
+        let slot = s
+            .lifecycle
+            .slot_number()
+            .map(|n| format!("#{n} "))
+            .unwrap_or_default();
+        let clean_title = strip_ansi_and_controls(&s.title);
+        let denom_label = if thresholds.ctx_threshold_override.is_some() {
+            format!("env threshold {}k", ctx.denom_k)
+        } else if ctx.is_compact_target {
+            format!("compact threshold {}k", ctx.denom_k)
+        } else {
+            format!("max window {}k", ctx.denom_k)
+        };
+        format!("{slot}{clean_title} · {denom_label}")
+    } else {
+        "No active session".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_chars(&subtitle, chunks[1].width as usize),
+            th.modal_muted_style(),
+        )))
+        .style(th.modal_style()),
+        chunks[1],
+    );
+
+    render_modal_divider(frame, modal, chunks[2].y, th);
 
     let sel_clamped = sel_clamped.min(nav_to_line.len().saturating_sub(1));
     let sel_line_idx = nav_to_line.get(sel_clamped).copied().unwrap_or(0);

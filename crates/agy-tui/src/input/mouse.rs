@@ -264,6 +264,15 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
             if app
                 .view
                 .hit_map
+                .toast_rects
+                .iter()
+                .any(|r| rect_contains(*r, col, row))
+            {
+                return Vec::new();
+            }
+            if app
+                .view
+                .hit_map
                 .scroll_pill_rect
                 .is_some_and(|r| rect_contains(r, col, row))
             {

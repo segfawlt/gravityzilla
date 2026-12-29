@@ -358,7 +358,7 @@ async fn execute_hub_command(
             if let Err(err) = write_osc52_to(&mut stdout, &text) {
                 set_error(app, err);
             } else {
-                app.view.status_banner = Some("Copied to clipboard via OSC 52.".to_string());
+                app.view.push_copy_toast(&text, now_ms());
             }
         }
         HubCommand::ReadClipboard {
@@ -403,7 +403,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.view.ui_config_loaded = false;
 
         let boot = client.bootstrap().await.map_err(io::Error::other)?;
-        let boot_host_name = boot.host_name.clone();
         sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
         let _ = app.apply_bootstrap(boot);
 
@@ -417,26 +416,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|s| s.cwd.clone())
                 .unwrap_or_else(|| "/tmp".to_string());
         }
-        let authority = client.remote_display_label().unwrap_or_default();
-        let label = match boot_host_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        {
-            Some(host)
-                if !authority.is_empty()
-                    && !authority
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .eq_ignore_ascii_case(host) =>
-            {
-                format!("{host} @ {authority}")
-            }
-            Some(host) if authority.is_empty() => host.to_string(),
-            _ => authority,
-        };
-        app.view.status_banner = Some(format!("Connected to remote hub ({label})"));
         app
     } else {
         let cwd = std::env::current_dir()

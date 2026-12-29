@@ -2780,3 +2780,415 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
     assert_eq!(app.view.composer_editor.text, "keep remote draft");
     let _ = std::fs::remove_dir_all(&sym_base);
 }
+
+#[test]
+fn center_pane_drops_top_bar_and_shifts_copy_hitboxes_to_row_zero() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "```rust\nfn main() {}\n```".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    assert_eq!(app.view.hit_map.pane_rects[1].y, 0);
+    let (copy_rect, payload) = app
+        .view
+        .hit_map
+        .code_copy_hitboxes
+        .first()
+        .cloned()
+        .expect("code copy hitbox");
+    assert!(payload.contains("fn main() {}"));
+    let cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy_rect.x,
+            row: copy_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_100,
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::CopyOsc52(p)] if p == &payload
+    ));
+}
+
+#[test]
+fn footer_and_quota_hud_drop_noise_show_remote_on_and_guard_compact_leading_pipe() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.margin_preview = MarginPreview {
+        diag_ok: false,
+        diag_errors: 2,
+        watchdog_ok: false,
+        ..Default::default()
+    };
+    let mut app = seed_app(vec![s1]);
+    app.replica.quota = QuotaSnapshot {
+        fetched_at_ms: 3_600_000,
+        groups: vec![QuotaGroup {
+            key: "gemini".into(),
+            name: "Gemini".into(),
+            short_name: "GEM".into(),
+            buckets: vec![QuotaBucket {
+                id: "gem-wk".into(),
+                window: "wk".into(),
+                remaining_pct: 80,
+                reset_at_ms: None,
+                disabled: false,
+            }],
+        }],
+    };
+    let clock_str = crate::widgets::quota_fmt::format_local_hhmm(3_600_000);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let render_panes = |app: &App, w: u16, h: u16| -> (String, String) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                3_600_000,
+            ));
+        })
+        .unwrap();
+        let center_x = out.unwrap().hit_map.slot_center.x;
+        let buf = term.backend().buffer();
+        let mut left_out = String::new();
+        let mut main_out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..center_x.min(buf.area.width) {
+                left_out.push_str(buf[(x, y)].symbol());
+            }
+            left_out.push('\n');
+            for x in center_x.min(buf.area.width)..buf.area.width {
+                main_out.push_str(buf[(x, y)].symbol());
+            }
+            main_out.push('\n');
+        }
+        (left_out, main_out)
+    };
+
+    let (local_left, local_screen) = render_panes(&app, 120, 30);
+    assert!(local_left.contains("diag:2"));
+    assert!(local_left.contains("!watch"));
+    for forbidden in ["? for shortcuts", "diag:", "watch:", "d✓", "d✗", "w✓", "w!"] {
+        assert!(
+            !local_screen.contains(forbidden),
+            "unexpected {forbidden:?} in:\n{local_screen}"
+        );
+    }
+    assert!(
+        !local_screen.contains(&clock_str),
+        "unexpected HUD clock {clock_str:?} in:\n{local_screen}"
+    );
+    assert!(!local_screen.contains("remote: ON"));
+
+    let (_, compact_screen) = render_panes(&app, 80, 10);
+    let compact_footer = compact_screen.lines().last().unwrap_or("");
+    assert!(
+        !compact_footer.trim_start().starts_with('│'),
+        "compact local footer must not start with pipe: {compact_footer:?}"
+    );
+
+    app.view.is_remote = true;
+    let (_, remote_active) = render_panes(&app, 120, 30);
+    assert!(
+        remote_active.contains("remote: ON"),
+        "expected remote: ON with active session:\n{remote_active}"
+    );
+
+    let mut empty_remote = seed_app(Vec::new());
+    empty_remote.view.is_remote = true;
+    let (_, remote_empty) = render_panes(&empty_remote, 120, 30);
+    assert!(
+        remote_empty.contains("remote: ON"),
+        "expected remote: ON with no active session:\n{remote_empty}"
+    );
+}
+
+#[test]
+fn local_copy_toast_coalesces_survives_bootstrap_and_expires() {
+    use agy_protocol::session::ToastEvent;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+
+    app.view.push_copy_toast("hello\nworld", 1_000);
+    assert_eq!(app.view.status_banner, None);
+    assert!(app.replica.toast_inbox.is_empty());
+    assert_eq!(app.view.local_toasts.len(), 1);
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut toast_out = None;
+    term.draw(|f| {
+        toast_out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(toast_out.unwrap());
+    assert!(!app.view.hit_map.toast_rects.is_empty());
+    let buf = term.backend().buffer();
+    let top_rows: String = (0..3)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(top_rows.contains("Copied to clipboard"), "got: {top_rows}");
+    assert!(top_rows.contains("2 lines · 11 chars"), "got: {top_rows}");
+
+    app.view.push_copy_toast("again", 1_500);
+    assert_eq!(app.view.local_toasts.len(), 1);
+    assert_eq!(app.view.local_toasts[0].repeat_count, 2);
+
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_500);
+    })
+    .unwrap();
+    let buf2 = term.backend().buffer();
+    let top_rows2: String = (0..3)
+        .flat_map(|y| (0..buf2.area.width).map(move |x| buf2[(x, y)].symbol()))
+        .collect();
+    assert!(top_rows2.contains("×2"), "expected ×2 badge in: {top_rows2}");
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::Toast {
+                event: ToastEvent::Snapshot {
+                    active: Vec::new(),
+                    inbox: Vec::new(),
+                },
+            },
+        },
+        1_600,
+    );
+    assert_eq!(app.view.local_toasts.len(), 1);
+
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 3,
+        sessions: Vec::new(),
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    assert_eq!(app.view.local_toasts.len(), 1);
+
+    app.flush_expired_freezes(3_999);
+    assert_eq!(app.view.local_toasts.len(), 1);
+    // Copying after expiry but before a tick must start a fresh toast, not revive ×3.
+    app.view.push_copy_toast("fresh", 4_050);
+    assert_eq!(app.view.local_toasts.len(), 1);
+    assert_eq!(app.view.local_toasts[0].repeat_count, 1);
+    app.flush_expired_freezes(6_600);
+    assert!(app.view.local_toasts.is_empty());
+
+    // Clicking inside an active toast must not trigger occluded code-copy hitboxes.
+    let mut occluded = seed_app(vec![sample_session("s-occ", 1, "Main")]);
+    if let Some(ref mut det) = occluded.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "```rust\nfn main() {}\n```".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    occluded.view.push_copy_toast("fn main() {}", 5_000);
+    let mut occ_out = None;
+    term.draw(|f| {
+        occ_out = Some(crate::ui::render(
+            f,
+            &occluded.replica,
+            &occluded.view,
+            &occluded.modal,
+            &th,
+            5_000,
+        ));
+    })
+    .unwrap();
+    occluded.apply_frame_output(occ_out.unwrap());
+    let (copy_rect, _) = occluded.view.hit_map.code_copy_hitboxes[0].clone();
+    let click_cmds = occluded.handle_mouse_at(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: copy_rect.x,
+            row: copy_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5_050,
+    );
+    assert!(click_cmds.is_empty(), "toast must block click-through: {click_cmds:?}");
+    assert!(!occluded.view.drag_selection.active);
+}
+
+#[test]
+fn usage_modal_fits_content_on_large_and_clamps_on_tiny_terminals() {
+    use agy_protocol::session::{QuotaBucket, QuotaGroup};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.context_tokens = 180_000;
+    s1.max_context_tokens = 300_000;
+    let mut app = seed_app(vec![s1]);
+    app.view.env_thresholds.ctx_warn_pct = Some(50);
+    app.view.env_thresholds.ctx_crit_pct = Some(90);
+    app.replica.quota = QuotaSnapshot {
+        fetched_at_ms: 1_000,
+        groups: vec![
+            QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "GEM".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gem-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 90,
+                        reset_at_ms: None,
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "gem-wk".into(),
+                        window: "wk".into(),
+                        remaining_pct: 70,
+                        reset_at_ms: None,
+                        disabled: false,
+                    },
+                ],
+            },
+            QuotaGroup {
+                key: "claude".into(),
+                name: "Claude".into(),
+                short_name: "CLD".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "cld-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 100,
+                        reset_at_ms: None,
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "cld-wk".into(),
+                        window: "wk".into(),
+                        remaining_pct: 100,
+                        reset_at_ms: None,
+                        disabled: false,
+                    },
+                ],
+            },
+        ],
+    };
+    let _ = crate::reduce::action::open_usage_modal(&mut app, 1_100);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+
+    let mut term_lg = Terminal::new(TestBackend::new(160, 48)).unwrap();
+    let mut out_lg = None;
+    term_lg
+        .draw(|f| {
+            out_lg = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_100,
+            ));
+        })
+        .unwrap();
+    app.apply_frame_output(out_lg.unwrap());
+    let rect_lg = app.view.hit_map.usage_modal_rect.expect("large usage rect");
+    assert_eq!(rect_lg.width, 62);
+    assert_eq!(rect_lg.height, 16);
+    let lg_buf = term_lg.backend().buffer();
+    let lg_text: String = (0..lg_buf.area.height)
+        .flat_map(|y| (0..lg_buf.area.width).map(move |x| lg_buf[(x, y)].symbol()))
+        .collect();
+    assert!(
+        lg_text.contains("near threshold"),
+        "expected unclipped 'near threshold' in usage modal"
+    );
+
+    let mut term_sm = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    let mut out_sm = None;
+    term_sm
+        .draw(|f| {
+            out_sm = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_100,
+            ));
+        })
+        .unwrap();
+    app.apply_frame_output(out_sm.unwrap());
+    let rect_sm = app.view.hit_map.usage_modal_rect.expect("tiny usage rect");
+    assert!(rect_sm.height <= 10, "tiny height={}", rect_sm.height);
+    assert!(!app.view.hit_map.usage_row_hitboxes.is_empty());
+}

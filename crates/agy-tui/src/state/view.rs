@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use agy_protocol::config_dto::PiAgyConfig;
 use agy_protocol::session::{
     AttachmentPayload, EffortLevel, ModelEntry, SessionId, SessionPhase, SessionSummaryLite,
-    WebChatImportEntry,
+    ToastRecord, ToastSeverity, WebChatImportEntry,
 };
 use agy_protocol::triage::TriageBucket;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
@@ -17,6 +17,7 @@ use crate::widgets::word_edit::{TextEditor, clamp_char_boundary};
 
 pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
 pub const BARE_ALT_MAX_MS: u64 = 250;
+pub const COPY_TOAST_TTL_MS: u64 = 2_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightDockMode {
@@ -298,6 +299,7 @@ pub struct UiHitMap {
     pub usage_hud_rect: Option<Rect>,
     pub usage_modal_rect: Option<Rect>,
     pub usage_row_hitboxes: Vec<(Rect, usize)>,
+    pub toast_rects: Vec<Rect>,
     pub left_rule_rect: Option<Rect>,
     pub right_rule_rect: Option<Rect>,
     pub details_hitboxes: Vec<(Rect, String, bool)>,
@@ -516,6 +518,7 @@ pub struct ClientViewState {
     pub last_detail_key: Option<(String, bool)>,
     pub leader_pinned: bool,
     pub status_banner: Option<String>,
+    pub local_toasts: Vec<ToastRecord>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
     pub is_remote: bool,
@@ -569,6 +572,7 @@ impl ClientViewState {
             last_detail_key: None,
             leader_pinned: false,
             status_banner: None,
+            local_toasts: Vec::new(),
             default_cwd,
             home_dir,
             is_remote: false,
@@ -588,6 +592,53 @@ impl ClientViewState {
 
     pub fn refresh_env_thresholds(&mut self) {
         self.env_thresholds = crate::queries::telemetry::EnvThresholdOverrides::from_env();
+    }
+
+    pub fn push_copy_toast(&mut self, text: &str, now_ms: u64) {
+        self.prune_expired_local_toasts(now_ms);
+        let char_count = text.chars().count();
+        let line_count = if text.is_empty() {
+            0
+        } else {
+            text.lines().count().max(1)
+        };
+        let body = if line_count <= 1 {
+            format!("{char_count} chars")
+        } else {
+            format!("{line_count} lines · {char_count} chars")
+        };
+        let expires = Some(now_ms.saturating_add(COPY_TOAST_TTL_MS));
+        if let Some(existing) = self
+            .local_toasts
+            .iter_mut()
+            .find(|t| !t.resolved && t.dedupe_key.as_deref() == Some("clipboard_copy"))
+        {
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.body = body;
+            existing.updated_at_ms = now_ms;
+            existing.expires_at_ms = expires;
+            return;
+        }
+        self.local_toasts.push(ToastRecord {
+            id: format!("local-copy-{now_ms}"),
+            dedupe_key: Some("clipboard_copy".to_string()),
+            session_id: None,
+            severity: ToastSeverity::Success,
+            title: "Copied to clipboard".to_string(),
+            body,
+            progress_pct: None,
+            repeat_count: 1,
+            actions: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            expires_at_ms: expires,
+            resolved: false,
+        });
+    }
+
+    pub fn prune_expired_local_toasts(&mut self, now_ms: u64) {
+        self.local_toasts
+            .retain(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp));
     }
 
     pub fn cancel_divider_drag(&mut self) {
