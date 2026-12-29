@@ -279,15 +279,18 @@ pub fn session_phase_tone(phase: SessionPhase, unread_done: bool) -> SemanticTon
 pub fn outcome_tone(kind: Option<&str>, mark: Option<&str>) -> SemanticTone {
     let k = kind.map(|s| s.trim().to_ascii_lowercase());
     match k.as_deref() {
-        Some("done" | "ok" | "pass" | "success") => return SemanticTone::HealthyGreen,
+        Some("clear" | "done" | "ok" | "pass" | "success") => return SemanticTone::HealthyGreen,
         Some("fail" | "error" | "blocked") => return SemanticTone::CriticalRed,
-        Some("warn" | "pause" | "partial") => return SemanticTone::WarningAmber,
+        Some("warn" | "pause" | "partial" | "caveats" | "needs_input") => {
+            return SemanticTone::WarningAmber;
+        }
+        Some("next_step") => return SemanticTone::AccentSecondary,
         _ => {}
     }
     match mark.map(str::trim) {
         Some("✓") => SemanticTone::HealthyGreen,
         Some("✗") => SemanticTone::CriticalRed,
-        Some("!") => SemanticTone::WarningAmber,
+        Some("!" | "?") => SemanticTone::WarningAmber,
         _ => SemanticTone::AccentSecondary,
     }
 }
@@ -522,12 +525,20 @@ mod tests {
         assert_eq!(session_phase_tone(SessionPhase::Idle, true), SemanticTone::HealthyGreen);
         assert_eq!(session_phase_tone(SessionPhase::Idle, false), SemanticTone::NeutralMuted);
 
+        assert_eq!(outcome_tone(Some("clear"), None), SemanticTone::HealthyGreen);
         assert_eq!(outcome_tone(Some("done"), None), SemanticTone::HealthyGreen);
+        assert_eq!(outcome_tone(Some("blocked"), None), SemanticTone::CriticalRed);
         assert_eq!(outcome_tone(Some("error"), None), SemanticTone::CriticalRed);
+        assert_eq!(outcome_tone(Some("caveats"), None), SemanticTone::WarningAmber);
+        assert_eq!(outcome_tone(Some("needs_input"), None), SemanticTone::WarningAmber);
+        assert_eq!(outcome_tone(Some("needs_input"), Some("?")), SemanticTone::WarningAmber);
         assert_eq!(outcome_tone(Some("warn"), None), SemanticTone::WarningAmber);
+        assert_eq!(outcome_tone(Some("next_step"), Some("→")), SemanticTone::AccentSecondary);
         assert_eq!(outcome_tone(None, Some("✓")), SemanticTone::HealthyGreen);
         assert_eq!(outcome_tone(None, Some("✗")), SemanticTone::CriticalRed);
         assert_eq!(outcome_tone(None, Some("!")), SemanticTone::WarningAmber);
+        assert_eq!(outcome_tone(None, Some("?")), SemanticTone::WarningAmber);
+        assert_eq!(outcome_tone(None, Some("→")), SemanticTone::AccentSecondary);
         assert_eq!(outcome_tone(None, None), SemanticTone::AccentSecondary);
     }
 }
