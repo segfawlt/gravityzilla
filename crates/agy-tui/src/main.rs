@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_protocol::session::SessionId;
 use agy_protocol::wire::{
-    BtwActionRequest, CreateSessionRequest, DialogReplyRequest, HubEnvelope, HubPayload,
-    LaunchCwdAction, RenameSessionRequest,
+    BtwActionRequest, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope,
+    HubPayload, LaunchCwdAction, RenameSessionRequest,
 };
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
@@ -222,6 +222,23 @@ async fn execute_hub_command(
                 }
             }
         }
+        HubCommand::FocusSession {
+            session_id,
+            focus_composer,
+        } => {
+            if let Err(err) = client
+                .focus_session(
+                    session_id.as_str(),
+                    &FocusSessionRequest {
+                        origin_client_id: app.view.client_id.clone(),
+                        focus_composer,
+                    },
+                )
+                .await
+            {
+                set_error(app, err);
+            }
+        }
         HubCommand::PinModel(model_id) => match client.pin_model(&model_id).await {
             Ok(pins) => app.replica.pinned_model_ids = pins,
             Err(err) => set_error(app, err),
@@ -379,12 +396,15 @@ async fn execute_hub_command(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let remote_target = match parse_tui_cli_args(&args) {
+    let (remote_target, board_only) = match parse_tui_cli_args(&args) {
         Ok(TuiCliAction::Help) => {
-            println!("usage: agy-tui [-r|--remote <tailscale-host-or-https-url>]");
+            println!("usage: agy-tui [--board] [-r|--remote <tailscale-host-or-https-url>]");
             return Ok(());
         }
-        Ok(TuiCliAction::Run { remote_target }) => remote_target,
+        Ok(TuiCliAction::Run {
+            remote_target,
+            board_only,
+        }) => (remote_target, board_only),
         Err(err) => {
             eprintln!("{err}");
             std::process::exit(2);
@@ -456,38 +476,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.view.apply_incoming_ui_config(cfg);
         }
 
-        match client.resolve_launch_cwd(&cwd).await {
-            Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
-            Ok(LaunchCwdAction::ActivateExisting(id)) => {
-                let sid = SessionId::from(id.as_str());
-                let _ = app.select_viewed_session(&sid, now_ms());
-            }
-            Ok(LaunchCwdAction::CreateIn {
-                cwd: target_cwd,
-                archive_idle_home_id,
-            }) => {
-                match client
-                    .create_session(&CreateSessionRequest {
-                        cwd: target_cwd,
-                        title: None,
-                        auto_worktree_slug: None,
-                        parent_id: None,
-                        model_id: None,
-                        organizer_triage: false,
-                    })
-                    .await
-                {
-                    Ok(created) => {
-                        let cid = created.id.clone();
-                        app.replica.update_summary(created);
-                        let _ = app.select_viewed_session(&cid, now_ms());
-                        if let Some(idle_id) = archive_idle_home_id {
-                            let _ = client.archive_session(&idle_id).await;
+        if board_only {
+            app.view.board_only = true;
+            app.view.fullscreen_board = true;
+        } else {
+            match client.resolve_launch_cwd(&cwd).await {
+                Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
+                Ok(LaunchCwdAction::ActivateExisting(id)) => {
+                    let sid = SessionId::from(id.as_str());
+                    let _ = app.select_viewed_session(&sid, now_ms());
+                }
+                Ok(LaunchCwdAction::CreateIn {
+                    cwd: target_cwd,
+                    archive_idle_home_id,
+                }) => {
+                    match client
+                        .create_session(&CreateSessionRequest {
+                            cwd: target_cwd,
+                            title: None,
+                            auto_worktree_slug: None,
+                            parent_id: None,
+                            model_id: None,
+                            organizer_triage: false,
+                        })
+                        .await
+                    {
+                        Ok(created) => {
+                            let cid = created.id.clone();
+                            app.replica.update_summary(created);
+                            let _ = app.select_viewed_session(&cid, now_ms());
+                            if let Some(idle_id) = archive_idle_home_id {
+                                let _ = client.archive_session(&idle_id).await;
+                            }
                         }
+                        Err(err) => set_error(&mut app, err),
                     }
-                    Err(err) => set_error(&mut app, err),
                 }
             }
+        }
+        if app.view.board_cursor_id.is_none() {
+            app.view.board_cursor_id = app.view.viewed_session_id.clone().or_else(|| {
+                app.replica
+                    .active_sessions_sorted()
+                    .first()
+                    .map(|s| s.id.clone())
+            });
         }
         app
     };

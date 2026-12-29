@@ -344,6 +344,54 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                     }
                 };
             }
+            if app.view.fullscreen_board {
+                if let Some(toggle_rect) = app.view.hit_map.board_parked_toggle
+                    && rect_contains(toggle_rect, col, row)
+                {
+                    app.view.board_show_parked = !app.view.board_show_parked;
+                    return Vec::new();
+                }
+                if let Some(repo_key) = app
+                    .view
+                    .hit_map
+                    .board_repos
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, col, row))
+                    .map(|(_, rk)| rk.clone())
+                {
+                    if !app.view.board_folded_repos.remove(&repo_key) {
+                        app.view.board_folded_repos.insert(repo_key);
+                    }
+                    return Vec::new();
+                }
+                if let Some(target_sid) = app
+                    .view
+                    .hit_map
+                    .board_cards
+                    .iter()
+                    .find(|(r, _, _)| rect_contains(*r, col, row))
+                    .map(|(_, _, sid)| sid.clone())
+                {
+                    let is_dbl = app.view.last_divider_click.is_none()
+                        && app.view.board_cursor_id.as_ref() == Some(&target_sid)
+                        && app.view.board_margin_peek_open;
+                    app.view.board_cursor_id = Some(target_sid.clone());
+                    let mut cmds = Vec::new();
+                    if app.view.board_margin_peek_open {
+                        app.view.board_margin_scroll = 0;
+                        cmds.extend(crate::input::board::maybe_load_cursor_margin(app));
+                    }
+                    cmds.extend(crate::input::board::open_board_session(
+                        app,
+                        &target_sid,
+                        is_dbl,
+                        now_ms,
+                    ));
+                    return cmds;
+                }
+                return Vec::new();
+            }
+
             if let Some(target_sid) = app
                 .view
                 .hit_map
@@ -500,11 +548,27 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
             Vec::new()
         }
         MouseEventKind::ScrollUp => {
-            crate::reduce::action::scroll_by(app, -3, col, row);
+            if app.view.fullscreen_board && !app.modal.is_open() {
+                if app.view.board_margin_peek_open {
+                    app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_sub(3);
+                } else {
+                    app.view.board_scroll_y = app.view.board_scroll_y.saturating_sub(3);
+                }
+            } else {
+                crate::reduce::action::scroll_by(app, -3, col, row);
+            }
             Vec::new()
         }
         MouseEventKind::ScrollDown => {
-            crate::reduce::action::scroll_by(app, 3, col, row);
+            if app.view.fullscreen_board && !app.modal.is_open() {
+                if app.view.board_margin_peek_open {
+                    app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_add(3);
+                } else {
+                    app.view.board_scroll_y = app.view.board_scroll_y.saturating_add(3);
+                }
+            } else {
+                crate::reduce::action::scroll_by(app, 3, col, row);
+            }
             Vec::new()
         }
         _ => Vec::new(),

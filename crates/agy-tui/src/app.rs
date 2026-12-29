@@ -73,6 +73,10 @@ pub enum HubCommand {
         session_id: SessionId,
         req: PatchTriageRequest,
     },
+    FocusSession {
+        session_id: SessionId,
+        focus_composer: bool,
+    },
     PinModel(String),
     UnpinModel(String),
     FetchFolders {
