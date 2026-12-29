@@ -4,11 +4,10 @@ use agy_protocol::session::{SessionId, SessionSummaryLite};
 use agy_protocol::triage::{BoardColumn, BoardDisposition, derive_board_column};
 use agy_protocol::wire::PatchTriageRequest;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
 
 use crate::app::{App, HubCommand};
 use crate::queries::sessions::{
-    BoardHierarchy, board_column_index, board_repo_key, build_board_hierarchy,
+    BoardHierarchy, board_repo_key, board_selection_order, build_board_hierarchy,
 };
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{BoardViewMode, FocusPane};
@@ -28,9 +27,28 @@ pub(crate) fn maybe_load_cursor_margin(app: &App) -> Option<HubCommand> {
     Some(HubCommand::LoadSessionMargin(cid.clone()))
 }
 
+pub(crate) fn toggle_fullscreen_btw(app: &mut App) {
+    if app.view.board_only {
+        app.view.fullscreen_btw = false;
+        return;
+    }
+    app.view.fullscreen_btw = !app.view.fullscreen_btw;
+    if app.view.fullscreen_btw {
+        app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
+        app.view.fullscreen_board = false;
+        app.view.board_margin_peek_open = false;
+        app.view.board_margin_scroll = 0;
+        app.view.board_filter_open = false;
+        app.view.board_visual.clear();
+        app.view.last_board_card_click = None;
+    }
+}
+
 pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
     if !app.view.fullscreen_board {
         app.view.fullscreen_board = true;
+        app.view.fullscreen_btw = false;
+        app.view.board_scroll_follow_cursor = true;
         app.view.frozen_slots.freeze(now_ms);
         if app.view.board_cursor_id.is_none()
             || app
@@ -129,52 +147,9 @@ fn resolve_cursor_id(app: &mut App, hier: &BoardHierarchy) -> Option<SessionId> 
 }
 
 fn current_selection_order(app: &App, hier: &BoardHierarchy, cursor_id: &SessionId) -> Vec<SessionId> {
-    if app.view.board_view_mode == BoardViewMode::LTree {
-        return hier.ltree_order.clone();
-    }
-    let col_cards: Vec<SessionId> = if !app.view.hit_map.board_cards.is_empty() {
-        if let Some((_, cur_col, _)) = app
-            .view
-            .hit_map
-            .board_cards
-            .iter()
-            .find(|(_, _, id)| id == cursor_id)
-        {
-            let mut same_col: Vec<(u16, u16, SessionId)> = app
-                .view
-                .hit_map
-                .board_cards
-                .iter()
-                .filter(|(_, col, _)| col == cur_col)
-                .map(|(r, _, id)| (r.y, r.x, id.clone()))
-                .collect();
-            same_col.sort_by_key(|(y, x, _)| (*y, *x));
-            same_col.into_iter().map(|(_, _, id)| id).collect()
-        } else {
-            hier.visible_ids.clone()
-        }
-    } else if let Some(cur_col) = app.replica.sessions.get(cursor_id).and_then(derive_board_column) {
-        let col_idx = board_column_index(cur_col);
-        let mut ids = Vec::new();
-        for repo in &hier.repos {
-            if repo.folded {
-                continue;
-            }
-            if let Some(ci) = col_idx {
-                for row in &repo.subrows {
-                    if let Some(ref id) = row.cells[ci] {
-                        ids.push(id.clone());
-                    }
-                }
-            } else if hier.effective_show_parked {
-                ids.extend(repo.parked_cards.iter().cloned());
-            }
-        }
-        ids
-    } else {
-        hier.visible_ids.clone()
-    };
-    if col_cards.is_empty() {
+    let is_ltree = app.view.board_view_mode == BoardViewMode::LTree;
+    let col_cards = board_selection_order(&app.replica, hier, is_ltree, Some(cursor_id));
+    if col_cards.is_empty() && !is_ltree {
         hier.visible_ids.clone()
     } else {
         col_cards
@@ -207,71 +182,6 @@ fn target_summaries(app: &mut App, hier: &BoardHierarchy) -> Vec<SessionSummaryL
         .cloned()
         .into_iter()
         .collect()
-}
-
-fn center_y(r: Rect) -> i32 {
-    i32::from(r.y) + i32::from(r.height) / 2
-}
-
-fn move_spatial_hitboxes(
-    cards: &[(Rect, BoardColumn, SessionId)],
-    cur_id: &SessionId,
-    dx: i32,
-    dy: i32,
-) -> Option<SessionId> {
-    let (cur_rect, cur_col, _) = cards.iter().find(|(_, _, id)| id == cur_id)?;
-    let cur_cy = center_y(*cur_rect);
-    if dy != 0 {
-        let mut cands: Vec<&(Rect, BoardColumn, SessionId)> = cards
-            .iter()
-            .filter(|(r, col, id)| {
-                col == cur_col
-                    && id != cur_id
-                    && if dy > 0 { r.y > cur_rect.y } else { r.y < cur_rect.y }
-            })
-            .collect();
-        cands.sort_by_key(|(r, _, _)| (i32::from(r.y) - i32::from(cur_rect.y)).abs());
-        return cands.first().map(|(_, _, id)| id.clone());
-    }
-    if dx != 0 {
-        let cur_cx = i32::from(cur_rect.x);
-        let col_rank = |c: BoardColumn| match c {
-            BoardColumn::NeedsDecision => 0i32,
-            BoardColumn::Running => 1,
-            BoardColumn::Waiting => 2,
-            BoardColumn::Later | BoardColumn::Parked => 3,
-            BoardColumn::Done => 4,
-        };
-        let cur_rank = col_rank(*cur_col);
-        let target_ranks: Vec<i32> = cards
-            .iter()
-            .map(|(r, c, _)| (col_rank(*c), i32::from(r.x)))
-            .filter(|(cr, cx)| {
-                if dx > 0 {
-                    *cr > cur_rank || (*cr == cur_rank && *cx > cur_cx)
-                } else {
-                    *cr < cur_rank || (*cr == cur_rank && *cx < cur_cx)
-                }
-            })
-            .map(|(cr, _)| cr)
-            .collect();
-        let best_rank = if dx > 0 {
-            target_ranks.into_iter().min()?
-        } else {
-            target_ranks.into_iter().max()?
-        };
-        let mut best: Option<(i32, SessionId)> = None;
-        for (r, c, id) in cards {
-            if col_rank(*c) == best_rank && id != cur_id {
-                let dist = (center_y(*r) - cur_cy).abs();
-                if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
-                    best = Some((dist, id.clone()));
-                }
-            }
-        }
-        return best.map(|(_, id)| id);
-    }
-    None
 }
 
 fn move_spatial_hierarchy(
@@ -395,6 +305,8 @@ fn jump_repo(hier: &BoardHierarchy, cur_id: &SessionId, delta: isize) -> Option<
 fn set_cursor_and_maybe_load_margin(app: &mut App, next_id: SessionId) -> Vec<HubCommand> {
     let changed = app.view.board_cursor_id.as_ref() != Some(&next_id);
     app.view.board_cursor_id = Some(next_id);
+    app.view.board_scroll_follow_cursor = true;
+    app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
     if changed && app.view.board_margin_peek_open {
         app.view.board_margin_scroll = 0;
         return maybe_load_cursor_margin(app).into_iter().collect();
@@ -409,22 +321,32 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
         KeyCode::Esc => {
             app.view.board_filter_editor.clear();
             app.view.board_filter_open = false;
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Enter => {
             app.view.board_filter_open = false;
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Char('u' | 'U') if ctrl => {
             app.view.board_filter_editor.clear();
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Backspace => {
             app.view.board_filter_editor.backspace();
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Delete => {
             app.view.board_filter_editor.delete_forward();
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
         KeyCode::Left => app.view.board_filter_editor.move_left(),
@@ -433,6 +355,8 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
         KeyCode::End => app.view.board_filter_editor.move_line_end(),
         KeyCode::Char(ch) if !ctrl && !alt => {
             app.view.board_filter_editor.insert_char(ch);
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
             let _ = resolve_cursor_id(app, &hier);
         }
@@ -471,13 +395,13 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
 
         KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
             let next = if app.view.board_view_mode == BoardViewMode::LTree {
                 move_ltree(&hier, &cur, -1)
-            } else if !app.view.hit_map.board_cards.is_empty() {
-                move_spatial_hitboxes(&app.view.hit_map.board_cards, &cur, -1, 0)
             } else {
                 move_spatial_hierarchy(&hier, &cur, -1, 0)
             };
@@ -489,13 +413,13 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
             let next = if app.view.board_view_mode == BoardViewMode::LTree {
                 move_ltree(&hier, &cur, 1)
-            } else if !app.view.hit_map.board_cards.is_empty() {
-                move_spatial_hitboxes(&app.view.hit_map.board_cards, &cur, 1, 0)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 1, 0)
             };
@@ -507,13 +431,13 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
             let next = if app.view.board_view_mode == BoardViewMode::LTree {
                 move_ltree(&hier, &cur, 1)
-            } else if !app.view.hit_map.board_cards.is_empty() {
-                move_spatial_hitboxes(&app.view.hit_map.board_cards, &cur, 0, 1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 0, 1)
             };
@@ -525,13 +449,13 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         }
         KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
             let next = if app.view.board_view_mode == BoardViewMode::LTree {
                 move_ltree(&hier, &cur, -1)
-            } else if !app.view.hit_map.board_cards.is_empty() {
-                move_spatial_hitboxes(&app.view.hit_map.board_cards, &cur, 0, -1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 0, -1)
             };
@@ -816,6 +740,8 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 BoardViewMode::PairedColumns => BoardViewMode::LTree,
                 BoardViewMode::LTree => BoardViewMode::PairedColumns,
             };
+            app.view.board_scroll_follow_cursor = true;
+            app.view.board_scroll_y = app.view.hit_map.board_rendered_scroll_y;
             app.view.board_visual.clear();
             Vec::new()
         }

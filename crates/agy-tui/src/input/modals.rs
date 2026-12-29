@@ -881,10 +881,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('f') => {
-            app.view.fullscreen_btw = !app.view.fullscreen_btw;
-            if app.view.fullscreen_btw {
-                app.view.right_dock_mode = RightDockMode::Btw;
-            }
+            crate::input::board::toggle_fullscreen_btw(app);
             Vec::new()
         }
         KeyCode::Char('x') => {

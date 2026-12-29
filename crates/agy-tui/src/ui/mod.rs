@@ -287,7 +287,17 @@ pub fn render(
         && !view.fullscreen_btw
         && !view.fullscreen_board;
 
-    if view.fullscreen_btw {
+    if view.fullscreen_board {
+        session_board::render_session_board(
+            frame,
+            area,
+            replica,
+            view,
+            theme,
+            now_ms,
+            &mut hit_map,
+        );
+    } else if view.fullscreen_btw {
         btw_max_scroll = Some(margin_dock::render_fullscreen_btw(
             frame,
             area,
@@ -298,16 +308,6 @@ pub fn render(
             now_ms,
             &mut hit_map,
         ));
-    } else if view.fullscreen_board {
-        session_board::render_session_board(
-            frame,
-            area,
-            replica,
-            view,
-            theme,
-            now_ms,
-            &mut hit_map,
-        );
     } else {
         let slots = split_workspace_v6_with_widths(
             area,

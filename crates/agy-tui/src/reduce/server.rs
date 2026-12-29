@@ -74,7 +74,11 @@ pub(crate) fn clamp_board_cursor(app: &mut App, now_ms: u64) {
 
 pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<HubCommand> {
     let remote_home = boot.host_home_dir.clone();
+    let prev_epoch = app.replica.hub_epoch;
     app.replica.apply_bootstrap(boot);
+    if app.replica.hub_epoch != prev_epoch {
+        app.view.last_applied_focus_seq = 0;
+    }
     app.view.switcher.is_remote = app.view.is_remote;
     if app.view.is_remote {
         if let Some(home) = remote_home
@@ -327,6 +331,29 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         }
         ReplicaEffect::SessionRemoved(removed_id) => {
             app.view.remove_session_drafts(&removed_id);
+            for batch in &mut app.view.board_close_undo {
+                batch.retain(|id| id != &removed_id);
+            }
+            app.view.board_close_undo.retain(|batch| !batch.is_empty());
+            if app
+                .view
+                .last_board_card_click
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == &removed_id)
+            {
+                app.view.last_board_card_click = None;
+            }
+            if app.view.board_visual.anchor_key() == Some(removed_id.as_str()) {
+                app.view.board_visual.clear();
+            }
+            if !app
+                .replica
+                .sessions
+                .values()
+                .any(|s| agy_protocol::triage::derive_board_column(s).is_some())
+            {
+                app.view.board_margin_peek_open = false;
+            }
             if let AppModal::ConfirmDelete { ref mut targets } = app.modal {
                 targets.retain(|(id, _, _)| id != &removed_id);
                 if targets.is_empty() {

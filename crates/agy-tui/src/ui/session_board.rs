@@ -360,7 +360,7 @@ fn card_line_3_text(
                 .sessions
                 .get(first_blocker)
                 .map(worktree_slug)
-                .unwrap_or_else(|| first_blocker.as_str().to_string());
+                .unwrap_or_else(|| strip_ansi_and_controls(first_blocker.as_str()));
             Some(format!("waits on @{bslug}"))
         } else {
             s.busy_step
@@ -714,6 +714,40 @@ fn effective_scroll_for_cursor(
     scroll
 }
 
+fn paired_total_virtual_height(hier: &BoardHierarchy) -> u16 {
+    let mut y = 0u16;
+    for repo in &hier.repos {
+        y = y.saturating_add(1);
+        if !repo.folded {
+            y = y.saturating_add((repo.subrows.len() as u16).saturating_mul(SUBROW_STRIDE));
+        }
+    }
+    if hier.parked_count > 0 {
+        y = y.saturating_add(1);
+        if hier.effective_show_parked {
+            for repo in &hier.repos {
+                if !repo.folded {
+                    y = y.saturating_add(
+                        (repo.parked_cards.len() as u16).saturating_mul(SUBROW_STRIDE),
+                    );
+                }
+            }
+        }
+    }
+    y
+}
+
+fn ltree_total_virtual_height(hier: &BoardHierarchy) -> u16 {
+    let mut y = 0u16;
+    for repo in &hier.repos {
+        y = y.saturating_add(1);
+        if !repo.folded {
+            y = y.saturating_add(repo.ltree_nodes.len() as u16);
+        }
+    }
+    y
+}
+
 fn render_paired_columns_body(
     frame: &mut Frame,
     body_area: Rect,
@@ -728,9 +762,17 @@ fn render_paired_columns_body(
         th,
         ..
     } = *ctx;
-    let cursor_range = find_cursor_virtual_y_paired(hier, view.board_cursor_id.as_ref());
-    let scroll_y =
-        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height);
+    let total_h = paired_total_virtual_height(hier);
+    let max_scroll = total_h.saturating_sub(body_area.height);
+    let scroll_y = if view.board_scroll_follow_cursor {
+        let cursor_range = find_cursor_virtual_y_paired(hier, view.board_cursor_id.as_ref());
+        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height)
+            .min(max_scroll)
+    } else {
+        view.board_scroll_y.min(max_scroll)
+    };
+    hit_map.board_rendered_scroll_y = scroll_y;
+    hit_map.board_max_scroll_y = max_scroll;
 
     let mut pending_connectors: Vec<(&BoardRepoSection, i32)> = Vec::new();
     let mut v_y = 0i32;
@@ -741,6 +783,7 @@ fn render_paired_columns_body(
         let header_sy = body_top + v_y - i32::from(scroll_y);
         if header_sy >= body_top && header_sy < body_bot {
             let gy = header_sy as u16;
+            let repo_label = strip_ansi_and_controls(&repo.repo_key);
             let label = if repo.folded {
                 let hidden_n = repo
                     .subrows
@@ -748,9 +791,9 @@ fn render_paired_columns_body(
                     .flat_map(|r| r.cells.iter().flatten())
                     .count()
                     + repo.parked_cards.len();
-                format!("▸ {}/  ({hidden_n} folded)", repo.repo_key)
+                format!("▸ {repo_label}/  ({hidden_n} folded)")
             } else {
-                format!("▾ {}/", repo.repo_key)
+                format!("▾ {repo_label}/")
             };
             let hdr_rect = Rect {
                 x: body_area.x,
@@ -892,9 +935,17 @@ fn render_ltree_body(
         th,
         now_ms,
     } = *ctx;
-    let cursor_range = find_cursor_virtual_y_ltree(hier, view.board_cursor_id.as_ref());
-    let scroll_y =
-        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height);
+    let total_h = ltree_total_virtual_height(hier);
+    let max_scroll = total_h.saturating_sub(body_area.height);
+    let scroll_y = if view.board_scroll_follow_cursor {
+        let cursor_range = find_cursor_virtual_y_ltree(hier, view.board_cursor_id.as_ref());
+        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height)
+            .min(max_scroll)
+    } else {
+        view.board_scroll_y.min(max_scroll)
+    };
+    hit_map.board_rendered_scroll_y = scroll_y;
+    hit_map.board_max_scroll_y = max_scroll;
     let body_top = i32::from(body_area.top());
     let body_bot = i32::from(body_area.bottom());
     let mut v_y = 0i32;
@@ -902,10 +953,11 @@ fn render_ltree_body(
     for repo in &hier.repos {
         let h_sy = body_top + v_y - i32::from(scroll_y);
         if h_sy >= body_top && h_sy < body_bot {
+            let repo_label = strip_ansi_and_controls(&repo.repo_key);
             let label = if repo.folded {
-                format!("▸ {}/  ({} folded)", repo.repo_key, repo.ltree_nodes.len())
+                format!("▸ {repo_label}/  ({} folded)", repo.ltree_nodes.len())
             } else {
-                format!("▾ {}/", repo.repo_key)
+                format!("▾ {repo_label}/")
             };
             let hdr_rect = Rect {
                 x: body_area.x,
@@ -1052,7 +1104,7 @@ fn render_margin_peek_overlay(
         .sessions
         .get(cursor_id)
         .map(worktree_slug)
-        .unwrap_or_else(|| cursor_id.as_str().to_string());
+        .unwrap_or_else(|| strip_ansi_and_controls(cursor_id.as_str()));
     let inner = render_rounded_modal_frame(
         frame,
         modal_rect,

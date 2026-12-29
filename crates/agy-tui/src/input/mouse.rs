@@ -571,7 +571,9 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                 if app.view.board_margin_peek_open {
                     app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_sub(3);
                 } else {
-                    app.view.board_scroll_y = app.view.board_scroll_y.saturating_sub(3);
+                    let base = app.view.hit_map.board_rendered_scroll_y;
+                    app.view.board_scroll_follow_cursor = false;
+                    app.view.board_scroll_y = base.saturating_sub(3);
                 }
             } else {
                 crate::reduce::action::scroll_by(app, -3, col, row);
@@ -583,7 +585,10 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                 if app.view.board_margin_peek_open {
                     app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_add(3);
                 } else {
-                    app.view.board_scroll_y = app.view.board_scroll_y.saturating_add(3);
+                    let base = app.view.hit_map.board_rendered_scroll_y;
+                    let max_s = app.view.hit_map.board_max_scroll_y;
+                    app.view.board_scroll_follow_cursor = false;
+                    app.view.board_scroll_y = base.saturating_add(3).min(max_s);
                 }
             } else {
                 crate::reduce::action::scroll_by(app, 3, col, row);

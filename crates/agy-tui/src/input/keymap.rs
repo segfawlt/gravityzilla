@@ -467,10 +467,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.fullscreen_btw) {
-        app.view.fullscreen_btw = !app.view.fullscreen_btw;
-        if app.view.fullscreen_btw {
-            app.view.right_dock_mode = RightDockMode::Btw;
-        }
+        crate::input::board::toggle_fullscreen_btw(app);
         return Vec::new();
     }
     if alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')) {

@@ -54,11 +54,21 @@ impl ReplicaStore {
     }
 
     pub fn apply_bootstrap(&mut self, boot: BootstrapResponse) {
+        let epoch_changed = self.hub_epoch != boot.hub_epoch;
         self.hub_epoch = boot.hub_epoch;
         self.last_seq = boot.snapshot_seq;
         self.sessions.clear();
         for s in boot.sessions {
             self.sessions.insert(s.id.clone(), s);
+        }
+        if epoch_changed {
+            self.margin_cache.clear();
+        } else {
+            self.margin_cache.retain(|id, (cached_rev, _)| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|s| s.rev == *cached_rev)
+            });
         }
         self.hydrating_session = None;
         let mut clear_detail = false;
