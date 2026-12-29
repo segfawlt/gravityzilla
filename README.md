@@ -93,7 +93,7 @@ The Rust workspace builds four binaries (`agy-hub`, `agy-tui`, `agy-remote`, `ag
 | **Session Daemon** | `crates/agy-hub` (`agy-hub`) | Coordinator, routers, stores, live `/btw` runner, and listeners on `%t/agy/hub.sock`, `%t/agy/peers.sock`, and `127.0.0.1:8788` |
 | **Custom TUI** | `crates/agy-tui` (`agy-tui`) | Native Ratatui client with queries, input handlers, reducers, modal views, switcher, quota picker, and toasts |
 | **Peer CLI / MCP** | `crates/agy-ctl` (`agy-ctl`) | Scoped peer-session inspection and organizer triage CLI/stdio MCP client over `peers.sock` |
-| **Remote Helper** | `crates/agy-hub` (`agy-remote`) | Non-blocking Tailscale helper (`on`, `fg`, `off`, `status [--json]`) forwarding HTTPS `:9443` to `127.0.0.1:8788` |
+| **Remote Helper** | `crates/agy-hub` (`agy-remote`) | Non-blocking Tailscale helper (`on`, `off`, `status [--json]`) forwarding HTTPS `:9443` to `127.0.0.1:8788` |
 
 ### Systemd Socket Activation
 

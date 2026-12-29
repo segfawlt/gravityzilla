@@ -4,12 +4,11 @@ use serde_json::Value;
 
 pub const REMOTE_HTTPS_PORT: u16 = 9443;
 pub const LOCAL_HUB_URL: &str = "http://127.0.0.1:8788";
-const USAGE: &str = "usage: agy-remote [on|fg|off|status [--json]]";
+const USAGE: &str = "usage: agy-remote [on|off|status [--json]]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteCmd {
     On,
-    Fg,
     Off,
     Status { json: bool },
 }
@@ -18,7 +17,6 @@ pub fn parse_cli_args(args: &[String]) -> Result<RemoteCmd, String> {
     match args {
         [] => Ok(RemoteCmd::On),
         [cmd] if cmd == "on" => Ok(RemoteCmd::On),
-        [cmd] if cmd == "fg" => Ok(RemoteCmd::Fg),
         [cmd] if cmd == "off" => Ok(RemoteCmd::Off),
         [cmd] if cmd == "status" => Ok(RemoteCmd::Status { json: false }),
         [cmd, flag] if cmd == "status" && flag == "--json" => Ok(RemoteCmd::Status { json: true }),
@@ -103,28 +101,6 @@ fn run_tailscale_capture(args: &[String]) -> std::io::Result<std::process::Outpu
         .output()
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 fn run_on() -> i32 {
     let on_args = build_serve_on_args(REMOTE_HTTPS_PORT, LOCAL_HUB_URL);
     match run_tailscale(&on_args) {
@@ -140,8 +116,7 @@ fn run_on() -> i32 {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_cli_args(&args) {
         Ok(c) => c,
@@ -157,16 +132,6 @@ async fn main() {
             if code != 0 {
                 std::process::exit(code);
             }
-        }
-        RemoteCmd::Fg => {
-            let code = run_on();
-            if code != 0 {
-                std::process::exit(code);
-            }
-            eprintln!("agy-remote running in foreground; press Ctrl+C or send SIGTERM to stop");
-            wait_for_shutdown_signal().await;
-            let off_args = build_serve_off_args(REMOTE_HTTPS_PORT);
-            let _ = run_tailscale(&off_args);
         }
         RemoteCmd::Off => {
             let off_args = build_serve_off_args(REMOTE_HTTPS_PORT);
@@ -219,7 +184,10 @@ mod tests {
     fn parses_cli_subcommands_and_rejects_unknown_flags() {
         assert_eq!(parse_cli_args(&[]), Ok(RemoteCmd::On));
         assert_eq!(parse_cli_args(&["on".into()]), Ok(RemoteCmd::On));
-        assert_eq!(parse_cli_args(&["fg".into()]), Ok(RemoteCmd::Fg));
+        assert_eq!(
+            parse_cli_args(&["fg".into()]),
+            Err("usage: agy-remote [on|off|status [--json]]".into())
+        );
         assert_eq!(parse_cli_args(&["off".into()]), Ok(RemoteCmd::Off));
         assert_eq!(
             parse_cli_args(&["status".into()]),
@@ -231,11 +199,11 @@ mod tests {
         );
         assert_eq!(
             parse_cli_args(&["bogus".into()]),
-            Err("usage: agy-remote [on|fg|off|status [--json]]".into())
+            Err("usage: agy-remote [on|off|status [--json]]".into())
         );
         assert_eq!(
             parse_cli_args(&["status".into(), "--yaml".into()]),
-            Err("usage: agy-remote [on|fg|off|status [--json]]".into())
+            Err("usage: agy-remote [on|off|status [--json]]".into())
         );
     }
 
