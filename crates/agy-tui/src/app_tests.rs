@@ -6427,7 +6427,7 @@ fn alt_h_and_alt_l_move_focus_directionally_across_visible_panes() {
     let _ = app.handle_key(alt('h'), 1_000);
     assert_eq!(app.view.focus, FocusPane::LeftSessions);
     assert!(app.view.frozen_slots.is_frozen(1_000));
-    assert_eq!(app.view.left_cursor_idx, 1);
+    assert_eq!(app.view.left_cursor_idx, 0);
     let _ = app.handle_key(alt('h'), 1_010);
     assert_eq!(app.view.focus, FocusPane::LeftSessions);
     let _ = app.handle_key(alt('l'), 1_020);

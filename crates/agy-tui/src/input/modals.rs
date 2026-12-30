@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::app::{App, HubCommand};
 use crate::commands::{ClipTarget, GwCmdAction, ModeCmdAction, SlashCommand};
 use crate::state::modal::{AppModal, TriageEditorField};
-use crate::state::view::{DisplaySwitcherItem, FocusPane, PickerRow};
+use crate::state::view::{DisplaySwitcherItem, FocusPane, PickerRow, RightDockMode};
 use crate::widgets::picker_state::{PickerConfigTab, move_item_in_order, step_effort_opt};
 use crate::widgets::switcher_state::{SwitcherMode, parse_switcher_query};
 use crate::widgets::word_edit::TextEditor;
@@ -925,7 +925,12 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('l') => {
-            crate::reduce::action::move_focus_horizontal(app, 1, now_ms);
+            app.view.fullscreen_btw = false;
+            app.view.show_right_dock = true;
+            app.view.right_dock_mode = RightDockMode::Margin;
+            if app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80 {
+                app.set_focus(FocusPane::RightDock);
+            }
             Vec::new()
         }
         KeyCode::Char('H') => {

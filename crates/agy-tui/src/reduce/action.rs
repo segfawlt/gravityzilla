@@ -216,14 +216,10 @@ pub(crate) fn move_focus_horizontal(app: &mut App, dir: isize, now_ms: u64) {
     let Some(target) = next else {
         return;
     };
-    app.set_focus(target);
     if target == FocusPane::LeftSessions {
-        app.view.frozen_slots.freeze(now_ms);
-        let live_len =
-            crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).len();
-        if live_len > 0 && app.view.left_cursor_idx >= live_len {
-            app.view.left_cursor_idx = live_len - 1;
-        }
+        focus_left_sidebar(app, now_ms);
+    } else {
+        app.set_focus(target);
     }
 }
 
