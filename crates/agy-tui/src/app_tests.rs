@@ -6296,59 +6296,59 @@ fn btw_docked_composer_expands_caps_and_tracks_cursor() {
         (term, cursor)
     };
 
-    // Short 1-line text uses 1 row at y=19 (above bottom rule y=20 and 3-row HUD y=21..23).
+    // Short 1-line text uses 1 row flush at y=23 (bottom rule and 3-row HUD hidden in /btw mode).
     app.view.btw_editor.set_text("hi".to_string());
     let (term1, cur1) = draw(&mut app, 120, 24);
     let right1 = app.view.hit_map.slot_right.expect("right dock rendered");
-    let r1_line19 = slice_row_text(&term1, right1, 19);
-    assert!(slice_row_text(&term1, right1, 18).contains('─'));
-    assert!(r1_line19.contains("› hi"));
-    let lead1_x = right1.x + r1_line19.find("› ").expect("lead prefix") as u16;
-    assert_eq!(cur1.map(|p| (p.x, p.y)), Some((lead1_x + 2 + 2, 19)));
+    let r1_line23 = slice_row_text(&term1, right1, 23);
+    assert!(slice_row_text(&term1, right1, 22).contains('─'));
+    assert!(r1_line23.contains("› hi"));
+    let lead1_x = right1.x + r1_line23.find("› ").expect("lead prefix") as u16;
+    assert_eq!(cur1.map(|p| (p.x, p.y)), Some((lead1_x + 2 + 2, 23)));
 
     // Explicit 3-line text expands docked composer to 3 rows and moves cursor to bottom row.
     app.view.btw_editor.set_text("one\ntwo\nthree".to_string());
     let (term3, cur3) = draw(&mut app, 120, 24);
     let right3 = app.view.hit_map.slot_right.expect("right dock rendered");
-    let r3_line17 = slice_row_text(&term3, right3, 17);
-    assert!(slice_row_text(&term3, right3, 16).contains('─'));
-    assert!(r3_line17.contains("› one"));
-    assert!(slice_row_text(&term3, right3, 18).contains("two"));
-    assert!(slice_row_text(&term3, right3, 19).contains("three"));
-    let lead3_x = right3.x + r3_line17.find("› ").expect("lead prefix") as u16;
-    assert_eq!(cur3.map(|p| (p.x, p.y)), Some((lead3_x + 2 + 5, 19)));
+    let r3_line21 = slice_row_text(&term3, right3, 21);
+    assert!(slice_row_text(&term3, right3, 20).contains('─'));
+    assert!(r3_line21.contains("› one"));
+    assert!(slice_row_text(&term3, right3, 22).contains("two"));
+    assert!(slice_row_text(&term3, right3, 23).contains("three"));
+    let lead3_x = right3.x + r3_line21.find("› ").expect("lead prefix") as u16;
+    assert_eq!(cur3.map(|p| (p.x, p.y)), Some((lead3_x + 2 + 5, 23)));
 
     // Long single-line text wraps across multiple rows instead of staying clipped to 1 row.
     let long_line = "abcdefghij ".repeat(9);
     app.view.btw_editor.set_text(long_line);
     let (term_wrap, cur_wrap) = draw(&mut app, 120, 24);
     let right_wrap = app.view.hit_map.slot_right.expect("right dock rendered");
-    assert!(slice_row_text(&term_wrap, right_wrap, 16).contains('─'));
-    assert!(slice_row_text(&term_wrap, right_wrap, 17).contains("› abcdefghij"));
-    assert!(slice_row_text(&term_wrap, right_wrap, 19).contains("abcdefghij"));
-    assert_eq!(cur_wrap.map(|p| p.y), Some(19));
+    assert!(slice_row_text(&term_wrap, right_wrap, 20).contains('─'));
+    assert!(slice_row_text(&term_wrap, right_wrap, 21).contains("› abcdefghij"));
+    assert!(slice_row_text(&term_wrap, right_wrap, 23).contains("abcdefghij"));
+    assert_eq!(cur_wrap.map(|p| p.y), Some(23));
 
-    // >4 explicit lines cap at 4 rows (rows 16..=19) and scroll to the cursor row.
+    // >4 explicit lines cap at 4 rows (rows 20..=23) and scroll to the cursor row.
     app.view
         .btw_editor
         .set_text("L1\nL2\nL3\nL4\nL5\nL6".to_string());
     let (term_cap, cur_cap) = draw(&mut app, 120, 24);
     let right_cap = app.view.hit_map.slot_right.expect("right dock rendered");
-    assert!(slice_row_text(&term_cap, right_cap, 15).contains('─'));
-    assert!(slice_row_text(&term_cap, right_cap, 16).contains("L3"));
-    assert!(slice_row_text(&term_cap, right_cap, 19).contains("L6"));
-    assert_eq!(cur_cap.map(|p| p.y), Some(19));
+    assert!(slice_row_text(&term_cap, right_cap, 19).contains('─'));
+    assert!(slice_row_text(&term_cap, right_cap, 20).contains("L3"));
+    assert!(slice_row_text(&term_cap, right_cap, 23).contains("L6"));
+    assert_eq!(cur_cap.map(|p| p.y), Some(23));
 
     // Short terminal height (<14) caps composer at 2 rows.
     let (term_short, cur_short) = draw(&mut app, 120, 12);
     let right_short = app.view.hit_map.slot_right.expect("right dock rendered");
-    assert!(slice_row_text(&term_short, right_short, 5).contains('─'));
-    assert!(slice_row_text(&term_short, right_short, 6).contains("L5"));
-    assert!(slice_row_text(&term_short, right_short, 7).contains("L6"));
-    assert_eq!(cur_short.map(|p| p.y), Some(7));
+    assert!(slice_row_text(&term_short, right_short, 9).contains('─'));
+    assert!(slice_row_text(&term_short, right_short, 10).contains("L5"));
+    assert!(slice_row_text(&term_short, right_short, 11).contains("L6"));
+    assert_eq!(cur_short.map(|p| p.y), Some(11));
 
-    // Minimum body height (height=9 -> body_inner.height=3) clamps composer to 1 row so body stays visible.
-    let (term_min, cur_min) = draw(&mut app, 120, 9);
+    // Minimum body height (height=5 -> body_inner.height=3) clamps composer to 1 row so body stays visible.
+    let (term_min, cur_min) = draw(&mut app, 120, 5);
     let right_min = app.view.hit_map.slot_right.expect("right dock rendered");
     assert!(slice_row_text(&term_min, right_min, 2).contains("Side-chat ready"));
     assert!(slice_row_text(&term_min, right_min, 3).contains('─'));
@@ -6390,16 +6390,16 @@ fn btw_fullscreen_composer_expands_and_keeps_70_line_messages() {
     .unwrap();
     let cursor = ratatui::backend::Backend::get_cursor_position(term.backend_mut()).ok();
 
-    assert!(buffer_row_text(&term, 15).contains("line-70"));
-    assert!(buffer_row_text(&term, 16).contains('─'));
-    let row17 = buffer_row_text(&term, 17);
-    let row18 = buffer_row_text(&term, 18);
-    let row19 = buffer_row_text(&term, 19);
-    assert!(row17.contains("/btw › alpha"), "row17={row17:?}");
-    let lead_col = row17.find("/btw › ").expect("lead prefix") as u16;
-    assert!(row18.contains("       beta"), "row18={row18:?}");
-    assert!(row19.contains("       gamma"), "row19={row19:?}");
-    assert_eq!(cursor.map(|p| (p.x, p.y)), Some((lead_col + 7 + 5, 19)));
+    assert!(buffer_row_text(&term, 19).contains("line-70"));
+    assert!(buffer_row_text(&term, 20).contains('─'));
+    let row21 = buffer_row_text(&term, 21);
+    let row22 = buffer_row_text(&term, 22);
+    let row23 = buffer_row_text(&term, 23);
+    assert!(row21.contains("/btw › alpha"), "row21={row21:?}");
+    let lead_col = row21.find("/btw › ").expect("lead prefix") as u16;
+    assert!(row22.contains("       beta"), "row22={row22:?}");
+    assert!(row23.contains("       gamma"), "row23={row23:?}");
+    assert_eq!(cursor.map(|p| (p.x, p.y)), Some((lead_col + 7 + 5, 23)));
 }
 
 #[test]

@@ -42,12 +42,12 @@ pub fn render_fullscreen_btw(
     now_ms: u64,
     hit_map: &mut UiHitMap,
 ) -> usize {
-    if area.height < 6 || area.width < 4 {
+    if area.height < 5 || area.width < 4 {
         return 0;
     }
     let show_keys = shortcuts_visible(view, modal);
     let short_mode = area.height < 14;
-    let avail_for_editor = (area.height as usize).saturating_sub(8).max(1);
+    let avail_for_editor = (area.height as usize).saturating_sub(4).max(1);
     let max_editor_lines = if short_mode { 2usize } else { 4usize }
         .min(avail_for_editor)
         .max(1);
@@ -70,8 +70,6 @@ pub fn render_fullscreen_btw(
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(comp_h),
-            Constraint::Length(1),
-            Constraint::Length(3),
         ])
         .split(area);
 
@@ -98,16 +96,6 @@ pub fn render_fullscreen_btw(
         let cy = comp_inner.y + (ed_cur_row as u16).min(comp_inner.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
-    render_horizontal_rule(frame, chunks[5], th.rule_style(false));
-    render_pinned_quota_hud(
-        frame,
-        inner_h_margin(chunks[6]),
-        replica,
-        view,
-        th,
-        now_ms,
-        hit_map,
-    );
     btw_max_scroll
 }
 
@@ -129,7 +117,10 @@ pub fn render_right_dock(
     now_ms: u64,
     hit_map: &mut UiHitMap,
 ) -> RightDockFrameMetrics {
-    if area.height < 6 || area.width < 4 {
+    let is_btw = view.right_dock_mode == RightDockMode::Btw;
+    let is_history = view.right_dock_mode == RightDockMode::History;
+    let min_height = if is_btw { 3 } else { 6 };
+    if area.height < min_height || area.width < 4 {
         return RightDockFrameMetrics {
             margin_max_scroll: None,
             history_max_scroll: None,
@@ -137,20 +128,31 @@ pub fn render_right_dock(
             btw_max_scroll: None,
         };
     }
-    let is_btw = view.right_dock_mode == RightDockMode::Btw;
-    let is_history = view.right_dock_mode == RightDockMode::History;
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let (tab_area, top_rule_area, body_area, bottom_hud) = if is_btw {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(area);
+        (chunks[0], chunks[1], chunks[2], None)
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+            ])
+            .split(area);
+        (chunks[0], chunks[1], chunks[2], Some((chunks[3], chunks[4])))
+    };
 
-    let tab_inner = inner_h_margin(chunks[0]);
+    let tab_inner = inner_h_margin(tab_area);
     let tab_right = tab_inner.x.saturating_add(tab_inner.width);
     let detail = replica
         .active_detail
@@ -274,9 +276,9 @@ pub fn render_right_dock(
         Paragraph::new(Line::from(tab_spans)).style(th.canvas_style()),
         tab_inner,
     );
-    render_horizontal_rule(frame, chunks[1], th.rule_style(false));
+    render_horizontal_rule(frame, top_rule_area, th.rule_style(false));
 
-    let body_inner = inner_h_margin(chunks[2]);
+    let body_inner = inner_h_margin(body_area);
     let metrics = if is_btw && body_inner.height >= 3 {
         let avail_for_editor = (body_inner.height as usize).saturating_sub(2);
         let max_editor_lines = if area.height < 14 { 2usize } else { 4usize }
@@ -304,9 +306,9 @@ pub fn render_right_dock(
         render_horizontal_rule(
             frame,
             Rect {
-                x: chunks[2].x,
+                x: body_area.x,
                 y: btw_chunks[1].y,
-                width: chunks[2].width,
+                width: body_area.width,
                 height: 1,
             },
             th.rule_style(view.focus == FocusPane::RightDock),
@@ -357,16 +359,18 @@ pub fn render_right_dock(
         }
     };
 
-    render_horizontal_rule(frame, chunks[3], th.rule_style(false));
-    render_pinned_quota_hud(
-        frame,
-        inner_h_margin(chunks[4]),
-        replica,
-        view,
-        th,
-        now_ms,
-        hit_map,
-    );
+    if let Some((hud_rule_area, hud_area)) = bottom_hud {
+        render_horizontal_rule(frame, hud_rule_area, th.rule_style(false));
+        render_pinned_quota_hud(
+            frame,
+            inner_h_margin(hud_area),
+            replica,
+            view,
+            th,
+            now_ms,
+            hit_map,
+        );
+    }
     metrics
 }
 
@@ -2198,5 +2202,213 @@ mod tests {
             !row_draft.contains("working") && !row_draft.contains("#1"),
             "draft leaked s1 timer: {row_draft:?}"
         );
+    }
+
+    fn seed_replica_with_quota_and_working_session() -> (ReplicaStore, ClientViewState) {
+        use agy_protocol::session::{QuotaBucket, QuotaGroup, QuotaSnapshot};
+
+        let mut s = make_session("s1", SessionPhase::Working);
+        s.started_work_at_ms = Some(1_000);
+        let (mut replica, view) = seed_replica_with_margin(s, Some(MarginSummary::default()));
+        replica.quota = QuotaSnapshot {
+            fetched_at_ms: 10_000,
+            groups: vec![
+                QuotaGroup {
+                    key: "gemini".into(),
+                    name: "Gemini".into(),
+                    short_name: "GEM".into(),
+                    buckets: vec![QuotaBucket {
+                        id: "gem-wk".into(),
+                        window: "wk".into(),
+                        remaining_pct: 72,
+                        reset_at_ms: Some(90_000),
+                        disabled: false,
+                    }],
+                },
+                QuotaGroup {
+                    key: "claude".into(),
+                    name: "Claude".into(),
+                    short_name: "CLD".into(),
+                    buckets: vec![QuotaBucket {
+                        id: "cld-wk".into(),
+                        window: "wk".into(),
+                        remaining_pct: 55,
+                        reset_at_ms: Some(90_000),
+                        disabled: false,
+                    }],
+                },
+            ],
+        };
+        (replica, view)
+    }
+
+    fn buffer_rows(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        let mut out = Vec::with_capacity(buf.area.height as usize);
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            out.push(row.trim_end().to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn docked_btw_hides_bottom_usage_hud_and_restores_on_other_tabs() {
+        let th = test_theme();
+        let modal = AppModal::None;
+        let (replica, mut view) = seed_replica_with_quota_and_working_session();
+
+        let draw_dock = |width: u16, height: u16, v: &ClientViewState| -> (Vec<String>, UiHitMap) {
+            let mut hit_map = UiHitMap::default();
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| {
+                let _ = render_right_dock(
+                    frame,
+                    frame.area(),
+                    &replica,
+                    v,
+                    &modal,
+                    &th,
+                    15_000,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+            (buffer_rows(&term), hit_map)
+        };
+
+        view.right_dock_mode = RightDockMode::Btw;
+        let (btw_rows, btw_hits) = draw_dock(40, 20, &view);
+        println!("=== DOCKED BTW (40x20) ===");
+        for (i, r) in btw_rows.iter().enumerate() {
+            println!("{i:02}: |{r}|");
+        }
+        assert!(btw_hits.usage_hud_rect.is_none());
+        assert!(
+            btw_rows[19].contains("› Ask /btw"),
+            "expected composer on last row, got {:?}",
+            btw_rows[19]
+        );
+        assert!(
+            is_rule_line(&btw_rows[18]),
+            "expected rule above composer, got {:?}",
+            btw_rows[18]
+        );
+        let btw_text = btw_rows.join("\n");
+        assert!(!btw_text.contains("Gemini"));
+        assert!(!btw_text.contains("Claude"));
+        assert!(!btw_text.contains("working"));
+        assert_eq!(btw_hits.pane_rects[2].height, 16);
+
+        let (compact_3_rows, compact_3_hits) = draw_dock(40, 3, &view);
+        assert!(compact_3_hits.usage_hud_rect.is_none());
+        assert!(is_rule_line(&compact_3_rows[1]));
+
+        let (compact_4_rows, compact_4_hits) = draw_dock(40, 4, &view);
+        assert!(compact_4_hits.usage_hud_rect.is_none());
+        assert!(is_rule_line(&compact_4_rows[1]));
+
+        let (compact_5_rows, compact_5_hits) = draw_dock(40, 5, &view);
+        assert!(compact_5_hits.usage_hud_rect.is_none());
+        assert!(is_rule_line(&compact_5_rows[3]));
+        assert!(compact_5_rows[4].contains("› Ask /btw"));
+
+        view.right_dock_mode = RightDockMode::Margin;
+        let (margin_rows, margin_hits) = draw_dock(40, 20, &view);
+        assert!(margin_hits.usage_hud_rect.is_some());
+        let margin_hud = margin_rows[17..20].join("\n");
+        assert!(margin_hud.contains("Gemini"));
+        assert!(margin_hud.contains("Claude"));
+        assert!(margin_hud.contains("#1 working"));
+
+        view.right_dock_mode = RightDockMode::History;
+        let (hist_rows, hist_hits) = draw_dock(40, 20, &view);
+        assert!(hist_hits.usage_hud_rect.is_some());
+        let hist_hud = hist_rows[17..20].join("\n");
+        assert!(hist_hud.contains("Gemini"));
+        assert!(hist_hud.contains("Claude"));
+    }
+
+    #[test]
+    fn fullscreen_btw_hides_bottom_usage_hud_and_handles_multiline_and_compact_height() {
+        let th = test_theme();
+        let modal = AppModal::None;
+        let (replica, mut view) = seed_replica_with_quota_and_working_session();
+        view.fullscreen_btw = true;
+
+        let draw_full = |width: u16, height: u16, v: &ClientViewState| -> (Vec<String>, UiHitMap) {
+            let mut hit_map = UiHitMap::default();
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| {
+                let out = crate::ui::render(frame, &replica, v, &modal, &th, 15_000);
+                hit_map = out.hit_map;
+            })
+            .unwrap();
+            (buffer_rows(&term), hit_map)
+        };
+
+        let (rows, hits) = draw_full(80, 20, &view);
+        println!("=== FULLSCREEN BTW (80x20) ===");
+        for (i, r) in rows.iter().enumerate() {
+            println!("{i:02}: |{r}|");
+        }
+        assert!(hits.usage_hud_rect.is_none());
+        assert!(
+            rows[19].contains("/btw › Ask /btw"),
+            "expected fullscreen composer on last row, got {:?}",
+            rows[19]
+        );
+        assert!(
+            is_rule_line(&rows[18]),
+            "expected rule above composer, got {:?}",
+            rows[18]
+        );
+        let full_text = rows.join("\n");
+        assert!(!full_text.contains("Gemini"));
+        assert!(!full_text.contains("Claude"));
+        assert!(!full_text.contains("#1 working"));
+
+        view.btw_editor.set_text("line 1\nline 2");
+        let (ml_rows, ml_hits) = draw_full(80, 20, &view);
+        assert!(ml_hits.usage_hud_rect.is_none());
+        assert!(
+            is_rule_line(&ml_rows[17]),
+            "expected rule above 2-line composer, got {:?}",
+            ml_rows[17]
+        );
+        assert!(ml_rows[18].contains("line 1"), "got {:?}", ml_rows[18]);
+        assert!(ml_rows[19].contains("line 2"), "got {:?}", ml_rows[19]);
+
+        view.btw_editor.set_text("");
+        let mut compact_hits = UiHitMap::default();
+        let mut compact_term = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        compact_term
+            .draw(|frame| {
+                let _ = render_fullscreen_btw(
+                    frame,
+                    frame.area(),
+                    &replica,
+                    &view,
+                    &modal,
+                    &th,
+                    15_000,
+                    &mut compact_hits,
+                );
+            })
+            .unwrap();
+        let compact_rows = buffer_rows(&compact_term);
+        assert!(compact_hits.usage_hud_rect.is_none());
+        assert!(
+            compact_rows[0].contains("/BTW FULLSCREEN"),
+            "got {:?}",
+            compact_rows[0]
+        );
+        assert!(compact_rows[4].contains("/btw ›"), "got {:?}", compact_rows[4]);
     }
 }
