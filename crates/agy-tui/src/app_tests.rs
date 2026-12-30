@@ -6246,3 +6246,425 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     assert_eq!(app.view.viewed_session_id(), Some(&s3.id));
     assert_eq!(app.view.left_cursor_idx, 1); // s2 was archived; live order is [s1, s3]
 }
+fn buffer_row_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>, y: u16) -> String {
+    let buf = term.backend().buffer();
+    (0..buf.area.width)
+        .map(|x| buf[(x, y)].symbol())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn slice_row_text(
+    term: &ratatui::Terminal<ratatui::backend::TestBackend>,
+    rect: ratatui::layout::Rect,
+    y: u16,
+) -> String {
+    let buf = term.backend().buffer();
+    (rect.x..rect.x + rect.width)
+        .map(|x| buf[(x, y)].symbol())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[test]
+fn btw_docked_composer_expands_caps_and_tracks_cursor() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+
+    let draw = |app: &mut App, w: u16, h: u16| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &theme,
+                100,
+            ));
+        })
+        .unwrap();
+        let cursor = ratatui::backend::Backend::get_cursor_position(term.backend_mut()).ok();
+        let frame_out = out.unwrap();
+        app.apply_frame_output(frame_out);
+        (term, cursor)
+    };
+
+    // Short 1-line text uses 1 row at y=19 (above bottom rule y=20 and 3-row HUD y=21..23).
+    app.view.btw_editor.set_text("hi".to_string());
+    let (term1, cur1) = draw(&mut app, 120, 24);
+    let right1 = app.view.hit_map.slot_right.expect("right dock rendered");
+    let r1_line19 = slice_row_text(&term1, right1, 19);
+    assert!(slice_row_text(&term1, right1, 18).contains('─'));
+    assert!(r1_line19.contains("› hi"));
+    let lead1_x = right1.x + r1_line19.find("› ").expect("lead prefix") as u16;
+    assert_eq!(cur1.map(|p| (p.x, p.y)), Some((lead1_x + 2 + 2, 19)));
+
+    // Explicit 3-line text expands docked composer to 3 rows and moves cursor to bottom row.
+    app.view.btw_editor.set_text("one\ntwo\nthree".to_string());
+    let (term3, cur3) = draw(&mut app, 120, 24);
+    let right3 = app.view.hit_map.slot_right.expect("right dock rendered");
+    let r3_line17 = slice_row_text(&term3, right3, 17);
+    assert!(slice_row_text(&term3, right3, 16).contains('─'));
+    assert!(r3_line17.contains("› one"));
+    assert!(slice_row_text(&term3, right3, 18).contains("two"));
+    assert!(slice_row_text(&term3, right3, 19).contains("three"));
+    let lead3_x = right3.x + r3_line17.find("› ").expect("lead prefix") as u16;
+    assert_eq!(cur3.map(|p| (p.x, p.y)), Some((lead3_x + 2 + 5, 19)));
+
+    // Long single-line text wraps across multiple rows instead of staying clipped to 1 row.
+    let long_line = "abcdefghij ".repeat(9);
+    app.view.btw_editor.set_text(long_line);
+    let (term_wrap, cur_wrap) = draw(&mut app, 120, 24);
+    let right_wrap = app.view.hit_map.slot_right.expect("right dock rendered");
+    assert!(slice_row_text(&term_wrap, right_wrap, 16).contains('─'));
+    assert!(slice_row_text(&term_wrap, right_wrap, 17).contains("› abcdefghij"));
+    assert!(slice_row_text(&term_wrap, right_wrap, 19).contains("abcdefghij"));
+    assert_eq!(cur_wrap.map(|p| p.y), Some(19));
+
+    // >4 explicit lines cap at 4 rows (rows 16..=19) and scroll to the cursor row.
+    app.view
+        .btw_editor
+        .set_text("L1\nL2\nL3\nL4\nL5\nL6".to_string());
+    let (term_cap, cur_cap) = draw(&mut app, 120, 24);
+    let right_cap = app.view.hit_map.slot_right.expect("right dock rendered");
+    assert!(slice_row_text(&term_cap, right_cap, 15).contains('─'));
+    assert!(slice_row_text(&term_cap, right_cap, 16).contains("L3"));
+    assert!(slice_row_text(&term_cap, right_cap, 19).contains("L6"));
+    assert_eq!(cur_cap.map(|p| p.y), Some(19));
+
+    // Short terminal height (<14) caps composer at 2 rows.
+    let (term_short, cur_short) = draw(&mut app, 120, 12);
+    let right_short = app.view.hit_map.slot_right.expect("right dock rendered");
+    assert!(slice_row_text(&term_short, right_short, 5).contains('─'));
+    assert!(slice_row_text(&term_short, right_short, 6).contains("L5"));
+    assert!(slice_row_text(&term_short, right_short, 7).contains("L6"));
+    assert_eq!(cur_short.map(|p| p.y), Some(7));
+
+    // Minimum body height (height=9 -> body_inner.height=3) clamps composer to 1 row so body stays visible.
+    let (term_min, cur_min) = draw(&mut app, 120, 9);
+    let right_min = app.view.hit_map.slot_right.expect("right dock rendered");
+    assert!(slice_row_text(&term_min, right_min, 2).contains("Side-chat ready"));
+    assert!(slice_row_text(&term_min, right_min, 3).contains('─'));
+    assert!(slice_row_text(&term_min, right_min, 4).contains("L6"));
+    assert_eq!(cur_min.map(|p| p.y), Some(4));
+}
+
+#[test]
+fn btw_fullscreen_composer_expands_and_keeps_70_line_messages() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let seventy_lines = (1..=70)
+        .map(|i| format!("line-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.btw_tabs[0].messages.push(ChatMessage {
+            id: "bm-1".into(),
+            role: MessageRole::Assistant,
+            text: seventy_lines,
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        });
+    }
+    app.view.fullscreen_btw = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+    app.view.btw_editor.set_text("alpha\nbeta\ngamma".to_string());
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 100);
+        app.apply_frame_output(out);
+    })
+    .unwrap();
+    let cursor = ratatui::backend::Backend::get_cursor_position(term.backend_mut()).ok();
+
+    assert!(buffer_row_text(&term, 15).contains("line-70"));
+    assert!(buffer_row_text(&term, 16).contains('─'));
+    let row17 = buffer_row_text(&term, 17);
+    let row18 = buffer_row_text(&term, 18);
+    let row19 = buffer_row_text(&term, 19);
+    assert!(row17.contains("/btw › alpha"), "row17={row17:?}");
+    let lead_col = row17.find("/btw › ").expect("lead prefix") as u16;
+    assert!(row18.contains("       beta"), "row18={row18:?}");
+    assert!(row19.contains("       gamma"), "row19={row19:?}");
+    assert_eq!(cursor.map(|p| (p.x, p.y)), Some((lead_col + 7 + 5, 19)));
+}
+
+#[test]
+fn alt_h_and_alt_l_move_focus_directionally_across_visible_panes() {
+    let s1 = sample_session("s1", 1, "One");
+    let s2 = sample_session("s2", 2, "Two");
+    let mut app = seed_app(vec![s1, s2]);
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let render_at = |app: &mut App, w: u16, h: u16| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+    };
+    let alt = |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+
+    // All 3 panes visible at 120x24: clamp on edges, traverse Center <-> Left / Right.
+    app.view.left_cursor_idx = 99;
+    render_at(&mut app, 120, 24);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('h'), 1_000);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    assert!(app.view.frozen_slots.is_frozen(1_000));
+    assert_eq!(app.view.left_cursor_idx, 1);
+    let _ = app.handle_key(alt('h'), 1_010);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    let _ = app.handle_key(alt('l'), 1_020);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('l'), 1_030);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(alt('l'), 1_040);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(alt('h'), 1_050);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('h'), 1_060);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+
+    // Hidden left sidebar is skipped (never reopened by Alt+H).
+    app.view.show_left_sidebar = false;
+    app.set_focus(FocusPane::RightDock);
+    let _ = app.handle_key(alt('h'), 1_070);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('h'), 1_080);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(!app.view.show_left_sidebar);
+
+    // Toggle left sidebar on via Alt+, and immediately press Alt+H without intermediate render.
+    render_at(&mut app, 120, 24);
+    let _ = app.handle_key(alt(','), 1_090);
+    assert!(app.view.show_left_sidebar);
+    let _ = app.handle_key(alt('h'), 1_095);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+
+    // Hidden right dock is skipped (never reopened by Alt+L).
+    app.view.show_right_dock = false;
+    let _ = app.handle_key(alt('l'), 1_100);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('l'), 1_110);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(!app.view.show_right_dock);
+
+    // Toggle right dock on via Alt+. and immediately press Alt+L without intermediate render.
+    render_at(&mut app, 120, 24);
+    let _ = app.handle_key(alt('.'), 1_112);
+    assert!(app.view.show_right_dock);
+    let _ = app.handle_key(alt('l'), 1_114);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    // Pinned leader rail suppresses left sidebar when right dock is visible.
+    app.view.show_left_sidebar = true;
+    app.view.show_right_dock = true;
+    app.view.leader_pinned = true;
+    app.set_focus(FocusPane::CenterComposer);
+    render_at(&mut app, 120, 24);
+    let _ = app.handle_key(alt('h'), 1_116);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    app.view.leader_pinned = false;
+
+    // Narrow breakpoints: 90x24 hides left only; 70x24 hides both.
+    app.view.show_left_sidebar = true;
+    app.view.show_right_dock = true;
+    app.set_focus(FocusPane::CenterComposer);
+    render_at(&mut app, 90, 24);
+    let _ = app.handle_key(alt('h'), 1_120);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('l'), 1_130);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(alt('h'), 1_140);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    render_at(&mut app, 70, 24);
+    let _ = app.handle_key(alt('h'), 1_150);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('l'), 1_160);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // Fullscreen BTW and board ignore Alt+H / Alt+L.
+    render_at(&mut app, 120, 24);
+    app.view.fullscreen_btw = true;
+    app.set_focus(FocusPane::RightDock);
+    let _ = app.handle_key(alt('h'), 1_170);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    app.view.fullscreen_btw = false;
+
+    app.view.fullscreen_board = true;
+    app.set_focus(FocusPane::CenterComposer);
+    let _ = app.handle_key(alt('l'), 1_180);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    app.view.fullscreen_board = false;
+
+    // Leader h / l use the same directional movement.
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_190);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 1_200);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+}
+
+#[test]
+fn alt_b_and_slash_btw_auto_focus_and_toggle_semantics() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let alt = |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let render_at = |app: &mut App, w: u16, h: u16| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_000);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+    };
+
+    render_at(&mut app, 120, 24);
+    app.view.btw_editor.enter_normal_mode();
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // Alt+B from Margin opens /btw, focuses RightDock, and accepts Insert typing immediately.
+    let _ = app.handle_key(alt('b'), 1_010);
+    assert!(app.view.show_right_dock);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_012);
+    assert_eq!(app.view.btw_editor.text, "x");
+    app.view.btw_editor.clear();
+
+    // Move focus away via Alt+H; Alt+B focuses /btw again without closing it.
+    let _ = app.handle_key(alt('h'), 1_020);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    let _ = app.handle_key(alt('b'), 1_030);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    // Resize 120 -> 70 while /btw is focused: Alt+B opens fullscreen_btw (not closing to Margin).
+    render_at(&mut app, 70, 24);
+    let _ = app.handle_key(alt('b'), 1_035);
+    assert!(app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    // Exiting fullscreen_btw on <80 cols via Esc, Ctrl+C, and Alt+F re-homes focus to CenterComposer.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_036);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    let _ = app.handle_key(alt('b'), 1_037);
+    assert!(app.view.fullscreen_btw);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_038);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    let _ = app.handle_key(alt('b'), 1_039);
+    assert!(app.view.fullscreen_btw);
+    let _ = app.handle_key(alt('f'), 1_039);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // Back at 120 cols: Alt+B while /btw is focused toggles back to Margin + CenterComposer.
+    render_at(&mut app, 120, 24);
+    let _ = app.handle_key(alt('b'), 1_039);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(alt('b'), 1_040);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // Alt+B from RightDock in Margin mode switches to Btw and keeps focus in RightDock.
+    app.set_focus(FocusPane::RightDock);
+    let _ = app.handle_key(alt('b'), 1_042);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    // Right dock hidden while mode is already Btw: Alt+B shows dock and focuses it.
+    app.view.show_right_dock = false;
+    let _ = app.handle_key(alt('b'), 1_050);
+    assert!(app.view.show_right_dock);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    // Narrow terminal (<80 cols): Alt+B opens fullscreen_btw; second Alt+B exits to Margin + Center.
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Margin;
+    app.set_focus(FocusPane::CenterComposer);
+    render_at(&mut app, 70, 24);
+    let _ = app.handle_key(alt('b'), 1_060);
+    assert!(app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(alt('b'), 1_070);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // Fullscreen board ignores Alt+B.
+    app.view.fullscreen_board = true;
+    let _ = app.handle_key(alt('b'), 1_075);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    app.view.fullscreen_board = false;
+
+    // /btw slash command focuses RightDock in Insert mode (with and without question).
+    render_at(&mut app, 120, 24);
+    app.view.btw_editor.enter_normal_mode();
+    let _ = crate::input::slash::dispatch_slash_command(
+        &mut app,
+        SlashCommand::Btw { question: None },
+        1_080,
+    );
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 1_082);
+    assert_eq!(app.view.btw_editor.text, "y");
+    app.view.btw_editor.clear();
+
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.btw_editor.enter_normal_mode();
+    let cmds = crate::input::slash::dispatch_slash_command(
+        &mut app,
+        SlashCommand::Btw {
+            question: Some("check".into()),
+        },
+        1_090,
+    );
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), 1_092);
+    assert_eq!(app.view.btw_editor.text, "z");
+    app.view.btw_editor.clear();
+
+    // Leader b toggles /btw off and back on with focus.
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), 1_100);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), 1_110);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+}

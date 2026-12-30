@@ -173,6 +173,100 @@ pub(crate) fn set_focus(app: &mut App, next: FocusPane) {
     }
 }
 
+fn pane_is_visible(app: &App, pane: FocusPane) -> bool {
+    match pane {
+        FocusPane::CenterComposer => true,
+        FocusPane::LeftSessions => {
+            app.view.show_left_sidebar
+                && !(app.view.leader_pinned && app.view.show_right_dock)
+                && (app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 106)
+        }
+        FocusPane::RightDock => {
+            app.view.show_right_dock
+                && (app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80)
+        }
+    }
+}
+
+pub(crate) fn move_focus_horizontal(app: &mut App, dir: isize, now_ms: u64) {
+    if app.view.fullscreen_btw || app.view.fullscreen_board {
+        return;
+    }
+    const ORDER: [FocusPane; 3] = [
+        FocusPane::LeftSessions,
+        FocusPane::CenterComposer,
+        FocusPane::RightDock,
+    ];
+    let cur_pos = ORDER
+        .iter()
+        .position(|&p| p == app.view.focus)
+        .unwrap_or(1);
+    let next = if dir < 0 {
+        ORDER[..cur_pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| pane_is_visible(app, p))
+    } else {
+        ORDER[cur_pos + 1..]
+            .iter()
+            .copied()
+            .find(|&p| pane_is_visible(app, p))
+    };
+    let Some(target) = next else {
+        return;
+    };
+    app.set_focus(target);
+    if target == FocusPane::LeftSessions {
+        app.view.frozen_slots.freeze(now_ms);
+        let live_len =
+            crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).len();
+        if live_len > 0 && app.view.left_cursor_idx >= live_len {
+            app.view.left_cursor_idx = live_len - 1;
+        }
+    }
+}
+
+pub(crate) fn focus_btw_dock(app: &mut App) {
+    if app.view.fullscreen_board || app.view.board_only {
+        return;
+    }
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    if app.view.hit_map.frame_width > 0 && app.view.hit_map.frame_width < 80 {
+        app.view.fullscreen_btw = true;
+    }
+    app.set_focus(FocusPane::RightDock);
+    app.view.btw_editor.enter_insert_mode();
+}
+
+pub(crate) fn exit_fullscreen_btw(app: &mut App) {
+    app.view.fullscreen_btw = false;
+    if app.view.focus == FocusPane::RightDock && !pane_is_visible(app, FocusPane::RightDock) {
+        app.set_focus(FocusPane::CenterComposer);
+    }
+}
+
+pub(crate) fn toggle_btw_dock(app: &mut App) {
+    if app.view.fullscreen_board || app.view.board_only {
+        return;
+    }
+    if app.view.fullscreen_btw {
+        app.view.fullscreen_btw = false;
+        app.view.right_dock_mode = RightDockMode::Margin;
+        app.set_focus(FocusPane::CenterComposer);
+        return;
+    }
+    let btw_visible =
+        pane_is_visible(app, FocusPane::RightDock) && app.view.right_dock_mode == RightDockMode::Btw;
+    if !btw_visible || app.view.focus != FocusPane::RightDock {
+        focus_btw_dock(app);
+        return;
+    }
+    app.view.right_dock_mode = RightDockMode::Margin;
+    app.set_focus(FocusPane::CenterComposer);
+}
+
 pub(crate) fn toggle_detail(app: &mut App, key: &str, default_open: bool) {
     let next = !app.is_detail_open(key, default_open);
     app.view.details_overrides.insert(key.to_string(), next);

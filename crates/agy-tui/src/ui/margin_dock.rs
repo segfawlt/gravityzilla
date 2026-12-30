@@ -41,6 +41,22 @@ pub fn render_fullscreen_btw(
         return 0;
     }
     let show_keys = shortcuts_visible(view, modal);
+    let short_mode = area.height < 14;
+    let avail_for_editor = (area.height as usize).saturating_sub(8).max(1);
+    let max_editor_lines = if short_mode { 2usize } else { 4usize }
+        .min(avail_for_editor)
+        .max(1);
+    let comp_inner_w = inner_h_margin(area).width as usize;
+    let (ed_lines, ed_cur_row, ed_cur_col) = render_editor_lines_with_visual(
+        &view.btw_editor,
+        comp_inner_w.saturating_sub(8).max(4),
+        max_editor_lines,
+        "/btw › ",
+        "       ",
+        "Ask /btw …",
+        th,
+    );
+    let comp_h = (ed_lines.len() as u16).clamp(1, max_editor_lines as u16);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -48,7 +64,7 @@ pub fn render_fullscreen_btw(
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(comp_h),
             Constraint::Length(1),
             Constraint::Length(3),
         ])
@@ -68,21 +84,14 @@ pub fn render_fullscreen_btw(
     render_toasts(frame, chunks[2], replica, view, modal, th, now_ms, hit_map);
     render_horizontal_rule(frame, chunks[3], th.rule_style(false));
     let comp_inner = inner_h_margin(chunks[4]);
-    let (ed_lines, _, ed_cur_col) = view
-        .btw_editor
-        .wrapped_lines((comp_inner.width as usize).saturating_sub(7).max(4), 1);
-    let shown = ed_lines.first().cloned().unwrap_or_default();
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("/btw › ", th.repo_header_style()),
-            Span::raw(shown),
-        ]))
-        .style(th.canvas_style()),
+        Paragraph::new(ed_lines).style(th.canvas_style()),
         comp_inner,
     );
-    if !modal.is_open() && comp_inner.width > 8 {
+    if !modal.is_open() && comp_inner.width > 7 && comp_inner.height > 0 {
         let cx = comp_inner.x + 7 + (ed_cur_col as u16).min(comp_inner.width.saturating_sub(8));
-        frame.set_cursor_position((cx, comp_inner.y));
+        let cy = comp_inner.y + (ed_cur_row as u16).min(comp_inner.height.saturating_sub(1));
+        frame.set_cursor_position((cx, cy));
     }
     render_horizontal_rule(frame, chunks[5], th.rule_style(false));
     render_pinned_quota_hud(
@@ -264,12 +273,26 @@ pub fn render_right_dock(
 
     let body_inner = inner_h_margin(chunks[2]);
     let metrics = if is_btw && body_inner.height >= 3 {
+        let avail_for_editor = (body_inner.height as usize).saturating_sub(2);
+        let max_editor_lines = if area.height < 14 { 2usize } else { 4usize }
+            .min(avail_for_editor)
+            .max(1);
+        let (btw_comp_lines, ed_cur_row, ed_cur_col) = render_editor_lines_with_visual(
+            &view.btw_editor,
+            (body_inner.width as usize).saturating_sub(3).max(4),
+            max_editor_lines,
+            "› ",
+            "  ",
+            "Ask /btw …",
+            th,
+        );
+        let btw_comp_h = (btw_comp_lines.len() as u16).clamp(1, max_editor_lines as u16);
         let btw_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
                 Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(btw_comp_h),
             ])
             .split(body_inner);
         let max_btw = render_btw_body(frame, btw_chunks[0], replica, view, th, hit_map);
@@ -283,23 +306,17 @@ pub fn render_right_dock(
             },
             th.rule_style(view.focus == FocusPane::RightDock),
         );
-        let (btw_comp_lines, _, ed_cur_col) = render_editor_lines_with_visual(
-            &view.btw_editor,
-            (btw_chunks[2].width as usize).saturating_sub(2).max(4),
-            1,
-            "› ",
-            "  ",
-            "Ask /btw …",
-            th,
-        );
         frame.render_widget(
             Paragraph::new(btw_comp_lines).style(th.canvas_style()),
             btw_chunks[2],
         );
-        if !modal.is_open() && view.focus == FocusPane::RightDock && btw_chunks[2].width > 3 {
-            let cx =
-                btw_chunks[2].x + 2 + (ed_cur_col as u16).min(btw_chunks[2].width.saturating_sub(3));
-            frame.set_cursor_position((cx, btw_chunks[2].y));
+        if !modal.is_open() && view.focus == FocusPane::RightDock && btw_chunks[2].width > 2 {
+            let cx = btw_chunks[2].x
+                + 2
+                + (ed_cur_col as u16).min(btw_chunks[2].width.saturating_sub(3));
+            let cy = btw_chunks[2].y
+                + (ed_cur_row as u16).min(btw_chunks[2].height.saturating_sub(1));
+            frame.set_cursor_position((cx, cy));
         }
         RightDockFrameMetrics {
             margin_max_scroll: None,
@@ -1215,7 +1232,7 @@ fn render_btw_body(
                     ),
                 };
                 let clean = strip_ansi_and_controls(&m.text);
-                for wl in wrap_display_width(&format!("{tag}{clean}"), w, 64) {
+                for wl in wrap_display_width(&format!("{tag}{clean}"), w, usize::MAX) {
                     lines.push(Line::from(Span::styled(wl, style)));
                 }
             }

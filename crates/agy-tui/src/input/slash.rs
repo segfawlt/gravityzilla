@@ -349,12 +349,10 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                         Some("Send a message first to use /btw.".to_string());
                     return Vec::new();
                 }
-                app.view.show_right_dock = true;
-                app.view.right_dock_mode = RightDockMode::Btw;
+                crate::reduce::action::focus_btw_dock(app);
                 return Vec::new();
             }
-            app.view.show_right_dock = true;
-            app.view.right_dock_mode = RightDockMode::Btw;
+            crate::reduce::action::focus_btw_dock(app);
             if let Some(q) = question
                 && let Some(sid) = app.view.viewed_session_id().cloned()
             {

@@ -222,7 +222,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             return Vec::new();
         }
         if app.view.fullscreen_btw {
-            app.view.fullscreen_btw = false;
+            crate::reduce::action::exit_fullscreen_btw(app);
             return Vec::new();
         }
         if app.view.focus != FocusPane::CenterComposer {
@@ -443,28 +443,15 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.focus_sessions_sidebar) {
-        if app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
-            app.set_focus(FocusPane::CenterComposer);
-        } else {
-            crate::reduce::action::focus_left_sidebar(app, now_ms);
-        }
+        crate::reduce::action::move_focus_horizontal(app, -1, now_ms);
         return Vec::new();
     }
     if key_matches(&key, &km.focus_margin_sidebar) {
-        if app.view.show_right_dock && app.view.focus == FocusPane::RightDock {
-            app.set_focus(FocusPane::CenterComposer);
-        } else {
-            app.view.show_right_dock = true;
-            app.set_focus(FocusPane::RightDock);
-        }
+        crate::reduce::action::move_focus_horizontal(app, 1, now_ms);
         return Vec::new();
     }
     if key_matches(&key, &km.toggle_btw) {
-        app.view.show_right_dock = true;
-        app.view.right_dock_mode = match app.view.right_dock_mode {
-            RightDockMode::Margin | RightDockMode::History => RightDockMode::Btw,
-            RightDockMode::Btw => RightDockMode::Margin,
-        };
+        crate::reduce::action::toggle_btw_dock(app);
         return Vec::new();
     }
     if key_matches(&key, &km.fullscreen_btw) {

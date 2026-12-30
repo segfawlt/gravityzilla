@@ -43,11 +43,13 @@ fn resume_board_scroll_follow(app: &mut App) {
 
 pub(crate) fn toggle_fullscreen_btw(app: &mut App) {
     if app.view.board_only {
-        app.view.fullscreen_btw = false;
+        crate::reduce::action::exit_fullscreen_btw(app);
         return;
     }
-    app.view.fullscreen_btw = !app.view.fullscreen_btw;
     if app.view.fullscreen_btw {
+        crate::reduce::action::exit_fullscreen_btw(app);
+    } else {
+        app.view.fullscreen_btw = true;
         app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
         close_fullscreen_board(app);
     }
