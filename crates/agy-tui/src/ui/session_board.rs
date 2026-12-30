@@ -459,16 +459,9 @@ fn render_board_card(
         return;
     }
     let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
-    let is_open_chat = view.viewed_session_id() == Some(&s.id);
     let is_visual = visual_ids.contains(&s.id);
 
-    let (base_style, bar_fg) = if is_open_chat {
-        let mut st = th.board_open_card_style();
-        if is_cursor {
-            st = st.add_modifier(Modifier::BOLD);
-        }
-        (st, th.tone_color(SemanticTone::HealthyGreen))
-    } else if is_cursor {
+    let (base_style, bar_fg) = if is_cursor {
         (th.selected_style(), th.tone_color(SemanticTone::AccentPrimary))
     } else if is_visual {
         let mut st = th.active_card_style();
@@ -487,13 +480,7 @@ fn render_board_card(
         (st, col_accent_color(col, th))
     };
 
-    let bar_style = if is_cursor && is_open_chat {
-        base_style
-            .fg(bar_fg)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        base_style.fg(bar_fg).add_modifier(Modifier::BOLD)
-    };
+    let bar_style = base_style.fg(bar_fg).add_modifier(Modifier::BOLD);
     let bar = Span::styled("▌", bar_style);
     let w = rect.width as usize;
     let inner_w = if w >= 6 { w - 3 } else { w.saturating_sub(2) };
@@ -557,7 +544,7 @@ fn render_board_card(
     }
     if !l3_main.is_empty() && rem > 0 {
         let m_cut = truncate_chars(&l3_main, rem);
-        let ms = if is_cursor || is_open_chat {
+        let ms = if is_cursor {
             base_style
         } else {
             base_style.fg(th.tone_color(SemanticTone::NeutralMuted))
@@ -1038,18 +1025,15 @@ fn render_ltree_body(
                     height: 1,
                 };
                 let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
-                let is_open_chat = view.viewed_session_id() == Some(&s.id);
                 let is_visual = visual_ids.contains(&s.id);
-                let (base_style, bar_fg) = if is_open_chat {
-                    let mut st = th.board_open_card_style();
-                    if is_cursor {
-                        st = st.add_modifier(Modifier::BOLD);
-                    }
-                    (st, th.tone_color(SemanticTone::HealthyGreen))
-                } else if is_cursor {
+                let (base_style, bar_fg) = if is_cursor {
                     (th.selected_style(), th.tone_color(SemanticTone::AccentPrimary))
                 } else if is_visual {
-                    (th.active_card_style(), th.tone_color(SemanticTone::AccentSecondary))
+                    let mut st = th.active_card_style();
+                    if th.palette.no_bg {
+                        st = st.add_modifier(Modifier::REVERSED);
+                    }
+                    (st, th.tone_color(SemanticTone::AccentSecondary))
                 } else {
                     (th.canvas_style(), col_accent_color(node.col, th))
                 };
@@ -1526,7 +1510,7 @@ mod tests {
         assert!(text.contains("PARKED (1)"), "missing parked drawer");
         assert!(text.contains('▸'), "missing horizontal arrow tip");
 
-        // Open card has green bar + open-session surface tint; cursor card has blue bar.
+        // Only cursor card (s1) is highlighted; previously opened card (s4) keeps normal card styling.
         let open_rect = hit_map
             .board_cards
             .iter()
@@ -1535,8 +1519,8 @@ mod tests {
             .0;
         let open_cell = &term.backend().buffer()[(open_rect.x, open_rect.y)];
         assert_eq!(open_cell.symbol(), "▌");
-        assert_eq!(open_cell.fg, theme.tone_color(SemanticTone::HealthyGreen));
-        assert_eq!(open_cell.bg, theme.open_session_bg().unwrap());
+        assert_eq!(open_cell.fg, col_accent_color(BoardColumn::Running, &theme));
+        assert_eq!(open_cell.bg, to_ratatui_color(theme.palette.modal_bg));
 
         let cur_rect = hit_map
             .board_cards
@@ -1547,6 +1531,7 @@ mod tests {
         let cur_cell = &term.backend().buffer()[(cur_rect.x, cur_rect.y)];
         assert_eq!(cur_cell.symbol(), "▌");
         assert_eq!(cur_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
+        assert_eq!(cur_cell.bg, theme.selected_style().bg.unwrap());
         assert_ne!(cur_cell.bg, open_cell.bg);
 
         // Header row (y = 1) must not contain arrow tips.
@@ -1554,6 +1539,116 @@ mod tests {
             .map(|x| term.backend().buffer()[(x, 1)].symbol())
             .collect();
         assert!(!hdr_row.contains('▸'), "arrow leaked into header row");
+    }
+
+    #[test]
+    fn board_highlights_only_cursor_when_matching_open_ltree_and_no_bg() {
+        let mut replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/work".into(), None);
+        view.fullscreen_board = true;
+
+        let s1 = make_session("s1", "alpha", "first-wt", 1, SessionPhase::Working);
+        let s2 = make_session("s2", "alpha", "second-wt", 2, SessionPhase::Idle);
+        replica.sessions.insert(s1.id.clone(), s1.clone());
+        replica.sessions.insert(s2.id.clone(), s2.clone());
+        view.viewed_session_id = Some(s1.id.clone());
+        view.board_cursor_id = Some(s1.id.clone());
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+
+        // 1. Paired columns: cursor == open chat uses standard cursor styling (no special open tint or underline).
+        let (term_same, hit_same) = render_board(140, 36, &replica, &view);
+        let same_rect = hit_same
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s1.id)
+            .unwrap()
+            .0;
+        let same_cell = &term_same.backend().buffer()[(same_rect.x, same_rect.y)];
+        assert_eq!(same_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
+        assert_eq!(same_cell.bg, theme.selected_style().bg.unwrap());
+        assert!(!same_cell.modifier.contains(Modifier::UNDERLINED));
+
+        // 2. L-Tree mode (84x36): cursor (s2) gets selected styling; open chat (s1) stays normal canvas styling.
+        view.board_cursor_id = Some(s2.id.clone());
+        let (term_lt, hit_lt) = render_board(84, 36, &replica, &view);
+        let lt_s1 = hit_lt
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s1.id)
+            .unwrap()
+            .0;
+        let lt_s2 = hit_lt
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s2.id)
+            .unwrap()
+            .0;
+        let lt_buf = term_lt.backend().buffer();
+        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].fg, col_accent_color(BoardColumn::Running, &theme));
+        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].bg, theme.canvas_style().bg.unwrap());
+        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].fg, theme.tone_color(SemanticTone::AccentPrimary));
+        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].bg, theme.selected_style().bg.unwrap());
+
+        // 3. no_bg mode: only cursor card (s2) uses REVERSED | BOLD; open chat (s1) does not.
+        let no_bg_theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(true));
+        let mut nb_term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let mut nb_hit = UiHitMap::default();
+        nb_term
+            .draw(|frame| {
+                render_session_board(
+                    frame,
+                    frame.area(),
+                    &replica,
+                    &view,
+                    &no_bg_theme,
+                    5000,
+                    &mut nb_hit,
+                );
+            })
+            .unwrap();
+        let nb_s1 = nb_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s1.id)
+            .unwrap()
+            .0;
+        let nb_s2 = nb_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s2.id)
+            .unwrap()
+            .0;
+        let nb_buf = nb_term.backend().buffer();
+        assert!(!nb_buf[(nb_s1.x, nb_s1.y)].modifier.contains(Modifier::REVERSED));
+        assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::REVERSED));
+        assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::BOLD));
+
+        // 4. L-Tree no_bg visual range marks non-cursor visual row (s1) with REVERSED.
+        view.board_visual.toggle(s1.id.0.clone());
+        let mut nb_lt_term = Terminal::new(TestBackend::new(84, 36)).unwrap();
+        let mut nb_lt_hit = UiHitMap::default();
+        nb_lt_term
+            .draw(|frame| {
+                render_session_board(
+                    frame,
+                    frame.area(),
+                    &replica,
+                    &view,
+                    &no_bg_theme,
+                    5000,
+                    &mut nb_lt_hit,
+                );
+            })
+            .unwrap();
+        let nblt_s1 = nb_lt_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &s1.id)
+            .unwrap()
+            .0;
+        let nblt_buf = nb_lt_term.backend().buffer();
+        assert!(nblt_buf[(nblt_s1.x, nblt_s1.y)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

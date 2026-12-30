@@ -138,8 +138,31 @@ pub(crate) fn clamp_left_cursor(app: &mut App, now_ms: u64) {
     clamp_left_cursor_len(app, len);
 }
 
+pub(crate) fn focus_left_sidebar(app: &mut App, now_ms: u64) {
+    app.view.show_left_sidebar = true;
+    app.set_focus(FocusPane::LeftSessions);
+    app.view.frozen_slots.freeze(now_ms);
+    let live = crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms);
+    if live.is_empty() {
+        app.view.left_cursor_idx = 0;
+    } else if let Some(pos) = app.view.viewed_session_id.as_ref().and_then(|vid| {
+        live.iter().position(|s| {
+            &s.id == vid
+                && s.lifecycle.is_active()
+                && !app.view.frozen_slots.is_tombstoned(&s.id)
+        })
+    }) {
+        app.view.left_cursor_idx = pos;
+    } else if app.view.left_cursor_idx >= live.len() {
+        app.view.left_cursor_idx = live.len() - 1;
+    }
+}
+
 pub(crate) fn set_focus(app: &mut App, next: FocusPane) {
     if app.view.focus != next {
+        if app.view.focus == FocusPane::LeftSessions {
+            app.view.visual_select.clear();
+        }
         if app.view.focus == FocusPane::CenterComposer {
             app.view.composer_editor.reset_transient_vim_state();
         }
