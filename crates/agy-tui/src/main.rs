@@ -654,7 +654,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mpsc::unbounded_channel::<(bool, bool, Result<ClipboardPaste, String>)>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut theme = ThemeStyles::load_live();
+    let (mut theme, follow_disk_theme) = ThemeStyles::load_initial_live(guard.caps.terminal_palette);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut theme_tick = tokio::time::interval(Duration::from_secs(2));
     let mut last_theme_fp = live_theme_fingerprint();
@@ -688,7 +688,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let next_fp = live_theme_fingerprint();
                 if next_fp != last_theme_fp {
                     last_theme_fp = next_fp;
-                    theme = ThemeStyles::load_live();
+                    if follow_disk_theme {
+                        theme = ThemeStyles::load_live();
+                    }
                 }
             }
             Some((into_btw, media_only, res)) = clip_rx.recv() => {

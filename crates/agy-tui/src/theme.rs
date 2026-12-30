@@ -2,7 +2,8 @@ use agy_protocol::session::{PermissionMode, QuotaSeverity, ToastSeverity};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::widgets::dms_theme::{
-    RgbColor, UiPalette, default_ghostty_fallback_palette, load_live_palette,
+    RgbColor, TerminalOscPalette, UiPalette, default_ghostty_fallback_palette, load_live_palette,
+    load_live_palette_with_terminal, resolve_initial_live_palette,
 };
 
 pub const CANVAS_BG: Color = Color::Rgb(11, 12, 15);
@@ -48,6 +49,17 @@ impl ThemeStyles {
         Self {
             palette: load_live_palette(),
         }
+    }
+
+    pub fn load_live_with_terminal(terminal_palette: Option<TerminalOscPalette>) -> Self {
+        Self {
+            palette: load_live_palette_with_terminal(terminal_palette),
+        }
+    }
+
+    pub fn load_initial_live(terminal_palette: Option<TerminalOscPalette>) -> (Self, bool) {
+        let (palette, follow_disk) = resolve_initial_live_palette(terminal_palette);
+        (Self { palette }, follow_disk)
     }
 
     pub fn from_palette(palette: UiPalette) -> Self {
