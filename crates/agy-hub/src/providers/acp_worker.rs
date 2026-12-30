@@ -3573,6 +3573,8 @@ for raw in sys.stdin:
                 replaying: AtomicBool::new(false),
                 in_replay_user_chunk: AtomicBool::new(false),
                 replayed_user_turns: AtomicU64::new(0),
+                replay_capture: Mutex::new(None),
+                accepts_embedded_context: AtomicBool::new(false),
                 acp_session_id: Mutex::new(None),
                 dead: AtomicBool::new(false),
                 closing: AtomicBool::new(false),

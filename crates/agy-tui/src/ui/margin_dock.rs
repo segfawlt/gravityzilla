@@ -23,7 +23,7 @@ use crate::queries::telemetry::{
 use crate::queries::used::canonical_used_row_summary;
 use crate::ui::{
     LABEL_COL, format_elapsed, inner_h_margin, line_plain_text,
-    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
+    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width, wrap_display_width,
 };
 use crate::widgets::details_parser::{
     MessageSegment, parse_details_blocks, strip_ansi_and_controls,
