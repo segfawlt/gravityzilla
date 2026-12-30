@@ -21,7 +21,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering as O},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as O},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -360,6 +360,44 @@ impl SessionTurnCoord {
     }
 }
 
+/// Updates the running count (clamped to 2) of trailing `\n` bytes across streamed text chunks.
+pub(crate) fn count_trailing_nl(prev: u8, chunk: &str) -> u8 {
+    let mut trail = 0usize;
+    let mut all_nl = true;
+    for b in chunk.bytes().rev() {
+        if b == b'\n' {
+            trail += 1;
+            if trail >= 2 {
+                return 2;
+            }
+        } else {
+            all_nl = false;
+            break;
+        }
+    }
+    if all_nl {
+        prev.saturating_add(trail as u8).min(2)
+    } else {
+        trail as u8
+    }
+}
+
+/// Returns `""`, `"\n"`, or `"\n\n"` so `existing_trailing_nl + sep.len() + incoming_leading_nl >= 2`.
+pub(crate) fn step_separator_newlines(existing_trailing_nl: u8, incoming: &str) -> &'static str {
+    if incoming.is_empty() {
+        return "";
+    }
+    let lead = incoming.bytes().take_while(|&b| b == b'\n').take(2).count() as u8;
+    let total = existing_trailing_nl.saturating_add(lead);
+    if total >= 2 {
+        ""
+    } else if total == 1 {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
 struct WorkerShared {
     session_id: String,
     cwd: PathBuf,
@@ -369,6 +407,9 @@ struct WorkerShared {
     terminals: TermMap,
     bg_tasks: BgMap,
     active_msg_id: Mutex<Option<String>>,
+    has_emitted_text_in_turn: AtomicBool,
+    saw_tool_since_text: AtomicBool,
+    last_text_trailing_nl: AtomicU8,
     replaying: AtomicBool,
     in_replay_user_chunk: AtomicBool,
     replayed_user_turns: AtomicU64,
@@ -736,6 +777,9 @@ impl AcpWorkerManager {
                     return Ok(());
                 }
                 *active = Some(job.message_id.clone());
+                h.shared.has_emitted_text_in_turn.store(false, O::Release);
+                h.shared.saw_tool_since_text.store(false, O::Release);
+                h.shared.last_text_trailing_nl.store(0, O::Release);
             }
             let mut prompt = Vec::with_capacity(job.attachments.len() + 2);
             if let Some(ref ctx_md) = job.context_prefix
@@ -779,6 +823,9 @@ impl AcpWorkerManager {
                 )
                 .await;
             *h.shared.active_msg_id.lock().unwrap() = None;
+            h.shared.has_emitted_text_in_turn.store(false, O::Release);
+            h.shared.saw_tool_since_text.store(false, O::Release);
+            h.shared.last_text_trailing_nl.store(0, O::Release);
             match res {
                 Ok(v) => {
                     let phase = if s(&v, "stopReason") == "cancelled" {
@@ -1337,6 +1384,9 @@ fn spawn_child_io(
         terminals: Default::default(),
         bg_tasks: Default::default(),
         active_msg_id: Mutex::new(None),
+        has_emitted_text_in_turn: AtomicBool::new(false),
+        saw_tool_since_text: AtomicBool::new(false),
+        last_text_trailing_nl: AtomicU8::new(0),
         replaying: AtomicBool::new(false),
         in_replay_user_chunk: AtomicBool::new(false),
         replayed_user_turns: AtomicU64::new(0),
@@ -1848,7 +1898,21 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
             let (text_delta, thought_delta) = if kind == "agent_thought_chunk" {
                 (String::new(), Some(t.into()))
             } else {
-                (t.into(), None)
+                let has_prev = sh.has_emitted_text_in_turn.load(O::Acquire);
+                let prev_nl = if has_prev {
+                    sh.last_text_trailing_nl.load(O::Acquire)
+                } else {
+                    0
+                };
+                let mut delta = String::new();
+                if sh.saw_tool_since_text.swap(false, O::AcqRel) && has_prev {
+                    delta.push_str(step_separator_newlines(prev_nl, t));
+                }
+                delta.push_str(t);
+                sh.last_text_trailing_nl
+                    .store(count_trailing_nl(prev_nl, &delta), O::Release);
+                sh.has_emitted_text_in_turn.store(true, O::Release);
+                (delta, None)
             };
             E::TurnDelta {
                 session_id: sid,
@@ -1871,6 +1935,9 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                 && sh.bg_tasks.lock().unwrap().remove(tid).is_some()
             {
                 sh.emit_bg();
+            }
+            if sh.has_emitted_text_in_turn.load(O::Acquire) {
+                sh.saw_tool_since_text.store(true, O::Release);
             }
             E::ToolCallUpsert {
                 session_id: sid,
@@ -3031,6 +3098,9 @@ for raw in sys.stdin:
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
             bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             active_msg_id: Mutex::new(None),
+            has_emitted_text_in_turn: AtomicBool::new(false),
+            saw_tool_since_text: AtomicBool::new(false),
+            last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(true),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
@@ -3070,6 +3140,9 @@ for raw in sys.stdin:
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
             bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             active_msg_id: Mutex::new(None),
+            has_emitted_text_in_turn: AtomicBool::new(false),
+            saw_tool_since_text: AtomicBool::new(false),
+            last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
@@ -3237,6 +3310,9 @@ for raw in sys.stdin:
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
             bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             active_msg_id: Mutex::new(None),
+            has_emitted_text_in_turn: AtomicBool::new(false),
+            saw_tool_since_text: AtomicBool::new(false),
+            last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
@@ -3475,5 +3551,83 @@ for raw in sys.stdin:
 
         mgr.close_session("s-steer").await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_updates_insert_step_break_newlines_only_when_needed() {
+        let make_worker = || {
+            let (tx, _rx) = mpsc::channel(4);
+            let (event_tx, ev_rx) = mpsc::unbounded_channel();
+            let sh = Arc::new(WorkerShared {
+                session_id: "s-sep".into(),
+                cwd: PathBuf::from("/tmp"),
+                stdin_tx: tx,
+                pending: Arc::new(Mutex::new(BTreeMap::new())),
+                next_id: AtomicU64::new(1),
+                terminals: Arc::new(Mutex::new(BTreeMap::new())),
+                bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+                active_msg_id: Mutex::new(Some("m1".into())),
+                has_emitted_text_in_turn: AtomicBool::new(false),
+                saw_tool_since_text: AtomicBool::new(false),
+                last_text_trailing_nl: AtomicU8::new(0),
+                replaying: AtomicBool::new(false),
+                in_replay_user_chunk: AtomicBool::new(false),
+                replayed_user_turns: AtomicU64::new(0),
+                acp_session_id: Mutex::new(None),
+                dead: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
+                pid: 0,
+                start_ticks: None,
+                peers_sock_path: None,
+                peer_token: None,
+                peer_auth_tag: Default::default(),
+                exit_notify: Arc::new(tokio::sync::Notify::new()),
+                idle_notify: None,
+                event_tx,
+            });
+            (sh, ev_rx)
+        };
+        let collect_text = |mut rx: mpsc::UnboundedReceiver<AcpWorkerEvent>| {
+            let mut out = String::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let E::TurnDelta { text_delta, .. } = ev {
+                    out.push_str(&text_delta);
+                }
+            }
+            out
+        };
+
+        // Text -> tool -> text adds "\n\n".
+        let (sh, rx) = make_worker();
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Checking."}}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "## Done"}}}));
+        assert_eq!(collect_text(rx), "Checking.\n\n## Done");
+
+        // Already-separated text adds nothing extra.
+        let (sh, rx) = make_worker();
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Checking.\n\n"}}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "## Done"}}}));
+        assert_eq!(collect_text(rx), "Checking.\n\n## Done");
+
+        let (sh, rx) = make_worker();
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Checking."}}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "\n\n## Done"}}}));
+        assert_eq!(collect_text(rx), "Checking.\n\n## Done");
+
+        // Tool-first turn adds no leading newlines.
+        let (sh, rx) = make_worker();
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "running"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "## Done"}}}));
+        assert_eq!(collect_text(rx), "## Done");
+
+        // Single trailing newline before tool gets exactly one extra newline.
+        let (sh, rx) = make_worker();
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Checking.\n"}}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed"}}));
+        handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "## Done"}}}));
+        assert_eq!(collect_text(rx), "Checking.\n\n## Done");
     }
 }

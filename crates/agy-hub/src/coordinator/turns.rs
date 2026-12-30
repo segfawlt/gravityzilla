@@ -2107,6 +2107,8 @@ impl AppContext {
                 let ctx_ev = ctx.clone();
                 let aborted_ev = aborted_for_task.clone();
 
+                let btw_step_state = std::sync::Arc::new(std::sync::Mutex::new((None::<i64>, false)));
+                let btw_step_state_ev = btw_step_state.clone();
                 let outcome = run_btw_turn_with_fallback(
                     &run_req,
                     move |pid| ctx_pid.coordinator.set_btw_child_pid(&sid_pid, &tab_pid, turn_gen, pid),
@@ -2129,8 +2131,30 @@ impl AppContext {
                                     tab.conversation_id = Some(conversation_id);
                                 }
                             }
-                            BtwStreamEvent::TextDelta { delta, .. } => {
+                            BtwStreamEvent::TextDelta { step_index, mut delta } => {
+                                if delta.is_empty() {
+                                    return;
+                                }
+                                let mut step_st = btw_step_state_ev
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let (last_step, saw_tool) = *step_st;
                                 if let Some(msg) = tab.messages.iter_mut().find(|m| m.id == msg_ev) {
+                                    if !msg.text.is_empty()
+                                        && (saw_tool
+                                            || last_step.is_some_and(|prev| prev != step_index))
+                                    {
+                                        let sep = crate::providers::acp_worker::step_separator_newlines(
+                                            crate::providers::acp_worker::count_trailing_nl(
+                                                0,
+                                                &msg.text,
+                                            ),
+                                            &delta,
+                                        );
+                                        if !sep.is_empty() {
+                                            delta.insert_str(0, sep);
+                                        }
+                                    }
                                     msg.text.push_str(&delta);
                                 } else {
                                     tab.messages.push(ChatMessage {
@@ -2143,6 +2167,7 @@ impl AppContext {
                                         is_recovered: false,
                                     });
                                 }
+                                *step_st = (Some(step_index), false);
                                 meta.emit(HubPayload::BtwDelta {
                                     session_id: sid_ev.0.clone(),
                                     tab_id: tab_ev.clone(),
@@ -2154,6 +2179,12 @@ impl AppContext {
                                 });
                             }
                             BtwStreamEvent::ToolStep(tc) => {
+                                {
+                                    let mut step_st = btw_step_state_ev
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    step_st.1 = true;
+                                }
                                 if let Some(msg) = tab.messages.iter_mut().find(|m| m.id == msg_ev) {
                                     if let Some(pos) =
                                         msg.tool_calls.iter().position(|t| t.id == tc.id)

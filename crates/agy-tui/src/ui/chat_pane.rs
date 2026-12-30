@@ -11,8 +11,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::spinner_frame;
 use crate::commands::autocomplete_composer_slash_commands;
 use crate::markdown::{
-    FormattedBlock, extract_thought_summary, format_markdown_blocks, pad_line_full_width,
-    parse_inline_md_v2, strip_ansi_clean, tool_call_glyph, wrap_words_by_width,
+    FormattedBlock, extract_thought_summary, format_markdown_blocks,
+    format_markdown_blocks_with_prefix, pad_line_full_width, strip_ansi_clean, tool_call_glyph,
+    wrap_inline_markdown,
 };
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
@@ -295,9 +296,9 @@ pub fn render_center_chat(
                 cleaned_user.lines().collect()
             };
             for raw_ln in raw_lines {
-                for wl in wrap_words_by_width(raw_ln, body_w) {
+                for wrapped_spans in wrap_inline_markdown(raw_ln, body_w, card_st, th) {
                     let mut sp = vec![Span::styled("┃", bar_st), Span::styled(h_pad, card_st)];
-                    sp.extend(parse_inline_md_v2(&wl, card_st, th));
+                    sp.extend(wrapped_spans);
                     let (ln, pl) =
                         pad_line_full_width(Line::from(sp), t_w, card_st, p.no_bg, false);
                     rows.push(RenderedTranscriptRow {
@@ -361,23 +362,45 @@ pub fn render_center_chat(
                 details_toggle: Some((key, is_thinking_live)),
             });
             if expanded {
-                let bw = t_w.saturating_sub(gutter.len() + 2).max(4);
                 let body_st = th.muted_style().add_modifier(Modifier::ITALIC);
-                for raw_ln in strip_ansi_clean(thought).lines() {
-                    for wl in wrap_words_by_width(raw_ln, bw) {
-                        let pl = format!("{gutter}┃ {wl}");
-                        rows.push(RenderedTranscriptRow {
-                            line: Line::from(vec![
-                                Span::raw(gutter.to_string()),
-                                Span::styled("┃ ", th.quote_bar_style()),
-                                Span::styled(wl, body_st),
-                            ]),
-                            plain: pl,
-                            copy_code_payload: None,
-                            copy_col_start: 0,
-                            copy_width: 0,
-                            details_toggle: None,
-                        });
+                let thought_prefix = [
+                    Span::styled(gutter.to_string(), th.canvas_style()),
+                    Span::styled("┃ ", th.quote_bar_style()),
+                ];
+                for blk in format_markdown_blocks_with_prefix(
+                    thought,
+                    &thought_prefix,
+                    t_w,
+                    Some(body_st),
+                    th,
+                ) {
+                    match blk {
+                        FormattedBlock::Line(line, plain) => {
+                            rows.push(RenderedTranscriptRow {
+                                line,
+                                plain,
+                                copy_code_payload: None,
+                                copy_col_start: 0,
+                                copy_width: 0,
+                                details_toggle: None,
+                            });
+                        }
+                        FormattedBlock::CodeHeader {
+                            line,
+                            plain,
+                            copy_payload,
+                            copy_col_start,
+                            copy_width,
+                        } => {
+                            rows.push(RenderedTranscriptRow {
+                                line,
+                                plain,
+                                copy_code_payload: Some(copy_payload),
+                                copy_col_start,
+                                copy_width,
+                                details_toggle: None,
+                            });
+                        }
                     }
                 }
             }
@@ -532,22 +555,44 @@ pub fn render_center_chat(
                             details_toggle: Some((key, default_open)),
                         });
                         if expanded {
-                            let bw = t_w.saturating_sub(gutter.len() + 2).max(4);
-                            for bl in body.lines() {
-                                for wl in wrap_words_by_width(&strip_ansi_clean(bl), bw) {
-                                    let pl = format!("{gutter}┃ {wl}");
-                                    rows.push(RenderedTranscriptRow {
-                                        line: Line::from(vec![
-                                            Span::raw(gutter.to_string()),
-                                            Span::styled("┃ ", th.quote_bar_style()),
-                                            Span::styled(wl, th.muted_style()),
-                                        ]),
-                                        plain: pl,
-                                        copy_code_payload: None,
-                                        copy_col_start: 0,
-                                        copy_width: 0,
-                                        details_toggle: None,
-                                    });
+                            let detail_prefix = [
+                                Span::styled(gutter.to_string(), th.canvas_style()),
+                                Span::styled("┃ ", th.quote_bar_style()),
+                            ];
+                            for blk in format_markdown_blocks_with_prefix(
+                                &body,
+                                &detail_prefix,
+                                t_w,
+                                None,
+                                th,
+                            ) {
+                                match blk {
+                                    FormattedBlock::Line(line, plain) => {
+                                        rows.push(RenderedTranscriptRow {
+                                            line,
+                                            plain,
+                                            copy_code_payload: None,
+                                            copy_col_start: 0,
+                                            copy_width: 0,
+                                            details_toggle: None,
+                                        });
+                                    }
+                                    FormattedBlock::CodeHeader {
+                                        line,
+                                        plain,
+                                        copy_payload,
+                                        copy_col_start,
+                                        copy_width,
+                                    } => {
+                                        rows.push(RenderedTranscriptRow {
+                                            line,
+                                            plain,
+                                            copy_code_payload: Some(copy_payload),
+                                            copy_col_start,
+                                            copy_width,
+                                            details_toggle: None,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -665,8 +710,8 @@ pub fn render_center_chat(
 
     hit_map.pane_rects[1] = transcript_rect;
     hit_map.pane_lines[1] = plain_lines;
-    hit_map.code_copy_hitboxes = copy_hitboxes;
-    hit_map.details_hitboxes = details_hitboxes;
+    hit_map.code_copy_hitboxes.extend(copy_hitboxes);
+    hit_map.details_hitboxes.extend(details_hitboxes);
     hit_map.chat_total_rows = total_lines;
     hit_map.chat_visible_rows = visible_h;
     hit_map.chat_visible_start = start_line;

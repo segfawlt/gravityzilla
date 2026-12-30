@@ -6668,3 +6668,185 @@ fn alt_b_and_slash_btw_auto_focus_and_toggle_semantics() {
     assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
     assert_eq!(app.view.focus, FocusPane::RightDock);
 }
+#[test]
+fn chat_and_details_render_markdown_tables_copy_and_selection_parity() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Markdown");
+    let mut app = seed_app(vec![s1]);
+    let reply = "\
+# Overview
+
+Here is **bold text wrapping cleanly** and [lib.rs](file:///repo/lib.rs#L12-L34).
+
+| Col A | Col B |
+| --- | ---: |
+| `x\\|y` | 42 |
+
+````md
+```rust
+let outer = 1;
+```
+````
+
+<details open>
+<summary>Nested</summary>
+Inside **details** with `</details>` literal.
+
+```rust
+fn inside_details() {}
+```
+</details>";
+
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: reply.into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+
+    for no_bg in [false, true] {
+        let th = crate::theme::ThemeStyles::from_palette(
+            crate::widgets::dms_theme::default_ghostty_fallback_palette(no_bg),
+        );
+        let mut term = Terminal::new(TestBackend::new(100, 48)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+
+        let buf = term.backend().buffer();
+        let pane = app.view.hit_map.pane_rects[1];
+        let mut lines_str = Vec::new();
+        for y in pane.y..pane.y + pane.height {
+            let mut row = String::new();
+            for x in pane.x..pane.x + pane.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            lines_str.push(row.trim_end().to_string());
+        }
+        let joined = lines_str.join("\n");
+        assert!(joined.contains("lib.rs:12-34"), "no_bg={no_bg}: {joined}");
+        assert!(!joined.contains("file://"), "no_bg={no_bg}: {joined}");
+        assert!(joined.contains("┌"), "missing table box border: {joined}");
+        assert!(joined.contains("x|y"), "escaped pipe broken: {joined}");
+        assert!(joined.contains("let outer = 1;"), "4-tick fence broken: {joined}");
+        assert!(joined.contains("fn inside_details() {}"), "details fence missing: {joined}");
+        assert!(joined.contains("`</details>`") || joined.contains("</details>"), "details literal dropped: {joined}");
+        assert!(
+            app.view
+                .hit_map
+                .code_copy_hitboxes
+                .iter()
+                .any(|(_, p)| p == "fn inside_details() {}"),
+            "missing clickable [copy] inside expanded <details>"
+        );
+        // Drag-selection extract_text matches screen row text 1:1.
+        for (i, plain) in app.view.hit_map.pane_lines[1].iter().enumerate() {
+            assert_eq!(plain, &lines_str[i], "pane_lines[{i}] mismatch vs buffer");
+        }
+    }
+}
+
+#[test]
+fn btw_dock_and_fullscreen_render_markdown_beyond_64_lines_with_hitboxes() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "BTW MD");
+    let mut app = seed_app(vec![s1]);
+    let long_items: String = (1..=70).map(|i| format!("- Item {i}\n")).collect();
+    let asst_md = format!(
+        "## Side\n\n{long_items}\n```rs\nfn side() {{}}\n```\n\n<details open>\n<summary>Side Det</summary>\nInner **bold**\n</details>"
+    );
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.active_btw_tab = Some("tab-1".into());
+        det.btw_tabs = vec![BtwTab {
+            id: "tab-1".into(),
+            index: 1,
+            model_name: "M1".into(),
+            conversation_id: None,
+            messages: vec![
+                ChatMessage {
+                    id: "u1".into(),
+                    role: MessageRole::User,
+                    text: "Check **this**".into(),
+                    thought: None,
+                    created_at_ms: 100,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                },
+                ChatMessage {
+                    id: "a1".into(),
+                    role: MessageRole::Assistant,
+                    text: asst_md,
+                    thought: None,
+                    created_at_ms: 110,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                },
+            ],
+            working: false,
+            queued_prompts: Vec::new(),
+        }];
+    }
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    for fullscreen in [false, true] {
+        app.view.fullscreen_btw = fullscreen;
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        let fo = out.unwrap();
+        app.apply_frame_output(fo);
+        let btw_text = app.view.hit_map.pane_lines[2].join("\n");
+        assert!(btw_text.contains("Item 70"), "fullscreen={fullscreen} truncated <64 lines: {btw_text}");
+        assert!(btw_text.contains("fn side() {}"), "fullscreen={fullscreen} missing code: {btw_text}");
+        assert!(btw_text.contains("Side Det"), "fullscreen={fullscreen} missing details: {btw_text}");
+        assert!(
+            app.view
+                .hit_map
+                .code_copy_hitboxes
+                .iter()
+                .any(|(_, p)| p == "fn side() {}"),
+            "fullscreen={fullscreen} missing btw copy hitbox"
+        );
+        assert!(
+            app.view
+                .hit_map
+                .details_hitboxes
+                .iter()
+                .any(|(_, k, _)| k.contains("btw:tab-1:")),
+            "fullscreen={fullscreen} missing btw details hitbox"
+        );
+    }
+}

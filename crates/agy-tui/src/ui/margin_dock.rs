@@ -6,11 +6,17 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use crate::markdown::{
+    FormattedBlock, format_markdown_blocks, format_markdown_blocks_with_prefix,
+    strip_ansi_clean, wrap_inline_markdown,
+};
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, RightDockMode, RightDockTabHit, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
-use crate::queries::sessions::{active_summary, attributed_working_session, shortcuts_visible};
+use crate::queries::sessions::{
+    active_summary, attributed_working_session, is_detail_open, shortcuts_visible,
+};
 use crate::queries::telemetry::{
     TelemetryThresholds, health_telemetry, outcome_tone, select_weekly_bucket, session_phase_tone,
 };
@@ -18,9 +24,10 @@ use crate::queries::used::canonical_used_row_summary;
 use crate::ui::{
     LABEL_COL, format_elapsed, inner_h_margin, line_plain_text,
     render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
-    wrap_display_width,
 };
-use crate::widgets::details_parser::strip_ansi_and_controls;
+use crate::widgets::details_parser::{
+    MessageSegment, parse_details_blocks, strip_ansi_and_controls,
+};
 use crate::widgets::quota_fmt::{
     format_quota_reset, quota_severity, quota_severity_with, quota_window_label,
     render_quota_bar_10, render_quota_bar_n,
@@ -1194,6 +1201,46 @@ fn render_margin_body(
     max_scroll
 }
 
+struct RenderedBtwRow {
+    line: Line<'static>,
+    plain: String,
+    copy_code_payload: Option<String>,
+    copy_col_start: u16,
+    copy_width: u16,
+    details_toggle: Option<(String, bool)>,
+}
+
+fn push_btw_simple(rows: &mut Vec<RenderedBtwRow>, line: Line<'static>, plain: String) {
+    rows.push(RenderedBtwRow {
+        line,
+        plain,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        details_toggle: None,
+    });
+}
+
+fn push_btw_formatted_block(rows: &mut Vec<RenderedBtwRow>, blk: FormattedBlock) {
+    match blk {
+        FormattedBlock::Line(line, plain) => push_btw_simple(rows, line, plain),
+        FormattedBlock::CodeHeader {
+            line,
+            plain,
+            copy_payload,
+            copy_col_start,
+            copy_width,
+        } => rows.push(RenderedBtwRow {
+            line,
+            plain,
+            copy_code_payload: Some(copy_payload),
+            copy_col_start,
+            copy_width,
+            details_toggle: None,
+        }),
+    }
+}
+
 fn render_btw_body(
     frame: &mut Frame,
     area: Rect,
@@ -1203,7 +1250,7 @@ fn render_btw_body(
     hit_map: &mut UiHitMap,
 ) -> usize {
     let p = &th.palette;
-    let mut lines = Vec::new();
+    let mut rows: Vec<RenderedBtwRow> = Vec::new();
     let w = area.width as usize;
     let active_tab = replica
         .active_detail
@@ -1218,52 +1265,164 @@ fn render_btw_body(
 
     if let Some(tab) = active_tab {
         if tab.messages.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "Side-chat ready (/btw <msg>)",
-                th.muted_style(),
-            )));
+            let txt = "Side-chat ready (/btw <msg>)";
+            push_btw_simple(&mut rows, Line::from(Span::styled(txt, th.muted_style())), txt.to_string());
         } else {
-            for m in &tab.messages {
-                let (tag, style) = match m.role {
-                    MessageRole::User => ("you: ", th.user_msg_style()),
-                    _ => (
-                        "btw: ",
-                        Style::default().fg(to_ratatui_color(p.text_primary)),
-                    ),
-                };
-                let clean = strip_ansi_and_controls(&m.text);
-                for wl in wrap_display_width(&format!("{tag}{clean}"), w, usize::MAX) {
-                    lines.push(Line::from(Span::styled(wl, style)));
+            for (msg_idx, m) in tab.messages.iter().enumerate() {
+                if msg_idx > 0 {
+                    push_btw_simple(&mut rows, Line::from(""), String::new());
+                }
+                if m.role == MessageRole::User {
+                    let tag = "you: ";
+                    let cont = "     ";
+                    let tag_st = th.active_bar_style();
+                    let body_st = th.user_msg_style();
+                    let body_w = w.saturating_sub(tag.len()).max(4);
+                    let cleaned = strip_ansi_clean(&m.text);
+                    let raw_lines: Vec<&str> = if cleaned.is_empty() {
+                        vec![""]
+                    } else {
+                        cleaned.lines().collect()
+                    };
+                    let mut first_row = true;
+                    for raw_ln in raw_lines {
+                        for wrapped in wrap_inline_markdown(raw_ln, body_w, body_st, th) {
+                            let lead_txt = if first_row { tag } else { cont };
+                            let lead_st = if first_row { tag_st } else { body_st };
+                            first_row = false;
+                            let mut spans = vec![Span::styled(lead_txt.to_string(), lead_st)];
+                            spans.extend(wrapped);
+                            let plain = line_plain_text(&Line::from(spans.clone()))
+                                .trim_end()
+                                .to_string();
+                            push_btw_simple(&mut rows, Line::from(spans), plain);
+                        }
+                    }
+                    continue;
+                }
+
+                let segments = parse_details_blocks(&m.text);
+                if segments.is_empty() {
+                    push_btw_simple(&mut rows, Line::from(Span::styled("…", th.muted_style())), "…".to_string());
+                    continue;
+                }
+                for (seg_idx, seg) in segments.into_iter().enumerate() {
+                    match seg {
+                        MessageSegment::Prose(text) => {
+                            for blk in format_markdown_blocks(&text, "", w, th) {
+                                push_btw_formatted_block(&mut rows, blk);
+                            }
+                        }
+                        MessageSegment::Details {
+                            summary,
+                            body,
+                            default_open,
+                            ..
+                        } => {
+                            let summary_clean = strip_ansi_and_controls(&summary);
+                            let key = format!("btw:{}:{msg_idx}:{seg_idx}:{summary_clean}", tab.id);
+                            let expanded = is_detail_open(view, &key, default_open);
+                            let arrow = if expanded { "▾" } else { "▸" };
+                            let hdr = format!("{arrow} {summary_clean}");
+                            rows.push(RenderedBtwRow {
+                                line: Line::from(Span::styled(
+                                    hdr.clone(),
+                                    Style::default()
+                                        .fg(to_ratatui_color(p.accent_secondary))
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                plain: hdr,
+                                copy_code_payload: None,
+                                copy_col_start: 0,
+                                copy_width: 0,
+                                details_toggle: Some((key, default_open)),
+                            });
+                            if expanded {
+                                let detail_prefix = [Span::styled("┃ ", th.quote_bar_style())];
+                                for blk in format_markdown_blocks_with_prefix(
+                                    &body,
+                                    &detail_prefix,
+                                    w,
+                                    None,
+                                    th,
+                                ) {
+                                    push_btw_formatted_block(&mut rows, blk);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         if tab.working {
-            lines.push(Line::from(Span::styled(
-                "… side-chat thinking",
-                Style::default().fg(to_ratatui_color(p.accent_primary)),
-            )));
+            let txt = "… side-chat thinking";
+            push_btw_simple(
+                &mut rows,
+                Line::from(Span::styled(
+                    txt,
+                    Style::default().fg(to_ratatui_color(p.accent_primary)),
+                )),
+                txt.to_string(),
+            );
         }
         if !tab.queued_prompts.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("[{} queued]", tab.queued_prompts.len()),
-                Style::default().fg(to_ratatui_color(p.alert_amber)),
-            )));
+            let txt = format!("[{} queued]", tab.queued_prompts.len());
+            push_btw_simple(
+                &mut rows,
+                Line::from(Span::styled(
+                    txt.clone(),
+                    Style::default().fg(to_ratatui_color(p.alert_amber)),
+                )),
+                txt,
+            );
         }
     } else {
-        lines.push(Line::from(Span::styled(
-            "Side-chat ready (/btw <msg>)",
-            th.muted_style(),
-        )));
+        let txt = "Side-chat ready (/btw <msg>)";
+        push_btw_simple(&mut rows, Line::from(Span::styled(txt, th.muted_style())), txt.to_string());
     }
     let view_h = area.height as usize;
-    let max_off = lines.len().saturating_sub(view_h);
+    let max_off = rows.len().saturating_sub(view_h);
     let clamped = view.btw_scroll.min(max_off);
-    let start = lines.len().saturating_sub(view_h).saturating_sub(clamped);
-    let end = (start + view_h).min(lines.len());
-    let slice = lines[start..end].to_vec();
+    let start = rows.len().saturating_sub(view_h).saturating_sub(clamped);
+    let end = (start + view_h).min(rows.len());
+
+    let mut slice_lines = Vec::with_capacity(end.saturating_sub(start));
+    let mut plain_lines = Vec::with_capacity(end.saturating_sub(start));
+    for (rel_y, row) in rows[start..end].iter().enumerate() {
+        if let Some(ref payload) = row.copy_code_payload
+            && row.copy_width > 0
+            && row.copy_col_start < area.width
+        {
+            hit_map.code_copy_hitboxes.push((
+                Rect {
+                    x: area.x + row.copy_col_start,
+                    y: area.y + rel_y as u16,
+                    width: row
+                        .copy_width
+                        .min(area.width.saturating_sub(row.copy_col_start)),
+                    height: 1,
+                },
+                payload.clone(),
+            ));
+        }
+        if let Some((ref key, def_open)) = row.details_toggle {
+            hit_map.details_hitboxes.push((
+                Rect {
+                    x: area.x,
+                    y: area.y + rel_y as u16,
+                    width: area.width,
+                    height: 1,
+                },
+                key.clone(),
+                def_open,
+            ));
+        }
+        plain_lines.push(row.plain.clone());
+        slice_lines.push(row.line.clone());
+    }
     hit_map.pane_rects[2] = area;
-    hit_map.pane_lines[2] = slice.iter().map(line_plain_text).collect();
-    frame.render_widget(Paragraph::new(slice).style(th.canvas_style()), area);
+    hit_map.pane_lines[2] = plain_lines;
+    frame.render_widget(Paragraph::new(slice_lines).style(th.canvas_style()), area);
     max_off
 }
 
