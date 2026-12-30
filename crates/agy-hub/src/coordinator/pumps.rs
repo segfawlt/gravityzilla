@@ -349,6 +349,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         "running" | "pending" | "in_progress"
                     );
                     let busy = format!("{} {}", tool_call.verb_active, tool_call.target);
+                    let busy_opt = (!busy.trim().is_empty()).then_some(busy);
                     let updated_msg = t_guard.upsert_tool_call(&message_id, tool_call, now);
                     let msg_count = t_guard.messages.len();
                     let (removed, should_sync_margin) = {
@@ -358,7 +359,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         } else {
                             let mut updated = false;
                             if let Some(entry) = meta.sessions.get_mut(&sid) {
-                                entry.busy_step = Some(busy);
+                                if let Some(b) = busy_opt {
+                                    entry.busy_step = Some(b);
+                                }
                                 entry.message_count = msg_count;
                                 updated = true;
                             }

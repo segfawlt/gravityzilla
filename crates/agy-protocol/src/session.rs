@@ -616,6 +616,74 @@ pub struct ToolCallView {
     pub expanded: bool,
 }
 
+impl ToolCallView {
+    pub fn with_fallbacks(mut self) -> Self {
+        if self.kind.is_empty() {
+            self.kind = "run".into();
+        }
+        if self.verb_done.is_empty() {
+            self.verb_done = "Ran".into();
+        }
+        if self.verb_active.is_empty() {
+            self.verb_active = "Running".into();
+        }
+        if self.badge_glyph.is_empty() {
+            self.badge_glyph = "·".into();
+        }
+        if self.badge_role.is_empty() {
+            self.badge_role = "cmd".into();
+        }
+        self
+    }
+
+    pub fn merge_update(&mut self, patch: ToolCallView) {
+        let patch_lacks_identity = patch.kind.is_empty()
+            || (patch.target.is_empty()
+                && matches!(patch.kind.as_str(), "run" | "execute")
+                && !self.target.is_empty());
+        if !patch_lacks_identity {
+            if !patch.kind.is_empty() {
+                self.kind = patch.kind;
+            }
+            if !patch.verb_done.is_empty() {
+                self.verb_done = patch.verb_done;
+            }
+            if !patch.verb_active.is_empty() {
+                self.verb_active = patch.verb_active;
+            }
+        }
+        if !patch.badge_glyph.is_empty()
+            && (self.badge_glyph.is_empty() || self.badge_glyph == "·" || patch.badge_glyph != "·")
+        {
+            self.badge_glyph = patch.badge_glyph;
+            self.badge_role = patch.badge_role;
+        }
+        if !patch.target.is_empty() {
+            self.target = patch.target;
+        }
+        if patch.line_range.is_some() {
+            self.line_range = patch.line_range;
+        }
+        if patch.added > 0 || patch.removed > 0 {
+            self.added = patch.added;
+            self.removed = patch.removed;
+        }
+        if !patch.status.is_empty() {
+            self.status = patch.status;
+        }
+        if patch.error_preview.is_some() {
+            self.error_preview = patch.error_preview;
+        }
+        let is_err = self.status.eq_ignore_ascii_case("failed")
+            || self.status.eq_ignore_ascii_case("error");
+        let is_read = self.kind.eq_ignore_ascii_case("read");
+        if patch.raw_output.is_some() && (!is_read || is_err) {
+            self.raw_output = patch.raw_output;
+        }
+        self.expanded |= patch.expanded;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,

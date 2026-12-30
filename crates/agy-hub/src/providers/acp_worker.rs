@@ -3632,4 +3632,120 @@ for raw in sys.stdin:
         handle_update(&sh, &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "## Done"}}}));
         assert_eq!(collect_text(rx), "Checking.\n\n## Done");
     }
+
+
+    #[test]
+    fn classify_tool_call_extracts_pascalcase_inputs_exact_diffs_and_skips_read_body() {
+        // 1. Read with PascalCase rawInput produces L-range without '#' and omits raw body.
+        let read_raw = json!({
+            "kind": "read",
+            "title": "File src/lib.rs",
+            "status": "completed",
+            "rawInput": {
+                "Path": "/repo/src/lib.rs",
+                "StartLine": 1,
+                "EndLine": 80
+            },
+            "content": [{ "type": "content", "content": { "text": "fn secret_body() {}" } }]
+        });
+        let (read_tc, _) = classify_tool_call("r-1", &read_raw);
+        assert_eq!(read_tc.kind, "read");
+        assert_eq!(read_tc.verb_done, "Read");
+        assert_eq!(read_tc.target, "/repo/src/lib.rs");
+        assert_eq!(read_tc.line_range.as_deref(), Some("L1-80"));
+        assert_eq!(read_tc.raw_output, None);
+
+        // 2. Shell command prefers toolSummary over CommandLine and MCP extracts ToolName.
+        let cmd_raw = json!({
+            "kind": "execute",
+            "title": "cargo test",
+            "status": "completed",
+            "rawInput": {
+                "toolSummary": "Run workspace tests",
+                "CommandLine": "cargo test --workspace"
+            }
+        });
+        let (cmd_tc, _) = classify_tool_call("c-1", &cmd_raw);
+        assert_eq!(cmd_tc.kind, "execute");
+        assert_eq!(cmd_tc.verb_done, "Ran");
+        assert_eq!(cmd_tc.target, "Run workspace tests");
+
+        let mcp_raw = json!({
+            "kind": "execute",
+            "title": "MCP Tool margin_intent",
+            "status": "completed",
+            "rawInput": { "ToolName": "margin_intent" }
+        });
+        let (mcp_tc, _) = classify_tool_call("m-1", &mcp_raw);
+        assert_eq!(mcp_tc.kind, "mcp");
+        assert_eq!(mcp_tc.verb_done, "Used");
+        assert_eq!(mcp_tc.target, "margin_intent");
+
+        // 3. ACP content[] diff counts exact LCS edits instead of full file lengths.
+        let edit_raw = json!({
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/repo/a.rs",
+                "oldText": "a\nb\nc\n",
+                "newText": "a\nB\nc\nd\n"
+            }]
+        });
+        let (edit_tc, _) = classify_tool_call("e-1", &edit_raw);
+        assert_eq!(edit_tc.kind, "edit");
+        assert_eq!(edit_tc.target, "/repo/a.rs");
+        assert_eq!(edit_tc.added, 2);
+        assert_eq!(edit_tc.removed, 1);
+        let preview = edit_tc.raw_output.expect("edit diff preview");
+        assert!(preview.contains("- b"), "preview={preview}");
+        assert!(preview.contains("+ B"), "preview={preview}");
+        assert!(preview.contains("+ d"), "preview={preview}");
+
+        // 4. Partial status-only update leaves identity fields empty for merge_update.
+        let partial_raw = json!({ "status": "completed" });
+        let (partial_tc, _) = classify_tool_call("r-1", &partial_raw);
+        assert!(partial_tc.kind.is_empty());
+        assert!(partial_tc.target.is_empty());
+        assert_eq!(partial_tc.status, "completed");
+
+        // 5. Failed read preserves error_preview.
+        let fail_read_raw = json!({
+            "kind": "read",
+            "status": "failed",
+            "rawInput": { "Path": "/repo/missing.rs" },
+            "error": "file does not exist"
+        });
+        let (fail_tc, _) = classify_tool_call("r-2", &fail_read_raw);
+        assert_eq!(fail_tc.error_preview.as_deref(), Some("file does not exist"));
+
+        // 6. Top-level diff/oldText/newText without kind classifies as edit and keeps preview.
+        let top_diff_raw = json!({
+            "status": "completed",
+            "oldText": "alpha\nbeta\n",
+            "newText": "alpha\ngamma\n"
+        });
+        let (top_diff_tc, _) = classify_tool_call("e-2", &top_diff_raw);
+        assert_eq!(top_diff_tc.kind, "edit");
+        assert_eq!(top_diff_tc.added, 1);
+        assert_eq!(top_diff_tc.removed, 1);
+        assert!(top_diff_tc.raw_output.as_deref().unwrap_or("").contains("+ gamma"));
+
+        // 7. kind="other" with no title/target/diff stays identity-less.
+        let other_update = json!({ "kind": "other", "status": "completed" });
+        let (other_tc, _) = classify_tool_call("r-1", &other_update);
+        assert!(other_tc.kind.is_empty());
+
+        // 8. MCP tool named read_* stays mcp and retains output.
+        let mcp_read_raw = json!({
+            "kind": "other",
+            "status": "completed",
+            "rawInput": { "ToolName": "read_resource" },
+            "output": "resource payload"
+        });
+        let (mcp_read_tc, _) = classify_tool_call("m-2", &mcp_read_raw);
+        assert_eq!(mcp_read_tc.kind, "mcp");
+        assert_eq!(mcp_read_tc.target, "read_resource");
+        assert_eq!(mcp_read_tc.raw_output.as_deref(), Some("resource payload"));
+    }
 }

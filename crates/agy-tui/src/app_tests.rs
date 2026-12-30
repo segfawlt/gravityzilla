@@ -6850,3 +6850,303 @@ fn btw_dock_and_fullscreen_render_markdown_beyond_64_lines_with_hitboxes() {
         );
     }
 }
+fn render_chat_lines_with_buf(
+    app: &mut App,
+    width: u16,
+    height: u16,
+    now_ms: u64,
+) -> (Vec<String>, ratatui::buffer::Buffer) {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut frame_out = None;
+    term.draw(|f| {
+        frame_out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &theme,
+            now_ms,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(frame_out.unwrap());
+    let buf = term.backend().buffer().clone();
+    let lines = (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    (lines, buf)
+}
+
+fn find_cell_x(buf: &ratatui::buffer::Buffer, y: u16, needle: &str) -> Option<u16> {
+    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+    let byte_idx = row.find(needle)?;
+    Some(unicode_width::UnicodeWidthStr::width(&row[..byte_idx]) as u16)
+}
+
+fn make_tool(
+    id: &str,
+    kind: &str,
+    verb_done: &str,
+    verb_active: &str,
+    target: &str,
+    status: &str,
+) -> agy_protocol::session::ToolCallView {
+    agy_protocol::session::ToolCallView {
+        id: id.into(),
+        kind: kind.into(),
+        verb_done: verb_done.into(),
+        verb_active: verb_active.into(),
+        badge_glyph: "RS".into(),
+        badge_role: "rust".into(),
+        target: target.into(),
+        line_range: None,
+        added: 0,
+        removed: 0,
+        status: status.into(),
+        error_preview: None,
+        raw_output: None,
+        expanded: false,
+    }
+}
+
+#[test]
+fn explore_group_dims_and_expands_without_dumping_raw_read_body() {
+    let s1 = sample_session("s1", 1, "Explore tools");
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    let mut r1 = make_tool("r1", "read", "Analyzed", "Analyzing", "/tmp/repo/crates/a.rs", "completed");
+    r1.line_range = Some("L1-40".into());
+    r1.raw_output = Some("RAW_SECRET_FILE_BODY".into());
+    let r2 = make_tool("r2", "read", "Read", "Reading", "/tmp/repo/crates/b.rs", "completed");
+    let r3 = make_tool("r3", "read", "Read", "Reading", "/tmp/repo/crates/c.rs", "completed");
+    let g1 = make_tool("g1", "search", "Searched", "Searching", "ToolCallView", "completed");
+    let g2 = make_tool("g2", "search", "Searched", "Searching", "details_hitboxes", "completed");
+
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1,
+        messages: vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: "Done.".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: vec![r1, r2, r3, g1, g2],
+            is_recovered: false,
+        }],
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 1,
+    });
+
+    let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
+    let screen = lines.join("\n");
+    let row_y = lines
+        .iter()
+        .position(|l| l.contains("Read 3 files, searched 2 patterns"))
+        .unwrap_or_else(|| panic!("missing grouped explore row:\n{screen}")) as u16;
+    assert!(lines[row_y as usize].contains("▸"), "expected collapsed arrow: {}", lines[row_y as usize]);
+    assert!(!screen.contains("[RS]"), "badge should be removed:\n{screen}");
+    assert!(!screen.contains("##L"), "double hash must not appear:\n{screen}");
+    assert!(!screen.contains("RAW_SECRET_FILE_BODY"), "read body leaked:\n{screen}");
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let text_x = find_cell_x(&buf, row_y, "Read 3 files").unwrap();
+    let cell = &buf[(text_x, row_y)];
+    assert!(cell.modifier.contains(ratatui::style::Modifier::DIM), "group row must be dimmed");
+    assert_ne!(
+        cell.fg,
+        crate::theme::to_ratatui_color(theme.palette.text_primary),
+        "group row must not use bright primary foreground"
+    );
+
+    // Click the grouped header row hitbox to expand.
+    let (rect, _, _) = app
+        .view
+        .hit_map
+        .details_hitboxes
+        .iter()
+        .find(|(_, key, _)| key.starts_with("toolgrp:"))
+        .cloned()
+        .expect("missing toolgrp hitbox");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: rect.x + 2,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let (expanded_lines, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_100);
+    let exp_screen = expanded_lines.join("\n");
+    assert!(exp_screen.contains("▾"), "expected expanded arrow:\n{exp_screen}");
+    assert!(exp_screen.contains("⎿  Read crates/a.rs#L1-40"), "missing relative path + #L range:\n{exp_screen}");
+    assert!(exp_screen.contains("⎿  Searched ToolCallView"), "missing search child:\n{exp_screen}");
+    assert!(!exp_screen.contains("RAW_SECRET_FILE_BODY"), "expanded read must not dump raw body:\n{exp_screen}");
+}
+
+#[test]
+fn edit_group_summarizes_counts_and_expands_compact_diff() {
+    let s1 = sample_session("s1", 1, "Edit tools");
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    let mut e1 = make_tool("e1", "edit", "Edited", "Editing", "/tmp/repo/src/a.rs", "completed");
+    e1.added = 3;
+    e1.removed = 1;
+    e1.raw_output = Some("- old_line\n+ new_line".into());
+    let mut e2 = make_tool("e2", "edit", "Edited", "Editing", "/tmp/repo/src/b.rs", "completed");
+    e2.added = 2;
+    e2.removed = 4;
+    e2.raw_output = Some("- bye\n+ hello".into());
+
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1,
+        messages: vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: "Updated.".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: vec![e1, e2],
+            is_recovered: false,
+        }],
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 1,
+    });
+
+    let (collapsed, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
+    let col_screen = collapsed.join("\n");
+    assert!(col_screen.contains("Edited 2 files (a.rs, b.rs) +5 -5 ▸"), "unexpected edit summary:\n{col_screen}");
+    assert!(!col_screen.contains("- old_line"), "diff should start collapsed:\n{col_screen}");
+
+    // Ctrl+O toggles all details open.
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), 1_050);
+    let (expanded, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_100);
+    let exp_screen = expanded.join("\n");
+    assert!(exp_screen.contains("Edited 2 files (a.rs, b.rs) +5 -5 ▾"), "missing expanded edit header:\n{exp_screen}");
+    assert!(exp_screen.contains("⎿  Edited src/a.rs +3 -1"), "missing child edit header:\n{exp_screen}");
+    assert!(exp_screen.contains("- old_line"), "missing removed diff preview:\n{exp_screen}");
+    assert!(exp_screen.contains("+ new_line"), "missing added diff preview:\n{exp_screen}");
+}
+
+#[test]
+fn failed_tool_splits_group_and_renders_expanded_in_red() {
+    let s1 = sample_session("s1", 1, "Error hoist");
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    let r1 = make_tool("r1", "read", "Read", "Reading", "/tmp/repo/a.rs", "completed");
+    let r2 = make_tool("r2", "read", "Read", "Reading", "/tmp/repo/b.rs", "completed");
+    let mut fail = make_tool("r3", "read", "Read", "Reading", "/tmp/repo/missing.rs", "failed");
+    fail.error_preview = Some("file does not exist".into());
+    let r4 = make_tool("r4", "read", "Read", "Reading", "/tmp/repo/c.rs", "completed");
+
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1,
+        messages: vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: vec![r1, r2, fail, r4],
+            is_recovered: false,
+        }],
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 1,
+    });
+
+    let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
+    let screen = lines.join("\n");
+    assert!(screen.contains("Read 2 files (a.rs, b.rs) ▸"), "expected leading read group:\n{screen}");
+    let fail_y = lines
+        .iter()
+        .position(|l| l.contains("✗ Read missing.rs ▾"))
+        .unwrap_or_else(|| panic!("expected hoisted failed read:\n{screen}")) as u16;
+    assert!(screen.contains("⎿  file does not exist"), "error preview must render expanded:\n{screen}");
+    assert!(screen.contains("· Read c.rs"), "expected trailing single read:\n{screen}");
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let x_col = find_cell_x(&buf, fail_y, "✗").unwrap();
+    assert_eq!(buf[(x_col, fail_y)].fg, crate::theme::to_ratatui_color(theme.palette.alert_red));
+}
+
+#[test]
+fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
+    let s1 = sample_session("s1", 1, "Live stream");
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.viewed_session_id = Some(s1.id.clone());
+
+    let r1 = make_tool("r1", "read", "Read", "Reading", "/tmp/repo/a.rs", "completed");
+    let r2 = make_tool("r2", "read", "Read", "Reading", "/tmp/repo/b.rs", "running");
+
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1,
+        messages: vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: vec![r1, r2],
+            is_recovered: false,
+        }],
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 1,
+    });
+
+    let now_ms = 1_000;
+    let spinner = crate::app::spinner_frame(now_ms);
+    let (live_lines, _) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms);
+    let live_screen = live_lines.join("\n");
+    assert!(
+        live_screen.contains(&format!("{spinner} Reading 2 files (b.rs) ▸")),
+        "expected live spinner + active target:\n{live_screen}"
+    );
+
+    // Complete second read and confirm dimmed settled line.
+    app.replica.active_detail.as_mut().unwrap().messages[0].tool_calls[1].status = "completed".into();
+    let (done_lines, done_buf) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms + 500);
+    let done_screen = done_lines.join("\n");
+    let done_y = done_lines
+        .iter()
+        .position(|l| l.contains("· Read 2 files (a.rs, b.rs) ▸"))
+        .unwrap_or_else(|| panic!("expected settled group row:\n{done_screen}")) as u16;
+    let dot_x = find_cell_x(&done_buf, done_y, "·").unwrap();
+    assert!(done_buf[(dot_x, done_y)].modifier.contains(ratatui::style::Modifier::DIM));
+}

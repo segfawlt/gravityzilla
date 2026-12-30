@@ -277,9 +277,9 @@ impl SessionTranscript {
         if let Some(&idx) = self.id_index.get(message_id) {
             let msg = &mut self.messages[idx];
             if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tool_call.id) {
-                msg.tool_calls[pos] = tool_call;
+                msg.tool_calls[pos].merge_update(tool_call);
             } else {
-                msg.tool_calls.push(tool_call);
+                msg.tool_calls.push(tool_call.with_fallbacks());
             }
             return msg.clone();
         }
@@ -289,7 +289,7 @@ impl SessionTranscript {
             text: String::new(),
             thought: None,
             created_at_ms: now_ms,
-            tool_calls: vec![tool_call],
+            tool_calls: vec![tool_call.with_fallbacks()],
             is_recovered: false,
         };
         self.fold_message(msg.clone());
@@ -1200,5 +1200,102 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_tool_call_merges_partial_update_without_losing_metadata() {
+        let mut tr = SessionTranscript::new(SessionId::from("sess-tc"));
+        let initial = ToolCallView {
+            id: "tc-1".into(),
+            kind: "read".into(),
+            verb_done: "Read".into(),
+            verb_active: "Reading".into(),
+            badge_glyph: "RS".into(),
+            badge_role: "rust".into(),
+            target: "/repo/src/lib.rs".into(),
+            line_range: Some("L10-50".into()),
+            added: 0,
+            removed: 0,
+            status: "running".into(),
+            error_preview: None,
+            raw_output: None,
+            expanded: false,
+        };
+        tr.upsert_tool_call("a-1", initial, 100);
+
+        let partial = ToolCallView {
+            id: "tc-1".into(),
+            status: "completed".into(),
+            ..Default::default()
+        };
+        let merged = tr.upsert_tool_call("a-1", partial, 200);
+        let tc = &merged.tool_calls[0];
+        assert_eq!(tc.kind, "read");
+        assert_eq!(tc.verb_done, "Read");
+        assert_eq!(tc.verb_active, "Reading");
+        assert_eq!(tc.badge_glyph, "RS");
+        assert_eq!(tc.badge_role, "rust");
+        assert_eq!(tc.target, "/repo/src/lib.rs");
+        assert_eq!(tc.line_range.as_deref(), Some("L10-50"));
+        assert_eq!(tc.status, "completed");
+
+        // Partial 2-step read completion carrying raw_output must not leak file body.
+        let partial_read_out = ToolCallView {
+            id: "tc-1".into(),
+            status: "completed".into(),
+            raw_output: Some("SECRET_READ_CONTENT".into()),
+            ..Default::default()
+        };
+        let merged_read_out = tr.upsert_tool_call("a-1", partial_read_out, 250);
+        assert_eq!(merged_read_out.tool_calls[0].raw_output, None);
+
+        // Fallback "execute" update with empty target also preserves initial identity.
+        let fallback_exec = ToolCallView {
+            id: "tc-1".into(),
+            kind: "execute".into(),
+            verb_done: "Ran".into(),
+            verb_active: "Running".into(),
+            badge_glyph: "·".into(),
+            badge_role: "cmd".into(),
+            status: "completed".into(),
+            ..Default::default()
+        };
+        let merged_exec = tr.upsert_tool_call("a-1", fallback_exec, 260);
+        assert_eq!(merged_exec.tool_calls[0].kind, "read");
+        assert_eq!(merged_exec.tool_calls[0].verb_done, "Read");
+
+        // Fallback run update with empty target also preserves initial identity.
+        let fallback_patch = ToolCallView {
+            id: "tc-1".into(),
+            kind: "run".into(),
+            verb_done: "Ran".into(),
+            verb_active: "Running".into(),
+            badge_glyph: "·".into(),
+            badge_role: "cmd".into(),
+            status: "failed".into(),
+            error_preview: Some("permission denied".into()),
+            ..Default::default()
+        };
+        let merged2 = tr.upsert_tool_call("a-1", fallback_patch, 300);
+        let tc2 = &merged2.tool_calls[0];
+        assert_eq!(tc2.kind, "read");
+        assert_eq!(tc2.target, "/repo/src/lib.rs");
+        assert_eq!(tc2.line_range.as_deref(), Some("L10-50"));
+        assert_eq!(tc2.status, "failed");
+        assert_eq!(tc2.error_preview.as_deref(), Some("permission denied"));
+
+        // Fresh insert with empty fields receives fallback labels.
+        let fresh = tr.upsert_tool_call(
+            "a-1",
+            ToolCallView {
+                id: "tc-2".into(),
+                status: "running".into(),
+                ..Default::default()
+            },
+            350,
+        );
+        assert_eq!(fresh.tool_calls[1].kind, "run");
+        assert_eq!(fresh.tool_calls[1].verb_done, "Ran");
+        assert_eq!(fresh.tool_calls[1].verb_active, "Running");
     }
 }

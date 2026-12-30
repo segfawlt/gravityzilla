@@ -566,9 +566,9 @@ impl ReplicaStore {
                         }
                         if let Some(tc) = tool_call {
                             if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tc.id) {
-                                msg.tool_calls[pos] = tc;
+                                msg.tool_calls[pos].merge_update(tc);
                             } else {
-                                msg.tool_calls.push(tc);
+                                msg.tool_calls.push(tc.with_fallbacks());
                             }
                         }
                     } else if has_update {
@@ -578,7 +578,7 @@ impl ReplicaStore {
                             text: text_delta,
                             thought: thought_delta,
                             created_at_ms: now_ms,
-                            tool_calls: tool_call.into_iter().collect(),
+                            tool_calls: tool_call.map(|tc| tc.with_fallbacks()).into_iter().collect(),
                             is_recovered: false,
                         });
                     }

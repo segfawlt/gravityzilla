@@ -227,16 +227,10 @@ pub fn tool_call_glyph<'a>(
     th: &ThemeStyles,
 ) -> (&'a str, Style) {
     let st = tc.status.to_ascii_lowercase();
-    let kind = tc.kind.to_ascii_lowercase();
     let p = &th.palette;
 
     if st == "running" || st == "pending" || st == "in_progress" {
-        (
-            spinner,
-            Style::default()
-                .fg(to_ratatui_color(p.accent_primary))
-                .add_modifier(Modifier::BOLD),
-        )
+        (spinner, Style::default().fg(to_ratatui_color(p.accent_primary)))
     } else if st == "failed" || st == "error" {
         (
             "✗",
@@ -244,29 +238,8 @@ pub fn tool_call_glyph<'a>(
                 .fg(to_ratatui_color(p.alert_red))
                 .add_modifier(Modifier::BOLD),
         )
-    } else if kind.contains("search")
-        || kind.contains("grep")
-        || kind.contains("glob")
-        || kind.contains("find")
-    {
-        (
-            "✱",
-            Style::default().fg(to_ratatui_color(p.accent_secondary)),
-        )
-    } else if kind.contains("read") || kind.contains("view") || kind.contains("skill") {
-        ("→", th.muted_style())
-    } else if kind.contains("edit")
-        || kind.contains("write")
-        || kind.contains("patch")
-        || kind.contains("web")
-        || kind.contains("fetch")
-    {
-        (
-            "◈",
-            Style::default().fg(to_ratatui_color(p.accent_primary)),
-        )
     } else {
-        ("✓", Style::default().fg(to_ratatui_color(p.alert_green)))
+        ("·", th.faint_style())
     }
 }
 
