@@ -916,6 +916,9 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('z') => crate::reduce::action::trigger_newest_undo(app),
+        KeyCode::Char('c') if !app.view.fullscreen_board => {
+            crate::reduce::action::cancel_active_task(app)
+        }
         KeyCode::Char('q') => {
             app.should_quit = true;
             vec![HubCommand::Quit]

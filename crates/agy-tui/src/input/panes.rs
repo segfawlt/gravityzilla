@@ -1,4 +1,4 @@
-use agy_protocol::session::{PromptDelivery, SessionId, SessionPhase, SessionSummaryLite};
+use agy_protocol::session::{PromptDelivery, SessionId, SessionSummaryLite};
 use agy_protocol::triage::TriageBucket;
 use agy_protocol::wire::{
     AgyCommandRequest, BtwActionRequest, CreateSessionRequest, PatchTriageRequest,
@@ -414,12 +414,6 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
         .as_ref()
         .and_then(|d| d.active_btw_tab.clone())
         .unwrap_or_else(|| "btw-1".to_string());
-    let tab_working = app
-        .replica
-        .active_detail
-        .as_ref()
-        .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
-        .is_some_and(|t| t.working);
 
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
         if let Some(tabs) = app.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
@@ -518,17 +512,9 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
     match app.view.btw_editor.vim_mode() {
         VimMode::Insert => match key.code {
             KeyCode::Esc => {
-                if app.view.btw_editor.is_empty() {
-                    if tab_working {
-                        return vec![HubCommand::BtwAction {
-                            session_id: sid,
-                            req: BtwActionRequest::AbortTab { tab_id: active_tab },
-                        }];
-                    }
-                    if app.view.fullscreen_btw {
-                        app.view.fullscreen_btw = false;
-                        return Vec::new();
-                    }
+                if app.view.btw_editor.is_empty() && app.view.fullscreen_btw {
+                    app.view.fullscreen_btw = false;
+                    return Vec::new();
                 }
                 app.view.btw_editor.enter_normal_mode();
                 Vec::new()
@@ -599,11 +585,6 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         VimMode::VisualChar | VimMode::VisualLine
                     ) {
                         app.view.btw_editor.enter_normal_mode();
-                    } else if tab_working {
-                        return vec![HubCommand::BtwAction {
-                            session_id: sid,
-                            req: BtwActionRequest::AbortTab { tab_id: active_tab },
-                        }];
                     } else if app.view.fullscreen_btw {
                         app.view.fullscreen_btw = false;
                     } else {
@@ -775,21 +756,8 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                     app.view.visual_select.clear();
                     return Vec::new();
                 }
-                let cancel_id = if app.view.composer_editor.is_empty() {
-                    crate::queries::sessions::active_summary(&app.replica, &app.view).and_then(|active| {
-                        matches!(
-                            active.phase,
-                            SessionPhase::Working | SessionPhase::WaitingInput
-                        )
-                        .then(|| active.id.clone())
-                    })
-                } else {
-                    None
-                };
                 app.view.composer_editor.enter_normal_mode();
-                cancel_id
-                    .map(|id| vec![HubCommand::CancelTurn(id)])
-                    .unwrap_or_default()
+                Vec::new()
             }
             KeyCode::Char('v') | KeyCode::Char('V')
                 if ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
@@ -878,15 +846,6 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                         app.view.composer_editor.enter_normal_mode();
                     } else {
                         app.view.composer_editor.reset_transient_vim_state();
-                        if app.view.composer_editor.is_empty()
-                            && let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
-                            && matches!(
-                                active.phase,
-                                SessionPhase::Working | SessionPhase::WaitingInput
-                            )
-                        {
-                            return vec![HubCommand::CancelTurn(active.id.clone())];
-                        }
                     }
                     Vec::new()
                 }

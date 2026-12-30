@@ -518,6 +518,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     if key_matches(&key, &km.toast_undo) {
         return crate::reduce::action::trigger_newest_undo(app);
     }
+    if !app.view.fullscreen_board && key_matches(&key, &km.cancel_turn) {
+        return crate::reduce::action::cancel_active_task(app);
+    }
     if app.view.fullscreen_board {
         return crate::input::board::handle_board_key(app, key, now_ms);
     }
