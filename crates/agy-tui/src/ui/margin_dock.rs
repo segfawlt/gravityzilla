@@ -1587,7 +1587,7 @@ mod tests {
         let mut max_scroll = 0usize;
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|frame| {
-            let (mm, _) = render_right_dock(
+            let metrics = render_right_dock(
                 frame,
                 frame.area(),
                 replica,
@@ -1597,7 +1597,7 @@ mod tests {
                 1000,
                 &mut hit_map,
             );
-            max_scroll = mm.unwrap_or(0);
+            max_scroll = metrics.margin_max_scroll.unwrap_or(0);
         })
         .unwrap();
         let body = hit_map.pane_rects[2];
