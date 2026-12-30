@@ -5,6 +5,7 @@ module: pi/extensions/_shared/details-parser.ts
 tags: [pi-extensions, details-dropdown, markdown, parser, backticks, commonmark, margin]
 problem_type: logic-error
 date: 2026-12-22
+last_updated: 2026-12-30
 ---
 
 # Inline Backtick `<details>` Mentions Break `parseDetailsBlocks` Tag Balancing
@@ -38,9 +39,10 @@ Masking inline code spans prevents `` `<details>` `` from pushing a bogus unclos
 
 - In `pi/extensions/details-dropdown/tests/details-dropdown.test.mjs`, assert `parseDetailsBlocks` and `AssistantMessageComponent` handle inline `` `<details>` ``, `` `<details open>` ``, `` `</details>` ``, double-backtick `` `` `<details>` `` ``, unmatched stray backticks, and paragraph lines starting with `` `<details>` ``.
 - In `config/plugins/margin/tests/margin.test.mjs` and `pi/extensions/_shared/tests/shared.test.mjs`, assert visible prose mentioning `` `<details>` `` above `**Next:**` followed by a `Tech proof` block mentioning `` `</details>` `` and `**Picks:** 1A` still classifies as `next_step`.
+- The Rust port in `crates/agy-tui/src/widgets/details_parser.rs` repeated the omission until `mask_inline_code_spans` and the backtick fence info-string guard (`if first == b'\`' && trimmed[count..].contains('\`')`) were added with regression test `ignores_inline_backtick_details_and_single_line_triple_backticks`.
 
-See also: [Margin Follow-Up Classification Requires Unclamped Next Text, Details Stripping, and Worker-Gated Pause Flags](./margin-followup-classification-and-pause-gating.md).
+See also: [Margin Follow-Up Classification Requires Unclamped Next Text, Details Stripping, and Worker-Gated Pause Flags](./margin-followup-classification-and-pause-gating.md) and [Terminal Markdown Wrapping, GFM Escaped Pipes in Backticks, Inline-Code Background, and UTF-8 Backslash Skips](./agy-tui-markdown-wrap-table-pipes-and-utf8-escapes.md).
 
 ## References
 
-0
+1
