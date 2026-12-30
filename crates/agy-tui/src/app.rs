@@ -202,10 +202,6 @@ impl App {
         crate::queries::sessions::active_messages(&self.replica, &self.view)
     }
 
-    pub fn attributed_working_session(&self) -> Option<&SessionSummaryLite> {
-        crate::queries::sessions::attributed_working_session(&self.replica, &self.view)
-    }
-
     pub fn triage_ordered_active_ids(&self) -> Vec<SessionId> {
         crate::queries::sessions::triage_ordered_active_ids(&self.replica, &self.view)
     }

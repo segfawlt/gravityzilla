@@ -14,9 +14,7 @@ use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, RightDockMode, RightDockTabHit, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
-use crate::queries::sessions::{
-    active_summary, attributed_working_session, is_detail_open, shortcuts_visible,
-};
+use crate::queries::sessions::{active_summary, is_detail_open, shortcuts_visible};
 use crate::queries::telemetry::{
     TelemetryThresholds, health_telemetry, outcome_tone, select_weekly_bucket, session_phase_tone,
 };
@@ -1649,32 +1647,42 @@ pub(crate) fn render_pinned_quota_hud(
     let health = health_telemetry(summary, detail_margin);
 
     let mut status_spans: Vec<Span<'static>> = Vec::new();
-    if let Some(worker) = attributed_working_session(replica, view) {
-        let elapsed = format_elapsed(worker.started_work_at_ms, now_ms);
-        let slot = worker
-            .lifecycle
-            .slot_number()
-            .map(|n| format!("#{n} "))
-            .unwrap_or_default();
-        status_spans.push(Span::styled(
-            format!("{slot}working · {elapsed}"),
-            th.tone_style(SemanticTone::AccentPrimary, true),
-        ));
-    } else if let Some(active) = summary {
+    if let Some(active) = summary {
         let slot = active
             .lifecycle
             .slot_number()
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
-        let (state_txt, st_style) = match active.phase {
-            SessionPhase::Aborted => ("aborted", th.tone_style(SemanticTone::CriticalRed, true)),
-            SessionPhase::Failed => ("failed", th.tone_style(SemanticTone::CriticalRed, true)),
-            SessionPhase::WaitingInput => {
-                ("waiting", th.tone_style(SemanticTone::WarningAmber, true))
+        match active.phase {
+            SessionPhase::Working => {
+                let elapsed = format_elapsed(active.started_work_at_ms, now_ms);
+                status_spans.push(Span::styled(
+                    format!("{slot}working · {elapsed}"),
+                    th.tone_style(SemanticTone::AccentPrimary, true),
+                ));
             }
-            _ => ("idle", th.muted_style()),
-        };
-        status_spans.push(Span::styled(format!("{slot}{state_txt}"), st_style));
+            SessionPhase::Aborted => {
+                status_spans.push(Span::styled(
+                    format!("{slot}aborted"),
+                    th.tone_style(SemanticTone::CriticalRed, true),
+                ));
+            }
+            SessionPhase::Failed => {
+                status_spans.push(Span::styled(
+                    format!("{slot}failed"),
+                    th.tone_style(SemanticTone::CriticalRed, true),
+                ));
+            }
+            SessionPhase::WaitingInput => {
+                status_spans.push(Span::styled(
+                    format!("{slot}waiting"),
+                    th.tone_style(SemanticTone::WarningAmber, true),
+                ));
+            }
+            SessionPhase::Idle => {
+                status_spans.push(Span::styled(format!("{slot}idle"), th.muted_style()));
+            }
+        }
     } else {
         status_spans.push(Span::styled("idle", th.muted_style()));
     }
@@ -2101,6 +2109,94 @@ mod tests {
         assert!(
             tight[..tight_end].iter().all(|l| !l.is_empty()),
             "tight preview should add zero optional blanks"
+        );
+    }
+
+    #[test]
+    fn pinned_quota_hud_scopes_working_timer_to_viewed_session() {
+        let mut s1 = make_session("s1", SessionPhase::Working);
+        s1.started_work_at_ms = Some(1_000);
+        let s1_id = s1.id.clone();
+
+        let mut s2 = make_session("s2", SessionPhase::Idle);
+        s2.lifecycle = LifecycleState::Active {
+            slot_number: Some(2),
+            parked: false,
+        };
+        s2.margin_preview = MarginPreview {
+            steps_done: 2,
+            steps_total: 3,
+            ..Default::default()
+        };
+        let s2_id = s2.id.clone();
+
+        let mut s3 = make_session("s3", SessionPhase::WaitingInput);
+        s3.lifecycle = LifecycleState::Active {
+            slot_number: Some(3),
+            parked: false,
+        };
+        let s3_id = s3.id.clone();
+
+        let mut replica = ReplicaStore::default();
+        replica.sessions.insert(s1_id.clone(), s1);
+        replica.sessions.insert(s2_id.clone(), s2);
+        replica.sessions.insert(s3_id.clone(), s3);
+
+        let th = test_theme();
+        let render_status_row = |view: &ClientViewState| -> String {
+            let mut hit_map = UiHitMap::default();
+            let mut term = Terminal::new(TestBackend::new(36, 3)).unwrap();
+            term.draw(|frame| {
+                render_pinned_quota_hud(
+                    frame,
+                    Rect::new(0, 0, 36, 3),
+                    &replica,
+                    view,
+                    &th,
+                    15_000,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let mut row = String::new();
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, 2)].symbol();
+                row.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            row.trim_end().to_string()
+        };
+
+        let mut view = ClientViewState::new("/tmp/repo".into(), None);
+
+        view.switch_session_draft(Some(&s1_id));
+        let row1 = render_status_row(&view);
+        assert!(row1.contains("#1 working · 14s"), "unexpected s1 row: {row1:?}");
+
+        view.switch_session_draft(Some(&s2_id));
+        let row2 = render_status_row(&view);
+        assert!(row2.contains("#2 idle · 2/3"), "unexpected s2 row: {row2:?}");
+        assert!(
+            !row2.contains("working") && !row2.contains("14s") && !row2.contains("#1"),
+            "s2 leaked s1 timer: {row2:?}"
+        );
+
+        view.switch_session_draft(Some(&s3_id));
+        let row3 = render_status_row(&view);
+        assert!(row3.contains("#3 waiting"), "unexpected s3 row: {row3:?}");
+        assert!(
+            !row3.contains("working") && !row3.contains("#1"),
+            "s3 leaked s1 timer: {row3:?}"
+        );
+
+        view.switch_session_draft(None);
+        let row_draft = render_status_row(&view);
+        assert_eq!(row_draft, "idle", "unexpected draft row: {row_draft:?}");
+        assert!(
+            !row_draft.contains("working") && !row_draft.contains("#1"),
+            "draft leaked s1 timer: {row_draft:?}"
         );
     }
 }
