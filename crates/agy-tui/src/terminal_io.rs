@@ -1,3 +1,4 @@
+use crate::widgets::dms_theme::{RgbColor, TerminalOscPalette};
 use agy_protocol::session::AttachmentPayload;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -28,6 +29,10 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 
 pub const BARE_ALT_MAX_MS: u64 = 250;
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const OSC_PALETTE_QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]4;2;?\x07\x1b]4;3;?\x07\x1b]4;4;?\x07\x1b]4;5;?\x07\x1b]4;6;?\x07\x1b]4;7;?\x07\x1b[c";
+const OSC_PROBE_MIN_TIMEOUT: Duration = Duration::from_millis(250);
+const OSC_PROBE_MAX_TIMEOUT: Duration = Duration::from_millis(1500);
+const OSC_PROBE_MAX_BYTES: usize = 4096;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIPBOARD_LIST_TIMEOUT: Duration = Duration::from_secs(1);
 const IMAGE_MIME_PRIORITY: &[(&str, &str)] = &[
@@ -41,6 +46,240 @@ const IMAGE_MIME_PRIORITY: &[(&str, &str)] = &[
 pub struct TerminalCaps {
     pub is_tty: bool,
     pub kitty_keyboard: bool,
+    pub terminal_palette: Option<TerminalOscPalette>,
+}
+
+fn parse_xparse_channel(part: &str) -> Option<u8> {
+    if part.is_empty() || part.len() > 4 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u16::from_str_radix(part, 16).ok()?;
+    Some(match part.len() {
+        1 => (v * 17) as u8,
+        2 => v as u8,
+        3 => (v >> 4) as u8,
+        4 => (v >> 8) as u8,
+        _ => return None,
+    })
+}
+
+pub fn parse_osc_color_spec(raw: &str) -> Option<RgbColor> {
+    let s = raw.trim();
+    if let Some(rest) = s
+        .as_bytes()
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case(b"rgb:"))
+        .map(|_| &s[4..])
+    {
+        let mut parts = rest.split('/');
+        let r = parse_xparse_channel(parts.next()?)?;
+        let g = parse_xparse_channel(parts.next()?)?;
+        let b = parse_xparse_channel(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(RgbColor::new(r, g, b));
+    }
+    if let Some(rest) = s
+        .as_bytes()
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case(b"rgba:"))
+        .map(|_| &s[5..])
+    {
+        let mut parts = rest.split('/');
+        let r = parse_xparse_channel(parts.next()?)?;
+        let g = parse_xparse_channel(parts.next()?)?;
+        let b = parse_xparse_channel(parts.next()?)?;
+        let _a = parse_xparse_channel(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(RgbColor::new(r, g, b));
+    }
+    if s.len() == 13 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = parse_xparse_channel(&s[1..5])?;
+        let g = parse_xparse_channel(&s[5..9])?;
+        let b = parse_xparse_channel(&s[9..13])?;
+        return Some(RgbColor::new(r, g, b));
+    }
+    RgbColor::from_hex(s)
+}
+
+pub fn parse_osc_palette_stream(buf: &[u8]) -> (Option<TerminalOscPalette>, bool) {
+    let mut fg: Option<RgbColor> = None;
+    let mut bg: Option<RgbColor> = None;
+    let mut ansi: [Option<RgbColor>; 8] = [None; 8];
+    let mut saw_da1 = false;
+    let mut i = 0usize;
+
+    while i < buf.len() {
+        if buf[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= buf.len() {
+            break;
+        }
+        match buf[i + 1] {
+            b']' => {
+                let start = i + 2;
+                let mut j = start;
+                let mut found: Option<(usize, usize)> = None;
+                let mut aborted_at: Option<usize> = None;
+                while j < buf.len() {
+                    if buf[j] == 0x07 {
+                        found = Some((j, j + 1));
+                        break;
+                    }
+                    if buf[j] == 0x1b {
+                        if j + 1 >= buf.len() {
+                            break;
+                        }
+                        if buf[j + 1] == b'\\' {
+                            found = Some((j, j + 2));
+                            break;
+                        }
+                        aborted_at = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_esc) = aborted_at {
+                    i = next_esc;
+                    continue;
+                }
+                let Some((end, next)) = found else {
+                    break;
+                };
+                if let Ok(payload) = std::str::from_utf8(&buf[start..end]) {
+                    if let Some(spec) = payload.strip_prefix("10;") {
+                        if let Some(c) = parse_osc_color_spec(spec) {
+                            fg = Some(c);
+                        }
+                    } else if let Some(spec) = payload.strip_prefix("11;") {
+                        if let Some(c) = parse_osc_color_spec(spec) {
+                            bg = Some(c);
+                        }
+                    } else if let Some(rest) = payload.strip_prefix("4;")
+                        && let Some((idx_s, spec)) = rest.split_once(';')
+                        && let Ok(idx) = idx_s.parse::<usize>()
+                        && idx < 8
+                        && let Some(c) = parse_osc_color_spec(spec)
+                    {
+                        ansi[idx] = Some(c);
+                    }
+                }
+                i = next;
+            }
+            b'[' => {
+                if i + 2 >= buf.len() {
+                    break;
+                }
+                if buf[i + 2] == b'?' {
+                    let mut j = i + 3;
+                    while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
+                        j += 1;
+                    }
+                    if j >= buf.len() {
+                        break;
+                    }
+                    if buf[j] == b'c' {
+                        saw_da1 = true;
+                    }
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let palette = fg
+        .zip(bg)
+        .map(|(foreground, background)| TerminalOscPalette {
+            foreground,
+            background,
+            ansi,
+        });
+    (palette, saw_da1)
+}
+
+#[cfg(unix)]
+fn probe_terminal_osc_palette_fds(
+    read_fd: std::os::fd::RawFd,
+    out: &mut impl Write,
+    timeout: Duration,
+) -> Option<TerminalOscPalette> {
+    out.write_all(OSC_PALETTE_QUERY).ok()?;
+    out.flush().ok()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+
+    while buf.len() < OSC_PROBE_MAX_BYTES {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if prc == 0 {
+            break;
+        }
+        let room = OSC_PROBE_MAX_BYTES.saturating_sub(buf.len()).min(tmp.len());
+        let n = unsafe { libc::read(read_fd, tmp.as_mut_ptr().cast(), room) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let kind = io::Error::last_os_error().kind();
+            if kind == io::ErrorKind::Interrupted || kind == io::ErrorKind::WouldBlock {
+                continue;
+            }
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+        let (pal, saw_da1) = parse_osc_palette_stream(&buf);
+        if saw_da1 {
+            return pal;
+        }
+    }
+
+    parse_osc_palette_stream(&buf).0
+}
+
+fn probe_terminal_osc_palette_with_timeout(timeout: Duration) -> Option<TerminalOscPalette> {
+    if std::env::var("TERM").is_ok_and(|v| v == "dumb")
+        || std::env::var("AGY_NO_OSC_QUERY").is_ok_and(|v| v == "1")
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        probe_terminal_osc_palette_fds(libc::STDIN_FILENO, &mut io::stdout(), timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = timeout;
+        None
+    }
 }
 
 pub struct TerminalGuard {
@@ -81,15 +320,24 @@ fn install_terminal_panic_hook() {
 impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-        let kitty_keyboard = if is_tty {
-            supports_keyboard_enhancement().unwrap_or(false)
-        } else {
-            false
-        };
-        if is_tty {
+        let (terminal_palette, kitty_keyboard) = if is_tty {
             install_terminal_panic_hook();
             enable_raw_mode()?;
             ACTIVE_TTY_GUARD.store(true, Ordering::SeqCst);
+            let kitty_t0 = Instant::now();
+            let (kitty_keyboard, terminal_answers_da1) = match supports_keyboard_enhancement() {
+                Ok(supported) => (supported, true),
+                Err(_) => (false, false),
+            };
+            let kitty_elapsed = kitty_t0.elapsed();
+            let osc_timeout = kitty_elapsed
+                .saturating_mul(4)
+                .clamp(OSC_PROBE_MIN_TIMEOUT, OSC_PROBE_MAX_TIMEOUT);
+            let terminal_palette = if terminal_answers_da1 {
+                probe_terminal_osc_palette_with_timeout(osc_timeout)
+            } else {
+                None
+            };
             let mut stdout = io::stdout();
             if let Err(e) = execute!(
                 stdout,
@@ -114,11 +362,15 @@ impl TerminalGuard {
                     return Err(e);
                 }
             }
-        }
+            (terminal_palette, kitty_keyboard)
+        } else {
+            (None, false)
+        };
         Ok(Self {
             caps: TerminalCaps {
                 is_tty,
                 kitty_keyboard,
+                terminal_palette,
             },
             restored: false,
         })
@@ -1259,5 +1511,120 @@ mod tests {
         assert!(!ACTIVE_TTY_GUARD.load(Ordering::SeqCst));
         assert!(!ACTIVE_KITTY_GUARD.load(Ordering::SeqCst));
         assert!(!restore_terminal_from_atomics());
+    }
+
+    #[test]
+    fn parses_osc_color_specs_and_stream_variants() {
+        assert_eq!(
+            parse_osc_color_spec("rgb:0c0c/0e0e/1212"),
+            Some(RgbColor::new(0x0c, 0x0e, 0x12))
+        );
+        assert_eq!(
+            parse_osc_color_spec("rgb:9800/bc00/fc00"),
+            Some(RgbColor::new(0x98, 0xbc, 0xfc))
+        );
+        assert_eq!(
+            parse_osc_color_spec("rgb:0c/0e/12"),
+            Some(RgbColor::new(0x0c, 0x0e, 0x12))
+        );
+        assert_eq!(
+            parse_osc_color_spec("rgba:1e1e/1e1e/2e2e/ffff"),
+            Some(RgbColor::new(0x1e, 0x1e, 0x2e))
+        );
+        assert_eq!(
+            parse_osc_color_spec("#98bcfc"),
+            Some(RgbColor::new(0x98, 0xbc, 0xfc))
+        );
+        assert_eq!(
+            parse_osc_color_spec("#9800bc00fc00"),
+            Some(RgbColor::new(0x98, 0xbc, 0xfc))
+        );
+
+        let full = b"\x1b]10;rgb:f8f8/f7f7/fdfd\x07\x1b]11;rgb:0c0c/0e0e/1212\x1b\\\x1b]4;4;rgb:7d7d/a6a6/efef\x07\x1b]4;6;#98bcfc\x1b\\\x1b[?62;22c";
+        for split in 1..full.len() {
+            let (_, da1) = parse_osc_palette_stream(&full[..split]);
+            assert!(!da1, "saw da1 early at split {split}");
+        }
+        let (pal, saw_da1) = parse_osc_palette_stream(full);
+        assert!(saw_da1);
+        let pal = pal.expect("full palette");
+        assert_eq!(pal.foreground, RgbColor::new(0xf8, 0xf7, 0xfd));
+        assert_eq!(pal.background, RgbColor::new(0x0c, 0x0e, 0x12));
+        assert_eq!(pal.ansi[4], Some(RgbColor::new(0x7d, 0xa6, 0xef)));
+        assert_eq!(pal.ansi[6], Some(RgbColor::new(0x98, 0xbc, 0xfc)));
+        assert_eq!(pal.ansi[1], None);
+
+        let (fg_bg_only, da1_fg_bg) =
+            parse_osc_palette_stream(b"\x1b]10;#eeeeee\x07\x1b]11;#111111\x07\x1b[?62;c");
+        assert!(da1_fg_bg);
+        let fg_bg_only = fg_bg_only.expect("fg+bg only");
+        assert_eq!(fg_bg_only.foreground, RgbColor::new(0xee, 0xee, 0xee));
+        assert_eq!(fg_bg_only.background, RgbColor::new(0x11, 0x11, 0x11));
+        assert!(fg_bg_only.ansi.iter().all(Option::is_none));
+
+        let (da1_only_pal, da1_only) = parse_osc_palette_stream(b"\x1b[?62;c");
+        assert!(da1_only);
+        assert_eq!(da1_only_pal, None);
+
+        let (stray_pal, stray_da1) =
+            parse_osc_palette_stream(b"\x1b]\x1b]10;#f8f7fd\x07\x1b]11;#0c0e12\x07\x1b[?62;c");
+        assert!(stray_da1);
+        let stray_pal = stray_pal.expect("palette after stray ESC ]");
+        assert_eq!(stray_pal.foreground, RgbColor::new(0xf8, 0xf7, 0xfd));
+        assert_eq!(stray_pal.background, RgbColor::new(0x0c, 0x0e, 0x12));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_terminal_osc_palette_fds_handles_reply_da1_and_timeout() {
+        let make_pipe = || -> (std::os::fd::RawFd, std::os::fd::RawFd) {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            (fds[0], fds[1])
+        };
+
+        let (r, w) = make_pipe();
+        let reply = b"\x1b]10;rgb:f8f8/f7f7/fdfd\x07\x1b]11;rgb:0c0c/0e0e/1212\x07\x1b]4;6;rgb:9898/bcbc/fcfc\x07\x1b[?62;c";
+        assert_eq!(
+            unsafe { libc::write(w, reply.as_ptr().cast(), reply.len()) },
+            reply.len() as isize
+        );
+        let mut out = Vec::new();
+        let pal = probe_terminal_osc_palette_fds(r, &mut out, Duration::from_millis(60))
+            .expect("osc palette");
+        assert_eq!(out, OSC_PALETTE_QUERY);
+        assert_eq!(pal.background, RgbColor::new(0x0c, 0x0e, 0x12));
+        assert_eq!(pal.ansi[6], Some(RgbColor::new(0x98, 0xbc, 0xfc)));
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+
+        let (r, w) = make_pipe();
+        let da1 = b"\x1b[?62;c";
+        assert_eq!(
+            unsafe { libc::write(w, da1.as_ptr().cast(), da1.len()) },
+            da1.len() as isize
+        );
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let pal = probe_terminal_osc_palette_fds(r, &mut out, Duration::from_millis(60));
+        assert_eq!(pal, None);
+        assert!(t0.elapsed() < Duration::from_millis(15));
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+
+        let (r, w) = make_pipe();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let pal = probe_terminal_osc_palette_fds(r, &mut out, Duration::from_millis(60));
+        assert_eq!(pal, None);
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
     }
 }
