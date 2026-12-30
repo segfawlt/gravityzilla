@@ -90,22 +90,6 @@ pub fn active_messages<'a>(replica: &'a ReplicaStore, view: &ClientViewState) ->
         .unwrap_or(&[])
 }
 
-pub fn attributed_working_session<'a>(
-    replica: &'a ReplicaStore,
-    view: &ClientViewState,
-) -> Option<&'a SessionSummaryLite> {
-    if let Some(active) = active_summary(replica, view)
-        && active.phase == SessionPhase::Working
-    {
-        return Some(active);
-    }
-    replica
-        .sessions
-        .values()
-        .filter(|s| s.lifecycle.is_active() && s.phase == SessionPhase::Working)
-        .min_by_key(|s| (s.lifecycle.slot_number().unwrap_or(u16::MAX), &s.id))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarFolderMeta {
     pub key: String,
