@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use agy_core::margin::{
-    margin_input_paths, margin_input_paths_with_homes, read_full_margin_and_tasks,
-    read_full_margin_and_tasks_with_homes,
+    margin_input_paths, margin_input_paths_with_homes, margin_input_paths_with_pstack_home,
+    read_full_margin_and_tasks, read_full_margin_and_tasks_with_homes,
+    read_full_margin_and_tasks_with_pstack_home, resolve_diag_home, resolve_watchdog_home,
 };
 use agy_core::model_catalog::sanitize_antigravity_models;
 use agy_core::server_config::{
@@ -20,8 +21,8 @@ use agy_protocol::session::{
 
 pub const DEFAULT_DISK_CACHE_TTL: Duration = Duration::from_secs(5);
 
-pub type MarginFingerprint = [Option<(u128, u64)>; 6];
-pub type CatalogFingerprint = [Option<(u128, u64)>; 6];
+pub type MarginFingerprint = [Option<(u128, u64, u64)>; 8];
+pub type CatalogFingerprint = [Option<(u128, u64, u64)>; 6];
 type MarginLoadResult = (MarginSummary, Vec<BgTaskInfo>, Option<bool>);
 type MarginCacheGen = (u64, u64);
 
@@ -65,7 +66,7 @@ struct CacheInner {
     stats: DiskCacheStats,
 }
 
-fn stat_fingerprint(path: Option<&Path>) -> Option<(u128, u64)> {
+fn stat_fingerprint(path: Option<&Path>) -> Option<(u128, u64, u64)> {
     let p = path?;
     let meta = fs::symlink_metadata(p).ok()?;
     let mtime_ns = meta
@@ -74,10 +75,17 @@ fn stat_fingerprint(path: Option<&Path>) -> Option<(u128, u64)> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some((mtime_ns, meta.len()))
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((mtime_ns, meta.len(), ino))
 }
 
-pub fn fingerprint_margin_paths(paths: &[Option<PathBuf>; 6]) -> MarginFingerprint {
+pub fn fingerprint_margin_paths(paths: &[Option<PathBuf>; 8]) -> MarginFingerprint {
     [
         stat_fingerprint(paths[0].as_deref()),
         stat_fingerprint(paths[1].as_deref()),
@@ -85,6 +93,8 @@ pub fn fingerprint_margin_paths(paths: &[Option<PathBuf>; 6]) -> MarginFingerpri
         stat_fingerprint(paths[3].as_deref()),
         stat_fingerprint(paths[4].as_deref()),
         stat_fingerprint(paths[5].as_deref()),
+        stat_fingerprint(paths[6].as_deref()),
+        stat_fingerprint(paths[7].as_deref()),
     ]
 }
 
@@ -199,6 +209,42 @@ impl DiskCache {
             Err(g) => g,
         };
         let loaded = read_full_margin_and_tasks(brain_dir, Some(home), Some(acp_session_id), now_ms);
+        self.store_margin_if_gen(acp_session_id, fp, expected_gen, &loaded);
+        loaded
+    }
+
+    pub fn get_or_load_margin_with_pstack_home(
+        &self,
+        acp_session_id: &str,
+        brain_dir: &Path,
+        home: &Path,
+        pstack_home: &Path,
+        now_ms: u64,
+    ) -> (MarginSummary, Vec<BgTaskInfo>, Option<bool>) {
+        let diag_home = resolve_diag_home(home);
+        let watchdog_home = resolve_watchdog_home(home);
+        let paths = margin_input_paths_with_pstack_home(
+            brain_dir,
+            home,
+            &diag_home,
+            &watchdog_home,
+            pstack_home,
+            acp_session_id,
+        );
+        let fp = fingerprint_margin_paths(&paths);
+        let expected_gen = match self.lookup_margin(acp_session_id, fp) {
+            Ok(hit) => return hit,
+            Err(g) => g,
+        };
+        let loaded = read_full_margin_and_tasks_with_pstack_home(
+            brain_dir,
+            Some(home),
+            Some(&diag_home),
+            Some(&watchdog_home),
+            Some(pstack_home),
+            Some(acp_session_id),
+            now_ms,
+        );
         self.store_margin_if_gen(acp_session_id, fp, expected_gen, &loaded);
         loaded
     }
@@ -560,7 +606,7 @@ mod tests {
         assert_eq!(cache.stats().catalog_misses, 3);
 
         // Simulated concurrent margin load + invalidation: stale write is rejected.
-        let fp = [None; 6];
+        let fp = [None; 8];
         let stale_gen = cache.lookup_margin("cid-race", fp).unwrap_err();
         cache.invalidate_session("cid-race");
         let stale_val = (

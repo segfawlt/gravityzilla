@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 27] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -39,6 +39,8 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 27] = [
     SlashCommandSpec { name: "gemini-web-config", usage: "/gemini-web-config [url <u>|system on|off|project on|off|custom <text>|timeout <ms>]", summary: "Configure Gemini Web bridge settings" },
     SlashCommandSpec { name: "gemini-web-status", usage: "/gemini-web-status", summary: "Show Gemini Web bridge status" },
     SlashCommandSpec { name: "memory", usage: "/memory [status|sync]", summary: "Inspect or sync memory state" },
+    SlashCommandSpec { name: "poteto-mode", usage: "/poteto-mode [on|off|status|<task>]", summary: "Run task in poteto-mode (Alt+Enter locks for chat)" },
+    SlashCommandSpec { name: "pstack", usage: "/pstack [on|off|status|session|lens|<task>]", summary: "Control pstack router, lenses, or run one-shot task" },
 ];
 
 pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
@@ -160,6 +162,15 @@ pub enum MemoryCmdAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PotetoModeCmdAction {
+    ToggleSession,
+    SetSession(bool),
+    Status,
+    RunTask { task: String },
+    LockAndRunTask { task: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Agy(AgyCmdAction),
     Sessions(Option<WorkspaceActionRequest>),
@@ -200,6 +211,7 @@ pub enum SlashCommand {
     GeminiWebConfig(GeminiWebConfigAction),
     GeminiWebStatus,
     Memory(MemoryCmdAction),
+    PotetoMode(PotetoModeCmdAction),
     DynamicAcp { raw: String },
 }
 
@@ -345,6 +357,8 @@ pub fn parse_slash_command(
         "gemini-web-config" => parse_gemini_web_config(rest),
         "gemini-web-status" => Ok(SlashCommand::GeminiWebStatus),
         "memory" => parse_memory(rest),
+        "poteto-mode" => parse_poteto_mode(rest),
+        "pstack" => parse_pstack_shortcut(trimmed, rest),
         _ => {
             let is_dynamic = dynamic_acp_commands.iter().any(|c| {
                 c.trim()
@@ -367,7 +381,53 @@ pub fn parse_slash_command(
 }
 
 pub fn command_drains_attachments(cmd: &SlashCommand) -> bool {
-    matches!(cmd, SlashCommand::Attach(AttachCmd::Send { .. }))
+    matches!(
+        cmd,
+        SlashCommand::Attach(AttachCmd::Send { .. })
+            | SlashCommand::PotetoMode(PotetoModeCmdAction::LockAndRunTask { .. })
+    )
+}
+
+fn parse_poteto_mode(rest: &str) -> Result<SlashCommand, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::ToggleSession));
+    }
+    if !trimmed.contains(char::is_whitespace) {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "on" => return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::SetSession(true))),
+            "off" => return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::SetSession(false))),
+            "status" => return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::Status)),
+            "clear" | "help" => {
+                return Ok(SlashCommand::DynamicAcp {
+                    raw: format!("/poteto-mode {trimmed}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::RunTask {
+        task: trimmed.to_string(),
+    }))
+}
+
+fn parse_pstack_shortcut(full_raw: &str, rest: &str) -> Result<SlashCommand, String> {
+    let trimmed = rest.trim();
+    if !trimmed.contains(['\n', '\r']) {
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(head), Some(sub), None) = (parts.next(), parts.next(), parts.next())
+            && head.eq_ignore_ascii_case("session")
+        {
+            match sub.to_ascii_lowercase().as_str() {
+                "on" => return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::SetSession(true))),
+                "off" => return Ok(SlashCommand::PotetoMode(PotetoModeCmdAction::SetSession(false))),
+                _ => {}
+            }
+        }
+    }
+    Ok(SlashCommand::DynamicAcp {
+        raw: full_raw.to_string(),
+    })
 }
 
 pub fn expand_orchestrator_prompt(kind: OrchestratorKind, task: &str) -> String {
@@ -759,11 +819,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_27_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 27);
+    fn catalog_has_all_29_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 30);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
         assert!(all.iter().any(|(u, _)| u == "/stop"));
@@ -1013,7 +1073,7 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 27);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
         assert_eq!(p("/stop"), SlashCommand::CancelTurn);
         assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
         assert_eq!(p("/STOP"), SlashCommand::CancelTurn);

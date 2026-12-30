@@ -416,6 +416,7 @@ impl AppContext {
                     active_btw_tab: Some("btw-1".into()),
                     external_run_anchor: None,
                     active_worker_pid: None,
+                    poteto_mode: req.poteto_mode,
                 }
             };
             match self
@@ -452,6 +453,7 @@ impl AppContext {
                         entry.desired_effort,
                         entry.effective_effort,
                         entry.mode,
+                        entry.poteto_mode,
                     )),
                     None => return None,
                 },
@@ -474,13 +476,13 @@ impl AppContext {
                 .unwrap_or("default")
                 .to_string();
 
-            let (title, message_count, touched, desired_effort, effective_effort, mode) =
+            let (title, message_count, touched, desired_effort, effective_effort, mode, poteto_mode) =
                 match parent_meta {
-                    Some((ptitle, _, de, ee, md)) => {
+                    Some((ptitle, _, de, ee, md, pm)) => {
                         let count = parent_msgs.len();
                         let is_touched = !parent_msgs.is_empty();
                         let t = req.title.unwrap_or_else(|| format!("{ptitle} (fork)"));
-                        (t, count, is_touched, de, ee, md)
+                        (t, count, is_touched, de, ee, md, pm || req.poteto_mode)
                     }
                     None => {
                         let next_mode = req_mode.unwrap_or(PermissionMode::Default);
@@ -500,6 +502,7 @@ impl AppContext {
                             de,
                             ee,
                             next_mode,
+                            req.poteto_mode,
                         )
                     }
                 };
@@ -578,6 +581,7 @@ impl AppContext {
                 active_btw_tab: Some("btw-1".into()),
                 external_run_anchor: None,
                 active_worker_pid: None,
+                poteto_mode,
             };
             let summary = entry.to_summary_lite(&meta.toast_engine);
             meta.insert_session(entry);
@@ -1352,6 +1356,14 @@ impl AppContext {
                     if imported_last_preview.is_some() {
                         entry.last_message_preview = imported_last_preview.clone();
                     }
+                    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                        let pstack_dir = self.effective_pstack_home(&home);
+                        entry.poteto_mode = agy_core::pstack::read_session_poteto_mode_at(
+                            &home,
+                            &pstack_dir,
+                            trimmed_acp,
+                        ) == Some(true);
+                    }
                     let s = meta.to_summary_lite(&target_sid).unwrap();
                     meta.emit(HubPayload::TranscriptReplaced {
                         session_id: target_sid.0.clone(),
@@ -1369,6 +1381,17 @@ impl AppContext {
                         .unwrap_or("default")
                         .to_string();
                     let title = imported_title.unwrap_or_else(|| format!("Saved {trimmed_acp}"));
+                    let poteto_mode = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .map(|h| {
+                            let pstack_dir = self.effective_pstack_home(&h);
+                            agy_core::pstack::read_session_poteto_mode_at(
+                                &h,
+                                &pstack_dir,
+                                trimmed_acp,
+                            ) == Some(true)
+                        })
+                        .unwrap_or(false);
                     let entry = SessionMetaEntry {
                         id: target_sid.clone(),
                         rev: 1,
@@ -1411,6 +1434,7 @@ impl AppContext {
                             conversation_id: None,
                         }],
                         active_btw_tab: Some("btw-1".into()),
+                        poteto_mode,
                         ..Default::default()
                     };
                     let s = entry.to_summary_lite(&meta.toast_engine);

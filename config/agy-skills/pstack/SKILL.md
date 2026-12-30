@@ -9,16 +9,17 @@ Adapted from [`cursor/plugins/pstack`](https://github.com/cursor/plugins/tree/ma
 
 ## Mode & Command Controls (Zero LLM Tokens via `PreInvocation`)
 
-- `/pstack` or `/pstack status` — show passive mode state and discovered review/domain lenses.
-- `/pstack on` / `/pstack off` — toggle global passive `pstack` routing (default: **ON**).
-- `/pstack session <on|off|clear>` — override passive routing for the active chat only.
+- `/pstack` or `/pstack status` — show mode state and discovered review/domain lenses.
+- `/poteto-mode` — toggle sticky session mode for the active chat; `/poteto-mode [on|off|status]` sets it explicitly; `/poteto-mode <task>` runs one-shot (or `Alt+Enter` in `agy-tui` to lock for the chat).
+- `/pstack on` / `/pstack off` — toggle global opt-in `pstack` routing (default: **OFF** — opt-in via `/poteto-mode` or `/pstack`).
+- `/pstack session <on|off|clear>` — override routing for the active chat only.
 - `/pstack lens [list|add <name>|remove <name>|clear]` — pin or unpin aspect lens skills.
-- `/pstack <task>` — run one-shot `pstack` playbook routing even when passive mode is `off`.
+- `/pstack <task>` — run one-shot `pstack` playbook routing even when global mode is `off`.
 
 ## Core Triggers & Routing Rules
 
 1. **Fast-path bypass:** Skip playbook ceremony on pure short Q&A and trivial 1-file tweaks (`GEMINI.md` Scope/Cost Gate). Start a fresh playbook match whenever the user begins with `"new task"`.
-2. **Match one playbook & populate `update_steps`:** Open `playbooks/<slug>.md` from this folder and load its concrete phases into `update_steps` (which feeds `Margin` live). When no narrower playbook fits (large migration, cross-cutting overhaul, or unattended `/goal` run), load `~/.agents/skills/figure-it-out/SKILL.md`.
+2. **Match one playbook & populate `update_steps`:** Open line 1 of your reply with `**Workflow: <playbook>** — <1-line summary>` when active (skipping ceremony on trivial 1-file tweaks or quick Q&A). Open `playbooks/<slug>.md` from this folder and load its concrete phases into `update_steps` (which feeds `Margin` live). When no narrower playbook fits (large migration, cross-cutting overhaul, or unattended `/goal` run), load `~/.agents/skills/figure-it-out/SKILL.md`.
 3. **Plan Mode → Execute handoff:** Under Orchestrator Plan Mode, load the matched playbook into `update_steps`, run read-only recon (handing off immediately via `exit_plan_mode` when building a zero-repo-mutation `<artifactDir>/scratch/` prototype to settle empirical/visual forks), and pause once **only** on real contract/cost/product forks (`6+` frontier calls, public API/schema breaks, destructive ops, or genuine UX/scope pushback — never strawman foils or settled asks).
 4. **Prototype empirical forks instead of asking:** If running a 20-line script, benchmark, or scratch prototype settles a question, run it per `playbooks/prototype.md` instead of asking the user to guess.
 5. **Auto-attach aspect lenses (`references/lenses.md`):**

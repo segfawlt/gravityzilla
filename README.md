@@ -56,7 +56,7 @@ gravityzilla/
 | Feature | Tool / Path | What it does |
 | :--- | :--- | :--- |
 | **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `caveman lite` style, Git hygiene, safe `settings.json` template |
-| **pstack Router** | `agy-pstack`, `config/plugins/pstack/` | `<15 ms` passive `/pstack [on\|off\|status\|lens\|<task>]` playbook & aspect-lens router + `poteto-agent` / `comment-sicko` subagents |
+| **pstack Router** | `agy-pstack`, `config/plugins/pstack/` | `<15 ms` opt-in `/poteto-mode` & `/pstack` router (`off` by default; per-chat lock, lenses) + `poteto-agent` / `comment-sicko` subagents |
 | **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
 | **Memory** | `agent-memory` | 2-stage memory under `~/.agents/memories/` (`memory.db` FTS5 + `~280`-token `SessionStart`) |

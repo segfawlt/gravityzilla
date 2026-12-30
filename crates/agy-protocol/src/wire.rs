@@ -225,6 +225,8 @@ pub struct CreateSessionRequest {
     pub mode: Option<PermissionMode>,
     #[serde(default)]
     pub initial_prompt: Option<SendPromptRequest>,
+    #[serde(default)]
+    pub poteto_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +264,8 @@ pub struct PatchSessionModelRequest {
     pub locked: Option<bool>,
     #[serde(default)]
     pub force_interrupt_expected_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poteto_mode: Option<bool>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -773,6 +777,7 @@ mod tests {
         assert_eq!(legacy_create.desired_effort, None);
         assert_eq!(legacy_create.mode, None);
         assert_eq!(legacy_create.initial_prompt, None);
+        assert!(!legacy_create.poteto_mode);
 
         let full_create = CreateSessionRequest {
             cwd: "/tmp/proj".into(),
@@ -783,12 +788,26 @@ mod tests {
                 text: "hello".into(),
                 ..Default::default()
             }),
+            poteto_mode: true,
             ..Default::default()
         };
         let full_create_json = serde_json::to_string(&full_create).unwrap();
         assert_eq!(
             serde_json::from_str::<CreateSessionRequest>(&full_create_json).unwrap(),
             full_create
+        );
+
+        let legacy_patch: PatchSessionModelRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(legacy_patch.poteto_mode, None);
+        let patch_on = PatchSessionModelRequest {
+            poteto_mode: Some(true),
+            ..Default::default()
+        };
+        let patch_on_json = serde_json::to_string(&patch_on).unwrap();
+        assert!(patch_on_json.contains(r#""poteto_mode":true"#));
+        assert_eq!(
+            serde_json::from_str::<PatchSessionModelRequest>(&patch_on_json).unwrap(),
+            patch_on
         );
     }
 }

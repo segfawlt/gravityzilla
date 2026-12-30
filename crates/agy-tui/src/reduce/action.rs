@@ -712,6 +712,7 @@ pub(crate) fn build_draft_session(
         model_id,
         desired_effort,
         mode,
+        poteto_mode: false,
         home_guard_approved: false,
         submission_id: None,
     }
@@ -868,6 +869,7 @@ pub(crate) fn submit_draft_prompt(
             organizer_triage: false,
             desired_effort: draft_snapshot.desired_effort,
             mode: Some(draft_snapshot.mode),
+            poteto_mode: draft_snapshot.poteto_mode,
             initial_prompt: Some(SendPromptRequest {
                 client_msg_id,
                 text,
@@ -1371,6 +1373,7 @@ pub(crate) fn cycle_model(app: &mut App, delta: isize) -> Vec<HubCommand> {
                 mode: None,
                 locked: None,
                 force_interrupt_expected_seq: None,
+                poteto_mode: None,
             },
         }]
     } else if let Some(d) = app.view.draft() {
@@ -1415,6 +1418,7 @@ pub(crate) fn cycle_active_effort(app: &mut App) -> Vec<HubCommand> {
                 mode: None,
                 locked: None,
                 force_interrupt_expected_seq: None,
+                poteto_mode: None,
             },
         }];
     }
@@ -1464,6 +1468,7 @@ pub(crate) fn cycle_active_mode(app: &mut App) -> Vec<HubCommand> {
                 mode: Some(next),
                 locked: None,
                 force_interrupt_expected_seq: None,
+                poteto_mode: None,
             },
         }];
     }
@@ -1490,6 +1495,7 @@ pub(crate) fn toggle_active_lock(app: &mut App) -> Vec<HubCommand> {
             mode: None,
             locked: Some(next_locked),
             force_interrupt_expected_seq: None,
+            poteto_mode: None,
         },
     }]
 }

@@ -2662,6 +2662,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                         mode: None,
                         locked: None,
                         force_interrupt_expected_seq: force_seq,
+                        poteto_mode: None,
                     },
                 }];
             } else if app.view.is_draft() {
@@ -3325,6 +3326,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                                 mode: None,
                                 locked: None,
                                 force_interrupt_expected_seq: force_seq,
+                                poteto_mode: None,
                             },
                         }]
                     } else if app.view.is_draft() {

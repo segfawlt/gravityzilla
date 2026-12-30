@@ -220,6 +220,7 @@ pub struct SessionMetaEntry {
     pub active_btw_tab: Option<String>,
     pub external_run_anchor: Option<ExternalRunAnchor>,
     pub active_worker_pid: Option<(u32, u64)>,
+    pub poteto_mode: bool,
 }
 
 impl Default for SessionMetaEntry {
@@ -267,6 +268,7 @@ impl Default for SessionMetaEntry {
             active_btw_tab: None,
             external_run_anchor: None,
             active_worker_pid: None,
+            poteto_mode: false,
         }
     }
 }
@@ -326,6 +328,7 @@ impl SessionMetaEntry {
             busy_step: self.busy_step.clone(),
             reverted_turn_count: self.reverted_turn_count,
             compacted_through_msg_id: self.compacted_through_msg_id.clone(),
+            poteto_mode: self.poteto_mode,
         }
     }
 
@@ -393,6 +396,7 @@ impl SessionMetaEntry {
             active_btw_tab: p.active_btw_tab,
             external_run_anchor: p.external_run_anchor,
             active_worker_pid: p.active_worker_pid,
+            poteto_mode: s.poteto_mode,
         }
     }
 

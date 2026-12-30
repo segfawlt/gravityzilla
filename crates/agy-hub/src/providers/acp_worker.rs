@@ -189,6 +189,7 @@ pub struct AcpSessionInit {
     pub peers_sock_path: Option<PathBuf>,
     pub peer_token: Option<String>,
     pub peer_auth_tag: PeerAuthTag,
+    pub poteto_mode: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1562,6 +1563,17 @@ async fn spawn_and_handshake(
         (s(&fresh, "sessionId").into(), fresh, false)
     };
     *sh.acp_session_id.lock().unwrap() = Some(acp_sid.clone());
+    if init.poteto_mode
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if let Err(e) = agy_core::pstack::set_session_poteto_mode(&home, &acp_sid, true, now_sec) {
+            eprintln!("agy-hub: failed to pre-seed poteto_mode for {acp_sid}: {e}");
+        }
+    }
     let models = parse_models(&sv);
     let target_model_efforts: Option<Vec<EffortLevel>> = models
         .iter()

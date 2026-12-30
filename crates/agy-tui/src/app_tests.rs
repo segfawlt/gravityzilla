@@ -8572,3 +8572,149 @@ fn clicking_bash_code_copy_swaps_only_that_button_to_copied_until_expiry() {
     assert!(!chat_after.contains("[copied]"));
     assert_eq!(chat_after.matches("[copy]").count(), 2);
 }
+
+#[test]
+fn poteto_mode_slash_commands_and_alt_enter_lock_preserve_steer() {
+    use agy_protocol::session::PromptDelivery;
+
+    let s1 = sample_session("s1", 1, "Chat");
+    let s1_id = s1.id.clone();
+    let mut app = seed_app(vec![s1]);
+
+    // Autocomplete includes /poteto-mode and /pstack.
+    let ac = crate::commands::autocomplete_composer_slash_commands("/pot", &[]);
+    assert!(ac.iter().any(|(u, _)| u.starts_with("/poteto-mode")));
+    let ac_ps = crate::commands::autocomplete_composer_slash_commands("/pst", &[]);
+    assert!(ac_ps.iter().any(|(u, _)| u.starts_with("/pstack")));
+
+    // Normal prompt Alt+Enter still dispatches SteerInterrupt.
+    app.view.composer_editor.set_text("interrupt now");
+    let steer = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 10);
+    assert!(matches!(
+        steer.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text == "interrupt now" && req.delivery == PromptDelivery::SteerInterrupt
+    ));
+
+    // Plain Enter on /poteto-mode <task> runs one-shot without locking poteto_mode.
+    app.view.composer_editor.set_text("/poteto-mode fix parser");
+    let one = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    assert!(!app.replica.sessions[&s1_id].poteto_mode);
+    assert!(matches!(
+        one.as_slice(),
+        [HubCommand::SendPrompt { req, .. }]
+            if req.text == "/poteto-mode fix parser"
+                && req.delivery == PromptDelivery::ImmediateOrQueue
+    ));
+
+    // Alt+Enter on /poteto-mode <task> locks poteto_mode ON and sends task.
+    app.view.composer_editor.set_text("/poteto-mode fix parser");
+    let locked = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 30);
+    assert!(app.replica.sessions[&s1_id].poteto_mode);
+    assert!(matches!(
+        locked.as_slice(),
+        [
+            HubCommand::PatchModel { req: preq, .. },
+            HubCommand::SendPrompt { req: sreq, .. }
+        ] if preq.poteto_mode == Some(true)
+            && preq.expected_rev.is_none()
+            && sreq.text == "/poteto-mode fix parser"
+            && sreq.delivery == PromptDelivery::ImmediateOrQueue
+    ));
+
+    // /poteto-mode off clears optimistic state and emits PatchModel(false).
+    app.view.composer_editor.set_text("/poteto-mode off");
+    let off = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 40);
+    assert!(!app.replica.sessions[&s1_id].poteto_mode);
+    assert!(matches!(
+        off.as_slice(),
+        [HubCommand::PatchModel { req, .. }] if req.poteto_mode == Some(false)
+    ));
+
+    // /pstack session on maps to PatchModel(true) and updates optimistic state; /poteto-mode help/clear & /pstack clear/status forward via DynamicAcp.
+    app.replica.margin_cache.insert(
+        s1_id.clone(),
+        (
+            0,
+            agy_protocol::session::MarginSummary {
+                pstack_mode: Some("session".into()),
+                pstack_playbook: Some("bug-fix".into()),
+                ..Default::default()
+            },
+        ),
+    );
+    app.view.composer_editor.set_text("/pstack session on");
+    let ps_on = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 50);
+    assert!(app.replica.sessions[&s1_id].poteto_mode);
+    assert!(matches!(
+        ps_on.as_slice(),
+        [HubCommand::PatchModel { req, .. }] if req.poteto_mode == Some(true)
+    ));
+    app.view.composer_editor.set_text("/poteto-mode off");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 55);
+    assert_eq!(app.replica.margin_cache[&s1_id].1.pstack_mode, None);
+    assert_eq!(app.replica.margin_cache[&s1_id].1.pstack_playbook, None);
+
+    app.view.composer_editor.set_text("/poteto-mode help");
+    let pm_help = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 56);
+    assert!(!app.replica.sessions[&s1_id].poteto_mode);
+    assert!(matches!(
+        pm_help.as_slice(),
+        [HubCommand::SendPrompt { req, .. }] if req.text == "/poteto-mode help"
+    ));
+
+    app.view.composer_editor.set_text("/poteto-mode clear");
+    let pm_clr = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 57);
+    assert!(matches!(
+        pm_clr.as_slice(),
+        [HubCommand::SendPrompt { req, .. }] if req.text == "/poteto-mode clear"
+    ));
+    app.view.composer_editor.set_text("/pstack session clear");
+    let ps_clr = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 58);
+    assert!(matches!(
+        ps_clr.as_slice(),
+        [HubCommand::SendPrompt { req, .. }] if req.text == "/pstack session clear"
+    ));
+
+    app.view.composer_editor.set_text("/pstack status");
+    let ps_st = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 60);
+    assert!(matches!(
+        ps_st.as_slice(),
+        [HubCommand::SendPrompt { req, .. }] if req.text == "/pstack status"
+    ));
+
+    // Draft tab bare /poteto-mode toggles ON, LockAndRunTask drains queued attachments and respects is_submitting.
+    let _ = crate::reduce::action::open_draft_session_in_cwd(&mut app, "/tmp/proj".into(), None, false);
+    app.view.draft_mut().unwrap().submission_id = Some(99);
+    app.view.composer_editor.set_text("/poteto-mode fix now");
+    let blocked = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 65);
+    assert!(blocked.is_empty());
+    assert!(!app.view.draft().unwrap().poteto_mode);
+    app.view.draft_mut().unwrap().submission_id = None;
+
+    app.view.queued_attachments.push(agy_protocol::session::AttachmentPayload {
+        filename: "note.txt".into(),
+        mime_type: "text/plain".into(),
+        base64_data: "aGk=".into(),
+    });
+    app.view.composer_editor.set_text("/poteto-mode fix now");
+    let lock_sent = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 68);
+    assert!(app.view.queued_attachments.is_empty());
+    assert!(matches!(
+        lock_sent.as_slice(),
+        [HubCommand::CreateSessionAndSend { req, .. }]
+            if req.poteto_mode
+                && req.initial_prompt.as_ref().is_some_and(|p| p.attachments.len() == 1)
+    ));
+
+    let _ = crate::reduce::action::open_draft_session_in_cwd(&mut app, "/tmp/proj".into(), None, false);
+    app.view.composer_editor.set_text("/poteto-mode");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 70);
+    assert!(app.view.draft().unwrap().poteto_mode);
+    app.view.composer_editor.set_text("hello world");
+    let sent = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80);
+    assert!(matches!(
+        sent.as_slice(),
+        [HubCommand::CreateSessionAndSend { req, .. }] if req.poteto_mode
+    ));
+}

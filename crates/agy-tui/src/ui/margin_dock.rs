@@ -390,6 +390,32 @@ pub(crate) struct MarginRenderOpts<'a> {
     pub plan_cap: Option<usize>,
     pub in_modal: bool,
     pub session_title: Option<&'a str>,
+    pub poteto_mode: bool,
+}
+
+pub(crate) fn resolve_poteto_mode_label(
+    session_poteto_mode: bool,
+    margin: Option<&MarginSummary>,
+) -> Option<String> {
+    let playbook = margin
+        .and_then(|m| m.pstack_playbook.as_deref())
+        .map(strip_ansi_and_controls)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let m_mode = margin.and_then(|m| m.pstack_mode.as_deref());
+    if session_poteto_mode || m_mode == Some("session") {
+        Some(match playbook {
+            Some(pb) => format!("poteto · {pb}"),
+            None => "poteto".to_string(),
+        })
+    } else if m_mode == Some("one-shot") {
+        Some(match playbook {
+            Some(pb) => format!("poteto (1-shot) · {pb}"),
+            None => "poteto (1-shot)".to_string(),
+        })
+    } else {
+        None
+    }
 }
 
 pub(crate) fn meaningful_session_title(raw: &str) -> Option<&str> {
@@ -692,6 +718,10 @@ fn build_margin_summary_lines_with_layout(
     };
     let surface_bg = (!p.no_bg).then_some(text_st.bg).flatten();
 
+    let accent_st = with_surface_bg(
+        Style::default().fg(to_ratatui_color(p.accent_primary)),
+        surface_bg,
+    );
     let Some(m) = margin else {
         let mut lines = Vec::new();
         if let Some(sl) = sess_line {
@@ -699,16 +729,24 @@ fn build_margin_summary_lines_with_layout(
         } else if available_height.is_some_and(|h| h >= 3) {
             push_blanks(&mut lines, 1);
         }
+        if let Some(mode_txt) = resolve_poteto_mode_label(opts.poteto_mode, None) {
+            lines.extend(wrap_labelled_lines(
+                "MODE",
+                &mode_txt,
+                accent_st,
+                muted_st,
+                inner_width,
+            ));
+        }
         lines.push(Line::from(Span::styled("No margin telemetry", muted_st)));
         return lines;
     };
 
     let sess_rows: Vec<Line<'static>> = sess_line.into_iter().collect();
+    let mode_rows: Vec<Line<'static>> = resolve_poteto_mode_label(opts.poteto_mode, Some(m))
+        .map(|mode_txt| wrap_labelled_lines("MODE", &mode_txt, accent_st, muted_st, inner_width))
+        .unwrap_or_default();
     let (topic_txt, sess_summary, ask_txt) = resolve_margin_header_texts(m, opts.session_title);
-    let accent_st = with_surface_bg(
-        Style::default().fg(to_ratatui_color(p.accent_primary)),
-        surface_bg,
-    );
     let topic_rows = wrap_topic_lines(
         &topic_txt,
         m.topics.len() >= 2,
@@ -857,6 +895,7 @@ fn build_margin_summary_lines_with_layout(
     let has_used = !used_lines.is_empty();
     let has_alerts = !diag_rows.is_empty() || !watch_rows.is_empty();
     let base_non_plan_rows = sess_rows.len()
+        + mode_rows.len()
         + topic_rows.len()
         + sess_summary_rows.len()
         + ask_rows.len()
@@ -905,7 +944,7 @@ fn build_margin_summary_lines_with_layout(
         + usize::from(has_exec || has_used)
         + usize::from(has_exec && has_used)
         + usize::from(has_alerts);
-    let pair_slots = usize::from(!sess_rows.is_empty())
+    let pair_slots = usize::from(!sess_rows.is_empty() || !mode_rows.is_empty())
         + 1
         + usize::from(has_plan && !res_rows.is_empty());
     let plan_gap_slots = visible_plan_items.len().saturating_sub(1);
@@ -929,8 +968,9 @@ fn build_margin_summary_lines_with_layout(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(available_height.unwrap_or(compact_rows));
     push_blanks(&mut lines, spacing.top_pad);
 
-    if !sess_rows.is_empty() {
+    if !sess_rows.is_empty() || !mode_rows.is_empty() {
         lines.extend(sess_rows);
+        lines.extend(mode_rows);
         push_blanks(&mut lines, spacing.pair_gap);
     }
     lines.extend(topic_rows);
@@ -1102,6 +1142,7 @@ fn render_margin_body(
                     plan_cap: None,
                     in_modal: false,
                     session_title: Some(&s.title),
+                    poteto_mode: s.poteto_mode,
                 },
                 Some(avail_h),
                 Some(sess_line),
@@ -1151,9 +1192,21 @@ fn render_margin_body(
             } else {
                 Vec::new()
             };
+            let mode_rows: Vec<Line<'static>> = resolve_poteto_mode_label(s.poteto_mode, None)
+                .map(|mode_txt| {
+                    wrap_labelled_lines(
+                        "MODE",
+                        &mode_txt,
+                        th.tone_style(SemanticTone::AccentPrimary, false),
+                        th.muted_style(),
+                        inner_w,
+                    )
+                })
+                .unwrap_or_default();
             let rule_count = 1 + usize::from(!plan_rows.is_empty());
             let pair_slots = usize::from(!take_rows.is_empty());
-            let compact_rows = 1 + ask_rows.len() + take_rows.len() + plan_rows.len() + rule_count;
+            let compact_rows =
+                1 + mode_rows.len() + ask_rows.len() + take_rows.len() + plan_rows.len() + rule_count;
             let spacing = compute_margin_spacing(
                 avail_h,
                 compact_rows,
@@ -1165,6 +1218,7 @@ fn render_margin_body(
             );
             push_blanks(&mut lines, spacing.top_pad);
             lines.push(sess_line);
+            lines.extend(mode_rows);
             push_rule_block(&mut lines, indent_rule_line(inner_w, th.rule_style(false)), spacing);
             lines.extend(ask_rows);
             if !take_rows.is_empty() {
@@ -1177,6 +1231,15 @@ fn render_margin_body(
             }
         }
     } else if view.is_draft() {
+        if view.draft().is_some_and(|d| d.poteto_mode) {
+            lines.extend(wrap_labelled_lines(
+                "MODE",
+                "poteto",
+                th.tone_style(SemanticTone::AccentPrimary, false),
+                th.muted_style(),
+                inner_w,
+            ));
+        }
         lines.push(Line::from(Span::styled(
             "Send a message to start",
             th.muted_style(),
@@ -2464,5 +2527,138 @@ mod tests {
             compact_rows[0]
         );
         assert!(compact_rows[4].contains("/btw ›"), "got {:?}", compact_rows[4]);
+    }
+
+    #[test]
+    fn margin_overview_and_peek_render_poteto_mode_and_omit_when_off() {
+        let th = test_theme();
+        let plain_lines = |lines: &[Line]| -> Vec<String> {
+            lines.iter().map(|l| line_plain_text(l)).collect()
+        };
+
+        // 1. Off: MODE row omitted cleanly.
+        let m_off = MarginSummary {
+            topic: Some("fix parser".into()),
+            ask: Some("debug".into()),
+            ..Default::default()
+        };
+        let off_txt = plain_lines(&build_margin_summary_lines(
+            Some(&m_off),
+            MarginRenderOpts {
+                inner_width: 40,
+                plan_cap: None,
+                in_modal: false,
+                session_title: Some("Fix"),
+                poteto_mode: false,
+            },
+            Vec::new(),
+            None,
+            &th,
+        ));
+        assert!(!off_txt.iter().any(|l| l.contains("MODE")));
+
+        // 2. Session mode with playbook renders MODE poteto · bug-fix.
+        let m_sess = MarginSummary {
+            pstack_mode: Some("session".into()),
+            pstack_playbook: Some("bug-fix".into()),
+            ..m_off.clone()
+        };
+        let sess_lines = build_margin_summary_lines(
+            Some(&m_sess),
+            MarginRenderOpts {
+                inner_width: 40,
+                plan_cap: None,
+                in_modal: true,
+                session_title: Some("Fix"),
+                poteto_mode: true,
+            },
+            Vec::new(),
+            None,
+            &th,
+        );
+        let sess_txt = plain_lines(&sess_lines);
+        assert!(sess_txt.iter().any(|l| l.contains("MODE") && l.contains("poteto · bug-fix")));
+
+        // Modal surface background preserved on MODE row cells.
+        let mut term = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        term.draw(|f| {
+            f.render_widget(
+                Paragraph::new(sess_lines.clone()).style(th.modal_style()),
+                Rect::new(0, 0, 40, 10),
+            );
+        })
+        .unwrap();
+        let mode_row_idx = sess_txt.iter().position(|l| l.contains("MODE")).unwrap() as u16;
+        let expected_bg = th.modal_style().bg.unwrap();
+        assert_eq!(term.backend().buffer()[(10, mode_row_idx)].bg, expected_bg);
+
+        // 3. One-shot mode shows (1-shot).
+        let m_one = MarginSummary {
+            pstack_mode: Some("one-shot".into()),
+            pstack_playbook: Some("refactoring".into()),
+            ..m_off
+        };
+        let one_txt = plain_lines(&build_margin_summary_lines(
+            Some(&m_one),
+            MarginRenderOpts {
+                inner_width: 44,
+                plan_cap: None,
+                in_modal: false,
+                session_title: Some("Fix"),
+                poteto_mode: false,
+            },
+            Vec::new(),
+            None,
+            &th,
+        ));
+        assert!(
+            one_txt
+                .iter()
+                .any(|l| l.contains("MODE") && l.contains("poteto (1-shot) · refactoring"))
+        );
+
+        // 4. Draft tab displays MODE poteto only when enabled.
+        let replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/tmp/repo".into(), None);
+        view.open_draft_chat(
+            crate::state::view::DraftSession {
+                cwd: "/tmp/repo".into(),
+                auto_worktree_slug: None,
+                model_id: None,
+                desired_effort: None,
+                mode: agy_protocol::session::PermissionMode::Default,
+                poteto_mode: false,
+                home_guard_approved: false,
+                submission_id: None,
+            },
+            false,
+        );
+        let render_draft = |v: &ClientViewState| -> String {
+            let mut hit_map = UiHitMap::default();
+            let mut t = Terminal::new(TestBackend::new(36, 8)).unwrap();
+            t.draw(|f| {
+                let _ = render_margin_body(
+                    f,
+                    Rect::new(0, 0, 36, 8),
+                    &replica,
+                    v,
+                    &AppModal::None,
+                    &th,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+            (0..8)
+                .map(|y| {
+                    (0..36)
+                        .map(|x| t.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!render_draft(&view).contains("MODE"));
+        view.draft_mut().unwrap().poteto_mode = true;
+        assert!(render_draft(&view).contains("poteto"));
     }
 }

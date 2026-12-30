@@ -4486,3 +4486,110 @@ for raw in sys.stdin:
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn poteto_mode_create_and_patch_locked_persists_pstack_config() {
+    let paths = temp_paths("poteto_mode_hub");
+    let base = paths.runtime_dir.parent().unwrap().to_path_buf();
+    let cfg_home = base.join("pstack-cfg");
+    fs::create_dir_all(&cfg_home).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.pstack_home = Some(cfg_home.clone());
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: base.display().to_string(),
+                title: Some("Poteto Test".into()),
+                poteto_mode: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(sess.poteto_mode);
+
+    let cid = "cid-poteto-hub-1".to_string();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.bind_acp_session_id(&sess.id, Some(cid.clone()));
+    }
+
+    // Lock the model, then confirm toggling poteto_mode still succeeds.
+    let locked = ctx
+        .patch_model_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::PatchSessionModelRequest {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(locked.model_locked_by.is_some());
+
+    let off = ctx
+        .patch_model_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::PatchSessionModelRequest {
+                poteto_mode: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!off.poteto_mode);
+
+    let cfg_raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cfg_home.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_raw["sessions"][&cid]["enabled"], false);
+
+    let on = ctx
+        .patch_model_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::PatchSessionModelRequest {
+                poteto_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(on.poteto_mode);
+    let cfg_on: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cfg_home.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_on["sessions"][&cid]["enabled"], true);
+
+    // Global enabled=true must NOT flip an unset sibling session B to poteto_mode=true on disk sync.
+    let mut global_on = cfg_on.clone();
+    global_on["enabled"] = serde_json::Value::Bool(true);
+    fs::write(
+        cfg_home.join("config.json"),
+        serde_json::to_string_pretty(&global_on).unwrap(),
+    )
+    .unwrap();
+    let sess_b = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: base.display().to_string(),
+                title: Some("Sibling B".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.bind_acp_session_id(&sess_b.id, Some("cid-poteto-hub-2".into()));
+    }
+    let _ = ctx.sync_session_margin_from_disk(&sess_b.id, true);
+    assert!(!ctx.meta_store.read().sessions[&sess_b.id].poteto_mode);
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(&base);
+}

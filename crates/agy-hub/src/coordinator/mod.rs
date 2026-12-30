@@ -901,6 +901,19 @@ impl AppContext {
                     entry.rev = entry.rev.saturating_add(1);
                     changed = true;
                 }
+                if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                    let pstack_dir = self.effective_pstack_home(&home);
+                    let disk_on = agy_core::pstack::read_session_poteto_mode_at(
+                        &home,
+                        &pstack_dir,
+                        &acp_cid,
+                    ) == Some(true);
+                    if entry.poteto_mode != disk_on {
+                        entry.poteto_mode = disk_on;
+                        entry.rev = entry.rev.saturating_add(1);
+                        changed = true;
+                    }
+                }
             }
             if changed && let Some(summary) = meta.to_summary_lite(sid) {
                 meta.mark_dirty(false);
