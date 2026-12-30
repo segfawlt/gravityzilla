@@ -1551,7 +1551,7 @@ mod tests {
         let s2 = make_session("s2", "alpha", "second-wt", 2, SessionPhase::Idle);
         replica.sessions.insert(s1.id.clone(), s1.clone());
         replica.sessions.insert(s2.id.clone(), s2.clone());
-        view.viewed_session_id = Some(s1.id.clone());
+        view.switch_session_draft(Some(&s1.id));
         view.board_cursor_id = Some(s1.id.clone());
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));

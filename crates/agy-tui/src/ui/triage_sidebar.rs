@@ -1062,7 +1062,7 @@ mod tests {
         replica.sessions.insert(s2.id.clone(), s2.clone());
 
         let mut view = ClientViewState::new("/tmp/repo".into(), None);
-        view.viewed_session_id = Some(s1.id.clone());
+        view.switch_session_draft(Some(&s1.id));
         view.focus = FocusPane::CenterComposer;
         view.left_cursor_idx = 1;
         view.frozen_slots.sync_from_sessions(

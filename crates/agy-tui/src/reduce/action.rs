@@ -145,7 +145,7 @@ pub(crate) fn focus_left_sidebar(app: &mut App, now_ms: u64) {
     let live = crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms);
     if live.is_empty() {
         app.view.left_cursor_idx = 0;
-    } else if let Some(pos) = app.view.viewed_session_id.as_ref().and_then(|vid| {
+    } else if let Some(pos) = app.view.viewed_session_id().and_then(|vid| {
         live.iter().position(|s| {
             &s.id == vid
                 && s.lifecycle.is_active()

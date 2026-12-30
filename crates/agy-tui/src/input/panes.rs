@@ -30,7 +30,7 @@ fn move_left_cursor(
     let target = &live[idx];
     if target.lifecycle.is_active()
         && !app.view.frozen_slots.is_tombstoned(&target.id)
-        && app.view.viewed_session_id.as_ref() != Some(&target.id)
+        && app.view.viewed_session_id() != Some(&target.id)
     {
         return crate::reduce::server::select_viewed_session(app, &target.id, now_ms);
     }
@@ -119,7 +119,7 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
                 && !app.view.frozen_slots.is_tombstoned(&s.id)
             {
                 app.set_focus(FocusPane::CenterComposer);
-                let needs_load = app.view.viewed_session_id.as_ref() != Some(&s.id)
+                let needs_load = app.view.viewed_session_id() != Some(&s.id)
                     || (app
                         .replica
                         .active_detail

@@ -6125,7 +6125,7 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     s3.triage.cluster = Some("beta".into());
 
     let mut app = seed_app(vec![s1.clone(), s2.clone(), s3.clone()]);
-    app.view.viewed_session_id = Some(s3.id.clone());
+    app.view.switch_session_draft(Some(&s3.id));
     app.view.left_cursor_idx = 0;
 
     // 1. Alt+H syncs cursor to viewed_session_id (s3 at index 2).
@@ -6144,22 +6144,22 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     // 2. Boundary press at bottom emits no duplicate load; moving up/down switches live and keeps focus.
     let cmds_edge = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_020);
     assert!(cmds_edge.is_empty());
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s3.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s3.id));
 
     let cmds_k = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 1_030);
     assert_eq!(cmds_k, vec![HubCommand::LoadSessionDetail(s2.id.clone())]);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
     assert_eq!(app.view.left_cursor_idx, 1);
     assert_eq!(app.view.focus, FocusPane::LeftSessions);
 
     let cmds_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_040);
     assert_eq!(cmds_up, vec![HubCommand::LoadSessionDetail(s1.id.clone())]);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
     assert_eq!(app.view.left_cursor_idx, 0);
 
     let cmds_down = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 1_050);
     assert_eq!(cmds_down, vec![HubCommand::LoadSessionDetail(s2.id.clone())]);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
     assert_eq!(app.view.left_cursor_idx, 1);
 
     let cmds_g = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 1_060);
@@ -6195,17 +6195,17 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     app.force_refresh_frozen_slots(1_120);
 
     // 5. Visual mode ('v') extends range without switching viewed_session_id.
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
     app.view.left_cursor_idx = 0;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 1_130);
     let cmds_vis_j = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_140);
     assert!(cmds_vis_j.is_empty());
     assert_eq!(app.view.left_cursor_idx, 1);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_150);
 
     // 6. Moving onto a tombstoned row during freeze does not switch viewed_session_id to it.
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
     app.view.left_cursor_idx = 0;
     app.view.frozen_slots.freeze(1_200);
     let mut s2_arch = s2.clone();
@@ -6226,11 +6226,11 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     let cmds_tomb = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_220);
     assert!(cmds_tomb.is_empty());
     assert_eq!(app.view.left_cursor_idx, 1);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
 
     // 7. Leaving LeftSessions clears visual_select so returning resumes live navigation.
     app.flush_expired_freezes(3_000);
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
     app.view.left_cursor_idx = 0;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 3_010);
     assert!(app.view.visual_select.is_active());
@@ -6243,6 +6243,6 @@ fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
     assert_eq!(app.view.left_cursor_idx, 0);
     app.open_switcher("", 3_030);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), 3_040);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s3.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s3.id));
     assert_eq!(app.view.left_cursor_idx, 1); // s2 was archived; live order is [s1, s3]
 }
