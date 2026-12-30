@@ -3,7 +3,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::modal::AppModal;
@@ -348,11 +348,15 @@ pub fn render_right_dock(
     metrics
 }
 
-fn margin_label_row(label: &str, value: Span<'static>, th: &ThemeStyles) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<LABEL_COL$}"), th.muted_style()),
-        value,
-    ])
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MarginSpacing {
+    top_pad: usize,
+    rule_before: usize,
+    rule_after: usize,
+    pair_gap: usize,
+    plan_step_gap: usize,
+    used_row_gap: usize,
+    alert_group_gap: usize,
 }
 
 pub(crate) struct MarginRenderOpts<'a> {
@@ -418,15 +422,198 @@ fn resolve_margin_header_texts(
     (topic_txt, sess_summary, ask_txt)
 }
 
-fn margin_label_row_styled(
+fn compute_margin_spacing(
+    avail_h: usize,
+    compact_rows: usize,
+    rule_count: usize,
+    pair_slots: usize,
+    plan_gap_slots: usize,
+    used_gap_slots: usize,
+    alert_gap_slots: usize,
+) -> MarginSpacing {
+    let mut sp = MarginSpacing::default();
+    let mut rem = avail_h.saturating_sub(compact_rows);
+
+    if rule_count > 0 && rem >= rule_count {
+        sp.rule_after = 1;
+        rem -= rule_count;
+    }
+    if rem >= 1 {
+        sp.top_pad = 1;
+        rem -= 1;
+    }
+    if rule_count > 0 && rem >= rule_count {
+        sp.rule_before = 1;
+        rem -= rule_count;
+    }
+    if pair_slots > 0 && rem >= pair_slots {
+        sp.pair_gap = 1;
+        rem -= pair_slots;
+    }
+    if plan_gap_slots > 0 && rem >= plan_gap_slots {
+        sp.plan_step_gap = 1;
+        rem -= plan_gap_slots;
+    }
+    if alert_gap_slots > 0 && rem >= alert_gap_slots {
+        sp.alert_group_gap = 1;
+        rem -= alert_gap_slots;
+    }
+    if used_gap_slots > 0 && rem >= used_gap_slots {
+        sp.used_row_gap = 1;
+        rem -= used_gap_slots;
+    }
+    if rule_count > 0 && rem >= 2 * rule_count + 6 {
+        sp.rule_before = 2;
+        sp.rule_after = 2;
+    }
+    sp
+}
+
+fn push_blanks(lines: &mut Vec<Line<'static>>, count: usize) {
+    for _ in 0..count {
+        lines.push(Line::raw(""));
+    }
+}
+
+fn wrap_to_width(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let wrapped = wrap_display_width(text, width, usize::MAX);
+    if width < 4 {
+        wrapped
+            .into_iter()
+            .map(|chunk| trunc_to_width(&chunk, width))
+            .collect()
+    } else {
+        wrapped
+    }
+}
+
+fn wrap_labelled_lines(
     label: &str,
-    value: Span<'static>,
+    text: &str,
+    value_style: Style,
+    label_style: Style,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    let val_w = inner_width.saturating_sub(LABEL_COL).max(1);
+    let cont_pad = " ".repeat(LABEL_COL);
+    wrap_to_width(text, val_w)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let lead = if idx == 0 {
+                format!("{label:<LABEL_COL$}")
+            } else {
+                cont_pad.clone()
+            };
+            Line::from(vec![
+                Span::styled(lead, label_style),
+                Span::styled(chunk, value_style),
+            ])
+        })
+        .collect()
+}
+
+fn wrap_prefixed_labelled_lines(
+    label: &str,
+    icon_prefix: &str,
+    icon_style: Style,
+    text: &str,
+    text_style: Style,
+    label_style: Style,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    let prefix_w = icon_prefix.width();
+    let text_w = inner_width.saturating_sub(LABEL_COL + prefix_w).max(1);
+    let cont_pad = " ".repeat(LABEL_COL + prefix_w);
+    wrap_to_width(text, text_w)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            if idx == 0 {
+                Line::from(vec![
+                    Span::styled(format!("{label:<LABEL_COL$}"), label_style),
+                    Span::styled(icon_prefix.to_string(), icon_style),
+                    Span::styled(chunk, text_style),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(cont_pad.clone(), label_style),
+                    Span::styled(chunk, text_style),
+                ])
+            }
+        })
+        .collect()
+}
+
+fn wrap_topic_lines(
+    topic_txt: &str,
+    show_all: bool,
+    inner_width: usize,
+    text_st: Style,
     muted_st: Style,
-) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<LABEL_COL$}"), muted_st),
-        value,
-    ])
+    accent_st: Style,
+) -> Vec<Line<'static>> {
+    let val_w = inner_width.saturating_sub(LABEL_COL).max(1);
+    let cont_pad = " ".repeat(LABEL_COL);
+    let chunks = wrap_to_width(topic_txt, val_w);
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(chunks.len() + usize::from(show_all));
+    let mut appended_inline = false;
+
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let lead = if idx == 0 {
+            format!("{:<LABEL_COL$}", "TOPIC")
+        } else {
+            cont_pad.clone()
+        };
+        let mut spans = vec![
+            Span::styled(lead, muted_st),
+            Span::styled(chunk.clone(), text_st),
+        ];
+        if show_all && idx == last_idx && chunk.width() + 9 <= val_w {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled("show all", accent_st));
+            appended_inline = true;
+        }
+        out.push(Line::from(spans));
+    }
+    if show_all && !appended_inline {
+        out.push(Line::from(vec![
+            Span::styled(cont_pad, muted_st),
+            Span::styled(trunc_to_width("show all", val_w), accent_st),
+        ]));
+    }
+    out
+}
+
+fn indent_rule_line(inner_width: usize, rule_st: Style) -> Line<'static> {
+    let text = if inner_width > LABEL_COL {
+        format!(
+            "{}{}",
+            " ".repeat(LABEL_COL),
+            "─".repeat(inner_width - LABEL_COL)
+        )
+    } else {
+        "─".repeat(inner_width)
+    };
+    Line::from(Span::styled(text, rule_st))
+}
+
+fn full_rule_line(inner_width: usize, rule_st: Style) -> Line<'static> {
+    Line::from(Span::styled("─".repeat(inner_width), rule_st))
+}
+
+fn push_rule_block(
+    lines: &mut Vec<Line<'static>>,
+    rule: Line<'static>,
+    spacing: MarginSpacing,
+) {
+    push_blanks(lines, spacing.rule_before);
+    lines.push(rule);
+    push_blanks(lines, spacing.rule_after);
 }
 
 pub(crate) fn build_margin_summary_lines(
@@ -436,6 +623,31 @@ pub(crate) fn build_margin_summary_lines(
     watch_alert: Option<&str>,
     th: &ThemeStyles,
 ) -> Vec<Line<'static>> {
+    build_margin_summary_lines_with_layout(
+        margin,
+        opts,
+        None,
+        None,
+        false,
+        used_lines,
+        watch_alert,
+        th,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_margin_summary_lines_with_layout(
+    margin: Option<&MarginSummary>,
+    opts: MarginRenderOpts<'_>,
+    available_height: Option<usize>,
+    sess_line: Option<Line<'static>>,
+    fit_plan_to_height: bool,
+    used_lines: Vec<Line<'static>>,
+    watch_alert: Option<&str>,
+    th: &ThemeStyles,
+) -> Vec<Line<'static>> {
+    let inner_width = opts.inner_width;
+    let plan_cap = opts.plan_cap;
     let p = &th.palette;
     let text_st = if opts.in_modal {
         th.modal_style()
@@ -455,48 +667,36 @@ pub(crate) fn build_margin_summary_lines(
     let surface_bg = (!p.no_bg).then_some(text_st.bg).flatten();
 
     let Some(m) = margin else {
-        return vec![Line::from(Span::styled("No margin telemetry", muted_st))];
+        let mut lines = Vec::new();
+        if let Some(sl) = sess_line {
+            lines.push(sl);
+        } else if available_height.is_some_and(|h| h >= 3) {
+            push_blanks(&mut lines, 1);
+        }
+        lines.push(Line::from(Span::styled("No margin telemetry", muted_st)));
+        return lines;
     };
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let indent_rule = format!(
-        "{}{}",
-        " ".repeat(LABEL_COL),
-        "─".repeat(opts.inner_width.saturating_sub(LABEL_COL))
-    );
 
+    let sess_rows: Vec<Line<'static>> = sess_line.into_iter().collect();
     let (topic_txt, sess_summary, ask_txt) = resolve_margin_header_texts(m, opts.session_title);
-    if m.topics.len() >= 2 {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<LABEL_COL$}", "TOPIC"), muted_st),
-            Span::styled(format!("{topic_txt} "), text_st),
-            Span::styled(
-                "show all",
-                with_surface_bg(
-                    Style::default().fg(to_ratatui_color(p.accent_primary)),
-                    surface_bg,
-                ),
-            ),
-        ]));
-    } else {
-        lines.push(margin_label_row_styled(
-            "TOPIC",
-            Span::styled(topic_txt, text_st),
-            muted_st,
-        ));
-    }
-    if let Some(ss) = sess_summary {
-        lines.push(margin_label_row_styled(
-            "",
-            Span::styled(ss, muted_st),
-            muted_st,
-        ));
-    }
-    lines.push(Line::from(Span::styled(indent_rule.clone(), rule_st)));
-    lines.push(margin_label_row_styled(
-        "ASK",
-        Span::styled(ask_txt, text_st),
+    let accent_st = with_surface_bg(
+        Style::default().fg(to_ratatui_color(p.accent_primary)),
+        surface_bg,
+    );
+    let topic_rows = wrap_topic_lines(
+        &topic_txt,
+        m.topics.len() >= 2,
+        inner_width,
+        text_st,
         muted_st,
-    ));
+        accent_st,
+    );
+    let sess_summary_rows = if let Some(ss) = sess_summary {
+        wrap_labelled_lines("", &ss, muted_st, muted_st, inner_width)
+    } else {
+        Vec::new()
+    };
+    let ask_rows = wrap_labelled_lines("ASK", &ask_txt, text_st, muted_st, inner_width);
 
     let (take_icon, take_color, take_txt) = if let Some(ref tk) = m.take {
         let (ic, col) = match tk.stance.to_ascii_lowercase().as_str() {
@@ -524,94 +724,231 @@ pub(crate) fn build_margin_summary_lines(
     } else {
         ("·", to_ratatui_color(p.text_muted), "—".to_string())
     };
-    lines.push(margin_label_row_styled(
+    let take_style = with_surface_bg(Style::default().fg(take_color), surface_bg);
+    let take_rows = wrap_prefixed_labelled_lines(
         "TAKE",
-        Span::styled(
-            format!("{take_icon} {take_txt}"),
-            with_surface_bg(Style::default().fg(take_color), surface_bg),
-        ),
+        &format!("{take_icon} "),
+        take_style,
+        &take_txt,
+        take_style,
         muted_st,
-    ));
-    lines.push(Line::from(Span::styled(indent_rule, rule_st)));
+        inner_width,
+    );
 
-    let cap = opts.plan_cap.unwrap_or(m.steps.len());
-    for (i, step) in m.steps.iter().take(cap).enumerate() {
-        let lbl = if i == 0 { "PLAN" } else { "" };
-        let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
-            "done" | "completed" => ("✓", to_ratatui_color(p.alert_green)),
-            "active" | "in_progress" | "running" | "doing" => {
-                ("▸", to_ratatui_color(p.accent_primary))
-            }
-            _ => ("·", to_ratatui_color(p.text_muted)),
-        };
-        let step_clean = strip_ansi_and_controls(&step.text);
-        lines.push(margin_label_row_styled(
-            lbl,
-            Span::styled(
-                format!("{mark} {step_clean}"),
-                with_surface_bg(Style::default().fg(col), surface_bg),
-            ),
-            muted_st,
-        ));
-    }
-    if let Some(ref out) = m.outcome {
+    let all_plan_items: Vec<Vec<Line<'static>>> = m
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let lbl = if i == 0 { "PLAN" } else { "" };
+            let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
+                "done" | "completed" => ("✓", to_ratatui_color(p.alert_green)),
+                "active" | "in_progress" | "running" | "doing" => {
+                    ("▸", to_ratatui_color(p.accent_primary))
+                }
+                _ => ("·", to_ratatui_color(p.text_muted)),
+            };
+            let st = with_surface_bg(Style::default().fg(col), surface_bg);
+            let step_clean = strip_ansi_and_controls(&step.text);
+            wrap_prefixed_labelled_lines(
+                lbl,
+                &format!("{mark} "),
+                st,
+                &step_clean,
+                st,
+                muted_st,
+                inner_width,
+            )
+        })
+        .collect();
+
+    let res_rows = if let Some(ref out) = m.outcome {
         let sum = strip_ansi_and_controls(out.summary.as_deref().unwrap_or(&out.label));
         let mark = strip_ansi_and_controls(&out.mark);
         let tone = outcome_tone(Some(&out.kind), Some(&mark));
-        lines.push(margin_label_row_styled(
+        let st = with_surface_bg(th.tone_style(tone, false), surface_bg);
+        wrap_prefixed_labelled_lines(
             "RES",
-            Span::styled(
-                format!("{mark} {sum}"),
-                with_surface_bg(th.tone_style(tone, false), surface_bg),
-            ),
+            &format!("{mark} "),
+            st,
+            &sum,
+            st,
             muted_st,
-        ));
+            inner_width,
+        )
     } else if let Some(ref lbl) = m.outcome_label {
         let clean = strip_ansi_and_controls(lbl);
         let tone = outcome_tone(None, clean.chars().next().map(|c| c.to_string()).as_deref());
-        lines.push(margin_label_row_styled(
+        wrap_labelled_lines(
             "RES",
-            Span::styled(clean, with_surface_bg(th.tone_style(tone, false), surface_bg)),
+            &clean,
+            with_surface_bg(th.tone_style(tone, false), surface_bg),
             muted_st,
-        ));
-    }
-
-    lines.extend(used_lines);
+            inner_width,
+        )
+    } else {
+        Vec::new()
+    };
 
     let diag_err_count = m.diag_errors;
     let has_diag = diag_err_count > 0 || !m.diag_items.is_empty();
-    let has_watch = watch_alert.is_some();
-    if has_diag || has_watch {
-        lines.push(Line::from(Span::styled(
-            "─".repeat(opts.inner_width),
-            rule_st,
+    let mut diag_rows: Vec<Line<'static>> = Vec::new();
+    if has_diag {
+        let shown_cnt = if diag_err_count > 0 {
+            diag_err_count
+        } else {
+            m.diag_items.len() as u32
+        };
+        let hdr = trunc_to_width(&format!("! diag ({shown_cnt})"), inner_width);
+        diag_rows.push(Line::from(Span::styled(
+            hdr,
+            with_surface_bg(th.tone_style(SemanticTone::CriticalRed, true), surface_bg),
         )));
-        if has_diag {
-            let shown_cnt = if diag_err_count > 0 {
-                diag_err_count
-            } else {
-                m.diag_items.len() as u32
-            };
-            lines.push(Line::from(Span::styled(
-                format!("! diag ({shown_cnt})"),
-                with_surface_bg(th.tone_style(SemanticTone::CriticalRed, true), surface_bg),
-            )));
-            for item in m.diag_items.iter().take(4) {
-                let f_clean = strip_ansi_and_controls(&item.file);
-                let s_clean = strip_ansi_and_controls(&item.summary);
-                lines.push(Line::from(Span::styled(
-                    format!("  {f_clean} {s_clean}"),
+        let item_w = inner_width.saturating_sub(2).max(1);
+        for item in m.diag_items.iter().take(4) {
+            let f_clean = strip_ansi_and_controls(&item.file);
+            let s_clean = strip_ansi_and_controls(&item.summary);
+            for chunk in wrap_to_width(&format!("{f_clean} {s_clean}"), item_w) {
+                diag_rows.push(Line::from(Span::styled(
+                    format!("  {chunk}"),
                     muted_st,
                 )));
             }
         }
-        if let Some(alert) = watch_alert {
-            let clean = strip_ansi_and_controls(alert);
-            lines.push(Line::from(Span::styled(
-                format!("! {clean}"),
-                with_surface_bg(th.tone_style(SemanticTone::WarningAmber, false), surface_bg),
-            )));
+    }
+
+    let mut watch_rows: Vec<Line<'static>> = Vec::new();
+    if let Some(alert) = watch_alert {
+        let clean = strip_ansi_and_controls(alert);
+        let alert_w = inner_width.saturating_sub(2).max(1);
+        let alert_st = with_surface_bg(th.tone_style(SemanticTone::WarningAmber, false), surface_bg);
+        for (idx, chunk) in wrap_to_width(&clean, alert_w).into_iter().enumerate() {
+            let lead = if idx == 0 { "! " } else { "  " };
+            watch_rows.push(Line::from(Span::styled(format!("{lead}{chunk}"), alert_st)));
         }
+    }
+
+    let has_used = !used_lines.is_empty();
+    let has_alerts = !diag_rows.is_empty() || !watch_rows.is_empty();
+    let base_non_plan_rows = sess_rows.len()
+        + topic_rows.len()
+        + sess_summary_rows.len()
+        + ask_rows.len()
+        + take_rows.len()
+        + res_rows.len()
+        + used_lines.len()
+        + diag_rows.len()
+        + watch_rows.len();
+
+    let visible_plan_count = if fit_plan_to_height
+        && let Some(avail_h) = available_height
+        && plan_cap.is_none()
+    {
+        let est_has_exec = !all_plan_items.is_empty() || !res_rows.is_empty();
+        let est_rules = 1
+            + usize::from(est_has_exec || has_used)
+            + usize::from(est_has_exec && has_used)
+            + usize::from(has_alerts);
+        let compact_non_plan = base_non_plan_rows + est_rules;
+        let all_plan_rows: usize = all_plan_items.iter().map(Vec::len).sum();
+        if compact_non_plan + all_plan_rows <= avail_h {
+            all_plan_items.len()
+        } else {
+            let budget = avail_h.saturating_sub(compact_non_plan);
+            let mut used = 0usize;
+            let mut fit = 0usize;
+            for item in &all_plan_items {
+                if used + item.len() > budget {
+                    break;
+                }
+                used += item.len();
+                fit += 1;
+            }
+            fit
+        }
+    } else {
+        plan_cap.unwrap_or(all_plan_items.len()).min(all_plan_items.len())
+    };
+    let visible_plan_items: Vec<Vec<Line<'static>>> =
+        all_plan_items.into_iter().take(visible_plan_count).collect();
+    let visible_plan_rows: usize = visible_plan_items.iter().map(Vec::len).sum();
+    let has_plan = !visible_plan_items.is_empty();
+    let has_exec = has_plan || !res_rows.is_empty();
+
+    let rule_count = 1
+        + usize::from(has_exec || has_used)
+        + usize::from(has_exec && has_used)
+        + usize::from(has_alerts);
+    let pair_slots = usize::from(!sess_rows.is_empty())
+        + 1
+        + usize::from(has_plan && !res_rows.is_empty());
+    let plan_gap_slots = visible_plan_items.len().saturating_sub(1);
+    let used_gap_slots = used_lines.len().saturating_sub(1);
+    let alert_gap_slots = usize::from(!diag_rows.is_empty() && !watch_rows.is_empty());
+    let compact_rows = base_non_plan_rows + visible_plan_rows + rule_count;
+    let spacing = available_height
+        .map(|h| {
+            compute_margin_spacing(
+                h,
+                compact_rows,
+                rule_count,
+                pair_slots,
+                plan_gap_slots,
+                used_gap_slots,
+                alert_gap_slots,
+            )
+        })
+        .unwrap_or_default();
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(available_height.unwrap_or(compact_rows));
+    push_blanks(&mut lines, spacing.top_pad);
+
+    if !sess_rows.is_empty() {
+        lines.extend(sess_rows);
+        push_blanks(&mut lines, spacing.pair_gap);
+    }
+    lines.extend(topic_rows);
+    lines.extend(sess_summary_rows);
+
+    push_rule_block(&mut lines, indent_rule_line(inner_width, rule_st), spacing);
+
+    lines.extend(ask_rows);
+    push_blanks(&mut lines, spacing.pair_gap);
+    lines.extend(take_rows);
+
+    if has_exec || has_used {
+        push_rule_block(&mut lines, indent_rule_line(inner_width, rule_st), spacing);
+    }
+    if has_exec {
+        for (i, step_lines) in visible_plan_items.into_iter().enumerate() {
+            if i > 0 {
+                push_blanks(&mut lines, spacing.plan_step_gap);
+            }
+            lines.extend(step_lines);
+        }
+        if has_plan && !res_rows.is_empty() {
+            push_blanks(&mut lines, spacing.pair_gap);
+        }
+        lines.extend(res_rows);
+    }
+    if has_exec && has_used {
+        push_rule_block(&mut lines, indent_rule_line(inner_width, rule_st), spacing);
+    }
+    if has_used {
+        for (i, used_line) in used_lines.into_iter().enumerate() {
+            if i > 0 {
+                push_blanks(&mut lines, spacing.used_row_gap);
+            }
+            lines.push(used_line);
+        }
+    }
+    if has_alerts {
+        push_rule_block(&mut lines, full_rule_line(inner_width, rule_st), spacing);
+        lines.extend(diag_rows);
+        if alert_gap_slots > 0 {
+            push_blanks(&mut lines, spacing.alert_group_gap);
+        }
+        lines.extend(watch_rows);
     }
 
     lines
@@ -627,6 +964,8 @@ fn render_margin_body(
     hit_map: &mut UiHitMap,
 ) -> usize {
     let p = &th.palette;
+    let inner_w = area.width as usize;
+    let avail_h = area.height as usize;
     let show_used_nums = (view.focus == FocusPane::RightDock
         && view.right_dock_mode == RightDockMode::Margin)
         || shortcuts_visible(view, modal);
@@ -654,10 +993,14 @@ fn render_margin_body(
             .map(|n| format!("#{n} "))
             .unwrap_or_default();
         let phase_tone = session_phase_tone(s.phase, s.unread_done);
+        let sess_val_w = inner_w.saturating_sub(LABEL_COL);
+        let phase_raw = format!("{slot_str}{phase_txt}");
+        let phase_cut = trunc_to_width(&phase_raw, sess_val_w);
+        let mut sess_rem = sess_val_w.saturating_sub(phase_cut.width());
         let mut sess_spans = vec![
             Span::styled(format!("{:<LABEL_COL$}", "SESS"), th.muted_style()),
             Span::styled(
-                format!("{slot_str}{phase_txt}"),
+                phase_cut,
                 th.tone_style(
                     phase_tone,
                     matches!(
@@ -667,13 +1010,16 @@ fn render_margin_body(
                 ),
             ),
         ];
-        if !s.bg_tasks.is_empty() {
+        if !s.bg_tasks.is_empty() && sess_rem > 0 {
+            let bg_cut = trunc_to_width(&format!(" · {} bg", s.bg_tasks.len()), sess_rem);
+            sess_rem = sess_rem.saturating_sub(bg_cut.width());
+            let _ = sess_rem;
             sess_spans.push(Span::styled(
-                format!(" · {} bg", s.bg_tasks.len()),
+                bg_cut,
                 th.tone_style(SemanticTone::AccentSecondary, false),
             ));
         }
-        lines.push(Line::from(sess_spans));
+        let sess_line = Line::from(sess_spans);
 
         if let Some(m) = detail_margin {
             let mut used_lines = Vec::new();
@@ -686,7 +1032,7 @@ fn render_margin_body(
                 }
                 let lbl = if first_used { "USED" } else { "" };
                 first_used = false;
-                let val_w = (area.width as usize).saturating_sub(LABEL_COL);
+                let val_w = inner_w.saturating_sub(LABEL_COL);
                 let base_txt = if show_used_nums {
                     format!("[{}] {cat:<9} {cnt}", i + 1)
                 } else {
@@ -718,63 +1064,90 @@ fn render_margin_body(
                 }
                 used_lines.push(Line::from(row_spans));
             }
-            let used_rows = used_lines.len();
-            let alert_rows = usize::from(!health.diag_ok) + usize::from(!health.watch_ok);
-            let reserved = used_rows + alert_rows + usize::from(alert_rows > 0 || used_rows > 0);
-            let (_, dedup_ss, _) = resolve_margin_header_texts(m, Some(&s.title));
-            let header_est = 5 + usize::from(dedup_ss.is_some());
-            let slack = (area.height as usize).saturating_sub(lines.len() + header_est + reserved);
-            let plan_cap = if m.outcome.is_some() || m.outcome_label.is_some() {
-                slack.saturating_sub(1)
-            } else {
-                slack
-            };
             let watch_alert = if !health.watch_ok {
                 Some(health.watch_alert.as_deref().unwrap_or("watchdog alert"))
             } else {
                 None
             };
-            lines.extend(build_margin_summary_lines(
+            lines = build_margin_summary_lines_with_layout(
                 Some(m),
                 MarginRenderOpts {
-                    inner_width: area.width as usize,
-                    plan_cap: Some(plan_cap),
+                    inner_width: inner_w,
+                    plan_cap: None,
                     in_modal: false,
                     session_title: Some(&s.title),
                 },
+                Some(avail_h),
+                Some(sess_line),
+                true,
                 used_lines,
                 watch_alert,
                 th,
-            ));
+            );
         } else {
             let mp = &s.margin_preview;
-            lines.push(margin_label_row(
+            let ask_txt = strip_ansi_and_controls(mp.goal.as_deref().unwrap_or("—"));
+            let ask_rows = wrap_labelled_lines(
                 "ASK",
-                Span::raw(strip_ansi_and_controls(mp.goal.as_deref().unwrap_or("—"))),
-                th,
-            ));
-            if let Some(ref lbl) = mp.take_label {
+                &ask_txt,
+                th.canvas_style(),
+                th.muted_style(),
+                inner_w,
+            );
+            let take_rows = if let Some(ref lbl) = mp.take_label {
                 let col = if mp.take_ok {
                     to_ratatui_color(p.alert_green)
                 } else {
                     to_ratatui_color(p.alert_amber)
                 };
                 let glyph = if mp.take_ok { "✓" } else { "!" };
-                lines.push(margin_label_row(
+                let take_st = Style::default().fg(col);
+                wrap_prefixed_labelled_lines(
                     "TAKE",
-                    Span::styled(
-                        format!("{glyph} {}", strip_ansi_and_controls(lbl)),
-                        Style::default().fg(col),
-                    ),
-                    th,
-                ));
-            }
-            if mp.steps_total > 0 {
-                lines.push(margin_label_row(
+                    &format!("{glyph} "),
+                    take_st,
+                    &strip_ansi_and_controls(lbl),
+                    take_st,
+                    th.muted_style(),
+                    inner_w,
+                )
+            } else {
+                Vec::new()
+            };
+            let plan_rows = if mp.steps_total > 0 {
+                wrap_labelled_lines(
                     "PLAN",
-                    Span::raw(format!("{}/{} steps", mp.steps_done, mp.steps_total)),
-                    th,
-                ));
+                    &format!("{}/{} steps", mp.steps_done, mp.steps_total),
+                    th.canvas_style(),
+                    th.muted_style(),
+                    inner_w,
+                )
+            } else {
+                Vec::new()
+            };
+            let rule_count = 1 + usize::from(!plan_rows.is_empty());
+            let pair_slots = usize::from(!take_rows.is_empty());
+            let compact_rows = 1 + ask_rows.len() + take_rows.len() + plan_rows.len() + rule_count;
+            let spacing = compute_margin_spacing(
+                avail_h,
+                compact_rows,
+                rule_count,
+                pair_slots,
+                0,
+                0,
+                0,
+            );
+            push_blanks(&mut lines, spacing.top_pad);
+            lines.push(sess_line);
+            push_rule_block(&mut lines, indent_rule_line(inner_w, th.rule_style(false)), spacing);
+            lines.extend(ask_rows);
+            if !take_rows.is_empty() {
+                push_blanks(&mut lines, spacing.pair_gap);
+                lines.extend(take_rows);
+            }
+            if !plan_rows.is_empty() {
+                push_rule_block(&mut lines, indent_rule_line(inner_w, th.rule_style(false)), spacing);
+                lines.extend(plan_rows);
             }
         }
     } else if view.is_draft() {
@@ -783,13 +1156,16 @@ fn render_margin_body(
             th.muted_style(),
         )));
     } else {
+        if avail_h >= 3 {
+            push_blanks(&mut lines, 1);
+        }
         lines.push(Line::from(Span::styled(
             "No margin telemetry",
             th.muted_style(),
         )));
     }
 
-    let max_scroll = lines.len().saturating_sub(area.height as usize);
+    let max_scroll = lines.len().saturating_sub(avail_h);
     let scroll = view.margin_scroll.min(max_scroll);
     let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
     hit_map.pane_rects[2] = area;
@@ -797,12 +1173,7 @@ fn render_margin_body(
         .iter()
         .map(|l| line_plain_text(l).trim_end().to_string())
         .collect();
-    frame.render_widget(
-        Paragraph::new(visible)
-            .wrap(Wrap { trim: false })
-            .style(th.canvas_style()),
-        area,
-    );
+    frame.render_widget(Paragraph::new(visible).style(th.canvas_style()), area);
     max_scroll
 }
 
@@ -1144,4 +1515,416 @@ pub(crate) fn render_pinned_quota_hud(
             .style(th.canvas_style()),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::dms_theme::default_ghostty_fallback_palette;
+    use agy_protocol::session::{
+        DiagAlert, LifecycleState, MarginOutcome, MarginPreview, MarginTake, PlanStep,
+        SessionDetailEnvelope, SessionId, SessionSummaryLite,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn test_theme() -> ThemeStyles {
+        ThemeStyles::from_palette(default_ghostty_fallback_palette(false))
+    }
+
+    fn make_session(id: &str, phase: SessionPhase) -> SessionSummaryLite {
+        SessionSummaryLite {
+            id: SessionId::from(id),
+            rev: 1,
+            lifecycle: LifecycleState::Active {
+                slot_number: Some(1),
+                parked: false,
+            },
+            title: "Margin test".to_string(),
+            repo_group: "gravityzilla".to_string(),
+            cwd: "/tmp/repo".to_string(),
+            phase,
+            ..Default::default()
+        }
+    }
+
+    fn seed_replica_with_margin(
+        summary: SessionSummaryLite,
+        margin: Option<MarginSummary>,
+    ) -> (ReplicaStore, ClientViewState) {
+        let mut replica = ReplicaStore::default();
+        let id = summary.id.clone();
+        replica.sessions.insert(id.clone(), summary.clone());
+        if let Some(full_margin) = margin {
+            replica.active_detail = Some(SessionDetailEnvelope {
+                hub_epoch: 1,
+                snapshot_seq: 1,
+                summary,
+                messages: Vec::new(),
+                btw_tabs: Vec::new(),
+                active_btw_tab: None,
+                full_margin,
+                has_older: false,
+                total_messages: 0,
+                compacted_through_msg_id: None,
+                reverted_prompts: Vec::new(),
+            });
+        }
+        let mut view = ClientViewState::new("/tmp/repo".into(), None);
+        view.switch_session_draft(Some(&id));
+        (replica, view)
+    }
+
+    fn render_dock(
+        width: u16,
+        height: u16,
+        replica: &ReplicaStore,
+        view: &ClientViewState,
+    ) -> (Vec<String>, usize) {
+        let th = test_theme();
+        let modal = AppModal::None;
+        let mut hit_map = UiHitMap::default();
+        let mut max_scroll = 0usize;
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| {
+            let (mm, _) = render_right_dock(
+                frame,
+                frame.area(),
+                replica,
+                view,
+                &modal,
+                &th,
+                1000,
+                &mut hit_map,
+            );
+            max_scroll = mm.unwrap_or(0);
+        })
+        .unwrap();
+        let body = hit_map.pane_rects[2];
+        let buf = term.backend().buffer();
+        let mut lines = Vec::with_capacity(body.height as usize);
+        for y in body.y..body.y + body.height {
+            let mut row = String::new();
+            let mut x = body.x;
+            while x < body.x + body.width {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            lines.push(row.trim_end().to_string());
+        }
+        (lines, max_scroll)
+    }
+
+    fn is_rule_line(line: &str) -> bool {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+    }
+
+    fn content_end(lines: &[String]) -> usize {
+        lines
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn sparse_margin_overview_expands_vertical_spacing() {
+        let mut margin = MarginSummary {
+            topic: Some("Sparse topic".into()),
+            ask: Some("Space out overview".into()),
+            take: Some(MarginTake {
+                stance: "fine".into(),
+                label: "clear".into(),
+                why: Some("slack funded".into()),
+            }),
+            ..Default::default()
+        };
+        margin.used_counts.insert("files".into(), 3);
+
+        let (replica, view) = seed_replica_with_margin(
+            make_session("s1", SessionPhase::Working),
+            Some(margin.clone()),
+        );
+        let (lines, max_scroll) = render_dock(36, 40, &replica, &view);
+        println!("=== SPARSE (with 1 USED, 36x40) ===");
+        for (i, l) in lines[..content_end(&lines)].iter().enumerate() {
+            println!("{i:02}: |{l}|");
+        }
+        assert_eq!(max_scroll, 0);
+        let end = content_end(&lines);
+        assert!(lines[0].is_empty(), "expected top blank row");
+        assert!(lines.iter().any(|l| l.starts_with("SESS")));
+        assert!(lines.iter().any(|l| l.starts_with("TOPIC")));
+        assert!(lines.iter().any(|l| l.starts_with("USED")));
+        let sess_idx = lines.iter().position(|l| l.starts_with("SESS")).unwrap();
+        let topic_idx = lines.iter().position(|l| l.starts_with("TOPIC")).unwrap();
+        let ask_idx = lines.iter().position(|l| l.starts_with("ASK")).unwrap();
+        let take_idx = lines.iter().position(|l| l.starts_with("TAKE")).unwrap();
+        let used_idx = lines.iter().position(|l| l.starts_with("USED")).unwrap();
+        assert!(topic_idx > sess_idx + 1, "expected blank between SESS and TOPIC");
+        assert!(take_idx > ask_idx + 1, "expected blank between ASK and TAKE");
+        let rules: Vec<usize> = lines[..end]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| is_rule_line(l).then_some(i))
+            .collect();
+        assert_eq!(rules.len(), 2, "expected rules after TOPIC and before USED");
+        assert!(rules[0] > topic_idx + 1 && rules[0] + 1 < ask_idx);
+        assert!(rules[1] > take_idx + 1 && rules[1] + 1 < used_idx);
+        for &r in &rules {
+            assert!(lines[r - 1].is_empty(), "expected blank before rule {r}");
+            assert!(lines[r + 1].is_empty(), "expected blank after rule {r}");
+        }
+
+        // Case B: no PLAN, no RES, no USED -> no dangling trailing rule.
+        margin.used_counts.clear();
+        let (replica_empty, view_empty) =
+            seed_replica_with_margin(make_session("s1", SessionPhase::Idle), Some(margin));
+        let (empty_lines, empty_max) = render_dock(36, 40, &replica_empty, &view_empty);
+        assert_eq!(empty_max, 0);
+        let empty_end = content_end(&empty_lines);
+        let empty_rules: Vec<usize> = empty_lines[..empty_end]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| is_rule_line(l).then_some(i))
+            .collect();
+        assert_eq!(empty_rules.len(), 1, "expected no trailing rule when exec/used empty");
+        assert!(empty_lines[0].is_empty(), "expected top blank row");
+        assert!(!is_rule_line(&empty_lines[empty_end - 1]));
+    }
+
+    #[test]
+    fn medium_margin_overview_spaces_plan_steps_and_res() {
+        let mut margin = MarginSummary {
+            topic: Some("Adaptive layout".into()),
+            ask: Some("Space plan rows".into()),
+            take: Some(MarginTake {
+                stance: "fine".into(),
+                label: "ready".into(),
+                why: None,
+            }),
+            steps: vec![
+                PlanStep {
+                    text: "Create worktree".into(),
+                    status: "done".into(),
+                },
+                PlanStep {
+                    text: "Edit margin dock".into(),
+                    status: "active".into(),
+                },
+                PlanStep {
+                    text: "Run tests".into(),
+                    status: "pending".into(),
+                },
+            ],
+            outcome: Some(MarginOutcome {
+                kind: "clear".into(),
+                mark: "✓".into(),
+                label: "clear".into(),
+                summary: Some("All checks green".into()),
+                has_follow_up_pause: false,
+            }),
+            ..Default::default()
+        };
+        margin.used_counts.insert("files".into(), 2);
+        margin.used_counts.insert("shell".into(), 1);
+
+        let (replica, view) =
+            seed_replica_with_margin(make_session("s1", SessionPhase::Working), Some(margin));
+        let (lines, max_scroll) = render_dock(36, 42, &replica, &view);
+        println!("=== MEDIUM (3 steps + RES + 2 USED, 36x42) ===");
+        for (i, l) in lines[..content_end(&lines)].iter().enumerate() {
+            println!("{i:02}: |{l}|");
+        }
+        assert_eq!(max_scroll, 0);
+        let plan_label_count = lines.iter().filter(|l| l.starts_with("PLAN")).count();
+        assert_eq!(plan_label_count, 1, "PLAN label should appear only once");
+        let s1 = lines.iter().position(|l| l.contains("Create worktree")).unwrap();
+        let s2 = lines.iter().position(|l| l.contains("Edit margin dock")).unwrap();
+        let s3 = lines.iter().position(|l| l.contains("Run tests")).unwrap();
+        let res_idx = lines.iter().position(|l| l.starts_with("RES")).unwrap();
+        let used_idx = lines.iter().position(|l| l.starts_with("USED")).unwrap();
+        assert!(s2 > s1 + 1, "expected blank between plan steps 1 and 2");
+        assert!(s3 > s2 + 1, "expected blank between plan steps 2 and 3");
+        assert!(res_idx > s3 + 1, "expected blank between plan and RES");
+        let rule_before_used = (res_idx..used_idx).any(|i| is_rule_line(&lines[i]));
+        assert!(rule_before_used, "expected rule separating RES and USED");
+    }
+
+    #[test]
+    fn dense_and_short_margin_overview_collapses_spacing() {
+        let mut margin = MarginSummary {
+            topic: Some("Dense session".into()),
+            sess_summary: Some("Many fields and alerts".into()),
+            ask: Some("Keep content visible".into()),
+            take: Some(MarginTake {
+                stance: "concern".into(),
+                label: "tight".into(),
+                why: Some("no slack".into()),
+            }),
+            steps: vec![
+                PlanStep {
+                    text: "Step one".into(),
+                    status: "done".into(),
+                },
+                PlanStep {
+                    text: "Step two".into(),
+                    status: "active".into(),
+                },
+            ],
+            outcome: Some(MarginOutcome {
+                kind: "caveats".into(),
+                mark: "!".into(),
+                label: "caveats".into(),
+                summary: Some("Check height".into()),
+                has_follow_up_pause: false,
+            }),
+            diag_ok: false,
+            diag_errors: 4,
+            diag_items: (0..4)
+                .map(|i| DiagAlert {
+                    file: format!("file{i}.rs"),
+                    summary: "err".into(),
+                })
+                .collect(),
+            watchdog_ok: false,
+            watchdog_alert: Some("watch alert".into()),
+            ..Default::default()
+        };
+        margin.used_counts.insert("files".into(), 5);
+        margin.used_counts.insert("shell".into(), 3);
+
+        let (replica, view) =
+            seed_replica_with_margin(make_session("s1", SessionPhase::Working), Some(margin));
+        let (lines, _) = render_dock(36, 14, &replica, &view);
+        println!("=== DENSE (36x14) ===");
+        for (i, l) in lines.iter().enumerate() {
+            println!("{i:02}: |{l}|");
+        }
+        let end = content_end(&lines);
+        assert!(
+            lines[..end].iter().all(|l| !l.is_empty()),
+            "dense render should add zero optional blanks"
+        );
+        assert!(lines.iter().any(|l| l.starts_with("SESS")));
+        assert!(lines.iter().any(|l| l.starts_with("ASK")));
+        assert!(lines.iter().any(|l| l.starts_with("TAKE")));
+
+        let (short_lines, short_max) = render_dock(120, 12, &replica, &view);
+        assert!(short_max > 0, "short render with alerts must remain scrollable");
+        assert!(
+            short_lines.iter().all(|l| !l.is_empty()),
+            "short render should add zero optional blanks"
+        );
+    }
+
+    #[test]
+    fn wrapped_margin_values_keep_hanging_indent_and_exact_width() {
+        let margin = MarginSummary {
+            topic: Some("Long wrapping topic 日本語テスト across narrow pane".into()),
+            topics: vec!["one".into(), "two".into()],
+            ask: Some("Verify every wrapped line respects CJK 幅 and stays indented".into()),
+            take: Some(MarginTake {
+                stance: "fine".into(),
+                label: "aligned".into(),
+                why: Some("continuation aligns cleanly under take value".into()),
+            }),
+            steps: vec![PlanStep {
+                text: "First plan step wraps cleanly with 日本語 content".into(),
+                status: "active".into(),
+            }],
+            outcome: Some(MarginOutcome {
+                kind: "clear".into(),
+                mark: "✓".into(),
+                label: "clear".into(),
+                summary: Some("Wrapped outcome stays aligned under value".into()),
+                has_follow_up_pause: false,
+            }),
+            ..Default::default()
+        };
+        let (replica, view) =
+            seed_replica_with_margin(make_session("s1", SessionPhase::Working), Some(margin));
+        let inner_w = 22usize; // width 24 minus 2 horizontal margin cols
+        let (lines, _) = render_dock(24, 32, &replica, &view);
+
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                line.width() <= inner_w,
+                "row {i} exceeded inner width {inner_w}: {line:?} (w={})",
+                line.width()
+            );
+        }
+        let topic_idx = lines.iter().position(|l| l.starts_with("TOPIC")).unwrap();
+        assert!(
+            lines[topic_idx + 1].starts_with(&" ".repeat(LABEL_COL)),
+            "TOPIC continuation missing {LABEL_COL}-space indent: {:?}",
+            lines[topic_idx + 1]
+        );
+        let ask_idx = lines.iter().position(|l| l.starts_with("ASK")).unwrap();
+        assert!(
+            lines[ask_idx + 1].starts_with(&" ".repeat(LABEL_COL)),
+            "ASK continuation missing {LABEL_COL}-space indent: {:?}",
+            lines[ask_idx + 1]
+        );
+        let take_idx = lines.iter().position(|l| l.starts_with("TAKE")).unwrap();
+        assert!(
+            lines[take_idx + 1].starts_with(&" ".repeat(LABEL_COL + 2)),
+            "TAKE continuation missing {}-space indent: {:?}",
+            LABEL_COL + 2,
+            lines[take_idx + 1]
+        );
+        assert_eq!(lines.iter().filter(|l| l.starts_with("PLAN")).count(), 1);
+        let plan_idx = lines.iter().position(|l| l.starts_with("PLAN")).unwrap();
+        assert!(
+            lines[plan_idx + 1].starts_with(&" ".repeat(LABEL_COL + 2)),
+            "PLAN continuation missing {}-space indent: {:?}",
+            LABEL_COL + 2,
+            lines[plan_idx + 1]
+        );
+        let res_idx = lines.iter().position(|l| l.starts_with("RES")).unwrap();
+        assert!(
+            lines[res_idx + 1].starts_with(&" ".repeat(LABEL_COL + 2)),
+            "RES continuation missing {}-space indent: {:?}",
+            LABEL_COL + 2,
+            lines[res_idx + 1]
+        );
+    }
+
+    #[test]
+    fn preview_fallback_spaces_out_when_sparse_and_collapses_when_tight() {
+        let mut s = make_session("s1", SessionPhase::Working);
+        s.margin_preview = MarginPreview {
+            goal: Some("Preview goal".into()),
+            take_label: Some("ok".into()),
+            take_ok: true,
+            steps_done: 1,
+            steps_total: 3,
+            ..Default::default()
+        };
+        let (replica, view) = seed_replica_with_margin(s, None);
+
+        let (airy, airy_max) = render_dock(36, 36, &replica, &view);
+        assert_eq!(airy_max, 0);
+        assert!(airy[0].is_empty(), "expected top blank row in airy preview");
+        let ask_idx = airy.iter().position(|l| l.starts_with("ASK")).unwrap();
+        let take_idx = airy.iter().position(|l| l.starts_with("TAKE")).unwrap();
+        let plan_idx = airy.iter().position(|l| l.starts_with("PLAN")).unwrap();
+        assert!(take_idx > ask_idx + 1, "expected blank between ASK and TAKE");
+        let rules: Vec<usize> = airy[..content_end(&airy)]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| is_rule_line(l).then_some(i))
+            .collect();
+        assert_eq!(rules.len(), 2);
+        assert!(rules[1] > take_idx + 1 && rules[1] + 1 < plan_idx);
+
+        let (tight, _) = render_dock(36, 10, &replica, &view);
+        let tight_end = content_end(&tight);
+        assert!(
+            tight[..tight_end].iter().all(|l| !l.is_empty()),
+            "tight preview should add zero optional blanks"
+        );
+    }
 }
