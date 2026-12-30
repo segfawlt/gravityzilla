@@ -5983,3 +5983,130 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
         "expected '!cmd' formatted as '! cmd'"
     );
 }
+#[test]
+fn pane_click_and_drag_copy_only_after_moving() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Main")]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "hello world selection".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    app.set_focus(FocusPane::LeftSessions);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                100,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let reversed_cells = |term: &Terminal<TestBackend>, rect: ratatui::layout::Rect| {
+        let buf = term.backend().buffer();
+        let mut cells = Vec::new();
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width) {
+                if buf[(x, y)].modifier.contains(Modifier::REVERSED) {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    assert!(center.x > 0, "expected left sidebar offset for edge clamp check");
+    let (rel_row, rel_col) = app.view.hit_map.pane_lines[1]
+        .iter()
+        .enumerate()
+        .find_map(|(r, line)| line.find("hello").map(|c| (r as u16, c as u16)))
+        .expect("rendered center line containing 'hello'");
+    let col = center.x + rel_col;
+    let row = center.y + rel_row;
+
+    // 1. Plain click does not highlight or copy, but still focuses the pane.
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_000);
+    assert!(app.view.drag_selection.active);
+    render_once(&mut term, &mut app);
+    assert!(
+        reversed_cells(&term, center).is_empty(),
+        "plain click Down must not highlight a single cell"
+    );
+    let up_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col, row), 1_010);
+    assert!(up_cmds.is_empty(), "plain click Up must not copy: {up_cmds:?}");
+    assert!(!app.view.drag_selection.active);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // 2. Same-cell drag jitter does not highlight or copy.
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_020);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), col, row), 1_025);
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let jitter_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col, row), 1_030);
+    assert!(jitter_cmds.is_empty(), "same-cell drag must not copy: {jitter_cmds:?}");
+
+    // 3. Drag out then back to anchor highlights while out, clears on return, and skips copy.
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_040);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), col + 4, row), 1_045);
+    render_once(&mut term, &mut app);
+    let expected_cells: Vec<(u16, u16)> = (col..=col + 4).map(|x| (x, row)).collect();
+    assert_eq!(reversed_cells(&term, center), expected_cells);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), col, row), 1_050);
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let back_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col, row), 1_055);
+    assert!(back_cmds.is_empty(), "drag returned to anchor must not copy: {back_cmds:?}");
+
+    // 4. Real horizontal drag highlights during drag and copies exact text on Up.
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_060);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), col + 4, row), 1_065);
+    render_once(&mut term, &mut app);
+    assert_eq!(reversed_cells(&term, center), expected_cells);
+    let drag_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col + 4, row), 1_070);
+    assert_eq!(drag_cmds, vec![HubCommand::CopyOsc52("hello".into())]);
+    assert!(!app.view.drag_selection.active);
+
+    // 5. Fast drag without intermediate Drag events still copies.
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_080);
+    let fast_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col + 4, row), 1_090);
+    assert_eq!(fast_cmds, vec![HubCommand::CopyOsc52("hello".into())]);
+    assert!(!app.view.drag_selection.active);
+
+    // 6. Edge outward drag clamped back to anchor does not highlight or copy.
+    let edge_x = center.x;
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), edge_x, row), 1_100);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), edge_x - 1, row), 1_105);
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let edge_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), edge_x - 1, row), 1_110);
+    assert!(edge_cmds.is_empty(), "clamped edge drag back to anchor must not copy: {edge_cmds:?}");
+}
+

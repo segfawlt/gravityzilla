@@ -413,7 +413,7 @@ pub fn render(
         }
     }
 
-    if view.drag_selection.active {
+    if view.drag_selection.is_dragged() {
         apply_drag_highlight(frame, &view.drag_selection);
     }
 
