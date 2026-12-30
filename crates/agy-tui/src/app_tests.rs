@@ -7884,4 +7884,57 @@ fn question_dock_does_not_pair_other_notes_or_fallback_on_mismatched_id() {
     }
     assert!(txt.contains("No pending question"));
     assert!(!txt.contains("Fill form"));
+
+fn vim_normal_composer_j_k_and_arrows_recall_prompt_history() {
+    use crate::widgets::word_edit::VimMode;
+
+    let s1 = sample_session("s1", 1, "History");
+    let mut app = seed_app(vec![s1]);
+
+    app.view.composer_editor.set_text("alpha".to_string());
+    let cmds1 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 100);
+    assert!(matches!(cmds1.as_slice(), [HubCommand::SendPrompt { .. }]));
+
+    app.view.composer_editor.set_text("beta".to_string());
+    let cmds2 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 110);
+    assert!(matches!(cmds2.as_slice(), [HubCommand::SendPrompt { .. }]));
+
+    // Enter Vim Normal mode on empty composer and cycle via k/j and Up/Down.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 120);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 130);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "beta");
+    assert_eq!(app.view.composer_editor.cursor(), 3);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 140);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "alpha");
+    assert_eq!(app.view.composer_editor.cursor(), 4);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 150);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "beta");
+    assert_eq!(app.view.composer_editor.cursor(), 3);
+
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 160);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "");
+    assert_eq!(app.view.composer_editor.cursor(), 0);
+
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 170);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "beta");
+    assert_eq!(app.view.composer_editor.cursor(), 3);
+
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 180);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "alpha");
+    assert_eq!(app.view.composer_editor.cursor(), 4);
+
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 190);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 200);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text(), "");
 }

@@ -688,6 +688,9 @@ impl TextEditor {
             let prev_start = self.text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
             let off = byte_index_for_char_col(&self.text[prev_start..prev_end], col);
             self.cursor = prev_start + off;
+            if self.vim_mode == VimMode::Normal {
+                self.clamp_normal_cursor_eol();
+            }
             return;
         }
 
@@ -706,6 +709,9 @@ impl TextEditor {
         let entry = self.history[next_idx].clone();
         self.cursor = entry.len();
         self.text = entry;
+        if self.vim_mode == VimMode::Normal {
+            self.clamp_normal_cursor_eol();
+        }
     }
 
     pub fn move_down_or_history(&mut self) {
@@ -720,6 +726,9 @@ impl TextEditor {
                 .unwrap_or(self.text.len());
             let off = byte_index_for_char_col(&self.text[next_start..next_end], col);
             self.cursor = next_start + off;
+            if self.vim_mode == VimMode::Normal {
+                self.clamp_normal_cursor_eol();
+            }
             return;
         }
 
@@ -737,6 +746,9 @@ impl TextEditor {
             let draft = self.saved_draft.clone();
             self.cursor = draft.len();
             self.text = draft;
+        }
+        if self.vim_mode == VimMode::Normal {
+            self.clamp_normal_cursor_eol();
         }
     }
 
@@ -1060,8 +1072,8 @@ impl TextEditor {
                     self.clamp_normal_cursor_eol();
                 }
             }
-            'j' => self.move_down_line(),
-            'k' => self.move_up_line(),
+            'j' => self.move_down_or_history(),
+            'k' => self.move_up_or_history(),
             'w' => {
                 self.cursor = find_next_word_start(&self.text, self.cursor);
                 self.clamp_normal_cursor_eol();
@@ -1557,5 +1569,100 @@ mod tests {
         ed.handle_vim_key('$');
         assert_eq!(ed.vim_mode(), VimMode::Insert);
         assert_eq!(ed.text(), "beta ");
+    }
+
+    #[test]
+    fn vim_normal_j_k_navigates_multiline_and_history_while_visual_clamps() {
+        let mut ed = TextEditor::with_text("first 🦀");
+        assert_eq!(ed.take_submitted().as_deref(), Some("first 🦀"));
+        ed.set_text("top\nbottom");
+        assert_eq!(ed.take_submitted().as_deref(), Some("top\nbottom"));
+
+        ed.set_text("draft 1\ndraft 2");
+        ed.enter_normal_mode();
+        assert_eq!(ed.cursor(), "draft 1\ndraft ".len());
+
+        // First 'k' moves within multi-line draft before recalling history.
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.cursor(), "draft ".len());
+
+        // Second 'k' saves draft and recalls newest entry, clamping cursor on 'm'.
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.history_idx, Some(1));
+        assert_eq!(ed.saved_draft, "draft 1\ndraft 2");
+        assert_eq!(ed.text(), "top\nbottom");
+        assert_eq!(&ed.text()[ed.cursor()..ed.cursor() + 1], "m");
+
+        // Third 'k' moves to top line of recalled multi-line entry.
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.history_idx, Some(1));
+        assert_eq!(ed.text(), "top\nbottom");
+        assert_eq!(&ed.text()[ed.cursor()..ed.cursor() + 1], "p");
+
+        // Fourth 'k' recalls oldest entry with UTF-8 safe EOL clamping on '🦀'.
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.history_idx, Some(0));
+        assert_eq!(ed.text(), "first 🦀");
+        assert_eq!(&ed.text()[ed.cursor()..], "🦀");
+
+        // Fifth 'k' stays clamped on oldest entry.
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.history_idx, Some(0));
+        assert_eq!(ed.text(), "first 🦀");
+        assert_eq!(&ed.text()[ed.cursor()..], "🦀");
+
+        // 'j' steps forward to newest entry, then restores saved draft.
+        assert!(ed.handle_vim_key('j').handled);
+        assert_eq!(ed.history_idx, Some(1));
+        assert_eq!(ed.text(), "top\nbottom");
+        assert_eq!(&ed.text()[ed.cursor()..ed.cursor() + 1], "m");
+
+        assert!(ed.handle_vim_key('j').handled);
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(&ed.text()[ed.cursor()..ed.cursor() + 1], "2");
+
+        // VisualChar and VisualLine keep j/k clamped to buffer without recalling history.
+        ed.cursor = 0;
+        assert!(ed.handle_vim_key('v').handled);
+        assert_eq!(ed.vim_mode(), VimMode::VisualChar);
+        assert_eq!(ed.visual_anchor, Some(0));
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.visual_anchor, Some(0));
+        assert!(ed.handle_vim_key('j').handled);
+        assert!(ed.handle_vim_key('j').handled);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.visual_anchor, Some(0));
+
+        ed.enter_normal_mode();
+        ed.cursor = 0;
+        assert!(ed.handle_vim_key('V').handled);
+        assert_eq!(ed.vim_mode(), VimMode::VisualLine);
+        assert_eq!(ed.visual_anchor, Some(0));
+        assert!(ed.handle_vim_key('k').handled);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.visual_anchor, Some(0));
+        assert!(ed.handle_vim_key('j').handled);
+        assert!(ed.handle_vim_key('j').handled);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.history_idx, None);
+        assert_eq!(ed.visual_anchor, Some(0));
+
+        // Pending operator 'd' followed by 'k' cancels pending_op without recalling history.
+        ed.enter_normal_mode();
+        ed.cursor = 0;
+        assert!(ed.handle_vim_key('d').handled);
+        assert_eq!(ed.pending_op, Some(PendingOp::Delete));
+        let dk = ed.handle_vim_key('k');
+        assert!(!dk.handled);
+        assert_eq!(ed.pending_op, None);
+        assert_eq!(ed.text(), "draft 1\ndraft 2");
+        assert_eq!(ed.history_idx, None);
     }
 }
