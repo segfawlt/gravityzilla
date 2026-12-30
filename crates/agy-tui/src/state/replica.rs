@@ -126,6 +126,7 @@ impl ReplicaStore {
                 if fresh.phase != SessionPhase::Working {
                     self.live_thinking_msg_id = None;
                 }
+                sync_detail_history_from_summary(det, fresh);
                 det.summary = fresh.clone();
             } else {
                 clear_detail = true;
@@ -292,6 +293,7 @@ impl ReplicaStore {
                     if session.phase != SessionPhase::Working {
                         self.live_thinking_msg_id = None;
                     }
+                    sync_detail_history_from_summary(det, &session);
                     det.summary = session;
                 }
                 ReplicaEffect::None
@@ -464,6 +466,7 @@ impl ReplicaStore {
                 if session.phase != SessionPhase::Working {
                     self.live_thinking_msg_id = None;
                 }
+                sync_detail_history_from_summary(det, &session);
                 self.sessions.insert(session.id.clone(), session.clone());
                 det.summary = session;
             }
@@ -493,10 +496,14 @@ impl ReplicaStore {
             HubPayload::TranscriptReplaced {
                 session_id,
                 messages,
+                reverted_prompts,
+                compacted_through_msg_id,
             } if det.summary.id.as_str() == session_id => {
                 det.total_messages = messages.len();
                 det.has_older = false;
                 det.messages = messages;
+                det.reverted_prompts = reverted_prompts;
+                det.compacted_through_msg_id = compacted_through_msg_id;
                 self.live_thinking_msg_id = None;
             }
             HubPayload::TurnDelta {
@@ -699,6 +706,18 @@ impl ReplicaStore {
     }
 }
 
+fn sync_detail_history_from_summary(
+    det: &mut SessionDetailEnvelope,
+    summary: &SessionSummaryLite,
+) {
+    if summary.reverted_turn_count == 0 {
+        det.reverted_prompts.clear();
+    }
+    if summary.compacted_through_msg_id.is_some() {
+        det.compacted_through_msg_id = summary.compacted_through_msg_id.clone();
+    }
+}
+
 fn is_stale_for_detail(det: &SessionDetailEnvelope, hub_epoch: u64, seq: u64) -> bool {
     det.hub_epoch != hub_epoch || seq <= det.snapshot_seq
 }
@@ -804,6 +823,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             1_020,
         );
@@ -835,6 +856,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             100,
         );
@@ -853,6 +876,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             110,
         );
@@ -892,6 +917,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             100,
         );
@@ -926,6 +953,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             120,
         );
@@ -946,6 +975,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             130,
         ));
@@ -971,6 +1002,8 @@ mod tests {
             full_margin: MarginSummary::default(),
             has_older: false,
             total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         });
 
         let margin = MarginSummary {
@@ -1033,6 +1066,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             1_020,
         ));
@@ -1076,6 +1111,8 @@ mod tests {
             full_margin: MarginSummary::default(),
             has_older: true,
             total_messages: 5,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         });
 
         let added = store.prepend_older_page(SessionDetailEnvelope {
@@ -1088,6 +1125,8 @@ mod tests {
             full_margin: MarginSummary::default(),
             has_older: true,
             total_messages: 6,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         });
         assert_eq!(added, 2);
         let det = store.active_detail.as_ref().unwrap();
@@ -1107,6 +1146,8 @@ mod tests {
             full_margin: MarginSummary::default(),
             has_older: false,
             total_messages: 99,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         });
         assert_eq!(wrong_epoch, 0);
         assert_eq!(store.active_detail.as_ref().unwrap().messages.len(), 4);
@@ -1201,6 +1242,8 @@ mod tests {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             220,
         ));

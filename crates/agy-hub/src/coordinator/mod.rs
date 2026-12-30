@@ -559,9 +559,27 @@ pub(crate) fn apply_promoted_switch(
     meta.emit(HubPayload::Toast { event: ev });
 }
 
+#[allow(dead_code)]
 pub(crate) async fn complete_mock_turn(ctx: AppContext, sid: SessionId) {
+    complete_mock_turn_with_compact(ctx, sid, false).await;
+}
+
+pub(crate) async fn complete_mock_turn_with_compact(
+    ctx: AppContext,
+    sid: SessionId,
+    seal_compact: bool,
+) {
     let now = now_ms();
-    let (persisted, inbox) = {
+    let t_guard_opt = if seal_compact {
+        match ctx.transcript_store.get_or_load(&sid).await {
+            Ok(t_arc) => Some(t_arc.lock_owned().await),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut t_guard_opt = t_guard_opt;
+    let (persisted, inbox, sealed_state) = {
         let mut meta = ctx.meta_store.write();
         let Some(entry) = meta.sessions.get(&sid) else {
             return;
@@ -575,9 +593,33 @@ pub(crate) async fn complete_mock_turn(ctx: AppContext, sid: SessionId) {
                 rt.active_prompt_msg_id = None;
             }
         });
+        let sealed_state = if let Some(t_guard) = t_guard_opt.as_mut()
+            && let Some(floor_uid) = t_guard
+                .messages
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.role == MessageRole::User
+                        && agy_protocol::session::is_compact_prompt_text(&m.text)
+                })
+                .map(|m| m.id.clone())
+        {
+            t_guard.seal_compaction_floor(floor_uid);
+            Some((
+                t_guard.compacted_through_msg_id.clone(),
+                t_guard.to_persisted_turn_state(),
+            ))
+        } else {
+            None
+        };
         let next_seq = meta.seq.saturating_add(1);
         let promoted = {
             let entry = meta.sessions.get_mut(&sid).unwrap();
+            if let Some((ref floor_id, _)) = sealed_state {
+                entry.compacted_through_msg_id = floor_id.clone();
+                entry.reverted_turn_count = 0;
+                entry.context_tokens = 0;
+            }
             entry.phase = SessionPhase::Idle;
             entry.started_work_at_ms = None;
             entry.updated_at_ms = now;
@@ -595,8 +637,19 @@ pub(crate) async fn complete_mock_turn(ctx: AppContext, sid: SessionId) {
         let _ = TriageDag::settle_on_turn_completed(&mut meta, &sid, now);
         meta.mark_dirty(true);
         meta.idle_notify.notify_waiters();
-        (meta.to_persisted_meta_file(), meta.toast_engine.inbox())
+        (
+            meta.to_persisted_meta_file(),
+            meta.toast_engine.inbox(),
+            sealed_state.map(|(_, st)| st),
+        )
     };
+    if let Some(state) = sealed_state {
+        let _ = ctx
+            .transcript_store
+            .save_turn_state_async(&sid, state)
+            .await;
+    }
+    drop(t_guard_opt);
     ctx.persist_meta_snapshot(&persisted);
     ctx.persist_inbox_snapshot(&inbox);
 }
@@ -971,11 +1024,15 @@ impl AppContext {
     }
 
     pub fn spawn_mock_turn(&self, session_id: String) {
+        self.spawn_mock_turn_with_compact(session_id, false);
+    }
+
+    pub fn spawn_mock_turn_with_compact(&self, session_id: String, seal_compact: bool) {
         let ctx = self.clone();
         let sid = SessionId::from(session_id.as_str());
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
-            complete_mock_turn(ctx, sid).await;
+            complete_mock_turn_with_compact(ctx, sid, seal_compact).await;
         });
         self.coordinator.with_runtime_mut(|rt_map| {
             let rt = rt_map

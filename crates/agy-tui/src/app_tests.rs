@@ -101,6 +101,8 @@ fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
                 full_margin: MarginSummary::default(),
                 has_older: false,
                 total_messages: 0,
+                reverted_prompts: Vec::new(),
+                compacted_through_msg_id: None,
             },
             100,
         );
@@ -333,6 +335,8 @@ fn unread_session_emits_mark_read_when_hydrated() {
             full_margin: MarginSummary::default(),
             has_older: false,
             total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         },
         200,
     );
@@ -733,6 +737,8 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             full_margin: MarginSummary::default(),
             has_older: false,
             total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         },
         230,
     );
@@ -783,6 +789,8 @@ fn mark_read_auto_emits_on_viewed_sse_upsert_dedups_on_switch_and_skips_archived
             full_margin: MarginSummary::default(),
             has_older: false,
             total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
         },
         250,
     );
@@ -3215,6 +3223,8 @@ fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
         },
         has_older: false,
         total_messages: 0,
+        reverted_prompts: Vec::new(),
+        compacted_through_msg_id: None,
     });
 
     app.view.fullscreen_board = true;
@@ -4866,6 +4876,8 @@ fn alt_u_undo_redo_leader_and_reverted_chip_behave_like_opencode() {
             restored_attachments: vec![att.clone()],
             reverted_turns_remaining: 1,
             files_restored: 2,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
             banner: "Reverted turn · 2 files restored (/redo to restore)".into(),
         },
     );
@@ -5503,4 +5515,471 @@ fn draft_home_dir_guard_all_choices_and_close_and_board_only_isolation() {
 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&proj);
+}
+
+#[test]
+
+#[test]
+fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
+    use agy_protocol::session::RevertedPromptSummary;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let render_screen = |term: &mut Terminal<TestBackend>, app: &mut App, now: u64| {
+        let mut out_opt = None;
+        term.draw(|f| {
+            out_opt = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                now,
+            ));
+        })
+        .unwrap();
+        let out = out_opt.unwrap();
+        app.apply_frame_output(out);
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Empty session hides action header, shows empty note, ignores Enter/r/u cleanly.
+    let s1 = sample_session("s-hist", 1, "Hist");
+    let mut app = seed_app(vec![s1.clone()]);
+    // Leader Alt+Space -> H opens and focuses History tab.
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT),
+        1_000,
+    );
+    assert!(app.modal.is_leader());
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+        1_010,
+    );
+    assert_eq!(app.view.right_dock_mode, RightDockMode::History);
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+
+    let mut term120 = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    let scr_empty = render_screen(&mut term120, &mut app, 1_798_600_000_000);
+    assert!(scr_empty.contains("No prompts yet"));
+    assert!(!scr_empty.contains("⟲ revert"));
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_020).is_empty());
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 1_025).is_empty());
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_030).is_empty());
+
+    // 2. Populated session with Compacted + Live + Rewound + long wrapped turns.
+    let now_ms = 1_798_600_000_000u64;
+    let long_reply = (0..18)
+        .map(|i| format!("detail line {i} explaining history scroll alignment"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = vec![
+        ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "pre-compact alpha".into(),
+            thought: None,
+            created_at_ms: now_ms - 180_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: format!("alpha reply\n{long_reply}"),
+            thought: Some("internal thinking trace".into()),
+            created_at_ms: now_ms - 170_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "u-cmp".into(),
+            role: MessageRole::User,
+            text: "/compact keep state".into(),
+            thought: None,
+            created_at_ms: now_ms - 120_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "a-cmp".into(),
+            role: MessageRole::Assistant,
+            text: "compacted summary".into(),
+            thought: None,
+            created_at_ms: now_ms - 110_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "u2".into(),
+            role: MessageRole::User,
+            text: "post-compact beta\nwith wrapped second line".into(),
+            thought: None,
+            created_at_ms: now_ms - 60_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "a2".into(),
+            role: MessageRole::Assistant,
+            text: format!("beta reply\n<details><summary>more</summary>\n{long_reply}\n</details>"),
+            thought: None,
+            created_at_ms: now_ms - 50_000,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+    ];
+    let mut s_upd = s1.clone();
+    s_upd.reverted_turn_count = 1;
+    s_upd.compacted_through_msg_id = Some("u-cmp".into());
+    app.replica.sessions.insert(s1.id.clone(), s_upd.clone());
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 10,
+        summary: s_upd,
+        messages,
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 6,
+        reverted_prompts: vec![RevertedPromptSummary {
+            id: "u3".into(),
+            text: "rewound gamma".into(),
+            raw_text: "rewound gamma raw".into(),
+            created_at_ms: now_ms - 30_000,
+        }],
+        compacted_through_msg_id: Some("u-cmp".into()),
+    });
+
+    let scr = render_screen(&mut term120, &mut app, now_ms);
+    let hist_pane = app.view.hit_map.pane_lines[2].join("\n");
+    assert!(scr.contains("History"));
+    assert!(hist_pane.contains("Today"));
+    assert!(hist_pane.contains("Rewound"));
+    assert!(hist_pane.contains("Compacted"));
+    assert!(hist_pane.contains("rewound gamma"));
+    assert!(hist_pane.contains("post-compact beta"));
+    assert!(hist_pane.contains("pre-compact alpha"));
+    assert!(hist_pane.contains("↻"));
+    assert!(
+        !hist_pane.contains("/compact keep state"),
+        "History dock must exclude /compact rows:\n{hist_pane}"
+    );
+
+    // Narrow right dock width (22 cols) renders compact tabs and header with zero overlapping hitboxes.
+    app.view.ui_config.margin_overview.sidebar_width = Some(22);
+    let _ = render_screen(&mut term120, &mut app, now_ms);
+    for pair in app.view.hit_map.dock_tab_hitboxes.windows(2) {
+        assert!(
+            pair[0].0.x + pair[0].0.width <= pair[1].0.x,
+            "dock tabs must not overlap at 22 cols: {pair:?}"
+        );
+    }
+    assert!(app.view.hit_map.dock_tab_hitboxes.iter().any(|(_, h)| *h == crate::state::view::RightDockTabHit::History));
+    assert!(app.view.hit_map.dock_tab_hitboxes.iter().any(|(_, h)| *h == crate::state::view::RightDockTabHit::NewBtwTab));
+    let rev_box = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Revert)
+        .unwrap()
+        .0;
+    let redo_box = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Redo)
+        .unwrap()
+        .0;
+    let latest_box = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Latest)
+        .unwrap()
+        .0;
+    assert!(rev_box.x + rev_box.width <= redo_box.x);
+    assert!(redo_box.x + redo_box.width <= latest_box.x);
+
+    // Restore normal width for click/jump/reuse checks.
+    app.view.ui_config.margin_overview.sidebar_width = Some(36);
+    let _ = render_screen(&mut term120, &mut app, now_ms);
+
+    // Clicking a Rewound jump row shows banner without starting drag selection.
+    let rw_jump_rect = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Jump(0))
+        .unwrap()
+        .0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rw_jump_rect.x + 1,
+            row: rw_jump_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        now_ms,
+    );
+    assert!(!app.view.drag_selection.active);
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("rewound out of chat"))
+    );
+
+    // Clicking ↻ on Rewound row refills composer with raw_text and preserves undo.
+    app.view.composer_editor.set_text("existing draft");
+    let rw_reuse_rect = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Reuse(0))
+        .unwrap()
+        .0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rw_reuse_rect.x,
+            row: rw_reuse_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        now_ms + 10,
+    );
+    assert!(!app.view.drag_selection.active);
+    assert_eq!(app.view.composer_editor.text, "rewound gamma raw");
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(app.view.composer_editor.undo());
+    assert_eq!(app.view.composer_editor.text, "existing draft");
+
+    // Clicking Jump on pre-compact alpha aligns u1 to viewport top and pins it; manual PageDown unpins.
+    let alpha_jump_rect = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Jump(2))
+        .unwrap()
+        .0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: alpha_jump_rect.x + 1,
+            row: alpha_jump_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        now_ms + 20,
+    );
+    assert_eq!(app.view.history_pinned_msg_id.as_deref(), Some("u1"));
+    assert!(app.view.scroll_offset_from_bottom > 0);
+    let _ = render_screen(&mut term120, &mut app, now_ms + 25);
+    assert_eq!(app.view.hit_map.chat_visible_start, 0);
+
+    // Clicking ⤓ latest resets scroll_offset_from_bottom and unpins.
+    let latest_rect = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::Latest)
+        .unwrap()
+        .0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: latest_rect.x,
+            row: latest_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        now_ms + 30,
+    );
+    assert_eq!(app.view.scroll_offset_from_bottom, 0);
+    assert_eq!(app.view.history_pinned_msg_id, None);
+
+    // When only Compacted prompts remain (no live turn), pressing 'u' blocks with compaction error banner.
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages.retain(|m| m.id != "u2" && m.id != "a2");
+        det.reverted_prompts.clear();
+        det.summary.reverted_turn_count = 0;
+    }
+    app.set_focus(FocusPane::RightDock);
+    app.view.right_dock_mode = RightDockMode::History;
+    let blocked_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), now_ms + 40);
+    assert!(blocked_cmds.is_empty());
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Error: Cannot revert compacted turns")
+    );
+
+    // Default 120-col (rw=31 -> tab_inner=29) and rw=30 (tab_inner=28) keep full tabs + '+' visible without overlap.
+    for rw in [30u16, 31u16] {
+        app.view.ui_config.margin_overview.sidebar_width = Some(rw);
+        let scr_w = render_screen(&mut term120, &mut app, now_ms + 50);
+        let first_line = scr_w.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("Overview")
+                && first_line.contains("History")
+                && first_line.contains("BTW")
+                && first_line.contains('+'),
+            "rw={rw} tab bar clipped:\n{first_line}"
+        );
+        for pair in app.view.hit_map.dock_tab_hitboxes.windows(2) {
+            assert!(pair[0].0.x + pair[0].0.width <= pair[1].0.x);
+        }
+    }
+
+    // Live SSE SessionUpsert clears stale reverted_prompts and advances compacted_through_msg_id.
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.reverted_prompts.push(RevertedPromptSummary {
+            id: "stale-rv".into(),
+            text: "stale rewound".into(),
+            raw_text: "stale rewound".into(),
+            created_at_ms: now_ms,
+        });
+        det.compacted_through_msg_id = Some("u-cmp".into());
+    }
+    let mut live_upsert = s1.clone();
+    live_upsert.reverted_turn_count = 0;
+    live_upsert.compacted_through_msg_id = Some("u-cmp-2".into());
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 50,
+            payload: HubPayload::SessionUpsert {
+                session: live_upsert.clone(),
+            },
+        },
+        now_ms + 60,
+    );
+    let det_live = app.replica.active_detail.as_ref().unwrap();
+    assert!(det_live.reverted_prompts.is_empty());
+    assert_eq!(det_live.compacted_through_msg_id.as_deref(), Some("u-cmp-2"));
+
+    // Same-epoch apply_bootstrap reconnect also clears stale reverted_prompts and advances floor.
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.reverted_prompts.push(RevertedPromptSummary {
+            id: "stale-boot-rv".into(),
+            text: "stale boot rewound".into(),
+            raw_text: "stale boot rewound".into(),
+            created_at_ms: now_ms,
+        });
+        det.compacted_through_msg_id = Some("u-cmp".into());
+    }
+    app.replica.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 60,
+        sessions: vec![live_upsert],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: std::collections::BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    let det_boot = app.replica.active_detail.as_ref().unwrap();
+    assert!(det_boot.reverted_prompts.is_empty());
+    assert_eq!(det_boot.compacted_through_msg_id.as_deref(), Some("u-cmp-2"));
+
+    // Leader H / l exit fullscreen_btw cleanly, and toggle_btw maps History -> Btw.
+    app.view.fullscreen_btw = true;
+    app.view.right_dock_mode = RightDockMode::Margin;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), now_ms + 70);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), now_ms + 75);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::History);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), now_ms + 80);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), now_ms + 85);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), now_ms + 90);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+
+    // Shell '!cmd' renders '! cmd', and scroll cues render + CueUp pages upward instead of jumping straight to 0.
+    let many_msgs: Vec<ChatMessage> = (0..40)
+        .flat_map(|i| {
+            vec![
+                ChatMessage {
+                    id: format!("mu-{i}"),
+                    role: MessageRole::User,
+                    text: if i == 39 { "!echo hi".into() } else { format!("prompt {i}") },
+                    thought: None,
+                    created_at_ms: now_ms + (i as u64) * 1_000,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                },
+                ChatMessage {
+                    id: format!("ma-{i}"),
+                    role: MessageRole::Assistant,
+                    text: format!("ok {i}"),
+                    thought: None,
+                    created_at_ms: now_ms + (i as u64) * 1_000 + 500,
+                    tool_calls: Vec::new(),
+                    is_recovered: false,
+                },
+            ]
+        })
+        .collect();
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = many_msgs;
+        det.compacted_through_msg_id = None;
+        det.summary.compacted_through_msg_id = None;
+    }
+    app.view.right_dock_mode = RightDockMode::History;
+    app.view.history_scroll = 15;
+    app.view.ui_config.margin_overview.sidebar_width = Some(36);
+    let _ = render_screen(&mut term120, &mut app, now_ms + 50_000);
+    let hist_scrolled = app.view.hit_map.pane_lines[2].join("\n");
+    assert!(hist_scrolled.contains("↑ ") && hist_scrolled.contains(" more"));
+    let cue_up_rect = app
+        .view
+        .hit_map
+        .history_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::HistoryHit::CueUp)
+        .unwrap()
+        .0;
+    let before_up = app.view.history_scroll;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cue_up_rect.x + 1,
+            row: cue_up_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        now_ms + 50_010,
+    );
+    assert!(app.view.history_scroll < before_up, "CueUp should page upward");
+    assert!(app.view.history_scroll == 0 || before_up - app.view.history_scroll > 0);
+    app.view.history_scroll = 0;
+    let _ = render_screen(&mut term120, &mut app, now_ms + 50_020);
+    assert!(
+        app.view.hit_map.pane_lines[2].join("\n").contains("! echo hi"),
+        "expected '!cmd' formatted as '! cmd'"
+    );
 }

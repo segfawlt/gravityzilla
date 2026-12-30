@@ -370,7 +370,7 @@ fn build_chat_leader_lines(
             in_modal,
             styles,
             (plain_key('l'), "l", "Overview"),
-            Some((plain_key('.'), ".", "Toggle right")),
+            Some((plain_key('H'), "H", "History")),
         );
         push_entry_pair(
             &mut lines,
@@ -401,8 +401,8 @@ fn build_chat_leader_lines(
             body_area,
             in_modal,
             styles,
-            (plain_key('?'), "?", pin_lbl),
-            None,
+            (plain_key('.'), ".", "Toggle right"),
+            Some((plain_key('?'), "?", pin_lbl)),
         );
     }
 

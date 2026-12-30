@@ -124,6 +124,9 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         SlashCommand::ClearSession => {
             app.view.scroll_offset_from_bottom = 0;
             app.view.margin_scroll = 0;
+            app.view.history_scroll = 0;
+            app.view.history_cursor_idx = 0;
+            app.view.history_pinned_msg_id = None;
             app.view.btw_scroll = 0;
             let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
             crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)

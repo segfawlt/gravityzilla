@@ -16,7 +16,7 @@ use crate::markdown::{
 };
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
-use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
+use crate::state::view::{ChatTurnSpan, ClientViewState, FocusPane, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
 use crate::ui::margin_dock::render_pinned_quota_hud;
 use crate::queries::catalog::session_supports_reasoning;
@@ -193,6 +193,7 @@ pub fn render_center_chat(
         )
     });
     let mut rows: Vec<RenderedTranscriptRow> = Vec::new();
+    let mut turn_starts: Vec<(String, usize)> = Vec::new();
     let mut last_detail: Option<(String, bool)> = None;
     let msgs = active_messages(replica, view);
 
@@ -265,6 +266,7 @@ pub fn render_center_chat(
         }
 
         if m.role == MessageRole::User {
+            turn_starts.push((m.id.clone(), rows.len()));
             let bar_st = th.user_bar_style(active_mode, m.is_recovered);
             let card_st = th.user_msg_style();
             let h_pad = if t_w < 30 { " " } else { "  " };
@@ -665,6 +667,25 @@ pub fn render_center_chat(
     hit_map.pane_lines[1] = plain_lines;
     hit_map.code_copy_hitboxes = copy_hitboxes;
     hit_map.details_hitboxes = details_hitboxes;
+    hit_map.chat_total_rows = total_lines;
+    hit_map.chat_visible_rows = visible_h;
+    hit_map.chat_visible_start = start_line;
+    hit_map.chat_visible_end = end_line;
+    hit_map.chat_turn_spans = turn_starts
+        .iter()
+        .enumerate()
+        .map(|(i, (uid, start_row))| {
+            let end_row = turn_starts
+                .get(i + 1)
+                .map(|(_, next_start)| next_start.saturating_sub(1).max(start_row + 1))
+                .unwrap_or_else(|| total_lines.max(start_row + 1));
+            ChatTurnSpan {
+                user_msg_id: uid.clone(),
+                start_row: *start_row,
+                end_row,
+            }
+        })
+        .collect();
 
     frame.render_widget(
         Paragraph::new(slice_lines).style(th.canvas_style()),

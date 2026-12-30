@@ -1431,6 +1431,7 @@ mod tests {
             gw_status: None,
             post_compact_stale: false,
             reverted_turn_count: 0,
+            compacted_through_msg_id: None,
         }
     }
 

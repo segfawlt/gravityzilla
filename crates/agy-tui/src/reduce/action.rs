@@ -101,6 +101,17 @@ pub(crate) fn apply_frame_output(app: &mut App, output: FrameOutput) {
         app.view.last_margin_max_scroll = Some(max);
         app.view.margin_scroll = app.view.margin_scroll.min(max);
     }
+    if let Some(max) = output.history_max_scroll {
+        app.view.last_history_max_scroll = Some(max);
+        app.view.history_scroll = app.view.history_scroll.min(max);
+    }
+    if let Some(count) = output.history_prompt_count {
+        app.view.history_cursor_idx = if count == 0 {
+            0
+        } else {
+            app.view.history_cursor_idx.min(count - 1)
+        };
+    }
     if let Some(max) = output.btw_max_scroll {
         app.view.last_btw_max_scroll = Some(max);
         app.view.btw_scroll = app.view.btw_scroll.min(max);
@@ -897,13 +908,16 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                     };
                 }
             } else if over_right {
-                let (target, max_opt) = if app.view.right_dock_mode == RightDockMode::Btw {
-                    (&mut app.view.btw_scroll, app.view.last_btw_max_scroll)
-                } else {
-                    (
+                let (target, max_opt) = match app.view.right_dock_mode {
+                    RightDockMode::Btw => (&mut app.view.btw_scroll, app.view.last_btw_max_scroll),
+                    RightDockMode::History => (
+                        &mut app.view.history_scroll,
+                        app.view.last_history_max_scroll,
+                    ),
+                    RightDockMode::Margin => (
                         &mut app.view.margin_scroll,
                         app.view.last_margin_max_scroll,
-                    )
+                    ),
                 };
                 if delta < 0 {
                     *target = target.saturating_sub(delta.unsigned_abs());
@@ -915,11 +929,13 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                     };
                 }
             } else if delta < 0 {
+                app.view.history_pinned_msg_id = None;
                 app.view.scroll_offset_from_bottom = app
                     .view
                     .scroll_offset_from_bottom
                     .saturating_add(delta.unsigned_abs());
             } else {
+                app.view.history_pinned_msg_id = None;
                 app.view.scroll_offset_from_bottom = app
                     .view
                     .scroll_offset_from_bottom

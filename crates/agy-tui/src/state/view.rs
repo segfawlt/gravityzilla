@@ -31,6 +31,7 @@ pub struct StatusBannerTimer {
 pub enum RightDockMode {
     #[default]
     Margin,
+    History,
     Btw,
 }
 
@@ -247,9 +248,28 @@ impl BareAltDetector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightDockTabHit {
     Overview,
+    History,
     Btw,
     NewBtwTab,
     SelectBtwTab(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurnSpan {
+    pub user_msg_id: String,
+    pub start_row: usize,
+    pub end_row: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryHit {
+    Revert,
+    Redo,
+    Latest,
+    CueUp,
+    CueDown(usize),
+    Reuse(usize),
+    Jump(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +353,12 @@ pub struct UiHitMap {
     pub last_detail_key: Option<(String, bool)>,
     pub left_card_hitboxes: Vec<(Rect, SessionId)>,
     pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
+    pub chat_turn_spans: Vec<ChatTurnSpan>,
+    pub chat_total_rows: usize,
+    pub chat_visible_rows: usize,
+    pub chat_visible_start: usize,
+    pub chat_visible_end: usize,
+    pub history_hitboxes: Vec<(Rect, HistoryHit)>,
     pub leader_modal_rect: Option<Rect>,
     pub leader_hitboxes: Vec<(Rect, KeyEvent)>,
     pub switcher_row_hitboxes: Vec<(Rect, usize)>,
@@ -360,6 +386,8 @@ impl UiHitMap {
 pub struct FrameOutput {
     pub hit_map: UiHitMap,
     pub margin_max_scroll: Option<usize>,
+    pub history_max_scroll: Option<usize>,
+    pub history_prompt_count: Option<usize>,
     pub btw_max_scroll: Option<usize>,
     pub left_max_scroll: Option<usize>,
     pub left_row_count: Option<usize>,
@@ -565,10 +593,14 @@ pub struct ClientViewState {
     pub left_cursor_idx: usize,
     pub left_scroll: usize,
     pub margin_scroll: usize,
+    pub history_scroll: usize,
+    pub history_cursor_idx: usize,
     pub btw_scroll: usize,
     pub last_left_max_scroll: Option<usize>,
     pub last_margin_max_scroll: Option<usize>,
+    pub last_history_max_scroll: Option<usize>,
     pub last_btw_max_scroll: Option<usize>,
+    pub history_pinned_msg_id: Option<String>,
     pub composer_editor: TextEditor,
     pub btw_editor: TextEditor,
     pub session_drafts: HashMap<SessionId, (String, usize)>,
@@ -637,10 +669,14 @@ impl ClientViewState {
             left_cursor_idx: 0,
             left_scroll: 0,
             margin_scroll: 0,
+            history_scroll: 0,
+            history_cursor_idx: 0,
             btw_scroll: 0,
             last_left_max_scroll: None,
             last_margin_max_scroll: None,
+            last_history_max_scroll: None,
             last_btw_max_scroll: None,
+            history_pinned_msg_id: None,
             composer_editor: TextEditor::new(),
             btw_editor: TextEditor::new(),
             session_drafts: HashMap::new(),
@@ -925,6 +961,9 @@ impl ClientViewState {
             .unwrap_or_default();
         self.composer_editor.enter_insert_mode();
         self.btw_editor.enter_insert_mode();
+        self.history_scroll = 0;
+        self.history_cursor_idx = 0;
+        self.history_pinned_msg_id = None;
         self.viewed_chat = match next_id {
             Some(nid) => {
                 self.last_viewed_session_id = Some(nid.clone());

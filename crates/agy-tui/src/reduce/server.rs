@@ -39,6 +39,9 @@ pub(crate) fn select_viewed_session(app: &mut App,
     app.view.switch_session_draft(Some(session_id));
     app.view.scroll_offset_from_bottom = 0;
     app.view.margin_scroll = 0;
+    app.view.history_scroll = 0;
+    app.view.history_cursor_idx = 0;
+    app.view.history_pinned_msg_id = None;
     app.view.btw_scroll = 0;
     app.replica.begin_hydration(session_id.clone());
     vec![HubCommand::LoadSessionDetail(session_id.clone())]
@@ -153,6 +156,9 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         } else if changed_viewed && next_viewed.is_none() {
             app.view.scroll_offset_from_bottom = 0;
             app.view.margin_scroll = 0;
+            app.view.history_scroll = 0;
+            app.view.history_cursor_idx = 0;
+            app.view.history_pinned_msg_id = None;
             app.view.btw_scroll = 0;
         }
     }
@@ -283,6 +289,9 @@ pub(crate) fn apply_session_detail(app: &mut App,
     if switched {
         app.view.scroll_offset_from_bottom = 0;
         app.view.margin_scroll = 0;
+        app.view.history_scroll = 0;
+        app.view.history_cursor_idx = 0;
+        app.view.history_pinned_msg_id = None;
         app.view.btw_scroll = 0;
     }
     crate::reduce::action::sync_frozen_slots(app, now_ms);
@@ -413,6 +422,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 app.view.queued_attachments.clear();
                 app.view.scroll_offset_from_bottom = 0;
                 app.view.margin_scroll = 0;
+                app.view.history_scroll = 0;
+                app.view.history_cursor_idx = 0;
+                app.view.history_pinned_msg_id = None;
                 app.view.btw_scroll = 0;
                 let next = app
                     .replica
@@ -518,6 +530,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
             } else {
                 app.view.scroll_offset_from_bottom = 0;
                 app.view.margin_scroll = 0;
+                app.view.history_scroll = 0;
+                app.view.history_cursor_idx = 0;
+                app.view.history_pinned_msg_id = None;
                 app.view.btw_scroll = 0;
                 app.replica.active_detail = None;
                 app.replica.live_thinking_msg_id = None;

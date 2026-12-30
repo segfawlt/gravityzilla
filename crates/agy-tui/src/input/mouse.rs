@@ -4,7 +4,10 @@ use ratatui::layout::Rect;
 
 use crate::app::{App, HubCommand};
 use crate::state::modal::{AppModal, TriageEditorField};
-use crate::state::view::{FocusPane, PaneDragSelection, PaneId, RightDockMode, RightDockTabHit, TriageEditorHit};
+use crate::state::view::{
+    FocusPane, HistoryHit, PaneDragSelection, PaneId, RightDockMode, RightDockTabHit,
+    TriageEditorHit,
+};
 use crate::widgets::picker_state::PickerConfigTab;
 
 pub(crate) fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -290,6 +293,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 .is_some_and(|r| rect_contains(r, col, row))
             {
                 app.view.scroll_offset_from_bottom = 0;
+                app.view.history_pinned_msg_id = None;
                 return Vec::new();
             }
             if let Some((_, code)) = app
@@ -323,6 +327,11 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 return match hit {
                     RightDockTabHit::Overview => {
                         app.view.right_dock_mode = RightDockMode::Margin;
+                        app.set_focus(FocusPane::RightDock);
+                        Vec::new()
+                    }
+                    RightDockTabHit::History => {
+                        app.view.right_dock_mode = RightDockMode::History;
                         app.set_focus(FocusPane::RightDock);
                         Vec::new()
                     }
@@ -363,6 +372,56 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                                 }]
                             })
                             .unwrap_or_default()
+                    }
+                };
+            }
+            if !app.view.fullscreen_board
+                && !app.view.fullscreen_btw
+                && app.view.right_dock_mode == RightDockMode::History
+                && let Some((_, hhit)) = app
+                    .view
+                    .hit_map
+                    .history_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, col, row))
+                    .copied()
+            {
+                app.set_focus(FocusPane::RightDock);
+                return match hhit {
+                    HistoryHit::Revert => {
+                        crate::ui::history_dock::history_trigger_revert(app, now_ms)
+                    }
+                    HistoryHit::Redo => {
+                        crate::ui::history_dock::history_trigger_redo(app, now_ms)
+                    }
+                    HistoryHit::Latest => {
+                        crate::ui::history_dock::history_jump_latest(app);
+                        Vec::new()
+                    }
+                    HistoryHit::CueUp => {
+                        let step = app
+                            .view
+                            .hit_map
+                            .pane_rects[2]
+                            .height
+                            .saturating_sub(3)
+                            .max(1) as usize;
+                        app.view.history_scroll = app.view.history_scroll.saturating_sub(step);
+                        Vec::new()
+                    }
+                    HistoryHit::CueDown(next_top) => {
+                        app.view.history_scroll = next_top;
+                        Vec::new()
+                    }
+                    HistoryHit::Reuse(idx) => {
+                        app.view.history_cursor_idx = idx;
+                        crate::ui::history_dock::history_reuse_prompt(app, idx);
+                        Vec::new()
+                    }
+                    HistoryHit::Jump(idx) => {
+                        app.view.history_cursor_idx = idx;
+                        crate::ui::history_dock::history_jump_to_prompt(app, idx, now_ms);
+                        Vec::new()
                     }
                 };
             }
