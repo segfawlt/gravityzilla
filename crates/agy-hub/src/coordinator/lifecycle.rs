@@ -386,6 +386,7 @@ impl AppContext {
                     queued_switch: None,
                     context_tokens: 0,
                     max_context_tokens: 350_000,
+                    compacted_through_msg_id: None,
                     git: GitSummary {
                         branch: req.auto_worktree_slug.clone(),
                         is_auto_worktree: req.auto_worktree_slug.is_some(),

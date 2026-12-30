@@ -5455,6 +5455,8 @@ fn draft_home_dir_guard_all_choices_and_close_and_board_only_isolation() {
         full_margin: MarginSummary::default(),
         has_older: false,
         total_messages: 0,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
     };
     assert!(app.apply_session_detail(late_detail, 1_094).is_empty());
     assert!(app.view.is_draft());
@@ -5516,8 +5518,6 @@ fn draft_home_dir_guard_all_choices_and_close_and_board_only_isolation() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&proj);
 }
-
-#[test]
 
 #[test]
 fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {

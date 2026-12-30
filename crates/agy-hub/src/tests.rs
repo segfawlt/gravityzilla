@@ -4053,6 +4053,7 @@ for raw in sys.stdin:
                 parent_id: None,
                 model_id: None,
                 organizer_triage: false,
+                ..Default::default()
             },
             true,
         )
@@ -4104,6 +4105,7 @@ for raw in sys.stdin:
                 parent_id: None,
                 model_id: None,
                 organizer_triage: false,
+                ..Default::default()
             },
             true,
         )
@@ -4207,6 +4209,7 @@ for raw in sys.stdin:
                 parent_id: None,
                 model_id: None,
                 organizer_triage: false,
+                ..Default::default()
             },
             true,
         )
@@ -4302,6 +4305,7 @@ for raw in sys.stdin:
                 parent_id: None,
                 model_id: None,
                 organizer_triage: false,
+                ..Default::default()
             },
             true,
         )
