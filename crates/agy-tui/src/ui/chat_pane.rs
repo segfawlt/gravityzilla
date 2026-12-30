@@ -998,6 +998,7 @@ pub fn render_center_chat(
                 !s.queued_prompts.is_empty()
                     || s.gw_status.is_some()
                     || s.reverted_turn_count > 0
+                    || s.quota_resume_at_ms.is_some()
             }),
     );
     let max_editor_lines = if short_mode { 2usize } else { 4usize };
@@ -1561,6 +1562,18 @@ pub fn render_center_chat(
                         gw.phase, gw.subagents_running, gw.subagents_total
                     ),
                     Style::default().fg(to_ratatui_color(p.accent_tertiary)),
+                ));
+            }
+            if let Some(resume_ms) = s.quota_resume_at_ms {
+                let cd = crate::widgets::quota_fmt::format_quota_reset(
+                    Some(resume_ms),
+                    0,
+                    now_ms,
+                    false,
+                );
+                chip_spans.push(Span::styled(
+                    format!("[◷ quota {cd} · Ctrl+C cancel] "),
+                    Style::default().fg(to_ratatui_color(p.alert_amber)),
                 ));
             }
             if !s.queued_prompts.is_empty() {

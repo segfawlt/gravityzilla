@@ -111,7 +111,10 @@ impl AppContext {
             let Some(entry) = meta.sessions.get(&session_id) else {
                 return;
             };
-            if entry.phase != SessionPhase::Idle || entry.lifecycle.is_archived() {
+            if entry.phase != SessionPhase::Idle
+                || entry.lifecycle.is_archived()
+                || entry.quota_wait.is_some()
+            {
                 return;
             }
             entry.cwd.clone()
@@ -154,7 +157,10 @@ impl AppContext {
             let Some(entry) = meta.sessions.get_mut(&session_id) else {
                 return;
             };
-            if entry.phase != SessionPhase::Idle || entry.lifecycle.is_archived() {
+            if entry.phase != SessionPhase::Idle
+                || entry.lifecycle.is_archived()
+                || entry.quota_wait.is_some()
+            {
                 return;
             }
             let now = now_ms();
@@ -361,6 +367,7 @@ impl AppContext {
                 cwd: PathBuf::from(&cwd),
                 existing_acp_session_id: acp_sid,
                 expected_user_turns: expected_turns,
+                allow_missing_failed_turn: false,
                 force_fresh_session: branching && !job.is_compact,
                 model_id,
                 effort,
@@ -432,14 +439,212 @@ impl AppContext {
             .map(|(_, payload)| payload)
     }
 
+    pub(crate) fn fail_quota_resume_terminal(
+        &self,
+        sid: &SessionId,
+        timer_gen: u64,
+        reason: String,
+    ) {
+        let now = now_ms();
+        let (persisted, inbox) = {
+            let mut meta = self.meta_store.write();
+            let rt_ok = self.coordinator.with_runtime(|rt_map| {
+                rt_map
+                    .get(sid)
+                    .and_then(|rt| rt.active_quota_timer_gen)
+                    .is_none_or(|g| g == timer_gen)
+            });
+            let valid = rt_ok
+                && meta.sessions.get(sid).is_some_and(|e| {
+                    e.lifecycle.is_active()
+                        && e.phase == SessionPhase::Idle
+                        && e.quota_wait.is_some()
+                });
+            if !valid {
+                return;
+            }
+            self.coordinator.clear_quota_timer_slot(sid, timer_gen);
+            if let Some(entry) = meta.sessions.get_mut(sid) {
+                entry.quota_wait = None;
+                entry.phase = SessionPhase::Failed;
+                entry.updated_at_ms = now;
+                entry.rev = entry.rev.saturating_add(1);
+            }
+            let tid = meta.alloc_id("tst");
+            let tev = meta.toast_engine.upsert(ToastRecord {
+                id: tid,
+                dedupe_key: Some(format!("quota-wait-fail:{}", sid.0)),
+                session_id: Some(sid.0.clone()),
+                severity: ToastSeverity::Error,
+                title: "Quota auto-resume failed".into(),
+                body: reason,
+                progress_pct: None,
+                repeat_count: 1,
+                actions: Vec::new(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                expires_at_ms: Some(now + 5_000),
+                resolved: false,
+            });
+            meta.emit(HubPayload::Toast { event: tev });
+            if let Some(summary) = meta.to_summary_lite(sid) {
+                meta.emit(HubPayload::SessionUpsert { session: summary });
+            }
+            let _ = TriageDag::settle_on_blocker_failed_or_aborted(&mut meta, sid, now);
+            meta.mark_dirty(true);
+            meta.idle_notify.notify_waiters();
+            (meta.to_persisted_meta_file(), meta.toast_engine.inbox())
+        };
+        self.persist_meta_snapshot(&persisted);
+        self.persist_inbox_snapshot(&inbox);
+    }
+
+    pub(crate) async fn resume_session_from_quota_wait(
+        &self,
+        sid: SessionId,
+        timer_gen: u64,
+        prompt_text: String,
+    ) {
+        let cwd = {
+            let meta = self.meta_store.read();
+            let Some(entry) = meta.sessions.get(&sid) else {
+                return;
+            };
+            if !entry.lifecycle.is_active()
+                || entry.phase != SessionPhase::Idle
+                || entry.quota_wait.is_none()
+            {
+                return;
+            }
+            entry.cwd.clone()
+        };
+        let pre_tree = self.snapshot_store.capture_tree(Path::new(&cwd)).await;
+        let t_arc = match self.transcript_store.get_or_load(&sid).await {
+            Ok(a) => a,
+            Err(e) => {
+                self.fail_quota_resume_terminal(
+                    &sid,
+                    timer_gen,
+                    format!("Transcript load failed: {e}"),
+                );
+                return;
+            }
+        };
+        let t_guard = t_arc.lock_owned().await;
+        let req = SendPromptRequest {
+            text: prompt_text,
+            attachments: Vec::new(),
+            delivery: PromptDelivery::ImmediateOrQueue,
+            client_msg_id: String::new(),
+        };
+        let res = self
+            .send_prompt_locked_inner(sid.0.clone(), req, pre_tree, t_guard, None, Some(timer_gen))
+            .await;
+        match res {
+            Ok(_) => {}
+            Err(CoordinatorErr::Json(StatusCode::CONFLICT, ref body))
+                if body.get("error").and_then(|v| v.as_str()) == Some("quota_wait_cancelled") => {}
+            Err(CoordinatorErr::Json(StatusCode::CONFLICT, ref body))
+                if body.get("error").and_then(|v| v.as_str()) == Some("quota_exhausted") =>
+            {
+                let rearm = {
+                    let mut meta = self.meta_store.write();
+                    let rt_ok = self.coordinator.with_runtime(|rt_map| {
+                        rt_map
+                            .get(&sid)
+                            .is_some_and(|rt| rt.active_quota_timer_gen == Some(timer_gen))
+                    });
+                    if !rt_ok {
+                        return;
+                    }
+                    let Some((gk, mut cur_wait)) = meta.sessions.get(&sid).and_then(|e| {
+                        if !e.lifecycle.is_active() || e.phase != SessionPhase::Idle {
+                            return None;
+                        }
+                        let w = e.quota_wait.clone()?;
+                        if w.retry_count >= 5 {
+                            return None;
+                        }
+                        let key = format!("{}/{}", e.effective_provider_slug(), e.model_id);
+                        let gk = meta
+                            .find_model(&key)
+                            .or_else(|| meta.find_model(&e.model_id))
+                            .and_then(|m| m.quota_group_key)?;
+                        Some((gk, w))
+                    }) else {
+                        drop(meta);
+                        self.fail_quota_resume_terminal(
+                            &sid,
+                            timer_gen,
+                            "Quota exhausted on resume after retries".into(),
+                        );
+                        return;
+                    };
+                    let now = now_ms();
+                    let idx = usize::from(cur_wait.retry_count).min(4);
+                    let backoff = self.quota_stale_backoff_ms[idx];
+                    cur_wait.retry_count = cur_wait.retry_count.saturating_add(1);
+                    cur_wait.quota_group_key = gk.clone();
+                    cur_wait.resume_at_ms = agy_core::quota::quota_exhausted_reset_at_ms(
+                        &meta.quota,
+                        &gk,
+                        false,
+                        now,
+                        self.quota_resume_buffer_ms,
+                        backoff,
+                    )
+                    .unwrap_or_else(|| now.saturating_add(backoff));
+                    self.coordinator.clear_quota_timer_slot(&sid, timer_gen);
+                    if let Some(entry) = meta.sessions.get_mut(&sid) {
+                        entry.quota_wait = Some(cur_wait.clone());
+                        entry.rev = entry.rev.saturating_add(1);
+                    }
+                    if let Some(summary) = meta.to_summary_lite(&sid) {
+                        meta.emit(HubPayload::SessionUpsert { session: summary });
+                    }
+                    meta.mark_dirty(true);
+                    (cur_wait, meta.to_persisted_meta_file())
+                };
+                self.persist_meta_snapshot(&rearm.1);
+                self.arm_quota_resume_timer_if_current(sid, rearm.0);
+            }
+            Err(other) => {
+                let reason = match other {
+                    CoordinatorErr::Json(_, body) => body
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| body.to_string()),
+                    CoordinatorErr::Empty(code) => code.to_string(),
+                };
+                self.fail_quota_resume_terminal(&sid, timer_gen, reason);
+            }
+        }
+    }
+
     pub(crate) async fn send_prompt_locked(
+        &self,
+        id: String,
+        req: SendPromptRequest,
+        pre_tree: Option<String>,
+        t_guard: tokio::sync::OwnedMutexGuard<crate::store::transcript_store::SessionTranscript>,
+        new_session_entry: Option<SessionMetaEntry>,
+    ) -> Result<(SessionSummaryLite, serde_json::Value), CoordinatorErr> {
+        self.send_prompt_locked_inner(id, req, pre_tree, t_guard, new_session_entry, None)
+            .await
+    }
+
+    async fn send_prompt_locked_inner(
         &self,
         id: String,
         req: SendPromptRequest,
         pre_tree: Option<String>,
         mut t_guard: tokio::sync::OwnedMutexGuard<crate::store::transcript_store::SessionTranscript>,
         new_session_entry: Option<SessionMetaEntry>,
+        quota_resume_timer_gen: Option<u64>,
     ) -> Result<(SessionSummaryLite, serde_json::Value), CoordinatorErr> {
+        let allow_missing_failed_turn = quota_resume_timer_gen.is_some();
+        let expected_quota_timer_gen = quota_resume_timer_gen;
         let sid = SessionId::from(id.as_str());
         let has_acp = match &self.acp_bin_override {
             Some(p) => !p.as_os_str().is_empty(),
@@ -525,6 +730,22 @@ impl AppContext {
                     "session_archived",
                 ));
             }
+            if let Some(expected_gen) = expected_quota_timer_gen {
+                let timer_matches = self.coordinator.with_runtime(|rt_map| {
+                    rt_map
+                        .get(&sid)
+                        .is_some_and(|rt| rt.active_quota_timer_gen == Some(expected_gen))
+                });
+                if !timer_matches
+                    || cur_entry.quota_wait.is_none()
+                    || cur_entry.phase != SessionPhase::Idle
+                {
+                    return Err(CoordinatorErr::json(
+                        StatusCode::CONFLICT,
+                        "quota_wait_cancelled",
+                    ));
+                }
+            }
 
             // Idempotent retry check (empty client_msg_id skips dedup!).
             if !req.client_msg_id.trim().is_empty()
@@ -596,7 +817,7 @@ impl AppContext {
             if let Some(ref gk) = model.quota_group_key
                 && let Some((0, _)) = primary_remaining_pct(&meta.quota, gk)
             {
-                if !is_new_session {
+                if !is_new_session && expected_quota_timer_gen.is_none() {
                     let tid = meta.alloc_id("tst");
                     let ev = meta.toast_engine.upsert(ToastRecord {
                         id: tid,
@@ -765,6 +986,14 @@ impl AppContext {
                 entry.title = title_src.chars().take(48).collect();
             }
             entry.touched = true;
+            if entry.quota_wait.take().is_some() {
+                match expected_quota_timer_gen {
+                    Some(expected_gen) => {
+                        self.coordinator.clear_quota_timer_slot(&sid, expected_gen);
+                    }
+                    None => self.coordinator.abort_quota_timer(&sid),
+                }
+            }
             entry.phase = SessionPhase::Working;
             entry.started_work_at_ms = Some(now);
             entry.busy_step = None;
@@ -971,6 +1200,7 @@ impl AppContext {
                     cwd: PathBuf::from(&session_cwd),
                     existing_acp_session_id: effective_acp_sid,
                     expected_user_turns: expected_turns,
+                    allow_missing_failed_turn,
                     force_fresh_session: clear_branch,
                     model_id: turn_model_id,
                     effort: turn_effort,
@@ -1462,6 +1692,9 @@ impl AppContext {
             entry.message_count = msg_count;
             entry.reverted_turn_count = reverted_turns_remaining;
             entry.compacted_through_msg_id = compacted_through_msg_id.clone();
+            if entry.quota_wait.take().is_some() {
+                self.coordinator.abort_quota_timer(&sid);
+            }
             entry.phase = SessionPhase::Idle;
             entry.started_work_at_ms = None;
             entry.busy_step = None;
@@ -1676,14 +1909,15 @@ impl AppContext {
             let Some(existing) = meta.sessions.get(&sid) else {
                 return Err(CoordinatorErr::not_found());
             };
-            let has_runtime_work = self.coordinator.with_runtime(|rt_map| {
-                rt_map.get(&sid).is_some_and(|rt| {
-                    rt.active_turn.is_some()
-                        || rt.active_prompt_msg_id.is_some()
-                        || rt.gw_cancel_tx.is_some()
-                        || !rt.queued_prompts.is_empty()
-                })
-            });
+            let has_runtime_work = existing.quota_wait.is_some()
+                || self.coordinator.with_runtime(|rt_map| {
+                    rt_map.get(&sid).is_some_and(|rt| {
+                        rt.active_turn.is_some()
+                            || rt.active_prompt_msg_id.is_some()
+                            || rt.gw_cancel_tx.is_some()
+                            || !rt.queued_prompts.is_empty()
+                    })
+                });
             let is_settled_or_archived = existing.lifecycle.is_archived()
                 || matches!(
                     existing.phase,
@@ -1708,6 +1942,7 @@ impl AppContext {
             let (child_pid, gw_cancel_tx) = abort_session_runtime(self, &sid);
             if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.phase = SessionPhase::Aborted;
+                entry.quota_wait = None;
                 entry.started_work_at_ms = None;
                 entry.busy_step = None;
                 entry.queued_prompts.clear();
@@ -1941,6 +2176,9 @@ impl AppContext {
                         let target_has_reasoning = target_model.has_reasoning()
                             && !is_non_reasoning_orchestrator_id(&model_id);
                         let entry = meta.sessions.get_mut(&sid).unwrap();
+                        if wants_model_change && entry.quota_wait.take().is_some() {
+                            self.coordinator.abort_quota_timer(&sid);
+                        }
                         entry.model_id = model_id;
                         entry.model_name = target_model.name;
                         entry.provider = target_model.provider;

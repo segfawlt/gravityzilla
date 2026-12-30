@@ -416,6 +416,7 @@ impl AppContext {
                     active_btw_tab: Some("btw-1".into()),
                     external_run_anchor: None,
                     active_worker_pid: None,
+                    quota_wait: None,
                     poteto_mode: req.poteto_mode,
                 }
             };
@@ -581,6 +582,7 @@ impl AppContext {
                 active_btw_tab: Some("btw-1".into()),
                 external_run_anchor: None,
                 active_worker_pid: None,
+                quota_wait: None,
                 poteto_mode,
             };
             let summary = entry.to_summary_lite(&meta.toast_engine);
@@ -752,7 +754,10 @@ impl AppContext {
             }
 
             if only_if_empty
-                && !(entry.message_count == 0 && !entry.touched && entry.phase == SessionPhase::Idle)
+                && !(entry.message_count == 0
+                    && !entry.touched
+                    && entry.phase == SessionPhase::Idle
+                    && entry.quota_wait.is_none())
             {
                 let latest = entry.to_summary_lite(&meta.toast_engine);
                 return Err(CoordinatorErr::Json(
@@ -917,6 +922,7 @@ impl AppContext {
             let (child_pid, gw_cancel_tx) = abort_session_runtime(self, &sid);
             if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.queued_prompts.clear();
+                entry.quota_wait = None;
                 if was_working {
                     entry.phase = SessionPhase::Aborted;
                     entry.started_work_at_ms = None;

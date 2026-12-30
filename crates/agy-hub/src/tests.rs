@@ -4591,3 +4591,558 @@ async fn poteto_mode_create_and_patch_locked_persists_pstack_config() {
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(&base);
 }
+
+fn write_mock_quota_agy_script(
+    script_path: &Path,
+    quota_state_path: &Path,
+    prompts_log_path: &Path,
+    started_flag: &Path,
+    release_flag: &Path,
+) {
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+QUOTA_FILE = pathlib.Path({quota_file:?})
+PROMPTS_LOG = pathlib.Path({prompts_log:?})
+STARTED_FLAG = pathlib.Path({started_flag:?})
+RELEASE_FLAG = pathlib.Path({release_flag:?})
+
+if sys.argv[1:] == ["usage", "--json"]:
+    st = json.loads(QUOTA_FILE.read_text())
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "command": {{"data": {{"groups": [{{
+            "name": "Gemini Models",
+            "buckets": [{{
+                "id": "gemini-5h",
+                "window": "5h",
+                "remaining_fraction": st["remaining_fraction"],
+                "reset_time": str(st["reset_time"]),
+            }}]
+        }}]}}}}
+    }}), flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    m = json.loads(raw)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}), flush=True)
+    elif meth == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"acp-quota-1"}}}}), flush=True)
+    elif meth == "session/load":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":m["params"]["sessionId"]}}}}), flush=True)
+    elif meth == "session/prompt":
+        txt = " ".join(p.get("text", "") for p in m["params"].get("prompt", []) if isinstance(p, dict))
+        with PROMPTS_LOG.open("a") as f:
+            f.write(txt.replace("\n", " ") + "\n")
+        if "Continue from where execution stopped" in txt:
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"resumed ok"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif "do big task" in txt:
+            STARTED_FLAG.write_text("1")
+            for _ in range(100):
+                if RELEASE_FLAG.exists():
+                    break
+                time.sleep(0.02)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32001,"message":"RESOURCE_EXHAUSTED: quota exceeded"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"queued ok"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+    elif meth == "session/close":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+        break
+    elif mid is not None:
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+"#,
+        quota_file = quota_state_path.to_string_lossy(),
+        prompts_log = prompts_log_path.to_string_lossy(),
+        started_flag = started_flag.to_string_lossy(),
+        release_flag = release_flag.to_string_lossy(),
+    );
+    fs::write(script_path, body).unwrap();
+    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn quota_exhausted_mid_turn_parks_preserves_queue_and_auto_resumes() {
+    let paths = temp_paths("quota-auto-resume");
+    let quota_file = paths.state_dir.join("quota_state.json");
+    let prompts_log = paths.state_dir.join("prompts.log");
+    let started_flag = paths.state_dir.join("started.flag");
+    let release_flag = paths.state_dir.join("release.flag");
+    let script = paths.state_dir.join("mock_quota_agy.py");
+    write_mock_quota_agy_script(&script, &quota_file, &prompts_log, &started_flag, &release_flag);
+
+    let reset_ms = now_ms() + 180;
+    fs::write(
+        &quota_file,
+        serde_json::json!({ "remaining_fraction": 0.0, "reset_time": reset_ms }).to_string(),
+    )
+    .unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(500),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    ctx.quota_resume_buffer_ms = 40;
+    ctx.quota_stale_backoff_ms = [40, 40, 40, 40, 40];
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (_, b1) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&b1).unwrap();
+    let (_, bw) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy(), "title": "Waiter" }).to_string()),
+        &[],
+    )
+    .await;
+    let waiter: SessionSummaryLite = serde_json::from_str(&bw).unwrap();
+    let patch_body = serde_json::to_string(&agy_protocol::wire::PatchTriageRequest {
+        expected_triage_rev: waiter.triage.rev,
+        parked: None,
+        cluster: None,
+        waiting_on: Some(std::collections::BTreeSet::from([sess.id.clone()])),
+        heavy_next: None,
+        disposition: None,
+    })
+    .unwrap();
+    let (wc, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/triage", waiter.id),
+        Some(&patch_body),
+        &[],
+    )
+    .await;
+    assert_eq!(wc, 200);
+
+    let (p1, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"do big task"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p1, 202);
+
+    for _ in 0..100 {
+        if started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started_flag.exists(), "first prompt never reached mock agy");
+
+    let (p2, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"follow up step"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p2, 202);
+    fs::write(&release_flag, "1").unwrap();
+
+    for _ in 0..100 {
+        let has_wait = ctx.meta_store.read().sessions[&sess.id].quota_wait.is_some();
+        if has_wait {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let meta = ctx.meta_store.read();
+        let entry = &meta.sessions[&sess.id];
+        assert_eq!(entry.phase, SessionPhase::Idle);
+        assert!(entry.quota_wait.is_some());
+        assert_eq!(entry.queued_prompts.len(), 1);
+        assert!(
+            !matches!(
+                meta.sessions[&waiter.id].triage.alert,
+                Some(agy_protocol::triage::TriageAlert::BlockerFailed { .. })
+            ),
+            "dependent session must not be failed while parked on quota"
+        );
+    }
+    assert!(!ctx.is_idle().await, "quota_wait must prevent idle shutdown");
+
+    fs::write(
+        &quota_file,
+        serde_json::json!({ "remaining_fraction": 0.85, "reset_time": now_ms() + 3_600_000 }).to_string(),
+    )
+    .unwrap();
+
+    for _ in 0..150 {
+        let done = {
+            let meta = ctx.meta_store.read();
+            let entry = &meta.sessions[&sess.id];
+            entry.quota_wait.is_none()
+                && entry.phase == SessionPhase::Idle
+                && entry.queued_prompts.is_empty()
+                && matches!(
+                    meta.sessions[&waiter.id].triage.alert,
+                    Some(agy_protocol::triage::TriageAlert::UnblockedBy { ref session_id })
+                        if session_id == &sess.id
+                )
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (entry_phase, wait_none, q_empty, waiter_alert) = {
+        let meta = ctx.meta_store.read();
+        let e = &meta.sessions[&sess.id];
+        (
+            e.phase,
+            e.quota_wait.is_none(),
+            e.queued_prompts.is_empty(),
+            meta.sessions[&waiter.id].triage.alert.clone(),
+        )
+    };
+    assert_eq!(
+        entry_phase,
+        SessionPhase::Idle,
+        "toasts={:?}, logged={:?}",
+        ctx.meta_store.read().toast_engine.inbox(),
+        fs::read_to_string(&prompts_log).unwrap_or_default()
+    );
+    assert!(wait_none);
+    assert!(q_empty);
+    assert_eq!(
+        waiter_alert,
+        Some(agy_protocol::triage::TriageAlert::UnblockedBy {
+            session_id: sess.id.clone()
+        })
+    );
+    let logged = fs::read_to_string(&prompts_log).unwrap();
+    assert!(logged.contains("Continue from where execution stopped"));
+    assert!(logged.contains("follow up step"));
+    let msgs = ctx
+        .transcript_store
+        .get_or_load(&sess.id)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .snapshot_messages();
+    assert!(msgs.iter().any(|m| m.text.contains("resumed ok")));
+    assert!(msgs.iter().any(|m| m.text.contains("queued ok")));
+    assert!(ctx.is_idle().await);
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn quota_wait_cancel_workspace_drift_and_boot_recovery() {
+    let paths = temp_paths("quota-edge-cases");
+    let quota_file = paths.state_dir.join("quota_state.json");
+    let prompts_log = paths.state_dir.join("prompts.log");
+    let started_flag = paths.state_dir.join("started.flag");
+    let release_flag = paths.state_dir.join("release.flag");
+    let script = paths.state_dir.join("mock_quota_agy.py");
+    write_mock_quota_agy_script(&script, &quota_file, &prompts_log, &started_flag, &release_flag);
+    fs::write(&release_flag, "1").unwrap();
+
+    // Init a real git repo for workspace drift detection.
+    let repo_dir = paths.state_dir.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "a.txt"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    fs::write(
+        &quota_file,
+        serde_json::json!({ "remaining_fraction": 0.0, "reset_time": now_ms() + 60_000 }).to_string(),
+    )
+    .unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(500),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script.clone());
+    ctx.quota_resume_buffer_ms = 40;
+    ctx.quota_stale_backoff_ms = [40, 40, 40, 40, 40];
+
+    // Sub-check A: cancel_turn_op clears armed quota_wait and sets Aborted.
+    let s_cancel = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("CancelWait".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let cancel_wait = crate::store::meta_store::PersistedQuotaWait {
+        resume_at_ms: now_ms() + 60_000,
+        quota_group_key: "gemini".into(),
+        parked_tree_oid: None,
+        retry_count: 0,
+        was_compact: false,
+        last_user_prompt: Some("work".into()),
+    };
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&s_cancel.id).unwrap().quota_wait = Some(cancel_wait.clone());
+    }
+    ctx.arm_quota_resume_timer_if_current(s_cancel.id.clone(), cancel_wait);
+    assert!(!ctx.is_idle().await);
+    let cancelled = ctx.cancel_turn_op(s_cancel.id.0.clone()).unwrap();
+    assert_eq!(cancelled.phase, SessionPhase::Aborted);
+    assert_eq!(cancelled.quota_resume_at_ms, None);
+    assert!(ctx.is_idle().await);
+
+    // Sub-check B: external file edit while parked pauses auto-resume on wake.
+    let s_drift = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("DriftWait".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let _ = ctx
+        .send_prompt_op(
+            s_drift.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                text: "do big task".into(),
+                attachments: Vec::new(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                client_msg_id: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if ctx.meta_store.read().sessions[&s_drift.id].quota_wait.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ctx.meta_store.read().sessions[&s_drift.id]
+            .quota_wait
+            .as_ref()
+            .and_then(|w| w.parked_tree_oid.as_deref())
+            .is_some(),
+        "expected parked git tree oid to be captured"
+    );
+    fs::write(repo_dir.join("a.txt"), "edited externally\n").unwrap();
+    fs::write(
+        &quota_file,
+        serde_json::json!({ "remaining_fraction": 0.85, "reset_time": now_ms() + 3_600_000 }).to_string(),
+    )
+    .unwrap();
+    assert!(ctx.refresh_quota_from_cli().await);
+
+    for _ in 0..100 {
+        if ctx.meta_store.read().sessions[&s_drift.id].quota_wait.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ctx.meta_store.read().sessions[&s_drift.id].phase, SessionPhase::Idle);
+    assert!(ctx.meta_store.read().sessions[&s_drift.id].quota_wait.is_none());
+    let drift_toast = ctx
+        .meta_store
+        .read()
+        .toast_engine
+        .inbox()
+        .iter()
+        .any(|t| t.title.contains("Quota restored — auto-resume paused"));
+    assert!(drift_toast);
+    let logged_after_drift = fs::read_to_string(&prompts_log).unwrap();
+    assert!(!logged_after_drift.contains("Continue from where execution stopped"));
+
+    // Sub-check C: boot recovery re-arms persisted quota_wait and resumes.
+    let s_rec = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("BootRec".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let rec_persisted = {
+        let mut meta = ctx.meta_store.write();
+        let e = meta.sessions.get_mut(&s_rec.id).unwrap();
+        e.phase = SessionPhase::Idle;
+        e.quota_wait = Some(crate::store::meta_store::PersistedQuotaWait {
+            resume_at_ms: now_ms() + 80,
+            quota_group_key: "gemini".into(),
+            parked_tree_oid: None,
+            retry_count: 0,
+            was_compact: false,
+            last_user_prompt: Some("resume after boot".into()),
+        });
+        meta.to_persisted_meta_file()
+    };
+    ctx.persist_meta_snapshot(&rec_persisted);
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    drop(ctx);
+
+    let mut ctx2 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_millis(500),
+        false,
+    )
+    .unwrap();
+    ctx2.acp_bin_override = Some(script);
+    ctx2.quota_resume_buffer_ms = 40;
+    ctx2.quota_stale_backoff_ms = [40, 40, 40, 40, 40];
+    ctx2.run_boot_recovery().await;
+
+    for _ in 0..120 {
+        let done = {
+            let meta = ctx2.meta_store.read();
+            let e = &meta.sessions[&s_rec.id];
+            e.quota_wait.is_none() && e.phase == SessionPhase::Idle
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let logged_rec = fs::read_to_string(&prompts_log).unwrap();
+    assert!(logged_rec.contains("resume after boot"));
+
+    // P2-1 regression: repeated quota-resume prompts never recursively nest wrapper prefix.
+    let nested_msgs = vec![
+        ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "fix login bug".into(),
+            thought: None,
+            created_at_ms: 1,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "u2".into(),
+            role: MessageRole::User,
+            text: format!(
+                "{} Original request: fix login bug",
+                crate::coordinator::QUOTA_RESUME_PREFIX
+            ),
+            thought: None,
+            created_at_ms: 2,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "u3".into(),
+            role: MessageRole::User,
+            text: format!(
+                "{} Original request: {} Original request: fix login bug",
+                crate::coordinator::QUOTA_RESUME_PREFIX,
+                crate::coordinator::QUOTA_RESUME_PREFIX
+            ),
+            thought: None,
+            created_at_ms: 3,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+    ];
+    let unwrapped = crate::coordinator::extract_original_user_prompt(&nested_msgs);
+    assert_eq!(unwrapped.as_deref(), Some("fix login bug"));
+    let single_wrapped = &nested_msgs[..2];
+    assert_eq!(
+        crate::coordinator::extract_original_user_prompt(single_wrapped).as_deref(),
+        Some("fix login bug")
+    );
+
+    // F1 regression: terminal error in resume_session_from_quota_wait clears quota_wait and sets Failed.
+    let s_term = ctx2
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("TermErr".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    {
+        let t_arc = ctx2.transcript_store.get_or_load(&s_term.id).await.unwrap();
+        let mut t_guard = t_arc.lock().await;
+        t_guard.needs_backend_branch = true;
+    }
+    let term_wait = crate::store::meta_store::PersistedQuotaWait {
+        resume_at_ms: now_ms() + 60_000,
+        quota_group_key: "gemini".into(),
+        parked_tree_oid: None,
+        retry_count: 0,
+        was_compact: true,
+        last_user_prompt: None,
+    };
+    let term_gen = {
+        let mut meta = ctx2.meta_store.write();
+        let e = meta.sessions.get_mut(&s_term.id).unwrap();
+        e.phase = SessionPhase::Idle;
+        e.quota_wait = Some(term_wait);
+        ctx2.coordinator.reserve_quota_timer_gen(&s_term.id)
+    };
+    ctx2.resume_session_from_quota_wait(s_term.id.clone(), term_gen, "/compact".into())
+        .await;
+    {
+        let meta = ctx2.meta_store.read();
+        let e = &meta.sessions[&s_term.id];
+        assert_eq!(e.phase, SessionPhase::Failed);
+        assert!(e.quota_wait.is_none());
+    }
+    assert!(ctx2.is_idle().await);
+
+    let _ = ctx2.shutdown_tx.send(true);
+    ctx2.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

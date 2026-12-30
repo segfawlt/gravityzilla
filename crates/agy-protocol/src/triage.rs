@@ -152,6 +152,9 @@ pub fn derive_board_column(s: &crate::session::SessionSummaryLite) -> Option<Boa
     if s.phase == SessionPhase::Working || s.bg_tasks.iter().any(|t| t.running) {
         return Some(BoardColumn::Running);
     }
+    if s.quota_resume_at_ms.is_some() {
+        return Some(BoardColumn::Waiting);
+    }
     if !s.triage.waiting_on.is_empty() {
         return Some(BoardColumn::Waiting);
     }
@@ -683,5 +686,14 @@ mod tests {
         s.phase = SessionPhase::Aborted;
         s.margin_preview.outcome_kind = Some("needs_input".into());
         assert_eq!(derive_board_column(&s), Some(BoardColumn::Later));
+
+        // 10. Active Idle waiting on quota reset -> Waiting (TriageBucket::Idle when unread_done=false).
+        let mut s = base();
+        s.quota_resume_at_ms = Some(123_456);
+        assert_eq!(derive_board_column(&s), Some(BoardColumn::Waiting));
+        assert_eq!(
+            derive_triage_bucket(&s.lifecycle, s.phase, false, false, false, None),
+            Some(TriageBucket::Idle)
+        );
     }
 }

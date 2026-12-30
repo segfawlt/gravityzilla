@@ -186,6 +186,15 @@ fn card_phase_badge(
             th.tone_style(SemanticTone::AccentPrimary, false),
         );
     }
+    if s.phase == SessionPhase::Idle
+        && let Some(resume_ms) = s.quota_resume_at_ms
+    {
+        let cd = crate::widgets::quota_fmt::format_quota_reset(Some(resume_ms), 0, now_ms, true);
+        return (
+            format!("◷ quota {cd}"),
+            th.tone_style(SemanticTone::WarningAmber, true),
+        );
+    }
     if !s.triage.waiting_on.is_empty() {
         return (
             "… wait".to_string(),
@@ -1419,6 +1428,7 @@ mod tests {
             post_compact_stale: false,
             reverted_turn_count: 0,
             compacted_through_msg_id: None,
+            quota_resume_at_ms: None,
             poteto_mode: false,
         }
     }

@@ -114,6 +114,10 @@ impl AppContext {
             .sessions
             .values()
             .any(|r| r.btw_tabs.iter().any(|t| t.working || !t.queued_prompts.is_empty()));
+        let has_quota_wait = meta
+            .sessions
+            .values()
+            .any(|r| r.lifecycle.is_active() && r.quota_wait.is_some());
         meta.active_turns_count() == 0
             && !running_bg
             && !running_terminals
@@ -121,6 +125,7 @@ impl AppContext {
             && !has_meta_queued
             && !has_active_btw
             && !has_btw_busy
+            && !has_quota_wait
             && self.active_sse_clients.load(Ordering::SeqCst) == 0
             && meta.toast_engine.pending_dialogs_count() == 0
             && meta.toast_engine.pending_elicitations_count() == 0

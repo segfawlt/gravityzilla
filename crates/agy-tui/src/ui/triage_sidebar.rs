@@ -324,6 +324,8 @@ fn classify_card_primary_status(
             && s.triage.alert.is_none())
     {
         CardPrimaryStatus::NeedsInput
+    } else if s.quota_resume_at_ms.is_some() {
+        CardPrimaryStatus::WaitingOrParked
     } else if matches!(outcome_kind_norm, Some("blocked" | "fail" | "error")) {
         CardPrimaryStatus::Blocked
     } else if matches!(s.triage.alert, Some(TriageAlert::UnblockedBy { .. })) {
@@ -511,6 +513,18 @@ fn build_status_right_parts(
             ));
         }
         CardPrimaryStatus::WaitingOrParked => {
+            if let Some(resume_ms) = s.quota_resume_at_ms {
+                let cd = crate::widgets::quota_fmt::format_quota_reset(
+                    Some(resume_ms),
+                    0,
+                    now_ms,
+                    false,
+                );
+                parts.push((
+                    format!("◷ quota {cd}"),
+                    th.tone_style(SemanticTone::WarningAmber, false),
+                ));
+            }
             if !s.triage.waiting_on.is_empty() {
                 parts.push((
                     format!("wait:{}", s.triage.waiting_on.len()),

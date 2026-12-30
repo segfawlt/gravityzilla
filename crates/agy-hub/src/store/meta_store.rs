@@ -146,6 +146,20 @@ impl CatalogSlices {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQuotaWait {
+    pub resume_at_ms: u64,
+    pub quota_group_key: String,
+    #[serde(default)]
+    pub parked_tree_oid: Option<String>,
+    #[serde(default)]
+    pub retry_count: u8,
+    #[serde(default)]
+    pub was_compact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSessionMeta {
     #[serde(flatten)]
     pub summary: SessionSummaryLite,
@@ -157,6 +171,8 @@ pub struct PersistedSessionMeta {
     pub external_run_anchor: Option<ExternalRunAnchor>,
     #[serde(default)]
     pub active_worker_pid: Option<(u32, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_wait: Option<PersistedQuotaWait>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +236,7 @@ pub struct SessionMetaEntry {
     pub active_btw_tab: Option<String>,
     pub external_run_anchor: Option<ExternalRunAnchor>,
     pub active_worker_pid: Option<(u32, u64)>,
+    pub quota_wait: Option<PersistedQuotaWait>,
     pub poteto_mode: bool,
 }
 
@@ -268,6 +285,7 @@ impl Default for SessionMetaEntry {
             active_btw_tab: None,
             external_run_anchor: None,
             active_worker_pid: None,
+            quota_wait: None,
             poteto_mode: false,
         }
     }
@@ -328,6 +346,7 @@ impl SessionMetaEntry {
             busy_step: self.busy_step.clone(),
             reverted_turn_count: self.reverted_turn_count,
             compacted_through_msg_id: self.compacted_through_msg_id.clone(),
+            quota_resume_at_ms: self.quota_wait.as_ref().map(|w| w.resume_at_ms),
             poteto_mode: self.poteto_mode,
         }
     }
@@ -344,6 +363,7 @@ impl SessionMetaEntry {
             active_btw_tab: self.active_btw_tab.clone(),
             external_run_anchor: self.external_run_anchor.clone(),
             active_worker_pid: self.active_worker_pid,
+            quota_wait: self.quota_wait.clone(),
         }
     }
 
@@ -353,6 +373,16 @@ impl SessionMetaEntry {
         if triage.rev == 0 {
             triage.rev = 1;
         }
+        let quota_wait = if s.lifecycle.is_active() {
+            p.quota_wait
+        } else {
+            None
+        };
+        let phase = if quota_wait.is_some() {
+            SessionPhase::Idle
+        } else {
+            s.phase
+        };
         Self {
             id: s.id,
             rev: s.rev.max(1),
@@ -361,7 +391,7 @@ impl SessionMetaEntry {
             cwd: s.cwd,
             parent_id: s.parent_id,
             lifecycle: s.lifecycle,
-            phase: s.phase,
+            phase,
             triage,
             organizer_triage: s.organizer_triage,
             started_work_at_ms: s.started_work_at_ms,
@@ -396,6 +426,7 @@ impl SessionMetaEntry {
             active_btw_tab: p.active_btw_tab,
             external_run_anchor: p.external_run_anchor,
             active_worker_pid: p.active_worker_pid,
+            quota_wait,
             poteto_mode: s.poteto_mode,
         }
     }

@@ -245,10 +245,10 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             return Vec::new();
         }
         if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view)
-            && matches!(
+            && (matches!(
                 active.phase,
                 SessionPhase::Working | SessionPhase::WaitingInput
-            )
+            ) || active.quota_resume_at_ms.is_some())
         {
             return vec![HubCommand::CancelTurn(active.id.clone())];
         }

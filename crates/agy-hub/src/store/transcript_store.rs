@@ -589,6 +589,7 @@ impl TranscriptStore {
                 busy_step: None,
                 reverted_turn_count: 0,
                 compacted_through_msg_id: None,
+                quota_resume_at_ms: None,
                 poteto_mode: false,
             };
 
@@ -598,6 +599,7 @@ impl TranscriptStore {
                 active_btw_tab: detail.active_btw_tab,
                 external_run_anchor: None,
                 active_worker_pid: None,
+                quota_wait: None,
             });
         }
 

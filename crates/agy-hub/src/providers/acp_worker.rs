@@ -92,6 +92,7 @@ pub enum AcpWorkerEvent {
         session_id: String,
         acp_session_id: String,
         reloaded: bool,
+        replayed_user_turns: Option<usize>,
     },
     SessionInfoUpdated {
         session_id: String,
@@ -182,6 +183,7 @@ pub struct AcpSessionInit {
     pub cwd: PathBuf,
     pub existing_acp_session_id: Option<String>,
     pub expected_user_turns: usize,
+    pub allow_missing_failed_turn: bool,
     pub force_fresh_session: bool,
     pub model_id: String,
     pub effort: EffortLevel,
@@ -1511,7 +1513,7 @@ async fn spawn_and_handshake(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let cwd_s = init.cwd.to_string_lossy();
-    let (acp_sid, sv, reloaded) = if let Some(saved) = &init.existing_acp_session_id
+    let (acp_sid, sv, reloaded, replayed_opt) = if let Some(saved) = &init.existing_acp_session_id
         && can_load
     {
         sh.replayed_user_turns.store(0, O::Release);
@@ -1522,9 +1524,13 @@ async fn spawn_and_handshake(
             .await;
         sh.replaying.store(false, O::Release);
         let rep = sh.replayed_user_turns.load(O::Acquire) as usize;
-        let div = (rep > 0 || init.expected_user_turns > 0) && rep != init.expected_user_turns;
+        let missing_tail_ok =
+            init.allow_missing_failed_turn && rep.saturating_add(1) == init.expected_user_turns;
+        let div = (rep > 0 || init.expected_user_turns > 0)
+            && rep != init.expected_user_turns
+            && !missing_tail_ok;
         match lr {
-            Ok(v) if !div => (saved.clone(), v, true),
+            Ok(v) if !div => (saved.clone(), v, true, Some(rep)),
             Err(e) if e.code == -32000 => {
                 sh.emit(E::AuthRequired {
                     session_id: init.session_id.clone(),
@@ -1550,7 +1556,7 @@ async fn spawn_and_handshake(
                         init.expected_user_turns
                     ),
                 });
-                (s(&fresh, "sessionId").into(), fresh, false)
+                (s(&fresh, "sessionId").into(), fresh, false, None)
             }
         }
     } else {
@@ -1558,7 +1564,7 @@ async fn spawn_and_handshake(
             .call("session/new", json!({"cwd": cwd_s}))
             .await
             .map_err(|e| e.message)?;
-        (s(&fresh, "sessionId").into(), fresh, false)
+        (s(&fresh, "sessionId").into(), fresh, false, None)
     };
     *sh.acp_session_id.lock().unwrap() = Some(acp_sid.clone());
     if init.poteto_mode
@@ -1584,6 +1590,7 @@ async fn spawn_and_handshake(
         session_id: init.session_id.clone(),
         acp_session_id: acp_sid.clone(),
         reloaded,
+        replayed_user_turns: replayed_opt,
     });
     if let Some(config_options) = sv.get("configOptions").and_then(Value::as_array) {
         if !init.model_id.is_empty() {

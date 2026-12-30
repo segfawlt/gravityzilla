@@ -847,6 +847,8 @@ pub struct SessionSummaryLite {
     pub reverted_turn_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_through_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume_at_ms: Option<u64>,
     #[serde(default)]
     pub poteto_mode: bool,
 }

@@ -58,7 +58,10 @@ pub fn parse_switcher_query(raw: &str) -> SwitcherMode {
 }
 
 pub fn should_auto_reap_on_switch_away(session: &SessionSummaryLite) -> bool {
-    session.message_count == 0 && !session.touched && session.phase == SessionPhase::Idle
+    session.message_count == 0
+        && !session.touched
+        && session.phase == SessionPhase::Idle
+        && session.quota_resume_at_ms.is_none()
 }
 
 pub struct SwitcherState {
@@ -314,12 +317,18 @@ impl SwitcherState {
             let score = if needle_lc.is_empty() {
                 0
             } else {
+                let quota_tag = if s.quota_resume_at_ms.is_some() {
+                    "quota wait"
+                } else {
+                    ""
+                };
                 let hay = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     s.title,
                     s.repo_group,
                     s.cwd,
-                    s.git.branch.as_deref().unwrap_or("")
+                    s.git.branch.as_deref().unwrap_or(""),
+                    quota_tag
                 );
                 let Some(sc) = self.matcher.fuzzy_match(
                     Utf32Str::new(&hay, &mut hay_buf),
