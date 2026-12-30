@@ -237,10 +237,10 @@ impl ToastEngine {
             if ephemeral {
                 rec.resolved = true;
             }
-            if rec.resolved {
-                if let Some(ref dk) = rec.dedupe_key {
-                    self.insert_resolved_dedupe(dk.clone());
-                }
+            if rec.resolved
+                && let Some(ref dk) = rec.dedupe_key
+            {
+                self.insert_resolved_dedupe(dk.clone());
             }
         }
         self.inbox = records;

@@ -157,8 +157,8 @@ async fn execute_hub_command(
                     && final_summary.message_count == 0
                     && !final_summary.touched
                 {
-                    if req.desired_effort.is_some() || req.mode.is_some() {
-                        if let Err(err) = client
+                    if (req.desired_effort.is_some() || req.mode.is_some())
+                        && let Err(err) = client
                             .patch_model_cas(
                                 sid.as_str(),
                                 &PatchSessionModelRequest {
@@ -168,25 +168,24 @@ async fn execute_hub_command(
                                 },
                             )
                             .await
+                    {
+                        let cleanup_note = match client
+                            .delete_session_cas_sync(sid.as_str(), None, true)
+                            .await
                         {
-                            let cleanup_note = match client
-                                .delete_session_cas_sync(sid.as_str(), None, true)
-                                .await
-                            {
-                                Ok(()) => String::new(),
-                                Err(del_err) => {
-                                    format!(" (cleanup failed: {})", del_err.message)
-                                }
-                            };
-                            let prompt = req.initial_prompt.unwrap_or_default();
-                            app.restore_failed_draft_send(
-                                *draft_snapshot,
-                                prompt.text,
-                                prompt.attachments,
-                            );
-                            set_error(app, format!("{}{cleanup_note}", err.message));
-                            return false;
-                        }
+                            Ok(()) => String::new(),
+                            Err(del_err) => {
+                                format!(" (cleanup failed: {})", del_err.message)
+                            }
+                        };
+                        let prompt = req.initial_prompt.unwrap_or_default();
+                        app.restore_failed_draft_send(
+                            *draft_snapshot,
+                            prompt.text,
+                            prompt.attachments,
+                        );
+                        set_error(app, format!("{}{cleanup_note}", err.message));
+                        return false;
                     }
                     if let Err(err) = client.send_prompt(sid.as_str(), prompt_req).await {
                         let cleanup_note = match client

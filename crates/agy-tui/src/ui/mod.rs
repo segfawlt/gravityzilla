@@ -941,6 +941,7 @@ fn toast_severity_rgb(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_toasts(
     frame: &mut Frame,
     transcript_area: Rect,

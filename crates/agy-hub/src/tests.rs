@@ -3699,10 +3699,10 @@ async fn atomic_create_and_send_skips_empty_upsert_and_persists_effort_and_mode(
                     saw_real_upsert = true;
                 }
             }
-            HubPayload::MessageAppended { session_id, .. } if session_id == created.id.0 => {
-                if !saw_real_upsert {
-                    saw_msg_before_upsert = true;
-                }
+            HubPayload::MessageAppended { session_id, .. }
+                if session_id == created.id.0 && !saw_real_upsert =>
+            {
+                saw_msg_before_upsert = true;
             }
             _ => {}
         }
