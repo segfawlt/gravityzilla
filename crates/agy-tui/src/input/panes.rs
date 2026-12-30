@@ -12,6 +12,31 @@ use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{FocusPane, RightDockMode};
 use crate::widgets::word_edit::VimMode;
 
+fn move_left_cursor(
+    app: &mut App,
+    live: &[SessionSummaryLite],
+    next_idx: usize,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    if live.is_empty() {
+        app.view.left_cursor_idx = 0;
+        return Vec::new();
+    }
+    let idx = next_idx.min(live.len() - 1);
+    app.view.left_cursor_idx = idx;
+    if app.view.visual_select.is_active() {
+        return Vec::new();
+    }
+    let target = &live[idx];
+    if target.lifecycle.is_active()
+        && !app.view.frozen_slots.is_tombstoned(&target.id)
+        && app.view.viewed_session_id() != Some(&target.id)
+    {
+        return crate::reduce::server::select_viewed_session(app, &target.id, now_ms);
+    }
+    Vec::new()
+}
+
 pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     app.view.frozen_slots.freeze(now_ms);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -33,46 +58,32 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
                 return Vec::new();
             }
             KeyCode::Char('j' | 'J') => {
-                if len > 0 {
-                    app.view.left_cursor_idx = (clamped + 1).min(len - 1);
-                }
-                return Vec::new();
+                return move_left_cursor(app, &live, clamped + 1, now_ms);
             }
             KeyCode::Char('k' | 'K') => {
-                app.view.left_cursor_idx = clamped.saturating_sub(1);
-                return Vec::new();
+                return move_left_cursor(app, &live, clamped.saturating_sub(1), now_ms);
             }
             _ => {}
         }
     }
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
-            if len > 0 {
-                app.view.left_cursor_idx = (clamped + 1).min(len - 1);
-            }
-            Vec::new()
+            move_left_cursor(app, &live, clamped + 1, now_ms)
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            app.view.left_cursor_idx = clamped.saturating_sub(1);
-            Vec::new()
+            move_left_cursor(app, &live, clamped.saturating_sub(1), now_ms)
         }
         KeyCode::PageDown => {
-            if len > 0 {
-                app.view.left_cursor_idx = (clamped + 6).min(len - 1);
-            }
-            Vec::new()
+            move_left_cursor(app, &live, clamped + 6, now_ms)
         }
         KeyCode::PageUp => {
-            app.view.left_cursor_idx = clamped.saturating_sub(6);
-            Vec::new()
+            move_left_cursor(app, &live, clamped.saturating_sub(6), now_ms)
         }
         KeyCode::Char('g') => {
-            app.view.left_cursor_idx = 0;
-            Vec::new()
+            move_left_cursor(app, &live, 0, now_ms)
         }
         KeyCode::Char('G') => {
-            app.view.left_cursor_idx = len.saturating_sub(1);
-            Vec::new()
+            move_left_cursor(app, &live, len.saturating_sub(1), now_ms)
         }
         KeyCode::Char('v') => {
             if let Some(s) = live.get(clamped) {
@@ -108,7 +119,16 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
                 && !app.view.frozen_slots.is_tombstoned(&s.id)
             {
                 app.set_focus(FocusPane::CenterComposer);
-                return crate::reduce::server::select_viewed_session(app, &s.id, now_ms);
+                let needs_load = app.view.viewed_session_id() != Some(&s.id)
+                    || (app
+                        .replica
+                        .active_detail
+                        .as_ref()
+                        .is_none_or(|d| d.summary.id != s.id)
+                        && !app.replica.is_hydrating(&s.id));
+                if needs_load {
+                    return crate::reduce::server::select_viewed_session(app, &s.id, now_ms);
+                }
             }
             Vec::new()
         }

@@ -527,7 +527,11 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 rect_contains(r, col, row).then_some((id, r, fp))
             });
             if let Some((pane_id, rect, fp)) = pane_info {
-                app.set_focus(fp);
+                if fp == FocusPane::LeftSessions && app.view.focus != FocusPane::LeftSessions {
+                    crate::reduce::action::focus_left_sidebar(app, now_ms);
+                } else {
+                    app.set_focus(fp);
+                }
                 if let Some(sel) = PaneDragSelection::begin(pane_id, rect, col, row) {
                     app.view.drag_selection = sel;
                 }

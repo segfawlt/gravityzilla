@@ -921,8 +921,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('h') => {
-            app.view.show_left_sidebar = true;
-            app.set_focus(FocusPane::LeftSessions);
+            crate::reduce::action::focus_left_sidebar(app, now_ms);
             Vec::new()
         }
         KeyCode::Char('l') => {

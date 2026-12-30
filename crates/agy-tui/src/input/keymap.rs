@@ -446,13 +446,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         if app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
             app.set_focus(FocusPane::CenterComposer);
         } else {
-            app.view.show_left_sidebar = true;
-            app.set_focus(FocusPane::LeftSessions);
-            app.view.frozen_slots.freeze(now_ms);
-            let live_len = crate::queries::sessions::sidebar_sessions(&app.replica, &app.view, now_ms).len();
-            if live_len > 0 && app.view.left_cursor_idx >= live_len {
-                app.view.left_cursor_idx = live_len - 1;
-            }
+            crate::reduce::action::focus_left_sidebar(app, now_ms);
         }
         return Vec::new();
     }

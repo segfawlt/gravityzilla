@@ -34,7 +34,13 @@ pub(crate) fn select_viewed_session(app: &mut App,
     session_id: &SessionId,
     now_ms: u64,
 ) -> Vec<HubCommand> {
-    let _ = now_ms;
+    if let Some(pos) = app
+        .sidebar_sessions(now_ms)
+        .iter()
+        .position(|s| &s.id == session_id)
+    {
+        app.view.left_cursor_idx = pos;
+    }
     // R3: Switching viewed session NEVER deletes blank sessions (`!touched && message_count == 0`).
     app.view.switch_session_draft(Some(session_id));
     app.view.scroll_offset_from_bottom = 0;

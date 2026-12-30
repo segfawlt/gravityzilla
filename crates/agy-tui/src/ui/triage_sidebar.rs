@@ -341,17 +341,23 @@ pub fn render_triage_sidebar(
         };
         let is_active = !tombstoned && view.viewed_session_id() == Some(&s.id);
         let is_cursor = !tombstoned && left_focused && idx == clamped_cursor;
-        let is_vis = !tombstoned && vis_sel.contains(&idx);
-        let bar = if is_active || is_cursor {
+        let is_tombstone_cursor = tombstoned && left_focused && idx == clamped_cursor;
+        let is_vis = !tombstoned && left_focused && vis_sel.contains(&idx);
+        let show_active = is_active && !left_focused;
+        let bar = if is_cursor || show_active {
             Span::styled("▌", th.active_bar_style())
+        } else if is_tombstone_cursor {
+            Span::styled("▌", th.muted_style())
         } else {
             Span::raw(" ")
         };
-        let row_style = if tombstoned {
+        let row_style = if is_tombstone_cursor {
+            th.muted_style().add_modifier(Modifier::REVERSED)
+        } else if tombstoned {
             th.muted_style()
         } else if is_cursor || is_vis {
             th.selected_style()
-        } else if is_active {
+        } else if show_active {
             th.active_card_style()
         } else {
             card_tint_for_bucket(th, eff_bucket, eff_phase, s.unread_done)
@@ -1044,5 +1050,79 @@ mod tests {
             .map(|(r, _)| r.y)
             .unwrap();
         assert!(y_s2_after < y_s2_before);
+    }
+
+    #[test]
+    fn sidebar_highlights_only_active_when_unfocused_and_only_cursor_when_focused() {
+        let s1 = make_session("s1", 1, "First", TriageBucket::Idle, SessionPhase::Idle);
+        let s2 = make_session("s2", 2, "Second", TriageBucket::Idle, SessionPhase::Idle);
+
+        let mut replica = ReplicaStore::new();
+        replica.sessions.insert(s1.id.clone(), s1.clone());
+        replica.sessions.insert(s2.id.clone(), s2.clone());
+
+        let mut view = ClientViewState::new("/tmp/repo".into(), None);
+        view.switch_session_draft(Some(&s1.id));
+        view.focus = FocusPane::CenterComposer;
+        view.left_cursor_idx = 1;
+        view.frozen_slots.sync_from_sessions(
+            &replica.sessions,
+            vec![s1.id.clone(), s2.id.clone()],
+            1_000,
+        );
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+
+        // Unfocused: only viewed_session_id (s1) shows bar and active_card_style bg.
+        let mut unfocused_out = None;
+        term.draw(|f| {
+            unfocused_out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
+        })
+        .unwrap();
+        let hitboxes = &unfocused_out.unwrap().hit_map.left_card_hitboxes;
+        let s1_rect = hitboxes.iter().find(|(_, id)| id == &s1.id).unwrap().0;
+        let s2_rect = hitboxes.iter().find(|(_, id)| id == &s2.id).unwrap().0;
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(s1_rect.x, s1_rect.y)].symbol(), "▌");
+        assert_eq!(buf[(s1_rect.x, s1_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_eq!(buf[(s2_rect.x, s2_rect.y)].symbol(), " ");
+        assert_ne!(buf[(s2_rect.x, s2_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_ne!(buf[(s2_rect.x, s2_rect.y)].bg, theme.selected_style().bg.unwrap());
+
+        // Focused with cursor on s2 while viewed_session_id is still s1:
+        // only s2 shows bar and selected_style bg; s1 drops bar and active/selected bg.
+        view.focus = FocusPane::LeftSessions;
+        let mut focused_out = None;
+        term.draw(|f| {
+            focused_out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
+        })
+        .unwrap();
+        let fhit = &focused_out.unwrap().hit_map.left_card_hitboxes;
+        let fs1_rect = fhit.iter().find(|(_, id)| id == &s1.id).unwrap().0;
+        let fs2_rect = fhit.iter().find(|(_, id)| id == &s2.id).unwrap().0;
+        let fbuf = term.backend().buffer();
+        assert_eq!(fbuf[(fs2_rect.x, fs2_rect.y)].symbol(), "▌");
+        assert_eq!(fbuf[(fs2_rect.x, fs2_rect.y)].bg, theme.selected_style().bg.unwrap());
+        assert_eq!(fbuf[(fs1_rect.x, fs1_rect.y)].symbol(), " ");
+        assert_ne!(fbuf[(fs1_rect.x, fs1_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_ne!(fbuf[(fs1_rect.x, fs1_rect.y)].bg, theme.selected_style().bg.unwrap());
+
+        // Unfocused with stale visual_select still highlights only viewed_session_id (s1).
+        view.focus = FocusPane::CenterComposer;
+        view.visual_select.toggle(s2.id.0.clone());
+        let mut vis_unfocused_out = None;
+        term.draw(|f| {
+            vis_unfocused_out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
+        })
+        .unwrap();
+        let vhit = &vis_unfocused_out.unwrap().hit_map.left_card_hitboxes;
+        let vs1_rect = vhit.iter().find(|(_, id)| id == &s1.id).unwrap().0;
+        let vs2_rect = vhit.iter().find(|(_, id)| id == &s2.id).unwrap().0;
+        let vbuf = term.backend().buffer();
+        assert_eq!(vbuf[(vs1_rect.x, vs1_rect.y)].symbol(), "▌");
+        assert_eq!(vbuf[(vs1_rect.x, vs1_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_eq!(vbuf[(vs2_rect.x, vs2_rect.y)].symbol(), " ");
+        assert_ne!(vbuf[(vs2_rect.x, vs2_rect.y)].bg, theme.selected_style().bg.unwrap());
     }
 }

@@ -6109,3 +6109,140 @@ fn pane_click_and_drag_copy_only_after_moving() {
     let edge_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), edge_x - 1, row), 1_110);
     assert!(edge_cmds.is_empty(), "clamped edge drag back to anchor must not copy: {edge_cmds:?}");
 }
+#[test]
+fn left_sidebar_focus_syncs_cursor_and_nav_switches_viewed_session_live() {
+    let mut s1 = sample_session("s1", 1, "First");
+    s1.bucket = Some(TriageBucket::Running);
+    s1.phase = SessionPhase::Working;
+    s1.triage.cluster = Some("alpha".into());
+
+    let mut s2 = sample_session("s2", 2, "Second");
+    s2.bucket = Some(TriageBucket::Idle);
+    s2.triage.cluster = Some("beta".into());
+
+    let mut s3 = sample_session("s3", 3, "Third");
+    s3.bucket = Some(TriageBucket::Idle);
+    s3.triage.cluster = Some("beta".into());
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone(), s3.clone()]);
+    app.view.switch_session_draft(Some(&s3.id));
+    app.view.left_cursor_idx = 0;
+
+    // 1. Alt+H syncs cursor to viewed_session_id (s3 at index 2).
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    assert_eq!(app.view.left_cursor_idx, 2);
+
+    // Leader h also syncs cursor when returning from CenterComposer.
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.left_cursor_idx = 0;
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 1_010);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    assert_eq!(app.view.left_cursor_idx, 2);
+
+    // 2. Boundary press at bottom emits no duplicate load; moving up/down switches live and keeps focus.
+    let cmds_edge = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_020);
+    assert!(cmds_edge.is_empty());
+    assert_eq!(app.view.viewed_session_id(), Some(&s3.id));
+
+    let cmds_k = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 1_030);
+    assert_eq!(cmds_k, vec![HubCommand::LoadSessionDetail(s2.id.clone())]);
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
+    assert_eq!(app.view.left_cursor_idx, 1);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+
+    let cmds_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_040);
+    assert_eq!(cmds_up, vec![HubCommand::LoadSessionDetail(s1.id.clone())]);
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+    assert_eq!(app.view.left_cursor_idx, 0);
+
+    let cmds_down = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 1_050);
+    assert_eq!(cmds_down, vec![HubCommand::LoadSessionDetail(s2.id.clone())]);
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
+    assert_eq!(app.view.left_cursor_idx, 1);
+
+    let cmds_g = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 1_060);
+    assert_eq!(cmds_g, vec![HubCommand::LoadSessionDetail(s1.id.clone())]);
+    assert_eq!(app.view.left_cursor_idx, 0);
+
+    let cmds_big_g = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), 1_070);
+    assert_eq!(cmds_big_g, vec![HubCommand::LoadSessionDetail(s3.id.clone())]);
+    assert_eq!(app.view.left_cursor_idx, 2);
+
+    // 3. Enter while s3 is already hydrating moves focus without duplicate LoadSessionDetail.
+    assert!(app.replica.is_hydrating(&s3.id));
+    let cmds_enter_hydrating = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_080);
+    assert!(cmds_enter_hydrating.is_empty());
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // 'l' when viewed == cursor but detail missing and not hydrating DOES load detail.
+    app.set_focus(FocusPane::LeftSessions);
+    app.replica.hydrating_session = None;
+    app.replica.active_detail = None;
+    let cmds_l_reload = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_090);
+    assert_eq!(cmds_l_reload, vec![HubCommand::LoadSessionDetail(s3.id.clone())]);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // 4. Filtered-out viewed_session_id clamps cursor safely on focus entry.
+    app.view.cluster_filter = Some("alpha".into());
+    app.view.left_cursor_idx = 5;
+    app.force_refresh_frozen_slots(1_100);
+    app.view.left_cursor_idx = 5;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_110);
+    assert_eq!(app.view.left_cursor_idx, 0);
+    app.view.cluster_filter = None;
+    app.force_refresh_frozen_slots(1_120);
+
+    // 5. Visual mode ('v') extends range without switching viewed_session_id.
+    app.view.switch_session_draft(Some(&s1.id));
+    app.view.left_cursor_idx = 0;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 1_130);
+    let cmds_vis_j = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_140);
+    assert!(cmds_vis_j.is_empty());
+    assert_eq!(app.view.left_cursor_idx, 1);
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_150);
+
+    // 6. Moving onto a tombstoned row during freeze does not switch viewed_session_id to it.
+    app.view.switch_session_draft(Some(&s1.id));
+    app.view.left_cursor_idx = 0;
+    app.view.frozen_slots.freeze(1_200);
+    let mut s2_arch = s2.clone();
+    s2_arch.lifecycle = LifecycleState::Archived {
+        archived_at_ms: 1_210,
+        parked_before_archive: false,
+    };
+    s2_arch.bucket = None;
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionUpsert { session: s2_arch },
+        },
+        1_210,
+    );
+    assert!(app.view.frozen_slots.is_tombstoned(&s2.id));
+    let cmds_tomb = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_220);
+    assert!(cmds_tomb.is_empty());
+    assert_eq!(app.view.left_cursor_idx, 1);
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+
+    // 7. Leaving LeftSessions clears visual_select so returning resumes live navigation.
+    app.flush_expired_freezes(3_000);
+    app.view.switch_session_draft(Some(&s1.id));
+    app.view.left_cursor_idx = 0;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 3_010);
+    assert!(app.view.visual_select.is_active());
+    app.set_focus(FocusPane::CenterComposer);
+    assert!(!app.view.visual_select.is_active());
+
+    // 8. Selecting another session via SessionSwitcher while LeftSessions is focused syncs left_cursor_idx.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 3_020);
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    assert_eq!(app.view.left_cursor_idx, 0);
+    app.open_switcher("", 3_030);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), 3_040);
+    assert_eq!(app.view.viewed_session_id(), Some(&s3.id));
+    assert_eq!(app.view.left_cursor_idx, 1); // s2 was archived; live order is [s1, s3]
+}
