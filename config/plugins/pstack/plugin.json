@@ -1,6 +1,6 @@
 {
   "name": "pstack",
-  "displayName": "pstack Passive Playbook Router & Agents",
+  "displayName": "pstack Opt-In Playbook Router & Agents",
   "version": "1.0.0",
   "description": "Zero-token /pstack mode controller, <15ms PreInvocation playbook/lens router, and poteto-agent / comment-sicko custom subagents."
 }

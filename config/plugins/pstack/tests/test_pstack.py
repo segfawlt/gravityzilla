@@ -89,7 +89,34 @@ class PstackPluginTests(unittest.TestCase):
         )
         return json.loads(proc.stdout or "{}")
 
-    def test_default_passive_on_routes_substantive_tasks_and_discovers_both_lens_types(self) -> None:
+    def test_default_off_opt_in_routes_substantive_tasks_and_discovers_both_lens_types(self) -> None:
+        self.assertFalse(pstack.default_config()["enabled"])
+        # Plain prompt is skipped when global default is OFF
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-1",
+                    "invocationNum": 0,
+                    "initialNumSteps": 1,
+                    "artifactDirectoryPath": str(self.art_dir),
+                    "cwd": str(self.tmp),
+                    "lastUserInput": "<USER_REQUEST>Fix the race condition in the session sync worker</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+        # Opt in globally via `/pstack on`
+        on_out = self._run_hook(
+            {
+                "conversationId": "cid-1",
+                "invocationNum": 0,
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/pstack on</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(on_out.get("terminationBehavior"), "terminate")
+        self.assertIn("**ON**", on_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
         out = self._run_hook(
             {
                 "conversationId": "cid-1",
@@ -105,6 +132,7 @@ class PstackPluginTests(unittest.TestCase):
         sys_msg = steps[0]["systemMessage"]["systemMessage"]
         self.assertIn('mode="passive"', sys_msg)
         self.assertIn("bug-fix", sys_msg)
+        self.assertIn("**Workflow: bug-fix** — ", sys_msg)
         self.assertIn("lens-concurrency", sys_msg)
         self.assertIn("rust-lens", sys_msg)
         self.assertIn("sqlite-safety", sys_msg)
@@ -122,6 +150,209 @@ class PstackPluginTests(unittest.TestCase):
             }
         )
         self.assertEqual(dup, {})
+
+    def test_poteto_mode_toggle_one_shot_once_per_task_dedupe_and_pstack_json(self) -> None:
+        pstack_json = self.art_dir / ".system_generated" / "margin" / "pstack.json"
+        hook_state = self.art_dir / "scratch" / ".pstack_hook_state.json"
+
+        # 1. One-shot `/poteto-mode <task>` works while global default is OFF
+        one = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/poteto-mode fix the broken socket parser</USER_REQUEST>",
+            }
+        )
+        one_msg = one["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('mode="one-shot"', one_msg)
+        self.assertIn(f"**Workflow: bug-fix** — {pstack.PLAYBOOK_SUMMARIES['bug-fix']}", one_msg)
+        pj = json.loads(pstack_json.read_text(encoding="utf-8"))
+        self.assertEqual(pj["mode"], "one-shot")
+        self.assertEqual(pj["playbook"], "bug-fix")
+        self.assertEqual(pj["summary"], pstack.PLAYBOOK_SUMMARIES["bug-fix"])
+
+        # 2. Bare `/poteto-mode` toggles session ON (0-token) and clears stale one-shot pstack.json
+        tog_on = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/poteto-mode</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(tog_on.get("terminationBehavior"), "terminate")
+        self.assertIn("**ON**", tog_on["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertFalse(pstack_json.exists())
+        self.assertFalse(hook_state.exists())
+
+        # 3. Conversational text without keywords/mutation verbs & long pure `?` do NOT blindly trigger `feature`
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-pm",
+                    "invocationNum": 0,
+                    "initialNumSteps": 2,
+                    "artifactDirectoryPath": str(self.art_dir),
+                    "cwd": str(self.tmp),
+                    "lastUserInput": "<USER_REQUEST>That approach sounds reasonable overall for the next milestone.</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-pm",
+                    "invocationNum": 0,
+                    "initialNumSteps": 3,
+                    "artifactDirectoryPath": str(self.art_dir),
+                    "cwd": str(self.tmp),
+                    "lastUserInput": "<USER_REQUEST>Could you let me know whether the staging cluster or the production cluster handles the nightly backup jobs over on the western region side?</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+
+        # 4. Turn 1 task in sticky session routes once with mode="session" and writes pstack.json
+        t1 = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "initialNumSteps": 4,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>Refactor the config loader module</USER_REQUEST>",
+            }
+        )
+        t1_msg = t1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('mode="session"', t1_msg)
+        self.assertIn("**Workflow: refactoring** — ", t1_msg)
+        self.assertEqual(json.loads(pstack_json.read_text(encoding="utf-8"))["mode"], "session")
+        self.assertEqual(json.loads(pstack_json.read_text(encoding="utf-8"))["playbook"], "refactoring")
+
+        # 5. Turn 2 follow-up task prompt does NOT re-inject inside the same task
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "cid-pm",
+                    "invocationNum": 0,
+                    "initialNumSteps": 6,
+                    "artifactDirectoryPath": str(self.art_dir),
+                    "cwd": str(self.tmp),
+                    "lastUserInput": "<USER_REQUEST>Fix the remaining edge case in that parser</USER_REQUEST>",
+                }
+            ),
+            {},
+        )
+
+        # 6. Turn 3 "new task ..." resets dedupe and updates pstack.json
+        t3 = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "initialNumSteps": 8,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>new task audit the auth boundaries</USER_REQUEST>",
+            }
+        )
+        t3_msg = t3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('reset="new-task"', t3_msg)
+        self.assertIn("**Workflow: audit-and-fix** — ", t3_msg)
+        self.assertEqual(json.loads(pstack_json.read_text(encoding="utf-8"))["playbook"], "audit-and-fix")
+
+        # 7. `/poteto-mode off` disables session and clears pstack.json + hook state
+        off = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/poteto-mode off</USER_REQUEST>",
+            }
+        )
+        self.assertEqual(off.get("terminationBehavior"), "terminate")
+        self.assertIn("**OFF**", off["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertFalse(pstack_json.exists())
+        self.assertFalse(hook_state.exists())
+
+        # 8. Bare `/poteto-mode` toggles ON then OFF again
+        self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/poteto-mode</USER_REQUEST>",
+            }
+        )
+        tog_off = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "artifactDirectoryPath": str(self.art_dir),
+                "cwd": str(self.tmp),
+                "lastUserInput": "<USER_REQUEST>/poteto-mode</USER_REQUEST>",
+            }
+        )
+        self.assertIn("**OFF**", tog_off["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
+        # 9. `/poteto-mode clear` removes only `enabled` and preserves pinned session lenses
+        self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/pstack lens add lens-concurrency</USER_REQUEST>",
+            }
+        )
+        self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/poteto-mode on</USER_REQUEST>",
+            }
+        )
+        self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/poteto-mode clear</USER_REQUEST>",
+            }
+        )
+        saved_after_clear = json.loads((self.pstack_home / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("enabled", saved_after_clear["sessions"]["cid-pm"])
+        self.assertEqual(saved_after_clear["sessions"]["cid-pm"]["lenses"], ["lens-concurrency"])
+
+        # 10. Partial config missing `enabled` defaults OFF, and corrupt config is never overwritten
+        self.assertFalse(pstack.effective_enabled({"sessions": {}})[0])
+        (self.pstack_home / "config.json").write_text("{corrupt", encoding="utf-8")
+        err_out = self._run_hook(
+            {
+                "conversationId": "cid-pm",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>/poteto-mode on</USER_REQUEST>",
+            }
+        )
+        self.assertIn("Error updating", err_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertEqual((self.pstack_home / "config.json").read_text(encoding="utf-8"), "{corrupt")
+
+        # 11. Non-numeric updated_at does not crash pruning past MAX_SESSION_ENTRIES
+        big_sessions = {f"cid-{i}": {"enabled": False, "updated_at": "bad"} for i in range(pstack.MAX_SESSION_ENTRIES + 5)}
+        orig_pstack_home = os.environ.get("AGY_PSTACK_HOME")
+        os.environ["AGY_PSTACK_HOME"] = str(self.pstack_home)
+        try:
+            pstack.save_config({"enabled": False, "pinned_lenses": [], "sessions": big_sessions})
+        finally:
+            if orig_pstack_home is None:
+                os.environ.pop("AGY_PSTACK_HOME", None)
+            else:
+                os.environ["AGY_PSTACK_HOME"] = orig_pstack_home
+        pruned = json.loads((self.pstack_home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(pruned["sessions"]), pstack.MAX_SESSION_ENTRIES)
 
     def test_fast_path_bypasses_casual_qa_continuations_mid_turn_slash_and_subagents(self) -> None:
         # 1. Mid-turn tool follow-up (invocationNum > 0)
@@ -439,6 +670,9 @@ class PstackPluginTests(unittest.TestCase):
             r"elixir\.md",
             r"\.exs\b",
         )
+        hint_keys = {name for name, _ in pstack.PLAYBOOK_HINTS}
+        self.assertEqual(set(pstack.PLAYBOOK_SUMMARIES.keys()), hint_keys)
+
         shipped_dir = REPO_ROOT / "config" / "skills"
         orig_override = os.environ.get("AGY_PSTACK_SKILLS_DIR")
         orig_resolver = pstack.resolve_pstack_skill_dir
@@ -480,6 +714,7 @@ class PstackPluginTests(unittest.TestCase):
                 cwd=str(self.tmp),
             )
             self.assertLess(len(hint.encode("utf-8")), 1150, f"router hint too large ({len(hint.encode('utf-8'))}B): {hint}")
+            self.assertIn("**Workflow: audit-and-fix** — ", hint)
             for name in expected_review:
                 self.assertIn(name, hint)
         finally:

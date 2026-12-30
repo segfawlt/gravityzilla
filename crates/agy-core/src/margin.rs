@@ -71,7 +71,26 @@ pub fn margin_input_paths_with_homes(
     diag_home: &Path,
     watchdog_home: &Path,
     cid: &str,
-) -> [Option<PathBuf>; 6] {
+) -> [Option<PathBuf>; 8] {
+    let pstack_home = crate::pstack::resolve_pstack_config_dir(home);
+    margin_input_paths_with_pstack_home(
+        brain_dir,
+        home,
+        diag_home,
+        watchdog_home,
+        &pstack_home,
+        cid,
+    )
+}
+
+pub fn margin_input_paths_with_pstack_home(
+    brain_dir: &Path,
+    home: &Path,
+    diag_home: &Path,
+    watchdog_home: &Path,
+    pstack_home: &Path,
+    cid: &str,
+) -> [Option<PathBuf>; 8] {
     let sys_margin = brain_dir.join(".system_generated/margin");
     let intent = pick_existing_path(sys_margin.join("intent.json"), brain_dir.join("intent.json"));
     let topics = pick_existing_path(sys_margin.join("topics.json"), brain_dir.join("topics.json"));
@@ -84,7 +103,7 @@ pub fn margin_input_paths_with_homes(
         brain_dir.join("transcript.jsonl"),
     );
 
-    let (diag, watchdog) = if is_valid_cid(cid) {
+    let (diag, watchdog, pstack_cfg) = if is_valid_cid(cid) {
         let diag_p = pick_existing_path(
             diag_home.join("pending").join(format!("{cid}.json")),
             home.join(".gemini/diagnostics/sessions")
@@ -95,15 +114,32 @@ pub fn margin_input_paths_with_homes(
             home.join(".gemini/watchdog/sessions")
                 .join(format!("{cid}.json")),
         );
-        (diag_p, wd_p)
+        let ps_cfg = {
+            let p = pstack_home.join("config.json");
+            fs::symlink_metadata(&p).is_ok().then_some(p)
+        };
+        (diag_p, wd_p, ps_cfg)
     } else {
-        (None, None)
+        (None, None, None)
     };
+    let pstack_state = pick_existing_path(
+        sys_margin.join("pstack.json"),
+        brain_dir.join("pstack.json"),
+    );
 
-    [intent, topics, outcome, transcript, diag, watchdog]
+    [
+        intent,
+        topics,
+        outcome,
+        transcript,
+        diag,
+        watchdog,
+        pstack_state,
+        pstack_cfg,
+    ]
 }
 
-pub fn margin_input_paths(brain_dir: &Path, home: &Path, cid: &str) -> [Option<PathBuf>; 6] {
+pub fn margin_input_paths(brain_dir: &Path, home: &Path, cid: &str) -> [Option<PathBuf>; 8] {
     let diag_home = resolve_diag_home(home);
     let watchdog_home = resolve_watchdog_home(home);
     margin_input_paths_with_homes(brain_dir, home, &diag_home, &watchdog_home, cid)
@@ -136,6 +172,27 @@ pub fn read_full_margin_and_tasks_with_homes(
     home: Option<&Path>,
     diag_home: Option<&Path>,
     watchdog_home: Option<&Path>,
+    cid: Option<&str>,
+    now_ms: u64,
+) -> (MarginSummary, Vec<BgTaskInfo>, Option<bool>) {
+    let pstack_home = home.map(crate::pstack::resolve_pstack_config_dir);
+    read_full_margin_and_tasks_with_pstack_home(
+        brain_dir,
+        home,
+        diag_home,
+        watchdog_home,
+        pstack_home.as_deref(),
+        cid,
+        now_ms,
+    )
+}
+
+pub fn read_full_margin_and_tasks_with_pstack_home(
+    brain_dir: &Path,
+    home: Option<&Path>,
+    diag_home: Option<&Path>,
+    watchdog_home: Option<&Path>,
+    pstack_home: Option<&Path>,
     cid: Option<&str>,
     now_ms: u64,
 ) -> (MarginSummary, Vec<BgTaskInfo>, Option<bool>) {
@@ -175,6 +232,14 @@ pub fn read_full_margin_and_tasks_with_homes(
             merge_used_object(&mut m, &v);
             merge_used_new_map(&mut m, &v);
         }
+        if let Some(v) = read_json_under(&brain_roots, &base.join("pstack.json")) {
+            if let Some(mode) = get_str(&v, &["mode"]) {
+                m.pstack_mode = Some(mode.to_string());
+            }
+            if let Some(pb) = get_str(&v, &["playbook"]) {
+                m.pstack_playbook = Some(pb.to_string());
+            }
+        }
     }
 
     let sys_transcript = brain_dir.join(".system_generated/logs/transcript.jsonl");
@@ -202,6 +267,23 @@ pub fn read_full_margin_and_tasks_with_homes(
     if let Some(h) = home {
         let home_roots = [h.to_path_buf()];
         m.playwright_enabled = detect_playwright_enabled(&home_roots, h);
+        if let Some(id) = cid
+            && is_valid_cid(id)
+        {
+            let pstack_dir = pstack_home
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| crate::pstack::resolve_pstack_config_dir(h));
+            match crate::pstack::read_session_poteto_mode_at(h, &pstack_dir, id) {
+                Some(true) => {
+                    m.pstack_mode = Some("session".to_string());
+                }
+                Some(false) | None if m.pstack_mode.as_deref() == Some("session") => {
+                    m.pstack_mode = None;
+                    m.pstack_playbook = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     if let Some(id) = cid
@@ -1675,6 +1757,93 @@ mod tests {
         let (m_behind, _, _) =
             read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
         assert!(m_behind.outcome_label.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_pstack_json_and_reconciles_session_toggle_state() {
+        let root = tmp_dir("pstack_margin");
+        let cid = "cid-pstack-1";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let margin_dir = brain.join(".system_generated/margin");
+        let cfg_dir = root.join(".config/agy-pstack");
+        fs::create_dir_all(&margin_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            margin_dir.join("pstack.json"),
+            r#"{"mode":"one-shot","playbook":"bug-fix"}"#,
+        )
+        .unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"enabled":true,"pinned_lenses":[],"sessions":{"cid-pstack-1":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let (m_one, _, _) = read_full_margin_and_tasks_with_pstack_home(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(&cfg_dir),
+            Some(cid),
+            1_000,
+        );
+        assert_eq!(m_one.pstack_mode.as_deref(), Some("one-shot"));
+        assert_eq!(m_one.pstack_playbook.as_deref(), Some("bug-fix"));
+
+        // Stale session pstack.json cleared when session override is false OR absent (even under global enabled=true).
+        fs::write(
+            margin_dir.join("pstack.json"),
+            r#"{"mode":"session","playbook":"refactoring"}"#,
+        )
+        .unwrap();
+        let (m_cleared, _, _) = read_full_margin_and_tasks_with_pstack_home(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(&cfg_dir),
+            Some(cid),
+            1_000,
+        );
+        assert_eq!(m_cleared.pstack_mode, None);
+        assert_eq!(m_cleared.pstack_playbook, None);
+
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"enabled":true,"pinned_lenses":[],"sessions":{}}"#,
+        )
+        .unwrap();
+        let (m_unset, _, _) = read_full_margin_and_tasks_with_pstack_home(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(&cfg_dir),
+            Some(cid),
+            1_000,
+        );
+        assert_eq!(m_unset.pstack_mode, None);
+        assert_eq!(m_unset.pstack_playbook, None);
+
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"enabled":false,"pinned_lenses":[],"sessions":{"cid-pstack-1":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let (m_sess, _, _) = read_full_margin_and_tasks_with_pstack_home(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(&cfg_dir),
+            Some(cid),
+            1_000,
+        );
+        assert_eq!(m_sess.pstack_mode.as_deref(), Some("session"));
+        assert_eq!(m_sess.pstack_playbook.as_deref(), Some("refactoring"));
 
         let _ = fs::remove_dir_all(&root);
     }

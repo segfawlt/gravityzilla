@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use agy_core::model_catalog::is_non_reasoning_orchestrator_id;
 use agy_protocol::session::{
     ChatMessage, MessageRole, SessionId, SessionPhase, ToastRecord, ToastSeverity,
@@ -91,17 +93,59 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         }
                         drop(t_guard);
                     }
-                    let persisted = {
+                    let (persisted, sync_poteto_target) = {
                         let mut meta = ctx.meta_store.write();
-                        if meta.bind_acp_session_id(&sid, Some(acp_session_id)) {
+                        let bound = meta.bind_acp_session_id(&sid, Some(acp_session_id.clone()));
+                        let mut poteto_changed = false;
+                        let mut sync_target: Option<bool> = None;
+                        if let Some(entry) = meta.sessions.get_mut(&sid) {
+                            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                                let pstack_dir = ctx.effective_pstack_home(&home);
+                                let disk_mode = agy_core::pstack::read_session_poteto_mode_at(
+                                    &home,
+                                    &pstack_dir,
+                                    &acp_session_id,
+                                );
+                                if !reloaded {
+                                    // Fresh session: meta_store is authoritative over stale init.poteto_mode.
+                                    if entry.poteto_mode && disk_mode != Some(true) {
+                                        sync_target = Some(true);
+                                    } else if !entry.poteto_mode && disk_mode == Some(true) {
+                                        sync_target = Some(false);
+                                    }
+                                } else if !entry.poteto_mode && disk_mode == Some(true) {
+                                    entry.poteto_mode = true;
+                                    entry.rev = entry.rev.saturating_add(1);
+                                    poteto_changed = true;
+                                }
+                            } else if entry.poteto_mode {
+                                sync_target = Some(true);
+                            }
+                        }
+                        if bound || poteto_changed {
                             if let Some(summary) = meta.to_summary_lite(&sid) {
                                 meta.emit(HubPayload::SessionUpsert { session: summary });
                             }
-                            Some(meta.to_persisted_meta_file())
+                            (Some(meta.to_persisted_meta_file()), sync_target)
                         } else {
-                            None
+                            (None, sync_target)
                         }
                     };
+                    if let Some(target_on) = sync_poteto_target
+                        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+                    {
+                        let pstack_dir = ctx.effective_pstack_home(&home);
+                        let now_sec = (now as f64) / 1000.0;
+                        if let Err(e) = agy_core::pstack::set_session_poteto_mode_at(
+                            &home,
+                            &pstack_dir,
+                            &acp_session_id,
+                            target_on,
+                            now_sec,
+                        ) {
+                            eprintln!("agy-hub: failed to sync poteto_mode for {acp_session_id}: {e}");
+                        }
+                    }
                     if let Some(p) = persisted {
                         ctx.persist_meta_snapshot(&p);
                     }

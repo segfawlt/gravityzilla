@@ -593,6 +593,7 @@ pub struct DraftSession {
     pub model_id: Option<String>,
     pub desired_effort: Option<EffortLevel>,
     pub mode: PermissionMode,
+    pub poteto_mode: bool,
     pub home_guard_approved: bool,
     pub submission_id: Option<u64>,
 }

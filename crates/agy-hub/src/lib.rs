@@ -417,6 +417,7 @@ pub struct AppContext {
     pub peers_sock_path: PathBuf,
     pub acp_bin_override: Option<PathBuf>,
     pub btw_bin_override: Option<PathBuf>,
+    pub pstack_home: Option<PathBuf>,
     pub warn_missing_acp_bin: bool,
     pub shutdown_tx: watch::Sender<bool>,
     pub state_dir: PathBuf,
@@ -646,6 +647,7 @@ impl AppContext {
             peers_sock_path: paths.peers_sock_path.clone(),
             acp_bin_override: None,
             btw_bin_override: None,
+            pstack_home: None,
             warn_missing_acp_bin: false,
             shutdown_tx,
             state_dir: paths.state_dir.clone(),
@@ -832,6 +834,12 @@ impl AppContext {
         (catalog_changed, config_changed)
     }
 
+    pub(crate) fn effective_pstack_home(&self, home: &Path) -> PathBuf {
+        self.pstack_home
+            .clone()
+            .unwrap_or_else(|| agy_core::pstack::resolve_pstack_config_dir(home))
+    }
+
     pub fn load_margin_and_tasks_for_session(
         &self,
         acp_session_id: Option<&str>,
@@ -845,8 +853,9 @@ impl AppContext {
         let Some(brain) = find_brain_dir(&home, cid) else {
             return (MarginSummary::default(), Vec::new(), None);
         };
+        let pstack_home = self.effective_pstack_home(&home);
         self.disk_cache
-            .get_or_load_margin(cid, &brain, &home, now_ms())
+            .get_or_load_margin_with_pstack_home(cid, &brain, &home, &pstack_home, now_ms())
     }
 
     pub fn load_margin_for_session(&self, acp_session_id: Option<&str>) -> MarginSummary {

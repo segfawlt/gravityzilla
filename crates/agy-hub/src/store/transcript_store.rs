@@ -589,6 +589,7 @@ impl TranscriptStore {
                 busy_step: None,
                 reverted_turn_count: 0,
                 compacted_through_msg_id: None,
+                poteto_mode: false,
             };
 
             sessions.push(PersistedSessionMeta {

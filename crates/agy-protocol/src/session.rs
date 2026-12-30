@@ -446,6 +446,10 @@ pub struct MarginSummary {
     pub playwright_enabled: bool,
     #[serde(default)]
     pub used_new_items: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pstack_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pstack_playbook: Option<String>,
 }
 
 impl Default for MarginSummary {
@@ -476,6 +480,8 @@ impl Default for MarginSummary {
             last_step_at_ms: None,
             playwright_enabled: false,
             used_new_items: BTreeMap::new(),
+            pstack_mode: None,
+            pstack_playbook: None,
         }
     }
 }
@@ -841,6 +847,8 @@ pub struct SessionSummaryLite {
     pub reverted_turn_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_through_msg_id: Option<String>,
+    #[serde(default)]
+    pub poteto_mode: bool,
 }
 
 impl SessionSummaryLite {
@@ -1147,6 +1155,23 @@ mod tests {
         let legacy: MarginPreview = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.outcome_kind, None);
         assert!(legacy.diag_ok);
+
+        let ms_default = MarginSummary::default();
+        assert_eq!(ms_default.pstack_mode, None);
+        assert_eq!(ms_default.pstack_playbook, None);
+        let ms_json = serde_json::to_string(&ms_default).unwrap();
+        assert!(!ms_json.contains("pstack_mode"));
+        assert!(!ms_json.contains("pstack_playbook"));
+        let ms_pstack = MarginSummary {
+            pstack_mode: Some("session".into()),
+            pstack_playbook: Some("bug-fix".into()),
+            ..Default::default()
+        };
+        let ms_pstack_json = serde_json::to_string(&ms_pstack).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MarginSummary>(&ms_pstack_json).unwrap(),
+            ms_pstack
+        );
     }
 
     #[test]

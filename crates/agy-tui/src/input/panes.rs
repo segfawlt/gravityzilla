@@ -777,6 +777,18 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
     {
         match parsed {
             Ok(cmd) => {
+                let cmd = if delivery == PromptDelivery::SteerInterrupt {
+                    match cmd {
+                        crate::commands::SlashCommand::PotetoMode(
+                            crate::commands::PotetoModeCmdAction::RunTask { task },
+                        ) => crate::commands::SlashCommand::PotetoMode(
+                            crate::commands::PotetoModeCmdAction::LockAndRunTask { task },
+                        ),
+                        other => other,
+                    }
+                } else {
+                    cmd
+                };
                 let _ = app.view.composer_editor.take_submitted();
                 app.view.composer_editor.enter_insert_mode();
                 if let Some(sid) = app.view.viewed_session_id().cloned() {

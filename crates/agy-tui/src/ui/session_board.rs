@@ -1140,6 +1140,7 @@ fn render_margin_peek_overlay(
                 .map(|d| &d.full_margin)
         });
 
+    let cursor_poteto_mode = replica.sessions.get(cursor_id).is_some_and(|s| s.poteto_mode);
     let probe_lines = build_margin_summary_lines(
         cached_margin,
         MarginRenderOpts {
@@ -1147,6 +1148,7 @@ fn render_margin_peek_overlay(
             plan_cap: None,
             in_modal: true,
             session_title,
+            poteto_mode: cursor_poteto_mode,
         },
         Vec::new(),
         None,
@@ -1175,6 +1177,7 @@ fn render_margin_peek_overlay(
             plan_cap: None,
             in_modal: true,
             session_title,
+            poteto_mode: cursor_poteto_mode,
         },
         Vec::new(),
         None,
@@ -1416,6 +1419,7 @@ mod tests {
             post_compact_stale: false,
             reverted_turn_count: 0,
             compacted_through_msg_id: None,
+            poteto_mode: false,
         }
     }
 

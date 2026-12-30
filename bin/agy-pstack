@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_SESSION_ENTRIES = 200
+MAX_CONFIG_BYTES = 256 * 1024
 USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
 PSTACK_SLASH_RE = re.compile(r"^/(?:pstack(?::pstack)?|poteto-mode)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
@@ -52,6 +54,33 @@ PLAYBOOK_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("investigation", ("how does", "why does", "why was", "trace how", "investigate", "explain architecture", "root cause of")),
     ("feature", ("add", "adding", "implement", "implementing", "build", "building", "create", "creating", "wire", "wiring", "support", "supporting", "introduce", "introducing")),
 )
+
+
+PLAYBOOK_SUMMARIES: dict[str, str] = {
+    "feature": "Shape data boundaries, prototype forks, build in verifiable units, and prove live.",
+    "bug-fix": "Reproduce the defect, trace root cause, test red-to-green, and verify live.",
+    "perf-issue": "Measure baseline and limiter, isolate bottleneck, optimize, and re-measure.",
+    "hillclimb": "Loop single-variable hypotheses against a measured metric, committing only proven wins.",
+    "runtime-forensics": "Inspect live process telemetry, isolate active leak or hang, and verify recovery.",
+    "trace-forensics": "Analyze captured trace or profile artifacts to pinpoint root-cause hot paths.",
+    "refactoring": "Lock behavioral tests first, reshape structure without behavior drift, and re-verify.",
+    "prototype": "Build a throwaway scratch sketch to test design or empirical forks cheaply.",
+    "visual-parity": "Match reference UI pixel-for-pixel and verify live screenshots across states.",
+    "authoring-a-skill": "Draft focused skill triggers and steps, then validate against real prompts.",
+    "eval": "Run blinded side-by-side or ablation evaluations with reproducible grading criteria.",
+    "audit-and-fix": "Run compilers first, scout with review lenses, fix local bugs, escalate contract forks.",
+    "babysit": "Drive an open PR green across CI failures, merge conflicts, and review threads.",
+    "shipping": "Verify stacked GitHub PRs via cold verifiers and land contiguous passes bottom-up.",
+    "autonomous-run": "Loop one change and one live check per commit toward a pass/fail finish predicate.",
+    "autopilot-full": "Run one worker per queued worktree, require cold-verifier pass, and auto-merge.",
+    "autopilot-stack": "Build and cold-verify a PR queue or stack overnight, stopping before merge.",
+    "session-pickup": "Audit existing branch state and unfinished work, verify baseline, and resume cleanly.",
+    "pause-safely": "Checkpoint in-flight work, verify clean resumable state, and write a handoff note.",
+    "multi-phase-plan": "Break cross-cutting work into independently verifiable phases and contracts before coding.",
+    "worktree-cleanup": "Audit merged or stale git worktrees safely and prune unused checkouts.",
+    "opening-a-pr": "Run whole-branch review, organize clean commits, and open a verified PR.",
+    "investigation": "Trace live code paths and git history read-only to explain how or why it works.",
+}
 
 
 def _compile_hint_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
@@ -131,22 +160,46 @@ def config_path() -> Path:
 
 def default_config() -> dict[str, Any]:
     return {
-        "enabled": True,
+        "enabled": False,
         "pinned_lenses": [],
         "sessions": {},
     }
 
 
-def load_config() -> dict[str, Any]:
-    fp = config_path()
-    if not fp.is_file():
-        return default_config()
+def _safe_updated_at(entry: Any) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
     try:
-        raw = json.loads(fp.read_text(encoding="utf-8"))
-    except Exception:
-        return default_config()
+        return float(entry.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _refuse_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked {label}: {path}")
+
+
+@contextlib.contextmanager
+def _config_lock():
+    cdir = config_dir()
+    _refuse_symlink(cdir, "pstack config directory")
+    cdir.mkdir(parents=True, exist_ok=True)
+    lock_path = cdir / ".config.lock"
+    _refuse_symlink(lock_path, "pstack config lock file")
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _normalize_config(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        return default_config()
+        raise ValueError("pstack config root must be a JSON object")
     cfg = default_config()
     if isinstance(raw.get("enabled"), bool):
         cfg["enabled"] = raw["enabled"]
@@ -161,24 +214,50 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+def load_config_strict() -> dict[str, Any]:
+    cdir = config_dir()
+    _refuse_symlink(cdir, "pstack config directory")
+    fp = cdir / "config.json"
+    _refuse_symlink(fp, "pstack config file")
+    if not fp.exists():
+        return default_config()
+    if not fp.is_file():
+        raise OSError(f"pstack config path is not a regular file: {fp}")
+    if fp.stat().st_size > MAX_CONFIG_BYTES:
+        raise ValueError(f"pstack config exceeds {MAX_CONFIG_BYTES} bytes")
+    raw = json.loads(fp.read_text(encoding="utf-8"))
+    return _normalize_config(raw)
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        return load_config_strict()
+    except Exception:
+        return default_config()
+
+
 def save_config(cfg: dict[str, Any]) -> None:
     sessions = cfg.get("sessions")
     if isinstance(sessions, dict) and len(sessions) > MAX_SESSION_ENTRIES:
         ordered = sorted(
             sessions.items(),
-            key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+            key=lambda kv: _safe_updated_at(kv[1]),
             reverse=True,
         )
         cfg["sessions"] = dict(ordered[:MAX_SESSION_ENTRIES])
 
     cdir = config_dir()
+    _refuse_symlink(cdir, "pstack config directory")
     cdir.mkdir(parents=True, exist_ok=True)
-    fp = config_path()
+    fp = cdir / "config.json"
+    _refuse_symlink(fp, "pstack config file")
     fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".json", dir=str(cdir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         with contextlib.suppress(OSError):
             os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, fp)
@@ -193,7 +272,7 @@ def effective_enabled(cfg: dict[str, Any], cid: str | None = None) -> tuple[bool
         sess = (cfg.get("sessions") or {}).get(cid)
         if isinstance(sess, dict) and isinstance(sess.get("enabled"), bool):
             return bool(sess["enabled"]), "session"
-    return bool(cfg.get("enabled", True)), "global"
+    return bool(cfg.get("enabled", False)), "global"
 
 
 def effective_pinned_lenses(cfg: dict[str, Any], cid: str | None = None) -> list[str]:
@@ -389,14 +468,18 @@ def is_subagent_invocation(payload: dict[str, Any], raw_input: str, had_user_tag
     return False
 
 
-def match_playbook_hint(text: str) -> str:
+def match_playbook_hint_optional(text: str) -> str | None:
     low = text.lower().strip()
     if low.startswith("new task"):
         low = low[len("new task") :].lstrip(" :,-")
     for pb_name, pattern in _PLAYBOOK_PATTERNS:
         if pattern.search(low):
             return pb_name
-    return "feature"
+    return None
+
+
+def match_playbook_hint(text: str) -> str:
+    return match_playbook_hint_optional(text) or "feature"
 
 
 def should_fast_path_bypass(user_txt: str) -> bool:
@@ -412,13 +495,29 @@ def should_fast_path_bypass(user_txt: str) -> bool:
     words = low.split()
     if len(words) <= 3 and not MUTATION_VERBS_RE.search(low):
         return True
-    if clean.endswith("?") and len(words) <= 18 and not MUTATION_VERBS_RE.search(low):
+    if clean.endswith("?") and not MUTATION_VERBS_RE.search(low):
         if any(w in low for w in ("how does", "how do", "why does", "why was", "why is", "architecture", "trace")):
             return False
         return True
     if low.startswith(CASUAL_QA_PREFIXES) and len(words) <= 16 and not MUTATION_VERBS_RE.search(low):
         return True
     return False
+
+
+def parse_poteto_mode_control(arg_str: str) -> tuple[str, list[str]] | None:
+    """Return control action for `/poteto-mode` when bare or single control word, else None for a task."""
+    trimmed = arg_str.strip()
+    if not trimmed:
+        return ("toggle", [])
+    if "\n" in trimmed:
+        return None
+    tokens = trimmed.split()
+    if len(tokens) != 1:
+        return None
+    head = tokens[0].lower()
+    if head in ("on", "off", "clear", "status", "help"):
+        return (head, [])
+    return None
 
 
 def parse_pstack_control(arg_str: str) -> tuple[str, list[str]] | None:
@@ -455,7 +554,7 @@ def parse_pstack_control(arg_str: str) -> tuple[str, list[str]] | None:
 
 def render_status_markdown(cfg: dict[str, Any], cid: str | None, cwd: str | None, notice: str | None = None) -> str:
     enabled, scope = effective_enabled(cfg, cid)
-    global_on = bool(cfg.get("enabled", True))
+    global_on = bool(cfg.get("enabled", False))
     pinned = effective_pinned_lenses(cfg, cid)
     lenses = discover_lenses(cwd)
     rev_names = [x["name"] for x in lenses["review"]]
@@ -465,14 +564,14 @@ def render_status_markdown(cfg: dict[str, Any], cid: str | None, cwd: str | None
     scope_note = (
         f"session override (global default: {'ON' if global_on else 'OFF'})"
         if scope == "session"
-        else "global default (auto-bypasses casual Q&A and trivial 1-file tweaks)"
+        else "global default (opt-in via `/poteto-mode` or `/pstack`)"
     )
 
     lines: list[str] = []
     if notice:
         lines.append(notice)
         lines.append("")
-    lines.append(f"**pstack passive mode:** {state_str} — {scope_note}")
+    lines.append(f"**poteto-mode / pstack:** {state_str} — {scope_note}")
     lines.append(
         f"- **Pinned lenses:** {', '.join(f'`{x}`' for x in pinned) if pinned else 'none (auto-attach by file/risk)'}"
     )
@@ -483,7 +582,7 @@ def render_status_markdown(cfg: dict[str, Any], cid: str | None, cwd: str | None
         f"- **Stack/domain lenses discovered ({len(dom_names)}):** {', '.join(f'`{x}`' for x in dom_names) if dom_names else 'none'}"
     )
     lines.append(
-        "- **Controls:** `/pstack [on|off|status]` · `/pstack session <on|off|clear>` · `/pstack lens [list|add <name>|remove <name>|clear]` · `/pstack <task>` (one-shot)"
+        "- **Controls:** `/poteto-mode [on|off|status|<task>]` · `/pstack [on|off|status|session|lens|<task>]`"
     )
     return "\n".join(lines)
 
@@ -494,106 +593,211 @@ def execute_control_action(
     cid: str | None,
     cwd: str | None,
 ) -> str:
-    cfg = load_config()
-    notice: str | None = None
-
-    if action == "on":
-        cfg["enabled"] = True
-        if cid and cid in cfg["sessions"]:
-            cfg["sessions"][cid].pop("enabled", None)
-        save_config(cfg)
-        notice = "Passive `pstack` mode enabled globally."
-    elif action == "off":
-        cfg["enabled"] = False
-        if cid and cid in cfg["sessions"]:
-            cfg["sessions"][cid].pop("enabled", None)
-        save_config(cfg)
-        notice = "Passive `pstack` mode disabled globally (use `/pstack <task>` for one-shot runs or `/pstack on` to re-enable)."
-    elif action == "session":
-        sub = args[0]
-        if not cid:
-            notice = "No active conversation ID supplied; use `/pstack on` or `/pstack off` for global state."
-        elif sub == "clear":
-            cfg["sessions"].pop(cid, None)
-            save_config(cfg)
-            notice = "Cleared session override; inheriting global `pstack` setting."
-        elif sub in ("on", "off"):
-            sess = dict(cfg["sessions"].get(cid) or {})
-            sess["enabled"] = sub == "on"
-            sess["updated_at"] = time.time()
-            cfg["sessions"][cid] = sess
-            save_config(cfg)
-            notice = f"Passive `pstack` mode set to **{sub.upper()}** for this session."
-    elif action == "lens_add":
-        target = args[0].strip()
-        if cid:
-            sess = dict(cfg["sessions"].get(cid) or {})
-            cur = [str(x) for x in (sess.get("lenses") or []) if str(x)]
-            if target not in cur:
-                cur.append(target)
-            sess["lenses"] = cur
-            sess["updated_at"] = time.time()
-            cfg["sessions"][cid] = sess
-            notice = f"Pinned lens `{target}` for this session."
-        else:
-            cur = [str(x) for x in (cfg.get("pinned_lenses") or []) if str(x)]
-            if target not in cur:
-                cur.append(target)
-            cfg["pinned_lenses"] = cur
-            notice = f"Pinned lens `{target}` globally."
-        save_config(cfg)
-    elif action == "lens_remove":
-        target = args[0].strip()
-        cfg["pinned_lenses"] = [x for x in (cfg.get("pinned_lenses") or []) if x != target]
-        if cid and cid in cfg["sessions"]:
-            sess = dict(cfg["sessions"][cid])
-            sess["lenses"] = [x for x in (sess.get("lenses") or []) if x != target]
-            sess["updated_at"] = time.time()
-            cfg["sessions"][cid] = sess
-        save_config(cfg)
-        notice = f"Unpinned lens `{target}`."
-    elif action == "lens_clear":
-        if cid and cid in cfg["sessions"]:
-            sess = dict(cfg["sessions"][cid])
-            sess.pop("lenses", None)
-            sess["updated_at"] = time.time()
-            cfg["sessions"][cid] = sess
-            notice = "Cleared session pinned lenses."
-        else:
-            cfg["pinned_lenses"] = []
-            notice = "Cleared globally pinned lenses."
-        save_config(cfg)
-    elif action == "help":
+    if action == "help":
         prefix = f"{args[0]}\n\n" if args else ""
         return (
-            f"{prefix}**pstack Mode & Router Commands (0 LLM tokens)**\n"
-            "- `/pstack` or `/pstack status` — show passive mode state and discovered aspect lenses\n"
-            "- `/pstack on` / `/pstack off` — toggle global passive `pstack` routing\n"
-            "- `/pstack session <on|off|clear>` — override passive `pstack` mode for the current chat\n"
+            f"{prefix}**poteto-mode / pstack Controls (0 LLM tokens)**\n"
+            "- `/poteto-mode` — toggle sticky session mode for this chat\n"
+            "- `/poteto-mode [on|off|clear|status]` — set or inspect session mode\n"
+            "- `/poteto-mode <task>` — run one-shot task (`Alt+Enter` in `agy-tui` locks for chat)\n"
+            "- `/pstack` or `/pstack status` — show mode state and discovered aspect lenses\n"
+            "- `/pstack on` / `/pstack off` — toggle global `pstack` routing\n"
+            "- `/pstack session <on|off|clear>` — override `pstack` mode for the current chat\n"
             "- `/pstack lens [list|add <name>|remove <name>|clear]` — manage pinned review/domain lenses\n"
-            "- `/pstack <task>` — run one-shot `pstack` playbook routing even when passive mode is off"
+            "- `/pstack <task>` — run one-shot `pstack` playbook routing even when global mode is off"
         )
+
+    if action == "status":
+        return render_status_markdown(load_config(), cid, cwd)
+
+    notice: str | None = None
+    try:
+        with _config_lock():
+            cfg = load_config_strict()
+            if action == "on":
+                cfg["enabled"] = True
+                if cid and cid in cfg["sessions"]:
+                    sess = dict(cfg["sessions"][cid])
+                    sess.pop("enabled", None)
+                    if sess.get("lenses"):
+                        cfg["sessions"][cid] = sess
+                    else:
+                        cfg["sessions"].pop(cid, None)
+                save_config(cfg)
+                notice = "`pstack` routing enabled globally."
+            elif action == "off":
+                cfg["enabled"] = False
+                if cid and cid in cfg["sessions"]:
+                    sess = dict(cfg["sessions"][cid])
+                    sess.pop("enabled", None)
+                    if sess.get("lenses"):
+                        cfg["sessions"][cid] = sess
+                    else:
+                        cfg["sessions"].pop(cid, None)
+                save_config(cfg)
+                notice = "`pstack` routing disabled globally (use `/poteto-mode <task>` or `/pstack <task>` for one-shot runs)."
+            elif action == "session":
+                sub = args[0]
+                if not cid:
+                    notice = "No active conversation ID supplied; use `/pstack on` or `/pstack off` for global state."
+                elif sub == "clear":
+                    if cid in cfg["sessions"]:
+                        sess = dict(cfg["sessions"][cid])
+                        sess.pop("enabled", None)
+                        if sess.get("lenses"):
+                            cfg["sessions"][cid] = sess
+                        else:
+                            cfg["sessions"].pop(cid, None)
+                    save_config(cfg)
+                    notice = "Cleared session override; inheriting global `pstack` setting."
+                elif sub in ("on", "off"):
+                    sess = dict(cfg["sessions"].get(cid) or {})
+                    sess["enabled"] = sub == "on"
+                    sess["updated_at"] = time.time()
+                    cfg["sessions"][cid] = sess
+                    save_config(cfg)
+                    notice = f"`poteto-mode` / `pstack` set to **{sub.upper()}** for this session."
+            elif action == "lens_add":
+                target = args[0].strip()
+                if cid:
+                    sess = dict(cfg["sessions"].get(cid) or {})
+                    cur = [str(x) for x in (sess.get("lenses") or []) if str(x)]
+                    if target not in cur:
+                        cur.append(target)
+                    sess["lenses"] = cur
+                    sess["updated_at"] = time.time()
+                    cfg["sessions"][cid] = sess
+                    notice = f"Pinned lens `{target}` for this session."
+                else:
+                    cur = [str(x) for x in (cfg.get("pinned_lenses") or []) if str(x)]
+                    if target not in cur:
+                        cur.append(target)
+                    cfg["pinned_lenses"] = cur
+                    notice = f"Pinned lens `{target}` globally."
+                save_config(cfg)
+            elif action == "lens_remove":
+                target = args[0].strip()
+                cfg["pinned_lenses"] = [x for x in (cfg.get("pinned_lenses") or []) if x != target]
+                if cid and cid in cfg["sessions"]:
+                    sess = dict(cfg["sessions"][cid])
+                    sess["lenses"] = [x for x in (sess.get("lenses") or []) if x != target]
+                    sess["updated_at"] = time.time()
+                    cfg["sessions"][cid] = sess
+                save_config(cfg)
+                notice = f"Unpinned lens `{target}`."
+            elif action == "lens_clear":
+                if cid and cid in cfg["sessions"]:
+                    sess = dict(cfg["sessions"][cid])
+                    sess.pop("lenses", None)
+                    sess["updated_at"] = time.time()
+                    cfg["sessions"][cid] = sess
+                    notice = "Cleared session pinned lenses."
+                else:
+                    cfg["pinned_lenses"] = []
+                    notice = "Cleared globally pinned lenses."
+                save_config(cfg)
+    except Exception as exc:
+        return f"Error updating `pstack` config (existing file left unchanged): {exc}"
 
     return render_status_markdown(cfg, cid, cwd, notice=notice)
 
 
-def _already_injected_this_turn(payload: dict[str, Any], user_txt: str) -> bool:
-    art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
-    cid = str(payload.get("conversationId") or "").strip()
-    if not art_dir or not cid:
-        return False
-    step_num = int(payload.get("initialNumSteps") or 0)
-    state_file = Path(art_dir) / "scratch" / ".pstack_hook_state.json"
-    digest = hashlib.sha1(user_txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    sig = f"{cid}:{step_num}:{digest}"
+def _hook_state_path(art_dir: str) -> Path:
+    return Path(art_dir) / "scratch" / ".pstack_hook_state.json"
+
+
+def _margin_pstack_path(art_dir: str) -> Path:
+    return Path(art_dir) / ".system_generated" / "margin" / "pstack.json"
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        finally:
+            if os.path.exists(tmp_name):
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+
+
+def _unlink_regular_file(root: Path, rel_parts: tuple[str, ...]) -> None:
+    cur = root
+    with contextlib.suppress(OSError):
+        for idx, part in enumerate(rel_parts):
+            cur = cur / part
+            if cur.is_symlink() or not cur.exists():
+                return
+            if idx + 1 < len(rel_parts):
+                if not cur.is_dir():
+                    return
+            elif cur.is_file():
+                cur.unlink()
+
+
+def _clear_pstack_disk_state(art_dir: str | None) -> None:
+    if not art_dir:
+        return
+    root = Path(art_dir)
+    _unlink_regular_file(root, (".system_generated", "margin", "pstack.json"))
+    _unlink_regular_file(root, ("pstack.json",))
+    _unlink_regular_file(root, ("scratch", ".pstack_hook_state.json"))
+
+
+def _read_hook_state(art_dir: str | None) -> dict[str, Any]:
+    if not art_dir:
+        return {}
+    sf = _hook_state_path(art_dir)
+    if not sf.is_file() or sf.is_symlink():
+        return {}
     with contextlib.suppress(Exception):
-        if state_file.is_file():
-            prev = json.loads(state_file.read_text(encoding="utf-8"))
-            if isinstance(prev, dict) and prev.get("last_sig") == sig:
-                return True
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps({"last_sig": sig}), encoding="utf-8")
-    return False
+        raw = json.loads(sf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    return {}
+
+
+def _save_hook_state(art_dir: str | None, sig: str, task_injected: bool, active_playbook: str) -> None:
+    if not art_dir:
+        return
+    _write_json_atomic(
+        _hook_state_path(art_dir),
+        {
+            "last_sig": sig,
+            "task_injected": task_injected,
+            "active_playbook": active_playbook,
+        },
+    )
+
+
+def _write_margin_pstack(art_dir: str | None, mode_label: str, pb_hint: str) -> None:
+    if not art_dir:
+        return
+    pb_summary = PLAYBOOK_SUMMARIES.get(pb_hint, PLAYBOOK_SUMMARIES["feature"])
+    _write_json_atomic(
+        _margin_pstack_path(art_dir),
+        {
+            "mode": mode_label,
+            "playbook": pb_hint,
+            "summary": pb_summary,
+            "updated_at_ms": int(time.time() * 1000),
+        },
+    )
+
+
+def _turn_sig(payload: dict[str, Any], user_txt: str) -> str:
+    cid = str(payload.get("conversationId") or "").strip()
+    step_num = int(payload.get("initialNumSteps") or 0)
+    digest = hashlib.sha1(user_txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return f"{cid}:{step_num}:{digest}"
 
 
 def build_routing_hint(
@@ -603,9 +807,19 @@ def build_routing_hint(
     cfg: dict[str, Any],
     cid: str | None,
     cwd: str | None,
+    pb_hint: str | None = None,
+    mode_label: str | None = None,
 ) -> str:
     is_new_task = user_txt.lower().lstrip().startswith("new task")
-    pb_hint = match_playbook_hint(user_txt)
+    resolved_pb = pb_hint or match_playbook_hint(user_txt)
+    pb_summary = PLAYBOOK_SUMMARIES.get(resolved_pb, PLAYBOOK_SUMMARIES["feature"])
+    if mode_label:
+        mode_str = mode_label
+    elif one_shot:
+        mode_str = "one-shot"
+    else:
+        _, scope = effective_enabled(cfg, cid)
+        mode_str = "session" if scope == "session" else "passive"
     pinned = effective_pinned_lenses(cfg, cid)
     lenses = discover_lenses(cwd)
     rev_lenses = [x["name"] for x in lenses["review"]]
@@ -613,12 +827,12 @@ def build_routing_hint(
 
     pstack_dir = resolve_pstack_skill_dir()
     pstack_skill_path = pstack_dir / "SKILL.md"
-    pb_path = pstack_dir / "playbooks" / f"{pb_hint}.md"
+    pb_path = pstack_dir / "playbooks" / f"{resolved_pb}.md"
 
     parts = [
-        f"<pstack-router mode=\"{'one-shot' if one_shot else 'passive'}\"{' reset=\"new-task\"' if is_new_task else ''}>",
-        f"- Route non-trivial work via `{pstack_skill_path}` (candidate playbook: `{pb_hint}` -> `{pb_path}`). Skip playbook ceremony if this turns out to be a trivial 1-file edit or quick factual answer.",
-        "- Populate `update_steps` from the matched playbook; prototype empirical forks instead of asking theoretical questions; pause only on real contract/cost forks or irreversible actions.",
+        f"<pstack-router mode=\"{mode_str}\"{' reset=\"new-task\"' if is_new_task else ''}>",
+        f"- Open line 1 with: `**Workflow: {resolved_pb}** — {pb_summary}` (skip if trivial 1-file tweak or quick Q&A).",
+        f"- Route via `{pstack_skill_path}` -> `{pb_path}`. Load steps into `update_steps`; prototype forks first.",
     ]
     if pinned:
         parts.append(f"- Pinned lenses (load `SKILL.md` now): {', '.join(f'`{x}`' for x in pinned)}.")
@@ -628,10 +842,8 @@ def build_routing_hint(
             avail.append(f"domain={','.join(dom_lenses)}")
         if rev_lenses:
             avail.append(f"review={','.join(rev_lenses)}")
-        parts.append(f"- Auto-attach matching lenses ({'; '.join(avail)}) when touched stack or review risk matches.")
-    parts.append(
-        "- Keep `GEMINI.md` `caveman lite` layout + collapsed `Tech proof` (`Measured`/`Observed`/`Inferred` tags, runnable pass/fail output, `Dropped: N` on reviews, and a 1-line `Playbook + Rulings:` receipt)."
-    )
+        parts.append(f"- Lenses ({'; '.join(avail)}): attach matching skills.")
+    parts.append("- End with `Tech proof` (tags, proof, `Dropped: N`, `Playbook + Rulings:`).")
     parts.append("</pstack-router>")
     return "\n".join(parts)
 
@@ -660,6 +872,7 @@ def run_pre_invocation_hook(raw_stdin: str) -> dict[str, Any]:
 
     cid = str(payload.get("conversationId") or "").strip() or None
     cwd = str(payload.get("cwd") or "").strip() or None
+    art_dir = str(payload.get("artifactDirectoryPath") or "").strip() or None
 
     m_pstack = PSTACK_SLASH_RE.match(user_txt)
     if m_pstack:
@@ -669,6 +882,8 @@ def run_pre_invocation_hook(raw_stdin: str) -> dict[str, Any]:
             ctrl = parse_pstack_control(arg_part)
             if ctrl is not None:
                 action, c_args = ctrl
+                if action in ("off", "on") or (action == "session" and c_args and c_args[0] in ("off", "clear", "on")):
+                    _clear_pstack_disk_state(art_dir)
                 md = execute_control_action(action, c_args, cid=cid, cwd=cwd)
                 return {
                     "injectSteps": [
@@ -683,11 +898,56 @@ def run_pre_invocation_hook(raw_stdin: str) -> dict[str, Any]:
                     ],
                     "terminationBehavior": "terminate",
                 }
+        elif cmd_used == "/poteto-mode":
+            pm_ctrl = parse_poteto_mode_control(arg_part)
+            if pm_ctrl is not None:
+                action, c_args = pm_ctrl
+                if action == "toggle":
+                    cur_on, _ = effective_enabled(load_config(), cid)
+                    target = "off" if cur_on else "on"
+                    if cid:
+                        action, c_args = ("session", [target])
+                    else:
+                        action, c_args = (target, [])
+                elif action in ("on", "off", "clear") and cid:
+                    action, c_args = ("session", [action])
+                if action in ("off", "on") or (action == "session" and c_args and c_args[0] in ("off", "clear", "on")):
+                    _clear_pstack_disk_state(art_dir)
+                md = execute_control_action(action, c_args, cid=cid, cwd=cwd)
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {
+                                    "user_markdown": md,
+                                },
+                            }
+                        }
+                    ],
+                    "terminationBehavior": "terminate",
+                }
+
         task_text = arg_part or user_txt
-        if _already_injected_this_turn(payload, user_txt):
+        sig = _turn_sig(payload, user_txt)
+        prev_state = _read_hook_state(art_dir)
+        if art_dir and cid and prev_state.get("last_sig") == sig:
             return {}
         cfg = load_config()
-        hint = build_routing_hint(task_text, one_shot=True, cfg=cfg, cid=cid, cwd=cwd)
+        en, scope = effective_enabled(cfg, cid)
+        mode_label = "session" if (en and scope == "session") else ("passive" if en else "one-shot")
+        pb_hint = match_playbook_hint(task_text)
+        _save_hook_state(art_dir, sig, mode_label == "session", pb_hint)
+        _write_margin_pstack(art_dir, mode_label, pb_hint)
+        hint = build_routing_hint(
+            task_text,
+            one_shot=(mode_label == "one-shot"),
+            cfg=cfg,
+            cid=cid,
+            cwd=cwd,
+            pb_hint=pb_hint,
+            mode_label=mode_label,
+        )
         return {
             "injectSteps": [
                 {
@@ -703,17 +963,39 @@ def run_pre_invocation_hook(raw_stdin: str) -> dict[str, Any]:
         return {}
 
     cfg = load_config()
-    enabled, _ = effective_enabled(cfg, cid)
+    enabled, scope = effective_enabled(cfg, cid)
     if not enabled:
         return {}
 
     if should_fast_path_bypass(user_txt):
         return {}
 
-    if _already_injected_this_turn(payload, user_txt):
+    is_new_task = user_txt.lower().lstrip().startswith("new task")
+    prev_state = _read_hook_state(art_dir)
+    if prev_state.get("task_injected") is True and not is_new_task:
         return {}
 
-    hint = build_routing_hint(user_txt, one_shot=False, cfg=cfg, cid=cid, cwd=cwd)
+    sig = _turn_sig(payload, user_txt)
+    if art_dir and cid and prev_state.get("last_sig") == sig:
+        return {}
+
+    explicit_pb = match_playbook_hint_optional(user_txt)
+    if explicit_pb is None and not is_new_task and not MUTATION_VERBS_RE.search(user_txt):
+        return {}
+
+    pb_hint = explicit_pb or "feature"
+    mode_label = "session" if scope == "session" else "passive"
+    _save_hook_state(art_dir, sig, True, pb_hint)
+    _write_margin_pstack(art_dir, mode_label, pb_hint)
+    hint = build_routing_hint(
+        user_txt,
+        one_shot=False,
+        cfg=cfg,
+        cid=cid,
+        cwd=cwd,
+        pb_hint=pb_hint,
+        mode_label=mode_label,
+    )
     return {
         "injectSteps": [
             {
@@ -771,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
             payload = {
                 "enabled": en,
                 "scope": scope,
-                "global_enabled": bool(cfg.get("enabled", True)),
+                "global_enabled": bool(cfg.get("enabled", False)),
                 "pinned_lenses": effective_pinned_lenses(cfg, cid),
                 "discovered_lenses": discover_lenses(cwd),
             }

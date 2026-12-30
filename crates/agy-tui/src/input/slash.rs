@@ -8,7 +8,7 @@ use crate::app::{App, HubCommand};
 use crate::commands::{
     AgyCmdAction, AttachCmd, AutoCompactCmdAction, ClipTarget, DetailsCmdAction,
     GeminiWebConfigAction, GwCmdAction, KeysCmdAction, MarginCmdAction, MemoryCmdAction,
-    ModeCmdAction, SlashCommand, command_drains_attachments, expand_orchestrator_prompt,
+    ModeCmdAction, PotetoModeCmdAction, SlashCommand, command_drains_attachments, expand_orchestrator_prompt,
 };
 use crate::state::modal::AppModal;
 use crate::state::view::{FocusPane, RightDockMode};
@@ -51,6 +51,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                         mode: Some(m),
                         locked: None,
                         force_interrupt_expected_seq: None,
+                        poteto_mode: None,
                     },
                 }]
             }
@@ -284,6 +285,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                     mode: None,
                     locked: None,
                     force_interrupt_expected_seq: None,
+                    poteto_mode: None,
                 },
             }]
         }
@@ -400,6 +402,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                                 mode: Some(mode),
                                 locked: None,
                                 force_interrupt_expected_seq: None,
+                                poteto_mode: None,
                             },
                         }]
                     })
@@ -723,6 +726,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::UndoTurn => crate::reduce::action::revert_active_turn(app),
         SlashCommand::RedoTurn => crate::reduce::action::redo_active_turn(app),
+        SlashCommand::PotetoMode(action) => dispatch_poteto_mode(app, action, now_ms),
         SlashCommand::DynamicAcp { raw } => {
             if app.view.is_draft() {
                 return crate::reduce::action::submit_draft_prompt(
@@ -753,6 +757,146 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         app.view.cancel_divider_drag();
     }
     cmds
+}
+
+fn set_active_poteto_mode(app: &mut App, next: bool, now_ms: u64) -> Vec<HubCommand> {
+    let banner = if next {
+        "Poteto mode: ON (locked for this chat)"
+    } else {
+        "Poteto mode: OFF"
+    };
+    if let Some(d) = app.view.draft_mut() {
+        d.poteto_mode = next;
+        app.view.set_status_banner(banner, now_ms);
+        return Vec::new();
+    }
+    let Some(active) = app.active_summary().cloned() else {
+        app.view.set_status_banner(
+            "Error: No active session. Press Alt+N or type /new.",
+            now_ms,
+        );
+        return Vec::new();
+    };
+    app.view.set_status_banner(banner, now_ms);
+    if let Some(s) = app.replica.sessions.get_mut(&active.id) {
+        s.poteto_mode = next;
+    }
+    if !next {
+        if let Some(det) = app
+            .replica
+            .active_detail
+            .as_mut()
+            .filter(|d| d.summary.id == active.id)
+        {
+            det.summary.poteto_mode = false;
+            det.full_margin.pstack_mode = None;
+            det.full_margin.pstack_playbook = None;
+        }
+        if let Some(cached) = app.replica.margin_cache.get_mut(&active.id) {
+            cached.1.pstack_mode = None;
+            cached.1.pstack_playbook = None;
+        }
+    }
+    vec![HubCommand::PatchModel {
+        session_id: active.id,
+        req: PatchSessionModelRequest {
+            expected_rev: None,
+            poteto_mode: Some(next),
+            ..Default::default()
+        },
+    }]
+}
+
+fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64) -> Vec<HubCommand> {
+    match action {
+        PotetoModeCmdAction::ToggleSession => {
+            let cur = app
+                .view
+                .draft()
+                .map(|d| d.poteto_mode)
+                .or_else(|| app.active_summary().map(|s| s.poteto_mode))
+                .unwrap_or(false);
+            set_active_poteto_mode(app, !cur, now_ms)
+        }
+        PotetoModeCmdAction::SetSession(next) => set_active_poteto_mode(app, next, now_ms),
+        PotetoModeCmdAction::Status => {
+            let on = app
+                .view
+                .draft()
+                .map(|d| d.poteto_mode)
+                .or_else(|| app.active_summary().map(|s| s.poteto_mode))
+                .unwrap_or(false);
+            let msg = if on {
+                "Poteto mode: ON (session)"
+            } else {
+                "Poteto mode: OFF (use /poteto-mode <task> or Alt+Enter to lock)"
+            };
+            app.view.set_status_banner(msg, now_ms);
+            Vec::new()
+        }
+        PotetoModeCmdAction::RunTask { task } => {
+            let text = format!("/poteto-mode {task}");
+            if app.view.is_draft() {
+                return crate::reduce::action::submit_draft_prompt(
+                    app,
+                    text,
+                    PromptDelivery::ImmediateOrQueue,
+                    Vec::new(),
+                    false,
+                    now_ms,
+                );
+            }
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
+                return Vec::new();
+            };
+            let client_msg_id = app.next_client_msg_id(now_ms);
+            vec![HubCommand::SendPrompt {
+                session_id: sid,
+                req: SendPromptRequest {
+                    client_msg_id,
+                    text,
+                    delivery: PromptDelivery::ImmediateOrQueue,
+                    attachments: Vec::new(),
+                },
+            }]
+        }
+        PotetoModeCmdAction::LockAndRunTask { task } => {
+            let text = format!("/poteto-mode {task}");
+            if app.view.is_draft() {
+                if app.view.draft().is_some_and(|d| d.is_submitting()) {
+                    app.view.set_status_banner("Starting chat...", now_ms);
+                    return Vec::new();
+                }
+                let attachments = std::mem::take(&mut app.view.queued_attachments);
+                let mut cmds = set_active_poteto_mode(app, true, now_ms);
+                cmds.extend(crate::reduce::action::submit_draft_prompt(
+                    app,
+                    text,
+                    PromptDelivery::ImmediateOrQueue,
+                    attachments,
+                    false,
+                    now_ms,
+                ));
+                return cmds;
+            }
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
+                return Vec::new();
+            };
+            let mut cmds = set_active_poteto_mode(app, true, now_ms);
+            let attachments = std::mem::take(&mut app.view.queued_attachments);
+            let client_msg_id = app.next_client_msg_id(now_ms);
+            cmds.push(HubCommand::SendPrompt {
+                session_id: sid,
+                req: SendPromptRequest {
+                    client_msg_id,
+                    text,
+                    delivery: PromptDelivery::ImmediateOrQueue,
+                    attachments,
+                },
+            });
+            cmds
+        }
+    }
 }
 
 fn active_non_home_cwd(app: &App) -> String {

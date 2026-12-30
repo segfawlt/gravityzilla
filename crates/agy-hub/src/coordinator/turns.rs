@@ -205,7 +205,7 @@ impl AppContext {
                 entry.reverted_turn_count = 0;
             }
 
-            let (is_gw, cwd, acp_sid, model_id, effort, mode, organizer_triage) = {
+            let (is_gw, cwd, acp_sid, model_id, effort, mode, organizer_triage, poteto_mode) = {
                 let entry = meta.sessions.get_mut(&session_id).unwrap();
                 entry.message_count = current_len + 2;
                 entry.phase = SessionPhase::Working;
@@ -226,6 +226,7 @@ impl AppContext {
                     entry.effective_effort,
                     entry.mode,
                     entry.organizer_triage,
+                    entry.poteto_mode,
                 )
             };
             TriageDag::on_turn_started(&mut meta, &session_id, now);
@@ -251,6 +252,7 @@ impl AppContext {
                 effort,
                 mode,
                 organizer_triage,
+                poteto_mode,
                 job,
                 user_msg,
                 asst_msg,
@@ -266,6 +268,7 @@ impl AppContext {
             effort,
             mode,
             organizer_triage,
+            poteto_mode,
             job,
             user_msg,
             asst_msg,
@@ -365,6 +368,7 @@ impl AppContext {
                 peers_sock_path,
                 peer_token,
                 peer_auth_tag,
+                poteto_mode,
             };
             self.spawn_acp_turn(init, job);
         }
@@ -784,6 +788,7 @@ impl AppContext {
             let turn_mode = entry.mode;
             let acp_sid = entry.acp_session_id.clone();
             let organizer_triage = entry.organizer_triage;
+            let poteto_mode = entry.poteto_mode;
             let provider_kind = entry.provider;
             let context_tokens = entry.context_tokens;
 
@@ -973,6 +978,7 @@ impl AppContext {
                     peers_sock_path,
                     peer_token,
                     peer_auth_tag,
+                    poteto_mode,
                 };
                 let checkpoint = (!intercepted && !manual_compact).then(|| TurnCheckpoint {
                     user_message_id: emitted_user_msg.id.clone(),
@@ -1954,9 +1960,13 @@ impl AppContext {
                 if let Some(mode) = req.mode {
                     entry.mode = mode;
                 }
+                if let Some(pm) = req.poteto_mode {
+                    entry.poteto_mode = pm;
+                }
                 entry.rev = entry.rev.saturating_add(1);
                 entry.updated_at_ms = now;
             }
+            let acp_cid_opt = meta.sessions[&sid].acp_session_id.clone();
 
             let summary = meta.sessions[&sid].to_summary_lite(&meta.toast_engine);
             let model_has_reasoning = !is_non_reasoning_orchestrator_id(&summary.model_id)
@@ -1981,6 +1991,7 @@ impl AppContext {
                 force_aborted,
                 child_pid_to_kill,
                 gw_tx_to_cancel,
+                acp_cid_opt,
                 persisted,
             )
         };
@@ -1992,6 +2003,7 @@ impl AppContext {
             force_aborted,
             child_pid,
             gw_cancel_tx,
+            acp_cid_opt,
             persisted,
         ) = result;
         if let Some(pid) = child_pid {
@@ -2008,6 +2020,45 @@ impl AppContext {
             });
         }
         self.persist_meta_snapshot(&persisted);
+
+        if let Some(pm) = req.poteto_mode
+            && let Some(ref cid) = acp_cid_opt
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        {
+            let pstack_dir = self.effective_pstack_home(&home);
+            let now_sec = (now as f64) / 1000.0;
+            if let Err(e) =
+                agy_core::pstack::set_session_poteto_mode_at(&home, &pstack_dir, cid, pm, now_sec)
+            {
+                eprintln!("agy-hub: failed to persist poteto_mode for {cid}: {e}");
+                let mut meta = self.meta_store.write();
+                let tid = meta.alloc_id("tst");
+                let ev = meta.toast_engine.upsert(ToastRecord {
+                    id: tid,
+                    dedupe_key: Some(format!("pstack-write-err:{id}")),
+                    session_id: Some(id.clone()),
+                    severity: ToastSeverity::Warning,
+                    title: "Poteto mode config write failed".into(),
+                    body: e,
+                    progress_pct: None,
+                    repeat_count: 1,
+                    actions: Vec::new(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    expires_at_ms: Some(now + 4_000),
+                    resolved: false,
+                });
+                let inbox = meta.toast_engine.inbox();
+                meta.emit(HubPayload::Toast { event: ev });
+                drop(meta);
+                self.persist_inbox_snapshot(&inbox);
+            } else {
+                if let Some(brain) = agy_core::margin::find_brain_dir(&home, cid) {
+                    agy_core::pstack::clear_brain_pstack_state(&brain);
+                }
+                let _ = self.sync_session_margin_from_disk(&sid, true);
+            }
+        }
 
         let mgr = self.acp_manager();
         if summary.provider == ProviderKind::AntigravityAcp && mgr.handle(&id).is_some() {
