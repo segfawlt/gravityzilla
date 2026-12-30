@@ -8596,15 +8596,24 @@ fn poteto_mode_slash_commands_and_alt_enter_lock_preserve_steer() {
             if req.text == "interrupt now" && req.delivery == PromptDelivery::SteerInterrupt
     ));
 
-    // Plain Enter on /poteto-mode <task> runs one-shot without locking poteto_mode.
+    // Plain Enter on /poteto-mode <task> runs one-shot without locking poteto_mode and forwards attachments.
+    app.view
+        .queued_attachments
+        .push(agy_protocol::session::AttachmentPayload {
+            filename: "ctx.txt".into(),
+            mime_type: "text/plain".into(),
+            base64_data: "aGk=".into(),
+        });
     app.view.composer_editor.set_text("/poteto-mode fix parser");
     let one = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
     assert!(!app.replica.sessions[&s1_id].poteto_mode);
+    assert!(app.view.queued_attachments.is_empty());
     assert!(matches!(
         one.as_slice(),
         [HubCommand::SendPrompt { req, .. }]
             if req.text == "/poteto-mode fix parser"
                 && req.delivery == PromptDelivery::ImmediateOrQueue
+                && req.attachments.len() == 1
     ));
 
     // Alt+Enter on /poteto-mode <task> locks poteto_mode ON and sends task.
@@ -8691,6 +8700,25 @@ fn poteto_mode_slash_commands_and_alt_enter_lock_preserve_steer() {
     assert!(blocked.is_empty());
     assert!(!app.view.draft().unwrap().poteto_mode);
     app.view.draft_mut().unwrap().submission_id = None;
+
+    app.view
+        .queued_attachments
+        .push(agy_protocol::session::AttachmentPayload {
+            filename: "draft-note.txt".into(),
+            mime_type: "text/plain".into(),
+            base64_data: "aGk=".into(),
+        });
+    app.view.composer_editor.set_text("/poteto-mode check draft");
+    let draft_one = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 66);
+    assert!(app.view.queued_attachments.is_empty());
+    assert!(!app.view.draft().unwrap().poteto_mode);
+    assert!(matches!(
+        draft_one.as_slice(),
+        [HubCommand::CreateSessionAndSend { req, .. }]
+            if !req.poteto_mode
+                && req.initial_prompt.as_ref().is_some_and(|p| p.attachments.len() == 1)
+    ));
+    let _ = crate::reduce::action::open_draft_session_in_cwd(&mut app, "/tmp/proj".into(), None, false);
 
     app.view.queued_attachments.push(agy_protocol::session::AttachmentPayload {
         filename: "note.txt".into(),

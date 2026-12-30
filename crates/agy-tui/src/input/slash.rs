@@ -829,11 +829,12 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
         PotetoModeCmdAction::RunTask { task } => {
             let text = format!("/poteto-mode {task}");
             if app.view.is_draft() {
+                let attachments = std::mem::take(&mut app.view.queued_attachments);
                 return crate::reduce::action::submit_draft_prompt(
                     app,
                     text,
                     PromptDelivery::ImmediateOrQueue,
-                    Vec::new(),
+                    attachments,
                     false,
                     now_ms,
                 );
@@ -841,6 +842,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
             let Some(sid) = app.view.viewed_session_id().cloned() else {
                 return Vec::new();
             };
+            let attachments = std::mem::take(&mut app.view.queued_attachments);
             let client_msg_id = app.next_client_msg_id(now_ms);
             vec![HubCommand::SendPrompt {
                 session_id: sid,
@@ -848,7 +850,7 @@ fn dispatch_poteto_mode(app: &mut App, action: PotetoModeCmdAction, now_ms: u64)
                     client_msg_id,
                     text,
                     delivery: PromptDelivery::ImmediateOrQueue,
-                    attachments: Vec::new(),
+                    attachments,
                 },
             }]
         }

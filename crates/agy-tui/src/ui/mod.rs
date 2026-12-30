@@ -1327,4 +1327,3 @@ fn render_copy_tooltip(
     frame.render_widget(Paragraph::new(lines).style(meta_style), rect);
     hit_map.toast_rects.push(rect);
 }
-
