@@ -2306,122 +2306,380 @@ pub fn validate_terminal_cwd(session_cwd: &Path, requested: Option<&str>) -> Res
     Ok(out)
 }
 
-pub fn classify_tool_call(id: &str, raw: &Value) -> (ToolCallView, Option<BgTaskInfo>) {
-    let k = raw
-        .get("kind")
-        .or_else(|| raw.get("title"))
+fn non_empty_ptr<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr)
         .and_then(Value::as_str)
-        .unwrap_or("run")
-        .to_ascii_lowercase();
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+}
+
+fn positive_u64_ptr(v: &Value, ptr: &str) -> Option<u64> {
+    v.pointer(ptr).and_then(Value::as_u64).filter(|&n| n > 0)
+}
+
+fn classify_kind_and_verbs(
+    kind_raw: &str,
+    title_raw: &str,
+    tool_name_raw: &str,
+    has_diff_content: bool,
+) -> (&'static str, &'static str, &'static str) {
+    let match_kw = |hay: &str| -> Option<(&'static str, &'static str, &'static str)> {
+        [
+            ("read", "read", "Read", "Reading"),
+            ("view", "read", "Read", "Reading"),
+            ("edit", "edit", "Edited", "Editing"),
+            ("write", "edit", "Edited", "Editing"),
+            ("patch", "edit", "Edited", "Editing"),
+            ("delete", "delete", "Deleted", "Deleting"),
+            ("remove", "delete", "Deleted", "Deleting"),
+            ("move", "move", "Moved", "Moving"),
+            ("rename", "move", "Moved", "Moving"),
+            ("search", "search", "Searched", "Searching"),
+            ("grep", "search", "Searched", "Searching"),
+            ("find", "search", "Searched", "Searching"),
+            ("glob", "search", "Searched", "Searching"),
+            ("fetch", "fetch", "Fetched", "Fetching"),
+            ("web", "fetch", "Fetched", "Fetching"),
+            ("browse", "fetch", "Fetched", "Fetching"),
+            ("invoke_subagent", "subagent", "Delegated", "Delegating"),
+            ("subagent", "subagent", "Delegated", "Delegating"),
+            ("think", "think", "Thought", "Thinking"),
+            ("switch", "switch", "Switched", "Switching"),
+            ("mode", "switch", "Switched", "Switching"),
+        ]
+        .into_iter()
+        .find(|(kw, _, _, _)| hay.contains(kw))
+        .map(|(_, k, done, active)| (k, done, active))
+    };
+
+    let kind_lc = kind_raw.trim().to_ascii_lowercase();
+    if !kind_lc.is_empty()
+        && kind_lc != "other"
+        && let Some(matched) = match_kw(&kind_lc)
+    {
+        return matched;
+    }
+    if has_diff_content {
+        return ("edit", "Edited", "Editing");
+    }
+    if title_raw.starts_with("MCP Tool ") || !tool_name_raw.is_empty() {
+        return ("mcp", "Used", "Using");
+    }
+    if (kind_lc.is_empty() || kind_lc == "other")
+        && let Some(matched) = match_kw(&title_raw.to_ascii_lowercase())
+    {
+        return matched;
+    }
+    ("execute", "Ran", "Running")
+}
+
+fn compute_text_diff_stats_and_preview(
+    old_text: &str,
+    new_text: &str,
+    max_preview_lines: usize,
+) -> (u32, u32, String) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return (0, 0, String::new());
+    }
+
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    let mut preview: Vec<String> = Vec::new();
+    let mut total_diff_lines = 0usize;
+
+    let mut push_diff = |sign: char, line: &str| {
+        total_diff_lines += 1;
+        if preview.len() < max_preview_lines {
+            preview.push(format!("{sign} {line}"));
+        }
+    };
+
+    if old_mid.len() + new_mid.len() <= 400 {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                removed += 1;
+                push_diff('-', old_mid[i]);
+                i += 1;
+            } else {
+                added += 1;
+                push_diff('+', new_mid[j]);
+                j += 1;
+            }
+        }
+        while i < m {
+            removed += 1;
+            push_diff('-', old_mid[i]);
+            i += 1;
+        }
+        while j < n {
+            added += 1;
+            push_diff('+', new_mid[j]);
+            j += 1;
+        }
+    } else {
+        removed = old_mid.len() as u32;
+        added = new_mid.len() as u32;
+        for line in old_mid {
+            push_diff('-', line);
+        }
+        for line in new_mid {
+            push_diff('+', line);
+        }
+    }
+
+    if total_diff_lines > max_preview_lines {
+        preview.push(format!(
+            "… (+{} more diff lines)",
+            total_diff_lines - max_preview_lines
+        ));
+    }
+    (added, removed, preview.join("\n"))
+}
+
+pub fn classify_tool_call(id: &str, raw: &Value) -> (ToolCallView, Option<BgTaskInfo>) {
     let status = raw
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("running")
         .to_ascii_lowercase();
-    let done = matches!(status.as_str(), "completed" | "failed");
-    let (verb_done, verb_active) = [
-        ("read", "Analyzed", "Analyzing"),
-        ("view", "Analyzed", "Analyzing"),
-        ("edit", "Edited", "Editing"),
-        ("write", "Edited", "Editing"),
-        ("patch", "Edited", "Editing"),
-        ("delete", "Deleted", "Deleting"),
-        ("remove", "Deleted", "Deleting"),
-        ("move", "Moved", "Moving"),
-        ("rename", "Moved", "Moving"),
-        ("search", "Searched", "Searching"),
-        ("grep", "Searched", "Searching"),
-        ("find", "Searched", "Searching"),
-        ("fetch", "Fetched", "Fetching"),
-        ("web", "Fetched", "Fetching"),
-        ("browse", "Fetched", "Fetching"),
-        ("think", "Thought", "Thinking"),
-        ("switch", "Switched", "Switching"),
-        ("mode", "Switched", "Switching"),
-    ]
-    .into_iter()
-    .find(|(p, _, _)| k.contains(p))
-    .map(|(_, a, b)| (a, b))
-    .unwrap_or(("Ran", "Running"));
+    let done = matches!(status.as_str(), "completed" | "failed" | "error");
 
-    let target = raw
-        .pointer("/locations/0/path")
-        .or_else(|| raw.get("title"))
-        .or_else(|| raw.pointer("/rawInput/command"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let kind_raw = raw.get("kind").and_then(Value::as_str).unwrap_or("");
+    let title_raw = raw.get("title").and_then(Value::as_str).unwrap_or("");
+    let tool_name_raw = non_empty_ptr(raw, "/rawInput/ToolName").unwrap_or("");
+    let content_arr = raw
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let diff_items: Vec<&Value> = content_arr
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        .collect();
+    let has_diff_content = !diff_items.is_empty();
+    let has_any_diff = has_diff_content
+        || raw.get("diff").is_some()
+        || raw.get("oldText").is_some()
+        || raw.get("newText").is_some();
+    let kind_is_specific =
+        !kind_raw.trim().is_empty() && !kind_raw.trim().eq_ignore_ascii_case("other");
+    let has_identity = kind_is_specific
+        || !title_raw.trim().is_empty()
+        || non_empty_ptr(raw, "/locations/0/path").is_some()
+        || raw.get("rawInput")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || has_any_diff;
 
-    let (badge_glyph, badge_role) = match Path::new(&target)
-        .extension()
-        .and_then(|x| x.to_str())
-        .unwrap_or("")
-    {
-        "rs" => ("RS", "rust"),
-        "ts" | "tsx" => ("TS", "ts"),
-        "js" | "mjs" => ("JS", "js"),
-        "py" => ("PY", "py"),
-        "md" => ("M↓", "md"),
-        "json" => ("{}", "json"),
-        "sh" => ("SH", "shell"),
-        "toml" | "yml" | "yaml" => ("CFG", "cfg"),
-        "html" => ("<>", "html"),
-        "css" => ("#", "css"),
-        _ => ("·", "cmd"),
+    let (kind, verb_done, verb_active) = if has_identity {
+        let (k, d, a) =
+            classify_kind_and_verbs(kind_raw, title_raw, tool_name_raw, has_any_diff);
+        (k.to_string(), d.to_string(), a.to_string())
+    } else {
+        (String::new(), String::new(), String::new())
     };
 
-    let line_range = raw
-        .pointer("/locations/0/line")
-        .or_else(|| raw.get("startLine"))
-        .or_else(|| raw.get("line"))
-        .and_then(Value::as_u64)
-        .map(|st| {
-            let e = raw.get("endLine").and_then(Value::as_u64).unwrap_or(st);
-            if e > st {
-                format!("#L{st}-{e}")
-            } else {
-                format!("#L{st}")
+    let target = if !has_identity {
+        String::new()
+    } else {
+        let first_diff_path = diff_items
+            .iter()
+            .find_map(|item| item.get("path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|x| !x.is_empty());
+        let picked = match kind.as_str() {
+            "read" | "edit" | "delete" | "move" => non_empty_ptr(raw, "/locations/0/path")
+                .or(first_diff_path)
+                .or_else(|| non_empty_ptr(raw, "/rawInput/Path"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/TargetFile"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/AbsolutePath"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/DirectoryPath"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/path"))
+                .or_else(|| {
+                    let t = title_raw.trim();
+                    let stripped = t.strip_prefix("File ").unwrap_or(t).trim();
+                    (!stripped.is_empty()).then_some(stripped)
+                }),
+            "search" => non_empty_ptr(raw, "/rawInput/Query")
+                .or_else(|| non_empty_ptr(raw, "/rawInput/query"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/Pattern"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/pattern"))
+                .or_else(|| non_empty_ptr(raw, "/locations/0/path"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/SearchPath"))
+                .or_else(|| {
+                    let t = title_raw.trim();
+                    (!t.is_empty()).then_some(t)
+                }),
+            "subagent" => non_empty_ptr(raw, "/rawInput/Role")
+                .or_else(|| non_empty_ptr(raw, "/rawInput/role"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/TypeName"))
+                .or_else(|| {
+                    let t = title_raw.trim();
+                    (!t.is_empty()).then_some(t)
+                }),
+            "mcp" => {
+                let from_title = title_raw.trim();
+                let stripped = from_title.strip_prefix("MCP Tool ").unwrap_or(from_title).trim();
+                (!tool_name_raw.is_empty())
+                    .then_some(tool_name_raw)
+                    .or((!stripped.is_empty()).then_some(stripped))
             }
+            _ => non_empty_ptr(raw, "/rawInput/toolSummary")
+                .or_else(|| non_empty_ptr(raw, "/rawInput/CommandLine"))
+                .or_else(|| non_empty_ptr(raw, "/rawInput/command"))
+                .or_else(|| {
+                    let t = title_raw.trim();
+                    (!t.is_empty()).then_some(t)
+                }),
+        };
+        picked.unwrap_or("").to_string()
+    };
+
+    let (badge_glyph, badge_role) = if !has_identity {
+        (String::new(), String::new())
+    } else {
+        let (g, r) = match Path::new(&target)
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+        {
+            "rs" => ("RS", "rust"),
+            "ts" | "tsx" => ("TS", "ts"),
+            "js" | "mjs" => ("JS", "js"),
+            "py" => ("PY", "py"),
+            "md" => ("M↓", "md"),
+            "json" => ("{}", "json"),
+            "sh" => ("SH", "shell"),
+            "toml" | "yml" | "yaml" => ("CFG", "cfg"),
+            "html" => ("<>", "html"),
+            "css" => ("#", "css"),
+            _ => ("·", "cmd"),
+        };
+        (g.to_string(), r.to_string())
+    };
+
+    let start_line = positive_u64_ptr(raw, "/locations/0/line")
+        .or_else(|| positive_u64_ptr(raw, "/rawInput/StartLine"))
+        .or_else(|| positive_u64_ptr(raw, "/rawInput/startLine"))
+        .or_else(|| positive_u64_ptr(raw, "/startLine"))
+        .or_else(|| positive_u64_ptr(raw, "/line"));
+    let end_line = positive_u64_ptr(raw, "/rawInput/EndLine")
+        .or_else(|| positive_u64_ptr(raw, "/rawInput/endLine"))
+        .or_else(|| positive_u64_ptr(raw, "/endLine"));
+    let line_range = start_line.map(|st| match end_line {
+        Some(e) if e > st => format!("L{st}-{e}"),
+        _ => format!("L{st}"),
+    });
+
+    const MAX_DIFF_PREVIEW_LINES: usize = 24;
+    let (added, removed, diff_preview) = if !diff_items.is_empty() {
+        let mut total_add = 0u32;
+        let mut total_rem = 0u32;
+        let mut previews = Vec::new();
+        for item in &diff_items {
+            let old_t = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new_t = item.get("newText").and_then(Value::as_str).unwrap_or("");
+            let (a, r, prev) =
+                compute_text_diff_stats_and_preview(old_t, new_t, MAX_DIFF_PREVIEW_LINES);
+            total_add = total_add.saturating_add(a);
+            total_rem = total_rem.saturating_add(r);
+            if !prev.is_empty() {
+                previews.push(prev);
+            }
+        }
+        (total_add, total_rem, previews.join("\n"))
+    } else if let Some(d) = raw.get("diff").and_then(Value::as_str) {
+        let a = d
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count() as u32;
+        let r = d
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count() as u32;
+        let prev_lines: Vec<&str> = d
+            .lines()
+            .filter(|l| {
+                (l.starts_with('+') && !l.starts_with("+++"))
+                    || (l.starts_with('-') && !l.starts_with("---"))
+            })
+            .take(MAX_DIFF_PREVIEW_LINES)
+            .collect();
+        (a, r, prev_lines.join("\n"))
+    } else if raw.get("oldText").is_some() || raw.get("newText").is_some() {
+        let old_t = raw.get("oldText").and_then(Value::as_str).unwrap_or("");
+        let new_t = raw.get("newText").and_then(Value::as_str).unwrap_or("");
+        compute_text_diff_stats_and_preview(old_t, new_t, MAX_DIFF_PREVIEW_LINES)
+    } else {
+        (0, 0, String::new())
+    };
+
+    let explicit_output = non_empty_ptr(raw, "/rawOutput/output")
+        .or_else(|| non_empty_ptr(raw, "/output"))
+        .or_else(|| {
+            content_arr
+                .iter()
+                .find_map(|item| non_empty_ptr(item, "/content/text"))
         });
 
-    let (added, removed) = raw.get("diff").and_then(Value::as_str).map_or_else(
-        || {
-            (
-                s(raw, "newText").lines().count() as u32,
-                s(raw, "oldText").lines().count() as u32,
-            )
-        },
-        |d| {
-            (
-                d.lines()
-                    .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                    .count() as u32,
-                d.lines()
-                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-                    .count() as u32,
-            )
-        },
-    );
+    let is_err = matches!(status.as_str(), "failed" | "error");
+    let raw_output = if kind == "read" && !is_err {
+        None
+    } else if kind == "edit" && !diff_preview.is_empty() && explicit_output.is_none() {
+        Some(diff_preview)
+    } else {
+        explicit_output.map(|x| x.chars().take(2048).collect::<String>())
+    };
 
-    let raw_output = raw
-        .pointer("/rawOutput/output")
-        .or_else(|| raw.get("output"))
-        .or_else(|| raw.pointer("/content/0/content/text"))
-        .and_then(Value::as_str)
-        .map(|x| x.chars().take(2048).collect::<String>());
-
-    let error_preview = if status == "failed" {
+    let error_preview = if is_err {
         raw.get("error")
             .and_then(Value::as_str)
             .map(|x| x.chars().take(200).collect())
-            .or_else(|| raw_output.as_ref().map(|x| x.chars().take(200).collect()))
+            .or_else(|| explicit_output.map(|x| x.chars().take(200).collect()))
     } else {
         None
     };
 
     let is_bg = raw.get("background").and_then(Value::as_bool).unwrap_or(false)
-        || raw_output
-            .as_deref()
+        || explicit_output
             .is_some_and(|x| x.contains("Tool is running as a background task"));
     let bg = (is_bg && !done).then(|| BgTaskInfo {
         id: id.into(),
@@ -2437,11 +2695,11 @@ pub fn classify_tool_call(id: &str, raw: &Value) -> (ToolCallView, Option<BgTask
     (
         ToolCallView {
             id: id.into(),
-            kind: k,
-            verb_done: verb_done.into(),
-            verb_active: verb_active.into(),
-            badge_glyph: badge_glyph.into(),
-            badge_role: badge_role.into(),
+            kind,
+            verb_done,
+            verb_active,
+            badge_glyph,
+            badge_role,
             target,
             line_range,
             added,

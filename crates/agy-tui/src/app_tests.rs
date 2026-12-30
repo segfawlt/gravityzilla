@@ -6923,7 +6923,7 @@ fn explore_group_dims_and_expands_without_dumping_raw_read_body() {
     let s1 = sample_session("s1", 1, "Explore tools");
     let mut app = App::new("/tmp/repo".into());
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
 
     let mut r1 = make_tool("r1", "read", "Analyzed", "Analyzing", "/tmp/repo/crates/a.rs", "completed");
     r1.line_range = Some("L1-40".into());
@@ -6951,6 +6951,8 @@ fn explore_group_dims_and_expands_without_dumping_raw_read_body() {
         full_margin: MarginSummary::default(),
         has_older: false,
         total_messages: 1,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
     });
 
     let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
@@ -7004,7 +7006,7 @@ fn edit_group_summarizes_counts_and_expands_compact_diff() {
     let s1 = sample_session("s1", 1, "Edit tools");
     let mut app = App::new("/tmp/repo".into());
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
 
     let mut e1 = make_tool("e1", "edit", "Edited", "Editing", "/tmp/repo/src/a.rs", "completed");
     e1.added = 3;
@@ -7033,6 +7035,8 @@ fn edit_group_summarizes_counts_and_expands_compact_diff() {
         full_margin: MarginSummary::default(),
         has_older: false,
         total_messages: 1,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
     });
 
     let (collapsed, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
@@ -7055,7 +7059,7 @@ fn failed_tool_splits_group_and_renders_expanded_in_red() {
     let s1 = sample_session("s1", 1, "Error hoist");
     let mut app = App::new("/tmp/repo".into());
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
 
     let r1 = make_tool("r1", "read", "Read", "Reading", "/tmp/repo/a.rs", "completed");
     let r2 = make_tool("r2", "read", "Read", "Reading", "/tmp/repo/b.rs", "completed");
@@ -7081,6 +7085,8 @@ fn failed_tool_splits_group_and_renders_expanded_in_red() {
         full_margin: MarginSummary::default(),
         has_older: false,
         total_messages: 1,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
     });
 
     let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
@@ -7105,7 +7111,7 @@ fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
     let s1 = sample_session("s1", 1, "Live stream");
     let mut app = App::new("/tmp/repo".into());
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.switch_session_draft(Some(&s1.id));
 
     let r1 = make_tool("r1", "read", "Read", "Reading", "/tmp/repo/a.rs", "completed");
     let r2 = make_tool("r2", "read", "Read", "Reading", "/tmp/repo/b.rs", "running");
@@ -7128,6 +7134,8 @@ fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
         full_margin: MarginSummary::default(),
         has_older: false,
         total_messages: 1,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
     });
 
     let now_ms = 1_000;
