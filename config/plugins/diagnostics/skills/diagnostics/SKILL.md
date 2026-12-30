@@ -19,7 +19,7 @@ Run `~/.local/bin/agy-diagnostics` via `run_command`:
 ~/.local/bin/agy-diagnostics on
 ~/.local/bin/agy-diagnostics off
 
-# Toggle an individual language checker (python, ts-js, json, jsonl, toml, yaml, shell, fish, go)
+# Toggle an individual language checker (python, ts-js, rust, qml, json, jsonl, toml, yaml, shell, fish, go)
 ~/.local/bin/agy-diagnostics checker ts-js on
 ~/.local/bin/agy-diagnostics checker yaml off
 

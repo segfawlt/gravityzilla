@@ -12,8 +12,10 @@ OMP-style immediate post-edit syntax & parse feedback for Antigravity (`agy`), b
 
 | Checker | Extensions / Shebangs | Engine |
 | :--- | :--- | :--- |
-| `python` | `.py`, `.pyi`, `#!...python` | Python `compile()` AST (`<1ms`) + optional `ruff` (`E9,F63,F7,F82`) |
-| `ts-js` | `.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`, `.js`, `.mjs`, `.cjs`, `#!...bun\|node` | `Bun.Transpiler` (`~12ms`) + optional repo-local `oxlint` correctness |
+| `python` | `.py`, `.pyi`, `#!...python` | Python `compile()` AST (`<1ms`, top-level `await` allowed in Antigravity workflows) + optional `ruff` (`E9,F63,F7,F82`) |
+| `ts-js` | `.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`, `.js`, `.mjs`, `.cjs`, `#!...bun\|node` | `Bun.Transpiler` (`~12ms`) + optional repo-local `oxlint` correctness (skips QML `.pragma`/`.import`/`qmldir` `.js`) |
+| `rust` | `.rs` | `rustfmt` syntax parse via stdin (`~13–26ms`, respects `Cargo.toml` edition) + merge-conflict guard |
+| `qml` | `.qml` | Qt6 `qmlformat` syntax parse (`~9–54ms`, stdout-only) + merge-conflict guard |
 | `json` | `.json`, `.jsonc`, `tsconfig*.json`, `.vscode/*.json` | Python `json.loads` (`<1ms`) + `Bun.JSONC.parse` for JSONC |
 | `jsonl` | `.jsonl`, `.ndjson` | Line-by-line `json.loads` (`<3ms`) |
 | `toml` | `.toml` | Python `tomllib.loads` (`<1ms`) |

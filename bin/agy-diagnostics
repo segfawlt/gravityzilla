@@ -22,6 +22,7 @@ Architecture (Antigravity Hook Contract):
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -91,6 +92,8 @@ TS_JS_LOADERS = {
 ALL_CHECKER_NAMES = (
     "python",
     "ts-js",
+    "rust",
+    "qml",
     "json",
     "jsonl",
     "toml",
@@ -99,6 +102,32 @@ ALL_CHECKER_NAMES = (
     "fish",
     "go",
 )
+
+WORKFLOW_BUILTINS = (
+    "agent",
+    "parallel",
+    "pipeline",
+    "phase",
+    "log",
+    "call_tool",
+    "tokens_used",
+    "with_budget",
+    "trajectory",
+    "BudgetExceeded",
+    "ToolError",
+    "args",
+    "CONVERSATION_ID",
+    "STEP_INDEX",
+    "WORKSPACES",
+)
+WORKFLOW_PRIMITIVE_RE = re.compile(
+    r"\b(?:agent|parallel|pipeline|phase|call_tool|with_budget|tokens_used|trajectory)\s*\("
+)
+TOP_LEVEL_AWAIT_RE = re.compile(r"(?m)^(?:await\b|(?:[A-Za-z_][\w\s,()\[\]]*=\s*)await\b)")
+RUST_EDITION_RE = re.compile(r'(?m)^\s*edition\s*=\s*"(2015|2018|2021|2024)"')
+RUST_ERROR_RE = re.compile(r"error(?:\[[^\]]+\])?:\s*(.+)")
+RUST_LOC_RE = re.compile(r"-->\s*[^:]+:(\d+):(\d+)")
+QML_ERR_RE = re.compile(r":(\d+):(\d+):\s*(?:\[[^\]]+\]\s*)*(?:Error:\s*)?(.+)")
 
 DEFAULT_STATE: dict[str, Any] = {
     "enabled": True,
@@ -306,9 +335,30 @@ def first_line_of(detail: str) -> str:
     return "syntax error"
 
 
-def check_python(path: Path, raw_bytes: bytes) -> dict[str, str] | None:
+def is_antigravity_workflow_py(path: Path, text: str) -> bool:
+    if (path.parent / "workflow.json").is_file():
+        return True
+    if "scratch" in path.parts and (
+        path.name == "workflow.py" or bool(WORKFLOW_PRIMITIVE_RE.search(text))
+    ):
+        return True
+    return (
+        path.name == "workflow.py"
+        and bool(WORKFLOW_PRIMITIVE_RE.search(text))
+        and bool(TOP_LEVEL_AWAIT_RE.search(text))
+    )
+
+
+def check_python(path: Path, raw_bytes: bytes, text: str | None = None) -> dict[str, str] | None:
+    src_text = text if text is not None else raw_bytes.decode("utf-8", errors="replace")
+    is_workflow = is_antigravity_workflow_py(path, src_text)
     try:
-        compile(raw_bytes, str(path), "exec")
+        compile(
+            raw_bytes,
+            str(path),
+            "exec",
+            flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT if is_workflow else 0,
+        )
     except SyntaxError as exc:
         lineno = exc.lineno or 1
         col = exc.offset or 1
@@ -326,9 +376,14 @@ def check_python(path: Path, raw_bytes: bytes) -> dict[str, str] | None:
     # Optional fast high-signal Ruff check (only syntax / undefined-name / broken return/yield errors)
     ruff_bin = find_repo_local_bin(path, "ruff", (".venv", "bin"))
     if ruff_bin:
+        ruff_cmd = [ruff_bin, "check", "--select=E9,F63,F7,F82"]
+        if is_workflow:
+            builtins_toml = "builtins = [" + ", ".join(f'"{b}"' for b in WORKFLOW_BUILTINS) + "]"
+            ruff_cmd.extend(["--ignore=F704", "--config", builtins_toml])
+        ruff_cmd.extend(["--output-format=concise", "--quiet", str(path)])
         try:
             proc = subprocess.run(
-                [ruff_bin, "check", "--select=E9,F63,F7,F82", "--output-format=concise", "--quiet", str(path)],
+                ruff_cmd,
                 capture_output=True,
                 text=True,
                 timeout=1.5,
@@ -370,6 +425,116 @@ def is_qml_like_file(path: Path, text: str) -> bool:
         if non_blank >= 15:
             break
     return False
+
+
+def find_rustfmt_bin() -> str | None:
+    found = shutil.which("rustfmt")
+    if found:
+        return found
+    cargo_bin = Path.home() / ".cargo" / "bin" / "rustfmt"
+    if cargo_bin.is_file() and os.access(cargo_bin, os.X_OK):
+        return str(cargo_bin)
+    return None
+
+
+def detect_rust_edition(start_file: Path) -> str:
+    cur = start_file.parent
+    for _ in range(8):
+        cargo_toml = cur / "Cargo.toml"
+        if cargo_toml.is_file():
+            try:
+                cargo_txt = cargo_toml.read_text(encoding="utf-8", errors="ignore")
+                match = RUST_EDITION_RE.search(cargo_txt)
+                if match:
+                    return match.group(1)
+            except OSError:
+                pass
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return "2024"
+
+
+def check_rust(path: Path, raw_bytes: bytes, text: str) -> tuple[bool, dict[str, str] | None]:
+    conflict = check_merge_conflict_markers(text)
+    if conflict:
+        return True, conflict
+    rustfmt_bin = find_rustfmt_bin()
+    if not rustfmt_bin:
+        return False, None
+    try:
+        proc = subprocess.run(
+            [rustfmt_bin, "--edition", detect_rust_edition(path)],
+            input=raw_bytes,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=1.8,
+        )
+    except Exception:
+        return False, None
+    if proc.returncode == 0:
+        return True, None
+    err = proc.stderr.decode("utf-8", errors="replace").strip()
+    cleaned = err.replace("<stdin>", path.name)
+    err_match = RUST_ERROR_RE.search(cleaned)
+    loc_match = RUST_LOC_RE.search(cleaned)
+    if err_match and loc_match:
+        lineno, col = loc_match.group(1), loc_match.group(2)
+        summary = f"line {lineno}, col {col}: {err_match.group(1).strip()}"
+    elif err_match:
+        summary = err_match.group(1).strip()[:220]
+    else:
+        summary = first_line_of(cleaned)
+    return True, {"checker": "rustfmt", "summary": summary, "detail": cleaned[:900]}
+
+
+def find_qmlformat_bin() -> str | None:
+    for name in ("qmlformat", "qmlformat-qt6"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in (
+        "/usr/lib/qt6/bin/qmlformat",
+        "/usr/lib64/qt6/bin/qmlformat",
+        "/usr/lib/qt6/libexec/qmlformat",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def check_qml(path: Path, text: str) -> tuple[bool, dict[str, str] | None]:
+    conflict = check_merge_conflict_markers(text)
+    if conflict:
+        return True, conflict
+    qmlfmt_bin = find_qmlformat_bin()
+    if not qmlfmt_bin:
+        return False, None
+    try:
+        proc = subprocess.run(
+            [qmlfmt_bin, str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=1.8,
+        )
+    except Exception:
+        return False, None
+    if proc.returncode == 0:
+        return True, None
+    err = proc.stderr.decode("utf-8", errors="replace").strip()
+    match = QML_ERR_RE.search(err)
+    if match:
+        lineno = int(match.group(1))
+        col = match.group(2)
+        msg = match.group(3).strip()
+        summary = f"line {lineno}, col {col}: {msg}"
+        lines = text.splitlines()
+        src_line = lines[lineno - 1].rstrip()[:200] if 1 <= lineno <= len(lines) else ""
+        detail = summary + (f"\n  {lineno} | {src_line}" if src_line else "")
+    else:
+        summary = first_line_of(err)
+        detail = err[:700]
+    return True, {"checker": "qmlformat", "summary": summary, "detail": detail}
 
 
 def check_ts_js(path: Path, loader: str) -> dict[str, str] | None:
@@ -634,7 +799,7 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
     ):
         kind = detect_shebang_kind(first_line)
         if kind == "python" and "python" not in disabled:
-            return True, check_python(path, raw_bytes)
+            return True, check_python(path, raw_bytes, text)
         if kind in ("bash", "sh", "zsh") and "shell" not in disabled:
             return True, check_shell(path, kind)
         if kind == "fish" and "fish" not in disabled:
@@ -648,13 +813,17 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
     if suffix in (".py", ".pyi"):
         if "python" in disabled:
             return False, None
-        return True, check_python(path, raw_bytes)
+        return True, check_python(path, raw_bytes, text)
+
+    if suffix == ".rs":
+        if "rust" in disabled:
+            return False, None
+        return check_rust(path, raw_bytes, text)
 
     if suffix == ".qml":
-        if "ts-js" in disabled:
+        if "qml" in disabled:
             return False, None
-        conflict = check_merge_conflict_markers(text)
-        return (True, conflict) if conflict else (False, None)
+        return check_qml(path, text)
 
     if suffix in TS_JS_LOADERS:
         if "ts-js" in disabled:
@@ -704,7 +873,7 @@ def check_file(path: Path, disabled_checkers: set[str] | None = None) -> tuple[b
     if not suffix and first_line.startswith("#!"):
         kind = detect_shebang_kind(first_line)
         if kind == "python" and "python" not in disabled:
-            return True, check_python(path, raw_bytes)
+            return True, check_python(path, raw_bytes, text)
         if kind in ("bash", "sh", "zsh") and "shell" not in disabled:
             return True, check_shell(path, kind)
         if kind == "fish" and "fish" not in disabled:
@@ -981,6 +1150,8 @@ def detect_host_engines() -> dict[str, str]:
             if shutil.which("bun")
             else (f"node --check ({shutil.which('node')})" if shutil.which("node") else "unavailable")
         ),
+        "rust": find_rustfmt_bin() or "unavailable (optional)",
+        "qml": find_qmlformat_bin() or "merge-conflicts only (qmlformat unavailable)",
         "json": "python-json + " + ("bun-jsonc" if shutil.which("bun") else "strict-json"),
         "jsonl": "python-jsonl",
         "toml": "python-tomllib" if tomllib is not None else "unavailable (requires Python >= 3.11)",

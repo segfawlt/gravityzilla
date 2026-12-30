@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -62,15 +63,25 @@ class DiagnosticsTests(unittest.TestCase):
         sibling_js.write_text("function x() { return 42; }\n", encoding="utf-8")
 
         with mock.patch.object(diag, "check_ts_js", side_effect=AssertionError("bun-js must not run on QML")) as _:
-            for p in (qml_file, pragma_js, sibling_js):
+            for p in (pragma_js, sibling_js):
                 checked, issue = diag.check_file(p)
                 self.assertFalse(checked)
                 self.assertIsNone(issue)
 
+            checked_qml, issue_qml = diag.check_file(qml_file)
+            self.assertEqual(checked_qml, bool(diag.find_qmlformat_bin()))
+            self.assertIsNone(issue_qml)
+
+            with mock.patch.object(diag, "find_qmlformat_bin", return_value=None):
+                checked_no_bin, issue_no_bin = diag.check_file(qml_file)
+                self.assertFalse(checked_no_bin)
+                self.assertIsNone(issue_no_bin)
+
             # Merge conflict markers must still be caught on QML and QML-JS
             qml_conflict = self.tmp / "Broken.qml"
             qml_conflict.write_text("import QtQuick\n<<<<<<< HEAD\nItem {}\n=======\nRectangle {}\n>>>>>>> feat\n", encoding="utf-8")
-            checked, issue = diag.check_file(qml_conflict)
+            with mock.patch.object(diag, "find_qmlformat_bin", return_value=None):
+                checked, issue = diag.check_file(qml_conflict)
             self.assertTrue(checked)
             self.assertIsNotNone(issue)
             assert issue is not None
@@ -89,8 +100,101 @@ class DiagnosticsTests(unittest.TestCase):
         qml_ok.write_text("// ======= section =======\nimport QtQuick\nItem {}\n", encoding="utf-8")
         with mock.patch.object(diag, "check_ts_js", side_effect=AssertionError("bun-js must not run on QML")):
             checked, issue = diag.check_file(qml_ok)
-            self.assertFalse(checked)
+            self.assertEqual(checked, bool(diag.find_qmlformat_bin()))
             self.assertIsNone(issue)
+
+    def test_qml_syntax_error_and_checker_disable(self) -> None:
+        broken_qml = self.tmp / "Bad.qml"
+        orig = "import QtQuick\nItem { width: }\n"
+        broken_qml.write_text(orig, encoding="utf-8")
+
+        checked_off, issue_off = diag.check_file(broken_qml, {"qml"})
+        self.assertFalse(checked_off)
+        self.assertIsNone(issue_off)
+
+        if diag.find_qmlformat_bin() is None:
+            return
+        checked, issue = diag.check_file(broken_qml)
+        self.assertTrue(checked)
+        self.assertIsNotNone(issue)
+        assert issue is not None
+        self.assertEqual(issue["checker"], "qmlformat")
+        self.assertIn("line 2", issue["summary"])
+        self.assertEqual(broken_qml.read_text(encoding="utf-8"), orig)
+
+    def test_rust_syntax_valid_unformatted_and_workspace_edition(self) -> None:
+        if diag.find_rustfmt_bin() is None:
+            self.skipTest("rustfmt unavailable")
+
+        unfmt = self.tmp / "unfmt.rs"
+        unfmt_src = "fn   main( ){let   x=1+2;let _=x;}\n"
+        unfmt.write_text(unfmt_src, encoding="utf-8")
+        checked_ok, issue_ok = diag.check_file(unfmt)
+        self.assertTrue(checked_ok)
+        self.assertIsNone(issue_ok)
+        self.assertEqual(unfmt.read_text(encoding="utf-8"), unfmt_src)
+
+        broken_rs = self.tmp / "bad.rs"
+        broken_rs.write_text("fn main() { let x = ; }\n", encoding="utf-8")
+        checked_off, issue_off = diag.check_file(broken_rs, {"rust"})
+        self.assertFalse(checked_off)
+        self.assertIsNone(issue_off)
+
+        checked_bad, issue_bad = diag.check_file(broken_rs)
+        self.assertTrue(checked_bad)
+        self.assertIsNotNone(issue_bad)
+        assert issue_bad is not None
+        self.assertEqual(issue_bad["checker"], "rustfmt")
+        self.assertIn("line 1", issue_bad["summary"])
+
+        ws_root = self.tmp / "ws2021"
+        sub_src = ws_root / "crates" / "sub" / "src"
+        sub_src.mkdir(parents=True)
+        (ws_root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/sub"]\n\n[workspace.package]\nedition = "2021"\n', encoding="utf-8")
+        (ws_root / "crates" / "sub" / "Cargo.toml").write_text('[package]\nname = "sub"\nedition.workspace = true\n', encoding="utf-8")
+        gen_rs = sub_src / "lib.rs"
+        gen_rs.write_text("pub fn f() -> i32 { let gen = 7; gen }\n", encoding="utf-8")
+        checked_ed, issue_ed = diag.check_file(gen_rs)
+        self.assertTrue(checked_ed)
+        self.assertIsNone(issue_ed)
+
+    def test_workflow_python_top_level_await_and_real_bugs(self) -> None:
+        wf_dir = self.tmp / "scratch" / "arena"
+        wf_dir.mkdir(parents=True)
+        wf_py = wf_dir / "workflow.py"
+        wf_src = 'phase("x")\nres = await parallel(["a"], lambda x: agent(x, schema={"type": "string"}))\n'
+        wf_py.write_text(wf_src, encoding="utf-8")
+
+        checked, issue = diag.check_file(wf_py)
+        self.assertTrue(checked)
+        self.assertIsNone(issue)
+
+        if shutil.which("ruff"):
+            wf_py.write_text(wf_src + "print(totally_undefined_var)\n", encoding="utf-8")
+            checked_u, issue_u = diag.check_file(wf_py)
+            self.assertTrue(checked_u)
+            self.assertIsNotNone(issue_u)
+            assert issue_u is not None
+            self.assertEqual(issue_u["checker"], "ruff")
+            self.assertIn("F821", issue_u["summary"])
+
+        wf_py.write_text("def bad(:\n    pass\n", encoding="utf-8")
+        checked_syn, issue_syn = diag.check_file(wf_py)
+        self.assertTrue(checked_syn)
+        self.assertIsNotNone(issue_syn)
+        assert issue_syn is not None
+        self.assertEqual(issue_syn["checker"], "python-ast")
+
+        app_dir = self.tmp / "app"
+        app_dir.mkdir(parents=True)
+        svc_py = app_dir / "service.py"
+        svc_py.write_text("x = await foo()\n", encoding="utf-8")
+        checked_app, issue_app = diag.check_file(svc_py)
+        self.assertTrue(checked_app)
+        self.assertIsNotNone(issue_app)
+        assert issue_app is not None
+        self.assertEqual(issue_app["checker"], "python-ast")
+        self.assertIn("'await' outside function", issue_app["summary"])
 
     def test_cross_turn_unedited_stop_block_suppression(self) -> None:
         cid = "diag-cid-cross-turn-1"
