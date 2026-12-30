@@ -479,6 +479,43 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         err_toast_text = Some(err_text);
                     }
 
+                    let turn_ok = phase == SessionPhase::Idle && error.is_none();
+                    let compact_ok = is_compact && turn_ok;
+                    if is_compact && !turn_ok && error.is_none() {
+                        let cancel_mark = "[compact cancelled]";
+                        if let Some(existing) = t_guard.find_message(&message_id).cloned() {
+                            if !existing.text.contains(cancel_mark) {
+                                let delta = if existing.text.is_empty() {
+                                    cancel_mark.to_string()
+                                } else {
+                                    format!("\n{cancel_mark}")
+                                };
+                                t_guard.apply_delta(&message_id, &delta, None);
+                                err_delta_ev = Some(HubPayload::TurnDelta {
+                                    session_id: session_id.clone(),
+                                    message_id: message_id.clone(),
+                                    text_delta: delta,
+                                    thought_delta: None,
+                                });
+                            }
+                        } else {
+                            let msg = ChatMessage {
+                                id: message_id.clone(),
+                                role: MessageRole::Assistant,
+                                text: cancel_mark.to_string(),
+                                thought: None,
+                                created_at_ms: now,
+                                tool_calls: Vec::new(),
+                                is_recovered: false,
+                            };
+                            t_guard.fold_message(msg.clone());
+                            err_appended_ev = Some(HubPayload::MessageAppended {
+                                session_id: session_id.clone(),
+                                message: msg,
+                            });
+                        }
+                    }
+
                     let final_msg = t_guard.find_message(&message_id).cloned();
                     let msg_count = t_guard.messages.len();
                     let last_preview = t_guard
@@ -488,13 +525,26 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         .find(|m| !m.text.is_empty())
                         .map(|m| m.text.clone());
 
+                    if compact_ok {
+                        let asst_pos = t_guard
+                            .messages
+                            .iter()
+                            .position(|m| m.id == message_id)
+                            .unwrap_or(t_guard.messages.len());
+                        let floor_uid = t_guard.messages[..asst_pos]
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == MessageRole::User)
+                            .map(|m| m.id.clone())
+                            .unwrap_or_else(|| message_id.clone());
+                        t_guard.seal_compaction_floor(floor_uid);
+                    }
+
                     let outcome_opt = {
                         let mut meta = ctx.meta_store.write();
                         if !meta.sessions.contains_key(&sid) {
                             None
                         } else {
-                            let turn_ok = phase == SessionPhase::Idle && error.is_none();
-                            let compact_ok = is_compact && turn_ok;
                             let (post_stale, queued_list) =
                                 ctx.coordinator.with_runtime_mut(|rt_map| {
                                     let rt = rt_map.entry(sid.clone()).or_default();
@@ -531,6 +581,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                     }
                                     if compact_ok {
                                         entry.context_tokens = 0;
+                                        entry.compacted_through_msg_id =
+                                            t_guard.compacted_through_msg_id.clone();
+                                        entry.reverted_turn_count = 0;
                                     }
                                     entry.post_compact_stale = post_stale;
                                     entry.queued_prompts = queued_list;
@@ -601,6 +654,12 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         let _ = ctx
                             .transcript_store
                             .append_messages_locked(&sid, &mut t_guard, &[msg]);
+                    }
+                    if compact_ok && outcome_opt.is_some() {
+                        let _ = ctx
+                            .transcript_store
+                            .save_turn_state_async(&sid, t_guard.to_persisted_turn_state())
+                            .await;
                     }
                     drop(t_guard);
                     let Some((acp_cid, persisted, inbox)) = outcome_opt else {

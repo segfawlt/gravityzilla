@@ -215,6 +215,7 @@ pub struct SessionMetaEntry {
     pub gw_status: Option<GeminiWebStatus>,
     pub busy_step: Option<String>,
     pub reverted_turn_count: usize,
+    pub compacted_through_msg_id: Option<String>,
     pub btw_tabs: Vec<BtwTab>,
     pub active_btw_tab: Option<String>,
     pub external_run_anchor: Option<ExternalRunAnchor>,
@@ -261,6 +262,7 @@ impl Default for SessionMetaEntry {
             gw_status: None,
             busy_step: None,
             reverted_turn_count: 0,
+            compacted_through_msg_id: None,
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             external_run_anchor: None,
@@ -323,6 +325,7 @@ impl SessionMetaEntry {
             gw_status: self.gw_status.clone(),
             busy_step: self.busy_step.clone(),
             reverted_turn_count: self.reverted_turn_count,
+            compacted_through_msg_id: self.compacted_through_msg_id.clone(),
         }
     }
 
@@ -385,6 +388,7 @@ impl SessionMetaEntry {
             gw_status: s.gw_status,
             busy_step: None,
             reverted_turn_count: s.reverted_turn_count,
+            compacted_through_msg_id: s.compacted_through_msg_id,
             btw_tabs: p.btw_tabs,
             active_btw_tab: p.active_btw_tab,
             external_run_anchor: p.external_run_anchor,

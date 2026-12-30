@@ -386,6 +386,7 @@ impl AppContext {
                     queued_switch: None,
                     context_tokens: 0,
                     max_context_tokens: 350_000,
+                    compacted_through_msg_id: None,
                     git: GitSummary {
                         branch: req.auto_worktree_slug.clone(),
                         is_auto_worktree: req.auto_worktree_slug.is_some(),
@@ -564,6 +565,7 @@ impl AppContext {
                 gw_status: None,
                 busy_step: None,
                 reverted_turn_count: 0,
+                compacted_through_msg_id: None,
                 btw_tabs: vec![BtwTab {
                     id: "btw-1".into(),
                     index: 1,
@@ -637,6 +639,7 @@ impl AppContext {
         if !self.meta_store.read().sessions.contains_key(&sid) {
             return Err(CoordinatorErr::not_found());
         }
+        let synced_margin = self.sync_session_margin_from_disk(&sid, false);
         let t_arc = match self.transcript_store.get_or_load(&sid).await {
             Ok(a) => a,
             Err(e) => {
@@ -651,6 +654,8 @@ impl AppContext {
             let meta = self.meta_store.read();
             meta.sessions.get(&sid).map(|entry| {
                 (
+                    meta.hub_epoch,
+                    meta.seq,
                     entry.to_summary_lite(&meta.toast_engine),
                     entry.btw_tabs.clone(),
                     entry.active_btw_tab.clone(),
@@ -658,7 +663,8 @@ impl AppContext {
                 )
             })
         };
-        let Some((summary, btw_tabs, active_btw_tab, acp_sid)) = meta_cut
+        let Some((hub_epoch, snapshot_seq, mut summary, btw_tabs, active_btw_tab, acp_sid)) =
+            meta_cut
         else {
             drop(t_guard);
             let _ = self.transcript_store.remove_session_transcript(&sid).await;
@@ -673,20 +679,15 @@ impl AppContext {
                 ));
             }
         };
+        let reverted_prompts = t_guard.reverted_prompt_summaries();
+        let compacted_through_msg_id = t_guard.effective_compacted_through_msg_id();
         drop(t_guard);
 
-        let full_margin = self
-            .sync_session_margin_from_disk(&sid, false)
-            .unwrap_or_else(|| self.load_margin_for_session(acp_sid.as_deref()));
-        let (hub_epoch, snapshot_seq, summary) = {
-            let meta = self.meta_store.read();
-            let fresh_summary = meta
-                .sessions
-                .get(&sid)
-                .map(|entry| entry.to_summary_lite(&meta.toast_engine))
-                .unwrap_or(summary);
-            (meta.hub_epoch, meta.seq, fresh_summary)
-        };
+        let full_margin =
+            synced_margin.unwrap_or_else(|| self.load_margin_for_session(acp_sid.as_deref()));
+        if summary.compacted_through_msg_id.is_none() {
+            summary.compacted_through_msg_id = compacted_through_msg_id.clone();
+        }
         let cursor = format!("{hub_epoch}:{snapshot_seq}");
         let envelope = SessionDetailEnvelope {
             hub_epoch,
@@ -698,6 +699,8 @@ impl AppContext {
             full_margin,
             has_older: page.has_older,
             total_messages: page.total_messages,
+            reverted_prompts,
+            compacted_through_msg_id,
         };
         Ok((envelope, cursor))
     }
@@ -1261,6 +1264,7 @@ impl AppContext {
         t_guard.reverted_turns.clear();
         t_guard.needs_backend_branch = false;
         t_guard.acp_expected_user_turns = None;
+        t_guard.compacted_through_msg_id = None;
         if let Err(e) = self
             .transcript_store
             .rewrite_transcript_locked(&target_sid, &mut t_guard)
@@ -1330,6 +1334,7 @@ impl AppContext {
                     }
                     entry.message_count = imported_len;
                     entry.reverted_turn_count = 0;
+                    entry.compacted_through_msg_id = None;
                     entry.touched = true;
                     entry.updated_at_ms = now;
                     entry.rev = entry.rev.saturating_add(1);
@@ -1351,6 +1356,8 @@ impl AppContext {
                     meta.emit(HubPayload::TranscriptReplaced {
                         session_id: target_sid.0.clone(),
                         messages: imported_msgs,
+                        reverted_prompts: Vec::new(),
+                        compacted_through_msg_id: None,
                     });
                     meta.emit(HubPayload::SessionUpsert { session: s.clone() });
                     s

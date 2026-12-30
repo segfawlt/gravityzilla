@@ -468,7 +468,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     if key_matches(&key, &km.toggle_btw) {
         app.view.show_right_dock = true;
         app.view.right_dock_mode = match app.view.right_dock_mode {
-            RightDockMode::Margin => RightDockMode::Btw,
+            RightDockMode::Margin | RightDockMode::History => RightDockMode::Btw,
             RightDockMode::Btw => RightDockMode::Margin,
         };
         return Vec::new();

@@ -1,4 +1,5 @@
 pub mod chat_pane;
+pub mod history_dock;
 pub mod margin_dock;
 pub mod modals;
 pub mod session_board;
@@ -267,6 +268,8 @@ pub fn render(
 ) -> FrameOutput {
     let mut hit_map = UiHitMap::default();
     let mut margin_max_scroll = None;
+    let mut history_max_scroll = None;
+    let mut history_prompt_count = None;
     let mut btw_max_scroll = None;
     let mut left_max_scroll = None;
     let mut left_row_count = None;
@@ -275,6 +278,8 @@ pub fn render(
         return FrameOutput {
             hit_map,
             margin_max_scroll,
+            history_max_scroll,
+            history_prompt_count,
             btw_max_scroll,
             left_max_scroll,
             left_row_count,
@@ -352,18 +357,7 @@ pub fn render(
             render_vertical_rule(frame, rr, theme.rule_style(active));
         }
         if let Some(right) = slots.right {
-            let (mm, bm) = margin_dock::render_right_dock(
-                frame,
-                right,
-                replica,
-                view,
-                modal,
-                theme,
-                now_ms,
-                &mut hit_map,
-            );
-            margin_max_scroll = mm;
-            btw_max_scroll = bm;
+            // Render center chat before right dock so History reads same-frame turn spans.
             chat_pane::render_center_chat(
                 frame,
                 slots.center,
@@ -375,6 +369,20 @@ pub fn render(
                 false,
                 &mut hit_map,
             );
+            let metrics = margin_dock::render_right_dock(
+                frame,
+                right,
+                replica,
+                view,
+                modal,
+                theme,
+                now_ms,
+                &mut hit_map,
+            );
+            margin_max_scroll = metrics.margin_max_scroll;
+            history_max_scroll = metrics.history_max_scroll;
+            history_prompt_count = metrics.history_prompt_count;
+            btw_max_scroll = metrics.btw_max_scroll;
         } else {
             let inline_quota = view.show_right_dock && area.height >= 16;
             chat_pane::render_center_chat(
@@ -424,6 +432,8 @@ pub fn render(
     FrameOutput {
         hit_map,
         margin_max_scroll,
+        history_max_scroll,
+        history_prompt_count,
         btw_max_scroll,
         left_max_scroll,
         left_row_count,

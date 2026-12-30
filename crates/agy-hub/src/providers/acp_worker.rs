@@ -284,7 +284,7 @@ impl AutoCompactGate {
             && prov == ProviderKind::AntigravityAcp
             && tok >= cfg.threshold_tokens
             && !self.post_compact_stale
-            && job.text.trim() != "/compact"
+            && !agy_protocol::session::is_compact_prompt_text(&job.text)
             && !job.is_compact
         {
             self.deferred_post_compact = Some(job);

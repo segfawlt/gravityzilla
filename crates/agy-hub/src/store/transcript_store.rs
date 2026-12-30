@@ -8,7 +8,8 @@ use std::sync::{Arc, RwLock};
 use agy_protocol::session::{
     AttachmentPayload, BgTaskInfo, BtwTab, ChatMessage, EffortLevel, GeminiWebStatus, GitSummary,
     LifecycleState, MarginSummary, MessageRole, PermissionMode, ProviderKind, QueuedModelSwitch,
-    SessionId, SessionPhase, SessionSummaryLite, ToolCallView,
+    RevertedPromptSummary, SessionId, SessionPhase, SessionSummaryLite, ToolCallView,
+    is_compact_prompt_text,
 };
 use agy_protocol::triage::TriageMeta;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,18 @@ pub struct PersistedTurnState {
     pub needs_backend_branch: bool,
     #[serde(default)]
     pub acp_expected_user_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through_msg_id: Option<String>,
+}
+
+impl PersistedTurnState {
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints.is_empty()
+            && self.reverted_turns.is_empty()
+            && !self.needs_backend_branch
+            && self.acp_expected_user_turns.is_none()
+            && self.compacted_through_msg_id.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +98,7 @@ pub struct SessionTranscript {
     pub reverted_turns: Vec<RevertedTurnEntry>,
     pub needs_backend_branch: bool,
     pub acp_expected_user_turns: Option<usize>,
+    pub compacted_through_msg_id: Option<String>,
 }
 
 impl SessionTranscript {
@@ -97,6 +111,7 @@ impl SessionTranscript {
             reverted_turns: Vec::new(),
             needs_backend_branch: false,
             acp_expected_user_turns: None,
+            compacted_through_msg_id: None,
         }
     }
 
@@ -141,6 +156,72 @@ impl SessionTranscript {
         })
     }
 
+    pub fn reverted_prompt_summaries(&self) -> Vec<RevertedPromptSummary> {
+        // Forward order: revert_turn_op pops newest-first and pushes onto reverted_turns,
+        // so index 0 is already chronologically newest.
+        self.reverted_turns
+            .iter()
+            .map(|entry| {
+                if let Some(user_msg) = entry.messages.first() {
+                    RevertedPromptSummary {
+                        id: user_msg.id.clone(),
+                        text: user_msg.text.clone(),
+                        raw_text: entry.checkpoint.raw_text.clone(),
+                        created_at_ms: user_msg.created_at_ms,
+                    }
+                } else {
+                    RevertedPromptSummary {
+                        id: entry.checkpoint.user_message_id.clone(),
+                        text: entry.checkpoint.raw_text.clone(),
+                        raw_text: entry.checkpoint.raw_text.clone(),
+                        created_at_ms: 0,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn effective_compacted_through_msg_id(&self) -> Option<String> {
+        if let Some(ref id) = self.compacted_through_msg_id
+            && self.id_index.contains_key(id)
+        {
+            return Some(id.clone());
+        }
+        // Legacy fallback for transcripts compacted before compacted_through_msg_id existed.
+        self.messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, m)| {
+                m.role == MessageRole::User
+                    && is_compact_prompt_text(&m.text)
+                    && self.messages.get(idx + 1).is_some_and(|after| {
+                        after.role == MessageRole::Assistant
+                            && !after.text.trim().is_empty()
+                            && !after.text.contains("ACP worker error:")
+                            && !after.text.contains("[compact cancelled]")
+                    })
+            })
+            .map(|(_, m)| m.id.clone())
+    }
+
+    pub fn compaction_floor_index(&self) -> Option<usize> {
+        self.effective_compacted_through_msg_id()
+            .and_then(|id| self.id_index.get(&id).copied())
+    }
+
+    pub fn seal_compaction_floor(&mut self, floor_msg_id: String) {
+        self.compacted_through_msg_id = Some(floor_msg_id);
+        self.reverted_turns.clear();
+        if let Some(floor_idx) = self.compaction_floor_index() {
+            self.checkpoints.retain(|cp| {
+                self.id_index
+                    .get(&cp.user_message_id)
+                    .is_some_and(|&idx| idx > floor_idx)
+            });
+        }
+    }
+
     pub fn to_persisted_turn_state(&self) -> PersistedTurnState {
         let cp_start = self.checkpoints.len().saturating_sub(MAX_TURN_CHECKPOINTS);
         let rv_start = self.reverted_turns.len().saturating_sub(MAX_REVERTED_TURNS);
@@ -149,6 +230,7 @@ impl SessionTranscript {
             reverted_turns: self.reverted_turns[rv_start..].to_vec(),
             needs_backend_branch: self.needs_backend_branch,
             acp_expected_user_turns: self.acp_expected_user_turns,
+            compacted_through_msg_id: self.compacted_through_msg_id.clone(),
         }
     }
 
@@ -157,6 +239,7 @@ impl SessionTranscript {
         self.reverted_turns = state.reverted_turns;
         self.needs_backend_branch = state.needs_backend_branch;
         self.acp_expected_user_turns = state.acp_expected_user_turns;
+        self.compacted_through_msg_id = state.compacted_through_msg_id;
     }
 
     /// Last-write-wins by `ChatMessage.id` preserving first-seen insertion order.
@@ -505,6 +588,7 @@ impl TranscriptStore {
                 gw_status: s.gw_status,
                 busy_step: None,
                 reverted_turn_count: 0,
+                compacted_through_msg_id: None,
             };
 
             sessions.push(PersistedSessionMeta {
@@ -704,11 +788,7 @@ impl TranscriptStore {
 
     pub fn save_turn_state(&self, id: &SessionId, state: &PersistedTurnState) -> io::Result<()> {
         let path = self.turn_state_path(id)?;
-        if state.checkpoints.is_empty()
-            && state.reverted_turns.is_empty()
-            && !state.needs_backend_branch
-            && state.acp_expected_user_turns.is_none()
-        {
+        if state.is_empty() {
             return match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -728,11 +808,7 @@ impl TranscriptStore {
         let path = self.turn_state_path(id)?;
         let dir = self.transcripts_dir.clone();
         tokio::task::spawn_blocking(move || {
-            if state.checkpoints.is_empty()
-                && state.reverted_turns.is_empty()
-                && !state.needs_backend_branch
-                && state.acp_expected_user_turns.is_none()
-            {
+            if state.is_empty() {
                 return match fs::remove_file(&path) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -760,11 +836,7 @@ impl TranscriptStore {
         // Persist turn metadata before rewriting transcript JSONL so a failed metadata write leaves .jsonl intact.
         tokio::task::spawn_blocking(move || {
             ensure_dir_0700(&dir)?;
-            if state.checkpoints.is_empty()
-                && state.reverted_turns.is_empty()
-                && !state.needs_backend_branch
-                && state.acp_expected_user_turns.is_none()
-            {
+            if state.is_empty() {
                 match fs::remove_file(&turn_path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}

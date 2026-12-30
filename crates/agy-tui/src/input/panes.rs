@@ -329,11 +329,104 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
     }
 }
 
-pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     if app.view.right_dock_mode == RightDockMode::Btw || app.view.fullscreen_btw {
         return handle_btw_key(app, key);
     }
+    if app.view.right_dock_mode == RightDockMode::History {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            return match key.code {
+                KeyCode::Char('d' | 'D') => {
+                    let next = app.view.history_cursor_idx.saturating_add(6);
+                    crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                    Vec::new()
+                }
+                KeyCode::Char('u' | 'U') => {
+                    let next = app.view.history_cursor_idx.saturating_sub(6);
+                    crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+        return match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = app.view.history_cursor_idx.saturating_add(1);
+                crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let next = app.view.history_cursor_idx.saturating_sub(1);
+                crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                let next = app.view.history_cursor_idx.saturating_add(6);
+                crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                let next = app.view.history_cursor_idx.saturating_sub(6);
+                crate::ui::history_dock::history_move_cursor(app, next, now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                crate::ui::history_dock::history_move_cursor(app, 0, now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                crate::ui::history_dock::history_move_cursor(app, usize::MAX, now_ms);
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let model = crate::ui::history_dock::build_history_model(&app.replica, &app.view);
+                if !model.prompts.is_empty() {
+                    let cur = app.view.history_cursor_idx.min(model.prompts.len() - 1);
+                    crate::ui::history_dock::history_jump_to_prompt(app, cur, now_ms);
+                }
+                Vec::new()
+            }
+            KeyCode::Char('r' | 'y') => {
+                let model = crate::ui::history_dock::build_history_model(&app.replica, &app.view);
+                if !model.prompts.is_empty() {
+                    let cur = app.view.history_cursor_idx.min(model.prompts.len() - 1);
+                    crate::ui::history_dock::history_reuse_prompt(app, cur);
+                }
+                Vec::new()
+            }
+            KeyCode::Char('u') => crate::ui::history_dock::history_trigger_revert(app, now_ms),
+            KeyCode::Char('U' | 'R') => {
+                crate::ui::history_dock::history_trigger_redo(app, now_ms)
+            }
+            KeyCode::Char('e') => {
+                crate::ui::history_dock::history_jump_latest(app);
+                Vec::new()
+            }
+            KeyCode::Tab | KeyCode::Char(']') => {
+                app.view.right_dock_mode = RightDockMode::Btw;
+                Vec::new()
+            }
+            KeyCode::BackTab | KeyCode::Char('[') => {
+                app.view.right_dock_mode = RightDockMode::Margin;
+                Vec::new()
+            }
+            KeyCode::Esc | KeyCode::Char('h' | 'q') => {
+                app.set_focus(FocusPane::CenterComposer);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+    }
     match key.code {
+        KeyCode::Tab | KeyCode::Char(']') => {
+            app.view.right_dock_mode = RightDockMode::History;
+            Vec::new()
+        }
+        KeyCode::BackTab | KeyCode::Char('[') => {
+            app.view.right_dock_mode = RightDockMode::Btw;
+            Vec::new()
+        }
         KeyCode::Char('j') | KeyCode::Down => {
             let next = app.view.margin_scroll.saturating_add(1);
             app.view.margin_scroll = match app.view.last_margin_max_scroll {
@@ -670,6 +763,7 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
                     app.view.session_drafts.remove(&sid);
                 }
                 app.view.scroll_offset_from_bottom = 0;
+                app.view.history_pinned_msg_id = None;
                 return crate::input::slash::dispatch_slash_command(app, cmd, now_ms);
             }
             Err(err) => {
@@ -696,6 +790,7 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
                                         app.view.session_drafts.remove(&sid);
                                     }
                                     app.view.scroll_offset_from_bottom = 0;
+                                    app.view.history_pinned_msg_id = None;
                                     crate::input::slash::dispatch_slash_command(app, cmd, now_ms)
                                 }
                                 Err(_) => {
@@ -716,6 +811,7 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
                     app.view.session_drafts.remove(&sid);
                 }
                 app.view.scroll_offset_from_bottom = 0;
+                app.view.history_pinned_msg_id = None;
                 let msg = if err.starts_with("Error:") {
                     err
                 } else {
@@ -756,6 +852,9 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
     app.view.composer_editor.enter_insert_mode();
     app.view.session_drafts.remove(&sid);
     app.view.scroll_offset_from_bottom = 0;
+    app.view.history_scroll = 0;
+    app.view.history_cursor_idx = 0;
+    app.view.history_pinned_msg_id = None;
     let attachments = std::mem::take(&mut app.view.queued_attachments);
     let client_msg_id = app.next_client_msg_id(now_ms);
     vec![HubCommand::SendPrompt {
@@ -782,7 +881,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
             return cmds;
         }
         FocusPane::RightDock => {
-            let cmds = handle_right_dock_key(app, key);
+            let cmds = handle_right_dock_key(app, key, now_ms);
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
             }
@@ -798,14 +897,17 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
         KeyCode::BackTab => return crate::reduce::action::cycle_active_mode(app),
         KeyCode::End if ctrl => {
             app.view.scroll_offset_from_bottom = 0;
+            app.view.history_pinned_msg_id = None;
             return Vec::new();
         }
         KeyCode::PageUp => {
+            app.view.history_pinned_msg_id = None;
             app.view.scroll_offset_from_bottom =
                 app.view.scroll_offset_from_bottom.saturating_add(5);
             return Vec::new();
         }
         KeyCode::PageDown => {
+            app.view.history_pinned_msg_id = None;
             app.view.scroll_offset_from_bottom =
                 app.view.scroll_offset_from_bottom.saturating_sub(5);
             return Vec::new();
@@ -880,21 +982,25 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                         Vec::new()
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') => {
+                        app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_add(10);
                         Vec::new()
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
+                        app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_sub(10);
                         Vec::new()
                     }
                     KeyCode::Char('b') | KeyCode::Char('B') => {
+                        app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_add(20);
                         Vec::new()
                     }
                     KeyCode::Char('f') | KeyCode::Char('F') => {
+                        app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_sub(20);
                         Vec::new()
@@ -937,6 +1043,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                     let out = app.view.composer_editor.handle_vim_key(ch);
                     if out.center_transcript_bottom {
                         app.view.scroll_offset_from_bottom = 0;
+                        app.view.history_pinned_msg_id = None;
                     }
                     if out.toggle_details {
                         if let Some((key, def_open)) = app.view.last_detail_key.clone() {

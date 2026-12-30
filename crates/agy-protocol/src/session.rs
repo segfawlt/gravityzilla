@@ -629,6 +629,22 @@ pub struct ChatMessage {
     pub is_recovered: bool,
 }
 
+pub fn is_compact_prompt_text(raw: &str) -> bool {
+    let t = raw.trim();
+    t == "/compact"
+        || t.strip_prefix("/compact")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertedPromptSummary {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub raw_text: String,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {
@@ -755,6 +771,8 @@ pub struct SessionSummaryLite {
     pub busy_step: Option<String>,
     #[serde(default)]
     pub reverted_turn_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through_msg_id: Option<String>,
 }
 
 impl SessionSummaryLite {
@@ -780,6 +798,10 @@ pub struct SessionDetailEnvelope {
     pub has_older: bool,
     #[serde(default)]
     pub total_messages: usize,
+    #[serde(default)]
+    pub reverted_prompts: Vec<RevertedPromptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through_msg_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

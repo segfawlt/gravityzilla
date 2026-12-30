@@ -82,6 +82,53 @@ pub fn quota_window_label(window: &str) -> &str {
     }
 }
 
+pub fn format_local_day_label(epoch_ms: u64, now_ms: u64) -> String {
+    if epoch_ms == 0 {
+        return "Today".to_string();
+    }
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    #[cfg(unix)]
+    {
+        let e_secs = (epoch_ms / 1_000) as libc::time_t;
+        let n_secs = (now_ms / 1_000) as libc::time_t;
+        let mut e_tm: libc::tm = unsafe { std::mem::zeroed() };
+        let mut n_tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ep = unsafe { libc::localtime_r(&e_secs, &mut e_tm) };
+        let np = unsafe { libc::localtime_r(&n_secs, &mut n_tm) };
+        if !ep.is_null() && !np.is_null() {
+            if e_tm.tm_year == n_tm.tm_year
+                && e_tm.tm_mon == n_tm.tm_mon
+                && e_tm.tm_mday == n_tm.tm_mday
+            {
+                return "Today".to_string();
+            }
+            let wd = WDAYS[usize::try_from(e_tm.tm_wday).unwrap_or(0).min(6)];
+            let mo = MONTHS[usize::try_from(e_tm.tm_mon).unwrap_or(0).min(11)];
+            return format!("{wd} {} {mo}", e_tm.tm_mday);
+        }
+    }
+    let e_day = epoch_ms / 86_400_000;
+    let n_day = now_ms / 86_400_000;
+    if e_day == n_day {
+        "Today".to_string()
+    } else {
+        // Fallback civil date from UTC day count (Howard Hinnant's algorithm).
+        let z = i64::try_from(e_day).unwrap_or(0) + 719_468;
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let wday = (i64::try_from(e_day).unwrap_or(0) + 4).rem_euclid(7) as usize;
+        let mo = MONTHS[usize::try_from(m - 1).unwrap_or(0).min(11)];
+        format!("{} {d} {mo}", WDAYS[wday])
+    }
+}
+
 pub fn format_local_hhmm(epoch_ms: u64) -> String {
     #[cfg(unix)]
     {
@@ -125,5 +172,13 @@ mod tests {
         let clock = format_local_hhmm(1_798_228_105_000);
         assert_eq!(clock.len(), 5);
         assert_eq!(clock.as_bytes()[2], b':');
+        assert_eq!(format_local_day_label(0, 1_798_228_105_000), "Today");
+        assert_eq!(
+            format_local_day_label(1_798_228_105_000, 1_798_228_105_000),
+            "Today"
+        );
+        let earlier = format_local_day_label(1_798_228_105_000 - 3 * 86_400_000, 1_798_228_105_000);
+        assert_ne!(earlier, "Today");
+        assert_eq!(earlier.split_whitespace().count(), 3);
     }
 }

@@ -2,8 +2,8 @@ use crate::config_dto::PublicRuntimeConfig;
 use crate::session::{
     AttachmentPayload, BtwTab, ChatMessage, DialogRequest, EffortLevel, ElicitationReplyAction,
     ElicitationRequest, MarginSummary, ModelEntry, PermissionMode, PlanStep, PromptDelivery,
-    QuotaSnapshot, SessionId, SessionPhase, SessionSummaryLite, ToastEvent, ToastRecord,
-    ToolCallView, WebChatImportEntry,
+    QuotaSnapshot, RevertedPromptSummary, SessionId, SessionPhase, SessionSummaryLite, ToastEvent,
+    ToastRecord, ToolCallView, WebChatImportEntry,
 };
 use crate::triage::{BoardDisposition, TriageBucket};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -430,6 +430,10 @@ pub struct TurnRevertResponse {
     pub reverted_turns_remaining: usize,
     #[serde(default)]
     pub files_restored: usize,
+    #[serde(default)]
+    pub reverted_prompts: Vec<RevertedPromptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through_msg_id: Option<String>,
     pub banner: String,
 }
 
@@ -450,6 +454,10 @@ pub enum HubPayload {
     TranscriptReplaced {
         session_id: String,
         messages: Vec<ChatMessage>,
+        #[serde(default)]
+        reverted_prompts: Vec<RevertedPromptSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compacted_through_msg_id: Option<String>,
     },
     TurnDelta {
         session_id: String,

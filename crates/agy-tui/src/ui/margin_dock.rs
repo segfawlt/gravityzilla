@@ -97,6 +97,13 @@ pub fn render_fullscreen_btw(
     btw_max_scroll
 }
 
+pub struct RightDockFrameMetrics {
+    pub margin_max_scroll: Option<usize>,
+    pub history_max_scroll: Option<usize>,
+    pub history_prompt_count: Option<usize>,
+    pub btw_max_scroll: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_right_dock(
     frame: &mut Frame,
@@ -107,11 +114,17 @@ pub fn render_right_dock(
     th: &ThemeStyles,
     now_ms: u64,
     hit_map: &mut UiHitMap,
-) -> (Option<usize>, Option<usize>) {
+) -> RightDockFrameMetrics {
     if area.height < 6 || area.width < 4 {
-        return (None, None);
+        return RightDockFrameMetrics {
+            margin_max_scroll: None,
+            history_max_scroll: None,
+            history_prompt_count: None,
+            btw_max_scroll: None,
+        };
     }
     let is_btw = view.right_dock_mode == RightDockMode::Btw;
+    let is_history = view.right_dock_mode == RightDockMode::History;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -124,98 +137,124 @@ pub fn render_right_dock(
         .split(area);
 
     let tab_inner = inner_h_margin(chunks[0]);
+    let tab_right = tab_inner.x.saturating_add(tab_inner.width);
+    let detail = replica
+        .active_detail
+        .as_ref()
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id());
+    let btw_extra = if is_btw {
+        detail.map_or(0, |d| d.btw_tabs.len() * 3)
+    } else {
+        0
+    };
+    let use_spaces = (tab_inner.width as usize) >= 30 + btw_extra;
+    let compact_tabs = (tab_inner.width as usize) < 27 + btw_extra;
     let mut tab_spans = Vec::new();
     let mut hits = Vec::new();
     let mut x = tab_inner.x;
-    let ov_lbl = " Overview ";
-    let ov_st = if !is_btw {
+    let push_tab = |tab_spans: &mut Vec<Span<'static>>,
+                    hits: &mut Vec<(Rect, RightDockTabHit)>,
+                    x: &mut u16,
+                    label: String,
+                    style: Style,
+                    hit: RightDockTabHit| {
+        let w = label.width() as u16;
+        if *x < tab_right {
+            hits.push((
+                Rect {
+                    x: *x,
+                    y: tab_inner.y,
+                    width: w.min(tab_right.saturating_sub(*x)),
+                    height: 1,
+                },
+                hit,
+            ));
+        }
+        tab_spans.push(Span::styled(label, style));
+        *x = x.saturating_add(w);
+    };
+
+    let ov_lbl = if compact_tabs { " Ov " } else { " Overview " };
+    let ov_st = if view.right_dock_mode == RightDockMode::Margin {
         th.selected_style()
     } else {
         th.muted_style()
     };
-    let ov_w = ov_lbl.width() as u16;
-    hits.push((
-        Rect {
-            x,
-            y: tab_inner.y,
-            width: ov_w.min(tab_inner.width),
-            height: 1,
-        },
+    push_tab(
+        &mut tab_spans,
+        &mut hits,
+        &mut x,
+        ov_lbl.to_string(),
+        ov_st,
         RightDockTabHit::Overview,
-    ));
-    tab_spans.push(Span::styled(ov_lbl, ov_st));
-    x = x.saturating_add(ov_w);
-    tab_spans.push(Span::raw(" "));
-    x = x.saturating_add(1);
+    );
+    if use_spaces {
+        tab_spans.push(Span::raw(" "));
+        x = x.saturating_add(1);
+    }
 
-    let btw_lbl = " BTW ";
+    let hist_lbl = if compact_tabs { " Hist " } else { " History " };
+    let hist_st = if is_history {
+        th.selected_style()
+    } else {
+        th.muted_style()
+    };
+    push_tab(
+        &mut tab_spans,
+        &mut hits,
+        &mut x,
+        hist_lbl.to_string(),
+        hist_st,
+        RightDockTabHit::History,
+    );
+    if use_spaces {
+        tab_spans.push(Span::raw(" "));
+        x = x.saturating_add(1);
+    }
+
     let btw_st = if is_btw {
         th.selected_style()
     } else {
         th.muted_style()
     };
-    let btw_w = btw_lbl.width() as u16;
-    if x < tab_inner.x + tab_inner.width {
-        hits.push((
-            Rect {
-                x,
-                y: tab_inner.y,
-                width: btw_w.min((tab_inner.x + tab_inner.width).saturating_sub(x)),
-                height: 1,
-            },
-            RightDockTabHit::Btw,
-        ));
-    }
-    tab_spans.push(Span::styled(btw_lbl, btw_st));
-    x = x.saturating_add(btw_w);
+    push_tab(
+        &mut tab_spans,
+        &mut hits,
+        &mut x,
+        " BTW ".to_string(),
+        btw_st,
+        RightDockTabHit::Btw,
+    );
 
-    let detail = replica
-        .active_detail
-        .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id());
     if is_btw && let Some(det) = detail {
         for (ti, tab) in det.btw_tabs.iter().enumerate() {
             let active = det.active_btw_tab.as_deref() == Some(tab.id.as_str());
-            let lbl = format!(" {} ", tab.index);
-            let lw = lbl.width() as u16;
-            if x < tab_inner.x + tab_inner.width {
-                hits.push((
-                    Rect {
-                        x,
-                        y: tab_inner.y,
-                        width: lw.min((tab_inner.x + tab_inner.width).saturating_sub(x)),
-                        height: 1,
-                    },
-                    RightDockTabHit::SelectBtwTab(ti),
-                ));
-            }
-            tab_spans.push(Span::styled(
-                lbl,
+            push_tab(
+                &mut tab_spans,
+                &mut hits,
+                &mut x,
+                format!(" {} ", tab.index),
                 if active {
                     th.selected_style()
                 } else {
                     th.muted_style()
                 },
-            ));
-            x = x.saturating_add(lw);
+                RightDockTabHit::SelectBtwTab(ti),
+            );
         }
     }
-    tab_spans.push(Span::raw(" "));
-    x = x.saturating_add(1);
-    let plus_lbl = " + ";
-    let pw = plus_lbl.width() as u16;
-    if x < tab_inner.x + tab_inner.width {
-        hits.push((
-            Rect {
-                x,
-                y: tab_inner.y,
-                width: pw.min((tab_inner.x + tab_inner.width).saturating_sub(x)),
-                height: 1,
-            },
-            RightDockTabHit::NewBtwTab,
-        ));
+    if use_spaces {
+        tab_spans.push(Span::raw(" "));
+        x = x.saturating_add(1);
     }
-    tab_spans.push(Span::styled(plus_lbl, th.muted_style()));
+    push_tab(
+        &mut tab_spans,
+        &mut hits,
+        &mut x,
+        " + ".to_string(),
+        th.muted_style(),
+        RightDockTabHit::NewBtwTab,
+    );
     hit_map.dock_tab_hitboxes = hits;
     frame.render_widget(
         Paragraph::new(Line::from(tab_spans)).style(th.canvas_style()),
@@ -224,7 +263,7 @@ pub fn render_right_dock(
     render_horizontal_rule(frame, chunks[1], th.rule_style(false));
 
     let body_inner = inner_h_margin(chunks[2]);
-    let (margin_max, btw_max) = if is_btw && body_inner.height >= 3 {
+    let metrics = if is_btw && body_inner.height >= 3 {
         let btw_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -262,13 +301,38 @@ pub fn render_right_dock(
                 btw_chunks[2].x + 2 + (ed_cur_col as u16).min(btw_chunks[2].width.saturating_sub(3));
             frame.set_cursor_position((cx, btw_chunks[2].y));
         }
-        (None, Some(max_btw))
+        RightDockFrameMetrics {
+            margin_max_scroll: None,
+            history_max_scroll: None,
+            history_prompt_count: None,
+            btw_max_scroll: Some(max_btw),
+        }
     } else if is_btw {
         let max_btw = render_btw_body(frame, body_inner, replica, view, th, hit_map);
-        (None, Some(max_btw))
+        RightDockFrameMetrics {
+            margin_max_scroll: None,
+            history_max_scroll: None,
+            history_prompt_count: None,
+            btw_max_scroll: Some(max_btw),
+        }
+    } else if is_history {
+        let (max_hist, prompt_count) = crate::ui::history_dock::render_history_body(
+            frame, body_inner, replica, view, th, now_ms, hit_map,
+        );
+        RightDockFrameMetrics {
+            margin_max_scroll: None,
+            history_max_scroll: Some(max_hist),
+            history_prompt_count: Some(prompt_count),
+            btw_max_scroll: None,
+        }
     } else {
         let max_margin = render_margin_body(frame, body_inner, replica, view, modal, th, hit_map);
-        (Some(max_margin), None)
+        RightDockFrameMetrics {
+            margin_max_scroll: Some(max_margin),
+            history_max_scroll: None,
+            history_prompt_count: None,
+            btw_max_scroll: None,
+        }
     };
 
     render_horizontal_rule(frame, chunks[3], th.rule_style(false));
@@ -281,7 +345,7 @@ pub fn render_right_dock(
         now_ms,
         hit_map,
     );
-    (margin_max, btw_max)
+    metrics
 }
 
 fn margin_label_row(label: &str, value: Span<'static>, th: &ThemeStyles) -> Line<'static> {

@@ -444,6 +444,13 @@ impl AppContext {
         let is_new_session = new_session_entry.is_some();
         let current_msg_count = t_guard.messages.len();
         let branching = !t_guard.reverted_turns.is_empty() || t_guard.needs_backend_branch;
+        let manual_compact = agy_protocol::session::is_compact_prompt_text(&req.text);
+        if manual_compact && branching {
+            return Err(CoordinatorErr::json(
+                StatusCode::CONFLICT,
+                "Send a prompt or /redo reverted turns before running /compact",
+            ));
+        }
         let rewound_context = if branching {
             format_rewound_history_context(&t_guard.messages)
         } else {
@@ -490,6 +497,7 @@ impl AppContext {
                 new_msgs: Vec<ChatMessage>,
                 checkpoint: Option<TurnCheckpoint>,
                 clear_branch: bool,
+                seal_compact: bool,
                 persisted: PersistedMetaFile,
                 inbox: Option<Vec<ToastRecord>>,
             },
@@ -630,6 +638,7 @@ impl AppContext {
             );
 
             let mut steer_cancel = false;
+            let manual_compact = agy_protocol::session::is_compact_prompt_text(&req.text);
             if is_busy {
                 if use_acp_worker && req.delivery == PromptDelivery::ImmediateOrQueue {
                     let (queued_list, depth_err) = self.coordinator.with_runtime_mut(|rt_map| {
@@ -641,7 +650,7 @@ impl AppContext {
                                 message_id: assistant_msg_id,
                                 text: req.text,
                                 attachments: req.attachments,
-                                is_compact: false,
+                                is_compact: manual_compact,
                                 context_prefix: None,
                             });
                             let list = rt
@@ -876,8 +885,10 @@ impl AppContext {
                     message_id: assistant_msg_id.clone(),
                     text: req.text,
                     attachments: req.attachments,
-                    is_compact: false,
-                    context_prefix: branching.then_some(rewound_context).flatten(),
+                    is_compact: manual_compact,
+                    context_prefix: (branching && !manual_compact)
+                        .then_some(rewound_context)
+                        .flatten(),
                 };
                 let effective_compact_cfg = if branching {
                     AutoCompactConfig {
@@ -920,7 +931,7 @@ impl AppContext {
                     is_recovered: false,
                 };
                 entry.message_count = current_msg_count + 2;
-                let clear_branch = branching && !intercepted;
+                let clear_branch = branching && !intercepted && !manual_compact;
                 let effective_acp_sid = if clear_branch {
                     entry.reverted_turn_count = 0;
                     meta.bind_acp_session_id(&sid, None);
@@ -963,7 +974,7 @@ impl AppContext {
                     peer_token,
                     peer_auth_tag,
                 };
-                let checkpoint = (!intercepted).then(|| TurnCheckpoint {
+                let checkpoint = (!intercepted && !manual_compact).then(|| TurnCheckpoint {
                     user_message_id: emitted_user_msg.id.clone(),
                     raw_text: raw_prompt_text,
                     attachments: raw_prompt_attachments,
@@ -1003,11 +1014,11 @@ impl AppContext {
                     diag_msg_opt = Some(diag_msg);
                     diag_text_opt = Some(text);
                 }
-                if branching {
+                if branching && !manual_compact {
                     entry.reverted_turn_count = 0;
                     meta.bind_acp_session_id(&sid, None);
                 }
-                let checkpoint = Some(TurnCheckpoint {
+                let checkpoint = (!manual_compact).then(|| TurnCheckpoint {
                     user_message_id: user_msg.id.clone(),
                     raw_text: raw_prompt_text,
                     attachments: raw_prompt_attachments,
@@ -1055,12 +1066,14 @@ impl AppContext {
                 meta.mark_dirty(true);
                 let persisted = meta.to_persisted_meta_file();
                 meta.idle_notify.notify_waiters();
+                let seal_compact = manual_compact && !self.warn_missing_acp_bin;
                 PromptAction::Mock {
                     summary,
                     seq_now,
                     new_msgs,
                     checkpoint,
-                    clear_branch: branching,
+                    clear_branch: branching && !manual_compact,
+                    seal_compact,
                     persisted,
                     inbox: inbox_opt,
                 }
@@ -1157,6 +1170,7 @@ impl AppContext {
                 new_msgs,
                 checkpoint,
                 clear_branch,
+                seal_compact,
                 persisted,
                 inbox,
             } => {
@@ -1181,7 +1195,7 @@ impl AppContext {
                 if let Some(inb) = inbox {
                     self.persist_inbox_snapshot(&inb);
                 }
-                self.spawn_mock_turn(id);
+                self.spawn_mock_turn_with_compact(id, seal_compact);
                 Ok((
                     summary.clone(),
                     serde_json::json!({ "session": summary, "seq": seq_now }),
@@ -1249,11 +1263,18 @@ impl AppContext {
         };
         if let Some((job, summary, persisted)) = popped_queued {
             self.persist_meta_snapshot(&persisted);
-            let messages = self
-                .transcript_store
-                .snapshot_messages(&sid)
-                .await
-                .unwrap_or_default();
+            let (messages, reverted_prompts, compacted_through_msg_id) =
+                match self.transcript_store.get_or_load(&sid).await {
+                    Ok(t_arc) => {
+                        let t_guard = t_arc.lock().await;
+                        (
+                            t_guard.snapshot_messages(),
+                            t_guard.reverted_prompt_summaries(),
+                            t_guard.effective_compacted_through_msg_id(),
+                        )
+                    }
+                    Err(_) => (Vec::new(), Vec::new(), None),
+                };
             return Ok(TurnRevertResponse {
                 reverted_turns_remaining: summary.reverted_turn_count,
                 session: summary,
@@ -1261,6 +1282,8 @@ impl AppContext {
                 restored_text: Some(job.text),
                 restored_attachments: job.attachments,
                 files_restored: 0,
+                reverted_prompts,
+                compacted_through_msg_id,
                 banner: "Removed queued prompt back to composer".to_string(),
             });
         }
@@ -1321,17 +1344,41 @@ impl AppContext {
             };
             guard
         };
-        let Some(last_user_idx) = t_guard
-            .messages
+        let floor_idx = t_guard.compaction_floor_index();
+        let mut scan_end = t_guard.messages.len();
+        while let Some(uidx) = t_guard.messages[..scan_end]
+            .iter()
+            .rposition(|m| m.role == MessageRole::User)
+        {
+            if floor_idx.is_some_and(|floor| uidx <= floor) {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "Cannot revert compacted turns",
+                ));
+            }
+            if agy_protocol::session::is_compact_prompt_text(&t_guard.messages[uidx].text) {
+                scan_end = uidx;
+                continue;
+            }
+            break;
+        }
+        let Some(last_user_idx) = t_guard.messages[..scan_end]
             .iter()
             .rposition(|m| m.role == MessageRole::User)
         else {
+            if floor_idx.is_some() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "Cannot revert compacted turns",
+                ));
+            }
             return Err(CoordinatorErr::json(
                 StatusCode::CONFLICT,
                 "No question to revert",
             ));
         };
 
+        t_guard.messages.truncate(scan_end);
         let popped_msgs = t_guard.messages.split_off(last_user_idx);
         let surviving_msgs = t_guard.messages.clone();
         t_guard.replace_messages(surviving_msgs.clone());
@@ -1391,6 +1438,8 @@ impl AppContext {
         };
 
         let reverted_turns_remaining = t_guard.reverted_turns.len();
+        let reverted_prompts = t_guard.reverted_prompt_summaries();
+        let compacted_through_msg_id = t_guard.effective_compacted_through_msg_id();
         let msg_count = surviving_msgs.len();
         let last_preview = surviving_msgs
             .iter()
@@ -1406,6 +1455,7 @@ impl AppContext {
             };
             entry.message_count = msg_count;
             entry.reverted_turn_count = reverted_turns_remaining;
+            entry.compacted_through_msg_id = compacted_through_msg_id.clone();
             entry.phase = SessionPhase::Idle;
             entry.started_work_at_ms = None;
             entry.busy_step = None;
@@ -1416,6 +1466,8 @@ impl AppContext {
             meta.emit(HubPayload::TranscriptReplaced {
                 session_id: id.clone(),
                 messages: surviving_msgs.clone(),
+                reverted_prompts: reverted_prompts.clone(),
+                compacted_through_msg_id: compacted_through_msg_id.clone(),
             });
             meta.emit(HubPayload::SessionUpsert {
                 session: summary.clone(),
@@ -1448,6 +1500,8 @@ impl AppContext {
             restored_attachments,
             reverted_turns_remaining,
             files_restored,
+            reverted_prompts,
+            compacted_through_msg_id,
             banner,
         })
     }
@@ -1542,6 +1596,8 @@ impl AppContext {
             None => (Some(String::new()), Vec::new()),
         };
         let reverted_turns_remaining = t_guard.reverted_turns.len();
+        let reverted_prompts = t_guard.reverted_prompt_summaries();
+        let compacted_through_msg_id = t_guard.effective_compacted_through_msg_id();
         let next_msgs = t_guard.snapshot_messages();
         let msg_count = next_msgs.len();
         let last_preview = next_msgs
@@ -1558,6 +1614,7 @@ impl AppContext {
             };
             entry.message_count = msg_count;
             entry.reverted_turn_count = reverted_turns_remaining;
+            entry.compacted_through_msg_id = compacted_through_msg_id.clone();
             entry.last_message_preview = last_preview;
             entry.rev = entry.rev.saturating_add(1);
             entry.updated_at_ms = now;
@@ -1565,6 +1622,8 @@ impl AppContext {
             meta.emit(HubPayload::TranscriptReplaced {
                 session_id: id.clone(),
                 messages: next_msgs.clone(),
+                reverted_prompts: reverted_prompts.clone(),
+                compacted_through_msg_id: compacted_through_msg_id.clone(),
             });
             meta.emit(HubPayload::SessionUpsert {
                 session: summary.clone(),
@@ -1597,6 +1656,8 @@ impl AppContext {
             restored_attachments,
             reverted_turns_remaining,
             files_restored,
+            reverted_prompts,
+            compacted_through_msg_id,
             banner,
         })
     }

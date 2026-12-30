@@ -3997,3 +3997,492 @@ async fn atomic_create_and_send_rolls_back_session_transcript_and_worktree_on_se
 
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn compaction_floor_is_irreversible_persists_and_ignores_failed_compact() {
+    let paths = temp_paths("compact-floor");
+    let script = paths.state_dir.join("mock-compact-floor.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-cf-1"}}) + "\n")
+    elif meth == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":msg["params"]["sessionId"]}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif meth == "session/prompt":
+        txt = msg["params"]["prompt"][-1].get("text", "")
+        if "FAIL_NOW" in txt:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"compact failed"}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"ok:{txt}"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.to_string_lossy().to_string(),
+                title: Some("Compact Floor".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Turn 1
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "c1".into(),
+            text: "turn one".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    // Failed manual /compact must NOT advance compacted_through_msg_id and must NOT block reverting Turn 1.
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "c-fail".into(),
+            text: "/compact FAIL_NOW".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    let (det_after_fail, _) = ctx.get_session_detail_op(&sess.id.0, None, None).await.unwrap();
+    assert_eq!(det_after_fail.compacted_through_msg_id, None);
+    let rev_turn1 = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(rev_turn1.restored_text.as_deref(), Some("turn one"));
+    assert!(rev_turn1.messages.is_empty());
+    assert_eq!(rev_turn1.reverted_prompts.len(), 1);
+    assert_eq!(rev_turn1.reverted_prompts[0].text, "turn one");
+
+    // Separate clean session for successful manual /compact -> Turn 2 -> revert Turn 2 -> block Turn 1 -> redo Turn 2.
+    let sess2 = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.to_string_lossy().to_string(),
+                title: Some("Compact Floor 2".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    for (cid, text) in [
+        ("p1", "first before compact"),
+        ("p-cmp", "/compact keep architecture"),
+        ("p2", "second after compact"),
+    ] {
+        ctx.send_prompt_op(
+            sess2.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: cid.into(),
+                text: text.into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_session_idle(&ctx, &sess2.id, Duration::from_secs(5)).await;
+    }
+
+    let (det_before_rev, _) = ctx
+        .get_session_detail_op(&sess2.id.0, None, None)
+        .await
+        .unwrap();
+    let floor_id = det_before_rev
+        .compacted_through_msg_id
+        .clone()
+        .expect("successful manual /compact must seal compacted_through_msg_id");
+    assert_eq!(det_before_rev.summary.compacted_through_msg_id.as_deref(), Some(floor_id.as_str()));
+
+    // Revert Turn 2 succeeds and populates reverted_prompts.
+    let rev2 = ctx.revert_turn_op(sess2.id.0.clone()).await.unwrap();
+    assert_eq!(rev2.restored_text.as_deref(), Some("second after compact"));
+    assert_eq!(rev2.reverted_prompts.len(), 1);
+    assert_eq!(rev2.reverted_prompts[0].text, "second after compact");
+    assert_eq!(rev2.compacted_through_msg_id.as_deref(), Some(floor_id.as_str()));
+
+    // Reverting past compaction floor fails with 409 Conflict and leaves Turn 1 + /compact intact.
+    let rev_cmp_err = ctx.revert_turn_op(sess2.id.0.clone()).await.unwrap_err();
+    match rev_cmp_err {
+        crate::coordinator::CoordinatorErr::Json(status, body) => {
+            assert_eq!(status, http::StatusCode::CONFLICT);
+            assert!(
+                body.to_string().contains("Cannot revert compacted turns"),
+                "unexpected error body: {body}"
+            );
+        }
+        other => panic!("expected 409 json error, got {other:?}"),
+    }
+
+    // Redo restores Turn 2 cleanly even with compaction floor sealed.
+    let redo2 = ctx.redo_turn_op(sess2.id.0.clone()).await.unwrap();
+    assert_eq!(redo2.reverted_prompts.len(), 0);
+    assert_eq!(redo2.compacted_through_msg_id.as_deref(), Some(floor_id.as_str()));
+
+    // A trailing failed /compact after a sealed /compact still refuses revert without mutating Turn 1 or /compact OK.
+    ctx.send_prompt_op(
+        sess2.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "p2-fail".into(),
+            text: "/compact FAIL_NOW".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess2.id, Duration::from_secs(5)).await;
+    let _ = ctx.revert_turn_op(sess2.id.0.clone()).await.unwrap();
+    let (det_before_block, _) = ctx.get_session_detail_op(&sess2.id.0, None, None).await.unwrap();
+    let blocked_after_dead_cmp = ctx.revert_turn_op(sess2.id.0.clone()).await.unwrap_err();
+    match blocked_after_dead_cmp {
+        crate::coordinator::CoordinatorErr::Json(status, body) => {
+            assert_eq!(status, http::StatusCode::CONFLICT);
+            assert!(body.to_string().contains("Cannot revert compacted turns"));
+        }
+        other => panic!("expected 409 json error, got {other:?}"),
+    }
+    let (det_after_block, _) = ctx.get_session_detail_op(&sess2.id.0, None, None).await.unwrap();
+    assert_eq!(det_after_block.messages, det_before_block.messages);
+    assert_eq!(det_after_block.compacted_through_msg_id.as_deref(), Some(floor_id.as_str()));
+
+    // Reloading TranscriptStore from disk preserves compacted_through_msg_id even when checkpoints/reverted_turns are empty.
+    let fresh_store = crate::store::transcript_store::TranscriptStore::new(paths.state_dir.clone());
+    let reloaded = fresh_store.get_or_load(&sess2.id).await.unwrap();
+    let reloaded_guard = reloaded.lock().await;
+    assert_eq!(reloaded_guard.compacted_through_msg_id.as_deref(), Some(floor_id.as_str()));
+    drop(reloaded_guard);
+
+    // Persisting only compacted_through_msg_id must NOT delete .turns.json.
+    let sess3 = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.to_string_lossy().to_string(),
+                title: Some("Floor Persistence".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    ctx.send_prompt_op(
+        sess3.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "q1".into(),
+            text: "surviving pre-compact".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess3.id, Duration::from_secs(5)).await;
+    {
+        let t_arc = ctx.transcript_store.get_or_load(&sess3.id).await.unwrap();
+        let mut t = t_arc.lock().await;
+        t.checkpoints.clear();
+        t.reverted_turns.clear();
+        t.needs_backend_branch = false;
+        t.acp_expected_user_turns = None;
+        t.compacted_through_msg_id = Some("floor-only".into());
+        ctx.transcript_store
+            .save_turn_state_async(&sess3.id, t.to_persisted_turn_state())
+            .await
+            .unwrap();
+    }
+    let fresh_store2 = crate::store::transcript_store::TranscriptStore::new(paths.state_dir.clone());
+    let reloaded3 = fresh_store2.get_or_load(&sess3.id).await.unwrap();
+    assert_eq!(
+        reloaded3.lock().await.compacted_through_msg_id.as_deref(),
+        Some("floor-only")
+    );
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn reverted_prompts_ordered_newest_first_across_revert_redo_and_branch() {
+    let paths = temp_paths("rev-prompts-order");
+    let script = paths.state_dir.join("mock-rev-order.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+n = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+    elif meth == "session/new":
+        n += 1
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":f"acp-ro-{n}"}}) + "\n")
+    elif meth == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":msg["params"]["sessionId"]}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif meth == "session/prompt":
+        txt = msg["params"]["prompt"][-1].get("text", "")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"reply:{txt}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.to_string_lossy().to_string(),
+                title: Some("Revert Order".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    for (cid, text) in [("r1", "turn 1"), ("r2", "turn 2"), ("r3", "turn 3")] {
+        ctx.send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: cid.into(),
+                text: text.into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    }
+
+    let mut rx = ctx.meta_store.read().tx.subscribe();
+    let _ = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    let rev2 = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    let rev_texts: Vec<&str> = rev2.reverted_prompts.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(rev_texts, vec!["turn 3", "turn 2"]);
+
+    let (det, _) = ctx.get_session_detail_op(&sess.id.0, None, None).await.unwrap();
+    let det_texts: Vec<&str> = det.reverted_prompts.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(det_texts, vec!["turn 3", "turn 2"]);
+
+    // Verify SSE TranscriptReplaced carries the same newest-first reverted_prompts.
+    let mut saw_sse_order = false;
+    while let Ok(env) = rx.try_recv() {
+        if let HubPayload::TranscriptReplaced {
+            session_id,
+            reverted_prompts,
+            ..
+        } = env.payload
+            && session_id == sess.id.0
+        {
+            let sse_texts: Vec<&str> = reverted_prompts.iter().map(|r| r.text.as_str()).collect();
+            if sse_texts == vec!["turn 3", "turn 2"] {
+                saw_sse_order = true;
+            }
+        }
+    }
+    assert!(saw_sse_order, "expected SSE TranscriptReplaced with [turn 3, turn 2]");
+
+    // Redo restores turn 2, leaving only [turn 3].
+    let redo = ctx.redo_turn_op(sess.id.0.clone()).await.unwrap();
+    let redo_texts: Vec<&str> = redo.reverted_prompts.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(redo_texts, vec!["turn 3"]);
+
+    // Sending a new branching prompt clears reverted_prompts.
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "r-branch".into(),
+            text: "branched turn".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    let (det_after_branch, _) = ctx.get_session_detail_op(&sess.id.0, None, None).await.unwrap();
+    assert!(det_after_branch.reverted_prompts.is_empty());
+
+    // Manual /compact while reverted turns are pending fails with 409 Conflict (prevents compacting discarded turns).
+    let _ = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    let cmp_branch_err = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "r-cmp-blocked".into(),
+                text: "/compact".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    match cmp_branch_err {
+        crate::coordinator::CoordinatorErr::Json(status, body) => {
+            assert_eq!(status, http::StatusCode::CONFLICT);
+            assert!(body.to_string().contains("/redo"));
+        }
+        other => panic!("expected 409 conflict on /compact while branching, got {other:?}"),
+    }
+
+    // Legacy fallback: [u1, a1, /compact FAIL, u2, a2] must NOT seal /compact FAIL via u2's reply.
+    let legacy = crate::store::transcript_store::SessionTranscript::from_messages(
+        SessionId::from("legacy-test"),
+        vec![
+            ChatMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                text: "one".into(),
+                thought: None,
+                created_at_ms: 1,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+            ChatMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                text: "ok1".into(),
+                thought: None,
+                created_at_ms: 2,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+            ChatMessage {
+                id: "uc".into(),
+                role: MessageRole::User,
+                text: "/compact".into(),
+                thought: None,
+                created_at_ms: 3,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+            ChatMessage {
+                id: "ac".into(),
+                role: MessageRole::Assistant,
+                text: "ACP worker error: boom".into(),
+                thought: None,
+                created_at_ms: 4,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+            ChatMessage {
+                id: "u2".into(),
+                role: MessageRole::User,
+                text: "two".into(),
+                thought: None,
+                created_at_ms: 5,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+            ChatMessage {
+                id: "a2".into(),
+                role: MessageRole::Assistant,
+                text: "ok2".into(),
+                thought: None,
+                created_at_ms: 6,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            },
+        ],
+    );
+    assert_eq!(legacy.effective_compacted_through_msg_id(), None);
+
+    let mut legacy_cancel = legacy.clone();
+    legacy_cancel.replace_messages(vec![
+        ChatMessage {
+            id: "uc".into(),
+            role: MessageRole::User,
+            text: "/compact".into(),
+            thought: None,
+            created_at_ms: 3,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+        ChatMessage {
+            id: "ac".into(),
+            role: MessageRole::Assistant,
+            text: "partial\n[compact cancelled]".into(),
+            thought: None,
+            created_at_ms: 4,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        },
+    ]);
+    assert_eq!(legacy_cancel.effective_compacted_through_msg_id(), None);
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

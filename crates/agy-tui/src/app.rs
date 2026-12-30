@@ -449,6 +449,8 @@ impl App {
             det.total_messages = resp.messages.len();
             det.has_older = false;
             det.messages = resp.messages;
+            det.reverted_prompts = resp.reverted_prompts;
+            det.compacted_through_msg_id = resp.compacted_through_msg_id;
             self.replica.live_thinking_msg_id = None;
         }
         if self.view.viewed_session_id() == Some(session_id) {
@@ -461,6 +463,7 @@ impl App {
                 self.view.queued_attachments = resp.restored_attachments;
                 self.set_focus(FocusPane::CenterComposer);
                 self.view.scroll_offset_from_bottom = 0;
+                self.view.history_pinned_msg_id = None;
             }
         } else if let Some(text) = resp.restored_text {
             if text.is_empty() {
