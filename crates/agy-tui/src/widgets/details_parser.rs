@@ -105,10 +105,71 @@ fn parse_fence_line(line: &str) -> Option<(u8, usize)> {
         return None;
     }
     let count = bytes.iter().take_while(|&&b| b == first).count();
-    if count >= 3 {
-        Some((first, count))
+    if count < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+/// Replaces exact-length CommonMark inline backtick code spans with equal-length
+/// ASCII spaces so literal `<details>` / `</details>` mentions inside backticks
+/// never disturb tag matching or byte offsets.
+fn mask_inline_code_spans(line: &str) -> String {
+    if !line.contains('`') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut pos = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open_start = i;
+        while i < len && bytes[i] == b'`' {
+            i += 1;
+        }
+        let run_len = i - open_start;
+        let mut j = i;
+        let mut close_start = None;
+        while j < len {
+            let Some(rel) = bytes[j..].iter().position(|&b| b == b'`') else {
+                break;
+            };
+            let next = j + rel;
+            let mut k = next;
+            while k < len && bytes[k] == b'`' {
+                k += 1;
+            }
+            if k - next == run_len {
+                close_start = Some(next);
+                break;
+            }
+            j = k;
+        }
+        if let Some(cs) = close_start {
+            let span_end = cs + run_len;
+            out.push_str(&line[pos..open_start]);
+            for _ in open_start..span_end {
+                out.push(' ');
+            }
+            pos = span_end;
+            i = span_end;
+        }
+    }
+
+    if pos == 0 {
+        line.to_string()
     } else {
-        None
+        out.push_str(&line[pos..]);
+        out
     }
 }
 
@@ -271,8 +332,9 @@ pub fn parse_details_blocks(markdown: &str) -> Vec<MessageSegment> {
             continue;
         }
 
+        let scan_line = mask_inline_code_spans(line_no_nl);
         if details_depth == 0 {
-            if let Some((open_end, default_open)) = match_details_open(line_no_nl) {
+            if let Some((open_end, default_open)) = match_details_open(&scan_line) {
                 if !prose_buf.is_empty() {
                     segments.push(MessageSegment::Prose(std::mem::take(&mut prose_buf)));
                 }
@@ -280,9 +342,10 @@ pub fn parse_details_blocks(markdown: &str) -> Vec<MessageSegment> {
                 details_default_open = default_open;
                 details_inner.clear();
 
-                let rest = &line_no_nl[open_end..];
-                if let Some(close_pos) = rest.to_ascii_lowercase().find("</details>") {
-                    details_inner.push_str(&rest[..close_pos]);
+                let rest_orig = &line_no_nl[open_end..];
+                let rest_scan = &scan_line[open_end..];
+                if let Some(close_pos) = rest_scan.to_ascii_lowercase().find("</details>") {
+                    details_inner.push_str(&rest_orig[..close_pos]);
                     let (summary, body) = extract_summary(&details_inner);
                     segments.push(MessageSegment::Details {
                         index: details_index,
@@ -293,7 +356,7 @@ pub fn parse_details_blocks(markdown: &str) -> Vec<MessageSegment> {
                     details_index += 1;
                     details_depth = 0;
                     details_inner.clear();
-                    let trailing = &rest[close_pos + 10..];
+                    let trailing = &rest_orig[close_pos + 10..];
                     if !trailing.is_empty() {
                         prose_buf.push_str(trailing);
                         if nl_off.is_some() {
@@ -301,7 +364,7 @@ pub fn parse_details_blocks(markdown: &str) -> Vec<MessageSegment> {
                         }
                     }
                 } else {
-                    details_inner.push_str(rest);
+                    details_inner.push_str(rest_orig);
                     if nl_off.is_some() {
                         details_inner.push('\n');
                     }
@@ -310,10 +373,10 @@ pub fn parse_details_blocks(markdown: &str) -> Vec<MessageSegment> {
                 continue;
             }
             prose_buf.push_str(line_with_nl);
-        } else if match_details_open(line_no_nl).is_some() {
+        } else if match_details_open(&scan_line).is_some() {
             details_depth += 1;
             details_inner.push_str(line_with_nl);
-        } else if let Some(close_end) = match_details_close(line_no_nl) {
+        } else if let Some(close_end) = match_details_close(&scan_line) {
             details_depth -= 1;
             if details_depth == 0 {
                 let (summary, body) = extract_summary(&details_inner);
@@ -429,5 +492,30 @@ Tail prose";
         assert_eq!(strip_ansi_and_controls("\x1b[\nhello"), "\nhello");
         assert_eq!(strip_ansi_and_controls("\u{009b}\nhello"), "\nhello");
         assert_eq!(strip_ansi_and_controls("\x1b[éok"), "éok");
+    }
+
+    #[test]
+    fn ignores_inline_backtick_details_and_single_line_triple_backticks() {
+        let md = "\
+Before ```<details>``` inline
+<details open>
+<summary>Notes</summary>
+Mention `</details>` and `` `<details>` `` inline.
+Still inside!
+</details>
+After";
+        let segs = parse_details_blocks(md);
+        assert_eq!(segs.len(), 3, "segments: {segs:?}");
+        assert_eq!(
+            segs[1],
+            MessageSegment::Details {
+                index: 0,
+                summary: "Notes".to_string(),
+                body: "Mention `</details>` and `` `<details>` `` inline.\nStill inside!"
+                    .to_string(),
+                default_open: true,
+            }
+        );
+        assert_eq!(segs[2], MessageSegment::Prose("After".to_string()));
     }
 }
