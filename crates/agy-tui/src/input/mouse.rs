@@ -36,6 +36,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
         MouseEventKind::Down(MouseButton::Left) => {
             app.view.drag_selection.active = false;
             app.view.pending_copy_anchor = None;
+            app.view.pending_copied_code_block = None;
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
@@ -324,13 +325,21 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 app.view.history_pinned_msg_id = None;
                 return Vec::new();
             }
-            if let Some((_, code)) = app
+            if let Some((idx, (_, code))) = app
                 .view
                 .hit_map
                 .code_copy_hitboxes
                 .iter()
-                .find(|(r, _)| rect_contains(*r, col, row))
+                .enumerate()
+                .find(|(_, (r, _))| rect_contains(*r, col, row))
             {
+                app.view.pending_copied_code_block = app
+                    .view
+                    .hit_map
+                    .code_copy_block_ids
+                    .get(idx)
+                    .filter(|id| !id.is_empty())
+                    .cloned();
                 return vec![HubCommand::CopyOsc52(code.clone())];
             }
             if let Some((_, key, def_open)) = app

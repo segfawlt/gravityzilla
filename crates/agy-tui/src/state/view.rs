@@ -370,6 +370,7 @@ pub struct UiHitMap {
     pub slot_right: Option<Rect>,
     pub pane_lines: [Vec<String>; 3],
     pub code_copy_hitboxes: Vec<(Rect, String)>,
+    pub code_copy_block_ids: Vec<String>,
     pub scroll_pill_rect: Option<Rect>,
     pub usage_hud_rect: Option<Rect>,
     pub usage_modal_rect: Option<Rect>,
@@ -655,6 +656,8 @@ pub struct ClientViewState {
     pub local_toasts: Vec<ToastRecord>,
     pub copy_tooltip: Option<CopyTooltipPopup>,
     pub pending_copy_anchor: Option<(u16, u16, Rect)>,
+    pub copied_code_block: Option<(String, u64)>,
+    pub pending_copied_code_block: Option<String>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
     pub is_remote: bool,
@@ -734,6 +737,8 @@ impl ClientViewState {
             local_toasts: Vec::new(),
             copy_tooltip: None,
             pending_copy_anchor: None,
+            copied_code_block: None,
+            pending_copied_code_block: None,
             default_cwd,
             home_dir,
             is_remote: false,
@@ -822,8 +827,24 @@ impl ClientViewState {
         });
     }
 
+    pub fn mark_code_block_copied(&mut self, block_id: String, now_ms: u64) {
+        self.prune_expired_local_toasts(now_ms);
+        self.copied_code_block = Some((block_id, now_ms.saturating_add(COPY_TOAST_TTL_MS)));
+    }
+
+    pub fn is_code_block_copied(&self, block_id: &str, now_ms: u64) -> bool {
+        !block_id.is_empty()
+            && self
+                .copied_code_block
+                .as_ref()
+                .is_some_and(|(id, exp)| id == block_id && now_ms < *exp)
+    }
+
     pub fn record_clipboard_copy(&mut self, text: &str, now_ms: u64) {
-        if let Some((col, row, bounds)) = self.pending_copy_anchor.take() {
+        if let Some(block_id) = self.pending_copied_code_block.take() {
+            self.pending_copy_anchor = None;
+            self.mark_code_block_copied(block_id, now_ms);
+        } else if let Some((col, row, bounds)) = self.pending_copy_anchor.take() {
             self.push_selection_copy_tooltip(col, row, bounds, text, now_ms);
         } else {
             self.copy_tooltip = None;
@@ -921,6 +942,13 @@ impl ClientViewState {
             .is_some_and(|t| now_ms >= t.expires_at_ms)
         {
             self.copy_tooltip = None;
+        }
+        if self
+            .copied_code_block
+            .as_ref()
+            .is_some_and(|(_, exp)| now_ms >= *exp)
+        {
+            self.copied_code_block = None;
         }
     }
 

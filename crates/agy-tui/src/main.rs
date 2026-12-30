@@ -479,6 +479,7 @@ async fn execute_hub_command(
             let mut stdout = io::stdout();
             if let Err(err) = write_osc52_to(&mut stdout, &text) {
                 app.view.pending_copy_anchor = None;
+                app.view.pending_copied_code_block = None;
                 set_error(app, err);
             } else {
                 app.view.record_clipboard_copy(&text, now_ms());

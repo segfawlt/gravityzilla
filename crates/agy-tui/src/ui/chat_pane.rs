@@ -38,7 +38,65 @@ struct RenderedTranscriptRow {
     copy_code_payload: Option<String>,
     copy_col_start: u16,
     copy_width: u16,
+    copy_block_id: String,
     details_toggle: Option<(String, bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_chat_formatted_block(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    blk: FormattedBlock,
+    block_id_prefix: &str,
+    fence_idx: &mut usize,
+    view: &ClientViewState,
+    now_ms: u64,
+    th: &ThemeStyles,
+) {
+    match blk {
+        FormattedBlock::Line(line, plain) => {
+            rows.push(RenderedTranscriptRow {
+                line,
+                plain,
+                copy_code_payload: None,
+                copy_col_start: 0,
+                copy_width: 0,
+                copy_block_id: String::new(),
+                details_toggle: None,
+            });
+        }
+        FormattedBlock::CodeHeader {
+            line,
+            plain,
+            copy_payload,
+            copy_col_start,
+            copy_width,
+            spec,
+        } => {
+            let block_id = format!("{block_id_prefix}:{}", *fence_idx);
+            *fence_idx += 1;
+            let (line, plain, copy_col_start, copy_width) =
+                if view.is_code_block_copied(&block_id, now_ms) {
+                    crate::markdown::build_code_header_row(
+                        &spec.prefix_spans,
+                        &spec.lang,
+                        spec.body_w,
+                        true,
+                        th,
+                    )
+                } else {
+                    (line, plain, copy_col_start, copy_width)
+                };
+            rows.push(RenderedTranscriptRow {
+                line,
+                plain,
+                copy_code_payload: Some(copy_payload),
+                copy_col_start,
+                copy_width,
+                copy_block_id: block_id,
+                details_toggle: None,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +432,7 @@ fn append_nested_output_rows(
             copy_code_payload: None,
             copy_col_start: 0,
             copy_width: 0,
+            copy_block_id: String::new(),
             details_toggle: None,
         });
     }
@@ -390,6 +449,7 @@ fn append_nested_output_rows(
             copy_code_payload: None,
             copy_col_start: 0,
             copy_width: 0,
+            copy_block_id: String::new(),
             details_toggle: None,
         });
     }
@@ -493,6 +553,7 @@ fn push_tool_header_row(
         copy_code_payload: None,
         copy_col_start: 0,
         copy_width: 0,
+        copy_block_id: String::new(),
         details_toggle: hdr.details_toggle,
     });
 }
@@ -856,6 +917,7 @@ fn render_tool_rows(
                             copy_code_payload: None,
                             copy_col_start: 0,
                             copy_width: 0,
+                            copy_block_id: String::new(),
                             details_toggle: None,
                         });
                         if matches!(bucket, ToolGroupBucket::Edit | ToolGroupBucket::Command)
@@ -1021,6 +1083,7 @@ pub fn render_center_chat(
             copy_code_payload: None,
             copy_col_start: 0,
             copy_width: 0,
+            copy_block_id: String::new(),
             details_toggle: None,
         });
     } else if msgs.is_empty() && is_active_cwd_home(replica, view) {
@@ -1036,6 +1099,7 @@ pub fn render_center_chat(
             copy_code_payload: None,
             copy_col_start: 0,
             copy_width: 0,
+            copy_block_id: String::new(),
             details_toggle: None,
         });
     } else if let Some(draft) = view.draft() {
@@ -1055,11 +1119,18 @@ pub fn render_center_chat(
             copy_code_payload: None,
             copy_col_start: 0,
             copy_width: 0,
+            copy_block_id: String::new(),
             details_toggle: None,
         });
     }
 
+    let sid = view
+        .viewed_session_id()
+        .map(|s| s.as_str())
+        .unwrap_or("draft");
     for (msg_idx, m) in msgs.iter().enumerate() {
+        let mut fence_idx = 0usize;
+        let block_id_prefix = format!("chat:{sid}:{msg_idx}:{}", m.id);
         if msg_idx > 0
             && (m.role == MessageRole::User || msgs[msg_idx - 1].role == MessageRole::User)
         {
@@ -1069,6 +1140,7 @@ pub fn render_center_chat(
                 copy_code_payload: None,
                 copy_col_start: 0,
                 copy_width: 0,
+                copy_block_id: String::new(),
                 details_toggle: None,
             });
         }
@@ -1093,6 +1165,7 @@ pub fn render_center_chat(
                     copy_code_payload: None,
                     copy_col_start: 0,
                     copy_width: 0,
+                    copy_block_id: String::new(),
                     details_toggle: None,
                 });
             }
@@ -1114,6 +1187,7 @@ pub fn render_center_chat(
                         copy_code_payload: None,
                         copy_col_start: 0,
                         copy_width: 0,
+                        copy_block_id: String::new(),
                         details_toggle: None,
                     });
                 }
@@ -1132,6 +1206,7 @@ pub fn render_center_chat(
                     copy_code_payload: None,
                     copy_col_start: 0,
                     copy_width: 0,
+                    copy_block_id: String::new(),
                     details_toggle: None,
                 });
             }
@@ -1166,6 +1241,7 @@ pub fn render_center_chat(
                 copy_code_payload: None,
                 copy_col_start: 0,
                 copy_width: 0,
+                copy_block_id: String::new(),
                 details_toggle: Some((key, is_thinking_live)),
             });
             if expanded {
@@ -1181,34 +1257,15 @@ pub fn render_center_chat(
                     Some(body_st),
                     th,
                 ) {
-                    match blk {
-                        FormattedBlock::Line(line, plain) => {
-                            rows.push(RenderedTranscriptRow {
-                                line,
-                                plain,
-                                copy_code_payload: None,
-                                copy_col_start: 0,
-                                copy_width: 0,
-                                details_toggle: None,
-                            });
-                        }
-                        FormattedBlock::CodeHeader {
-                            line,
-                            plain,
-                            copy_payload,
-                            copy_col_start,
-                            copy_width,
-                        } => {
-                            rows.push(RenderedTranscriptRow {
-                                line,
-                                plain,
-                                copy_code_payload: Some(copy_payload),
-                                copy_col_start,
-                                copy_width,
-                                details_toggle: None,
-                            });
-                        }
-                    }
+                    push_chat_formatted_block(
+                        &mut rows,
+                        blk,
+                        &block_id_prefix,
+                        &mut fence_idx,
+                        view,
+                        now_ms,
+                        th,
+                    );
                 }
             }
         }
@@ -1236,6 +1293,7 @@ pub fn render_center_chat(
                 copy_code_payload: None,
                 copy_col_start: 0,
                 copy_width: 0,
+                copy_block_id: String::new(),
                 details_toggle: None,
             });
         } else {
@@ -1243,34 +1301,15 @@ pub fn render_center_chat(
                 match seg {
                     MessageSegment::Prose(text) => {
                         for blk in format_markdown_blocks(&text, gutter, t_w, th) {
-                            match blk {
-                                FormattedBlock::Line(line, plain) => {
-                                    rows.push(RenderedTranscriptRow {
-                                        line,
-                                        plain,
-                                        copy_code_payload: None,
-                                        copy_col_start: 0,
-                                        copy_width: 0,
-                                        details_toggle: None,
-                                    });
-                                }
-                                FormattedBlock::CodeHeader {
-                                    line,
-                                    plain,
-                                    copy_payload,
-                                    copy_col_start,
-                                    copy_width,
-                                } => {
-                                    rows.push(RenderedTranscriptRow {
-                                        line,
-                                        plain,
-                                        copy_code_payload: Some(copy_payload),
-                                        copy_col_start,
-                                        copy_width,
-                                        details_toggle: None,
-                                    });
-                                }
-                            }
+                            push_chat_formatted_block(
+                                &mut rows,
+                                blk,
+                                &block_id_prefix,
+                                &mut fence_idx,
+                                view,
+                                now_ms,
+                                th,
+                            );
                         }
                     }
                     MessageSegment::Details {
@@ -1296,6 +1335,7 @@ pub fn render_center_chat(
                             copy_code_payload: None,
                             copy_col_start: 0,
                             copy_width: 0,
+                            copy_block_id: String::new(),
                             details_toggle: Some((key, default_open)),
                         });
                         if expanded {
@@ -1310,34 +1350,15 @@ pub fn render_center_chat(
                                 None,
                                 th,
                             ) {
-                                match blk {
-                                    FormattedBlock::Line(line, plain) => {
-                                        rows.push(RenderedTranscriptRow {
-                                            line,
-                                            plain,
-                                            copy_code_payload: None,
-                                            copy_col_start: 0,
-                                            copy_width: 0,
-                                            details_toggle: None,
-                                        });
-                                    }
-                                    FormattedBlock::CodeHeader {
-                                        line,
-                                        plain,
-                                        copy_payload,
-                                        copy_col_start,
-                                        copy_width,
-                                    } => {
-                                        rows.push(RenderedTranscriptRow {
-                                            line,
-                                            plain,
-                                            copy_code_payload: Some(copy_payload),
-                                            copy_col_start,
-                                            copy_width,
-                                            details_toggle: None,
-                                        });
-                                    }
-                                }
+                                push_chat_formatted_block(
+                                    &mut rows,
+                                    blk,
+                                    &block_id_prefix,
+                                    &mut fence_idx,
+                                    view,
+                                    now_ms,
+                                    th,
+                                );
                             }
                         }
                     }
@@ -1375,6 +1396,7 @@ pub fn render_center_chat(
                     copy_code_payload: None,
                     copy_col_start: 0,
                     copy_width: 0,
+                    copy_block_id: String::new(),
                     details_toggle: None,
                 });
             }
@@ -1399,6 +1421,7 @@ pub fn render_center_chat(
                 copy_code_payload: None,
                 copy_col_start: 0,
                 copy_width: 0,
+                copy_block_id: String::new(),
                 details_toggle: None,
             });
         }
@@ -1416,6 +1439,7 @@ pub fn render_center_chat(
 
     let mut slice_lines = Vec::with_capacity(end_line.saturating_sub(start_line));
     let mut copy_hitboxes = Vec::new();
+    let mut copy_block_ids = Vec::new();
     let mut details_hitboxes = Vec::new();
     let mut plain_lines = Vec::with_capacity(end_line.saturating_sub(start_line));
 
@@ -1435,6 +1459,7 @@ pub fn render_center_chat(
                 },
                 payload.clone(),
             ));
+            copy_block_ids.push(row.copy_block_id.clone());
         }
         if let Some((ref key, def_open)) = row.details_toggle {
             details_hitboxes.push((
@@ -1455,6 +1480,7 @@ pub fn render_center_chat(
     hit_map.pane_rects[1] = transcript_rect;
     hit_map.pane_lines[1] = plain_lines;
     hit_map.code_copy_hitboxes.extend(copy_hitboxes);
+    hit_map.code_copy_block_ids.extend(copy_block_ids);
     hit_map.details_hitboxes.extend(details_hitboxes);
     hit_map.chat_total_rows = total_lines;
     hit_map.chat_visible_rows = visible_h;

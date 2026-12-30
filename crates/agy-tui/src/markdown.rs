@@ -19,6 +19,13 @@ const NO_CLOSE_BRACKET: u16 = 1 << 7;
 const NO_LINK_JOIN: u16 = 1 << 8;
 
 #[derive(Debug, Clone)]
+pub struct CodeHeaderSpec {
+    pub prefix_spans: Vec<Span<'static>>,
+    pub lang: String,
+    pub body_w: usize,
+}
+
+#[derive(Debug, Clone)]
 pub enum FormattedBlock {
     Line(Line<'static>, String),
     CodeHeader {
@@ -27,6 +34,7 @@ pub enum FormattedBlock {
         copy_payload: String,
         copy_col_start: u16,
         copy_width: u16,
+        spec: CodeHeaderSpec,
     },
 }
 
@@ -1252,18 +1260,16 @@ fn is_fence_close(line: &str, ch: u8, open_len: usize) -> bool {
     count >= open_len && trimmed[count..].trim().is_empty()
 }
 
-fn emit_fence_block(
-    out: &mut Vec<FormattedBlock>,
+pub fn build_code_header_row(
     prefix_spans: &[Span<'static>],
     lang: &str,
-    lines: &[String],
     body_w: usize,
+    copied: bool,
     th: &ThemeStyles,
-) {
+) -> (Line<'static>, String, u16, u16) {
     let p = &th.palette;
     let no_bg = p.no_bg;
     let prefix_w = spans_width(prefix_spans);
-    let prefix_plain = spans_plain(prefix_spans);
     let border_st = th.border_style(false, true);
     let code_style = th.code_block_style();
     let lang_st = if no_bg {
@@ -1271,15 +1277,20 @@ fn emit_fence_block(
     } else {
         code_style.fg(to_ratatui_color(p.text_muted))
     };
-    let copy_label = "[copy]";
+    let copy_label = if copied { "[copied]" } else { "[copy]" };
     let copy_w = UnicodeWidthStr::width(copy_label);
+    let btn_fg = if copied {
+        p.alert_green
+    } else {
+        p.accent_primary
+    };
     let copy_style = (if no_bg { Style::default() } else { code_style })
-        .fg(to_ratatui_color(p.accent_primary))
+        .fg(to_ratatui_color(btn_fg))
         .add_modifier(Modifier::BOLD);
 
     let mut header_spans = prefix_spans.to_vec();
-    if body_w >= 14 {
-        let left_budget = body_w - 12;
+    let (copy_col_start, copy_width) = if body_w >= copy_w + 8 {
+        let left_budget = body_w - (copy_w + 6);
         let left_str = if !lang.is_empty() && left_budget >= 2 {
             truncate_display_width(&format!(" {lang} "), left_budget)
         } else {
@@ -1288,7 +1299,7 @@ fn emit_fence_block(
         let left_w = UnicodeWidthStr::width(left_str.as_str());
         let fill_w = left_budget.saturating_sub(left_w);
         let fill_str = "─".repeat(fill_w);
-        let copy_col_start = (prefix_w + 2 + left_w + fill_w + 1) as u16;
+        let col = (prefix_w + 2 + left_w + fill_w + 1) as u16;
 
         header_spans.push(Span::styled("╭─".to_string(), border_st));
         if !left_str.is_empty() {
@@ -1300,19 +1311,11 @@ fn emit_fence_block(
         header_spans.push(Span::styled(" ".to_string(), border_st));
         header_spans.push(Span::styled(copy_label.to_string(), copy_style));
         header_spans.push(Span::styled(" ─╮".to_string(), border_st));
-
-        let plain = spans_plain(&header_spans).trim_end().to_string();
-        out.push(FormattedBlock::CodeHeader {
-            line: Line::from(header_spans),
-            plain,
-            copy_payload: lines.join("\n"),
-            copy_col_start,
-            copy_width: copy_w as u16,
-        });
-    } else if body_w >= 10 {
-        let fill_w = body_w - 10;
+        (col, copy_w as u16)
+    } else if body_w >= copy_w + 4 {
+        let fill_w = body_w - (copy_w + 4);
         let fill_str = "─".repeat(fill_w);
-        let copy_col_start = (prefix_w + 2 + fill_w) as u16;
+        let col = (prefix_w + 2 + fill_w) as u16;
 
         header_spans.push(Span::styled("╭─".to_string(), border_st));
         if !fill_str.is_empty() {
@@ -1320,15 +1323,19 @@ fn emit_fence_block(
         }
         header_spans.push(Span::styled(copy_label.to_string(), copy_style));
         header_spans.push(Span::styled("─╮".to_string(), border_st));
+        (col, copy_w as u16)
+    } else if copied && body_w >= 10 {
+        let fill_w = body_w - 10;
+        let fill_str = "─".repeat(fill_w);
+        let col = (prefix_w + 1 + fill_w) as u16;
 
-        let plain = spans_plain(&header_spans).trim_end().to_string();
-        out.push(FormattedBlock::CodeHeader {
-            line: Line::from(header_spans),
-            plain,
-            copy_payload: lines.join("\n"),
-            copy_col_start,
-            copy_width: copy_w as u16,
-        });
+        header_spans.push(Span::styled("╭".to_string(), border_st));
+        if !fill_str.is_empty() {
+            header_spans.push(Span::styled(fill_str, border_st));
+        }
+        header_spans.push(Span::styled(copy_label.to_string(), copy_style));
+        header_spans.push(Span::styled("╮".to_string(), border_st));
+        (col, copy_w as u16)
     } else if body_w >= 4 {
         let inner = body_w - 2;
         let lang_fit = if lang.is_empty() {
@@ -1346,29 +1353,47 @@ fn emit_fence_block(
             header_spans.push(Span::styled("─".repeat(dashes), border_st));
         }
         header_spans.push(Span::styled("╮".to_string(), border_st));
-
-        let plain = spans_plain(&header_spans).trim_end().to_string();
-        out.push(FormattedBlock::CodeHeader {
-            line: Line::from(header_spans),
-            plain,
-            copy_payload: lines.join("\n"),
-            copy_col_start: 0,
-            copy_width: 0,
-        });
+        (0, 0)
     } else {
         let rule = "─".repeat(body_w);
         if !rule.is_empty() {
             header_spans.push(Span::styled(rule, border_st));
         }
-        let plain = spans_plain(&header_spans).trim_end().to_string();
-        out.push(FormattedBlock::CodeHeader {
-            line: Line::from(header_spans),
-            plain,
-            copy_payload: lines.join("\n"),
-            copy_col_start: 0,
-            copy_width: 0,
-        });
+        (0, 0)
+    };
 
+    let plain = spans_plain(&header_spans).trim_end().to_string();
+    (Line::from(header_spans), plain, copy_col_start, copy_width)
+}
+
+fn emit_fence_block(
+    out: &mut Vec<FormattedBlock>,
+    prefix_spans: &[Span<'static>],
+    lang: &str,
+    lines: &[String],
+    body_w: usize,
+    th: &ThemeStyles,
+) {
+    let prefix_plain = spans_plain(prefix_spans);
+    let border_st = th.border_style(false, true);
+    let code_style = th.code_block_style();
+    let (header_line, header_plain, copy_col_start, copy_width) =
+        build_code_header_row(prefix_spans, lang, body_w, false, th);
+
+    out.push(FormattedBlock::CodeHeader {
+        line: header_line,
+        plain: header_plain,
+        copy_payload: lines.join("\n"),
+        copy_col_start,
+        copy_width,
+        spec: CodeHeaderSpec {
+            prefix_spans: prefix_spans.to_vec(),
+            lang: lang.to_string(),
+            body_w,
+        },
+    });
+
+    if body_w < 4 {
         if body_w == 0 {
             return;
         }
@@ -2655,6 +2680,40 @@ let unclosed = 1;
         assert!(tp.iter().any(|l| l == "abc"));
         if let Some(FormattedBlock::CodeHeader { copy_width, .. }) = tiny.first() {
             assert_eq!(*copy_width, 0);
+        }
+    }
+
+    #[test]
+    fn code_header_copied_state_fits_widths_and_modes() {
+        for no_bg in [false, true] {
+            let th = test_theme(no_bg);
+            let prefix = [Span::styled("  ".to_string(), th.canvas_style())];
+            for w in [32usize, 16, 12, 10] {
+                let (line, plain, col, copy_w) =
+                    build_code_header_row(&prefix, "bash", w, true, &th);
+                let span_txt = spans_plain(&line.spans);
+                assert_eq!(span_txt.trim_end(), plain);
+                assert!(UnicodeWidthStr::width(plain.as_str()) <= 2 + w, "w={w} plain={plain:?}");
+                assert!(plain.contains("[copied]"), "w={w} plain={plain:?}");
+                let before = span_txt.split("[copied]").next().unwrap();
+                assert_eq!(UnicodeWidthStr::width(before) as u16, col, "w={w}");
+                assert_eq!(copy_w, 8, "w={w}");
+                let btn_span = line
+                    .spans
+                    .iter()
+                    .find(|s| s.content.as_ref() == "[copied]")
+                    .unwrap();
+                assert_eq!(
+                    btn_span.style.fg,
+                    Some(to_ratatui_color(th.palette.alert_green))
+                );
+            }
+            let (line_n, plain_n, col_n, copy_w_n) =
+                build_code_header_row(&prefix, "bash", 6, true, &th);
+            assert_eq!(spans_plain(&line_n.spans).trim_end(), plain_n);
+            assert!(UnicodeWidthStr::width(plain_n.as_str()) <= 8);
+            assert!(!plain_n.contains("[copied]"));
+            assert_eq!((col_n, copy_w_n), (0, 0));
         }
     }
 }

@@ -8438,3 +8438,137 @@ fn copy_toast_and_tooltip_keep_borders_in_short_panes_and_no_bg_mode() {
         }
     }
 }
+
+#[test]
+fn clicking_bash_code_copy_swaps_only_that_button_to_copied_until_expiry() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    let s1 = sample_session("s1", 1, "Bash copy");
+    let mut app = seed_app(vec![s1]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "```bash\necho hi\n```\n\n```bash\necho hi\n```".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+        det.active_btw_tab = Some("tab-1".into());
+        det.btw_tabs = vec![BtwTab {
+            id: "tab-1".into(),
+            index: 1,
+            model_name: "M1".into(),
+            conversation_id: None,
+            messages: vec![ChatMessage {
+                id: "b1".into(),
+                role: MessageRole::Assistant,
+                text: "```bash\necho hi\n```".into(),
+                thought: None,
+                created_at_ms: 110,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+            working: false,
+            queued_prompts: Vec::new(),
+        }];
+    }
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let draw = |app: &mut App, term: &mut Terminal<TestBackend>, now: u64| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                now,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+
+    draw(&mut app, &mut term, 1_000);
+    assert_eq!(
+        app.view.hit_map.code_copy_hitboxes.len(),
+        app.view.hit_map.code_copy_block_ids.len()
+    );
+    let chat_ids: Vec<(usize, Rect, String)> = app
+        .view
+        .hit_map
+        .code_copy_hitboxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (r, p))| {
+            let id = &app.view.hit_map.code_copy_block_ids[i];
+            id.starts_with("chat:").then(|| (i, *r, p.clone()))
+        })
+        .collect();
+    assert_eq!(chat_ids.len(), 2, "expected 2 chat bash copy buttons");
+    let (_, second_rect, second_payload) = chat_ids[1].clone();
+
+    let cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: second_rect.x,
+            row: second_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    assert!(matches!(cmds.as_slice(), [HubCommand::CopyOsc52(p)] if p == &second_payload));
+    app.view.record_clipboard_copy(&second_payload, 1_000);
+    assert!(app.view.local_toasts.is_empty());
+    assert!(app.has_active_timed_notifications(1_000));
+
+    draw(&mut app, &mut term, 1_050);
+    let pane = app.view.hit_map.pane_rects[1];
+    let buf = term.backend().buffer();
+    let mut chat_rows = Vec::new();
+    for y in pane.y..pane.y + pane.height {
+        let row: String = (pane.x..pane.x + pane.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        chat_rows.push(row.trim_end().to_string());
+    }
+    let copied_rows: Vec<&String> = chat_rows
+        .iter()
+        .filter(|r| r.contains("[copied]"))
+        .collect();
+    let copy_rows: Vec<&String> = chat_rows
+        .iter()
+        .filter(|r| r.contains("[copy]"))
+        .collect();
+    assert_eq!(copied_rows.len(), 1, "expected only 1 [copied] in:\n{}", chat_rows.join("\n"));
+    assert_eq!(copy_rows.len(), 1, "expected first chat block still [copy]");
+    assert!(chat_rows[usize::from(second_rect.y.saturating_sub(pane.y))].contains("[copied]"));
+    let btn_x = find_cell_x(buf, second_rect.y, "[copied]").expect("[copied] cell");
+    assert_eq!(
+        buf[(btn_x, second_rect.y)].fg,
+        crate::theme::to_ratatui_color(th.palette.alert_green)
+    );
+    for (i, plain) in app.view.hit_map.pane_lines[1].iter().enumerate() {
+        assert_eq!(plain, &chat_rows[i], "pane_lines[{i}] diverged");
+    }
+    let btw_txt = app.view.hit_map.pane_lines[2].join("\n");
+    assert!(btw_txt.contains("[copy]") && !btw_txt.contains("[copied]"));
+
+    app.flush_expired_freezes(4_100);
+    assert!(!app.has_active_timed_notifications(4_100));
+    draw(&mut app, &mut term, 4_100);
+    let chat_after = app.view.hit_map.pane_lines[1].join("\n");
+    assert!(!chat_after.contains("[copied]"));
+    assert_eq!(chat_after.matches("[copy]").count(), 2);
+}
