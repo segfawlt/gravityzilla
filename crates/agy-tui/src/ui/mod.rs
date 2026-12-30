@@ -417,6 +417,10 @@ pub fn render(
         apply_drag_highlight(frame, &view.drag_selection);
     }
 
+    if !modal.is_open() {
+        render_copy_tooltip(frame, area, view, theme, now_ms, &mut hit_map);
+    }
+
     modals::render_modal(
         frame,
         area,
@@ -871,9 +875,7 @@ fn toast_surface_style_faded(
     fade_alpha: f64,
 ) -> Style {
     if th.palette.no_bg {
-        let mut s = Style::default()
-            .fg(to_ratatui_color(fg))
-            .add_modifier(Modifier::REVERSED);
+        let mut s = Style::default().fg(to_ratatui_color(fg));
         if fade_alpha < 0.74 {
             s = s.add_modifier(Modifier::DIM);
         }
@@ -882,7 +884,7 @@ fn toast_surface_style_faded(
         let canvas = th.palette.canvas_bg;
         Style::default()
             .fg(to_ratatui_color(canvas.mix(fg, fade_alpha)))
-            .bg(to_ratatui_color(canvas.mix(th.palette.toast_bg, fade_alpha)))
+            .bg(to_ratatui_color(canvas))
     }
 }
 
@@ -899,6 +901,71 @@ fn toast_severity_rgb(
     }
 }
 
+fn render_toast_bottom_line(
+    th: &ThemeStyles,
+    inner_w: usize,
+    bstyle: Style,
+    fade_alpha: f64,
+    timer_bar_opt: Option<(usize, usize)>,
+) -> Line<'static> {
+    if let Some((filled, empty)) = timer_bar_opt {
+        let track_style = toast_surface_style_faded(th, th.palette.rule_fg, fade_alpha);
+        Line::from(vec![
+            Span::styled("╰", bstyle),
+            Span::styled("━".repeat(filled), bstyle.add_modifier(Modifier::BOLD)),
+            Span::styled("─".repeat(empty), track_style),
+            Span::styled("╯", bstyle),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("╰", bstyle),
+            Span::styled("─".repeat(inner_w), bstyle),
+            Span::styled("╯", bstyle),
+        ])
+    }
+}
+
+fn toast_timer_bar(
+    start_ms: u64,
+    expires_at_ms: u64,
+    now_ms: u64,
+    inner_w: usize,
+) -> (usize, usize, f64) {
+    let (ratio, alpha) = notification_fade_and_ratio(start_ms, expires_at_ms, now_ms);
+    let rem_ms = expires_at_ms.saturating_sub(now_ms);
+    let filled = if inner_w == 0 {
+        0
+    } else {
+        ((ratio * inner_w as f64).ceil() as usize).clamp(usize::from(rem_ms > 0), inner_w)
+    };
+    (filled, inner_w.saturating_sub(filled), alpha)
+}
+
+fn newest_timed_toast_bar(
+    unresolved: &[&ToastRecord],
+    now_ms: u64,
+    inner_w: usize,
+) -> (Option<(usize, usize)>, f64) {
+    if !unresolved.iter().all(|t| t.expires_at_ms.is_some()) {
+        return (None, 1.0);
+    }
+    let Some(newest) = unresolved
+        .iter()
+        .max_by_key(|t| t.expires_at_ms.unwrap_or(0))
+    else {
+        return (None, 1.0);
+    };
+    let exp = newest.expires_at_ms.unwrap();
+    let raw_start = newest.updated_at_ms.max(newest.created_at_ms);
+    let start = if raw_start < exp {
+        raw_start
+    } else {
+        exp.saturating_sub(NOTIFICATION_TTL_MS)
+    };
+    let (filled, empty, alpha) = toast_timer_bar(start, exp, now_ms, inner_w);
+    (Some((filled, empty)), alpha)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_toasts(
     frame: &mut Frame,
@@ -910,7 +977,6 @@ pub(crate) fn render_toasts(
     now_ms: u64,
     hit_map: &mut UiHitMap,
 ) {
-    hit_map.toast_rects.clear();
     let p = &th.palette;
     let show_keys = shortcuts_visible(view, modal);
     let suppress_elicit_toasts = matches!(modal, AppModal::Elicitation { .. })
@@ -930,47 +996,31 @@ pub(crate) fn render_toasts(
                         .is_some_and(|k| k.starts_with("elicit:")))
         })
         .collect();
-    if unresolved.is_empty() || transcript_area.width < 16 || transcript_area.height < 2 {
+    if unresolved.is_empty() || transcript_area.width < 10 || transcript_area.height == 0 {
         return;
     }
 
-    if transcript_area.height < 12 {
-        let base_chip = if show_keys {
-            format!(" [{} alerts · Alt+I]", unresolved.len())
+    if transcript_area.height < 3 {
+        let is_single_copy = unresolved.len() == 1
+            && unresolved[0].severity == ToastSeverity::Success
+            && unresolved[0].dedupe_key.as_deref() == Some("clipboard_copy");
+        let raw_label = if is_single_copy {
+            " ✓ Copied ".to_string()
         } else {
-            format!(" [{} alerts]", unresolved.len())
+            format!(" {} alerts ", unresolved.len())
         };
-        let all_timed = unresolved.iter().all(|t| t.expires_at_ms.is_some());
-        let (chip_bar, chip_alpha) = if all_timed {
-            let newest = unresolved
-                .iter()
-                .max_by_key(|t| t.expires_at_ms.unwrap_or(0))
-                .unwrap();
-            let exp = newest.expires_at_ms.unwrap();
-            let raw_start = newest.updated_at_ms.max(newest.created_at_ms);
-            let start = if raw_start < exp {
-                raw_start
-            } else {
-                exp.saturating_sub(NOTIFICATION_TTL_MS)
-            };
-            let (ratio, alpha) = notification_fade_and_ratio(start, exp, now_ms);
-            let rem_ms = exp.saturating_sub(now_ms);
-            let bar_cells = 6usize;
-            let filled = ((ratio * bar_cells as f64).ceil() as usize)
-                .clamp(usize::from(rem_ms > 0), bar_cells);
-            (
-                format!(
-                    " {}{} ",
-                    "━".repeat(filled),
-                    "─".repeat(bar_cells.saturating_sub(filled))
-                ),
-                alpha,
-            )
+        let label_fit = trunc_to_width(&raw_label, transcript_area.width.saturating_sub(2) as usize);
+        let pill = format!("╭{label_fit}╮");
+        let w = (pill.width() as u16).min(transcript_area.width);
+        let (_, alpha) = newest_timed_toast_bar(&unresolved, now_ms, 0);
+        let pill_rgb = if is_single_copy {
+            p.alert_green
         } else {
-            (" ".to_string(), 1.0)
+            p.accent_secondary
         };
-        let chip = format!("{base_chip}{chip_bar}");
-        let w = (chip.width() as u16).min(transcript_area.width);
+        let bstyle = toast_surface_style_faded(th, pill_rgb, alpha);
+        let txt_style = toast_surface_style_faded(th, p.text_primary, alpha)
+            .add_modifier(Modifier::BOLD);
         let rect = Rect {
             x: transcript_area.x + transcript_area.width.saturating_sub(w),
             y: transcript_area.y,
@@ -979,61 +1029,84 @@ pub(crate) fn render_toasts(
         };
         frame.render_widget(Clear, rect);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                chip,
-                toast_surface_style_faded(th, p.accent_secondary, chip_alpha)
-                    .add_modifier(Modifier::BOLD),
-            ))),
+            Paragraph::new(Line::from(vec![
+                Span::styled("╭", bstyle),
+                Span::styled(label_fit, txt_style),
+                Span::styled("╮", bstyle),
+            ])),
             rect,
         );
         hit_map.toast_rects.push(rect);
         return;
     }
 
-    let raw_w = ((transcript_area.width as u32 * 44) / 100) as u16;
-    let strip_w = raw_w
-        .clamp(30, 48)
-        .min(transcript_area.width.saturating_sub(2));
-    let inner_w = strip_w.saturating_sub(2) as usize;
-    let mut y = if transcript_area.y == 0 {
-        0
+    if transcript_area.height < 6 && unresolved.len() > 1 {
+        let title_raw = format!(" ● {} alerts ", unresolved.len());
+        let body_raw = if show_keys {
+            "Alt+I inbox"
+        } else {
+            "Active notices"
+        };
+        let right_margin = u16::from(transcript_area.width > 14);
+        let max_w = 44u16
+            .min(transcript_area.width.saturating_sub(right_margin * 2))
+            .max(10)
+            .min(transcript_area.width);
+        let min_w = 18u16.min(max_w);
+        let natural_w = (2 + title_raw.width() + 2).max(2 + body_raw.width() + 2);
+        let strip_w = (natural_w as u16).clamp(min_w, max_w);
+        let inner_w = strip_w.saturating_sub(2) as usize;
+        let (timer_bar_opt, fade_alpha) = newest_timed_toast_bar(&unresolved, now_ms, inner_w);
+        let bstyle = toast_surface_style_faded(th, p.accent_secondary, fade_alpha);
+        let bg_style = toast_surface_style_faded(th, p.text_primary, fade_alpha);
+        let body_style = toast_surface_style_faded(th, p.text_muted, fade_alpha);
+        let max_title_w = inner_w.saturating_sub(1);
+        let title_str = trunc_to_width(&title_raw, max_title_w);
+        let dashes = inner_w.saturating_sub(1 + title_str.width());
+        let body_fit = trunc_to_width(body_raw, inner_w.saturating_sub(2));
+        let pad = inner_w.saturating_sub(2 + body_fit.width());
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("╭─", bstyle),
+                Span::styled(title_str, bg_style.add_modifier(Modifier::BOLD)),
+                Span::styled("─".repeat(dashes), bstyle),
+                Span::styled("╮", bstyle),
+            ]),
+            Line::from(vec![
+                Span::styled("│", bstyle),
+                Span::styled(format!(" {body_fit}{} ", " ".repeat(pad)), body_style),
+                Span::styled("│", bstyle),
+            ]),
+            render_toast_bottom_line(th, inner_w, bstyle, fade_alpha, timer_bar_opt),
+        ];
+        let rect = Rect {
+            x: transcript_area.x + transcript_area.width.saturating_sub(strip_w + right_margin),
+            y: transcript_area.y,
+            width: strip_w,
+            height: 3,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(Paragraph::new(lines).style(bg_style), rect);
+        hit_map.toast_rects.push(rect);
+        return;
+    }
+
+    let mut y = if transcript_area.y == 0 || transcript_area.height < 7 {
+        transcript_area.y
     } else {
         transcript_area.y + 1
     };
+    let right_margin = u16::from(transcript_area.width > 14);
+    let max_w = 44u16
+        .min(transcript_area.width.saturating_sub(right_margin * 2))
+        .max(10)
+        .min(transcript_area.width);
+    let min_w = 18u16.min(max_w);
 
     for toast in unresolved.iter().rev().take(MAX_VISIBLE_TOASTS) {
         if y + 3 > transcript_area.y + transcript_area.height {
             break;
         }
-        let rect = Rect {
-            x: transcript_area.x + transcript_area.width.saturating_sub(strip_w + 1),
-            y,
-            width: strip_w,
-            height: 3,
-        };
-        let sev_rgb = toast_severity_rgb(th, toast.severity);
-        let (timer_bar_opt, fade_alpha) = if let Some(exp) = toast.expires_at_ms {
-            let raw_start = toast.updated_at_ms.max(toast.created_at_ms);
-            let start = if raw_start < exp {
-                raw_start
-            } else {
-                exp.saturating_sub(NOTIFICATION_TTL_MS)
-            };
-            let (ratio, alpha) = notification_fade_and_ratio(start, exp, now_ms);
-            let rem_ms = exp.saturating_sub(now_ms);
-            let filled = if inner_w == 0 {
-                0
-            } else {
-                ((ratio * inner_w as f64).ceil() as usize)
-                    .clamp(usize::from(rem_ms > 0), inner_w)
-            };
-            (Some((filled, inner_w.saturating_sub(filled))), alpha)
-        } else {
-            (None, 1.0)
-        };
-        let bstyle = toast_surface_style_faded(th, sev_rgb, fade_alpha);
-        let bg_style = toast_surface_style_faded(th, p.text_primary, fade_alpha);
-        let body_style = toast_surface_style_faded(th, p.text_muted, fade_alpha);
         let repeat = if toast.repeat_count > 1 {
             format!(" ×{}", toast.repeat_count)
         } else {
@@ -1045,15 +1118,12 @@ pub(crate) fn render_toasts(
             .unwrap_or_default();
         let clean_title = strip_ansi_and_controls(&toast.title);
         let clean_body = strip_ansi_and_controls(&toast.body);
-        let prefix = " ● ";
+        let prefix = if toast.severity == ToastSeverity::Success {
+            " ✓ "
+        } else {
+            " ● "
+        };
         let suffix = format!("{prog}{repeat} ");
-        let max_title_w = inner_w.saturating_sub(1);
-        let avail_title = max_title_w.saturating_sub(prefix.width() + suffix.width());
-        let title_str = trunc_to_width(
-            &format!("{prefix}{}{suffix}", trunc_to_width(&clean_title, avail_title)),
-            max_title_w,
-        );
-        let dashes = inner_w.saturating_sub(1 + title_str.width());
         let hints = toast
             .actions
             .iter()
@@ -1074,23 +1144,41 @@ pub(crate) fn render_toasts(
         } else {
             format!("{clean_body} {hints}")
         };
+        let natural_title_w = 2 + prefix.width() + clean_title.width() + suffix.width() + 2;
+        let natural_body_w = 2 + body_raw.width() + 2;
+        let strip_w = (natural_title_w.max(natural_body_w) as u16).clamp(min_w, max_w);
+        let inner_w = strip_w.saturating_sub(2) as usize;
+        let rect = Rect {
+            x: transcript_area.x + transcript_area.width.saturating_sub(strip_w + right_margin),
+            y,
+            width: strip_w,
+            height: 3,
+        };
+        let sev_rgb = toast_severity_rgb(th, toast.severity);
+        let (timer_bar_opt, fade_alpha) = if let Some(exp) = toast.expires_at_ms {
+            let raw_start = toast.updated_at_ms.max(toast.created_at_ms);
+            let start = if raw_start < exp {
+                raw_start
+            } else {
+                exp.saturating_sub(NOTIFICATION_TTL_MS)
+            };
+            let (filled, empty, alpha) = toast_timer_bar(start, exp, now_ms, inner_w);
+            (Some((filled, empty)), alpha)
+        } else {
+            (None, 1.0)
+        };
+        let bstyle = toast_surface_style_faded(th, sev_rgb, fade_alpha);
+        let bg_style = toast_surface_style_faded(th, p.text_primary, fade_alpha);
+        let body_style = toast_surface_style_faded(th, p.text_muted, fade_alpha);
+        let max_title_w = inner_w.saturating_sub(1);
+        let avail_title = max_title_w.saturating_sub(prefix.width() + suffix.width());
+        let title_str = trunc_to_width(
+            &format!("{prefix}{}{suffix}", trunc_to_width(&clean_title, avail_title)),
+            max_title_w,
+        );
+        let dashes = inner_w.saturating_sub(1 + title_str.width());
         let body_fit = trunc_to_width(&body_raw, inner_w.saturating_sub(2));
         let pad = inner_w.saturating_sub(2 + body_fit.width());
-        let bottom_line = if let Some((filled, empty)) = timer_bar_opt {
-            let track_style = toast_surface_style_faded(th, p.rule_fg, fade_alpha);
-            Line::from(vec![
-                Span::styled("╰", bstyle),
-                Span::styled("━".repeat(filled), bstyle.add_modifier(Modifier::BOLD)),
-                Span::styled("─".repeat(empty), track_style),
-                Span::styled("╯", bstyle),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("╰", bstyle),
-                Span::styled("─".repeat(inner_w), bstyle),
-                Span::styled("╯", bstyle),
-            ])
-        };
         let lines = vec![
             Line::from(vec![
                 Span::styled("╭─", bstyle),
@@ -1103,7 +1191,7 @@ pub(crate) fn render_toasts(
                 Span::styled(format!(" {body_fit}{} ", " ".repeat(pad)), body_style),
                 Span::styled("│", bstyle),
             ]),
-            bottom_line,
+            render_toast_bottom_line(th, inner_w, bstyle, fade_alpha, timer_bar_opt),
         ];
         frame.render_widget(Clear, rect);
         frame.render_widget(Paragraph::new(lines).style(bg_style), rect);
@@ -1111,3 +1199,132 @@ pub(crate) fn render_toasts(
         y += 3;
     }
 }
+
+fn render_copy_tooltip(
+    frame: &mut Frame,
+    area: Rect,
+    view: &ClientViewState,
+    th: &ThemeStyles,
+    now_ms: u64,
+    hit_map: &mut UiHitMap,
+) {
+    let Some(ref tip) = view.copy_tooltip else {
+        return;
+    };
+    if now_ms >= tip.expires_at_ms || area.width < 10 || area.height == 0 {
+        return;
+    }
+    let p = &th.palette;
+    let (_, _, fade_alpha) = toast_timer_bar(tip.started_at_ms, tip.expires_at_ms, now_ms, 0);
+    let bstyle = toast_surface_style_faded(th, p.alert_green, fade_alpha);
+    let head_style = toast_surface_style_faded(th, p.text_primary, fade_alpha)
+        .add_modifier(Modifier::BOLD);
+    let meta_style = toast_surface_style_faded(th, p.text_muted, fade_alpha);
+
+    if area.height < 3 {
+        let label_fit = trunc_to_width(" ✓ Copied ", area.width.saturating_sub(2) as usize);
+        let box_w = (label_fit.width() as u16 + 2).min(area.width);
+        let x = tip
+            .anchor_col
+            .saturating_sub(1)
+            .clamp(area.x, area.x + area.width.saturating_sub(box_w));
+        let y = tip
+            .anchor_row
+            .clamp(area.y, area.y + area.height.saturating_sub(1));
+        let rect = Rect {
+            x,
+            y,
+            width: box_w,
+            height: 1,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("╭", bstyle),
+                Span::styled(label_fit, head_style),
+                Span::styled("╮", bstyle),
+            ])),
+            rect,
+        );
+        hit_map.toast_rects.push(rect);
+        return;
+    }
+
+    let head_raw = "✓ Copied";
+    let clean_summary = strip_ansi_and_controls(&tip.summary);
+    let repeat_suffix = if tip.repeat_count > 1 {
+        format!(" ×{}", tip.repeat_count)
+    } else {
+        String::new()
+    };
+    let detail_raw = if clean_summary.is_empty() {
+        repeat_suffix
+    } else {
+        format!(" · {clean_summary}{repeat_suffix}")
+    };
+    let full_w = head_raw.width() + detail_raw.width();
+    let box_w = ((full_w + 4) as u16).clamp(14.min(area.width), 38.min(area.width));
+    let inner_w = box_w.saturating_sub(2) as usize;
+
+    let (dom_x, dom_w) = if tip.bounds.width >= box_w
+        && tip.bounds.x >= area.x
+        && tip.bounds.x.saturating_add(tip.bounds.width) <= area.x.saturating_add(area.width)
+    {
+        (tip.bounds.x, tip.bounds.width)
+    } else {
+        (area.x, area.width)
+    };
+    let x = tip
+        .anchor_col
+        .saturating_sub(1)
+        .clamp(dom_x, dom_x + dom_w.saturating_sub(box_w));
+
+    let (dom_y, dom_h) = if tip.bounds.height >= 3
+        && tip.bounds.y >= area.y
+        && tip.bounds.y.saturating_add(tip.bounds.height) <= area.y.saturating_add(area.height)
+    {
+        (tip.bounds.y, tip.bounds.height)
+    } else {
+        (area.y, area.height)
+    };
+    let y = if tip.anchor_row >= dom_y.saturating_add(3) {
+        tip.anchor_row.saturating_sub(3)
+    } else if tip.anchor_row.saturating_add(4) <= dom_y.saturating_add(dom_h) {
+        tip.anchor_row.saturating_add(1)
+    } else {
+        tip.anchor_row
+            .clamp(dom_y, dom_y + dom_h.saturating_sub(3))
+    };
+
+    let (filled, empty, _) = toast_timer_bar(tip.started_at_ms, tip.expires_at_ms, now_ms, inner_w);
+    let content_w = inner_w.saturating_sub(2);
+    let head_fit = trunc_to_width(head_raw, content_w);
+    let detail_fit = trunc_to_width(&detail_raw, content_w.saturating_sub(head_fit.width()));
+    let pad = content_w.saturating_sub(head_fit.width() + detail_fit.width());
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("╭", bstyle),
+            Span::styled("─".repeat(inner_w), bstyle),
+            Span::styled("╮", bstyle),
+        ]),
+        Line::from(vec![
+            Span::styled("│", bstyle),
+            Span::styled(" ", meta_style),
+            Span::styled(head_fit, head_style),
+            Span::styled(detail_fit, meta_style),
+            Span::styled(format!("{} ", " ".repeat(pad)), meta_style),
+            Span::styled("│", bstyle),
+        ]),
+        render_toast_bottom_line(th, inner_w, bstyle, fade_alpha, Some((filled, empty))),
+    ];
+    let rect = Rect {
+        x,
+        y,
+        width: box_w,
+        height: 3,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).style(meta_style), rect);
+    hit_map.toast_rects.push(rect);
+}
+

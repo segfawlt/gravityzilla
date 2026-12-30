@@ -35,6 +35,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             app.view.drag_selection.active = false;
+            app.view.pending_copy_anchor = None;
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
@@ -207,6 +208,16 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 return Vec::new();
             }
 
+            if app
+                .view
+                .hit_map
+                .toast_rects
+                .iter()
+                .any(|r| rect_contains(*r, col, row))
+            {
+                return Vec::new();
+            }
+
             if app.view.leader_pinned {
                 let rail_hit = app
                     .view
@@ -302,16 +313,6 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 .is_some_and(|r| rect_contains(r, col, row))
             {
                 return crate::reduce::action::open_usage_modal(app, now_ms);
-            }
-
-            if app
-                .view
-                .hit_map
-                .toast_rects
-                .iter()
-                .any(|r| rect_contains(*r, col, row))
-            {
-                return Vec::new();
             }
             if app
                 .view
@@ -703,6 +704,9 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             }
             if app.view.drag_selection.active {
                 let _ = app.view.drag_selection.update_drag(col, row);
+                let release_col = app.view.drag_selection.head_col;
+                let release_row = app.view.drag_selection.head_row;
+                let sel_bounds = app.view.drag_selection.bounds;
                 let selected = if app.view.drag_selection.is_dragged() {
                     let pane_idx = match app.view.drag_selection.pane {
                         PaneId::LeftSessions => 0,
@@ -717,6 +721,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 };
                 app.view.drag_selection.active = false;
                 if !selected.is_empty() {
+                    app.view.pending_copy_anchor = Some((release_col, release_row, sel_bounds));
                     return vec![HubCommand::CopyOsc52(selected)];
                 }
             }

@@ -7885,6 +7885,9 @@ fn question_dock_does_not_pair_other_notes_or_fallback_on_mismatched_id() {
     assert!(txt.contains("No pending question"));
     assert!(!txt.contains("Fill form"));
 
+}
+
+#[test]
 fn vim_normal_composer_j_k_and_arrows_recall_prompt_history() {
     use crate::widgets::word_edit::VimMode;
 
@@ -7937,4 +7940,501 @@ fn vim_normal_composer_j_k_and_arrows_recall_prompt_history() {
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 200);
     assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
     assert_eq!(app.view.composer_editor.text(), "");
+}
+
+#[test]
+fn copy_toast_restyles_to_content_fit_neutral_bg_and_countdown() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Toast");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    app.view.push_copy_toast("hello\nworld", 1_000);
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    let rect = app.view.hit_map.toast_rects[0];
+    assert!(rect.width < 36, "expected content-fit width, got {}", rect.width);
+    assert_eq!(rect.height, 3);
+    let buf = term.backend().buffer();
+    let top: String = (rect.x..rect.x + rect.width)
+        .map(|x| buf[(x, rect.y)].symbol())
+        .collect();
+    let bot: String = (rect.x..rect.x + rect.width)
+        .map(|x| buf[(x, rect.y + 2)].symbol())
+        .collect();
+    assert!(top.contains("╭─") && top.contains("✓ Copied to clipboard") && top.contains("─╮"), "top={top:?}");
+    assert!(bot.starts_with('╰') && bot.contains('━') && bot.ends_with('╯'), "bot={bot:?}");
+    assert_eq!(
+        buf[(rect.x, rect.y)].bg,
+        crate::theme::to_ratatui_color(th.palette.canvas_bg)
+    );
+    assert_ne!(buf[(rect.x, rect.y)].bg, crate::theme::TOAST_BG);
+}
+
+#[test]
+fn fenced_code_blocks_border_chat_and_btw_without_polluting_copy_payload() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Code border");
+    let mut app = seed_app(vec![s1]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "```rust\nfn chat_fn() {}\n```".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+        det.active_btw_tab = Some("tab-1".into());
+        det.btw_tabs = vec![BtwTab {
+            id: "tab-1".into(),
+            index: 1,
+            model_name: "M1".into(),
+            conversation_id: None,
+            messages: vec![ChatMessage {
+                id: "b1".into(),
+                role: MessageRole::Assistant,
+                text: "```rust\nfn btw_fn() {}\n```".into(),
+                thought: None,
+                created_at_ms: 110,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+            working: false,
+            queued_prompts: Vec::new(),
+        }];
+    }
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    let buf = term.backend().buffer();
+    let pane = app.view.hit_map.pane_rects[1];
+    let mut chat_rows = Vec::new();
+    for y in pane.y..pane.y + pane.height {
+        let row: String = (pane.x..pane.x + pane.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        chat_rows.push(row.trim_end().to_string());
+    }
+    let chat_joined = chat_rows.join("\n");
+    assert!(chat_joined.contains("╭─ rust") && chat_joined.contains("╰"), "chat:\n{chat_joined}");
+    assert!(chat_rows.iter().any(|r| r.contains("│ fn chat_fn() {}") && r.ends_with('│')));
+    for (i, plain) in app.view.hit_map.pane_lines[1].iter().enumerate() {
+        assert_eq!(plain, &chat_rows[i], "pane_lines[{i}] diverged");
+    }
+
+    let btw_joined = app.view.hit_map.pane_lines[2].join("\n");
+    assert!(
+        btw_joined.contains("╭─ rust")
+            && btw_joined.contains("│ fn btw_fn() {}")
+            && btw_joined.contains('╰'),
+        "btw:\n{btw_joined}"
+    );
+
+    let chat_hit = app
+        .view
+        .hit_map
+        .code_copy_hitboxes
+        .iter()
+        .find(|(_, p)| p == "fn chat_fn() {}")
+        .cloned()
+        .expect("missing chat copy hitbox");
+    let btw_hit = app
+        .view
+        .hit_map
+        .code_copy_hitboxes
+        .iter()
+        .find(|(_, p)| p == "fn btw_fn() {}")
+        .cloned()
+        .expect("missing btw copy hitbox");
+
+    for (rect, expected) in [(chat_hit.0, "fn chat_fn() {}"), (btw_hit.0, "fn btw_fn() {}")] {
+        let cmds = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            1_100,
+        );
+        assert!(matches!(cmds.as_slice(), [HubCommand::CopyOsc52(p)] if p == expected));
+        assert!(!expected.contains('│'));
+    }
+}
+
+#[test]
+fn selection_copy_tooltip_anchors_near_drag_coalesces_occludes_and_expires() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Tooltip");
+    let mut app = seed_app(vec![s1]);
+    let body = (1..=12)
+        .map(|i| format!("Line {i}: alpha beta gamma"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: body,
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    let pane = app.view.hit_map.pane_rects[1];
+    let drag_row = pane.y + 8;
+    let start_col = pane.x + 3;
+    let end_col = pane.x + 12;
+
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row: drag_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end_col,
+            row: drag_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_010,
+    );
+    let cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end_col,
+            row: drag_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_020,
+    );
+    let copied = match cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => txt.clone(),
+        other => panic!("expected CopyOsc52, got {other:?}"),
+    };
+    assert!(app.view.pending_copy_anchor.is_some());
+    app.view.record_clipboard_copy(&copied, 1_020);
+    assert!(app.view.local_toasts.is_empty());
+    assert!(app.view.copy_tooltip.is_some());
+    assert!(app.has_active_timed_notifications(1_020));
+
+    let mut out2 = None;
+    term.draw(|f| {
+        out2 = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_020,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out2.unwrap());
+
+    let tip_rect = app.view.hit_map.toast_rects[0];
+    assert_eq!(tip_rect.height, 3);
+    assert!(tip_rect.x + tip_rect.width < 110, "tooltip should not sit top-right: {tip_rect:?}");
+    assert!(
+        drag_row < tip_rect.y || drag_row >= tip_rect.y + tip_rect.height,
+        "tooltip {tip_rect:?} covered selected row {drag_row}"
+    );
+    let buf = term.backend().buffer();
+    let tip_text: String = (tip_rect.y..tip_rect.y + tip_rect.height)
+        .flat_map(|y| (tip_rect.x..tip_rect.x + tip_rect.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(
+        tip_text.contains('╭')
+            && tip_text.contains("✓ Copied")
+            && tip_text.contains('╰')
+            && tip_text.contains('━')
+            && tip_text.contains('╯'),
+        "tip={tip_text:?}"
+    );
+
+    // Coalesce a second rapid selection copy into ×2.
+    app.view.pending_copy_anchor = Some((end_col, drag_row, pane));
+    app.view.record_clipboard_copy("second", 1_500);
+    assert_eq!(app.view.copy_tooltip.as_ref().unwrap().repeat_count, 2);
+    let mut out3 = None;
+    term.draw(|f| {
+        out3 = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_500,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out3.unwrap());
+    let tip_rect2 = app.view.hit_map.toast_rects[0];
+    let buf2 = term.backend().buffer();
+    let tip_text2: String = (tip_rect2.y..tip_rect2.y + tip_rect2.height)
+        .flat_map(|y| (tip_rect2.x..tip_rect2.x + tip_rect2.width).map(move |x| buf2[(x, y)].symbol()))
+        .collect();
+    assert!(tip_text2.contains("×2"), "expected ×2 in {tip_text2:?}");
+
+    // Clicking inside the tooltip rect is occluded, even over divider/usage/leader hitboxes.
+    app.view.hit_map.usage_hud_rect = Some(tip_rect2);
+    app.view.hit_map.right_rule_rect = Some(tip_rect2);
+    let occ_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tip_rect2.x + 1,
+            row: tip_rect2.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_510,
+    );
+    assert!(occ_cmds.is_empty());
+    assert!(matches!(app.modal, AppModal::None));
+    assert!(app.view.divider_drag.is_none());
+
+    // Plain left-down clears any stale pending_copy_anchor.
+    app.view.pending_copy_anchor = Some((start_col, drag_row, pane));
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pane.x,
+            row: pane.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_520,
+    );
+    assert!(app.view.pending_copy_anchor.is_none());
+
+    app.flush_expired_freezes(4_600);
+    assert!(app.view.copy_tooltip.is_none());
+    assert!(!app.has_active_timed_notifications(4_600));
+}
+
+#[test]
+fn copy_toast_and_tooltip_keep_borders_in_short_panes_and_no_bg_mode() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    let s1 = sample_session("s1", 1, "Edge");
+    let mut app = seed_app(vec![s1]);
+    app.view.show_right_dock = false;
+    app.view.push_copy_toast("abc", 1_000);
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut short_term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    let mut short_out = None;
+    short_term
+        .draw(|f| {
+            short_out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+    app.apply_frame_output(short_out.unwrap());
+    assert!(app.view.hit_map.pane_rects[1].height < 12);
+    let sbuf = short_term.backend().buffer();
+    let sscreen: String = (0..sbuf.area.height)
+        .flat_map(|y| (0..sbuf.area.width).map(move |x| sbuf[(x, y)].symbol()))
+        .collect();
+    assert!(sscreen.contains('╭') && sscreen.contains('╰'), "short screen:\n{sscreen}");
+    assert!(!sscreen.contains("[1 alerts]"), "borderless chip fallback used");
+
+    // Multi-alert summary inside height 3..6 also retains rounded border.
+    app.replica.active_toasts.push(agy_protocol::session::ToastRecord {
+        id: "t-short-2".into(),
+        dedupe_key: None,
+        session_id: None,
+        severity: agy_protocol::session::ToastSeverity::Warning,
+        title: "Heads up".into(),
+        body: "Check status".into(),
+        progress_pct: None,
+        repeat_count: 1,
+        actions: Vec::new(),
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+        expires_at_ms: Some(4_000),
+        resolved: false,
+    });
+    let mut tiny_term = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    let mut tiny_out = None;
+    tiny_term
+        .draw(|f| {
+            tiny_out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+    app.apply_frame_output(tiny_out.unwrap());
+    assert!(app.view.hit_map.pane_rects[1].height < 6);
+    let tbuf = tiny_term.backend().buffer();
+    let tscreen: String = (0..tbuf.area.height)
+        .flat_map(|y| (0..tbuf.area.width).map(move |x| tbuf[(x, y)].symbol()))
+        .collect();
+    assert!(
+        tscreen.contains('╭') && tscreen.contains("2 alerts") && tscreen.contains('╰'),
+        "tiny multi-alert screen:\n{tscreen}"
+    );
+
+    // no_bg mode keeps crisp borders without Modifier::REVERSED for both toast and tooltip.
+    let th_nobg = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(true),
+    );
+    app.replica.active_toasts.clear();
+    let mut nobg_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    nobg_term
+        .draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th_nobg, 1_000);
+        })
+        .unwrap();
+    let nbuf = nobg_term.backend().buffer();
+    let mut found_toast_border = false;
+    for y in 0..nbuf.area.height {
+        for x in 0..nbuf.area.width {
+            let cell = &nbuf[(x, y)];
+            if matches!(cell.symbol(), "╭" | "─" | "╮" | "│" | "╰" | "╯") {
+                found_toast_border = true;
+                assert!(
+                    !cell.modifier.contains(ratatui::style::Modifier::REVERSED),
+                    "toast border at ({x},{y}) used REVERSED in no_bg"
+                );
+            }
+        }
+    }
+    assert!(found_toast_border);
+
+    app.view.push_selection_copy_tooltip(
+        20,
+        10,
+        Rect::new(0, 0, 100, 20),
+        "hello",
+        1_100,
+    );
+    nobg_term
+        .draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th_nobg, 1_100);
+        })
+        .unwrap();
+    let nbuf2 = nobg_term.backend().buffer();
+    let mut found_tip_border = false;
+    for y in 0..nbuf2.area.height {
+        for x in 0..nbuf2.area.width {
+            let cell = &nbuf2[(x, y)];
+            if matches!(cell.symbol(), "╭" | "─" | "╮" | "│" | "╰" | "╯") {
+                found_tip_border = true;
+                assert!(
+                    !cell.modifier.contains(ratatui::style::Modifier::REVERSED),
+                    "tooltip border at ({x},{y}) used REVERSED in no_bg"
+                );
+            }
+        }
+    }
+    assert!(found_tip_border);
+
+    // Ultra-short (< 3 rows) renders a 1-row rounded pill with no REVERSED fill in no_bg.
+    app.view.push_copy_toast("abc", 1_100);
+    let mut pill_term = Terminal::new(TestBackend::new(24, 2)).unwrap();
+    let mut pill_hit = crate::state::view::UiHitMap::default();
+    pill_term
+        .draw(|f| {
+            crate::ui::render_toasts(
+                f,
+                Rect::new(0, 0, 24, 2),
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th_nobg,
+                1_100,
+                &mut pill_hit,
+            );
+        })
+        .unwrap();
+    let pbuf = pill_term.backend().buffer();
+    let prow: String = (0..pbuf.area.width).map(|x| pbuf[(x, 0)].symbol()).collect();
+    assert!(prow.contains("╭ ✓ Copied ╮"), "pill row={prow:?}");
+    assert!(!pill_hit.toast_rects.is_empty());
+    for x in 0..pbuf.area.width {
+        if matches!(pbuf[(x, 0)].symbol(), "╭" | "╮") {
+            assert!(!pbuf[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED));
+        }
+    }
 }
