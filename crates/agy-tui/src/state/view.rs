@@ -340,6 +340,7 @@ fn generate_client_id() -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiHitMap {
+    pub frame_width: u16,
     pub pane_rects: [Rect; 3],
     pub slot_left: Option<Rect>,
     pub slot_center: Rect,

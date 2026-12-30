@@ -632,7 +632,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
         VimMode::Insert => match key.code {
             KeyCode::Esc => {
                 if app.view.btw_editor.is_empty() && app.view.fullscreen_btw {
-                    app.view.fullscreen_btw = false;
+                    crate::reduce::action::exit_fullscreen_btw(app);
                     return Vec::new();
                 }
                 app.view.btw_editor.enter_normal_mode();
@@ -706,7 +706,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                     ) {
                         app.view.btw_editor.enter_normal_mode();
                     } else if app.view.fullscreen_btw {
-                        app.view.fullscreen_btw = false;
+                        crate::reduce::action::exit_fullscreen_btw(app);
                     } else {
                         app.set_focus(FocusPane::CenterComposer);
                     }
@@ -748,7 +748,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         && app.view.btw_editor.is_empty() =>
                 {
                     if app.view.fullscreen_btw {
-                        app.view.fullscreen_btw = false;
+                        crate::reduce::action::exit_fullscreen_btw(app);
                     } else {
                         app.set_focus(FocusPane::CenterComposer);
                     }

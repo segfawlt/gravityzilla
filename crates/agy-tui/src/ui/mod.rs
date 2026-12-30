@@ -285,6 +285,7 @@ pub fn render(
             left_row_count,
         };
     }
+    hit_map.frame_width = area.width;
 
     frame.render_widget(Paragraph::new("").style(theme.canvas_style()), area);
 

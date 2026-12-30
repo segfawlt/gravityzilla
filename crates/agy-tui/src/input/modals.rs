@@ -921,14 +921,16 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('h') => {
-            crate::reduce::action::focus_left_sidebar(app, now_ms);
+            crate::reduce::action::move_focus_horizontal(app, -1, now_ms);
             Vec::new()
         }
         KeyCode::Char('l') => {
             app.view.fullscreen_btw = false;
             app.view.show_right_dock = true;
             app.view.right_dock_mode = RightDockMode::Margin;
-            app.set_focus(FocusPane::RightDock);
+            if app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80 {
+                app.set_focus(FocusPane::RightDock);
+            }
             Vec::new()
         }
         KeyCode::Char('H') => {
@@ -939,11 +941,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('b') => {
-            app.view.show_right_dock = true;
-            app.view.right_dock_mode = match app.view.right_dock_mode {
-                RightDockMode::Margin | RightDockMode::History => RightDockMode::Btw,
-                RightDockMode::Btw => RightDockMode::Margin,
-            };
+            crate::reduce::action::toggle_btw_dock(app);
             Vec::new()
         }
         KeyCode::Char('f') => {
@@ -1780,10 +1778,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                 ),
                 "folder" => crate::reduce::action::open_folder_picker(app, true, false, now_ms),
                 "btw" => {
-                    app.view.right_dock_mode = match app.view.right_dock_mode {
-                        RightDockMode::Margin | RightDockMode::History => RightDockMode::Btw,
-                        RightDockMode::Btw => RightDockMode::Margin,
-                    };
+                    crate::reduce::action::toggle_btw_dock(app);
                     Vec::new()
                 }
                 "model" => {
