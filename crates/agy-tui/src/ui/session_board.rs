@@ -1159,7 +1159,7 @@ fn render_margin_peek_overlay(
     let probe_lines = build_margin_summary_lines(
         cached_margin,
         MarginRenderOpts {
-            inner_width: 64,
+            inner_width: 68,
             plan_cap: None,
             in_modal: true,
             session_title,
