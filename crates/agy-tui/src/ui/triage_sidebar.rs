@@ -1,25 +1,44 @@
 use std::collections::BTreeSet;
 
-use agy_protocol::session::{SessionId, SessionPhase, SessionSummaryLite};
+use agy_protocol::session::{SessionId, SessionPhase, SessionSummaryLite, ToastSeverity};
 use agy_protocol::triage::{TriageAlert, TriageBucket};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::spinner_frame;
 use crate::markdown::pad_line_full_width;
+use crate::queries::sessions::{resolve_sidebar_folders, shortcuts_visible, sidebar_sessions};
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
-use crate::theme::{ThemeStyles, to_ratatui_color};
-use crate::queries::sessions::{resolve_sidebar_folders, shortcuts_visible, sidebar_sessions};
-use crate::ui::{
-    card_tint_for_bucket, inner_h_margin, line_plain_text, phase_badge, render_horizontal_rule,
-    trunc_to_width, truncate_chars, wrap_display_width,
-};
+use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
+use crate::ui::{line_plain_text, render_horizontal_rule, truncate_chars};
 use crate::widgets::details_parser::strip_ansi_and_controls;
+
+const MIN_CLOSE_GAP: usize = 2;
+const MIN_INFO_GAP: usize = 2;
+
+struct SidebarRow {
+    line: Line<'static>,
+    hit: Option<(SessionId, bool, bool)>,
+}
+
+fn sidebar_inner_rect(area: Rect) -> Rect {
+    if area.width > 2 {
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width - 1,
+            height: area.height,
+        }
+    } else {
+        area
+    }
+}
 
 fn bucket_short_label(bucket: TriageBucket) -> &'static str {
     match bucket {
@@ -30,10 +49,207 @@ fn bucket_short_label(bucket: TriageBucket) -> &'static str {
     }
 }
 
-fn visual_selected_set(
-    view: &ClientViewState,
-    visible: &[&SessionSummaryLite],
-) -> BTreeSet<usize> {
+fn to_single_line_text(raw: &str) -> String {
+    strip_ansi_and_controls(raw)
+        .chars()
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_card_title(
+    raw_title: &str,
+    line1_max_w: usize,
+    line2_max_w: usize,
+) -> (String, Option<String>) {
+    let cleaned = to_single_line_text(raw_title);
+    let clean = if cleaned.is_empty() {
+        "(untitled)".to_string()
+    } else {
+        cleaned
+    };
+    let max1 = line1_max_w.max(1);
+    let max2 = line2_max_w.max(1);
+    if clean.width() <= max1 {
+        return (clean, None);
+    }
+
+    let mut cur_w = 0usize;
+    let mut last_space: Option<usize> = None;
+    let mut split_at: Option<usize> = None;
+    for (idx, ch) in clean.char_indices() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + cw > max1 {
+            if ch == ' ' {
+                split_at = Some(idx);
+            } else if let Some(sp) = last_space {
+                split_at = Some(sp);
+            } else if idx > 0 {
+                split_at = Some(idx);
+            } else {
+                split_at = Some(ch.len_utf8());
+            }
+            break;
+        }
+        if ch == ' ' {
+            last_space = Some(idx);
+        }
+        cur_w += cw;
+    }
+
+    let byte_idx = split_at.unwrap_or(clean.len());
+    let line1 = clean[..byte_idx].trim_end().to_string();
+    let rest = clean[byte_idx..].trim_start();
+    if line1.is_empty() {
+        return (truncate_chars(&clean, max1), None);
+    }
+    if rest.is_empty() {
+        return (line1, None);
+    }
+    let line2 = if rest.width() <= max2 {
+        rest.to_string()
+    } else {
+        truncate_chars(rest, max2)
+    };
+    (line1, Some(line2))
+}
+
+fn finish_truncated_spans(
+    mut out: Vec<Span<'static>>,
+    mut used: usize,
+    fallback_style: Style,
+) -> (Vec<Span<'static>>, usize) {
+    while let Some(last) = out.last_mut() {
+        let trimmed = last.content.trim_end();
+        if trimmed.len() == last.content.len() {
+            break;
+        }
+        let dropped = last.content.width().saturating_sub(trimmed.width());
+        used = used.saturating_sub(dropped);
+        if trimmed.is_empty() {
+            out.pop();
+        } else {
+            last.content = std::borrow::Cow::Owned(trimmed.to_string());
+            break;
+        }
+    }
+    let ellipsis_style = out.last().map(|sp| sp.style).unwrap_or(fallback_style);
+    out.push(Span::styled("…".to_string(), ellipsis_style));
+    (out, used + 1)
+}
+
+fn clamp_styled_parts(parts: Vec<(String, Style)>, max_w: usize) -> (Vec<Span<'static>>, usize) {
+    if max_w == 0 || parts.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let total_w: usize = parts.iter().map(|(s, _)| s.width()).sum();
+    if total_w <= max_w {
+        let spans = parts
+            .into_iter()
+            .map(|(s, st)| Span::styled(s, st))
+            .collect();
+        return (spans, total_w);
+    }
+    let fallback_style = parts[0].1;
+    if max_w == 1 {
+        return (vec![Span::styled("…".to_string(), fallback_style)], 1);
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let limit = max_w - 1;
+    let mut remaining_non_empty = false;
+    for (idx, (s, st)) in parts.iter().enumerate() {
+        if used >= limit {
+            remaining_non_empty = parts[idx..].iter().any(|(rem, _)| !rem.is_empty());
+            break;
+        }
+        let mut buf = String::new();
+        for ch in s.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > limit {
+                if !buf.is_empty() {
+                    out.push(Span::styled(buf, *st));
+                }
+                return finish_truncated_spans(out, used, fallback_style);
+            }
+            buf.push(ch);
+            used += cw;
+        }
+        if !buf.is_empty() {
+            out.push(Span::styled(buf, *st));
+        }
+    }
+    if remaining_non_empty {
+        return finish_truncated_spans(out, used, fallback_style);
+    }
+    (out, used)
+}
+
+fn join_styled_parts(parts: Vec<(String, Style)>) -> Vec<(String, Style)> {
+    let mut joined = Vec::with_capacity(parts.len().saturating_mul(2));
+    for (idx, (txt, st)) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            joined.push((" ".to_string(), Style::default()));
+        }
+        joined.push((txt, st));
+    }
+    joined
+}
+
+fn format_info_row(
+    bar: &Span<'static>,
+    num_width: usize,
+    info_left: Option<Vec<(String, Style)>>,
+    status_right: Vec<(String, Style)>,
+    inner_w: usize,
+    row_style: Style,
+) -> Line<'static> {
+    let sub_indent_w = 1 + num_width + 1;
+    let avail = inner_w.saturating_sub(sub_indent_w);
+    let mut spans = vec![bar.clone(), Span::raw(" ".repeat(num_width + 1))];
+
+    if status_right.is_empty() {
+        if let Some(left_parts) = info_left {
+            let (left_spans, _) = clamp_styled_parts(left_parts, avail);
+            spans.extend(left_spans);
+        }
+        return Line::from(spans).style(row_style);
+    }
+
+    let (right_spans, right_w) = clamp_styled_parts(join_styled_parts(status_right), avail);
+    if let Some(left_parts) = info_left {
+        let min_gap = if avail.saturating_sub(right_w) > MIN_INFO_GAP {
+            MIN_INFO_GAP
+        } else {
+            1
+        };
+        let left_max = avail.saturating_sub(right_w + min_gap);
+        let (left_spans, left_w) = clamp_styled_parts(left_parts, left_max);
+        let gap = avail.saturating_sub(left_w + right_w);
+        spans.extend(left_spans);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.extend(right_spans);
+    } else {
+        let gap = avail.saturating_sub(right_w);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.extend(right_spans);
+    }
+    Line::from(spans).style(row_style)
+}
+
+fn visual_selected_set(view: &ClientViewState, visible: &[&SessionSummaryLite]) -> BTreeSet<usize> {
     let mut set = BTreeSet::new();
     let Some(anchor_key) = view.visual_select.anchor_key() else {
         return set;
@@ -69,142 +285,248 @@ fn resolve_display_slot(view: &ClientViewState, s: &SessionSummaryLite) -> Optio
         .filter(|slot| !view.frozen_slots.slot_map().contains_key(slot))
 }
 
-fn margin_preview_lines(
-    s: &SessionSummaryLite,
-    th: &ThemeStyles,
-    bar: &Span<'static>,
-    row_style: Style,
-    inner_w: usize,
-) -> Vec<Line<'static>> {
-    let p = &th.palette;
-    let mp = &s.margin_preview;
-    let budget = inner_w.saturating_sub(3).max(4);
-    let mut out = Vec::with_capacity(2);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPrimaryStatus {
+    Working,
+    Aborted,
+    Failed,
+    BlockerFailed,
+    NeedsInput,
+    Blocked,
+    Unblocked,
+    NextStep,
+    Caveats { unverified: bool },
+    UnreadFinished,
+    WaitingOrParked,
+    None,
+}
 
-    // Line 1: Margin goal + stance/take_label
-    let stance_tag = mp.stance.as_deref().or(mp.take_label.as_deref()).map(|raw| {
-        let clean = strip_ansi_and_controls(raw);
-        let (glyph, col) = if !mp.take_ok
-            || matches!(
-                mp.stance.as_deref().map(str::to_ascii_lowercase).as_deref(),
-                Some("against" | "block")
-            ) {
-            ("✗", to_ratatui_color(p.alert_red))
-        } else if matches!(
-            mp.stance.as_deref().map(str::to_ascii_lowercase).as_deref(),
-            Some("concern" | "warn" | "pushback")
-        ) {
-            ("!", to_ratatui_color(p.alert_amber))
+fn classify_card_primary_status(
+    s: &SessionSummaryLite,
+    eff_phase: SessionPhase,
+    eff_bucket: Option<TriageBucket>,
+    outcome_kind_norm: Option<&str>,
+) -> CardPrimaryStatus {
+    if eff_phase == SessionPhase::Working {
+        CardPrimaryStatus::Working
+    } else if eff_phase == SessionPhase::Aborted {
+        CardPrimaryStatus::Aborted
+    } else if eff_phase == SessionPhase::Failed {
+        CardPrimaryStatus::Failed
+    } else if matches!(s.triage.alert, Some(TriageAlert::BlockerFailed { .. })) {
+        CardPrimaryStatus::BlockerFailed
+    } else if eff_phase == SessionPhase::WaitingInput
+        || s.has_pending_prompt
+        || matches!(outcome_kind_norm, Some("needs_input"))
+        || (eff_bucket == Some(TriageBucket::NeedsDecision)
+            && !s.unread_done
+            && outcome_kind_norm.is_none()
+            && s.triage.alert.is_none())
+    {
+        CardPrimaryStatus::NeedsInput
+    } else if matches!(outcome_kind_norm, Some("blocked" | "fail" | "error")) {
+        CardPrimaryStatus::Blocked
+    } else if matches!(s.triage.alert, Some(TriageAlert::UnblockedBy { .. })) {
+        CardPrimaryStatus::Unblocked
+    } else if matches!(outcome_kind_norm, Some("next_step")) {
+        CardPrimaryStatus::NextStep
+    } else if matches!(
+        outcome_kind_norm,
+        Some("caveats" | "warn" | "pause" | "partial")
+    ) {
+        let unverified = s
+            .margin_preview
+            .outcome_label
+            .as_deref()
+            .is_some_and(|l| l.trim().eq_ignore_ascii_case("unverified"));
+        CardPrimaryStatus::Caveats { unverified }
+    } else if s.unread_done {
+        CardPrimaryStatus::UnreadFinished
+    } else if !s.triage.waiting_on.is_empty() || eff_bucket == Some(TriageBucket::Parked) {
+        CardPrimaryStatus::WaitingOrParked
+    } else {
+        CardPrimaryStatus::None
+    }
+}
+
+fn resolve_card_accent(
+    primary: CardPrimaryStatus,
+    unread_done: bool,
+    tombstoned: bool,
+    is_active: bool,
+    is_busy: bool,
+) -> Option<ToastSeverity> {
+    if tombstoned || is_active || is_busy || !unread_done {
+        return None;
+    }
+    match primary {
+        CardPrimaryStatus::Aborted
+        | CardPrimaryStatus::Failed
+        | CardPrimaryStatus::BlockerFailed
+        | CardPrimaryStatus::Blocked => Some(ToastSeverity::Error),
+        CardPrimaryStatus::NeedsInput | CardPrimaryStatus::Caveats { .. } => {
+            Some(ToastSeverity::Warning)
+        }
+        CardPrimaryStatus::Unblocked
+        | CardPrimaryStatus::NextStep
+        | CardPrimaryStatus::UnreadFinished
+        | CardPrimaryStatus::WaitingOrParked
+        | CardPrimaryStatus::None
+        | CardPrimaryStatus::Working => Some(ToastSeverity::Success),
+    }
+}
+
+fn build_status_right_parts(
+    s: &SessionSummaryLite,
+    eff_bucket: Option<TriageBucket>,
+    primary: CardPrimaryStatus,
+    tombstoned: bool,
+    th: &ThemeStyles,
+    now_ms: u64,
+) -> Vec<(String, Style)> {
+    if tombstoned {
+        return vec![("· archived".to_string(), th.muted_style())];
+    }
+    let is_busy = primary == CardPrimaryStatus::Working;
+    let mp = &s.margin_preview;
+    let pill_opt = (mp.steps_total > 0).then(|| {
+        let pill_tone = if is_busy || mp.steps_done < mp.steps_total {
+            SemanticTone::AccentPrimary
+        } else if s.unread_done
+            && matches!(
+                primary,
+                CardPrimaryStatus::Unblocked
+                    | CardPrimaryStatus::NextStep
+                    | CardPrimaryStatus::UnreadFinished
+            )
+        {
+            SemanticTone::HealthyGreen
         } else {
-            ("✓", to_ratatui_color(p.alert_green))
+            SemanticTone::NeutralMuted
         };
-        (format!("{glyph} {clean}"), col)
+        (
+            format!("{}/{}", mp.steps_done, mp.steps_total),
+            th.tone_style(pill_tone, false),
+        )
     });
 
-    let goal_from_margin = mp
-        .goal
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .map(strip_ansi_and_controls);
-    let busy_step_clean = s
-        .busy_step
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(strip_ansi_and_controls);
-    let used_busy_as_goal = goal_from_margin.is_none() && busy_step_clean.is_some();
-    let goal_clean = goal_from_margin.or_else(|| busy_step_clean.clone());
-
-    if goal_clean.is_some() || stance_tag.is_some() {
-        let mut spans = vec![bar.clone(), Span::raw(" ")];
-        let tag_w = stance_tag
-            .as_ref()
-            .map(|(t, _)| t.width() + 1)
-            .unwrap_or(0);
-        if let Some(goal) = goal_clean {
-            let g_fit = trunc_to_width(&goal, budget.saturating_sub(tag_w).max(4));
-            spans.push(Span::styled(g_fit, th.muted_style()));
-            if stance_tag.is_some() {
-                spans.push(Span::raw(" "));
-            }
-        }
-        if let Some((tag, col)) = stance_tag {
-            let t_fit = trunc_to_width(&tag, budget);
-            spans.push(Span::styled(t_fit, Style::default().fg(col)));
-        }
-        out.push(Line::from(spans).style(row_style));
+    if is_busy {
+        let spin = spinner_frame(now_ms);
+        return if let Some(pill) = pill_opt {
+            vec![
+                pill,
+                (
+                    spin.to_string(),
+                    th.tone_style(SemanticTone::AccentPrimary, false),
+                ),
+            ]
+        } else {
+            vec![(
+                format!("{spin} working"),
+                th.tone_style(SemanticTone::AccentPrimary, false),
+            )]
+        };
     }
 
-    // Line 2: steps_done/steps_total + outcome_label + diag/watchdog indicators
-    let mut parts: Vec<(String, Style)> = Vec::new();
-    if mp.steps_total > 0 {
-        let col = if mp.steps_done == mp.steps_total {
-            to_ratatui_color(p.alert_green)
-        } else {
-            to_ratatui_color(p.accent_primary)
-        };
-        parts.push((
-            format!("{}/{}", mp.steps_done, mp.steps_total),
-            Style::default().fg(col),
-        ));
-    }
-    if let Some(ref outcome) = mp.outcome_label
-        && !outcome.trim().is_empty()
-    {
-        let st = if mp.outcome_kind.is_some() {
-            th.tone_style(
-                crate::queries::telemetry::outcome_tone(mp.outcome_kind.as_deref(), None),
-                false,
-            )
-        } else {
-            th.muted_style()
-        };
-        parts.push((strip_ansi_and_controls(outcome.trim()), st));
-    } else if matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
-        && !used_busy_as_goal
-        && let Some(ref step) = busy_step_clean
-    {
-        parts.push((step.clone(), th.muted_style()));
-    }
+    let mut parts = Vec::new();
     if !mp.diag_ok || mp.diag_errors > 0 {
-        let label = if mp.diag_errors > 0 {
-            format!("diag:{}", mp.diag_errors)
+        let lbl = if mp.diag_errors > 0 {
+            format!("diag ✗{}", mp.diag_errors)
         } else {
-            "!diag".to_string()
+            "diag ✗".to_string()
         };
-        parts.push((
-            label,
-            th.tone_style(crate::theme::SemanticTone::CriticalRed, false),
-        ));
+        parts.push((lbl, th.tone_style(SemanticTone::CriticalRed, false)));
     }
     if !mp.watchdog_ok {
         parts.push((
             "!watch".to_string(),
-            th.tone_style(crate::theme::SemanticTone::WarningAmber, false),
+            th.tone_style(SemanticTone::WarningAmber, false),
         ));
     }
-    if !parts.is_empty() {
-        let mut spans = vec![bar.clone(), Span::raw(" ")];
-        let mut used = 0usize;
-        for (idx, (txt, st)) in parts.into_iter().enumerate() {
-            let sep = if idx > 0 { " · " } else { "" };
-            let rem = budget.saturating_sub(used + sep.width());
-            if rem == 0 {
-                break;
-            }
-            if !sep.is_empty() {
-                spans.push(Span::styled(sep, th.muted_style()));
-                used += sep.width();
-            }
-            let fit = trunc_to_width(&txt, rem);
-            used += fit.width();
-            spans.push(Span::styled(fit, st));
-        }
-        out.push(Line::from(spans).style(row_style));
+    if let Some(pill) = pill_opt {
+        parts.push(pill);
     }
 
-    out
+    match primary {
+        CardPrimaryStatus::Working => {}
+        CardPrimaryStatus::Aborted => {
+            parts.push((
+                "✗ aborted".to_string(),
+                th.tone_style(SemanticTone::CriticalRed, false),
+            ));
+        }
+        CardPrimaryStatus::Failed => {
+            parts.push((
+                "✗ failed".to_string(),
+                th.tone_style(SemanticTone::CriticalRed, false),
+            ));
+        }
+        CardPrimaryStatus::BlockerFailed => {
+            parts.push((
+                "! blocker failed".to_string(),
+                th.tone_style(SemanticTone::CriticalRed, false),
+            ));
+        }
+        CardPrimaryStatus::NeedsInput => {
+            parts.push((
+                "? need input".to_string(),
+                th.tone_style(SemanticTone::WarningAmber, false),
+            ));
+        }
+        CardPrimaryStatus::Blocked => {
+            parts.push((
+                "✗ blocked".to_string(),
+                th.tone_style(SemanticTone::CriticalRed, false),
+            ));
+        }
+        CardPrimaryStatus::Unblocked => {
+            parts.push((
+                "✓ unblocked".to_string(),
+                th.tone_style(SemanticTone::HealthyGreen, false),
+            ));
+        }
+        CardPrimaryStatus::NextStep => {
+            let tone = if s.unread_done {
+                SemanticTone::HealthyGreen
+            } else {
+                SemanticTone::NeutralMuted
+            };
+            parts.push(("→ next step".to_string(), th.tone_style(tone, false)));
+        }
+        CardPrimaryStatus::Caveats { unverified } => {
+            let label = if unverified {
+                "! unverified"
+            } else {
+                "! caveats"
+            };
+            parts.push((
+                label.to_string(),
+                th.tone_style(SemanticTone::WarningAmber, false),
+            ));
+        }
+        CardPrimaryStatus::UnreadFinished => {
+            parts.push((
+                "✓ finished".to_string(),
+                th.tone_style(SemanticTone::HealthyGreen, false),
+            ));
+        }
+        CardPrimaryStatus::WaitingOrParked => {
+            if !s.triage.waiting_on.is_empty() {
+                parts.push((
+                    format!("wait:{}", s.triage.waiting_on.len()),
+                    th.tone_style(SemanticTone::WarningAmber, false),
+                ));
+            }
+            if eff_bucket == Some(TriageBucket::Parked) {
+                parts.push((
+                    "⏸ parked".to_string(),
+                    Style::default().fg(to_ratatui_color(th.palette.accent_tertiary)),
+                ));
+            }
+        }
+        CardPrimaryStatus::None => {}
+    }
+    parts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,23 +545,51 @@ pub fn render_triage_sidebar(
     }
     let p = &th.palette;
     let show_keys = shortcuts_visible(view, modal);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
     let visible = sidebar_sessions(replica, view, now_ms);
     let visible_count = visible
         .iter()
         .filter(|s| !view.frozen_slots.is_tombstoned(&s.id) && !s.lifecycle.is_archived())
         .count();
+    let left_focused = view.focus == FocusPane::LeftSessions;
+    let vis_sel = visual_selected_set(view, &visible);
+    let active_vis_count = vis_sel
+        .iter()
+        .filter(|&&i| {
+            visible.get(i).is_some_and(|s| {
+                !view.frozen_slots.is_tombstoned(&s.id) && !s.lifecycle.is_archived()
+            })
+        })
+        .count();
+    let show_visual_footer =
+        left_focused && view.visual_select.is_active() && active_vis_count > 0 && area.height >= 6;
 
-    let hdr_inner = inner_h_margin(chunks[0]);
-    let mut hdr_spans = vec![Span::styled("Sessions", th.heading_style())];
+    let constraints = if show_visual_footer {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ]
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let hdr_inner = sidebar_inner_rect(chunks[0]);
+    let mut hdr_spans = vec![Span::styled(
+        "Sessions",
+        Style::default()
+            .fg(to_ratatui_color(p.accent_primary))
+            .add_modifier(Modifier::BOLD),
+    )];
     if let Some(bucket) = view.triage_bucket_filter {
         hdr_spans.push(Span::styled(
             format!(" [{}]", bucket_short_label(bucket)),
@@ -248,7 +598,7 @@ pub fn render_triage_sidebar(
     }
     if let Some(ref cluster) = view.cluster_filter {
         hdr_spans.push(Span::styled(
-            format!(" [{}]", strip_ansi_and_controls(cluster)),
+            format!(" [{}]", to_single_line_text(cluster)),
             Style::default().fg(to_ratatui_color(p.accent_tertiary)),
         ));
     }
@@ -275,9 +625,21 @@ pub fn render_triage_sidebar(
         Paragraph::new(Line::from(hdr_spans)).style(th.canvas_style()),
         hdr_inner,
     );
-    render_horizontal_rule(frame, chunks[1], th.rule_style(false));
+    render_horizontal_rule(frame, sidebar_inner_rect(chunks[1]), th.rule_style(false));
 
-    let body_inner = inner_h_margin(chunks[2]);
+    if show_visual_footer {
+        render_horizontal_rule(frame, sidebar_inner_rect(chunks[3]), th.rule_style(false));
+        let footer_line = Line::from(Span::styled(
+            format!("VISUAL ({active_vis_count})"),
+            th.muted_style(),
+        ));
+        frame.render_widget(
+            Paragraph::new(footer_line).style(th.canvas_style()),
+            sidebar_inner_rect(chunks[4]),
+        );
+    }
+
+    let body_inner = sidebar_inner_rect(chunks[2]);
     if body_inner.height == 0 || body_inner.width == 0 {
         return (0, 0);
     }
@@ -288,12 +650,18 @@ pub fn render_triage_sidebar(
     } else {
         view.left_cursor_idx.min(visible.len() - 1)
     };
-    let vis_sel = visual_selected_set(view, &visible);
-    let left_focused = view.focus == FocusPane::LeftSessions;
+    let slot_strs: Vec<String> = visible
+        .iter()
+        .map(|s| {
+            resolve_display_slot(view, s)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "·".to_string())
+        })
+        .collect();
+    let num_width = slot_strs.iter().map(|st| st.width()).max().unwrap_or(1).max(1);
     let inner_w = body_inner.width as usize;
-    let spacer = visible.len() * 4 < body_inner.height as usize;
 
-    let mut rows: Vec<(Line<'static>, Option<(SessionId, bool)>)> = Vec::new();
+    let mut rows: Vec<SidebarRow> = Vec::new();
     let mut last_folder_key: Option<&str> = None;
     let mut header_row_idx = 0usize;
     let mut cursor_min_top = 0usize;
@@ -313,25 +681,32 @@ pub fn render_triage_sidebar(
         let folder_label = folder
             .map(|f| f.label.as_str())
             .unwrap_or("(unknown folder)");
-        let folder_wt = folder.and_then(|f| f.worktree.as_deref());
 
         let first_in_folder = if last_folder_key != Some(folder_key) {
-            if last_folder_key.is_some()
-                && rows.last().is_some_and(|(line, _)| !line.spans.is_empty())
-            {
-                rows.push((Line::from(""), None));
+            if last_folder_key.is_some() {
+                rows.push(SidebarRow {
+                    line: Line::from(""),
+                    hit: None,
+                });
             }
             header_row_idx = rows.len();
-            let hdr_txt = truncate_chars(&strip_ansi_and_controls(folder_label), inner_w);
-            rows.push((
-                Line::from(Span::styled(hdr_txt, th.repo_header_style())),
-                None,
-            ));
+            let hdr_txt = truncate_chars(&to_single_line_text(folder_label), inner_w);
+            rows.push(SidebarRow {
+                line: Line::from(Span::styled(hdr_txt, th.sidebar_repo_label_style())),
+                hit: None,
+            });
             last_folder_key = Some(folder_key);
             true
         } else {
             false
         };
+
+        if !first_in_folder {
+            rows.push(SidebarRow {
+                line: Line::from(""),
+                hit: None,
+            });
+        }
 
         let row_start = rows.len();
         let card_min_top = if first_in_folder {
@@ -339,12 +714,33 @@ pub fn render_triage_sidebar(
         } else {
             row_start
         };
+
+        let is_busy = !tombstoned && eff_phase == SessionPhase::Working;
         let is_active = !tombstoned && view.viewed_session_id() == Some(&s.id);
         let is_cursor = !tombstoned && left_focused && idx == clamped_cursor;
         let is_tombstone_cursor = tombstoned && left_focused && idx == clamped_cursor;
         let is_vis = !tombstoned && left_focused && vis_sel.contains(&idx);
-        let show_active = is_active && !left_focused;
-        let bar = if is_cursor || show_active {
+        let highlight_row = if left_focused {
+            is_cursor || is_vis
+        } else {
+            is_active
+        };
+        let outcome_kind_norm = s
+            .margin_preview
+            .outcome_kind
+            .as_deref()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty());
+        let primary = classify_card_primary_status(
+            s,
+            eff_phase,
+            eff_bucket,
+            outcome_kind_norm.as_deref(),
+        );
+        let card_accent =
+            resolve_card_accent(primary, s.unread_done, tombstoned, is_active, is_busy);
+
+        let bar = if highlight_row {
             Span::styled("▌", th.active_bar_style())
         } else if is_tombstone_cursor {
             Span::styled("▌", th.muted_style())
@@ -355,182 +751,136 @@ pub fn render_triage_sidebar(
             th.muted_style().add_modifier(Modifier::REVERSED)
         } else if tombstoned {
             th.muted_style()
-        } else if is_cursor || is_vis {
+        } else if highlight_row {
             th.selected_style()
-        } else if show_active {
-            th.active_card_style()
+        } else if let Some(sev) = card_accent {
+            th.card_tint_style(Some(sev))
         } else {
-            card_tint_for_bucket(th, eff_bucket, eff_phase, s.unread_done)
+            th.canvas_style()
         };
 
-        let slot_badge = resolve_display_slot(view, s)
-            .map(|n| format!("[{n}] "))
-            .unwrap_or_else(|| "[·] ".to_string());
-        let slot_style = if tombstoned {
+        let num_str = format!("{:>width$}", slot_strs[idx], width = num_width);
+        let num_style = if tombstoned {
             th.muted_style()
-        } else {
+        } else if is_active || highlight_row {
             Style::default()
                 .fg(to_ratatui_color(p.accent_primary))
                 .add_modifier(Modifier::BOLD)
-        };
-        let indent = if s.parent_id.is_some() { "└ " } else { "" };
-        let cluster_pill = s
-            .triage
-            .cluster
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(|c| format!(" [{}]", strip_ansi_and_controls(c)));
-        let pill_w = cluster_pill.as_ref().map(|c| c.width()).unwrap_or(0);
-
-        let prefix_w = 1 + slot_badge.width() + indent.width();
-        let title_budget = inner_w.saturating_sub(prefix_w + pill_w).max(4);
-        let title_raw = strip_ansi_and_controls(&s.title);
-        let title_disp = if title_raw.trim().is_empty() {
-            "(untitled)".to_string()
+        } else if let Some(sev) = card_accent {
+            Style::default()
+                .fg(th.toast_color(sev))
+                .add_modifier(Modifier::BOLD)
         } else {
-            title_raw
+            th.muted_style()
         };
-        let wrapped = wrap_display_width(&title_disp, title_budget, 2);
+        let title_style = if tombstoned {
+            th.muted_style()
+        } else if is_active {
+            Style::default()
+                .fg(to_ratatui_color(p.accent_primary))
+                .add_modifier(Modifier::BOLD)
+        } else if highlight_row || card_accent.is_some() {
+            Style::default()
+                .fg(to_ratatui_color(p.text_primary))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(to_ratatui_color(p.text_primary))
+        };
+
+        let sub_indent_w = 1 + num_width + 1;
+        let can_try_close = !tombstoned && inner_w >= sub_indent_w + 3;
+        let close_w = usize::from(can_try_close);
+        let close_gap = if close_w == 0 {
+            0
+        } else if inner_w.saturating_sub(sub_indent_w + close_w) > MIN_CLOSE_GAP {
+            MIN_CLOSE_GAP
+        } else {
+            1
+        };
+        let line1_max_w = inner_w.saturating_sub(sub_indent_w + close_w + close_gap).max(1);
+        let line2_max_w = inner_w.saturating_sub(sub_indent_w).max(1);
+        let (title_l1, title_l2) = split_card_title(&s.title, line1_max_w, line2_max_w);
+        let show_close = can_try_close && sub_indent_w + title_l1.width() + 1 < inner_w;
 
         let mut line1_spans = vec![
             bar.clone(),
-            Span::styled(slot_badge, slot_style),
-            Span::raw(format!("{indent}{}", wrapped[0])),
+            Span::styled(num_str, num_style),
+            Span::raw(" "),
+            Span::styled(title_l1.clone(), title_style),
         ];
-        if let Some(ref pill) = cluster_pill {
-            let pill_st = if tombstoned {
+        if show_close {
+            let close_style = if highlight_row || card_accent.is_some() {
                 th.muted_style()
             } else {
-                Style::default().fg(to_ratatui_color(p.accent_tertiary))
+                th.faint_style()
             };
-            line1_spans.push(Span::styled(pill.clone(), pill_st));
+            let gap = inner_w.saturating_sub(sub_indent_w + title_l1.width() + close_w);
+            if gap > 0 {
+                line1_spans.push(Span::raw(" ".repeat(gap)));
+            }
+            line1_spans.push(Span::styled("×", close_style));
         }
-        rows.push((
-            Line::from(line1_spans).style(row_style),
-            Some((s.id.clone(), clickable)),
-        ));
+        rows.push(SidebarRow {
+            line: Line::from(line1_spans).style(row_style),
+            hit: Some((s.id.clone(), clickable, show_close)),
+        });
 
-        if let Some(second) = wrapped.get(1) {
-            rows.push((
-                Line::from(vec![bar.clone(), Span::raw(format!("  {second}"))]).style(row_style),
-                Some((s.id.clone(), clickable)),
-            ));
+        if let Some(second) = title_l2 {
+            rows.push(SidebarRow {
+                line: Line::from(vec![
+                    bar.clone(),
+                    Span::raw(" ".repeat(num_width + 1)),
+                    Span::styled(second, title_style),
+                ])
+                .style(row_style),
+                hit: Some((s.id.clone(), clickable, false)),
+            });
         }
 
-        // Status + waiting_on dependency count + optional worktree slug
-        let mut meta_spans = vec![bar.clone(), Span::raw(" ")];
-        if tombstoned {
-            meta_spans.push(Span::styled("· archived", th.muted_style()));
-        } else {
-            if eff_bucket == Some(TriageBucket::Parked)
-                && eff_phase == SessionPhase::Idle
-                && !s.unread_done
-            {
-                meta_spans.push(Span::styled(
-                    "⏸ parked",
-                    Style::default().fg(to_ratatui_color(p.accent_tertiary)),
-                ));
-            } else if eff_bucket == Some(TriageBucket::NeedsDecision)
-                && eff_phase == SessionPhase::Idle
-                && !s.unread_done
-            {
-                if s.has_pending_prompt {
-                    meta_spans.push(Span::styled(
-                        "◆ input",
-                        Style::default()
-                            .fg(to_ratatui_color(p.accent_secondary))
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    meta_spans.push(Span::styled(
-                        "◆ needs",
-                        Style::default()
-                            .fg(to_ratatui_color(p.alert_amber))
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-            } else {
-                meta_spans.push(phase_badge(
-                    th,
-                    eff_phase,
-                    s.unread_done,
-                    s.started_work_at_ms,
-                    now_ms,
-                ));
-                if eff_bucket == Some(TriageBucket::Parked) {
-                    meta_spans.push(Span::styled(
-                        " · parked",
+        let info_left = if is_busy {
+            s.busy_step
+                .as_deref()
+                .map(to_single_line_text)
+                .filter(|t| !t.is_empty())
+                .map(|step| {
+                    vec![
+                        (
+                            "▸ ".to_string(),
+                            Style::default().fg(to_ratatui_color(p.accent_primary)),
+                        ),
+                        (step, Style::default().fg(to_ratatui_color(p.text_primary))),
+                    ]
+                })
+        } else if !tombstoned {
+            s.triage
+                .cluster
+                .as_deref()
+                .map(to_single_line_text)
+                .filter(|c| !c.is_empty())
+                .map(|cluster| {
+                    vec![(
+                        format!("[{cluster}]"),
                         Style::default().fg(to_ratatui_color(p.accent_tertiary)),
-                    ));
-                }
-            }
-            let running_bg = s.bg_tasks.iter().filter(|t| t.running).count();
-            if running_bg > 0 {
-                meta_spans.push(Span::styled(
-                    format!(" · {running_bg} bg"),
-                    Style::default().fg(to_ratatui_color(p.accent_tertiary)),
-                ));
-            }
-            if !s.triage.waiting_on.is_empty() {
-                meta_spans.push(Span::styled(
-                    format!(" · wait:{}", s.triage.waiting_on.len()),
-                    Style::default().fg(to_ratatui_color(p.alert_amber)),
-                ));
-            }
-            if let Some(wt) = folder_wt {
-                let wt_clean = strip_ansi_and_controls(wt);
-                if !wt_clean.is_empty() {
-                    let used_w: usize = meta_spans.iter().map(|sp| sp.content.width()).sum();
-                    let rem = inner_w.saturating_sub(used_w);
-                    if rem > 5 {
-                        let wt_disp = format!(
-                            " · ⎇ {}",
-                            truncate_chars(&wt_clean, rem.saturating_sub(5))
-                        );
-                        meta_spans.push(Span::styled(wt_disp, th.muted_style()));
-                    }
-                }
-            }
-        }
-        rows.push((
-            Line::from(meta_spans).style(row_style),
-            Some((s.id.clone(), clickable)),
-        ));
+                    )]
+                })
+        } else {
+            None
+        };
 
-        if let Some(ref alert) = s.triage.alert {
-            let alert_span = match alert {
-                TriageAlert::UnblockedBy { .. } => Span::styled(
-                    " ✓ unblocked",
-                    Style::default()
-                        .fg(to_ratatui_color(p.alert_green))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                TriageAlert::BlockerFailed { .. } => Span::styled(
-                    " ! blocker failed",
-                    Style::default()
-                        .fg(to_ratatui_color(p.alert_red))
-                        .add_modifier(Modifier::BOLD),
-                ),
-            };
-            rows.push((
-                Line::from(vec![bar.clone(), alert_span]).style(row_style),
-                Some((s.id.clone(), clickable)),
-            ));
-        }
+        let status_right =
+            build_status_right_parts(s, eff_bucket, primary, tombstoned, th, now_ms);
 
-        // 2-line Margin preview
-        for mline in margin_preview_lines(s, th, &bar, row_style, inner_w) {
-            rows.push((mline, Some((s.id.clone(), clickable))));
+        if info_left.is_some() || !status_right.is_empty() {
+            rows.push(SidebarRow {
+                line: format_info_row(&bar, num_width, info_left, status_right, inner_w, row_style),
+                hit: Some((s.id.clone(), clickable, false)),
+            });
         }
 
         if idx == clamped_cursor {
             cursor_min_top = card_min_top;
             cursor_row_start = row_start;
             cursor_row_end = rows.len();
-        }
-        if spacer && idx + 1 < visible.len() {
-            rows.push((Line::from(""), None));
         }
     }
 
@@ -540,25 +890,30 @@ pub fn render_triage_sidebar(
         } else {
             "No active sessions"
         };
-        rows.push((
-            Line::from(Span::styled(empty_msg, th.muted_style())),
-            None,
-        ));
+        rows.push(SidebarRow {
+            line: Line::from(Span::styled(empty_msg, th.muted_style())),
+            hit: None,
+        });
     }
 
     let view_h = body_inner.height as usize;
     let max_scroll = rows.len().saturating_sub(view_h);
     let mut scroll = view.left_scroll.min(max_scroll);
     if !visible.is_empty() {
-        let want_top = if cursor_row_end.saturating_sub(cursor_min_top) <= view_h {
-            cursor_min_top
+        let card_h = cursor_row_end.saturating_sub(cursor_row_start);
+        if view_h >= card_h {
+            let want_top = if cursor_row_end.saturating_sub(cursor_min_top) <= view_h {
+                cursor_min_top
+            } else {
+                cursor_row_start
+            };
+            if want_top < scroll {
+                scroll = want_top;
+            } else if cursor_row_end > scroll + view_h {
+                scroll = cursor_row_end.saturating_sub(view_h);
+            }
         } else {
-            cursor_row_start
-        };
-        if want_top < scroll {
-            scroll = want_top;
-        } else if cursor_row_end > scroll + view_h {
-            scroll = cursor_row_end.saturating_sub(view_h);
+            scroll = cursor_row_start;
         }
     }
     let end = (scroll + view_h).min(rows.len());
@@ -566,32 +921,46 @@ pub fn render_triage_sidebar(
     let mut out_lines = Vec::with_capacity(end.saturating_sub(scroll));
     let mut plain = Vec::with_capacity(end.saturating_sub(scroll));
     let mut hitboxes = Vec::new();
-    for (rel_y, (line, sess_meta)) in rows[scroll..end].iter().enumerate() {
-        if let Some((sid, is_clickable)) = sess_meta {
+    let mut close_hitboxes = Vec::new();
+    for (rel_y, row) in rows[scroll..end].iter().enumerate() {
+        if let Some((sid, is_clickable, has_close)) = &row.hit {
             let (padded, clean) =
-                pad_line_full_width(line.clone(), inner_w, line.style, p.no_bg, true);
+                pad_line_full_width(row.line.clone(), inner_w, row.line.style, p.no_bg, true);
             plain.push(clean);
             if *is_clickable {
+                let row_y = body_inner.y + rel_y as u16;
                 hitboxes.push((
                     Rect {
                         x: body_inner.x,
-                        y: body_inner.y + rel_y as u16,
+                        y: row_y,
                         width: body_inner.width,
                         height: 1,
                     },
                     sid.clone(),
                 ));
+                if *has_close && inner_w >= 1 {
+                    close_hitboxes.push((
+                        Rect {
+                            x: body_inner.x + (inner_w - 1) as u16,
+                            y: row_y,
+                            width: 1,
+                            height: 1,
+                        },
+                        sid.clone(),
+                    ));
+                }
             }
             out_lines.push(padded);
         } else {
-            plain.push(line_plain_text(line).trim_end().to_string());
-            out_lines.push(line.clone());
+            plain.push(line_plain_text(&row.line).trim_end().to_string());
+            out_lines.push(row.line.clone());
         }
     }
 
     hit_map.pane_rects[0] = body_inner;
     hit_map.pane_lines[0] = plain;
     hit_map.left_card_hitboxes = hitboxes;
+    hit_map.left_close_hitboxes = close_hitboxes;
 
     frame.render_widget(Paragraph::new(out_lines).style(th.canvas_style()), body_inner);
     (max_scroll, visible.len())
@@ -601,11 +970,19 @@ pub fn render_triage_sidebar(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use agy_protocol::session::{LifecycleState, MarginPreview, SessionId, SessionPhase};
+    use agy_protocol::session::{
+        LifecycleState, MarginPreview, SessionId, SessionPhase, ToastSeverity,
+    };
     use agy_protocol::triage::{TriageAlert, TriageBucket, TriageMeta};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    use unicode_width::UnicodeWidthStr;
 
+    use crate::app::{App, HubCommand};
+    use crate::input::mouse::handle_mouse_at;
+    use crate::reduce::action::apply_frame_output;
     use crate::state::modal::AppModal;
     use crate::state::replica::ReplicaStore;
     use crate::state::view::{ClientViewState, FocusPane};
@@ -650,8 +1027,17 @@ mod tests {
         out
     }
 
+    fn left_click(col: u16, row: u16, modifiers: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers,
+        }
+    }
+
     #[test]
-    fn renders_orca_t3_buckets_badges_alerts_and_margin_preview() {
+    fn renders_pi_style_cards_badges_close_glyph_and_tints() {
         let mut replica = ReplicaStore::new();
         let mut s1 = make_session(
             "s1",
@@ -661,6 +1047,7 @@ mod tests {
             SessionPhase::WaitingInput,
         );
         s1.cwd = "/tmp/alpha".to_string();
+        s1.unread_done = true;
         s1.triage = TriageMeta {
             rev: 2,
             cluster: Some("auth".into()),
@@ -686,23 +1073,44 @@ mod tests {
 
         let mut s2 = make_session("s2", 2, "Tests", TriageBucket::Running, SessionPhase::Working);
         s2.cwd = "/tmp/alpha".to_string();
-        s2.triage.alert = Some(TriageAlert::BlockerFailed {
-            session_id: SessionId::from("s3"),
-        });
+        s2.busy_step = Some("Inspect protocol, hub".into());
+        s2.margin_preview.steps_done = 0;
+        s2.margin_preview.steps_total = 6;
+
         let mut s3 = make_session("s3", 3, "Docs", TriageBucket::Parked, SessionPhase::Idle);
         s3.cwd = "/tmp/beta".to_string();
+
         let mut s4 = make_session("s4", 4, "Scratch", TriageBucket::Idle, SessionPhase::Idle);
         s4.cwd = "/tmp/beta".to_string();
 
-        for s in [&s1, &s2, &s3, &s4] {
+        let mut s5 = make_session("s5", 5, "Done", TriageBucket::Idle, SessionPhase::Idle);
+        s5.cwd = "/tmp/beta".to_string();
+        s5.unread_done = true;
+        s5.margin_preview.outcome_kind = Some("next_step".into());
+
+        let mut s6 = make_session("s6", 6, "Broken", TriageBucket::Idle, SessionPhase::Idle);
+        s6.cwd = "/tmp/beta".to_string();
+        s6.unread_done = true;
+        s6.triage.alert = Some(TriageAlert::BlockerFailed {
+            session_id: SessionId::from("s3"),
+        });
+
+        for s in [&s1, &s2, &s3, &s4, &s5, &s6] {
             replica.sessions.insert(s.id.clone(), s.clone());
         }
 
         let mut view = ClientViewState::new("/tmp/alpha".into(), None);
-        view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
+        view.viewed_chat = crate::state::view::ViewedChat::Session(s4.id.clone());
         view.frozen_slots.sync_from_sessions(
             &replica.sessions,
-            vec![s1.id.clone(), s2.id.clone(), s3.id.clone(), s4.id.clone()],
+            vec![
+                s1.id.clone(),
+                s2.id.clone(),
+                s3.id.clone(),
+                s4.id.clone(),
+                s5.id.clone(),
+                s6.id.clone(),
+            ],
             1_000,
         );
 
@@ -718,30 +1126,38 @@ mod tests {
         assert!(txt.contains("Sessions"));
         assert!(txt.contains("alpha"));
         assert!(txt.contains("beta"));
-        assert!(txt.contains("◆ input"));
-        assert!(txt.contains("⏸ parked"));
-        assert!(txt.contains("· idle"));
-        assert!(txt.contains("[1] Auth Fix"));
+        assert!(txt.contains("1 Auth Fix"));
+        assert!(!txt.contains("[1] Auth Fix"));
         assert!(txt.contains("[auth]"));
-        assert!(txt.contains("wait:1"));
-        assert!(txt.contains("✓ unblocked"));
-        assert!(txt.contains("Rotate HMAC key"));
         assert!(txt.contains("2/4"));
-        assert!(txt.contains("ready"));
+        assert!(txt.contains("? need input"));
+        assert!(txt.contains("▸ Inspect protocol"));
+        assert!(txt.contains("0/6"));
+        assert!(txt.contains("⏸ parked"));
+        assert!(txt.contains("→ next step"));
         assert!(txt.contains("! blocker failed"));
+        assert!(!txt.contains("Rotate HMAC key"));
+        assert!(!txt.contains("· idle"));
 
         let out = frame_out.unwrap();
         let buf = term.backend().buffer();
-        let find_header_y = |needle: &str| {
+        let find_row = |needle: &str| {
             (0..buf.area.height)
                 .find(|&y| {
                     let row: String = (0..34).map(|x| buf[(x, y)].symbol()).collect();
-                    row.contains(needle) && !row.contains("[1]") && !row.contains("[3]")
+                    row.contains(needle)
                 })
-                .expect("folder header row present")
+                .unwrap_or_else(|| panic!("row containing '{needle}' not found:\n{txt}"))
         };
-        let alpha_y = find_header_y("alpha");
-        let beta_y = find_header_y("beta");
+
+        let alpha_y = find_row("alpha");
+        let beta_y = find_row("beta");
+        assert_eq!(buf[(0, alpha_y)].symbol(), "a");
+        assert!(!buf[(0, alpha_y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            buf[(0, alpha_y)].fg,
+            theme.sidebar_repo_label_style().fg.unwrap()
+        );
         assert!(
             !out.hit_map
                 .left_card_hitboxes
@@ -749,18 +1165,58 @@ mod tests {
                 .any(|(r, _)| r.y == alpha_y || r.y == beta_y),
             "folder header rows must not be clickable card hitboxes"
         );
-        assert!(out.hit_map.left_card_hitboxes.iter().any(|(_, id)| id == &s1.id));
-        assert!(out.hit_map.left_card_hitboxes.iter().any(|(_, id)| id == &s2.id));
+
+        let s1_y = find_row("1 Auth Fix");
+        let s4_y = find_row("4 Scratch");
+        let s5_y = find_row("5 Done");
+        let s6_y = find_row("6 Broken");
+        assert_eq!(
+            buf[(0, s1_y)].bg,
+            theme.card_tint_style(Some(ToastSeverity::Warning)).bg.unwrap()
+        );
+        assert_eq!(
+            buf[(0, s5_y)].bg,
+            theme.card_tint_style(Some(ToastSeverity::Success)).bg.unwrap()
+        );
+        assert_eq!(
+            buf[(0, s6_y)].bg,
+            theme.card_tint_style(Some(ToastSeverity::Error)).bg.unwrap()
+        );
+        assert_eq!(buf[(0, s4_y)].symbol(), "▌");
+        assert_eq!(buf[(0, s4_y)].bg, theme.selected_style().bg.unwrap());
+
+        let s1_close = out
+            .hit_map
+            .left_close_hitboxes
+            .iter()
+            .find(|(_, id)| id == &s1.id)
+            .expect("Line-1 close hitbox present for s1")
+            .0;
+        assert_eq!(s1_close.y, s1_y);
+        assert_eq!(s1_close.width, 1, "close hitbox covers only the 1-col × glyph");
+        assert_eq!(
+            buf[(s1_close.x, s1_y)].symbol(),
+            "×",
+            "close glyph should render flush right on Line 1"
+        );
+        assert!(
+            out.hit_map
+                .left_close_hitboxes
+                .iter()
+                .filter(|(_, id)| id == &s1.id)
+                .all(|(r, _)| r.y == s1_y),
+            "close hitbox must exist only on Line 1"
+        );
     }
 
     #[test]
-    fn groups_sessions_by_folder_in_stable_slot_order_with_blank_separators() {
+    fn groups_sessions_by_folder_in_stable_slot_order_with_always_on_spacers() {
         let mut replica = ReplicaStore::new();
-        let mut s1 = make_session("s1", 1, "Alpha Idle", TriageBucket::Idle, SessionPhase::Idle);
+        let mut s1 = make_session("s1", 1, "Alpha One", TriageBucket::Idle, SessionPhase::Idle);
         s1.cwd = "/tmp/alpha".to_string();
         let mut s2 = make_session("s2", 2, "Beta Run", TriageBucket::Running, SessionPhase::Working);
         s2.cwd = "/tmp/beta".to_string();
-        let mut s3 = make_session("s3", 3, "Alpha Run", TriageBucket::Running, SessionPhase::Working);
+        let mut s3 = make_session("s3", 3, "Alpha Two", TriageBucket::Idle, SessionPhase::Idle);
         s3.cwd = "/tmp/alpha".to_string();
         let mut s4 = make_session("s4", 4, "Beta Idle", TriageBucket::Idle, SessionPhase::Idle);
         s4.cwd = "/tmp/beta".to_string();
@@ -771,13 +1227,16 @@ mod tests {
 
         let view = ClientViewState::new("/tmp/alpha".into(), None);
         let ordered = crate::queries::sessions::triage_ordered_active_ids(&replica, &view);
-        assert_eq!(ordered, vec![s1.id.clone(), s3.id.clone(), s2.id.clone(), s4.id.clone()]);
+        assert_eq!(
+            ordered,
+            vec![s1.id.clone(), s3.id.clone(), s2.id.clone(), s4.id.clone()]
+        );
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
-        // Height 18 -> body height 16 == visible.len() * 4, so `spacer` is false.
-        let mut term = Terminal::new(TestBackend::new(140, 18)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(140, 14)).unwrap();
+        let mut out = None;
         term.draw(|f| {
-            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+            out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
         })
         .unwrap();
 
@@ -786,14 +1245,253 @@ mod tests {
             .map(|y| (0..32).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect();
         let alpha_hdr = sidebar_lines.iter().position(|l| l.trim() == "alpha").unwrap();
-        let s3_line = sidebar_lines.iter().position(|l| l.contains("[3] Alpha Run")).unwrap();
+        let s1_line = sidebar_lines.iter().position(|l| l.contains("1 Alpha One")).unwrap();
+        let s3_line = sidebar_lines.iter().position(|l| l.contains("3 Alpha Two")).unwrap();
         let beta_hdr = sidebar_lines.iter().position(|l| l.trim() == "beta").unwrap();
-        let s4_line = sidebar_lines.iter().position(|l| l.contains("[4] Beta Idle")).unwrap();
-        assert!(alpha_hdr < s3_line && s3_line < beta_hdr && beta_hdr < s4_line);
+        assert_eq!(s3_line, s1_line + 2, "always keep a blank spacer line between cards");
+        assert!(sidebar_lines[s1_line + 1].trim().is_empty());
+        assert!(sidebar_lines[beta_hdr - 1].trim().is_empty());
         assert!(
-            sidebar_lines[beta_hdr - 1].trim().is_empty(),
-            "distinct folder groups must keep a blank separator line even when spacer is false"
+            !out.unwrap()
+                .hit_map
+                .left_card_hitboxes
+                .iter()
+                .any(|(r, _)| r.y == (s1_line + 1) as u16)
         );
+        assert!(alpha_hdr < s1_line && s1_line < s3_line && s3_line < beta_hdr);
+    }
+
+    #[test]
+    fn sanitizes_multiline_titles_and_busy_steps_without_shifting_hitboxes() {
+        let mut replica = ReplicaStore::new();
+        let mut s1 = make_session(
+            "s1",
+            1,
+            "Line1\nLine2\tTail",
+            TriageBucket::Running,
+            SessionPhase::Working,
+        );
+        s1.cwd = "/tmp/alpha".to_string();
+        s1.busy_step = Some("Run\nAll\tNow".into());
+        let mut s2 = make_session("s2", 2, "Second", TriageBucket::Idle, SessionPhase::Idle);
+        s2.cwd = "/tmp/alpha".to_string();
+        replica.sessions.insert(s1.id.clone(), s1.clone());
+        replica.sessions.insert(s2.id.clone(), s2.clone());
+
+        let view = ClientViewState::new("/tmp/alpha".into(), None);
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
+        })
+        .unwrap();
+
+        let out = out.unwrap();
+        let s1_rows: Vec<u16> = out
+            .hit_map
+            .left_card_hitboxes
+            .iter()
+            .filter(|(_, id)| id == &s1.id)
+            .map(|(r, _)| r.y)
+            .collect();
+        let s2_rows: Vec<u16> = out
+            .hit_map
+            .left_card_hitboxes
+            .iter()
+            .filter(|(_, id)| id == &s2.id)
+            .map(|(r, _)| r.y)
+            .collect();
+        assert_eq!(s1_rows.len(), 2, "sanitized single-line title + single-line busy step");
+        assert_eq!(s2_rows[0], s1_rows[1] + 2, "blank spacer sits directly below s1");
+        let txt = screen_text(&term);
+        assert!(txt.contains("Line1 Line2 Tail"));
+        assert!(txt.contains("▸ Run All Now"));
+    }
+
+    #[test]
+    fn mouse_close_hitbox_is_line1_only_shift_deletes_and_spacer_is_inert() {
+        let mut s1 = make_session(
+            "s1",
+            1,
+            "A very long session title that wraps cleanly onto two rows",
+            TriageBucket::Running,
+            SessionPhase::Working,
+        );
+        s1.cwd = "/tmp/alpha".to_string();
+        s1.busy_step = Some("Working now".into());
+        let mut s2 = make_session("s2", 2, "Second", TriageBucket::Idle, SessionPhase::Idle);
+        s2.cwd = "/tmp/alpha".to_string();
+
+        let mut app = App::new("/tmp/alpha".into());
+        app.replica.sessions.insert(s1.id.clone(), s1.clone());
+        app.replica.sessions.insert(s2.id.clone(), s2.clone());
+        app.view.viewed_chat = crate::state::view::ViewedChat::Session(s2.id.clone());
+        app.sync_frozen_slots(1_000);
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        let mut frame_out = None;
+        term.draw(|f| {
+            frame_out = Some(render(f, &app.replica, &app.view, &app.modal, &theme, 1_000));
+        })
+        .unwrap();
+        apply_frame_output(&mut app, frame_out.unwrap());
+
+        let s1_rows: Vec<_> = app
+            .view
+            .hit_map
+            .left_card_hitboxes
+            .iter()
+            .filter(|(_, id)| id == &s1.id)
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(s1_rows.len(), 3, "2 wrapped title rows + 1 busy status row");
+        let s1_close = app
+            .view
+            .hit_map
+            .left_close_hitboxes
+            .iter()
+            .find(|(_, id)| id == &s1.id)
+            .unwrap()
+            .0;
+
+        // Clicking blank spacer row does not switch away from s2.
+        let spacer_y = s1_rows[2].y + 1;
+        let cmds_spacer = handle_mouse_at(&mut app, left_click(2, spacer_y, KeyModifiers::NONE), 1_000);
+        assert!(cmds_spacer.is_empty());
+        assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
+
+        // Clicking the blank gap immediately left of × switches instead of closing and clears visual selection.
+        app.view.visual_select.toggle(s2.id.0.clone());
+        let cmds_gap = handle_mouse_at(
+            &mut app,
+            left_click(s1_close.x - 1, s1_close.y, KeyModifiers::NONE),
+            1_000,
+        );
+        assert!(
+            !cmds_gap
+                .iter()
+                .any(|c| matches!(c, HubCommand::ArchiveSession(_) | HubCommand::DeleteSessionCas { .. }))
+        );
+        assert!(!app.view.visual_select.is_active());
+        assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+
+        // Reset viewed session back to s2 before testing Line 2/3 right-edge clicks.
+        app.view.viewed_chat = crate::state::view::ViewedChat::Session(s2.id.clone());
+
+        // Clicking right edge of Line 2 or Line 3 switches to s1 instead of closing.
+        let cmds_line2 = handle_mouse_at(
+            &mut app,
+            left_click(s1_close.x, s1_rows[1].y, KeyModifiers::NONE),
+            1_000,
+        );
+        assert!(
+            !cmds_line2
+                .iter()
+                .any(|c| matches!(c, HubCommand::ArchiveSession(_) | HubCommand::DeleteSessionCas { .. }))
+        );
+        assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+
+        let cmds_line3 = handle_mouse_at(
+            &mut app,
+            left_click(s1_close.x, s1_rows[2].y, KeyModifiers::NONE),
+            1_000,
+        );
+        assert!(
+            !cmds_line3
+                .iter()
+                .any(|c| matches!(c, HubCommand::ArchiveSession(_) | HubCommand::DeleteSessionCas { .. }))
+        );
+
+        // Plain click on Line-1 × archives s1.
+        let cmds_close = handle_mouse_at(
+            &mut app,
+            left_click(s1_close.x, s1_close.y, KeyModifiers::NONE),
+            1_000,
+        );
+        assert!(matches!(
+            cmds_close.as_slice(),
+            [HubCommand::ArchiveSession(id)] if id == &s1.id
+        ));
+
+        // Shift+Click on Line-1 × opens force-delete confirmation modal.
+        let cmds_shift = handle_mouse_at(
+            &mut app,
+            left_click(s1_close.x, s1_close.y, KeyModifiers::SHIFT),
+            1_000,
+        );
+        assert!(cmds_shift.is_empty());
+        assert!(matches!(
+            &app.modal,
+            AppModal::ConfirmDelete { targets } if targets.len() == 1 && targets[0].0 == s1.id
+        ));
+    }
+
+    #[test]
+    fn unifies_card_status_precedence_and_clamps_span_boundaries_with_ellipsis() {
+        let mut replica = ReplicaStore::new();
+        let mut s_blk = make_session("s_blk", 1, "Blocked", TriageBucket::Idle, SessionPhase::Idle);
+        s_blk.cwd = "/tmp/alpha".to_string();
+        s_blk.unread_done = true;
+        s_blk.has_pending_prompt = true;
+        s_blk.triage.alert = Some(TriageAlert::BlockerFailed {
+            session_id: SessionId::from("s0"),
+        });
+
+        let mut s_warn = make_session("s_warn", 2, "Warned", TriageBucket::Idle, SessionPhase::Idle);
+        s_warn.cwd = "/tmp/alpha".to_string();
+        s_warn.unread_done = true;
+        s_warn.margin_preview.outcome_kind = Some("warn".into());
+        s_warn.margin_preview.steps_done = 3;
+        s_warn.margin_preview.steps_total = 3;
+
+        replica.sessions.insert(s_blk.id.clone(), s_blk.clone());
+        replica.sessions.insert(s_warn.id.clone(), s_warn.clone());
+
+        let view = ClientViewState::new("/tmp/alpha".into(), None);
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+        })
+        .unwrap();
+        let txt = screen_text(&term);
+        let buf = term.backend().buffer();
+        let find_row = |needle: &str| {
+            (0..buf.area.height)
+                .find(|&y| {
+                    let row: String = (0..34).map(|x| buf[(x, y)].symbol()).collect();
+                    row.contains(needle)
+                })
+                .unwrap_or_else(|| panic!("row containing '{needle}' not found:\n{txt}"))
+        };
+        let blk_y = find_row("1 Blocked");
+        let warn_y = find_row("2 Warned");
+        let warn_info_y = find_row("! caveats");
+        assert!(txt.contains("! blocker failed"));
+        assert!(!txt.contains("? need input"));
+        assert_eq!(
+            buf[(0, blk_y)].bg,
+            theme.card_tint_style(Some(ToastSeverity::Error)).bg.unwrap()
+        );
+        assert_eq!(
+            buf[(0, warn_y)].bg,
+            theme.card_tint_style(Some(ToastSeverity::Warning)).bg.unwrap()
+        );
+        let warn_row: String = (0..34).map(|x| buf[(x, warn_info_y)].symbol()).collect();
+        let pill_x = warn_row[..warn_row.find("3/3").unwrap()].width() as u16;
+        assert_eq!(buf[(pill_x, warn_info_y)].fg, theme.muted_style().fg.unwrap());
+
+        let parts = vec![
+            ("diag ✗".to_string(), theme.tone_style(crate::theme::SemanticTone::CriticalRed, false)),
+            (" ".to_string(), ratatui::style::Style::default()),
+            ("!watch".to_string(), theme.tone_style(crate::theme::SemanticTone::WarningAmber, false)),
+        ];
+        let (clamped, used_w) = super::clamp_styled_parts(parts, 8);
+        let rendered: String = clamped.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered, "diag ✗…");
+        assert!(used_w <= 8);
     }
 
     #[test]
@@ -853,7 +1551,9 @@ mod tests {
         assert_eq!(map[&empty_unknown.id].label, "(unknown folder)");
 
         let mut replica = ReplicaStore::new();
-        replica.sessions.insert(repo_main.id.clone(), repo_main.clone());
+        replica
+            .sessions
+            .insert(repo_main.id.clone(), repo_main.clone());
         replica.sessions.insert(repo_wt.id.clone(), repo_wt.clone());
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
         let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
@@ -864,7 +1564,39 @@ mod tests {
         let txt = screen_text(&term);
         assert!(txt.contains("repo"));
         assert!(!txt.contains("Projects/repo"));
-        assert!(txt.contains("⎇ feat-a"));
+        assert!(txt.contains("6 Main"));
+        assert!(txt.contains("7 WT"));
+    }
+
+    #[test]
+    fn tight_viewport_drops_folder_header_instead_of_clipping_selected_card() {
+        let mut replica = ReplicaStore::new();
+        let mut s1 = make_session(
+            "s1",
+            1,
+            "Wrapped title that occupies two full lines inside sidebar",
+            TriageBucket::Running,
+            SessionPhase::Working,
+        );
+        s1.cwd = "/tmp/beta".to_string();
+        s1.busy_step = Some("Compiling crate".into());
+        replica.sessions.insert(s1.id.clone(), s1.clone());
+
+        let mut view = ClientViewState::new("/tmp/beta".into(), None);
+        view.focus = FocusPane::LeftSessions;
+        view.left_cursor_idx = 0;
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        // Height 5 -> body height 3 == card height (2 wrapped title rows + 1 busy row).
+        let mut term = Terminal::new(TestBackend::new(140, 5)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+        })
+        .unwrap();
+        let txt = screen_text(&term);
+        assert!(!txt.contains("beta\n"), "tight viewport must drop header to avoid clipping card");
+        assert!(txt.contains("1 Wrapped title"));
+        assert!(txt.contains("▸ Compiling crate"));
     }
 
     #[test]
@@ -884,7 +1616,7 @@ mod tests {
 
         let mut view = ClientViewState::new("/tmp/alpha".into(), None);
         view.focus = FocusPane::LeftSessions;
-        view.left_cursor_idx = 2; // first card in beta
+        view.left_cursor_idx = 2;
         view.left_scroll = 99;
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
@@ -894,8 +1626,11 @@ mod tests {
         })
         .unwrap();
         let txt = screen_text(&term);
-        assert!(txt.contains("beta"), "beta folder header must stay visible above its first card");
-        assert!(txt.contains("[3] Beta 1"));
+        assert!(
+            txt.contains("beta"),
+            "beta folder header must stay visible above its first card"
+        );
+        assert!(txt.contains("3 Beta 1"));
     }
 
     #[test]
@@ -923,7 +1658,13 @@ mod tests {
     fn frozen_slot_order_holds_card_positions_when_bucket_updates() {
         let mut sessions = BTreeMap::new();
         let s1 = make_session("s1", 1, "Worker", TriageBucket::Running, SessionPhase::Working);
-        let s2 = make_session("s2", 2, "Waiter", TriageBucket::NeedsDecision, SessionPhase::Idle);
+        let s2 = make_session(
+            "s2",
+            2,
+            "Waiter",
+            TriageBucket::NeedsDecision,
+            SessionPhase::Idle,
+        );
         sessions.insert(s1.id.clone(), s1.clone());
         sessions.insert(s2.id.clone(), s2.clone());
 
@@ -994,7 +1735,6 @@ mod tests {
             .map(|(r, _)| r.y)
             .unwrap();
 
-        // Freeze at t=1_100 (window expires at t=2_600), then archive s1 at t=1_200.
         view.frozen_slots.freeze(1_100);
         let mut s1_archived = s1.clone();
         s1_archived.lifecycle = LifecycleState::Archived {
@@ -1031,7 +1771,6 @@ mod tests {
             "s2 must not shift up while s1 is tombstoned in the 1,500ms freeze window"
         );
 
-        // Once 1,500ms elapses (t=2_600), s1 disappears and s2 shifts up cleanly.
         view.frozen_slots
             .flush_if_expired(&replica.sessions, vec![s2.id.clone()], 2_600);
         let mut after_out = None;
@@ -1074,7 +1813,6 @@ mod tests {
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
         let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
 
-        // Unfocused: only viewed_session_id (s1) shows bar and active_card_style bg.
         let mut unfocused_out = None;
         term.draw(|f| {
             unfocused_out = Some(render(f, &replica, &view, &AppModal::None, &theme, 1_000));
@@ -1085,13 +1823,16 @@ mod tests {
         let s2_rect = hitboxes.iter().find(|(_, id)| id == &s2.id).unwrap().0;
         let buf = term.backend().buffer();
         assert_eq!(buf[(s1_rect.x, s1_rect.y)].symbol(), "▌");
-        assert_eq!(buf[(s1_rect.x, s1_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_eq!(buf[(s1_rect.x, s1_rect.y)].bg, theme.selected_style().bg.unwrap());
+        let s1_title_row: String = (0..32).map(|x| buf[(x, s1_rect.y)].symbol()).collect();
+        let s1_title_x = s1_title_row[..s1_title_row.find("First").unwrap()].width() as u16;
+        assert_eq!(
+            buf[(s1_title_x, s1_rect.y)].fg,
+            theme.active_bar_style().fg.unwrap()
+        );
         assert_eq!(buf[(s2_rect.x, s2_rect.y)].symbol(), " ");
-        assert_ne!(buf[(s2_rect.x, s2_rect.y)].bg, theme.active_card_style().bg.unwrap());
         assert_ne!(buf[(s2_rect.x, s2_rect.y)].bg, theme.selected_style().bg.unwrap());
 
-        // Focused with cursor on s2 while viewed_session_id is still s1:
-        // only s2 shows bar and selected_style bg; s1 drops bar and active/selected bg.
         view.focus = FocusPane::LeftSessions;
         let mut focused_out = None;
         term.draw(|f| {
@@ -1105,10 +1846,8 @@ mod tests {
         assert_eq!(fbuf[(fs2_rect.x, fs2_rect.y)].symbol(), "▌");
         assert_eq!(fbuf[(fs2_rect.x, fs2_rect.y)].bg, theme.selected_style().bg.unwrap());
         assert_eq!(fbuf[(fs1_rect.x, fs1_rect.y)].symbol(), " ");
-        assert_ne!(fbuf[(fs1_rect.x, fs1_rect.y)].bg, theme.active_card_style().bg.unwrap());
         assert_ne!(fbuf[(fs1_rect.x, fs1_rect.y)].bg, theme.selected_style().bg.unwrap());
 
-        // Unfocused with stale visual_select still highlights only viewed_session_id (s1).
         view.focus = FocusPane::CenterComposer;
         view.visual_select.toggle(s2.id.0.clone());
         let mut vis_unfocused_out = None;
@@ -1121,7 +1860,7 @@ mod tests {
         let vs2_rect = vhit.iter().find(|(_, id)| id == &s2.id).unwrap().0;
         let vbuf = term.backend().buffer();
         assert_eq!(vbuf[(vs1_rect.x, vs1_rect.y)].symbol(), "▌");
-        assert_eq!(vbuf[(vs1_rect.x, vs1_rect.y)].bg, theme.active_card_style().bg.unwrap());
+        assert_eq!(vbuf[(vs1_rect.x, vs1_rect.y)].bg, theme.selected_style().bg.unwrap());
         assert_eq!(vbuf[(vs2_rect.x, vs2_rect.y)].symbol(), " ");
         assert_ne!(vbuf[(vs2_rect.x, vs2_rect.y)].bg, theme.selected_style().bg.unwrap());
     }

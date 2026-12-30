@@ -369,6 +369,7 @@ pub struct UiHitMap {
     pub details_hitboxes: Vec<(Rect, String, bool)>,
     pub last_detail_key: Option<(String, bool)>,
     pub left_card_hitboxes: Vec<(Rect, SessionId)>,
+    pub left_close_hitboxes: Vec<(Rect, SessionId)>,
     pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
     pub chat_turn_spans: Vec<ChatTurnSpan>,
     pub chat_total_rows: usize,

@@ -522,6 +522,46 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             if let Some(target_sid) = app
                 .view
                 .hit_map
+                .left_close_hitboxes
+                .iter()
+                .find(|(r, _)| rect_contains(*r, col, row))
+                .map(|(_, sid)| sid.clone())
+            {
+                let Some(s) = app
+                    .replica
+                    .sessions
+                    .get(&target_sid)
+                    .filter(|s| {
+                        s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
+                    })
+                    .cloned()
+                else {
+                    return Vec::new();
+                };
+                if let Some(idx) = app
+                    .sidebar_sessions(now_ms)
+                    .iter()
+                    .position(|sess| sess.id == target_sid)
+                {
+                    app.view.left_cursor_idx = idx;
+                }
+                app.view.visual_select.clear();
+                app.view.frozen_slots.freeze(now_ms);
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    crate::reduce::action::open_confirm_delete(
+                        app,
+                        s.id.clone(),
+                        s.title.clone(),
+                        s.rev,
+                    );
+                    return Vec::new();
+                }
+                return crate::reduce::action::explicit_close_targets(app, vec![s]);
+            }
+
+            if let Some(target_sid) = app
+                .view
+                .hit_map
                 .left_card_hitboxes
                 .iter()
                 .find(|(r, _)| rect_contains(*r, col, row))
@@ -534,6 +574,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 {
                     app.view.left_cursor_idx = idx;
                 }
+                app.view.visual_select.clear();
                 app.set_focus(FocusPane::LeftSessions);
                 if app.replica.sessions.get(&target_sid).is_some_and(|s| {
                     s.lifecycle.is_active() && !app.view.frozen_slots.is_tombstoned(&s.id)
