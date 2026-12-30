@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_protocol::session::SessionId;
 use agy_protocol::wire::{
-    BtwActionRequest, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope,
-    HubPayload, LaunchCwdAction, RenameSessionRequest,
+    BtwActionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope, HubPayload,
+    LaunchCwdAction, PatchSessionModelRequest, RenameSessionRequest,
 };
 use agy_tui::app::{App, ClipboardPaste, HubCommand, coalesce_batch_commands};
 use agy_tui::client::{HubClient, TuiCliAction, parse_tui_cli_args};
@@ -28,7 +28,7 @@ fn now_ms() -> u64 {
 }
 
 fn set_error(app: &mut App, err: impl std::fmt::Display) {
-    app.view.status_banner = Some(format!("Error: {err}"));
+    app.view.set_status_banner(format!("Error: {err}"), now_ms());
 }
 
 fn map_clipboard_paste(res: Result<IoClipboardPaste, String>) -> Result<ClipboardPaste, String> {
@@ -92,6 +92,7 @@ async fn execute_hub_command(
                         *cur = Some((boot.hub_epoch, boot.snapshot_seq));
                     }
                     let follow_ups = app.apply_bootstrap(boot);
+                    app.replica.stamp_default_toast_expiries(now_ms());
                     match client.get_config().await {
                         Ok(cfg) => app.view.apply_incoming_ui_config(cfg),
                         Err(err) => {
@@ -113,7 +114,7 @@ async fn execute_hub_command(
                             .as_deref()
                             .is_some_and(|b| b.starts_with("Error:"))
                     {
-                        app.view.status_banner = Some("Configuration reloaded.".to_string());
+                        app.view.set_status_banner("Configuration reloaded.", now_ms());
                     }
                 }
                 Err(err) => set_error(app, err),
@@ -141,7 +142,88 @@ async fn execute_hub_command(
                 fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
             }
             Err(err) => {
-                app.restore_pending_folder_draft_on_error();
+                set_error(app, err);
+            }
+        },
+        HubCommand::CreateSessionAndSend {
+            req,
+            draft_snapshot,
+        } => match client.create_session(&req).await {
+            Ok(summary) => {
+                let sid = summary.id.clone();
+                let mut final_summary = summary;
+                // Older running agy-hub daemons ignore unknown initial_prompt fields.
+                if let Some(ref prompt_req) = req.initial_prompt
+                    && final_summary.message_count == 0
+                    && !final_summary.touched
+                {
+                    if req.desired_effort.is_some() || req.mode.is_some() {
+                        if let Err(err) = client
+                            .patch_model_cas(
+                                sid.as_str(),
+                                &PatchSessionModelRequest {
+                                    desired_effort: req.desired_effort,
+                                    mode: req.mode,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                        {
+                            let cleanup_note = match client
+                                .delete_session_cas_sync(sid.as_str(), None, true)
+                                .await
+                            {
+                                Ok(()) => String::new(),
+                                Err(del_err) => {
+                                    format!(" (cleanup failed: {})", del_err.message)
+                                }
+                            };
+                            let prompt = req.initial_prompt.unwrap_or_default();
+                            app.restore_failed_draft_send(
+                                *draft_snapshot,
+                                prompt.text,
+                                prompt.attachments,
+                            );
+                            set_error(app, format!("{}{cleanup_note}", err.message));
+                            return false;
+                        }
+                    }
+                    if let Err(err) = client.send_prompt(sid.as_str(), prompt_req).await {
+                        let cleanup_note = match client
+                            .delete_session_cas_sync(sid.as_str(), None, true)
+                            .await
+                        {
+                            Ok(()) => String::new(),
+                            Err(del_err) => {
+                                format!(" (cleanup failed: {})", del_err.message)
+                            }
+                        };
+                        let prompt = req.initial_prompt.unwrap_or_default();
+                        app.restore_failed_draft_send(
+                            *draft_snapshot,
+                            prompt.text,
+                            prompt.attachments,
+                        );
+                        set_error(app, format!("{err}{cleanup_note}"));
+                        return false;
+                    }
+                    if let Ok(detail) = client.get_session_detail(sid.as_str()).await {
+                        final_summary = detail.summary.clone();
+                    }
+                }
+                app.complete_draft_submission(
+                    final_summary,
+                    draft_snapshot.submission_id,
+                    draft_snapshot.home_guard_approved,
+                    now_ms(),
+                );
+                if app.view.viewed_session_id() == Some(&sid) {
+                    fetch_and_apply_detail(client, app, &sid, sse_cursor).await;
+                }
+            }
+            Err(err) => {
+                let prompt = req.initial_prompt.unwrap_or_default();
+                app.restore_failed_draft_send(*draft_snapshot, prompt.text, prompt.attachments);
                 set_error(app, err);
             }
         },
@@ -193,8 +275,17 @@ async fn execute_hub_command(
                 app.sync_frozen_slots(now_ms());
                 if app.view.status_banner.as_deref() == Some("Stopping task...") {
                     app.view.status_banner = None;
+                    app.view.status_banner_timer = None;
                 }
             }
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::RevertTurn(id) => match client.revert_turn(id.as_str()).await {
+            Ok(resp) => app.apply_turn_revert_response(&id, resp),
+            Err(err) => set_error(app, err),
+        },
+        HubCommand::RedoTurn(id) => match client.redo_turn(id.as_str()).await {
+            Ok(resp) => app.apply_turn_revert_response(&id, resp),
             Err(err) => set_error(app, err),
         },
         HubCommand::PatchModel { session_id, req } => {
@@ -330,6 +421,7 @@ async fn execute_hub_command(
                         && app.view.status_banner.as_deref() == Some("Stopping /btw...")
                     {
                         app.view.status_banner = None;
+                        app.view.status_banner_timer = None;
                     }
                 }
                 Err((status, err)) => {
@@ -341,7 +433,7 @@ async fn execute_hub_command(
                     {
                         app.view.status_banner =
                             Some("BTW tab no longer exists; refreshing session.".to_string());
-                        if app.view.viewed_session_id.as_ref() == Some(&session_id) {
+                        if app.view.viewed_session_id() == Some(&session_id) {
                             fetch_and_apply_detail(client, app, &session_id, sse_cursor).await;
                         }
                     } else {
@@ -403,6 +495,7 @@ async fn execute_hub_command(
             });
         }
     }
+    app.view.sync_status_banner_timer(now_ms());
     false
 }
 
@@ -438,6 +531,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let boot = client.bootstrap().await.map_err(io::Error::other)?;
         sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
         let _ = app.apply_bootstrap(boot);
+        app.replica.stamp_default_toast_expiries(now_ms());
 
         if let Ok(cfg) = client.get_config().await {
             app.view.apply_incoming_ui_config(cfg);
@@ -459,19 +553,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
         let mut app = App::with_home_dir(cwd.clone(), home_dir);
+        if board_only {
+            app.view.board_only = true;
+            app.view.fullscreen_board = true;
+        }
 
         let boot = client.bootstrap().await.map_err(io::Error::other)?;
         sse_cursor = Arc::new(Mutex::new(Some((boot.hub_epoch, boot.snapshot_seq))));
         let _ = app.apply_bootstrap(boot);
+        app.replica.stamp_default_toast_expiries(now_ms());
 
         if let Ok(cfg) = client.get_config().await {
             app.view.apply_incoming_ui_config(cfg);
         }
 
-        if board_only {
-            app.view.board_only = true;
-            app.view.fullscreen_board = true;
-        } else {
+        if !board_only {
             match client.resolve_launch_cwd(&cwd).await {
                 Ok(LaunchCwdAction::KeepBootstrap) | Err(_) => {}
                 Ok(LaunchCwdAction::ActivateExisting(id)) => {
@@ -482,32 +578,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cwd: target_cwd,
                     archive_idle_home_id,
                 }) => {
-                    match client
-                        .create_session(&CreateSessionRequest {
-                            cwd: target_cwd,
-                            title: None,
-                            auto_worktree_slug: None,
-                            parent_id: None,
-                            model_id: None,
-                            organizer_triage: false,
-                        })
-                        .await
-                    {
-                        Ok(created) => {
-                            let cid = created.id.clone();
-                            app.replica.update_summary(created);
-                            let _ = app.select_viewed_session(&cid, now_ms());
-                            if let Some(idle_id) = archive_idle_home_id {
-                                let _ = client.archive_session(&idle_id).await;
-                            }
-                        }
-                        Err(err) => set_error(&mut app, err),
+                    let _ = app.open_draft_session_in_cwd(target_cwd, None, false);
+                    if let Some(idle_id) = archive_idle_home_id {
+                        let _ = client.archive_session(&idle_id).await;
                     }
                 }
             }
         }
         if app.view.board_cursor_id.is_none() {
-            app.view.board_cursor_id = app.view.viewed_session_id.clone().or_else(|| {
+            app.view.board_cursor_id = app.view.viewed_session_id().cloned().or_else(|| {
                 app.replica
                     .active_sessions_sorted()
                     .first()
@@ -517,7 +596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
 
-    if let Some(viewed_id) = app.view.viewed_session_id.clone() {
+    if let Some(viewed_id) = app.view.viewed_session_id().cloned() {
         fetch_and_apply_detail(&client, &mut app, &viewed_id, &sse_cursor).await;
     }
 
@@ -582,6 +661,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard_ref = &guard;
 
     loop {
+        app.view.sync_status_banner_timer(now_ms());
         let mut frame_out = None;
         terminal.draw(|f| {
             frame_out = Some(ui::render(
@@ -599,6 +679,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         tokio::select! {
             _ = tick.tick() => {
+                app.flush_expired_freezes(now_ms());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(60)), if app.has_active_timed_notifications(now_ms()) => {
                 app.flush_expired_freezes(now_ms());
             }
             _ = theme_tick.tick() => {
@@ -691,7 +774,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 for cmd in coalesce_batch_commands(batch_cmds) {
                     if let HubCommand::LoadSessionDetail(ref id) = cmd
-                        && app.view.viewed_session_id.as_ref() != Some(id)
+                        && app.view.viewed_session_id() != Some(id)
                     {
                         app.replica.cancel_hydration_if(id);
                         continue;

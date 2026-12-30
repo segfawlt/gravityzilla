@@ -448,8 +448,12 @@ pub(crate) async fn agy_command(
         AgyCommandRequest::LoadSavedSession {
             ref acp_session_id,
             ref cwd,
+            ref title,
         } => {
-            return match ctx.load_saved_session_op(acp_session_id, cwd).await {
+            return match ctx
+                .load_saved_session_op(acp_session_id, cwd, title.as_deref())
+                .await
+            {
                 Ok(summary) => (
                     StatusCode::OK,
                     Json(AgyCommandResponse {

@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 25] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 27] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -25,6 +25,8 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 25] = [
     SlashCommandSpec { name: "autocompact", usage: "/autocompact [on|off|status|<tokens>]", summary: "Toggle or tune auto-compaction threshold" },
     SlashCommandSpec { name: "compact", usage: "/compact", summary: "Compact active ACP session context" },
     SlashCommandSpec { name: "stop", usage: "/stop", summary: "Stop or interrupt active running task (Alt+C)" },
+    SlashCommandSpec { name: "undo", usage: "/undo", summary: "Revert latest question and file edits (Alt+U)" },
+    SlashCommandSpec { name: "redo", usage: "/redo", summary: "Restore last reverted question and file edits" },
     SlashCommandSpec { name: "swarm", usage: "/swarm <task>", summary: "Launch multi-agent swarm prompt" },
     SlashCommandSpec { name: "boost", usage: "/boost <task>", summary: "Launch Boost orchestrator prompt" },
     SlashCommandSpec { name: "teamwork", usage: "/teamwork <task>", summary: "Launch teamwork orchestrator prompt" },
@@ -56,7 +58,7 @@ pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "help", usage: "/help", summary: "Open keymap help overlay" },
     SlashCommandSpec { name: "hotkeys", usage: "/hotkeys", summary: "Open keymap help overlay" },
     SlashCommandSpec { name: "cancel", usage: "/cancel", summary: "Stop or interrupt active running task (Alt+C)" },
-    SlashCommandSpec { name: "quit", usage: "/quit", summary: "Quit agy-tui client" },
+    SlashCommandSpec { name: "quit", usage: "/quit", summary: "Quit agy-tui client (/q)" },
     SlashCommandSpec { name: "exit", usage: "/exit", summary: "Quit agy-tui client" },
 ];
 
@@ -187,6 +189,8 @@ pub enum SlashCommand {
     AutoCompact(AutoCompactCmdAction),
     Compact,
     CancelTurn,
+    UndoTurn,
+    RedoTurn,
     Orchestrator { kind: OrchestratorKind, task: String },
     Details(DetailsCmdAction),
     Attach(AttachCmd),
@@ -306,7 +310,7 @@ pub fn parse_slash_command(
         "folder" | "cd" => Ok(parse_open_folder(rest)),
         "new" => parse_new_session(rest),
         "clear" => Ok(SlashCommand::ClearSession),
-        "quit" | "exit" => Ok(SlashCommand::Quit),
+        "q" | "quit" | "exit" => Ok(SlashCommand::Quit),
         "help" | "hotkeys" => Ok(SlashCommand::Keys(KeysCmdAction::Open)),
         "rename" => Ok(SlashCommand::Rename {
             title: non_empty(rest),
@@ -327,6 +331,8 @@ pub fn parse_slash_command(
         "autocompact" => parse_autocompact(rest),
         "compact" => Ok(SlashCommand::Compact),
         "stop" | "cancel" => Ok(SlashCommand::CancelTurn),
+        "undo" => Ok(SlashCommand::UndoTurn),
+        "redo" => Ok(SlashCommand::RedoTurn),
         "swarm" => parse_orchestrator(OrchestratorKind::Swarm, rest),
         "boost" => parse_orchestrator(OrchestratorKind::Boost, rest),
         "teamwork" => parse_orchestrator(OrchestratorKind::Teamwork, rest),
@@ -753,14 +759,16 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_25_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 25);
+    fn catalog_has_all_27_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 27);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 26);
+        assert_eq!(all.len(), 28);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
         assert!(all.iter().any(|(u, _)| u == "/stop"));
+        assert!(all.iter().any(|(u, _)| u == "/undo"));
+        assert!(all.iter().any(|(u, _)| u == "/redo"));
 
         let filtered = autocomplete_slash_commands("/sw", &dyn_cmds);
         assert_eq!(filtered.len(), 2);
@@ -1005,7 +1013,7 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 25);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 27);
         assert_eq!(p("/stop"), SlashCommand::CancelTurn);
         assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
         assert_eq!(p("/STOP"), SlashCommand::CancelTurn);
@@ -1044,8 +1052,12 @@ mod tests {
             }
         );
         assert_eq!(p("/clear"), SlashCommand::ClearSession);
+        assert_eq!(p("/q"), SlashCommand::Quit);
         assert_eq!(p("/quit"), SlashCommand::Quit);
         assert_eq!(p("/exit"), SlashCommand::Quit);
+        let q_matches = autocomplete_composer_slash_commands("/q", &[]);
+        assert_eq!(q_matches.len(), 1);
+        assert_eq!(q_matches[0].0, "/quit");
         assert_eq!(p("/help"), SlashCommand::Keys(KeysCmdAction::Open));
         assert_eq!(p("/hotkeys"), SlashCommand::Keys(KeysCmdAction::Open));
         assert_eq!(p("/rename"), SlashCommand::Rename { title: None });

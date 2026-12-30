@@ -21,6 +21,12 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Vec<HubCommand> {
 }
 
 pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<HubCommand> {
+    let cmds = handle_mouse_at_inner(app, mouse, now_ms);
+    app.view.sync_status_banner_timer(now_ms);
+    cmds
+}
+
+fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<HubCommand> {
     let col = mouse.column;
     let row = mouse.row;
     match mouse.kind {
@@ -30,16 +36,24 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
                     AppModal::Leader { .. } => {
+                        if app
+                            .view
+                            .hit_map
+                            .leader_modal_rect
+                            .is_some_and(|r| !rect_contains(r, col, row))
+                        {
+                            app.modal = AppModal::None;
+                            return Vec::new();
+                        }
                         let hit = app
                             .view
                             .hit_map
                             .leader_hitboxes
                             .iter()
                             .find(|(r, _)| rect_contains(*r, col, row))
-                            .map(|(_, ch)| *ch);
-                        if let Some(ch) = hit {
-                            return crate::input::modals::handle_leader_key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                                now_ms,);
+                            .map(|(_, ev)| *ev);
+                        if let Some(ev) = hit {
+                            return crate::input::modals::handle_leader_key(app, ev, now_ms);
                         }
                     }
                     AppModal::HomeDirGuard { selected_idx } => {
@@ -185,10 +199,9 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                     .leader_hitboxes
                     .iter()
                     .find(|(r, _)| rect_contains(*r, col, row))
-                    .map(|(_, ch)| *ch);
-                if let Some(ch) = rail_hit {
-                    return crate::input::modals::handle_leader_key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                        now_ms,);
+                    .map(|(_, ev)| *ev);
+                if let Some(ev) = rail_hit {
+                    return crate::input::modals::handle_leader_key(app, ev, now_ms);
                 }
             }
 
@@ -326,7 +339,7 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                             .active_detail
                             .as_ref()
                             .and_then(|d| d.btw_tabs.get(ti))
-                            && let Some(sid) = app.view.viewed_session_id.clone()
+                            && let Some(sid) = app.view.viewed_session_id().cloned()
                         {
                             return vec![HubCommand::BtwAction {
                                 session_id: sid,
@@ -341,8 +354,8 @@ pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<Hub
                         app.view.right_dock_mode = RightDockMode::Btw;
                         app.set_focus(FocusPane::RightDock);
                         app.view
-                            .viewed_session_id
-                            .clone()
+                            .viewed_session_id()
+                            .cloned()
                             .map(|sid| {
                                 vec![HubCommand::BtwAction {
                                     session_id: sid,

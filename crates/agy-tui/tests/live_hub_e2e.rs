@@ -328,6 +328,7 @@ for raw in sys.stdin:
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -540,6 +541,7 @@ for raw in sys.stdin:
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -733,6 +735,7 @@ for line in sys.stdin:
             parent_id: None,
             model_id: Some("antigravity/gemini-4-neon".to_string()),
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -753,6 +756,7 @@ for line in sys.stdin:
             parent_id: None,
             model_id: Some("antigravity/gemini-4-neon".to_string()),
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -855,7 +859,7 @@ for line in sys.stdin:
             .is_some_and(|s| s.lifecycle.is_active() && !s.unread_done)
     })
     .await;
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
 
     for ch in "draft beta wrong".chars() {
         app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE), 1_100);
@@ -991,6 +995,7 @@ for line in sys.stdin:
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1009,7 +1014,7 @@ for line in sys.stdin:
     let boot_after = client.bootstrap().await.unwrap();
     assert!(boot_after.sessions.iter().any(|s| s.id == blank.id));
     assert!(app.replica.sessions.contains_key(&blank.id));
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
     app.open_switcher("", 1_400);
     assert!(
         app.view
@@ -1086,6 +1091,7 @@ async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1172,6 +1178,7 @@ async fn tailscale_remote_tcp_listener_hydrates_detail_and_marks_read_without_un
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1185,6 +1192,7 @@ async fn tailscale_remote_tcp_listener_hydrates_detail_and_marks_read_without_un
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1318,6 +1326,7 @@ async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_to
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1329,6 +1338,7 @@ async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_to
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1382,7 +1392,14 @@ async fn full_stack_orca_triage_hotkeys_cas_conflict_recovery_and_dag_unblock_to
     })
     .unwrap();
     let rendered = screen_text(&term);
-    assert!(rendered.contains("PARKED"));
+    let folder_name = base
+        .0
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    let expected_hdr: String = folder_name.chars().take(28).collect();
+    assert!(rendered.contains(&expected_hdr));
+    assert!(rendered.contains("⏸ parked"));
     assert!(rendered.contains("[auth]"));
     assert!(rendered.contains("wait:1"));
 
@@ -1701,6 +1718,7 @@ async fn remote_https_tls_pooling_sse_isolation_and_unreachable_fail_fast() {
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1827,6 +1845,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1838,6 +1857,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1849,6 +1869,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
             parent_id: None,
             model_id: None,
             organizer_triage: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1866,7 +1887,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
     })
     .await;
 
-    mon1.view.viewed_session_id = Some(sa.id.clone());
+    mon1.view.viewed_chat = agy_tui::state::view::ViewedChat::Session(sa.id.clone());
     mon2.view.board_cursor_id = Some(sb.id.clone());
 
     let theme = test_theme();
@@ -1924,7 +1945,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
     }
     assert!(focus_sent, "Enter on board should emit FocusSession");
     drain_until(&mut mon1, &mut sse_rx1, |a| {
-        a.view.viewed_session_id == Some(sb.id.clone())
+        a.view.viewed_session_id() == Some(&sb.id)
     })
     .await;
     assert_eq!(mon1.view.focus, FocusPane::CenterComposer);
@@ -1964,7 +1985,7 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
         }
     }
     assert!(mon2.replica.margin_cache.contains_key(&sc.id));
-    assert_eq!(mon1.view.viewed_session_id, Some(sb.id.clone()));
+    assert_eq!(mon1.view.viewed_session_id(), Some(&sb.id));
 
     term2
         .draw(|f| {
@@ -2040,5 +2061,229 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
 
     sse_task1.abort();
     sse_task2.abort();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_hub_revert_redo_syncs_across_two_tui_clients() {
+    let base = TempBase::new("revert-redo-sync");
+    let work_dir = base.0.join("plain");
+    fs::create_dir_all(&work_dir).unwrap();
+    let srv = TestHubServer::start(&base, None).await;
+    let client1 = HubClient::from_unix(srv.paths.sock_path.clone());
+    let client2 = HubClient::from_unix(srv.paths.sock_path.clone());
+
+    let boot1 = client1.bootstrap().await.unwrap();
+    let boot2 = client2.bootstrap().await.unwrap();
+    let mut app1 = App::new(work_dir.display().to_string());
+    let mut app2 = App::new(work_dir.display().to_string());
+    let _ = app1.apply_bootstrap(boot1);
+    let _ = app2.apply_bootstrap(boot2);
+
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let c1 = client1.clone();
+    let c2 = client2.clone();
+    let t1 = tokio::spawn(async move {
+        let _ = c1.stream_events(Some((app1.replica.hub_epoch, app1.replica.last_seq)), tx1).await;
+    });
+    let t2 = tokio::spawn(async move {
+        let _ = c2.stream_events(Some((app2.replica.hub_epoch, app2.replica.last_seq)), tx2).await;
+    });
+
+    let created = client1
+        .create_session(&CreateSessionRequest {
+            cwd: work_dir.display().to_string(),
+            title: Some("Revert E2E".into()),
+            auto_worktree_slug: None,
+            parent_id: None,
+            model_id: None,
+            organizer_triage: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    drain_until(&mut app1, &mut rx1, |a| a.replica.sessions.contains_key(&created.id)).await;
+    drain_until(&mut app2, &mut rx2, |a| a.replica.sessions.contains_key(&created.id)).await;
+
+    let _ = app1.select_viewed_session(&created.id, 1_000);
+    let _ = app2.select_viewed_session(&created.id, 1_000);
+    let d1 = client1.get_session_detail(created.id.as_str()).await.unwrap();
+    let d2 = client2.get_session_detail(created.id.as_str()).await.unwrap();
+    app1.apply_session_detail(d1, 1_001);
+    app2.apply_session_detail(d2, 1_001);
+
+    client1
+        .send_prompt(
+            created.id.as_str(),
+            &SendPromptRequest {
+                client_msg_id: "e2e-p1".into(),
+                text: "first question".into(),
+                delivery: PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    drain_until(&mut app1, &mut rx1, |a| {
+        a.replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.messages.iter().any(|m| m.text == "first question"))
+    })
+    .await;
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.messages.iter().any(|m| m.text == "first question"))
+    })
+    .await;
+    // Wait for mock turn to settle idle before revert/redo.
+    drain_until(&mut app1, &mut rx1, |a| {
+        a.replica
+            .sessions
+            .get(&created.id)
+            .is_some_and(|s| s.phase == SessionPhase::Idle)
+    })
+    .await;
+
+    // Alt+U on client 1 -> revert via HTTP -> SSE TranscriptReplaced clears client 2.
+    let rev_cmds = app1.handle_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+        1_100,
+    );
+    assert_eq!(rev_cmds, vec![HubCommand::RevertTurn(created.id.clone())]);
+    let rev_resp = client1.revert_turn(created.id.as_str()).await.unwrap();
+    app1.apply_turn_revert_response(&created.id, rev_resp);
+    assert_eq!(app1.view.composer_editor.text, "first question");
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.messages.is_empty())
+    })
+    .await;
+
+    // /redo on client 1 -> redo via HTTP -> SSE TranscriptReplaced restores client 2.
+    app1.view.composer_editor.set_text("/redo".to_string());
+    app1.view.composer_editor.enter_insert_mode();
+    let redo_cmds = app1.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
+    assert_eq!(redo_cmds, vec![HubCommand::RedoTurn(created.id.clone())]);
+    let redo_resp = client1.redo_turn(created.id.as_str()).await.unwrap();
+    app1.apply_turn_revert_response(&created.id, redo_resp);
+    assert_eq!(app1.view.composer_editor.text, "");
+    drain_until(&mut app2, &mut rx2, |a| {
+        a.replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.messages.iter().any(|m| m.text == "first question"))
+    })
+    .await;
+
+    t1.abort();
+    t2.abort();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn draft_chat_stays_local_until_send_then_materializes_atomically_on_live_hub() {
+    let base = TempBase::new("draft-until-send");
+    let work_dir = base.0.join("repo");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let mut app = App::new(work_dir.display().to_string());
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let _ = app.apply_bootstrap(boot);
+    assert!(app.view.is_draft());
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    // Opening a new draft and changing settings emits zero hub commands and creates zero sessions.
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), 1_000)
+            .is_empty()
+    );
+    app.view.composer_editor.set_text("/effort high");
+    app.view.composer_editor.enter_insert_mode();
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_010)
+            .is_empty()
+    );
+    app.view.composer_editor.set_text("/mode plan");
+    app.view.composer_editor.enter_insert_mode();
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_020)
+            .is_empty()
+    );
+    let before_boot = client.bootstrap().await.unwrap();
+    assert!(before_boot.sessions.is_empty());
+
+    // Submitting sends a single atomic POST /v1/sessions with initial_prompt.
+    app.view.composer_editor.set_text("hello atomic draft");
+    app.view.composer_editor.enter_insert_mode();
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_030);
+    assert_eq!(cmds.len(), 1);
+    let (req, snap) = match cmds.into_iter().next().unwrap() {
+        HubCommand::CreateSessionAndSend {
+            req,
+            draft_snapshot,
+        } => (*req, *draft_snapshot),
+        other => panic!("expected CreateSessionAndSend, got {other:?}"),
+    };
+    let created = client.create_session(&req).await.unwrap();
+    assert!(created.touched);
+    assert!(created.message_count >= 1);
+    assert_eq!(created.title, "hello atomic draft");
+    assert_eq!(created.mode, agy_protocol::session::PermissionMode::Plan);
+    assert_eq!(
+        created.desired_effort,
+        agy_protocol::session::EffortLevel::High
+    );
+    app.complete_draft_submission(
+        created.clone(),
+        snap.submission_id,
+        snap.home_guard_approved,
+        1_040,
+    );
+    let det = client.get_session_detail(created.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_050);
+
+    // Ensure zero "(empty session)" upserts and SessionUpsert precedes MessageAppended on SSE.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut saw_upsert = false;
+    while let Ok(env) = sse_rx.try_recv() {
+        match env.payload {
+            HubPayload::SessionUpsert { session } => {
+                assert_ne!(session.title, "(empty session)");
+                if session.id == created.id {
+                    saw_upsert = true;
+                }
+            }
+            HubPayload::MessageAppended { session_id, .. } if session_id == created.id.0 => {
+                assert!(saw_upsert, "SessionUpsert must arrive before MessageAppended");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_upsert, "expected SessionUpsert for created session");
+    let after_boot = client.bootstrap().await.unwrap();
+    assert_eq!(after_boot.sessions.len(), 1);
+    assert_eq!(after_boot.sessions[0].id, created.id);
+    assert!(
+        app.active_messages()
+            .iter()
+            .any(|m| m.text == "hello atomic draft")
+    );
+
+    sse_task.abort();
     srv.shutdown().await;
 }

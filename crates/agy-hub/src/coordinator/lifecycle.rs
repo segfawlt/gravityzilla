@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use agy_core::model_catalog::{clamp_effort, is_non_reasoning_orchestrator_id};
 use agy_core::security::validate_worktree_slug;
 use agy_protocol::session::{
     BtwTab, ChatMessage, EffortLevel, GitSummary, LifecycleState, MarginPreview, MarginSummary,
-    PermissionMode, ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase,
+    MessageRole, PermissionMode, ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase,
     SessionSummaryLite,
 };
 use agy_protocol::triage::{TriageActor, TriageMeta};
@@ -17,13 +18,18 @@ use crate::coordinator::{
     CoordinatorErr, abort_session_runtime, cleanup_session_dialogs_and_elicitations,
 };
 use crate::domain::triage::TriageDag;
-use crate::providers::acp::{configure_child_safety, kill_process_group};
+use crate::providers::acp::{
+    configure_child_safety, kill_process_group, resolve_agy_agent_command,
+};
+use crate::providers::acp_worker::LoadedAcpSessionSnapshot;
 use crate::providers::btw_runner::spawn_clean_btw_conversation;
 use crate::providers::gemini_web::{
     GwChatBinding, fetch_web_chat_messages, save_chat_bindings_0600,
 };
 use crate::store::meta_store::SessionMetaEntry;
-use crate::store::transcript_store::{TranscriptPageError, is_valid_session_filename};
+use crate::store::transcript_store::{
+    TranscriptPageError, TurnCheckpoint, is_valid_session_filename,
+};
 use crate::{AppContext, UNDO_ARCHIVE_TTL_MS, now_ms};
 
 async fn git_output_with_timeout(repo_cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
@@ -130,6 +136,38 @@ impl AppContext {
             return Err(CoordinatorErr::json(StatusCode::BAD_REQUEST, msg));
         }
 
+        if let Some(ref prompt_req) = req.initial_prompt {
+            if req.parent_id.is_some() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::BAD_REQUEST,
+                    "cannot combine parent_id with initial_prompt",
+                ));
+            }
+            if prompt_req.text.trim().is_empty() && prompt_req.attachments.is_empty() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::BAD_REQUEST,
+                    "prompt cannot be empty",
+                ));
+            }
+            if prompt_req.attachments.len() > 4 {
+                return Err(CoordinatorErr::json(
+                    StatusCode::BAD_REQUEST,
+                    "too many attachments (max 4)",
+                ));
+            }
+            let total_att_bytes: usize = prompt_req
+                .attachments
+                .iter()
+                .map(|a| a.base64_data.len())
+                .sum();
+            if total_att_bytes > 14_000_000 {
+                return Err(CoordinatorErr::json(
+                    StatusCode::BAD_REQUEST,
+                    "attachments exceed 14MB limit",
+                ));
+            }
+        }
+
         let canon_cwd = match fs::canonicalize(&req.cwd) {
             Ok(p) if p.is_dir() => p,
             _ => {
@@ -148,6 +186,31 @@ impl AppContext {
                     StatusCode::BAD_REQUEST,
                     "unknown model_id",
                 ));
+            }
+            if req.initial_prompt.is_some() {
+                let target_id = req
+                    .model_id
+                    .clone()
+                    .or_else(|| meta.models.first().map(|m| m.id.clone()))
+                    .unwrap_or_else(|| crate::store::meta_store::default_fallback_model().id);
+                let model = meta.resolve_model(&target_id);
+                if model.provider == ProviderKind::External {
+                    return Err(CoordinatorErr::Json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "error": "external_provider_unsupported",
+                            "provider": model.provider_slug(),
+                        }),
+                    ));
+                }
+                if let Some(ref gk) = model.quota_group_key
+                    && let Some((0, _)) = agy_core::quota::primary_remaining_pct(&meta.quota, gk)
+                {
+                    return Err(CoordinatorErr::json(
+                        StatusCode::CONFLICT,
+                        "quota_exhausted",
+                    ));
+                }
             }
         }
 
@@ -231,6 +294,13 @@ impl AppContext {
             }
         }
 
+        let initial_prompt = req.initial_prompt;
+        let pre_tree_opt = if initial_prompt.is_some() {
+            Some(self.snapshot_store.capture_tree(Path::new(&final_cwd)).await)
+        } else {
+            None
+        };
+
         let child_id = {
             let mut meta = self.meta_store.write();
             SessionId::from(meta.alloc_id("sess"))
@@ -247,7 +317,129 @@ impl AppContext {
                 ));
             }
         };
-        let mut child_t_guard = child_t_arc.lock().await;
+        let mut child_t_guard = child_t_arc.lock_owned().await;
+
+        let req_desired_effort = req.desired_effort;
+        let req_mode = req.mode;
+
+        if let Some(prompt_req) = initial_prompt {
+            let entry = {
+                let meta = self.meta_store.read();
+                let model_id = req.model_id.unwrap_or_else(|| {
+                    meta.models
+                        .first()
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| crate::store::meta_store::default_fallback_model().id)
+                });
+                let model = meta.resolve_model(&model_id);
+                let now = now_ms();
+                let repo_group = Path::new(&final_cwd)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("default")
+                    .to_string();
+                let next_mode = req_mode.unwrap_or(PermissionMode::Default);
+                let (desired_effort, effective_effort) =
+                    if is_non_reasoning_orchestrator_id(&model.id) || !model.has_reasoning() {
+                        (EffortLevel::Medium, EffortLevel::Medium)
+                    } else {
+                        let desired = req_desired_effort.unwrap_or(EffortLevel::Medium);
+                        let effective = clamp_effort(desired, &model.supported_efforts);
+                        (desired, effective)
+                    };
+                let model_provider_slug = model.provider_slug().to_string();
+                SessionMetaEntry {
+                    id: child_id.clone(),
+                    rev: 1,
+                    title: req.title.unwrap_or_else(|| "(empty session)".to_string()),
+                    repo_group,
+                    cwd: final_cwd,
+                    parent_id: None,
+                    lifecycle: LifecycleState::Active {
+                        slot_number: None,
+                        parked: false,
+                    },
+                    phase: SessionPhase::Idle,
+                    triage: TriageMeta {
+                        rev: 1,
+                        cluster: None,
+                        waiting_on: Default::default(),
+                        alert: None,
+                        updated_by: TriageActor::ManualTui,
+                        updated_at_ms: now,
+                        heavy_next: false,
+                        disposition: None,
+                    },
+                    organizer_triage: req.organizer_triage,
+                    started_work_at_ms: None,
+                    updated_at_ms: now,
+                    message_count: 0,
+                    touched: false,
+                    last_completed_turn_seq: 0,
+                    last_read_seq: 0,
+                    model_id: model.id,
+                    model_name: model.name.clone(),
+                    desired_effort,
+                    effective_effort,
+                    mode: next_mode,
+                    model_locked_by: None,
+                    queued_switch: None,
+                    context_tokens: 0,
+                    max_context_tokens: 350_000,
+                    git: GitSummary {
+                        branch: req.auto_worktree_slug.clone(),
+                        is_auto_worktree: req.auto_worktree_slug.is_some(),
+                        worktree_path,
+                        ..Default::default()
+                    },
+                    margin_preview: MarginPreview::default(),
+                    last_message_preview: None,
+                    provider: model.provider,
+                    provider_slug: Some(model_provider_slug),
+                    acp_session_id: None,
+                    bg_tasks: Vec::new(),
+                    queued_prompts: Vec::new(),
+                    post_compact_stale: false,
+                    gw_status: None,
+                    busy_step: None,
+                    reverted_turn_count: 0,
+                    btw_tabs: vec![BtwTab {
+                        id: "btw-1".into(),
+                        index: 1,
+                        model_name: model.name,
+                        messages: Vec::new(),
+                        working: false,
+                        queued_prompts: Vec::new(),
+                        conversation_id: None,
+                    }],
+                    active_btw_tab: Some("btw-1".into()),
+                    external_run_anchor: None,
+                    active_worker_pid: None,
+                }
+            };
+            match self
+                .send_prompt_locked(
+                    child_id.0.clone(),
+                    prompt_req,
+                    pre_tree_opt.flatten(),
+                    child_t_guard,
+                    Some(entry),
+                )
+                .await
+            {
+                Ok((updated_summary, _)) => return Ok(updated_summary),
+                Err(err) => {
+                    let _ = self
+                        .transcript_store
+                        .remove_session_transcript(&child_id)
+                        .await;
+                    if let Some((dest, branch)) = created_worktree.take() {
+                        cleanup_auto_worktree(&canon_cwd, &dest, &branch).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
         let commit_res = (|| {
             let mut meta = self.meta_store.write();
@@ -289,14 +481,26 @@ impl AppContext {
                         let t = req.title.unwrap_or_else(|| format!("{ptitle} (fork)"));
                         (t, count, is_touched, de, ee, md)
                     }
-                    None => (
-                        req.title.unwrap_or_else(|| "(empty session)".to_string()),
-                        0,
-                        false,
-                        EffortLevel::Medium,
-                        EffortLevel::Medium,
-                        PermissionMode::Default,
-                    ),
+                    None => {
+                        let next_mode = req_mode.unwrap_or(PermissionMode::Default);
+                        let (de, ee) = if is_non_reasoning_orchestrator_id(&model.id)
+                            || !model.has_reasoning()
+                        {
+                            (EffortLevel::Medium, EffortLevel::Medium)
+                        } else {
+                            let desired = req_desired_effort.unwrap_or(EffortLevel::Medium);
+                            let effective = clamp_effort(desired, &model.supported_efforts);
+                            (desired, effective)
+                        };
+                        (
+                            req.title.unwrap_or_else(|| "(empty session)".to_string()),
+                            0,
+                            false,
+                            de,
+                            ee,
+                            next_mode,
+                        )
+                    }
                 };
             let model_provider_slug = model.provider_slug().to_string();
             let last_message_preview = parent_msgs
@@ -359,6 +563,7 @@ impl AppContext {
                 post_compact_stale: false,
                 gw_status: None,
                 busy_step: None,
+                reverted_turn_count: 0,
                 btw_tabs: vec![BtwTab {
                     id: "btw-1".into(),
                     index: 1,
@@ -446,8 +651,6 @@ impl AppContext {
             let meta = self.meta_store.read();
             meta.sessions.get(&sid).map(|entry| {
                 (
-                    meta.hub_epoch,
-                    meta.seq,
                     entry.to_summary_lite(&meta.toast_engine),
                     entry.btw_tabs.clone(),
                     entry.active_btw_tab.clone(),
@@ -455,7 +658,7 @@ impl AppContext {
                 )
             })
         };
-        let Some((hub_epoch, snapshot_seq, summary, btw_tabs, active_btw_tab, acp_sid)) = meta_cut
+        let Some((summary, btw_tabs, active_btw_tab, acp_sid)) = meta_cut
         else {
             drop(t_guard);
             let _ = self.transcript_store.remove_session_transcript(&sid).await;
@@ -472,7 +675,18 @@ impl AppContext {
         };
         drop(t_guard);
 
-        let full_margin = self.load_margin_for_session(acp_sid.as_deref());
+        let full_margin = self
+            .sync_session_margin_from_disk(&sid, false)
+            .unwrap_or_else(|| self.load_margin_for_session(acp_sid.as_deref()));
+        let (hub_epoch, snapshot_seq, summary) = {
+            let meta = self.meta_store.read();
+            let fresh_summary = meta
+                .sessions
+                .get(&sid)
+                .map(|entry| entry.to_summary_lite(&meta.toast_engine))
+                .unwrap_or(summary);
+            (meta.hub_epoch, meta.seq, fresh_summary)
+        };
         let cursor = format!("{hub_epoch}:{snapshot_seq}");
         let envelope = SessionDetailEnvelope {
             hub_epoch,
@@ -493,53 +707,12 @@ impl AppContext {
         id: &str,
     ) -> Result<MarginSummary, CoordinatorErr> {
         let sid = SessionId::from(id);
-        let acp_sid = {
-            let meta = self.meta_store.read();
-            let Some(entry) = meta.sessions.get(&sid) else {
-                return Err(CoordinatorErr::not_found());
-            };
-            entry.acp_session_id.clone()
-        };
-
-        let full_margin = self.load_margin_for_session(acp_sid.as_deref());
-        let preview = full_margin.to_preview();
-
-        let persisted_opt = {
-            let margin_changed = self.coordinator.with_runtime_mut(|rt_map| {
-                let rt = rt_map.entry(sid.clone()).or_default();
-                let ch = rt.last_margin_emitted.as_ref() != Some(&full_margin);
-                if ch {
-                    rt.last_margin_emitted = Some(full_margin.clone());
-                }
-                ch
-            });
-
-            let mut meta = self.meta_store.write();
-            let mut preview_changed = false;
-            if let Some(entry) = meta.sessions.get_mut(&sid)
-                && entry.margin_preview != preview
-            {
-                entry.margin_preview = preview;
-                entry.rev = entry.rev.saturating_add(1);
-                preview_changed = true;
-            }
-            if preview_changed && let Some(summary) = meta.to_summary_lite(&sid) {
-                meta.mark_dirty(false);
-                meta.emit(HubPayload::SessionUpsert { session: summary });
-            }
-            if margin_changed {
-                meta.emit(HubPayload::MarginUpdated {
-                    session_id: sid.clone(),
-                    margin: full_margin.clone(),
-                });
-            }
-            preview_changed.then(|| meta.to_persisted_meta_file())
-        };
-        if let Some(p) = persisted_opt {
-            self.persist_meta_snapshot(&p);
+        if !self.meta_store.read().sessions.contains_key(&sid) {
+            return Err(CoordinatorErr::not_found());
         }
-
-        Ok(full_margin)
+        Ok(self
+            .sync_session_margin_from_disk(&sid, false)
+            .unwrap_or_default())
     }
 
     pub(crate) async fn delete_session_op(
@@ -879,6 +1052,7 @@ impl AppContext {
         &self,
         acp_session_id: &str,
         cwd: &str,
+        requested_title: Option<&str>,
     ) -> Result<SessionSummaryLite, CoordinatorErr> {
         let trimmed_acp = acp_session_id.trim();
         if trimmed_acp.is_empty() {
@@ -903,18 +1077,128 @@ impl AppContext {
                 }
             }
         };
-        if let Some(existing_summary) = {
-            let meta = self.meta_store.read();
-            meta.resolve_session_id(trimmed_acp)
-                .and_then(|sid| meta.to_summary_lite(&sid))
-        } {
-            return Ok(existing_summary);
-        }
-        let sid = {
-            let mut meta = self.meta_store.write();
-            SessionId::from(meta.alloc_id("sess"))
+        let has_acp = match &self.acp_bin_override {
+            Some(p) => !p.as_os_str().is_empty(),
+            None => resolve_agy_agent_command().is_some(),
         };
-        let t_arc = match self.transcript_store.get_or_load(&sid).await {
+
+        let existing_sid = self
+            .meta_store
+            .read()
+            .resolve_session_id(trimmed_acp);
+        if let Some(ref ex_sid) = existing_sid {
+            let needs_hydrate = if has_acp {
+                match self.transcript_store.snapshot_messages(ex_sid).await {
+                    Ok(msgs) => msgs.is_empty(),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if !needs_hydrate {
+                let (summary, persisted_opt, cfg_dirty) = {
+                    let mut meta = self.meta_store.write();
+                    let was_archived = meta
+                        .sessions
+                        .get(ex_sid)
+                        .is_some_and(|e| e.lifecycle.is_archived());
+                    let summary = if was_archived {
+                        meta.unarchive_session(ex_sid, now_ms())
+                    } else {
+                        meta.to_summary_lite(ex_sid)
+                    };
+                    let mut cfg_dirty = false;
+                    if was_archived {
+                        let prev = meta.runtime_config.session_mux.archived_sessions.len();
+                        meta.runtime_config
+                            .session_mux
+                            .archived_sessions
+                            .retain(|s| s != ex_sid.as_str());
+                        cfg_dirty =
+                            meta.runtime_config.session_mux.archived_sessions.len() != prev;
+                    }
+                    let persisted = was_archived.then(|| meta.to_persisted_meta_file());
+                    (summary, persisted, cfg_dirty)
+                };
+                if let Some(persisted) = persisted_opt {
+                    self.persist_meta_snapshot(&persisted);
+                }
+                if cfg_dirty {
+                    self.persist_latest_runtime_config();
+                }
+                if let Some(summary) = summary {
+                    return Ok(summary);
+                }
+            }
+        }
+
+        let snapshot = if has_acp {
+            match self
+                .acp_manager()
+                .load_saved_session_snapshot(trimmed_acp, &canon_cwd)
+                .await
+            {
+                Ok(snap) => snap,
+                Err(err) => {
+                    return Err(CoordinatorErr::json(StatusCode::BAD_GATEWAY, err));
+                }
+            }
+        } else {
+            LoadedAcpSessionSnapshot::default()
+        };
+
+        let imported_title = snapshot
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                requested_title
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && *t != trimmed_acp)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                snapshot
+                    .messages
+                    .iter()
+                    .find(|m| m.role == MessageRole::User && !m.text.trim().is_empty())
+                    .and_then(|m| {
+                        m.text
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(|l| l.chars().take(48).collect::<String>())
+                    })
+            });
+        let imported_checkpoints: Vec<TurnCheckpoint> = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| TurnCheckpoint {
+                user_message_id: m.id.clone(),
+                raw_text: m.text.clone(),
+                attachments: Vec::new(),
+                pre_tree: None,
+            })
+            .collect();
+        let imported_last_preview = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.text.trim().is_empty())
+            .map(|m| m.text.clone());
+
+        let target_sid = match existing_sid {
+            Some(ex_sid) if self.meta_store.read().sessions.contains_key(&ex_sid) => ex_sid,
+            _ => {
+                let mut meta = self.meta_store.write();
+                meta.resolve_session_id(trimmed_acp)
+                    .unwrap_or_else(|| SessionId::from(meta.alloc_id("sess")))
+            }
+        };
+        let t_arc = match self.transcript_store.get_or_load(&target_sid).await {
             Ok(a) => a,
             Err(e) => {
                 return Err(CoordinatorErr::json(
@@ -923,72 +1207,237 @@ impl AppContext {
                 ));
             }
         };
-        let _t_guard = t_arc.lock().await;
-        let final_cwd = canon_cwd.display().to_string();
-        let (summary, persisted) = {
-            let mut meta = self.meta_store.write();
-            if let Some(existing_sid) = meta.resolve_session_id(trimmed_acp)
-                && let Some(existing_summary) = meta.to_summary_lite(&existing_sid)
-            {
-                return Ok(existing_summary);
+        let mut t_guard = t_arc.lock().await;
+        let already_exists = self.meta_store.read().sessions.contains_key(&target_sid);
+        if already_exists && !t_guard.messages.is_empty() {
+            let existing_summary = self.meta_store.read().to_summary_lite(&target_sid);
+            if let Some(summary) = existing_summary {
+                drop(t_guard);
+                return Ok(summary);
             }
-            let slot_number = meta.alloc_first_free_slot();
-            let now = now_ms();
-            let repo_group = canon_cwd
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("default")
-                .to_string();
-            let model = meta.resolve_model("gemini-pro-orchestrator");
-            let entry = SessionMetaEntry {
-                id: sid.clone(),
-                rev: 1,
-                title: format!("Saved {trimmed_acp}"),
-                repo_group,
-                cwd: final_cwd,
-                lifecycle: LifecycleState::Active {
-                    slot_number,
-                    parked: false,
-                },
-                phase: SessionPhase::Idle,
-                triage: TriageMeta {
-                    rev: 1,
-                    updated_at_ms: now,
-                    ..Default::default()
-                },
-                started_work_at_ms: None,
-                updated_at_ms: now,
-                touched: true,
-                model_id: model.id,
-                model_name: model.name.clone(),
-                desired_effort: EffortLevel::Medium,
-                effective_effort: EffortLevel::Medium,
-                mode: PermissionMode::Default,
-                provider: ProviderKind::AntigravityAcp,
-                provider_slug: Some("antigravity".into()),
-                acp_session_id: Some(trimmed_acp.to_string()),
-                btw_tabs: vec![BtwTab {
-                    id: "btw-1".into(),
-                    index: 1,
-                    model_name: model.name,
-                    messages: Vec::new(),
-                    working: false,
-                    queued_prompts: Vec::new(),
-                    conversation_id: None,
-                }],
-                active_btw_tab: Some("btw-1".into()),
-                ..Default::default()
+        }
+
+        let imported_msgs = snapshot.messages.clone();
+        if already_exists && imported_msgs.is_empty() {
+            let (summary, persisted_opt, cfg_dirty) = {
+                let mut meta = self.meta_store.write();
+                let was_archived = meta
+                    .sessions
+                    .get(&target_sid)
+                    .is_some_and(|e| e.lifecycle.is_archived());
+                let summary = if was_archived {
+                    meta.unarchive_session(&target_sid, now_ms())
+                } else {
+                    meta.to_summary_lite(&target_sid)
+                };
+                let mut cfg_dirty = false;
+                if was_archived {
+                    let prev = meta.runtime_config.session_mux.archived_sessions.len();
+                    meta.runtime_config
+                        .session_mux
+                        .archived_sessions
+                        .retain(|s| s != target_sid.as_str());
+                    cfg_dirty = meta.runtime_config.session_mux.archived_sessions.len() != prev;
+                }
+                let persisted = was_archived.then(|| meta.to_persisted_meta_file());
+                (summary, persisted, cfg_dirty)
             };
-            let summary = entry.to_summary_lite(&meta.toast_engine);
-            meta.insert_session(entry);
-            meta.mark_dirty(true);
-            meta.emit(HubPayload::SessionUpsert {
-                session: summary.clone(),
-            });
-            (summary, meta.to_persisted_meta_file())
+            drop(t_guard);
+            if let Some(persisted) = persisted_opt {
+                self.persist_meta_snapshot(&persisted);
+            }
+            if cfg_dirty {
+                self.persist_latest_runtime_config();
+            }
+            if let Some(summary) = summary {
+                return Ok(summary);
+            }
+            return Err(CoordinatorErr::not_found());
+        }
+
+        let imported_len = imported_msgs.len();
+        t_guard.replace_messages(imported_msgs.clone());
+        t_guard.checkpoints = imported_checkpoints;
+        t_guard.reverted_turns.clear();
+        t_guard.needs_backend_branch = false;
+        t_guard.acp_expected_user_turns = None;
+        if let Err(e) = self
+            .transcript_store
+            .rewrite_transcript_locked(&target_sid, &mut t_guard)
+            .await
+        {
+            return Err(CoordinatorErr::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ));
+        }
+
+        let final_cwd = canon_cwd.display().to_string();
+        let (summary, persisted, catalog_to_persist, cfg_dirty, lost_race) = {
+            let mut meta = self.meta_store.write();
+            if let Some(winner_sid) = meta.resolve_session_id(trimmed_acp)
+                && winner_sid != target_sid
+                && let Some(winner_summary) = meta.to_summary_lite(&winner_sid)
+            {
+                (winner_summary, None, None, false, true)
+            } else {
+                let now = now_ms();
+                let mut catalog_to_persist = None;
+                if !snapshot.discovered_models.is_empty() {
+                    meta.catalog_slices.antigravity = snapshot.discovered_models;
+                    meta.catalog_slices.has_live_acp = true;
+                    meta.models = meta
+                        .catalog_slices
+                        .merge_sorted(&meta.runtime_config.model_effort);
+                    let (models, pins) = (meta.models.clone(), meta.pinned_model_ids.clone());
+                    meta.emit(HubPayload::CatalogUpdated {
+                        models,
+                        pinned_model_ids: pins,
+                    });
+                    catalog_to_persist = Some(meta.catalog_slices.antigravity.clone());
+                }
+
+                let resolved_model_id = snapshot
+                    .model_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gemini-pro-orchestrator");
+                let model = meta.resolve_model(resolved_model_id);
+                let eff = if is_non_reasoning_orchestrator_id(&model.id) {
+                    EffortLevel::Medium
+                } else {
+                    snapshot.effort.unwrap_or(EffortLevel::Medium)
+                };
+                let mode = snapshot.mode.unwrap_or(PermissionMode::Default);
+
+                let was_archived = meta
+                    .sessions
+                    .get(&target_sid)
+                    .is_some_and(|e| e.lifecycle.is_archived());
+                let mut cfg_dirty = false;
+                if was_archived {
+                    let _ = meta.unarchive_session(&target_sid, now);
+                    let prev = meta.runtime_config.session_mux.archived_sessions.len();
+                    meta.runtime_config
+                        .session_mux
+                        .archived_sessions
+                        .retain(|s| s != target_sid.as_str());
+                    cfg_dirty = meta.runtime_config.session_mux.archived_sessions.len() != prev;
+                }
+                let summary = if let Some(entry) = meta.sessions.get_mut(&target_sid) {
+                    if let Some(t) = imported_title.clone() {
+                        entry.title = t;
+                    }
+                    entry.message_count = imported_len;
+                    entry.reverted_turn_count = 0;
+                    entry.touched = true;
+                    entry.updated_at_ms = now;
+                    entry.rev = entry.rev.saturating_add(1);
+                    entry.model_id = model.id;
+                    entry.model_name = model.name;
+                    entry.desired_effort = eff;
+                    entry.effective_effort = eff;
+                    entry.mode = mode;
+                    if let Some(ct) = snapshot.context_tokens {
+                        entry.context_tokens = ct;
+                    }
+                    if let Some(mt) = snapshot.max_context_tokens {
+                        entry.max_context_tokens = mt;
+                    }
+                    if imported_last_preview.is_some() {
+                        entry.last_message_preview = imported_last_preview.clone();
+                    }
+                    let s = meta.to_summary_lite(&target_sid).unwrap();
+                    meta.emit(HubPayload::TranscriptReplaced {
+                        session_id: target_sid.0.clone(),
+                        messages: imported_msgs,
+                    });
+                    meta.emit(HubPayload::SessionUpsert { session: s.clone() });
+                    s
+                } else {
+                    let slot_number = meta.alloc_first_free_slot();
+                    let repo_group = canon_cwd
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("default")
+                        .to_string();
+                    let title = imported_title.unwrap_or_else(|| format!("Saved {trimmed_acp}"));
+                    let entry = SessionMetaEntry {
+                        id: target_sid.clone(),
+                        rev: 1,
+                        title,
+                        repo_group,
+                        cwd: final_cwd,
+                        lifecycle: LifecycleState::Active {
+                            slot_number,
+                            parked: false,
+                        },
+                        phase: SessionPhase::Idle,
+                        triage: TriageMeta {
+                            rev: 1,
+                            updated_at_ms: now,
+                            ..Default::default()
+                        },
+                        started_work_at_ms: None,
+                        updated_at_ms: now,
+                        message_count: imported_len,
+                        touched: true,
+                        model_id: model.id,
+                        model_name: model.name.clone(),
+                        desired_effort: eff,
+                        effective_effort: eff,
+                        mode,
+                        context_tokens: snapshot.context_tokens.unwrap_or(0),
+                        max_context_tokens: snapshot.max_context_tokens.unwrap_or(350_000),
+                        last_message_preview: imported_last_preview,
+                        provider: ProviderKind::AntigravityAcp,
+                        provider_slug: Some("antigravity".into()),
+                        acp_session_id: Some(trimmed_acp.to_string()),
+                        reverted_turn_count: 0,
+                        btw_tabs: vec![BtwTab {
+                            id: "btw-1".into(),
+                            index: 1,
+                            model_name: model.name,
+                            messages: Vec::new(),
+                            working: false,
+                            queued_prompts: Vec::new(),
+                            conversation_id: None,
+                        }],
+                        active_btw_tab: Some("btw-1".into()),
+                        ..Default::default()
+                    };
+                    let s = entry.to_summary_lite(&meta.toast_engine);
+                    meta.insert_session(entry);
+                    meta.emit(HubPayload::SessionUpsert { session: s.clone() });
+                    s
+                };
+                meta.mark_dirty(true);
+                (
+                    summary,
+                    Some(meta.to_persisted_meta_file()),
+                    catalog_to_persist,
+                    cfg_dirty,
+                    false,
+                )
+            }
         };
-        drop(_t_guard);
-        self.persist_meta_snapshot(&persisted);
+        drop(t_guard);
+        if lost_race {
+            let _ = self
+                .transcript_store
+                .remove_session_transcript(&target_sid)
+                .await;
+            return Ok(summary);
+        }
+        if let Some(agy_models) = catalog_to_persist {
+            self.persist_catalog_snapshot(&agy_models);
+        }
+        if let Some(persisted) = persisted {
+            self.persist_meta_snapshot(&persisted);
+        }
+        if cfg_dirty {
+            self.persist_latest_runtime_config();
+        }
         Ok(summary)
     }
 

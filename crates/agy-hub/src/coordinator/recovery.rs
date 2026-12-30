@@ -100,7 +100,7 @@ impl AppContext {
                                     actions: Vec::new(),
                                     created_at_ms: now,
                                     updated_at_ms: now,
-                                    expires_at_ms: Some(now + 8_000),
+                                    expires_at_ms: Some(now + 3_000),
                                     resolved: false,
                                 });
                                 meta.emit(HubPayload::Toast { event: ev });
@@ -164,7 +164,7 @@ impl AppContext {
                                     actions: Vec::new(),
                                     created_at_ms: now,
                                     updated_at_ms: now,
-                                    expires_at_ms: Some(now + 10_000),
+                                    expires_at_ms: Some(now + 3_000),
                                     resolved: false,
                                 });
                                 meta.emit(HubPayload::Toast { event: ev });

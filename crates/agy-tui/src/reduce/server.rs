@@ -58,7 +58,7 @@ pub(crate) fn clamp_board_cursor(app: &mut App, now_ms: u64) {
         .visible_ids
         .first()
         .cloned()
-        .or_else(|| app.view.viewed_session_id.clone().filter(|id| {
+        .or_else(|| app.view.viewed_session_id().cloned().filter(|id| {
             app.replica
                 .sessions
                 .get(id)
@@ -124,29 +124,37 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         .force_refresh(&app.replica.sessions, ordered);
     crate::reduce::action::clamp_left_cursor(app, 0);
 
-    let keep_viewed = app
-        .view
-        .viewed_session_id
-        .as_ref()
-        .filter(|id| {
+    if !app.view.is_draft() {
+        let keep_viewed = app
+            .view
+            .viewed_session_id()
+            .filter(|id| {
+                app.replica
+                    .sessions
+                    .get(*id)
+                    .is_some_and(|s| s.lifecycle.is_active())
+            })
+            .cloned();
+        let next_viewed = keep_viewed.or_else(|| {
             app.replica
-                .sessions
-                .get(*id)
-                .is_some_and(|s| s.lifecycle.is_active())
-        })
-        .cloned();
-    let next_viewed = keep_viewed.or_else(|| {
-        app.replica
-            .active_sessions_sorted()
-            .first()
-            .map(|s| s.id.clone())
-    });
-    let changed_viewed = app.view.viewed_session_id != next_viewed;
-    app.view.switch_session_draft(next_viewed.as_ref());
-    if changed_viewed && next_viewed.is_none() {
-        app.view.scroll_offset_from_bottom = 0;
-        app.view.margin_scroll = 0;
-        app.view.btw_scroll = 0;
+                .active_sessions_sorted()
+                .first()
+                .map(|s| s.id.clone())
+        });
+        let changed_viewed = app.view.viewed_session_id() != next_viewed.as_ref();
+        app.view.switch_session_draft(next_viewed.as_ref());
+        if next_viewed.is_none() && !app.view.board_only {
+            let draft = crate::reduce::action::build_draft_session(
+                app,
+                app.view.default_cwd.clone(),
+                None,
+            );
+            app.view.open_draft_chat(draft, false);
+        } else if changed_viewed && next_viewed.is_none() {
+            app.view.scroll_offset_from_bottom = 0;
+            app.view.margin_scroll = 0;
+            app.view.btw_scroll = 0;
+        }
     }
 
     if app.modal.is_switcher() {
@@ -250,7 +258,7 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         app.view.cancel_divider_drag();
     }
 
-    if let Some(vid) = app.view.viewed_session_id.clone() {
+    if let Some(vid) = app.view.viewed_session_id().cloned() {
         app.replica.begin_hydration(vid.clone());
         vec![HubCommand::LoadSessionDetail(vid)]
     } else {
@@ -262,14 +270,16 @@ pub(crate) fn apply_session_detail(app: &mut App,
     detail: SessionDetailEnvelope,
     now_ms: u64,
 ) -> Vec<HubCommand> {
-    let switched = app.view.viewed_session_id.as_ref() != Some(&detail.summary.id);
+    if app.view.is_draft() {
+        return Vec::new();
+    }
+    let switched = app.view.viewed_session_id() != Some(&detail.summary.id);
     let summary_clone = detail.summary.clone();
     let snapshot_seq = detail.snapshot_seq;
     if !app.replica.finish_hydration(detail, now_ms) {
         return Vec::new();
     }
     app.view.switch_session_draft(Some(&summary_clone.id));
-    crate::reduce::action::take_pending_draft_for_session(app, &summary_clone);
     if switched {
         app.view.scroll_offset_from_bottom = 0;
         app.view.margin_scroll = 0;
@@ -306,6 +316,14 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 prev.map(|s| s.last_completed_turn_seq).unwrap_or(0),
             ))
         }
+        _ => None,
+    };
+    let removed_cwd_hint = match &env.payload {
+        HubPayload::SessionRemoved { session_id } => app
+            .replica
+            .sessions
+            .get(&SessionId::from(session_id.as_str()))
+            .map(|s| s.cwd.clone()),
         _ => None,
     };
     let effect = app.replica.apply_envelope(env, now_ms);
@@ -378,9 +396,18 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                     }
                 }
             }
-            if app.view.viewed_session_id.as_ref() == Some(&removed_id) {
+            if app.view.viewed_session_id() == Some(&removed_id) {
+                let removed_cwd = removed_cwd_hint
+                    .or_else(|| {
+                        app.replica
+                            .active_detail
+                            .as_ref()
+                            .filter(|d| d.summary.id == removed_id)
+                            .map(|d| d.summary.cwd.clone())
+                    })
+                    .unwrap_or_else(|| app.view.default_cwd.clone());
                 app.replica.cancel_hydration_if(&removed_id);
-                app.view.viewed_session_id = None;
+                app.view.viewed_chat = crate::state::view::ViewedChat::None;
                 app.view.composer_editor.clear();
                 app.view.btw_editor.clear();
                 app.view.queued_attachments.clear();
@@ -395,9 +422,15 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 if let Some(nid) = next {
                     cmds.extend(select_viewed_session(app, &nid, now_ms));
                 } else {
-                    app.view.switch_session_draft(None);
                     app.replica.active_detail = None;
                     app.replica.live_thinking_msg_id = None;
+                    if !app.view.board_only {
+                        let draft =
+                            crate::reduce::action::build_draft_session(app, removed_cwd, None);
+                        app.view.open_draft_chat(draft, false);
+                    } else {
+                        app.view.switch_session_draft(None);
+                    }
                 }
             }
         }
@@ -445,7 +478,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                     .active_detail
                     .as_ref()
                     .is_some_and(|d| d.summary.id == session_id);
-                if app.view.viewed_session_id.as_ref() != Some(&session_id) || !detail_matches {
+                if app.view.viewed_session_id() != Some(&session_id) || !detail_matches {
                     cmds.extend(select_viewed_session(app, &session_id, now_ms));
                 }
                 if focus_composer {
@@ -462,16 +495,18 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         ReplicaEffect::None | ReplicaEffect::ToastUpdated | ReplicaEffect::DialogChanged => {}
     }
 
-    if app.view.viewed_session_id.is_none()
+    if matches!(app.view.viewed_chat, crate::state::view::ViewedChat::None)
+        && !app.view.board_only
         && let Some(first) = app.replica.active_sessions_sorted().first()
     {
         let fid = first.id.clone();
         cmds.extend(select_viewed_session(app, &fid, now_ms));
-    } else if let Some(ref vid) = app.view.viewed_session_id.clone() {
+    } else if let Some(ref vid) = app.view.viewed_session_id().cloned() {
         if let Some(s) = app.replica.sessions.get(vid)
             && s.lifecycle.is_archived()
         {
             let archived_title = s.title.clone();
+            let archived_cwd = s.cwd.clone();
             app.replica.cancel_hydration_if(vid);
             let next = app
                 .replica
@@ -481,12 +516,18 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
             if let Some(nid) = next {
                 cmds.extend(select_viewed_session(app, &nid, now_ms));
             } else {
-                app.view.switch_session_draft(None);
                 app.view.scroll_offset_from_bottom = 0;
                 app.view.margin_scroll = 0;
                 app.view.btw_scroll = 0;
                 app.replica.active_detail = None;
                 app.replica.live_thinking_msg_id = None;
+                if !app.view.board_only {
+                    let draft =
+                        crate::reduce::action::build_draft_session(app, archived_cwd, None);
+                    app.view.open_draft_chat(draft, false);
+                } else {
+                    app.view.switch_session_draft(None);
+                }
             }
             app.view.status_banner = Some(format!(
                 "Viewed session \"{archived_title}\" was archived."
@@ -505,7 +546,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
 
     if let Some((upsert_sid, prev_unread, prev_completed)) = upsert_prev
         && (prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq))
-        && app.view.viewed_session_id.as_ref() == Some(&upsert_sid)
+        && app.view.viewed_session_id() == Some(&upsert_sid)
         && !app.replica.is_hydrating(&upsert_sid)
         && app
             .replica
@@ -569,6 +610,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         app.view.cancel_divider_drag();
         app.view.drag_selection.active = false;
     }
+    app.view.sync_status_banner_timer(now_ms);
     cmds
 }
 

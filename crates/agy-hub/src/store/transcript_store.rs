@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use agy_protocol::session::{
-    BgTaskInfo, BtwTab, ChatMessage, EffortLevel, GeminiWebStatus, GitSummary, LifecycleState,
-    MarginSummary, MessageRole, PermissionMode, ProviderKind, QueuedModelSwitch, SessionId,
-    SessionPhase, SessionSummaryLite, ToolCallView,
+    AttachmentPayload, BgTaskInfo, BtwTab, ChatMessage, EffortLevel, GeminiWebStatus, GitSummary,
+    LifecycleState, MarginSummary, MessageRole, PermissionMode, ProviderKind, QueuedModelSwitch,
+    SessionId, SessionPhase, SessionSummaryLite, ToolCallView,
 };
 use agy_protocol::triage::TriageMeta;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::store::meta_store::{
@@ -43,11 +43,48 @@ pub enum TranscriptPageError {
     UnknownBeforeId,
 }
 
+pub const MAX_TURN_CHECKPOINTS: usize = 50;
+pub const MAX_REVERTED_TURNS: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpoint {
+    pub user_message_id: String,
+    pub raw_text: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
+    #[serde(default)]
+    pub pre_tree: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertedTurnEntry {
+    pub checkpoint: TurnCheckpoint,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub redo_tree: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedTurnState {
+    #[serde(default)]
+    pub checkpoints: Vec<TurnCheckpoint>,
+    #[serde(default)]
+    pub reverted_turns: Vec<RevertedTurnEntry>,
+    #[serde(default)]
+    pub needs_backend_branch: bool,
+    #[serde(default)]
+    pub acp_expected_user_turns: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionTranscript {
     pub session_id: SessionId,
     pub messages: Vec<ChatMessage>,
     id_index: HashMap<String, usize>,
+    pub checkpoints: Vec<TurnCheckpoint>,
+    pub reverted_turns: Vec<RevertedTurnEntry>,
+    pub needs_backend_branch: bool,
+    pub acp_expected_user_turns: Option<usize>,
 }
 
 impl SessionTranscript {
@@ -56,6 +93,10 @@ impl SessionTranscript {
             session_id,
             messages: Vec::new(),
             id_index: HashMap::new(),
+            checkpoints: Vec::new(),
+            reverted_turns: Vec::new(),
+            needs_backend_branch: false,
+            acp_expected_user_turns: None,
         }
     }
 
@@ -65,6 +106,57 @@ impl SessionTranscript {
             out.fold_message(msg);
         }
         out
+    }
+
+    pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.messages.clear();
+        self.id_index.clear();
+        for msg in messages {
+            self.fold_message(msg);
+        }
+    }
+
+    pub fn push_checkpoint(&mut self, cp: TurnCheckpoint) {
+        self.checkpoints.push(cp);
+        if self.checkpoints.len() > MAX_TURN_CHECKPOINTS {
+            let overflow = self.checkpoints.len() - MAX_TURN_CHECKPOINTS;
+            self.checkpoints.drain(0..overflow);
+        }
+    }
+
+    pub fn push_reverted_turn(&mut self, entry: RevertedTurnEntry) {
+        self.reverted_turns.push(entry);
+        if self.reverted_turns.len() > MAX_REVERTED_TURNS {
+            let overflow = self.reverted_turns.len() - MAX_REVERTED_TURNS;
+            self.reverted_turns.drain(0..overflow);
+        }
+    }
+
+    pub fn expected_acp_user_turns(&self) -> usize {
+        self.acp_expected_user_turns.unwrap_or_else(|| {
+            self.messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .count()
+        })
+    }
+
+    pub fn to_persisted_turn_state(&self) -> PersistedTurnState {
+        let cp_start = self.checkpoints.len().saturating_sub(MAX_TURN_CHECKPOINTS);
+        let rv_start = self.reverted_turns.len().saturating_sub(MAX_REVERTED_TURNS);
+        PersistedTurnState {
+            checkpoints: self.checkpoints[cp_start..].to_vec(),
+            reverted_turns: self.reverted_turns[rv_start..].to_vec(),
+            needs_backend_branch: self.needs_backend_branch,
+            acp_expected_user_turns: self.acp_expected_user_turns,
+        }
+    }
+
+    pub fn apply_persisted_turn_state(&mut self, state: PersistedTurnState) {
+        self.checkpoints = state.checkpoints;
+        self.reverted_turns = state.reverted_turns;
+        self.needs_backend_branch = state.needs_backend_branch;
+        self.acp_expected_user_turns = state.acp_expected_user_turns;
     }
 
     /// Last-write-wins by `ChatMessage.id` preserving first-seen insertion order.
@@ -260,6 +352,18 @@ impl TranscriptStore {
         Ok(self.transcripts_dir.join(format!("{}.jsonl", id.as_str())))
     }
 
+    pub fn turn_state_path(&self, id: &SessionId) -> io::Result<PathBuf> {
+        if !is_valid_session_filename(id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid session id for turn state path: {}", id.as_str()),
+            ));
+        }
+        Ok(self
+            .transcripts_dir
+            .join(format!("{}.turns.json", id.as_str())))
+    }
+
     pub fn init(&self) -> io::Result<PersistedMetaFile> {
         ensure_dir_0700(&self.state_dir)?;
         ensure_dir_0700(&self.transcripts_dir)?;
@@ -400,6 +504,7 @@ impl TranscriptStore {
                 post_compact_stale: s.post_compact_stale,
                 gw_status: s.gw_status,
                 busy_step: None,
+                reverted_turn_count: 0,
             };
 
             sessions.push(PersistedSessionMeta {
@@ -431,15 +536,20 @@ impl TranscriptStore {
 
     fn load_transcript_from_disk(&self, id: &SessionId) -> io::Result<SessionTranscript> {
         let path = self.transcript_path(id)?;
+        let mut transcript = SessionTranscript::new(id.clone());
+        if let Ok(state_path) = self.turn_state_path(id)
+            && let Ok(state_raw) = fs::read(&state_path)
+            && let Ok(state) = serde_json::from_slice::<PersistedTurnState>(&state_raw)
+        {
+            transcript.apply_persisted_turn_state(state);
+        }
         let raw = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(SessionTranscript::new(id.clone()));
+                return Ok(transcript);
             }
             Err(e) => return Err(e),
         };
-
-        let mut transcript = SessionTranscript::new(id.clone());
         let mut valid_end_offset: usize = 0;
         let mut truncate_needed = false;
         let mut pos: usize = 0;
@@ -561,10 +671,140 @@ impl TranscriptStore {
         Ok(())
     }
 
+    pub fn append_messages_locked(
+        &self,
+        id: &SessionId,
+        guard: &mut SessionTranscript,
+        msgs: &[ChatMessage],
+    ) -> io::Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        ensure_dir_0700(&self.transcripts_dir)?;
+        let path = self.transcript_path(id)?;
+        let mut buf = Vec::new();
+        for msg in msgs {
+            serde_json::to_writer(&mut buf, msg).map_err(io::Error::other)?;
+            buf.push(b'\n');
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(&buf)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        for msg in msgs {
+            guard.fold_message(msg.clone());
+        }
+        Ok(())
+    }
+
+    pub fn save_turn_state(&self, id: &SessionId, state: &PersistedTurnState) -> io::Result<()> {
+        let path = self.turn_state_path(id)?;
+        if state.checkpoints.is_empty()
+            && state.reverted_turns.is_empty()
+            && !state.needs_backend_branch
+            && state.acp_expected_user_turns.is_none()
+        {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+        ensure_dir_0700(&self.transcripts_dir)?;
+        let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
+        atomic_write_0600(&path, &bytes)
+    }
+
+    pub async fn save_turn_state_async(
+        &self,
+        id: &SessionId,
+        state: PersistedTurnState,
+    ) -> io::Result<()> {
+        let path = self.turn_state_path(id)?;
+        let dir = self.transcripts_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            if state.checkpoints.is_empty()
+                && state.reverted_turns.is_empty()
+                && !state.needs_backend_branch
+                && state.acp_expected_user_turns.is_none()
+            {
+                return match fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+            }
+            ensure_dir_0700(&dir)?;
+            let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+            atomic_write_0600(&path, &bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub async fn rewrite_transcript_locked(
+        &self,
+        id: &SessionId,
+        guard: &mut SessionTranscript,
+    ) -> io::Result<()> {
+        let path = self.transcript_path(id)?;
+        let turn_path = self.turn_state_path(id)?;
+        let dir = self.transcripts_dir.clone();
+        let state = guard.to_persisted_turn_state();
+        let messages = guard.messages.clone();
+        // Persist turn metadata before rewriting transcript JSONL so a failed metadata write leaves .jsonl intact.
+        tokio::task::spawn_blocking(move || {
+            ensure_dir_0700(&dir)?;
+            if state.checkpoints.is_empty()
+                && state.reverted_turns.is_empty()
+                && !state.needs_backend_branch
+                && state.acp_expected_user_turns.is_none()
+            {
+                match fs::remove_file(&turn_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+                atomic_write_0600(&turn_path, &bytes)?;
+            }
+            if messages.is_empty() {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut buf = Vec::new();
+                for msg in &messages {
+                    serde_json::to_writer(&mut buf, msg).map_err(io::Error::other)?;
+                    buf.push(b'\n');
+                }
+                atomic_write_0600(&path, &buf)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     pub async fn remove_session_transcript(&self, id: &SessionId) -> io::Result<()> {
         {
             let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             map.remove(id);
+        }
+        if let Ok(state_path) = self.turn_state_path(id) {
+            match fs::remove_file(&state_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         let path = self.transcript_path(id)?;
         match fs::remove_file(&path) {

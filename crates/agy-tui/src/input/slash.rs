@@ -32,6 +32,10 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
             AgyCmdAction::Logout => vec![HubCommand::AgyCommand(AgyCommandRequest::Logout)],
             AgyCmdAction::Mode(m) => {
+                if let Some(d) = app.view.draft_mut() {
+                    d.mode = m;
+                    return Vec::new();
+                }
                 let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
                     app.view.status_banner = Some(
                         "Error: No active session. Press Alt+N or type /new.".to_string(),
@@ -75,22 +79,17 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             let Some(raw) = path else {
                 return crate::reduce::action::open_folder_picker(app, true, false, now_ms);
             };
-            let base_cwd = app
-                .active_summary()
-                .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| app.view.default_cwd.clone());
+            let base_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
             let expanded =
                 expand_folder_query_path(raw.trim(), &base_cwd, app.view.home_dir.as_deref());
             if app.view.is_remote || expanded.is_dir() {
                 let target_str = expanded.display().to_string();
-                crate::reduce::action::stage_pending_folder_draft(
+                crate::reduce::action::open_draft_session_in_cwd(
                     app,
-                    crate::queries::sessions::normalize_clean_path_for_mode(
-                        &expanded,
-                        app.view.is_remote,
-                    ),
-                );
-                crate::reduce::action::create_new_session_in_cwd(app, target_str, worktree_slug)
+                    target_str,
+                    worktree_slug,
+                    true,
+                )
             } else {
                 let mut cmds = crate::reduce::action::open_folder_picker(app, true, false, now_ms);
                 if let AppModal::FolderPicker(ref mut fp) = app.modal {
@@ -109,10 +108,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             path,
             worktree_slug,
         } => {
-            let base_cwd = app
-                .active_summary()
-                .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| app.view.default_cwd.clone());
+            let base_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
             let cwd = match path {
                 Some(raw) => expand_folder_query_path(
                     raw.trim(),
@@ -123,26 +119,27 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 .to_string(),
                 None => base_cwd,
             };
-            crate::reduce::action::create_new_session_in_cwd(app, cwd, worktree_slug)
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd, worktree_slug, false)
         }
         SlashCommand::ClearSession => {
             app.view.scroll_offset_from_bottom = 0;
             app.view.margin_scroll = 0;
             app.view.btw_scroll = 0;
-            let cwd = app
-                .active_summary()
-                .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| app.view.default_cwd.clone());
-            crate::reduce::action::create_new_session_in_cwd(app, cwd, None)
+            let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
         }
         SlashCommand::Quit => {
             app.should_quit = true;
             vec![HubCommand::Quit]
         }
         SlashCommand::Rename { title } => {
-            let Some(sid) = app.view.viewed_session_id.clone() else {
-                app.view.status_banner =
-                    Some("Error: No active session. Press Alt+N or type /new.".to_string());
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
+                let msg = if app.view.is_draft() {
+                    "Send a message first to rename this chat."
+                } else {
+                    "Error: No active session. Press Alt+N or type /new."
+                };
+                app.view.status_banner = Some(msg.to_string());
                 return Vec::new();
             };
             match title {
@@ -163,6 +160,9 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
         }
         SlashCommand::ArchiveActive => {
+            if app.view.is_draft() {
+                return crate::reduce::action::close_active_draft(app, now_ms);
+            }
             let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
                 app.view.status_banner =
                     Some("Error: No active session. Press Alt+N or type /new.".to_string());
@@ -171,6 +171,9 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             crate::reduce::action::explicit_close_targets(app, vec![active])
         }
         SlashCommand::DeleteActive => {
+            if app.view.is_draft() {
+                return crate::reduce::action::close_active_draft(app, now_ms);
+            }
             let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
                 app.view.status_banner =
                     Some("Error: No active session. Press Alt+N or type /new.".to_string());
@@ -181,8 +184,12 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::ForkActive => {
             let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
-                app.view.status_banner =
-                    Some("Error: No active session. Press Alt+N or type /new.".to_string());
+                let msg = if app.view.is_draft() {
+                    "Send a message first to fork this chat."
+                } else {
+                    "Error: No active session. Press Alt+N or type /new."
+                };
+                app.view.status_banner = Some(msg.to_string());
                 return Vec::new();
             };
             vec![HubCommand::CreateSession(CreateSessionRequest {
@@ -192,6 +199,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 parent_id: Some(active.id.0),
                 model_id: Some(active.model_id),
                 organizer_triage: false,
+                ..Default::default()
             })]
         }
         SlashCommand::Reload => {
@@ -200,6 +208,45 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             vec![HubCommand::ReloadConfig]
         }
         SlashCommand::Effort(Some(effort)) => {
+            if let Some(draft) = app.view.draft().cloned() {
+                let Some(model) =
+                    crate::reduce::action::find_draft_model(&app.replica.models, draft.model_id.as_deref())
+                        .cloned()
+                else {
+                    if let Some(d) = app.view.draft_mut() {
+                        d.desired_effort = Some(effort);
+                    }
+                    return Vec::new();
+                };
+                if !crate::queries::catalog::model_supports_reasoning(&model) {
+                    app.view.status_banner = Some(format!(
+                        "{} does not support reasoning effort.",
+                        model.name
+                    ));
+                    return Vec::new();
+                }
+                let effective = if !model.supported_efforts.is_empty() {
+                    let clamped = clamp_effort(effort, &model.supported_efforts);
+                    if clamped != effort {
+                        app.view.status_banner = Some(format!(
+                            "{} does not support {} effort; using {}.",
+                            model.name,
+                            effort.as_str(),
+                            clamped.as_str()
+                        ));
+                    }
+                    clamped
+                } else {
+                    effort
+                };
+                app.view
+                    .model_efforts
+                    .insert(model.canonical_key(), effective);
+                if let Some(d) = app.view.draft_mut() {
+                    d.desired_effort = Some(effective);
+                }
+                return Vec::new();
+            }
             let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
                 return Vec::new();
             };
@@ -268,7 +315,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 }
                 MarginCmdAction::Refresh => {
                     let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
-                    if let Some(sid) = app.view.viewed_session_id.clone() {
+                    if let Some(sid) = app.view.viewed_session_id().cloned() {
                         cmds.push(HubCommand::LoadSessionMargin(sid));
                     }
                     return cmds;
@@ -293,10 +340,20 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             Vec::new()
         }
         SlashCommand::Btw { question } => {
+            if app.view.is_draft() {
+                if question.is_some() {
+                    app.view.status_banner =
+                        Some("Send a message first to use /btw.".to_string());
+                    return Vec::new();
+                }
+                app.view.show_right_dock = true;
+                app.view.right_dock_mode = RightDockMode::Btw;
+                return Vec::new();
+            }
             app.view.show_right_dock = true;
             app.view.right_dock_mode = RightDockMode::Btw;
             if let Some(q) = question
-                && let Some(sid) = app.view.viewed_session_id.clone()
+                && let Some(sid) = app.view.viewed_session_id().cloned()
             {
                 let btw_tab = app
                     .replica
@@ -320,28 +377,39 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 let msg = app
                     .active_summary()
                     .map(|s| format!("Mode: {:?}", s.mode))
+                    .or_else(|| app.view.draft().map(|d| format!("Mode: {:?}", d.mode)))
                     .unwrap_or_else(|| "No active session".to_string());
                 app.view.status_banner = Some(msg);
                 Vec::new()
             }
-            ModeCmdAction::Set(mode) => app
-                .active_summary()
-                .cloned()
-                .map(|active| {
-                    vec![HubCommand::PatchModel {
-                        session_id: active.id,
-                        req: PatchSessionModelRequest {
-                            expected_rev: Some(active.rev),
-                            model_id: None,
-                            desired_effort: None,
-                            mode: Some(mode),
-                            locked: None,
-                            force_interrupt_expected_seq: None,
-                        },
-                    }]
-                })
-                .unwrap_or_default(),
+            ModeCmdAction::Set(mode) => {
+                if let Some(d) = app.view.draft_mut() {
+                    d.mode = mode;
+                    return Vec::new();
+                }
+                app.active_summary()
+                    .cloned()
+                    .map(|active| {
+                        vec![HubCommand::PatchModel {
+                            session_id: active.id,
+                            req: PatchSessionModelRequest {
+                                expected_rev: Some(active.rev),
+                                model_id: None,
+                                desired_effort: None,
+                                mode: Some(mode),
+                                locked: None,
+                                force_interrupt_expected_seq: None,
+                            },
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
             ModeCmdAction::Lock => {
+                if app.view.is_draft() {
+                    app.view.status_banner =
+                        Some("Send a message first to lock model.".to_string());
+                    return Vec::new();
+                }
                 if app
                     .active_summary()
                     .is_some_and(|s| s.model_locked_by.is_none())
@@ -353,6 +421,11 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 }
             }
             ModeCmdAction::Unlock => {
+                if app.view.is_draft() {
+                    app.view.status_banner =
+                        Some("Send a message first to lock model.".to_string());
+                    return Vec::new();
+                }
                 if app
                     .active_summary()
                     .is_some_and(|s| s.model_locked_by.is_some())
@@ -384,7 +457,11 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
         },
         SlashCommand::Compact => {
-            let Some(sid) = app.view.viewed_session_id.clone() else {
+            if app.view.is_draft() {
+                app.view.status_banner = Some("Nothing to compact yet.".to_string());
+                return Vec::new();
+            }
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
                 return Vec::new();
             };
             let client_msg_id = app.next_client_msg_id(now_ms);
@@ -400,7 +477,18 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::CancelTurn => crate::reduce::action::cancel_active_session_turn(app),
         SlashCommand::Orchestrator { kind, task } => {
-            let Some(sid) = app.view.viewed_session_id.clone() else {
+            let expanded = expand_orchestrator_prompt(kind, &task);
+            if app.view.is_draft() {
+                return crate::reduce::action::submit_draft_prompt(
+                    app,
+                    expanded,
+                    PromptDelivery::ImmediateOrQueue,
+                    Vec::new(),
+                    false,
+                    now_ms,
+                );
+            }
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
                 return Vec::new();
             };
             let client_msg_id = app.next_client_msg_id(now_ms);
@@ -408,7 +496,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 session_id: sid,
                 req: SendPromptRequest {
                     client_msg_id,
-                    text: expand_orchestrator_prompt(kind, &task),
+                    text: expanded,
                     delivery: PromptDelivery::ImmediateOrQueue,
                     attachments: Vec::new(),
                 },
@@ -458,9 +546,6 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 Vec::new()
             }
             AttachCmd::Send { caption } => {
-                let Some(sid) = app.view.viewed_session_id.clone() else {
-                    return Vec::new();
-                };
                 let attachments = if drains {
                     std::mem::take(&mut app.view.queued_attachments)
                 } else {
@@ -470,6 +555,19 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                     app.view.status_banner = Some("No queued attachments to send.".to_string());
                     return Vec::new();
                 }
+                if app.view.is_draft() {
+                    return crate::reduce::action::submit_draft_prompt(
+                        app,
+                        caption.unwrap_or_default(),
+                        PromptDelivery::ImmediateOrQueue,
+                        attachments,
+                        false,
+                        now_ms,
+                    );
+                }
+                let Some(sid) = app.view.viewed_session_id().cloned() else {
+                    return Vec::new();
+                };
                 let client_msg_id = app.next_client_msg_id(now_ms);
                 vec![HubCommand::SendPrompt {
                     session_id: sid,
@@ -622,8 +720,20 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             app.view.status_banner = Some("Memory sync requested.".to_string());
             vec![HubCommand::AgyCommand(AgyCommandRequest::MemorySync)]
         }
+        SlashCommand::UndoTurn => crate::reduce::action::revert_active_turn(app),
+        SlashCommand::RedoTurn => crate::reduce::action::redo_active_turn(app),
         SlashCommand::DynamicAcp { raw } => {
-            let Some(sid) = app.view.viewed_session_id.clone() else {
+            if app.view.is_draft() {
+                return crate::reduce::action::submit_draft_prompt(
+                    app,
+                    raw,
+                    PromptDelivery::ImmediateOrQueue,
+                    Vec::new(),
+                    false,
+                    now_ms,
+                );
+            }
+            let Some(sid) = app.view.viewed_session_id().cloned() else {
                 return Vec::new();
             };
             let client_msg_id = app.next_client_msg_id(now_ms);

@@ -31,7 +31,7 @@ pub(crate) use triage_peers::{
     patch_triage_agent, patch_triage_operator, patch_triage_remote, reply_dialog,
     reply_elicitation, toast_action,
 };
-pub(crate) use turns::{btw_action, cancel_turn, patch_model, send_prompt};
+pub(crate) use turns::{btw_action, cancel_turn, patch_model, redo_turn, revert_turn, send_prompt};
 
 pub(crate) fn decode_percent(raw: &str) -> String {
     let bytes = raw.as_bytes();

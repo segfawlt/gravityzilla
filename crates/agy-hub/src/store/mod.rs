@@ -1,5 +1,6 @@
 pub mod disk_cache;
 pub mod meta_store;
+pub mod snapshot_store;
 pub mod transcript_store;
 
 use std::fs::{self, File, OpenOptions};

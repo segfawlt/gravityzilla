@@ -65,7 +65,7 @@ pub fn render_fullscreen_btw(
     render_horizontal_rule(frame, chunks[1], th.rule_style(false));
     let btw_max_scroll =
         render_btw_body(frame, inner_h_margin(chunks[2]), replica, view, th, hit_map);
-    render_toasts(frame, chunks[2], replica, view, modal, th, hit_map);
+    render_toasts(frame, chunks[2], replica, view, modal, th, now_ms, hit_map);
     render_horizontal_rule(frame, chunks[3], th.rule_style(false));
     let comp_inner = inner_h_margin(chunks[4]);
     let (ed_lines, _, ed_cur_col) = view
@@ -172,7 +172,7 @@ pub fn render_right_dock(
     let detail = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref());
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id());
     if is_btw && let Some(det) = detail {
         for (ti, tab) in det.btw_tabs.iter().enumerate() {
             let active = det.active_btw_tab.as_deref() == Some(tab.id.as_str());
@@ -291,63 +291,147 @@ fn margin_label_row(label: &str, value: Span<'static>, th: &ThemeStyles) -> Line
     ])
 }
 
+pub(crate) struct MarginRenderOpts<'a> {
+    pub inner_width: usize,
+    pub plan_cap: Option<usize>,
+    pub in_modal: bool,
+    pub session_title: Option<&'a str>,
+}
+
+pub(crate) fn meaningful_session_title(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("(empty session)")
+        || trimmed.eq_ignore_ascii_case("new session")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn with_surface_bg(style: Style, bg: Option<ratatui::style::Color>) -> Style {
+    match bg {
+        Some(color) => style.bg(color),
+        None => style,
+    }
+}
+
+fn resolve_margin_header_texts(
+    m: &agy_protocol::session::MarginSummary,
+    session_title: Option<&str>,
+) -> (String, Option<String>, String) {
+    let ask_raw = m
+        .ask
+        .as_deref()
+        .or(m.wants.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ask_txt = strip_ansi_and_controls(ask_raw.unwrap_or("—"))
+        .trim()
+        .to_string();
+    let clean_title = session_title
+        .map(strip_ansi_and_controls)
+        .and_then(|s| meaningful_session_title(&s).map(str::to_string));
+    let raw_topic = m
+        .topic
+        .as_deref()
+        .map(strip_ansi_and_controls)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let topic_txt = match raw_topic {
+        None => clean_title.unwrap_or_else(|| "—".to_string()),
+        Some(rt) if m.topics.len() < 2 && ask_raw.is_some() && rt == ask_txt => {
+            clean_title.filter(|t| t != &ask_txt).unwrap_or(rt)
+        }
+        Some(rt) => rt,
+    };
+    let sess_summary = m
+        .sess_summary
+        .as_deref()
+        .map(strip_ansi_and_controls)
+        .map(|s| s.trim().to_string())
+        .filter(|ss| !ss.is_empty() && ss != &topic_txt && ss != &ask_txt);
+    (topic_txt, sess_summary, ask_txt)
+}
+
+fn margin_label_row_styled(
+    label: &str,
+    value: Span<'static>,
+    muted_st: Style,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<LABEL_COL$}"), muted_st),
+        value,
+    ])
+}
+
 pub(crate) fn build_margin_summary_lines(
     margin: Option<&MarginSummary>,
-    inner_width: usize,
-    plan_cap: Option<usize>,
+    opts: MarginRenderOpts<'_>,
     used_lines: Vec<Line<'static>>,
     watch_alert: Option<&str>,
     th: &ThemeStyles,
 ) -> Vec<Line<'static>> {
     let p = &th.palette;
+    let text_st = if opts.in_modal {
+        th.modal_style()
+    } else {
+        th.canvas_style()
+    };
+    let muted_st = if opts.in_modal {
+        th.modal_muted_style()
+    } else {
+        th.muted_style()
+    };
+    let rule_st = if opts.in_modal {
+        th.modal_rule_style()
+    } else {
+        th.rule_style(false)
+    };
+    let surface_bg = (!p.no_bg).then_some(text_st.bg).flatten();
+
     let Some(m) = margin else {
-        return vec![Line::from(Span::styled(
-            "No margin telemetry",
-            th.muted_style(),
-        ))];
+        return vec![Line::from(Span::styled("No margin telemetry", muted_st))];
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
     let indent_rule = format!(
         "{}{}",
         " ".repeat(LABEL_COL),
-        "─".repeat(inner_width.saturating_sub(LABEL_COL))
+        "─".repeat(opts.inner_width.saturating_sub(LABEL_COL))
     );
 
-    let topic_txt = strip_ansi_and_controls(m.topic.as_deref().unwrap_or("—"));
+    let (topic_txt, sess_summary, ask_txt) = resolve_margin_header_texts(m, opts.session_title);
     if m.topics.len() >= 2 {
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<LABEL_COL$}", "TOPIC"), th.muted_style()),
-            Span::raw(format!("{topic_txt} ")),
+            Span::styled(format!("{:<LABEL_COL$}", "TOPIC"), muted_st),
+            Span::styled(format!("{topic_txt} "), text_st),
             Span::styled(
                 "show all",
-                Style::default().fg(to_ratatui_color(p.accent_primary)),
+                with_surface_bg(
+                    Style::default().fg(to_ratatui_color(p.accent_primary)),
+                    surface_bg,
+                ),
             ),
         ]));
     } else {
-        lines.push(margin_label_row("TOPIC", Span::raw(topic_txt), th));
-    }
-    if let Some(ref ss) = m.sess_summary
-        && !ss.trim().is_empty()
-    {
-        lines.push(margin_label_row(
-            "",
-            Span::styled(strip_ansi_and_controls(ss), th.muted_style()),
-            th,
+        lines.push(margin_label_row_styled(
+            "TOPIC",
+            Span::styled(topic_txt, text_st),
+            muted_st,
         ));
     }
-    lines.push(Line::from(Span::styled(
-        indent_rule.clone(),
-        th.rule_style(false),
-    )));
-    lines.push(margin_label_row(
+    if let Some(ss) = sess_summary {
+        lines.push(margin_label_row_styled(
+            "",
+            Span::styled(ss, muted_st),
+            muted_st,
+        ));
+    }
+    lines.push(Line::from(Span::styled(indent_rule.clone(), rule_st)));
+    lines.push(margin_label_row_styled(
         "ASK",
-        Span::raw(strip_ansi_and_controls(
-            m.ask
-                .as_deref()
-                .or(m.wants.as_deref())
-                .unwrap_or("—"),
-        )),
-        th,
+        Span::styled(ask_txt, text_st),
+        muted_st,
     ));
 
     let (take_icon, take_color, take_txt) = if let Some(ref tk) = m.take {
@@ -376,14 +460,17 @@ pub(crate) fn build_margin_summary_lines(
     } else {
         ("·", to_ratatui_color(p.text_muted), "—".to_string())
     };
-    lines.push(margin_label_row(
+    lines.push(margin_label_row_styled(
         "TAKE",
-        Span::styled(format!("{take_icon} {take_txt}"), Style::default().fg(take_color)),
-        th,
+        Span::styled(
+            format!("{take_icon} {take_txt}"),
+            with_surface_bg(Style::default().fg(take_color), surface_bg),
+        ),
+        muted_st,
     ));
-    lines.push(Line::from(Span::styled(indent_rule, th.rule_style(false))));
+    lines.push(Line::from(Span::styled(indent_rule, rule_st)));
 
-    let cap = plan_cap.unwrap_or(m.steps.len());
+    let cap = opts.plan_cap.unwrap_or(m.steps.len());
     for (i, step) in m.steps.iter().take(cap).enumerate() {
         let lbl = if i == 0 { "PLAN" } else { "" };
         let (mark, col) = match step.status.to_ascii_lowercase().as_str() {
@@ -394,28 +481,34 @@ pub(crate) fn build_margin_summary_lines(
             _ => ("·", to_ratatui_color(p.text_muted)),
         };
         let step_clean = strip_ansi_and_controls(&step.text);
-        lines.push(margin_label_row(
+        lines.push(margin_label_row_styled(
             lbl,
-            Span::styled(format!("{mark} {step_clean}"), Style::default().fg(col)),
-            th,
+            Span::styled(
+                format!("{mark} {step_clean}"),
+                with_surface_bg(Style::default().fg(col), surface_bg),
+            ),
+            muted_st,
         ));
     }
     if let Some(ref out) = m.outcome {
         let sum = strip_ansi_and_controls(out.summary.as_deref().unwrap_or(&out.label));
         let mark = strip_ansi_and_controls(&out.mark);
         let tone = outcome_tone(Some(&out.kind), Some(&mark));
-        lines.push(margin_label_row(
+        lines.push(margin_label_row_styled(
             "RES",
-            Span::styled(format!("{mark} {sum}"), th.tone_style(tone, false)),
-            th,
+            Span::styled(
+                format!("{mark} {sum}"),
+                with_surface_bg(th.tone_style(tone, false), surface_bg),
+            ),
+            muted_st,
         ));
     } else if let Some(ref lbl) = m.outcome_label {
         let clean = strip_ansi_and_controls(lbl);
         let tone = outcome_tone(None, clean.chars().next().map(|c| c.to_string()).as_deref());
-        lines.push(margin_label_row(
+        lines.push(margin_label_row_styled(
             "RES",
-            Span::styled(clean, th.tone_style(tone, false)),
-            th,
+            Span::styled(clean, with_surface_bg(th.tone_style(tone, false), surface_bg)),
+            muted_st,
         ));
     }
 
@@ -426,8 +519,8 @@ pub(crate) fn build_margin_summary_lines(
     let has_watch = watch_alert.is_some();
     if has_diag || has_watch {
         lines.push(Line::from(Span::styled(
-            "─".repeat(inner_width),
-            th.rule_style(false),
+            "─".repeat(opts.inner_width),
+            rule_st,
         )));
         if has_diag {
             let shown_cnt = if diag_err_count > 0 {
@@ -437,14 +530,14 @@ pub(crate) fn build_margin_summary_lines(
             };
             lines.push(Line::from(Span::styled(
                 format!("! diag ({shown_cnt})"),
-                th.tone_style(SemanticTone::CriticalRed, true),
+                with_surface_bg(th.tone_style(SemanticTone::CriticalRed, true), surface_bg),
             )));
             for item in m.diag_items.iter().take(4) {
                 let f_clean = strip_ansi_and_controls(&item.file);
                 let s_clean = strip_ansi_and_controls(&item.summary);
                 lines.push(Line::from(Span::styled(
                     format!("  {f_clean} {s_clean}"),
-                    th.muted_style(),
+                    muted_st,
                 )));
             }
         }
@@ -452,7 +545,7 @@ pub(crate) fn build_margin_summary_lines(
             let clean = strip_ansi_and_controls(alert);
             lines.push(Line::from(Span::styled(
                 format!("! {clean}"),
-                th.tone_style(SemanticTone::WarningAmber, false),
+                with_surface_bg(th.tone_style(SemanticTone::WarningAmber, false), surface_bg),
             )));
         }
     }
@@ -479,7 +572,7 @@ fn render_margin_body(
     let detail_margin = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| &d.full_margin);
     let health = health_telemetry(summary, detail_margin);
 
@@ -564,12 +657,8 @@ fn render_margin_body(
             let used_rows = used_lines.len();
             let alert_rows = usize::from(!health.diag_ok) + usize::from(!health.watch_ok);
             let reserved = used_rows + alert_rows + usize::from(alert_rows > 0 || used_rows > 0);
-            // Account for TOPIC, optional sess_summary, divider, ASK, TAKE, divider (~5-6 rows).
-            let header_est = 5 + usize::from(
-                m.sess_summary
-                    .as_deref()
-                    .is_some_and(|ss| !ss.trim().is_empty()),
-            );
+            let (_, dedup_ss, _) = resolve_margin_header_texts(m, Some(&s.title));
+            let header_est = 5 + usize::from(dedup_ss.is_some());
             let slack = (area.height as usize).saturating_sub(lines.len() + header_est + reserved);
             let plan_cap = if m.outcome.is_some() || m.outcome_label.is_some() {
                 slack.saturating_sub(1)
@@ -583,8 +672,12 @@ fn render_margin_body(
             };
             lines.extend(build_margin_summary_lines(
                 Some(m),
-                area.width as usize,
-                Some(plan_cap),
+                MarginRenderOpts {
+                    inner_width: area.width as usize,
+                    plan_cap: Some(plan_cap),
+                    in_modal: false,
+                    session_title: Some(&s.title),
+                },
                 used_lines,
                 watch_alert,
                 th,
@@ -620,6 +713,11 @@ fn render_margin_body(
                 ));
             }
         }
+    } else if view.is_draft() {
+        lines.push(Line::from(Span::styled(
+            "Send a message to start",
+            th.muted_style(),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
             "No margin telemetry",
@@ -658,7 +756,7 @@ fn render_btw_body(
     let active_tab = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .and_then(|det| {
             det.active_btw_tab
                 .as_deref()
@@ -935,7 +1033,7 @@ pub(crate) fn render_pinned_quota_hud(
     let detail_margin = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| &d.full_margin);
     let health = health_telemetry(summary, detail_margin);
 

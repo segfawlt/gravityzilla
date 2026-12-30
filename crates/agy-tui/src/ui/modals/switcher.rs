@@ -449,7 +449,7 @@ fn render_switcher_list(
                         ),
                     ])
                 } else if let Some(s) = summary {
-                    let is_active = view.viewed_session_id.as_ref() == Some(&s.id);
+                    let is_active = view.viewed_session_id() == Some(&s.id);
                     let in_folder_grp =
                         grouped_default && switcher_section_label(replica, view, s) != "Opened";
                     let pfx = if is_cursor && is_active {
@@ -717,7 +717,7 @@ fn render_switcher_preview(
                 th.modal_heading_style(),
             )));
 
-            let is_active = view.viewed_session_id.as_ref() == Some(&s.id);
+            let is_active = view.viewed_session_id() == Some(&s.id);
             let (st_lbl, st_col) = if is_active {
                 ("Current", to_ratatui_color(p.accent_primary))
             } else {

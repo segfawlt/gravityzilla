@@ -54,6 +54,7 @@ pub use routers::operator_unix::build_operator_unix_router;
 pub use routers::remote_tcp::build_remote_tcp_router;
 use store::disk_cache::DiskCache;
 use store::meta_store::{CatalogSlices, MetaState, MetaStore, PersistedMetaFile};
+use store::snapshot_store::SnapshotStore;
 use store::transcript_store::TranscriptStore;
 use store::{atomic_write_0600, ensure_dir_0700};
 
@@ -405,6 +406,7 @@ fn resolve_hub_agent_dir(paths: &AgyHubPaths) -> PathBuf {
 pub struct AppContext {
     pub meta_store: Arc<MetaStore>,
     pub transcript_store: Arc<TranscriptStore>,
+    pub snapshot_store: Arc<SnapshotStore>,
     pub disk_cache: Arc<DiskCache>,
     pub peer_signer: Arc<PeerTokenSigner>,
     pub tailscale_auth: Arc<CachedTailscaleAuth>,
@@ -503,6 +505,7 @@ impl AppContext {
         let mut boot_failed_blockers = Vec::new();
         let mut boot_archived_blockers = Vec::new();
 
+        let home_boot = std::env::var_os("HOME").map(PathBuf::from);
         let mut reset_seq = meta_state.seq;
         for entry in meta_state.sessions.values_mut() {
             let prev_bg_len = entry.bg_tasks.len();
@@ -557,6 +560,22 @@ impl AppContext {
             {
                 config.session_mux.archived_sessions.push(entry.id.0.clone());
                 archived_cfg_dirty = true;
+            }
+            if entry.lifecycle.is_active()
+                && let Some(ref cid) = entry.acp_session_id
+                && let Some(ref home) = home_boot
+                && let Some(brain) = find_brain_dir(home, cid)
+            {
+                let (m, _, _) = disk_cache.get_or_load_margin(cid, &brain, home, now);
+                let mut preview = m.to_preview();
+                if matches!(entry.phase, SessionPhase::Working | SessionPhase::WaitingInput) {
+                    preview.outcome_label = None;
+                    preview.outcome_kind = None;
+                }
+                if entry.margin_preview != preview {
+                    entry.margin_preview = preview;
+                    boot_meta_dirty = true;
+                }
             }
             let next_btw_idx = entry
                 .btw_tabs
@@ -613,6 +632,7 @@ impl AppContext {
         Ok(Self {
             meta_store,
             transcript_store,
+            snapshot_store: Arc::new(SnapshotStore::new(paths.state_dir.clone())),
             disk_cache,
             peer_signer,
             tailscale_auth: Arc::new(CachedTailscaleAuth::new(

@@ -8,7 +8,7 @@ use agy_protocol::session::{MAX_VISIBLE_TOASTS, SessionPhase, ToastRecord, Toast
 use agy_protocol::triage::TriageBucket;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -20,7 +20,8 @@ use crate::queries::sessions::shortcuts_visible;
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{
-    ClientViewState, FocusPane, FrameOutput, PaneDragSelection, RightDockMode, UiHitMap,
+    ClientViewState, FocusPane, FrameOutput, NOTIFICATION_TTL_MS, PaneDragSelection, RightDockMode,
+    UiHitMap,
 };
 use crate::theme::{ThemeStyles, to_ratatui_color};
 use crate::widgets::details_parser::strip_ansi_and_controls;
@@ -282,7 +283,8 @@ pub fn render(
 
     frame.render_widget(Paragraph::new("").style(theme.canvas_style()), area);
 
-    let leader_rail_visible = (modal.is_leader() || view.leader_pinned)
+    let leader_rail_visible = view.leader_pinned
+        && !modal.is_leader()
         && area.width >= 106
         && !view.fullscreen_btw
         && !view.fullscreen_board;
@@ -877,12 +879,54 @@ pub(crate) fn render_editor_lines_with_visual(
     (out, cur_row - scroll_start, cur_col)
 }
 
-fn toast_surface_style(th: &ThemeStyles, fg: Color) -> Style {
-    let s = Style::default().fg(fg);
-    if th.palette.no_bg {
-        s.add_modifier(Modifier::REVERSED)
+pub(crate) fn notification_fade_and_ratio(
+    start_ms: u64,
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> (f64, f64) {
+    let rem_ms = expires_at_ms.saturating_sub(now_ms);
+    let total_ms = expires_at_ms.saturating_sub(start_ms).max(1);
+    let bar_ratio = (rem_ms as f64 / total_ms as f64).clamp(0.0, 1.0);
+    let fade_linear = if rem_ms >= NOTIFICATION_TTL_MS {
+        1.0
     } else {
-        s.bg(to_ratatui_color(th.palette.toast_bg))
+        (rem_ms as f64 / NOTIFICATION_TTL_MS as f64).clamp(0.0, 1.0)
+    };
+    let fade_alpha = fade_linear.sqrt();
+    (bar_ratio, fade_alpha)
+}
+
+fn toast_surface_style_faded(
+    th: &ThemeStyles,
+    fg: crate::widgets::dms_theme::RgbColor,
+    fade_alpha: f64,
+) -> Style {
+    if th.palette.no_bg {
+        let mut s = Style::default()
+            .fg(to_ratatui_color(fg))
+            .add_modifier(Modifier::REVERSED);
+        if fade_alpha < 0.74 {
+            s = s.add_modifier(Modifier::DIM);
+        }
+        s
+    } else {
+        let canvas = th.palette.canvas_bg;
+        Style::default()
+            .fg(to_ratatui_color(canvas.mix(fg, fade_alpha)))
+            .bg(to_ratatui_color(canvas.mix(th.palette.toast_bg, fade_alpha)))
+    }
+}
+
+fn toast_severity_rgb(
+    th: &ThemeStyles,
+    severity: ToastSeverity,
+) -> crate::widgets::dms_theme::RgbColor {
+    match severity {
+        ToastSeverity::Info => th.palette.accent_primary,
+        ToastSeverity::Success => th.palette.alert_green,
+        ToastSeverity::Warning => th.palette.alert_amber,
+        ToastSeverity::ActionRequired => th.palette.accent_secondary,
+        ToastSeverity::Error => th.palette.alert_red,
     }
 }
 
@@ -893,6 +937,7 @@ pub(crate) fn render_toasts(
     view: &ClientViewState,
     modal: &AppModal,
     th: &ThemeStyles,
+    now_ms: u64,
     hit_map: &mut UiHitMap,
 ) {
     hit_map.toast_rects.clear();
@@ -902,18 +947,48 @@ pub(crate) fn render_toasts(
         .active_toasts
         .iter()
         .chain(view.local_toasts.iter())
-        .filter(|t| !t.resolved)
+        .filter(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp))
         .collect();
     if unresolved.is_empty() || transcript_area.width < 16 || transcript_area.height < 2 {
         return;
     }
 
     if transcript_area.height < 12 {
-        let chip = if show_keys {
-            format!(" [{} alerts · Alt+I] ", unresolved.len())
+        let base_chip = if show_keys {
+            format!(" [{} alerts · Alt+I]", unresolved.len())
         } else {
-            format!(" [{} alerts] ", unresolved.len())
+            format!(" [{} alerts]", unresolved.len())
         };
+        let all_timed = unresolved.iter().all(|t| t.expires_at_ms.is_some());
+        let (chip_bar, chip_alpha) = if all_timed {
+            let newest = unresolved
+                .iter()
+                .max_by_key(|t| t.expires_at_ms.unwrap_or(0))
+                .unwrap();
+            let exp = newest.expires_at_ms.unwrap();
+            let raw_start = newest.updated_at_ms.max(newest.created_at_ms);
+            let start = if raw_start < exp {
+                raw_start
+            } else {
+                exp.saturating_sub(NOTIFICATION_TTL_MS)
+            };
+            let (ratio, alpha) = notification_fade_and_ratio(start, exp, now_ms);
+            let rem_ms = exp.saturating_sub(now_ms);
+            let bar_cells = 6usize;
+            let filled = ((ratio * bar_cells as f64).ceil() as usize)
+                .clamp(usize::from(rem_ms > 0), bar_cells);
+            (
+                format!(
+                    " {}{} ",
+                    "━".repeat(filled),
+                    "─".repeat(bar_cells.saturating_sub(filled))
+                ),
+                alpha,
+            )
+        } else {
+            (" ".to_string(), 1.0)
+        };
+        let chip = format!("{base_chip}{chip_bar}");
         let w = (chip.width() as u16).min(transcript_area.width);
         let rect = Rect {
             x: transcript_area.x + transcript_area.width.saturating_sub(w),
@@ -925,7 +1000,7 @@ pub(crate) fn render_toasts(
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 chip,
-                toast_surface_style(th, to_ratatui_color(p.accent_secondary))
+                toast_surface_style_faded(th, p.accent_secondary, chip_alpha)
                     .add_modifier(Modifier::BOLD),
             ))),
             rect,
@@ -955,8 +1030,29 @@ pub(crate) fn render_toasts(
             width: strip_w,
             height: 3,
         };
-        let bstyle = th.toast_border_style(toast.severity);
-        let bg_style = toast_surface_style(th, to_ratatui_color(p.text_primary));
+        let sev_rgb = toast_severity_rgb(th, toast.severity);
+        let (timer_bar_opt, fade_alpha) = if let Some(exp) = toast.expires_at_ms {
+            let raw_start = toast.updated_at_ms.max(toast.created_at_ms);
+            let start = if raw_start < exp {
+                raw_start
+            } else {
+                exp.saturating_sub(NOTIFICATION_TTL_MS)
+            };
+            let (ratio, alpha) = notification_fade_and_ratio(start, exp, now_ms);
+            let rem_ms = exp.saturating_sub(now_ms);
+            let filled = if inner_w == 0 {
+                0
+            } else {
+                ((ratio * inner_w as f64).ceil() as usize)
+                    .clamp(usize::from(rem_ms > 0), inner_w)
+            };
+            (Some((filled, inner_w.saturating_sub(filled))), alpha)
+        } else {
+            (None, 1.0)
+        };
+        let bstyle = toast_surface_style_faded(th, sev_rgb, fade_alpha);
+        let bg_style = toast_surface_style_faded(th, p.text_primary, fade_alpha);
+        let body_style = toast_surface_style_faded(th, p.text_muted, fade_alpha);
         let repeat = if toast.repeat_count > 1 {
             format!(" ×{}", toast.repeat_count)
         } else {
@@ -999,6 +1095,21 @@ pub(crate) fn render_toasts(
         };
         let body_fit = trunc_to_width(&body_raw, inner_w.saturating_sub(2));
         let pad = inner_w.saturating_sub(2 + body_fit.width());
+        let bottom_line = if let Some((filled, empty)) = timer_bar_opt {
+            let track_style = toast_surface_style_faded(th, p.rule_fg, fade_alpha);
+            Line::from(vec![
+                Span::styled("╰", bstyle),
+                Span::styled("━".repeat(filled), bstyle.add_modifier(Modifier::BOLD)),
+                Span::styled("─".repeat(empty), track_style),
+                Span::styled("╯", bstyle),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("╰", bstyle),
+                Span::styled("─".repeat(inner_w), bstyle),
+                Span::styled("╯", bstyle),
+            ])
+        };
         let lines = vec![
             Line::from(vec![
                 Span::styled("╭─", bstyle),
@@ -1008,17 +1119,10 @@ pub(crate) fn render_toasts(
             ]),
             Line::from(vec![
                 Span::styled("│", bstyle),
-                Span::styled(
-                    format!(" {body_fit}{} ", " ".repeat(pad)),
-                    toast_surface_style(th, to_ratatui_color(p.text_muted)),
-                ),
+                Span::styled(format!(" {body_fit}{} ", " ".repeat(pad)), body_style),
                 Span::styled("│", bstyle),
             ]),
-            Line::from(vec![
-                Span::styled("╰", bstyle),
-                Span::styled("─".repeat(inner_w), bstyle),
-                Span::styled("╯", bstyle),
-            ]),
+            bottom_line,
         ];
         frame.render_widget(Clear, rect);
         frame.render_widget(Paragraph::new(lines).style(bg_style), rect);

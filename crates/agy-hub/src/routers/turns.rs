@@ -28,6 +28,26 @@ pub(crate) async fn cancel_turn(
     }
 }
 
+pub(crate) async fn revert_turn(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match ctx.revert_turn_op(id).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => coordinator_err_response(err),
+    }
+}
+
+pub(crate) async fn redo_turn(
+    State(ctx): State<AppContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match ctx.redo_turn_op(id).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => coordinator_err_response(err),
+    }
+}
+
 pub(crate) async fn patch_model(
     State(ctx): State<AppContext>,
     AxumPath(id): AxumPath<String>,

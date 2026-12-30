@@ -28,7 +28,7 @@ pub fn canonical_used_row_summary(
     let Some(detail) = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
     else {
         return (cat, 0, 0, Vec::new());
     };
@@ -68,7 +68,7 @@ pub fn active_used_items(
     let Some(detail) = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
     else {
         return Vec::new();
     };

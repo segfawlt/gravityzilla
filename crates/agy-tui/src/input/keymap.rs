@@ -48,9 +48,33 @@ pub(crate) fn key_matches(key: &KeyEvent, spec: &str) -> bool {
     matches_keymap_str(spec, alt, ctrl, shift, chord_key)
 }
 
-pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_enhanced: bool) -> bool {
+pub(crate) fn is_word_backspace_key(key: &KeyEvent) -> bool {
+    (key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(
+            key.code,
+            KeyCode::Backspace | KeyCode::Char('w' | 'W' | 'h' | 'H' | '\x08' | '\x7f')
+        ))
+        || (key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f')))
+}
+
+pub(crate) fn is_plain_backspace_key(key: &KeyEvent) -> bool {
+    !is_word_backspace_key(key)
+        && matches!(key.code, KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f'))
+}
+
+pub(crate) fn apply_readline_key(
+    editor: &mut TextEditor,
+    key: KeyEvent,
+    _kitty_enhanced: bool,
+) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if is_word_backspace_key(&key) {
+        editor.delete_word_back();
+        return true;
+    }
 
     if ctrl {
         return match key.code {
@@ -68,18 +92,6 @@ pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_e
             }
             KeyCode::Char('k') | KeyCode::Char('K') => {
                 editor.delete_to_line_end();
-                true
-            }
-            KeyCode::Char('w') | KeyCode::Char('W') | KeyCode::Backspace => {
-                editor.delete_word_back();
-                true
-            }
-            KeyCode::Char('h') | KeyCode::Char('H') => {
-                if kitty_enhanced {
-                    editor.delete_word_back();
-                } else {
-                    editor.backspace();
-                }
                 true
             }
             KeyCode::Delete => {
@@ -110,10 +122,6 @@ pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_e
             }
             KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Right => {
                 editor.move_word_right();
-                true
-            }
-            KeyCode::Backspace => {
-                editor.delete_word_back();
                 true
             }
             KeyCode::Delete => {
@@ -149,7 +157,7 @@ pub(crate) fn apply_readline_key(editor: &mut TextEditor, key: KeyEvent, kitty_e
             editor.move_line_end();
             true
         }
-        KeyCode::Backspace => {
+        KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f') => {
             editor.backspace();
             true
         }
@@ -166,6 +174,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> 
     if app.modal.is_open() {
         app.view.cancel_divider_drag();
     }
+    app.view.sync_status_banner_timer(now_ms);
     cmds
 }
 
@@ -311,9 +320,10 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
                     let cwd = crate::input::modals::selected_switcher_session(app, &items)
                         .and_then(|(id, _, _)| app.replica.sessions.get(&id))
                         .map(|s| s.cwd.clone())
-                        .or_else(|| crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.cwd.clone()))
-                        .unwrap_or_else(|| app.view.default_cwd.clone());
-                    return crate::reduce::action::create_new_session_in_cwd(app, cwd, None);
+                        .unwrap_or_else(|| {
+                            crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string()
+                        });
+                    return crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false);
                 }
                 if key_matches(&key, &km.close_session) {
                     return crate::input::modals::close_selected_switcher_sessions(app);
@@ -389,11 +399,8 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.new_session) {
-        let cwd = app
-            .active_summary()
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| app.view.default_cwd.clone());
-        return crate::reduce::action::create_new_session_in_cwd(app, cwd, None);
+        let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+        return crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false);
     }
     if key_matches(&key, &km.web_chats) {
         crate::reduce::action::open_switcher(app, "@", now_ms);
@@ -492,6 +499,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return crate::reduce::action::cycle_active_effort(app);
     }
     if key_matches(&key, &km.close_session) {
+        if app.view.is_draft() {
+            return crate::reduce::action::close_active_draft(app, now_ms);
+        }
         if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
             return crate::reduce::action::explicit_close_targets(app, vec![active]);
         }
@@ -510,6 +520,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         if !app.replica.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
             return crate::reduce::action::reply_newest_dialog(app, 1);
         }
+        if app.view.is_draft() {
+            return crate::reduce::action::close_active_draft(app, now_ms);
+        }
         if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
             crate::reduce::action::open_confirm_delete(app, active.id, active.title, active.rev);
         }
@@ -520,6 +533,14 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     }
     if !app.view.fullscreen_board && key_matches(&key, &km.cancel_turn) {
         return crate::reduce::action::cancel_active_task(app);
+    }
+    if !app.view.fullscreen_board
+        && !app.view.fullscreen_btw
+        && !(app.view.focus == FocusPane::RightDock
+            && app.view.right_dock_mode == RightDockMode::Btw)
+        && key_matches(&key, &km.revert_turn)
+    {
+        return crate::reduce::action::revert_active_turn(app);
     }
     if app.view.fullscreen_board {
         return crate::input::board::handle_board_key(app, key, now_ms);

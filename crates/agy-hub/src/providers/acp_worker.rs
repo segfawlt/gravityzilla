@@ -182,6 +182,7 @@ pub struct AcpSessionInit {
     pub cwd: PathBuf,
     pub existing_acp_session_id: Option<String>,
     pub expected_user_turns: usize,
+    pub force_fresh_session: bool,
     pub model_id: String,
     pub effort: EffortLevel,
     pub mode: PermissionMode,
@@ -190,12 +191,78 @@ pub struct AcpSessionInit {
     pub peer_auth_tag: PeerAuthTag,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AcpPromptJob {
     pub message_id: String,
     pub text: String,
     pub attachments: Vec<AttachmentPayload>,
     pub is_compact: bool,
+    pub context_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadedAcpSessionSnapshot {
+    pub messages: Vec<ChatMessage>,
+    pub title: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: Option<EffortLevel>,
+    pub mode: Option<PermissionMode>,
+    pub context_tokens: Option<u64>,
+    pub max_context_tokens: Option<u64>,
+    pub discovered_models: Vec<ModelEntry>,
+    pub replayed_user_turns: usize,
+}
+
+struct ReplayCapture {
+    base_ms: u64,
+    turn_seq: u64,
+    replay_tc_seq: u64,
+    messages: Vec<ChatMessage>,
+    open_asst_idx: Option<usize>,
+    title: Option<String>,
+    model_id: Option<String>,
+    effort: Option<EffortLevel>,
+    mode: Option<PermissionMode>,
+    context_tokens: Option<u64>,
+    max_context_tokens: Option<u64>,
+}
+
+impl ReplayCapture {
+    fn new(base_ms: u64) -> Self {
+        Self {
+            base_ms,
+            turn_seq: 0,
+            replay_tc_seq: 0,
+            messages: Vec::new(),
+            open_asst_idx: None,
+            title: None,
+            model_id: None,
+            effort: None,
+            mode: None,
+            context_tokens: None,
+            max_context_tokens: None,
+        }
+    }
+
+    fn ensure_open_asst(&mut self) -> &mut ChatMessage {
+        if let Some(idx) = self.open_asst_idx
+            && idx < self.messages.len()
+        {
+            return &mut self.messages[idx];
+        }
+        let idx = self.messages.len();
+        self.messages.push(ChatMessage {
+            id: format!("rep-a-{}", self.turn_seq),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: None,
+            created_at_ms: self.base_ms,
+            tool_calls: Vec::new(),
+            is_recovered: true,
+        });
+        self.open_asst_idx = Some(idx);
+        &mut self.messages[idx]
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -228,6 +295,7 @@ impl AutoCompactGate {
                     text: "/compact".into(),
                     attachments: vec![],
                     is_compact: true,
+                    context_prefix: None,
                 },
                 true,
             );
@@ -304,6 +372,8 @@ struct WorkerShared {
     replaying: AtomicBool,
     in_replay_user_chunk: AtomicBool,
     replayed_user_turns: AtomicU64,
+    replay_capture: Mutex<Option<ReplayCapture>>,
+    accepts_embedded_context: AtomicBool,
     acp_session_id: Mutex<Option<String>>,
     dead: AtomicBool,
     closing: AtomicBool,
@@ -577,16 +647,34 @@ impl AcpWorkerManager {
 
         let mut prev_acp_sid = None;
         if let Some(h) = self.handle(&init.session_id) {
-            prev_acp_sid = h.acp_session_id();
-            if !h.is_dead() {
-                if h.peer_auth_tag() == &init.peer_auth_tag {
-                    return Ok(h);
+            if init.force_fresh_session {
+                let stale = {
+                    let mut guard = self.workers.lock().unwrap();
+                    if guard
+                        .get(&init.session_id)
+                        .is_some_and(|existing| Arc::ptr_eq(&existing.shared, &h.shared))
+                    {
+                        guard.remove(&init.session_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old_h) = stale {
+                    old_h.shared.graceful_close().await;
                 }
-                self.close_session(&init.session_id).await;
+            } else {
+                prev_acp_sid = h.acp_session_id();
+                if !h.is_dead() {
+                    if h.peer_auth_tag() == &init.peer_auth_tag {
+                        return Ok(h);
+                    }
+                    self.close_session(&init.session_id).await;
+                }
             }
         }
         let mut effective_init = init.clone();
-        if effective_init.existing_acp_session_id.is_none() {
+        if !effective_init.force_fresh_session && effective_init.existing_acp_session_id.is_none()
+        {
             effective_init.existing_acp_session_id = prev_acp_sid;
         }
         let h = spawn_and_handshake(
@@ -649,7 +737,23 @@ impl AcpWorkerManager {
                 }
                 *active = Some(job.message_id.clone());
             }
-            let mut prompt = Vec::with_capacity(job.attachments.len() + 1);
+            let mut prompt = Vec::with_capacity(job.attachments.len() + 2);
+            if let Some(ref ctx_md) = job.context_prefix
+                && !ctx_md.is_empty()
+            {
+                if h.shared.accepts_embedded_context.load(O::Acquire) {
+                    prompt.push(json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": "context://conversation-so-far",
+                            "mimeType": "text/markdown",
+                            "text": ctx_md
+                        }
+                    }));
+                } else {
+                    prompt.push(json!({"type": "text", "text": ctx_md}));
+                }
+            }
             if !job.text.is_empty() || job.attachments.is_empty() {
                 prompt.push(json!({"type": "text", "text": job.text}));
             }
@@ -930,6 +1034,7 @@ impl AcpWorkerManager {
                 })
             }
             AgyCommandRequest::ListSavedSessions { cwd } => {
+                const MAX_LIST_PAGES: usize = 5;
                 let p = PathBuf::from(cwd);
                 let run_cwd = if p.is_dir() { p } else { std::env::temp_dir() };
                 let (sh, mut child) = spawn_child_io(
@@ -944,35 +1049,76 @@ impl AcpWorkerManager {
                     None,
                     Default::default(),
                 )?;
-                let _ = sh.call("initialize", json!({"protocolVersion": 1})).await;
-                let res = sh.call("session/list", json!({"cwd": cwd})).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    sh.call("initialize", json!({"protocolVersion": 1})),
+                )
+                .await;
+                let mut saved_sessions = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut cursor: Option<String> = None;
+                let mut last_err: Option<String> = None;
+                for _ in 0..MAX_LIST_PAGES {
+                    let params = match cursor.as_deref() {
+                        Some(cur) => json!({"cwd": cwd, "cursor": cur}),
+                        None => json!({"cwd": cwd}),
+                    };
+                    let rpc_res = match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        sh.call("session/list", params),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(je(-32099, "session/list timed out")),
+                    };
+                    match rpc_res {
+                        Ok(v) => {
+                            for item in arr(&v, "sessions") {
+                                let Some(acp_session_id) = item
+                                    .get("sessionId")
+                                    .or_else(|| item.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                else {
+                                    continue;
+                                };
+                                if !seen.insert(acp_session_id.clone()) {
+                                    continue;
+                                }
+                                saved_sessions.push(SavedAcpSessionEntry {
+                                    title: item
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&acp_session_id)
+                                        .to_string(),
+                                    acp_session_id,
+                                    cwd: item
+                                        .get("cwd")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(cwd.as_str())
+                                        .to_string(),
+                                    updated_at: so(item, "updatedAt"),
+                                });
+                            }
+                            cursor = so(&v, "nextCursor").filter(|c| !c.trim().is_empty());
+                            if cursor.is_none() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if saved_sessions.is_empty() {
+                                last_err = Some(e.message);
+                            }
+                            break;
+                        }
+                    }
+                }
                 sh.kill_all();
                 let _ = child.wait().await;
-                let v = res.map_err(|e| e.message)?;
-                let saved_sessions = arr(&v, "sessions")
-                    .iter()
-                    .filter_map(|item| {
-                        let acp_session_id = item
-                            .get("sessionId")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)?
-                            .to_string();
-                        Some(SavedAcpSessionEntry {
-                            title: item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&acp_session_id)
-                                .to_string(),
-                            acp_session_id,
-                            cwd: item
-                                .get("cwd")
-                                .and_then(Value::as_str)
-                                .unwrap_or(cwd.as_str())
-                                .to_string(),
-                            updated_at: so(item, "updatedAt"),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
                 Ok(AgyCommandResponse {
                     message: format!("Found {} saved ACP sessions", saved_sessions.len()),
                     auth_methods: vec![],
@@ -999,6 +1145,138 @@ impl AcpWorkerManager {
                 loaded_session: None,
             }),
         }
+    }
+
+    pub async fn load_saved_session_snapshot(
+        &self,
+        acp_session_id: &str,
+        cwd: &Path,
+    ) -> Result<LoadedAcpSessionSnapshot, String> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run_cwd = if cwd.is_dir() {
+            cwd.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let (sh, mut child) = spawn_child_io(
+            self.agent_override.clone(),
+            "oneshot-load".into(),
+            run_cwd,
+            true,
+            tx,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        )?;
+        let iv = match tokio::time::timeout(
+            Duration::from_secs(15),
+            sh.call("initialize", json!({"protocolVersion": 1})),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                sh.kill_all();
+                let _ = child.wait().await;
+                return Err(e.message);
+            }
+            Err(_) => {
+                sh.kill_all();
+                let _ = child.wait().await;
+                return Err("initialize timed out".into());
+            }
+        };
+        let can_load = iv
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !can_load {
+            sh.kill_all();
+            let _ = child.wait().await;
+            return Err("Antigravity agent does not support session/load".into());
+        }
+        *sh.replay_capture.lock().unwrap() = Some(ReplayCapture::new(now_ms()));
+        sh.replayed_user_turns.store(0, O::Release);
+        sh.in_replay_user_chunk.store(false, O::Release);
+        sh.replaying.store(true, O::Release);
+        let lr = match tokio::time::timeout(
+            Duration::from_secs(15),
+            sh.call(
+                "session/load",
+                json!({"sessionId": acp_session_id, "cwd": cwd.to_string_lossy()}),
+            ),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(je(-32099, "session/load timed out")),
+        };
+        sh.replaying.store(false, O::Release);
+        let rep = sh.replayed_user_turns.load(O::Acquire) as usize;
+        let cap = sh.replay_capture.lock().unwrap().take();
+        let sv = match lr {
+            Ok(v) => v,
+            Err(e) => {
+                sh.kill_all();
+                let _ = child.wait().await;
+                return Err(e.message);
+            }
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            sh.call("session/close", json!({"sessionId": acp_session_id})),
+        )
+        .await;
+        sh.kill_all();
+        let _ = child.wait().await;
+
+        let cap = cap.unwrap_or_else(|| ReplayCapture::new(now_ms()));
+        let mut model_id = cap.model_id;
+        let mut effort = cap.effort;
+        let mut mode = cap.mode;
+        if let Some(config_options) = sv.get("configOptions").and_then(Value::as_array) {
+            if model_id.is_none()
+                && let Some(opt) = find_config_option(config_options, "model")
+            {
+                let v = s(opt, "currentValue");
+                if !v.is_empty() {
+                    model_id = Some(v.into());
+                }
+            }
+            if effort.is_none()
+                && let Some(opt) = find_config_option(config_options, "thought_level")
+            {
+                effort = parse_effort(s(opt, "currentValue"));
+            }
+            if mode.is_none()
+                && let Some(opt) = find_config_option(config_options, "mode")
+            {
+                mode = parse_mode(s(opt, "currentValue"));
+            }
+        }
+        if model_id
+            .as_deref()
+            .is_some_and(is_non_reasoning_orchestrator_id)
+        {
+            effort = None;
+        }
+        let title = cap
+            .title
+            .or_else(|| so(&sv, "title").filter(|s| !s.trim().is_empty()));
+        let discovered_models = parse_models(&sv);
+        Ok(LoadedAcpSessionSnapshot {
+            messages: cap.messages,
+            title,
+            model_id,
+            effort,
+            mode,
+            context_tokens: cap.context_tokens,
+            max_context_tokens: cap.max_context_tokens,
+            discovered_models,
+            replayed_user_turns: rep,
+        })
     }
 }
 
@@ -1062,6 +1340,8 @@ fn spawn_child_io(
         replaying: AtomicBool::new(false),
         in_replay_user_chunk: AtomicBool::new(false),
         replayed_user_turns: AtomicU64::new(0),
+        replay_capture: Mutex::new(None),
+        accepts_embedded_context: AtomicBool::new(false),
         acp_session_id: Mutex::new(None),
         dead: AtomicBool::new(false),
         closing: AtomicBool::new(closing),
@@ -1172,6 +1452,11 @@ async fn spawn_and_handshake(
         }
     };
     let auth_methods = parse_auth(&iv);
+    let accepts_ctx = iv
+        .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    sh.accepts_embedded_context.store(accepts_ctx, O::Release);
     let can_load = iv
         .pointer("/agentCapabilities/loadSession")
         .and_then(Value::as_bool)
@@ -1373,6 +1658,24 @@ fn handle_incoming(sh: Arc<WorkerShared>, m: Value) {
     }
 }
 
+fn extract_replay_text(u: &Value) -> String {
+    if let Some(t) = u
+        .pointer("/content/text")
+        .or_else(|| u.get("text"))
+        .and_then(Value::as_str)
+    {
+        return t.to_string();
+    }
+    if let Some(blocks) = u.get("content").and_then(Value::as_array) {
+        return blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
 fn handle_update(sh: &WorkerShared, params: &Value) {
     let u = params.get("update").unwrap_or(params);
     let kind = s(u, "sessionUpdate");
@@ -1381,14 +1684,151 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
             "user_message" => {
                 sh.in_replay_user_chunk.store(false, O::Relaxed);
                 sh.replayed_user_turns.fetch_add(1, O::Relaxed);
-            }
-            "user_message_chunk" => {
-                if !sh.in_replay_user_chunk.swap(true, O::Relaxed) {
-                    sh.replayed_user_turns.fetch_add(1, O::Relaxed);
+                if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
+                    cap.turn_seq += 1;
+                    cap.open_asst_idx = None;
+                    cap.messages.push(ChatMessage {
+                        id: format!("rep-u-{}", cap.turn_seq),
+                        role: MessageRole::User,
+                        text: extract_replay_text(u),
+                        thought: None,
+                        created_at_ms: cap.base_ms,
+                        tool_calls: Vec::new(),
+                        is_recovered: true,
+                    });
                 }
             }
-            _ => {
+            "user_message_chunk" => {
+                let was_in_user = sh.in_replay_user_chunk.swap(true, O::Relaxed);
+                if !was_in_user {
+                    sh.replayed_user_turns.fetch_add(1, O::Relaxed);
+                }
+                if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
+                    if !was_in_user {
+                        cap.turn_seq += 1;
+                        cap.open_asst_idx = None;
+                        cap.messages.push(ChatMessage {
+                            id: format!("rep-u-{}", cap.turn_seq),
+                            role: MessageRole::User,
+                            text: String::new(),
+                            thought: None,
+                            created_at_ms: cap.base_ms,
+                            tool_calls: Vec::new(),
+                            is_recovered: true,
+                        });
+                    }
+                    let txt = extract_replay_text(u);
+                    if !txt.is_empty()
+                        && let Some(msg) = cap
+                            .messages
+                            .last_mut()
+                            .filter(|m| m.role == MessageRole::User)
+                    {
+                        msg.text.push_str(&txt);
+                    }
+                }
+            }
+            other => {
                 sh.in_replay_user_chunk.store(false, O::Relaxed);
+                if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
+                    match other {
+                        "agent_message_chunk" => {
+                            let txt = extract_replay_text(u);
+                            if !txt.is_empty() {
+                                cap.ensure_open_asst().text.push_str(&txt);
+                            }
+                        }
+                        "agent_thought_chunk" => {
+                            let txt = extract_replay_text(u);
+                            if !txt.is_empty() {
+                                cap.ensure_open_asst()
+                                    .thought
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&txt);
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            let tid = u
+                                .get("toolCallId")
+                                .or_else(|| u.get("id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    cap.replay_tc_seq += 1;
+                                    format!("tc-{}", cap.replay_tc_seq)
+                                });
+                            let (tc, _) = classify_tool_call(&tid, u);
+                            let msg = cap.ensure_open_asst();
+                            if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tc.id) {
+                                msg.tool_calls[pos] = tc;
+                            } else {
+                                msg.tool_calls.push(tc);
+                            }
+                        }
+                        "session_info_update" => {
+                            if let Some(t) = so(u, "title").filter(|s| !s.trim().is_empty()) {
+                                cap.title = Some(t);
+                            }
+                        }
+                        "config_option_update" => {
+                            for o in arr(u, "configOptions") {
+                                let key = {
+                                    let cat = s(o, "category");
+                                    if cat.is_empty() { s(o, "id") } else { cat }
+                                };
+                                match key {
+                                    "model" => {
+                                        let v = s(o, "currentValue");
+                                        if !v.is_empty() {
+                                            cap.model_id = Some(v.into());
+                                        }
+                                    }
+                                    "thought_level" | "effort" => {
+                                        if let Some(eff) = parse_effort(s(o, "currentValue")) {
+                                            cap.effort = Some(eff);
+                                        }
+                                    }
+                                    "mode" => {
+                                        if let Some(m) = parse_mode(s(o, "currentValue")) {
+                                            cap.mode = Some(m);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if cap
+                                .model_id
+                                .as_deref()
+                                .is_some_and(is_non_reasoning_orchestrator_id)
+                            {
+                                cap.effort = None;
+                            }
+                        }
+                        "current_mode_update" => {
+                            if let Some(m) = parse_mode(s(u, "currentModeId")) {
+                                cap.mode = Some(m);
+                            }
+                        }
+                        "usage_update" => {
+                            if let Some(used) = u
+                                .get("used")
+                                .or_else(|| u.get("contextTokens"))
+                                .and_then(Value::as_u64)
+                            {
+                                cap.context_tokens = Some(used);
+                            }
+                            if let Some(size) = u
+                                .get("size")
+                                .or_else(|| u.get("maxContextTokens"))
+                                .and_then(Value::as_u64)
+                            {
+                                cap.max_context_tokens = Some(size);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         return;
@@ -2361,6 +2801,7 @@ for raw in sys.stdin:
                         text: "hi".into(),
                         attachments: vec![],
                         is_compact: false,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -2396,6 +2837,7 @@ for raw in sys.stdin:
                 text: "turn2".into(),
                 attachments: vec![],
                 is_compact: false,
+                ..Default::default()
             },
         )
         .await
@@ -2420,6 +2862,7 @@ for raw in sys.stdin:
             text: "ship it".into(),
             attachments: vec![],
             is_compact: false,
+            ..Default::default()
         };
         let (first, intercepted) = gate.intercept_prompt(
             user_job,
@@ -2495,6 +2938,7 @@ for raw in sys.stdin:
                     text: "boom".into(),
                     attachments: vec![],
                     is_compact: false,
+                    ..Default::default()
                 },
             )
             .await;
@@ -2590,6 +3034,8 @@ for raw in sys.stdin:
             replaying: AtomicBool::new(true),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
+            replay_capture: Mutex::new(None),
+            accepts_embedded_context: AtomicBool::new(false),
             acp_session_id: Mutex::new(None),
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
@@ -2627,6 +3073,8 @@ for raw in sys.stdin:
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
+            replay_capture: Mutex::new(None),
+            accepts_embedded_context: AtomicBool::new(false),
             acp_session_id: Mutex::new(None),
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
@@ -2792,6 +3240,8 @@ for raw in sys.stdin:
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
+            replay_capture: Mutex::new(None),
+            accepts_embedded_context: AtomicBool::new(false),
             acp_session_id: Mutex::new(None),
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
@@ -2979,6 +3429,7 @@ for raw in sys.stdin:
                         text: "turn1".into(),
                         attachments: vec![],
                         is_compact: false,
+                        ..Default::default()
                     },
                     move || active_1.lock().unwrap().as_str() == "m1",
                 )
@@ -3004,6 +3455,7 @@ for raw in sys.stdin:
                 text: "turn2".into(),
                 attachments: vec![],
                 is_compact: false,
+                ..Default::default()
             },
             move || active_2.lock().unwrap().as_str() == "m2",
         )

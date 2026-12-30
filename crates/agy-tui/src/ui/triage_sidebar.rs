@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use agy_protocol::session::{SessionId, SessionSummaryLite};
+use agy_protocol::session::{SessionId, SessionPhase, SessionSummaryLite};
 use agy_protocol::triage::{TriageAlert, TriageBucket};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -14,37 +14,12 @@ use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, FocusPane, UiHitMap};
 use crate::theme::{ThemeStyles, to_ratatui_color};
-use crate::queries::sessions::{shortcuts_visible, sidebar_sessions};
+use crate::queries::sessions::{resolve_sidebar_folders, shortcuts_visible, sidebar_sessions};
 use crate::ui::{
     card_tint_for_bucket, inner_h_margin, line_plain_text, phase_badge, render_horizontal_rule,
-    trunc_to_width, wrap_display_width,
+    trunc_to_width, truncate_chars, wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
-
-fn bucket_section_header(bucket: Option<TriageBucket>, th: &ThemeStyles) -> (&'static str, Style) {
-    let p = &th.palette;
-    match bucket {
-        Some(TriageBucket::NeedsDecision) => (
-            "▾ NEEDS DECISION",
-            Style::default()
-                .fg(to_ratatui_color(p.alert_amber))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(TriageBucket::Running) => (
-            "▾ RUNNING",
-            Style::default()
-                .fg(to_ratatui_color(p.accent_primary))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(TriageBucket::Parked) => (
-            "▾ PARKED",
-            Style::default()
-                .fg(to_ratatui_color(p.accent_tertiary))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Some(TriageBucket::Idle) | None => ("▾ IDLE", th.repo_header_style()),
-    }
-}
 
 fn bucket_short_label(bucket: TriageBucket) -> &'static str {
     match bucket {
@@ -126,19 +101,20 @@ fn margin_preview_lines(
         (format!("{glyph} {clean}"), col)
     });
 
-    let goal_clean = mp
+    let goal_from_margin = mp
         .goal
         .as_deref()
         .map(str::trim)
         .filter(|g| !g.is_empty())
-        .map(strip_ansi_and_controls)
-        .or_else(|| {
-            s.busy_step
-                .as_deref()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-                .map(strip_ansi_and_controls)
-        });
+        .map(strip_ansi_and_controls);
+    let busy_step_clean = s
+        .busy_step
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(strip_ansi_and_controls);
+    let used_busy_as_goal = goal_from_margin.is_none() && busy_step_clean.is_some();
+    let goal_clean = goal_from_margin.or_else(|| busy_step_clean.clone());
 
     if goal_clean.is_some() || stance_tag.is_some() {
         let mut spans = vec![bar.clone(), Span::raw(" ")];
@@ -185,6 +161,11 @@ fn margin_preview_lines(
             th.muted_style()
         };
         parts.push((strip_ansi_and_controls(outcome.trim()), st));
+    } else if matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+        && !used_busy_as_goal
+        && let Some(ref step) = busy_step_clean
+    {
+        parts.push((step.clone(), th.muted_style()));
     }
     if !mp.diag_ok || mp.diag_errors > 0 {
         let label = if mp.diag_errors > 0 {
@@ -251,8 +232,14 @@ pub fn render_triage_sidebar(
         ])
         .split(area);
 
+    let visible = sidebar_sessions(replica, view, now_ms);
+    let visible_count = visible
+        .iter()
+        .filter(|s| !view.frozen_slots.is_tombstoned(&s.id) && !s.lifecycle.is_archived())
+        .count();
+
     let hdr_inner = inner_h_margin(chunks[0]);
-    let mut hdr_spans = vec![Span::styled("Triage", th.heading_style())];
+    let mut hdr_spans = vec![Span::styled("Sessions", th.heading_style())];
     if let Some(bucket) = view.triage_bucket_filter {
         hdr_spans.push(Span::styled(
             format!(" [{}]", bucket_short_label(bucket)),
@@ -274,6 +261,16 @@ pub fn render_triage_sidebar(
     if show_keys {
         hdr_spans.push(Span::styled(" · Alt+S", th.muted_style()));
     }
+    if visible_count > 0 {
+        let count_str = visible_count.to_string();
+        let left_w: usize = hdr_spans.iter().map(|sp| sp.content.width()).sum();
+        let right_w = count_str.width();
+        let hdr_w = hdr_inner.width as usize;
+        if left_w + 1 + right_w <= hdr_w {
+            hdr_spans.push(Span::raw(" ".repeat(hdr_w - left_w - right_w)));
+            hdr_spans.push(Span::styled(count_str, th.muted_style()));
+        }
+    }
     frame.render_widget(
         Paragraph::new(Line::from(hdr_spans)).style(th.canvas_style()),
         hdr_inner,
@@ -285,7 +282,7 @@ pub fn render_triage_sidebar(
         return (0, 0);
     }
 
-    let visible = sidebar_sessions(replica, view, now_ms);
+    let folder_map = resolve_sidebar_folders(&visible, view);
     let clamped_cursor = if visible.is_empty() {
         0
     } else {
@@ -297,7 +294,9 @@ pub fn render_triage_sidebar(
     let spacer = visible.len() * 4 < body_inner.height as usize;
 
     let mut rows: Vec<(Line<'static>, Option<(SessionId, bool)>)> = Vec::new();
-    let mut last_bucket: Option<Option<TriageBucket>> = None;
+    let mut last_folder_key: Option<&str> = None;
+    let mut header_row_idx = 0usize;
+    let mut cursor_min_top = 0usize;
     let mut cursor_row_start = 0usize;
     let mut cursor_row_end = 0usize;
 
@@ -309,14 +308,38 @@ pub fn render_triage_sidebar(
         let tombstoned = view.frozen_slots.is_tombstoned(&s.id) || s.lifecycle.is_archived();
         let clickable = !tombstoned;
 
-        if last_bucket != Some(eff_bucket) {
-            last_bucket = Some(eff_bucket);
-            let (hdr_lbl, hdr_st) = bucket_section_header(eff_bucket, th);
-            rows.push((Line::from(Span::styled(hdr_lbl, hdr_st)), None));
-        }
+        let folder = folder_map.get(&s.id);
+        let folder_key = folder.map(|f| f.key.as_str()).unwrap_or("");
+        let folder_label = folder
+            .map(|f| f.label.as_str())
+            .unwrap_or("(unknown folder)");
+        let folder_wt = folder.and_then(|f| f.worktree.as_deref());
+
+        let first_in_folder = if last_folder_key != Some(folder_key) {
+            if last_folder_key.is_some()
+                && rows.last().is_some_and(|(line, _)| !line.spans.is_empty())
+            {
+                rows.push((Line::from(""), None));
+            }
+            header_row_idx = rows.len();
+            let hdr_txt = truncate_chars(&strip_ansi_and_controls(folder_label), inner_w);
+            rows.push((
+                Line::from(Span::styled(hdr_txt, th.repo_header_style())),
+                None,
+            ));
+            last_folder_key = Some(folder_key);
+            true
+        } else {
+            false
+        };
 
         let row_start = rows.len();
-        let is_active = !tombstoned && view.viewed_session_id.as_ref() == Some(&s.id);
+        let card_min_top = if first_in_folder {
+            header_row_idx
+        } else {
+            row_start
+        };
+        let is_active = !tombstoned && view.viewed_session_id() == Some(&s.id);
         let is_cursor = !tombstoned && left_focused && idx == clamped_cursor;
         let is_vis = !tombstoned && vis_sel.contains(&idx);
         let bar = if is_active || is_cursor {
@@ -389,18 +412,53 @@ pub fn render_triage_sidebar(
             ));
         }
 
-        // Status + waiting_on dependency count
+        // Status + waiting_on dependency count + optional worktree slug
         let mut meta_spans = vec![bar.clone(), Span::raw(" ")];
         if tombstoned {
             meta_spans.push(Span::styled("· archived", th.muted_style()));
         } else {
-            meta_spans.push(phase_badge(
-                th,
-                eff_phase,
-                s.unread_done,
-                s.started_work_at_ms,
-                now_ms,
-            ));
+            if eff_bucket == Some(TriageBucket::Parked)
+                && eff_phase == SessionPhase::Idle
+                && !s.unread_done
+            {
+                meta_spans.push(Span::styled(
+                    "⏸ parked",
+                    Style::default().fg(to_ratatui_color(p.accent_tertiary)),
+                ));
+            } else if eff_bucket == Some(TriageBucket::NeedsDecision)
+                && eff_phase == SessionPhase::Idle
+                && !s.unread_done
+            {
+                if s.has_pending_prompt {
+                    meta_spans.push(Span::styled(
+                        "◆ input",
+                        Style::default()
+                            .fg(to_ratatui_color(p.accent_secondary))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    meta_spans.push(Span::styled(
+                        "◆ needs",
+                        Style::default()
+                            .fg(to_ratatui_color(p.alert_amber))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+            } else {
+                meta_spans.push(phase_badge(
+                    th,
+                    eff_phase,
+                    s.unread_done,
+                    s.started_work_at_ms,
+                    now_ms,
+                ));
+                if eff_bucket == Some(TriageBucket::Parked) {
+                    meta_spans.push(Span::styled(
+                        " · parked",
+                        Style::default().fg(to_ratatui_color(p.accent_tertiary)),
+                    ));
+                }
+            }
             let running_bg = s.bg_tasks.iter().filter(|t| t.running).count();
             if running_bg > 0 {
                 meta_spans.push(Span::styled(
@@ -413,6 +471,20 @@ pub fn render_triage_sidebar(
                     format!(" · wait:{}", s.triage.waiting_on.len()),
                     Style::default().fg(to_ratatui_color(p.alert_amber)),
                 ));
+            }
+            if let Some(wt) = folder_wt {
+                let wt_clean = strip_ansi_and_controls(wt);
+                if !wt_clean.is_empty() {
+                    let used_w: usize = meta_spans.iter().map(|sp| sp.content.width()).sum();
+                    let rem = inner_w.saturating_sub(used_w);
+                    if rem > 5 {
+                        let wt_disp = format!(
+                            " · ⎇ {}",
+                            truncate_chars(&wt_clean, rem.saturating_sub(5))
+                        );
+                        meta_spans.push(Span::styled(wt_disp, th.muted_style()));
+                    }
+                }
             }
         }
         rows.push((
@@ -447,17 +519,23 @@ pub fn render_triage_sidebar(
         }
 
         if idx == clamped_cursor {
+            cursor_min_top = card_min_top;
             cursor_row_start = row_start;
             cursor_row_end = rows.len();
         }
-        if spacer {
+        if spacer && idx + 1 < visible.len() {
             rows.push((Line::from(""), None));
         }
     }
 
     if rows.is_empty() {
+        let empty_msg = if view.triage_bucket_filter.is_some() || view.cluster_filter.is_some() {
+            "No matching sessions"
+        } else {
+            "No active sessions"
+        };
         rows.push((
-            Line::from(Span::styled("No active sessions", th.muted_style())),
+            Line::from(Span::styled(empty_msg, th.muted_style())),
             None,
         ));
     }
@@ -465,10 +543,17 @@ pub fn render_triage_sidebar(
     let view_h = body_inner.height as usize;
     let max_scroll = rows.len().saturating_sub(view_h);
     let mut scroll = view.left_scroll.min(max_scroll);
-    if cursor_row_start < scroll {
-        scroll = cursor_row_start;
-    } else if cursor_row_end > scroll + view_h {
-        scroll = cursor_row_end.saturating_sub(view_h);
+    if !visible.is_empty() {
+        let want_top = if cursor_row_end.saturating_sub(cursor_min_top) <= view_h {
+            cursor_min_top
+        } else {
+            cursor_row_start
+        };
+        if want_top < scroll {
+            scroll = want_top;
+        } else if cursor_row_end > scroll + view_h {
+            scroll = cursor_row_end.saturating_sub(view_h);
+        }
     }
     let end = (scroll + view_h).min(rows.len());
 
@@ -517,7 +602,7 @@ mod tests {
 
     use crate::state::modal::AppModal;
     use crate::state::replica::ReplicaStore;
-    use crate::state::view::ClientViewState;
+    use crate::state::view::{ClientViewState, FocusPane};
     use crate::theme::ThemeStyles;
     use crate::ui::render;
     use crate::widgets::dms_theme::default_ghostty_fallback_palette;
@@ -569,6 +654,7 @@ mod tests {
             TriageBucket::NeedsDecision,
             SessionPhase::WaitingInput,
         );
+        s1.cwd = "/tmp/alpha".to_string();
         s1.triage = TriageMeta {
             rev: 2,
             cluster: Some("auth".into()),
@@ -593,18 +679,21 @@ mod tests {
         };
 
         let mut s2 = make_session("s2", 2, "Tests", TriageBucket::Running, SessionPhase::Working);
+        s2.cwd = "/tmp/alpha".to_string();
         s2.triage.alert = Some(TriageAlert::BlockerFailed {
             session_id: SessionId::from("s3"),
         });
-        let s3 = make_session("s3", 3, "Docs", TriageBucket::Parked, SessionPhase::Idle);
-        let s4 = make_session("s4", 4, "Scratch", TriageBucket::Idle, SessionPhase::Idle);
+        let mut s3 = make_session("s3", 3, "Docs", TriageBucket::Parked, SessionPhase::Idle);
+        s3.cwd = "/tmp/beta".to_string();
+        let mut s4 = make_session("s4", 4, "Scratch", TriageBucket::Idle, SessionPhase::Idle);
+        s4.cwd = "/tmp/beta".to_string();
 
         for s in [&s1, &s2, &s3, &s4] {
             replica.sessions.insert(s.id.clone(), s.clone());
         }
 
-        let mut view = ClientViewState::new("/tmp/repo".into(), None);
-        view.viewed_session_id = Some(s1.id.clone());
+        let mut view = ClientViewState::new("/tmp/alpha".into(), None);
+        view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
         view.frozen_slots.sync_from_sessions(
             &replica.sessions,
             vec![s1.id.clone(), s2.id.clone(), s3.id.clone(), s4.id.clone()],
@@ -620,10 +709,12 @@ mod tests {
         .unwrap();
 
         let txt = screen_text(&term);
-        assert!(txt.contains("NEEDS DECISION"));
-        assert!(txt.contains("RUNNING"));
-        assert!(txt.contains("PARKED"));
-        assert!(txt.contains("IDLE"));
+        assert!(txt.contains("Sessions"));
+        assert!(txt.contains("alpha"));
+        assert!(txt.contains("beta"));
+        assert!(txt.contains("◆ input"));
+        assert!(txt.contains("⏸ parked"));
+        assert!(txt.contains("· idle"));
         assert!(txt.contains("[1] Auth Fix"));
         assert!(txt.contains("[auth]"));
         assert!(txt.contains("wait:1"));
@@ -634,8 +725,192 @@ mod tests {
         assert!(txt.contains("! blocker failed"));
 
         let out = frame_out.unwrap();
+        let buf = term.backend().buffer();
+        let find_header_y = |needle: &str| {
+            (0..buf.area.height)
+                .find(|&y| {
+                    let row: String = (0..34).map(|x| buf[(x, y)].symbol()).collect();
+                    row.contains(needle) && !row.contains("[1]") && !row.contains("[3]")
+                })
+                .expect("folder header row present")
+        };
+        let alpha_y = find_header_y("alpha");
+        let beta_y = find_header_y("beta");
+        assert!(
+            !out.hit_map
+                .left_card_hitboxes
+                .iter()
+                .any(|(r, _)| r.y == alpha_y || r.y == beta_y),
+            "folder header rows must not be clickable card hitboxes"
+        );
         assert!(out.hit_map.left_card_hitboxes.iter().any(|(_, id)| id == &s1.id));
         assert!(out.hit_map.left_card_hitboxes.iter().any(|(_, id)| id == &s2.id));
+    }
+
+    #[test]
+    fn groups_sessions_by_folder_in_stable_slot_order_with_blank_separators() {
+        let mut replica = ReplicaStore::new();
+        let mut s1 = make_session("s1", 1, "Alpha Idle", TriageBucket::Idle, SessionPhase::Idle);
+        s1.cwd = "/tmp/alpha".to_string();
+        let mut s2 = make_session("s2", 2, "Beta Run", TriageBucket::Running, SessionPhase::Working);
+        s2.cwd = "/tmp/beta".to_string();
+        let mut s3 = make_session("s3", 3, "Alpha Run", TriageBucket::Running, SessionPhase::Working);
+        s3.cwd = "/tmp/alpha".to_string();
+        let mut s4 = make_session("s4", 4, "Beta Idle", TriageBucket::Idle, SessionPhase::Idle);
+        s4.cwd = "/tmp/beta".to_string();
+
+        for s in [&s1, &s2, &s3, &s4] {
+            replica.sessions.insert(s.id.clone(), s.clone());
+        }
+
+        let view = ClientViewState::new("/tmp/alpha".into(), None);
+        let ordered = crate::queries::sessions::triage_ordered_active_ids(&replica, &view);
+        assert_eq!(ordered, vec![s1.id.clone(), s3.id.clone(), s2.id.clone(), s4.id.clone()]);
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        // Height 18 -> body height 16 == visible.len() * 4, so `spacer` is false.
+        let mut term = Terminal::new(TestBackend::new(140, 18)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let sidebar_lines: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..32).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let alpha_hdr = sidebar_lines.iter().position(|l| l.trim() == "alpha").unwrap();
+        let s3_line = sidebar_lines.iter().position(|l| l.contains("[3] Alpha Run")).unwrap();
+        let beta_hdr = sidebar_lines.iter().position(|l| l.trim() == "beta").unwrap();
+        let s4_line = sidebar_lines.iter().position(|l| l.contains("[4] Beta Idle")).unwrap();
+        assert!(alpha_hdr < s3_line && s3_line < beta_hdr && beta_hdr < s4_line);
+        assert!(
+            sidebar_lines[beta_hdr - 1].trim().is_empty(),
+            "distinct folder groups must keep a blank separator line even when spacer is false"
+        );
+    }
+
+    #[test]
+    fn disambiguates_duplicate_folder_basenames_and_merges_dot_worktrees() {
+        let mut view = ClientViewState::new(
+            "/home/u/Projects/repo".into(),
+            Some(std::path::PathBuf::from("/home/u")),
+        );
+        view.is_remote = true;
+
+        let mut app1 = make_session("a1", 1, "App1", TriageBucket::Idle, SessionPhase::Idle);
+        app1.cwd = "/home/u/Projects/app".to_string();
+        let mut app2 = make_session("a2", 2, "App2", TriageBucket::Idle, SessionPhase::Idle);
+        app2.cwd = "/home/u/Work/app".to_string();
+        let mut dup1 = make_session("d1", 3, "Dup1", TriageBucket::Idle, SessionPhase::Idle);
+        dup1.cwd = "/home/u/a/x/dup".to_string();
+        let mut dup2 = make_session("d2", 4, "Dup2", TriageBucket::Idle, SessionPhase::Idle);
+        dup2.cwd = "/home/u/b/x/dup".to_string();
+        let mut home = make_session("h1", 5, "Home", TriageBucket::Idle, SessionPhase::Idle);
+        home.cwd = "/home/u".to_string();
+        let mut repo_main = make_session("r1", 6, "Main", TriageBucket::Idle, SessionPhase::Idle);
+        repo_main.cwd = "/home/u/Projects/repo".to_string();
+        let mut repo_wt = make_session("r2", 7, "WT", TriageBucket::Idle, SessionPhase::Idle);
+        repo_wt.cwd = "/home/u/Projects/repo/.worktrees/feat-a".to_string();
+        let mut empty_with_repo =
+            make_session("e1", 8, "EmptyRepo", TriageBucket::Idle, SessionPhase::Idle);
+        empty_with_repo.cwd = String::new();
+        empty_with_repo.repo_group = "fallback-grp".to_string();
+        let mut empty_unknown =
+            make_session("e2", 9, "EmptyUnk", TriageBucket::Idle, SessionPhase::Idle);
+        empty_unknown.cwd = String::new();
+        empty_unknown.repo_group = String::new();
+
+        let all = [
+            &app1,
+            &app2,
+            &dup1,
+            &dup2,
+            &home,
+            &repo_main,
+            &repo_wt,
+            &empty_with_repo,
+            &empty_unknown,
+        ];
+        let map = crate::queries::sessions::resolve_sidebar_folders(&all, &view);
+        assert_eq!(map[&app1.id].label, "Projects/app");
+        assert_eq!(map[&app2.id].label, "Work/app");
+        assert_eq!(map[&dup1.id].label, "~/a/x/dup");
+        assert_eq!(map[&dup2.id].label, "~/b/x/dup");
+        assert_eq!(map[&home.id].label, "~");
+        assert_eq!(map[&repo_main.id].label, "repo");
+        assert_eq!(map[&repo_wt.id].label, "repo");
+        assert_eq!(map[&repo_main.id].key, map[&repo_wt.id].key);
+        assert_eq!(map[&repo_main.id].worktree, None);
+        assert_eq!(map[&repo_wt.id].worktree.as_deref(), Some("feat-a"));
+        assert_eq!(map[&empty_with_repo.id].label, "fallback-grp");
+        assert_eq!(map[&empty_unknown.id].label, "(unknown folder)");
+
+        let mut replica = ReplicaStore::new();
+        replica.sessions.insert(repo_main.id.clone(), repo_main.clone());
+        replica.sessions.insert(repo_wt.id.clone(), repo_wt.clone());
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+        })
+        .unwrap();
+        let txt = screen_text(&term);
+        assert!(txt.contains("repo"));
+        assert!(!txt.contains("Projects/repo"));
+        assert!(txt.contains("⎇ feat-a"));
+    }
+
+    #[test]
+    fn scrolling_up_to_first_card_in_folder_keeps_folder_header_visible() {
+        let mut replica = ReplicaStore::new();
+        let mut s1 = make_session("s1", 1, "Alpha 1", TriageBucket::Idle, SessionPhase::Idle);
+        s1.cwd = "/tmp/alpha".to_string();
+        let mut s2 = make_session("s2", 2, "Alpha 2", TriageBucket::Idle, SessionPhase::Idle);
+        s2.cwd = "/tmp/alpha".to_string();
+        let mut s3 = make_session("s3", 3, "Beta 1", TriageBucket::Idle, SessionPhase::Idle);
+        s3.cwd = "/tmp/beta".to_string();
+        let mut s4 = make_session("s4", 4, "Beta 2", TriageBucket::Idle, SessionPhase::Idle);
+        s4.cwd = "/tmp/beta".to_string();
+        for s in [&s1, &s2, &s3, &s4] {
+            replica.sessions.insert(s.id.clone(), s.clone());
+        }
+
+        let mut view = ClientViewState::new("/tmp/alpha".into(), None);
+        view.focus = FocusPane::LeftSessions;
+        view.left_cursor_idx = 2; // first card in beta
+        view.left_scroll = 99;
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut term = Terminal::new(TestBackend::new(140, 9)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, &replica, &view, &AppModal::None, &theme, 1_000);
+        })
+        .unwrap();
+        let txt = screen_text(&term);
+        assert!(txt.contains("beta"), "beta folder header must stay visible above its first card");
+        assert!(txt.contains("[3] Beta 1"));
+    }
+
+    #[test]
+    fn remote_mode_groups_folders_lexically_without_local_fs() {
+        let mut view = ClientViewState::new("/remote/work/proj".into(), None);
+        view.is_remote = true;
+
+        let mut s1 = make_session("s1", 1, "Root", TriageBucket::Idle, SessionPhase::Idle);
+        s1.cwd = "/remote/work/proj".to_string();
+        let mut s2 = make_session("s2", 2, "WT", TriageBucket::Idle, SessionPhase::Idle);
+        s2.cwd = "/remote/work/proj/.worktrees/wt1".to_string();
+        let mut s3 = make_session("s3", 3, "DotDot", TriageBucket::Idle, SessionPhase::Idle);
+        s3.cwd = "/remote/work/proj/../proj".to_string();
+
+        let map = crate::queries::sessions::resolve_sidebar_folders(&[&s1, &s2, &s3], &view);
+        assert_eq!(map[&s1.id].key, "/remote/work/proj");
+        assert_eq!(map[&s2.id].key, "/remote/work/proj");
+        assert_eq!(map[&s3.id].key, "/remote/work/proj");
+        assert_eq!(map[&s1.id].label, "proj");
+        assert_eq!(map[&s2.id].worktree.as_deref(), Some("wt1"));
+        assert_eq!(map[&s3.id].worktree, None);
     }
 
     #[test]

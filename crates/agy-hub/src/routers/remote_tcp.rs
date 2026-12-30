@@ -11,7 +11,7 @@ use crate::routers::{
     get_folders, get_session, get_session_margin, health, mark_session_read, patch_model,
     patch_triage_remote, pin_model, rename_session, reply_dialog, reply_elicitation,
     resolve_launch_cwd_handler, send_prompt, toast_action, unarchive_session, unpin_model,
-    update_config_remote, workspaces,
+    update_config_remote, workspaces, revert_turn, redo_turn,
 };
 
 pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
@@ -20,7 +20,10 @@ pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/bootstrap", get(bootstrap_remote))
         .route("/v1/events", get(events_sse_remote))
-        .route("/v1/sessions", post(create_session_remote))
+        .route(
+            "/v1/sessions",
+            post(create_session_remote).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT_BYTES)),
+        )
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/margin", get(get_session_margin))
         .route("/v1/sessions/{id}/read", post(mark_session_read))
@@ -32,6 +35,8 @@ pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
             post(send_prompt).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT_BYTES)),
         )
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
+        .route("/v1/sessions/{id}/revert", post(revert_turn))
+        .route("/v1/sessions/{id}/redo", post(redo_turn))
         .route("/v1/sessions/{id}/model", patch(patch_model))
         .route(
             "/v1/sessions/{id}/btw",

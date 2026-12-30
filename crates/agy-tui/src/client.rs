@@ -15,7 +15,8 @@ use agy_protocol::wire::{
     BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest,
     FolderCandidateDto, HubEnvelope, LaunchCwdAction, MarkReadRequest, OpenWebChatRequest,
     PatchSessionModelRequest, PatchTriageRequest, RenameSessionRequest, ResolveLaunchCwdRequest,
-    SendPromptRequest, SetCapabilitiesRequest, WorkspaceActionRequest, WorkspaceActionResponse,
+    SendPromptRequest, SetCapabilitiesRequest, TurnRevertResponse, WorkspaceActionRequest,
+    WorkspaceActionResponse,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -1228,6 +1229,29 @@ impl HubClient {
         &self,
         req: &CreateSessionRequest,
     ) -> Result<SessionSummaryLite, String> {
+        let has_attachments = req
+            .initial_prompt
+            .as_ref()
+            .is_some_and(|p| !p.attachments.is_empty());
+        if has_attachments {
+            let (status, body, pool) = self
+                .send_raw_with_timeout(
+                    Method::POST,
+                    "/v1/sessions",
+                    Self::encode_body(req)?,
+                    UPLOAD_REQUEST_TIMEOUT,
+                )
+                .await?;
+            let collected =
+                Self::collect_body_with_timeout(body, BODY_TIMEOUT, "create_session body", pool)
+                    .await?;
+            if !status.is_success() {
+                let txt = String::from_utf8_lossy(&collected);
+                return Err(format_http_status_error(status, "/v1/sessions", &txt));
+            }
+            return serde_json::from_slice::<SessionSummaryLite>(&collected)
+                .map_err(|e| format!("decode json /v1/sessions: {e}"));
+        }
         self.request_json(Method::POST, "/v1/sessions", Some(Self::encode_body(req)?))
             .await
     }
@@ -1337,6 +1361,26 @@ impl HubClient {
         self.request_json(
             Method::POST,
             &format!("/v1/sessions/{encoded}/cancel"),
+            Some(Bytes::from_static(b"{}")),
+        )
+        .await
+    }
+
+    pub async fn revert_turn(&self, session_id: &str) -> Result<TurnRevertResponse, String> {
+        let encoded = percent_encode_component(session_id);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{encoded}/revert"),
+            Some(Bytes::from_static(b"{}")),
+        )
+        .await
+    }
+
+    pub async fn redo_turn(&self, session_id: &str) -> Result<TurnRevertResponse, String> {
+        let encoded = percent_encode_component(session_id);
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{encoded}/redo"),
             Some(Bytes::from_static(b"{}")),
         )
         .await

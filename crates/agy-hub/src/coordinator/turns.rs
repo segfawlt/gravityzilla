@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6,6 +6,7 @@ use agy_core::model_catalog::{
     SwitchDecision, evaluate_model_switch, is_non_reasoning_orchestrator_id,
 };
 use agy_core::quota::primary_remaining_pct;
+use agy_core::server_config::AutoCompactConfig;
 use agy_protocol::session::{
     AttachmentPayload, BtwTab, ChatMessage, EffortLevel, LifecycleState, MessageRole, ModelEntry,
     PermissionMode, PromptDelivery, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
@@ -14,6 +15,7 @@ use agy_protocol::session::{
 use agy_protocol::triage::TriageMeta;
 use agy_protocol::wire::{
     BtwActionRequest, BtwActionResponse, HubPayload, PatchSessionModelRequest, SendPromptRequest,
+    TurnRevertResponse,
 };
 use http::StatusCode;
 
@@ -31,10 +33,62 @@ use crate::providers::btw_runner::{
     DEFAULT_BTW_TIMEOUT, MAX_BTW_OUTPUT_BYTES, build_main_context_snapshot,
     run_btw_turn_with_fallback, spawn_clean_btw_conversation,
 };
-use crate::providers::gemini_web::GwChatBinding;
+use crate::providers::gemini_web::{GwChatBinding, save_chat_bindings_0600};
 use crate::store::meta_store::{PersistedMetaFile, SessionMetaEntry};
-use crate::store::transcript_store::is_valid_session_filename;
+use crate::store::transcript_store::{
+    RevertedTurnEntry, TurnCheckpoint, is_valid_session_filename,
+};
 use crate::{AppContext, format_prompt_display_text, now_ms};
+
+const REWOUND_HISTORY_LIMIT_CHARS: usize = 24_000;
+
+fn format_rewound_history_context(messages: &[ChatMessage]) -> Option<String> {
+    let mut blocks = Vec::new();
+    for m in messages {
+        match m.role {
+            MessageRole::User => {
+                if !m.text.trim().is_empty() {
+                    blocks.push(format!("User: {}", m.text.trim()));
+                }
+            }
+            MessageRole::Assistant => {
+                let mut parts = Vec::new();
+                if !m.text.trim().is_empty() {
+                    parts.push(m.text.trim().to_string());
+                }
+                for tc in &m.tool_calls {
+                    let verb = if tc.verb_done.is_empty() {
+                        &tc.kind
+                    } else {
+                        &tc.verb_done
+                    };
+                    if !tc.target.is_empty() {
+                        parts.push(format!("[tool {verb}: {}]", tc.target));
+                    }
+                }
+                if !parts.is_empty() {
+                    blocks.push(format!("Assistant: {}", parts.join("\n")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let joined = blocks.join("\n\n");
+    let char_count = joined.chars().count();
+    let kept = if char_count > REWOUND_HISTORY_LIMIT_CHARS {
+        let skip = char_count - REWOUND_HISTORY_LIMIT_CHARS;
+        let tail: String = joined.chars().skip(skip).collect();
+        format!("[earlier conversation omitted]\n{tail}")
+    } else {
+        joined
+    };
+    Some(format!(
+        "Conversation so far, supplied by the client as context:\n\n{kept}"
+    ))
+}
 
 #[derive(Clone)]
 struct LiveBtwLaunch {
@@ -52,20 +106,48 @@ struct LiveBtwLaunch {
 impl AppContext {
     pub async fn dispatch_next_queued(&self, sid: String) {
         let session_id = SessionId::from(sid.as_str());
-        if !self.meta_store.read().sessions.contains_key(&session_id) {
+        let pre_cwd = {
+            let meta = self.meta_store.read();
+            let Some(entry) = meta.sessions.get(&session_id) else {
+                return;
+            };
+            if entry.phase != SessionPhase::Idle || entry.lifecycle.is_archived() {
+                return;
+            }
+            entry.cwd.clone()
+        };
+        let has_queued = self.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(&session_id)
+                .is_some_and(|rt| !rt.queued_prompts.is_empty())
+        });
+        if !has_queued {
             return;
         }
+        let pre_tree = self.snapshot_store.capture_tree(Path::new(&pre_cwd)).await;
         let t_arc = match self.transcript_store.get_or_load(&session_id).await {
             Ok(a) => a,
             Err(_) => return,
         };
         let mut t_guard = t_arc.lock().await;
         let current_len = t_guard.messages.len();
-        let expected_turns = t_guard
-            .messages
-            .iter()
-            .filter(|m| m.role == MessageRole::User)
-            .count();
+        let next_is_compact = self.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(&session_id)
+                .and_then(|rt| rt.queued_prompts.front())
+                .is_some_and(|j| j.is_compact)
+        });
+        let branching = !t_guard.reverted_turns.is_empty() || t_guard.needs_backend_branch;
+        let rewound_context = if branching && !next_is_compact {
+            format_rewound_history_context(&t_guard.messages)
+        } else {
+            None
+        };
+        let expected_turns = if branching && !next_is_compact {
+            0
+        } else {
+            t_guard.expected_acp_user_turns()
+        };
 
         let dispatch = {
             let mut meta = self.meta_store.write();
@@ -76,7 +158,7 @@ impl AppContext {
                 return;
             }
             let now = now_ms();
-            let Some((job, queued_display, user_msg, asst_msg)) =
+            let Some((mut job, queued_display, user_msg, asst_msg)) =
                 self.coordinator.with_runtime_mut(|rt_map| {
                     let rt = rt_map.get_mut(&session_id)?;
                     let job = rt.queued_prompts.pop_front()?;
@@ -113,13 +195,26 @@ impl AppContext {
             else {
                 return;
             };
+            if branching && !job.is_compact {
+                job.context_prefix = rewound_context;
+                meta.bind_acp_session_id(&session_id, None);
+            }
+            let entry = meta.sessions.get_mut(&session_id).unwrap();
             entry.queued_prompts = queued_display;
+            if branching && !job.is_compact {
+                entry.reverted_turn_count = 0;
+            }
 
             let (is_gw, cwd, acp_sid, model_id, effort, mode, organizer_triage) = {
                 let entry = meta.sessions.get_mut(&session_id).unwrap();
                 entry.message_count = current_len + 2;
                 entry.phase = SessionPhase::Working;
                 entry.started_work_at_ms = Some(now);
+                entry.busy_step = None;
+                entry.margin_preview.outcome_label = None;
+                entry.margin_preview.outcome_kind = None;
+                entry.margin_preview.steps_done = 0;
+                entry.margin_preview.steps_total = 0;
                 entry.updated_at_ms = now;
                 entry.last_message_preview = Some(user_msg.text.clone());
                 entry.rev = entry.rev.saturating_add(1);
@@ -177,29 +272,76 @@ impl AppContext {
             persisted,
         ) = dispatch;
 
-        let new_msgs = [user_msg, asst_msg];
-        for m in &new_msgs {
-            t_guard.fold_message(m.clone());
+        let new_msgs = [user_msg.clone(), asst_msg];
+        if !job.is_compact {
+            if branching {
+                t_guard.reverted_turns.clear();
+                if is_gw {
+                    t_guard.needs_backend_branch = false;
+                    t_guard.acp_expected_user_turns = None;
+                } else {
+                    t_guard.acp_expected_user_turns = Some(1);
+                }
+            } else if !is_gw
+                && let Some(n) = t_guard.acp_expected_user_turns.as_mut()
+            {
+                *n = n.saturating_add(1);
+            }
+            t_guard.push_checkpoint(TurnCheckpoint {
+                user_message_id: user_msg.id,
+                raw_text: job.text.clone(),
+                attachments: job.attachments.clone(),
+                pre_tree,
+            });
+        }
+        let turn_state = (!job.is_compact).then(|| t_guard.to_persisted_turn_state());
+        let _ = self
+            .transcript_store
+            .append_messages_locked(&session_id, &mut t_guard, &new_msgs);
+        if let Some(state) = turn_state {
+            let _ = self
+                .transcript_store
+                .save_turn_state_async(&session_id, state)
+                .await;
         }
         let hist = t_guard.snapshot_messages();
         drop(t_guard);
-
-        self.append_transcript_if_exists(&session_id, &new_msgs)
-            .await;
         self.persist_meta_snapshot(&persisted);
 
         if is_gw {
-            let binding = self
-                .coordinator
-                .with_chat_bindings(|bindings| bindings.get(&sid).cloned())
-                .unwrap_or_else(|| GwChatBinding {
-                    session_id: sid.clone(),
-                    gw_session_id: format!("gw-{sid}"),
-                    active_cid: None,
-                    last_request_id: None,
-                    synced_message_count: 0,
-                    account: None,
+            let (binding, bindings_to_save) = if branching && !job.is_compact {
+                let mut saved = None;
+                let b = self.coordinator.with_chat_bindings_mut(|bindings| {
+                    let b = GwChatBinding {
+                        session_id: sid.clone(),
+                        gw_session_id: format!("gw-{sid}"),
+                        active_cid: None,
+                        last_request_id: None,
+                        synced_message_count: 0,
+                        account: None,
+                    };
+                    bindings.insert(sid.clone(), b.clone());
+                    saved = Some(bindings.clone());
+                    b
                 });
+                (b, saved)
+            } else {
+                let b = self
+                    .coordinator
+                    .with_chat_bindings(|bindings| bindings.get(&sid).cloned())
+                    .unwrap_or_else(|| GwChatBinding {
+                        session_id: sid.clone(),
+                        gw_session_id: format!("gw-{sid}"),
+                        active_cid: None,
+                        last_request_id: None,
+                        synced_message_count: 0,
+                        account: None,
+                    });
+                (b, None)
+            };
+            if let Some(bindings) = bindings_to_save {
+                let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+            }
             self.spawn_gw_turn(
                 sid,
                 job.message_id,
@@ -216,6 +358,7 @@ impl AppContext {
                 cwd: PathBuf::from(&cwd),
                 existing_acp_session_id: acp_sid,
                 expected_user_turns: expected_turns,
+                force_fresh_session: branching && !job.is_compact,
                 model_id,
                 effort,
                 mode,
@@ -250,12 +393,23 @@ impl AppContext {
         }
 
         let sid = SessionId::from(id.as_str());
-        if !self.meta_store.read().sessions.contains_key(&sid) {
-            return Err(CoordinatorErr::not_found());
-        }
-        let has_acp = match &self.acp_bin_override {
-            Some(p) => !p.as_os_str().is_empty(),
-            None => resolve_agy_agent_command().is_some(),
+        let (pre_cwd, pre_busy) = {
+            let meta = self.meta_store.read();
+            let Some(entry) = meta.sessions.get(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            (
+                entry.cwd.clone(),
+                matches!(
+                    entry.phase,
+                    SessionPhase::Working | SessionPhase::WaitingInput
+                ),
+            )
+        };
+        let pre_tree = if !pre_busy || req.delivery == PromptDelivery::SteerInterrupt {
+            self.snapshot_store.capture_tree(Path::new(&pre_cwd)).await
+        } else {
+            None
         };
 
         // Strict SessionTranscript -> MetaStore lock order.
@@ -268,13 +422,40 @@ impl AppContext {
                 ));
             }
         };
-        let mut t_guard = t_arc.lock().await;
+        let t_guard = t_arc.lock_owned().await;
+        self.send_prompt_locked(id, req, pre_tree, t_guard, None)
+            .await
+            .map(|(_, payload)| payload)
+    }
+
+    pub(crate) async fn send_prompt_locked(
+        &self,
+        id: String,
+        req: SendPromptRequest,
+        pre_tree: Option<String>,
+        mut t_guard: tokio::sync::OwnedMutexGuard<crate::store::transcript_store::SessionTranscript>,
+        new_session_entry: Option<SessionMetaEntry>,
+    ) -> Result<(SessionSummaryLite, serde_json::Value), CoordinatorErr> {
+        let sid = SessionId::from(id.as_str());
+        let has_acp = match &self.acp_bin_override {
+            Some(p) => !p.as_os_str().is_empty(),
+            None => resolve_agy_agent_command().is_some(),
+        };
+        let is_new_session = new_session_entry.is_some();
         let current_msg_count = t_guard.messages.len();
-        let expected_turns = t_guard
-            .messages
-            .iter()
-            .filter(|m| m.role == MessageRole::User)
-            .count();
+        let branching = !t_guard.reverted_turns.is_empty() || t_guard.needs_backend_branch;
+        let rewound_context = if branching {
+            format_rewound_history_context(&t_guard.messages)
+        } else {
+            None
+        };
+        let expected_turns = if branching {
+            0
+        } else {
+            t_guard.expected_acp_user_turns()
+        };
+        let raw_prompt_text = req.text.clone();
+        let raw_prompt_attachments = req.attachments.clone();
 
         enum PromptAction {
             Gw {
@@ -283,9 +464,12 @@ impl AppContext {
                 asst_msg_id: String,
                 model_id: String,
                 binding: GwChatBinding,
+                bindings_to_save: Option<std::collections::BTreeMap<String, GwChatBinding>>,
                 hist: Vec<ChatMessage>,
                 attachments: Vec<AttachmentPayload>,
                 new_msgs: Vec<ChatMessage>,
+                checkpoint: Option<TurnCheckpoint>,
+                clear_branch: bool,
                 persisted: PersistedMetaFile,
             },
             Acp {
@@ -295,6 +479,8 @@ impl AppContext {
                 job: AcpPromptJob,
                 steer_cancel: bool,
                 new_msgs: Vec<ChatMessage>,
+                checkpoint: Option<TurnCheckpoint>,
+                clear_branch: bool,
                 persisted: PersistedMetaFile,
                 inbox: Option<Vec<ToastRecord>>,
             },
@@ -302,6 +488,8 @@ impl AppContext {
                 summary: SessionSummaryLite,
                 seq_now: u64,
                 new_msgs: Vec<ChatMessage>,
+                checkpoint: Option<TurnCheckpoint>,
+                clear_branch: bool,
                 persisted: PersistedMetaFile,
                 inbox: Option<Vec<ToastRecord>>,
             },
@@ -310,8 +498,13 @@ impl AppContext {
         let action = {
             let now = now_ms();
             let mut meta = self.meta_store.write();
-            let Some(cur_entry) = meta.sessions.get(&sid).cloned() else {
-                return Err(CoordinatorErr::not_found());
+            let cur_entry = if let Some(ref pending) = new_session_entry {
+                pending.clone()
+            } else {
+                let Some(existing) = meta.sessions.get(&sid).cloned() else {
+                    return Err(CoordinatorErr::not_found());
+                };
+                existing
             };
 
             if cur_entry.lifecycle.is_archived() {
@@ -326,11 +519,14 @@ impl AppContext {
                 && let Some(prev_seq) = meta.check_client_msg_dedup(&sid, &req.client_msg_id)
             {
                 let summary = cur_entry.to_summary_lite(&meta.toast_engine);
-                return Ok(serde_json::json!({
-                    "session": summary,
-                    "seq": prev_seq,
-                    "deduplicated": true,
-                }));
+                return Ok((
+                    summary.clone(),
+                    serde_json::json!({
+                        "session": summary,
+                        "seq": prev_seq,
+                        "deduplicated": true,
+                    }),
+                ));
             }
 
             let cur_slug = cur_entry.effective_provider_slug().to_string();
@@ -352,27 +548,30 @@ impl AppContext {
                 } else {
                     model.provider_slug().to_string()
                 };
-                let tid = meta.alloc_id("tst");
-                let ev = meta.toast_engine.upsert(ToastRecord {
-                    id: tid,
-                    dedupe_key: Some(format!("ext-unsupported:{slug}")),
-                    session_id: Some(id.clone()),
-                    severity: ToastSeverity::Warning,
-                    title: format!("Provider '{slug}' unsupported in agy-hub"),
-                    body: "Switch to an Antigravity or Gemini Web model to send prompts.".into(),
-                    progress_pct: None,
-                    repeat_count: 1,
-                    actions: Vec::new(),
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                    expires_at_ms: Some(now + 5_000),
-                    resolved: false,
-                });
-                let inbox = meta.toast_engine.inbox();
-                meta.emit(HubPayload::Toast { event: ev });
-                meta.idle_notify.notify_waiters();
-                drop(meta);
-                self.persist_inbox_snapshot(&inbox);
+                if !is_new_session {
+                    let tid = meta.alloc_id("tst");
+                    let ev = meta.toast_engine.upsert(ToastRecord {
+                        id: tid,
+                        dedupe_key: Some(format!("ext-unsupported:{slug}")),
+                        session_id: Some(id.clone()),
+                        severity: ToastSeverity::Warning,
+                        title: format!("Provider '{slug}' unsupported in agy-hub"),
+                        body: "Switch to an Antigravity or Gemini Web model to send prompts."
+                            .into(),
+                        progress_pct: None,
+                        repeat_count: 1,
+                        actions: Vec::new(),
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                        expires_at_ms: Some(now + 3_000),
+                        resolved: false,
+                    });
+                    let inbox = meta.toast_engine.inbox();
+                    meta.emit(HubPayload::Toast { event: ev });
+                    meta.idle_notify.notify_waiters();
+                    drop(meta);
+                    self.persist_inbox_snapshot(&inbox);
+                }
                 return Err(CoordinatorErr::Json(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({
@@ -385,33 +584,35 @@ impl AppContext {
             if let Some(ref gk) = model.quota_group_key
                 && let Some((0, _)) = primary_remaining_pct(&meta.quota, gk)
             {
-                let tid = meta.alloc_id("tst");
-                let ev = meta.toast_engine.upsert(ToastRecord {
-                    id: tid,
-                    dedupe_key: Some(format!("quota-zero:{gk}")),
-                    session_id: Some(id.clone()),
-                    severity: ToastSeverity::Warning,
-                    title: format!("{} quota exhausted (0%)", model.name),
-                    body: "Switch to a model with remaining capacity".into(),
-                    progress_pct: None,
-                    repeat_count: 1,
-                    actions: vec![ToastAction {
-                        id: "switch_model".into(),
-                        label: "Switch model".into(),
-                        hotkey_hint: Some("alt+p".into()),
-                        dialog_request_id: None,
-                        undo_token: None,
-                    }],
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                    expires_at_ms: None,
-                    resolved: false,
-                });
-                let inbox = meta.toast_engine.inbox();
-                meta.emit(HubPayload::Toast { event: ev });
-                meta.idle_notify.notify_waiters();
-                drop(meta);
-                self.persist_inbox_snapshot(&inbox);
+                if !is_new_session {
+                    let tid = meta.alloc_id("tst");
+                    let ev = meta.toast_engine.upsert(ToastRecord {
+                        id: tid,
+                        dedupe_key: Some(format!("quota-zero:{gk}")),
+                        session_id: Some(id.clone()),
+                        severity: ToastSeverity::Warning,
+                        title: format!("{} quota exhausted (0%)", model.name),
+                        body: "Switch to a model with remaining capacity".into(),
+                        progress_pct: None,
+                        repeat_count: 1,
+                        actions: vec![ToastAction {
+                            id: "switch_model".into(),
+                            label: "Switch model".into(),
+                            hotkey_hint: Some("alt+p".into()),
+                            dialog_request_id: None,
+                            undo_token: None,
+                        }],
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                        expires_at_ms: Some(now + 3_000),
+                        resolved: false,
+                    });
+                    let inbox = meta.toast_engine.inbox();
+                    meta.emit(HubPayload::Toast { event: ev });
+                    meta.idle_notify.notify_waiters();
+                    drop(meta);
+                    self.persist_inbox_snapshot(&inbox);
+                }
                 return Err(CoordinatorErr::json(
                     StatusCode::CONFLICT,
                     "quota_exhausted",
@@ -441,6 +642,7 @@ impl AppContext {
                                 text: req.text,
                                 attachments: req.attachments,
                                 is_compact: false,
+                                context_prefix: None,
                             });
                             let list = rt
                                 .queued_prompts
@@ -465,7 +667,7 @@ impl AppContext {
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: Some(now + 5_000),
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         let inbox = meta.toast_engine.inbox();
@@ -491,12 +693,15 @@ impl AppContext {
                         meta.record_client_msg_dedup(sid.clone(), req.client_msg_id, seq_now);
                     }
                     let depth = summary.queued_prompts.len();
-                    return Ok(serde_json::json!({
-                        "session": summary,
-                        "queued": true,
-                        "queue_depth": depth,
-                        "seq": seq_now,
-                    }));
+                    return Ok((
+                        summary.clone(),
+                        serde_json::json!({
+                            "session": summary,
+                            "queued": true,
+                            "queue_depth": depth,
+                            "seq": seq_now,
+                        }),
+                    ));
                 } else if use_acp_worker && req.delivery == PromptDelivery::SteerInterrupt {
                     steer_cancel = true;
                     self.coordinator.with_runtime_mut(|rt_map| {
@@ -528,8 +733,17 @@ impl AppContext {
                 is_recovered: false,
             };
 
+            if let Some(mut fresh_entry) = new_session_entry {
+                fresh_entry.lifecycle = LifecycleState::Active {
+                    slot_number: meta.alloc_first_free_slot(),
+                    parked: false,
+                };
+                meta.insert_session(fresh_entry);
+            }
             let entry = meta.sessions.get_mut(&sid).unwrap();
-            if !entry.touched {
+            if !entry.touched
+                && (entry.title.trim().is_empty() || entry.title == "(empty session)")
+            {
                 let title_src = if req.text.trim().is_empty() && !att_label.is_empty() {
                     att_label.as_str()
                 } else {
@@ -540,6 +754,11 @@ impl AppContext {
             entry.touched = true;
             entry.phase = SessionPhase::Working;
             entry.started_work_at_ms = Some(now);
+            entry.busy_step = None;
+            entry.margin_preview.outcome_label = None;
+            entry.margin_preview.outcome_kind = None;
+            entry.margin_preview.steps_done = 0;
+            entry.margin_preview.steps_total = 0;
             entry.updated_at_ms = now;
             entry.last_message_preview = Some(display_text);
             entry.rev = entry.rev.saturating_add(1);
@@ -570,7 +789,13 @@ impl AppContext {
                     is_recovered: false,
                 };
                 entry.message_count = current_msg_count + 2;
+                if branching {
+                    entry.reverted_turn_count = 0;
+                }
                 let summary = meta.to_summary_lite(&sid).unwrap();
+                meta.emit(HubPayload::SessionUpsert {
+                    session: summary.clone(),
+                });
                 meta.emit(HubPayload::MessageAppended {
                     session_id: id.clone(),
                     message: user_msg.clone(),
@@ -578,9 +803,6 @@ impl AppContext {
                 meta.emit(HubPayload::MessageAppended {
                     session_id: id.clone(),
                     message: asst_msg.clone(),
-                });
-                meta.emit(HubPayload::SessionUpsert {
-                    session: summary.clone(),
                 });
                 let seq_now = meta.seq;
                 if !req.client_msg_id.trim().is_empty() {
@@ -594,17 +816,42 @@ impl AppContext {
                     let rt = rt_map.entry(sid.clone()).or_default();
                     rt.active_prompt_msg_id = Some(assistant_msg_id.clone());
                 });
-                let binding = self
-                    .coordinator
-                    .with_chat_bindings(|bindings| bindings.get(&id).cloned())
-                    .unwrap_or_else(|| GwChatBinding {
-                        session_id: id.clone(),
-                        gw_session_id: format!("gw-{id}"),
-                        active_cid: None,
-                        last_request_id: None,
-                        synced_message_count: 0,
-                        account: None,
+                let (binding, bindings_to_save) = if branching {
+                    let mut saved = None;
+                    let b = self.coordinator.with_chat_bindings_mut(|bindings| {
+                        let b = GwChatBinding {
+                            session_id: id.clone(),
+                            gw_session_id: format!("gw-{id}"),
+                            active_cid: None,
+                            last_request_id: None,
+                            synced_message_count: 0,
+                            account: None,
+                        };
+                        bindings.insert(id.clone(), b.clone());
+                        saved = Some(bindings.clone());
+                        b
                     });
+                    (b, saved)
+                } else {
+                    let b = self
+                        .coordinator
+                        .with_chat_bindings(|bindings| bindings.get(&id).cloned())
+                        .unwrap_or_else(|| GwChatBinding {
+                            session_id: id.clone(),
+                            gw_session_id: format!("gw-{id}"),
+                            active_cid: None,
+                            last_request_id: None,
+                            synced_message_count: 0,
+                            account: None,
+                        });
+                    (b, None)
+                };
+                let checkpoint = Some(TurnCheckpoint {
+                    user_message_id: user_msg.id.clone(),
+                    raw_text: raw_prompt_text,
+                    attachments: raw_prompt_attachments,
+                    pre_tree,
+                });
 
                 let mut hist = t_guard.snapshot_messages();
                 hist.push(user_msg.clone());
@@ -616,9 +863,12 @@ impl AppContext {
                     asst_msg_id: assistant_msg_id,
                     model_id: turn_model_id,
                     binding,
+                    bindings_to_save,
                     hist,
                     attachments: req.attachments,
                     new_msgs: vec![user_msg, asst_msg],
+                    checkpoint,
+                    clear_branch: branching,
                     persisted,
                 }
             } else if use_acp_worker {
@@ -627,13 +877,22 @@ impl AppContext {
                     text: req.text,
                     attachments: req.attachments,
                     is_compact: false,
+                    context_prefix: branching.then_some(rewound_context).flatten(),
+                };
+                let effective_compact_cfg = if branching {
+                    AutoCompactConfig {
+                        enabled: false,
+                        ..auto_compact_cfg
+                    }
+                } else {
+                    auto_compact_cfg
                 };
                 let compact_msg_id = format!("cmp-{assistant_msg_id}");
                 let (job, intercepted) = self.coordinator.with_runtime_mut(|rt_map| {
                     let rt = rt_map.entry(sid.clone()).or_default();
                     let (job, intercepted) = rt.compact_gate.intercept_prompt(
                         raw_job,
-                        &auto_compact_cfg,
+                        &effective_compact_cfg,
                         provider_kind,
                         context_tokens,
                         compact_msg_id,
@@ -661,7 +920,18 @@ impl AppContext {
                     is_recovered: false,
                 };
                 entry.message_count = current_msg_count + 2;
+                let clear_branch = branching && !intercepted;
+                let effective_acp_sid = if clear_branch {
+                    entry.reverted_turn_count = 0;
+                    meta.bind_acp_session_id(&sid, None);
+                    None
+                } else {
+                    acp_sid
+                };
                 let summary = meta.to_summary_lite(&sid).unwrap();
+                meta.emit(HubPayload::SessionUpsert {
+                    session: summary.clone(),
+                });
                 meta.emit(HubPayload::MessageAppended {
                     session_id: id.clone(),
                     message: emitted_user_msg.clone(),
@@ -669,9 +939,6 @@ impl AppContext {
                 meta.emit(HubPayload::MessageAppended {
                     session_id: id.clone(),
                     message: asst_msg.clone(),
-                });
-                meta.emit(HubPayload::SessionUpsert {
-                    session: summary.clone(),
                 });
                 let seq_now = meta.seq;
                 if !req.client_msg_id.trim().is_empty() {
@@ -682,12 +949,13 @@ impl AppContext {
                 meta.idle_notify.notify_waiters();
 
                 let (peers_sock_path, peer_token, peer_auth_tag) =
-                    self.mint_worker_peer_env(&sid, acp_sid.clone(), organizer_triage);
+                    self.mint_worker_peer_env(&sid, effective_acp_sid.clone(), organizer_triage);
                 let init = AcpSessionInit {
                     session_id: id.clone(),
                     cwd: PathBuf::from(&session_cwd),
-                    existing_acp_session_id: acp_sid,
+                    existing_acp_session_id: effective_acp_sid,
                     expected_user_turns: expected_turns,
+                    force_fresh_session: clear_branch,
                     model_id: turn_model_id,
                     effort: turn_effort,
                     mode: turn_mode,
@@ -695,6 +963,12 @@ impl AppContext {
                     peer_token,
                     peer_auth_tag,
                 };
+                let checkpoint = (!intercepted).then(|| TurnCheckpoint {
+                    user_message_id: emitted_user_msg.id.clone(),
+                    raw_text: raw_prompt_text,
+                    attachments: raw_prompt_attachments,
+                    pre_tree,
+                });
                 PromptAction::Acp {
                     summary,
                     seq_now,
@@ -702,6 +976,8 @@ impl AppContext {
                     job,
                     steer_cancel,
                     new_msgs: vec![emitted_user_msg, asst_msg],
+                    checkpoint,
+                    clear_branch,
                     persisted,
                     inbox: steer_cancel.then(|| meta.toast_engine.inbox()),
                 }
@@ -727,8 +1003,22 @@ impl AppContext {
                     diag_msg_opt = Some(diag_msg);
                     diag_text_opt = Some(text);
                 }
+                if branching {
+                    entry.reverted_turn_count = 0;
+                    meta.bind_acp_session_id(&sid, None);
+                }
+                let checkpoint = Some(TurnCheckpoint {
+                    user_message_id: user_msg.id.clone(),
+                    raw_text: raw_prompt_text,
+                    attachments: raw_prompt_attachments,
+                    pre_tree,
+                });
+                let entry = meta.sessions.get_mut(&sid).unwrap();
                 entry.message_count = current_msg_count + new_msgs.len();
                 let summary = meta.to_summary_lite(&sid).unwrap();
+                meta.emit(HubPayload::SessionUpsert {
+                    session: summary.clone(),
+                });
                 meta.emit(HubPayload::MessageAppended {
                     session_id: id.clone(),
                     message: user_msg,
@@ -752,15 +1042,12 @@ impl AppContext {
                         actions: Vec::new(),
                         created_at_ms: now,
                         updated_at_ms: now,
-                        expires_at_ms: Some(now + 8_000),
+                        expires_at_ms: Some(now + 3_000),
                         resolved: false,
                     });
                     meta.emit(HubPayload::Toast { event: ev });
                     inbox_opt = Some(meta.toast_engine.inbox());
                 }
-                meta.emit(HubPayload::SessionUpsert {
-                    session: summary.clone(),
-                });
                 let seq_now = meta.seq;
                 if !req.client_msg_id.trim().is_empty() {
                     meta.record_client_msg_dedup(sid.clone(), req.client_msg_id, seq_now);
@@ -772,6 +1059,8 @@ impl AppContext {
                     summary,
                     seq_now,
                     new_msgs,
+                    checkpoint,
+                    clear_branch: branching,
                     persisted,
                     inbox: inbox_opt,
                 }
@@ -785,19 +1074,40 @@ impl AppContext {
                 asst_msg_id,
                 model_id,
                 binding,
+                bindings_to_save,
                 hist,
                 attachments,
                 new_msgs,
+                checkpoint,
+                clear_branch,
                 persisted,
             } => {
-                for m in &new_msgs {
-                    t_guard.fold_message(m.clone());
+                if clear_branch {
+                    t_guard.reverted_turns.clear();
+                    t_guard.needs_backend_branch = false;
+                    t_guard.acp_expected_user_turns = None;
                 }
+                if let Some(cp) = checkpoint {
+                    t_guard.push_checkpoint(cp);
+                }
+                let turn_state = t_guard.to_persisted_turn_state();
+                let _ = self
+                    .transcript_store
+                    .save_turn_state_async(&sid, turn_state)
+                    .await;
+                let _ = self
+                    .transcript_store
+                    .append_messages_locked(&sid, &mut t_guard, &new_msgs);
                 drop(t_guard);
-                self.append_transcript_if_exists(&sid, &new_msgs).await;
+                if let Some(bindings) = bindings_to_save {
+                    let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
+                }
                 self.persist_meta_snapshot(&persisted);
                 self.spawn_gw_turn(id, asst_msg_id, model_id, binding, hist, attachments);
-                Ok(serde_json::json!({ "session": summary, "seq": seq_now }))
+                Ok((
+                    summary.clone(),
+                    serde_json::json!({ "session": summary, "seq": seq_now }),
+                ))
             }
             PromptAction::Acp {
                 summary,
@@ -806,41 +1116,489 @@ impl AppContext {
                 job,
                 steer_cancel,
                 new_msgs,
+                checkpoint,
+                clear_branch,
                 persisted,
                 inbox,
             } => {
-                for m in &new_msgs {
-                    t_guard.fold_message(m.clone());
+                if clear_branch {
+                    t_guard.reverted_turns.clear();
+                    t_guard.acp_expected_user_turns = Some(1);
+                } else if checkpoint.is_some()
+                    && let Some(n) = t_guard.acp_expected_user_turns.as_mut()
+                {
+                    *n = n.saturating_add(1);
                 }
+                if let Some(cp) = checkpoint {
+                    t_guard.push_checkpoint(cp);
+                }
+                let turn_state = t_guard.to_persisted_turn_state();
+                let _ = self
+                    .transcript_store
+                    .save_turn_state_async(&sid, turn_state)
+                    .await;
+                let _ = self
+                    .transcript_store
+                    .append_messages_locked(&sid, &mut t_guard, &new_msgs);
                 drop(t_guard);
-                self.append_transcript_if_exists(&sid, &new_msgs).await;
                 if let Some(inb) = inbox {
                     self.persist_inbox_snapshot(&inb);
                 }
                 self.persist_meta_snapshot(&persisted);
                 self.spawn_acp_turn_with_steer(init, job, steer_cancel);
-                Ok(serde_json::json!({ "session": summary, "seq": seq_now }))
+                Ok((
+                    summary.clone(),
+                    serde_json::json!({ "session": summary, "seq": seq_now }),
+                ))
             }
             PromptAction::Mock {
                 summary,
                 seq_now,
                 new_msgs,
+                checkpoint,
+                clear_branch,
                 persisted,
                 inbox,
             } => {
-                for m in &new_msgs {
-                    t_guard.fold_message(m.clone());
+                if clear_branch {
+                    t_guard.reverted_turns.clear();
+                    t_guard.needs_backend_branch = false;
+                    t_guard.acp_expected_user_turns = None;
                 }
+                if let Some(cp) = checkpoint {
+                    t_guard.push_checkpoint(cp);
+                }
+                let turn_state = t_guard.to_persisted_turn_state();
+                let _ = self
+                    .transcript_store
+                    .save_turn_state_async(&sid, turn_state)
+                    .await;
+                let _ = self
+                    .transcript_store
+                    .append_messages_locked(&sid, &mut t_guard, &new_msgs);
                 drop(t_guard);
-                self.append_transcript_if_exists(&sid, &new_msgs).await;
                 self.persist_meta_snapshot(&persisted);
                 if let Some(inb) = inbox {
                     self.persist_inbox_snapshot(&inb);
                 }
                 self.spawn_mock_turn(id);
-                Ok(serde_json::json!({ "session": summary, "seq": seq_now }))
+                Ok((
+                    summary.clone(),
+                    serde_json::json!({ "session": summary, "seq": seq_now }),
+                ))
             }
         }
+    }
+
+    pub(crate) async fn revert_turn_op(
+        &self,
+        id: String,
+    ) -> Result<TurnRevertResponse, CoordinatorErr> {
+        if !is_valid_session_filename(&id) {
+            return Err(CoordinatorErr::not_found());
+        }
+        let sid = SessionId::from(id.as_str());
+        let (session_cwd, is_busy) = {
+            let meta = self.meta_store.read();
+            let Some(entry) = meta.sessions.get(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            if entry.lifecycle.is_archived() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "session_archived",
+                ));
+            }
+            (
+                entry.cwd.clone(),
+                matches!(
+                    entry.phase,
+                    SessionPhase::Working | SessionPhase::WaitingInput
+                ),
+            )
+        };
+
+        let popped_queued = {
+            let mut meta = self.meta_store.write();
+            let maybe_job = self.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.get_mut(&sid)?;
+                let job = rt.queued_prompts.pop_back()?;
+                let list: Vec<String> = rt
+                    .queued_prompts
+                    .iter()
+                    .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                    .collect();
+                Some((job, list))
+            });
+            if let Some((job, list)) = maybe_job
+                && let Some(entry) = meta.sessions.get_mut(&sid)
+            {
+                entry.queued_prompts = list;
+                entry.rev = entry.rev.saturating_add(1);
+                entry.updated_at_ms = now_ms();
+                let summary = meta.to_summary_lite(&sid).unwrap();
+                meta.emit(HubPayload::SessionUpsert {
+                    session: summary.clone(),
+                });
+                meta.mark_dirty(true);
+                let persisted = meta.to_persisted_meta_file();
+                Some((job, summary, persisted))
+            } else {
+                None
+            }
+        };
+        if let Some((job, summary, persisted)) = popped_queued {
+            self.persist_meta_snapshot(&persisted);
+            let messages = self
+                .transcript_store
+                .snapshot_messages(&sid)
+                .await
+                .unwrap_or_default();
+            return Ok(TurnRevertResponse {
+                reverted_turns_remaining: summary.reverted_turn_count,
+                session: summary,
+                messages,
+                restored_text: Some(job.text),
+                restored_attachments: job.attachments,
+                files_restored: 0,
+                banner: "Removed queued prompt back to composer".to_string(),
+            });
+        }
+
+        let t_arc = match self.transcript_store.get_or_load(&sid).await {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(CoordinatorErr::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                ));
+            }
+        };
+        let mut t_guard = {
+            let mut need_cancel = is_busy;
+            let mut acquired = None;
+            for _ in 0..3 {
+                if need_cancel {
+                    let _ = self.cancel_turn_op(id.clone())?;
+                    self.acp_manager().cancel_or_steer(&id).await;
+                }
+                let guard = t_arc.lock().await;
+                let still_busy = {
+                    let meta = self.meta_store.read();
+                    let Some(entry) = meta.sessions.get(&sid) else {
+                        return Err(CoordinatorErr::not_found());
+                    };
+                    if entry.lifecycle.is_archived() {
+                        return Err(CoordinatorErr::json(
+                            StatusCode::CONFLICT,
+                            "session_archived",
+                        ));
+                    }
+                    matches!(
+                        entry.phase,
+                        SessionPhase::Working | SessionPhase::WaitingInput
+                    ) || self.coordinator.with_runtime(|rt_map| {
+                        rt_map.get(&sid).is_some_and(|rt| {
+                            rt.active_turn.is_some()
+                                || rt.active_prompt_msg_id.is_some()
+                                || rt.gw_cancel_tx.is_some()
+                        })
+                    })
+                };
+                if still_busy {
+                    drop(guard);
+                    need_cancel = true;
+                    continue;
+                }
+                acquired = Some(guard);
+                break;
+            }
+            let Some(guard) = acquired else {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "Turn still cancelling; try Alt+U again",
+                ));
+            };
+            guard
+        };
+        let Some(last_user_idx) = t_guard
+            .messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::User)
+        else {
+            return Err(CoordinatorErr::json(
+                StatusCode::CONFLICT,
+                "No question to revert",
+            ));
+        };
+
+        let popped_msgs = t_guard.messages.split_off(last_user_idx);
+        let surviving_msgs = t_guard.messages.clone();
+        t_guard.replace_messages(surviving_msgs.clone());
+
+        let target_user_id = popped_msgs[0].id.clone();
+        let checkpoint = if let Some(pos) = t_guard
+            .checkpoints
+            .iter()
+            .rposition(|cp| cp.user_message_id == target_user_id)
+        {
+            t_guard.checkpoints.remove(pos)
+        } else {
+            TurnCheckpoint {
+                user_message_id: target_user_id,
+                raw_text: popped_msgs[0].text.clone(),
+                attachments: Vec::new(),
+                pre_tree: None,
+            }
+        };
+
+        let (redo_tree, files_restored, snapshot_warning) =
+            if let Some(ref pre_tree) = checkpoint.pre_tree {
+                let cur_tree = self
+                    .snapshot_store
+                    .capture_tree(Path::new(&session_cwd))
+                    .await;
+                let count = match cur_tree.as_deref() {
+                    Some(cur) => {
+                        self.snapshot_store
+                            .restore_between_trees(Path::new(&session_cwd), cur, pre_tree)
+                            .await
+                    }
+                    None => 0,
+                };
+                (cur_tree.clone(), count, cur_tree.is_none())
+            } else {
+                (None, 0, false)
+            };
+
+        let restored_text = checkpoint.raw_text.clone();
+        let restored_attachments = checkpoint.attachments.clone();
+        t_guard.push_reverted_turn(RevertedTurnEntry {
+            checkpoint,
+            messages: popped_msgs,
+            redo_tree,
+        });
+        t_guard.needs_backend_branch = true;
+        let persist_warning = if let Err(e) = self
+            .transcript_store
+            .rewrite_transcript_locked(&sid, &mut t_guard)
+            .await
+        {
+            eprintln!("warn: failed saving reverted transcript for {}: {e}", sid.0);
+            true
+        } else {
+            false
+        };
+
+        let reverted_turns_remaining = t_guard.reverted_turns.len();
+        let msg_count = surviving_msgs.len();
+        let last_preview = surviving_msgs
+            .iter()
+            .rev()
+            .find(|m| !m.text.trim().is_empty())
+            .map(|m| m.text.clone());
+
+        let (summary, persisted) = {
+            let now = now_ms();
+            let mut meta = self.meta_store.write();
+            let Some(entry) = meta.sessions.get_mut(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            entry.message_count = msg_count;
+            entry.reverted_turn_count = reverted_turns_remaining;
+            entry.phase = SessionPhase::Idle;
+            entry.started_work_at_ms = None;
+            entry.busy_step = None;
+            entry.last_message_preview = last_preview;
+            entry.rev = entry.rev.saturating_add(1);
+            entry.updated_at_ms = now;
+            let summary = meta.to_summary_lite(&sid).unwrap();
+            meta.emit(HubPayload::TranscriptReplaced {
+                session_id: id.clone(),
+                messages: surviving_msgs.clone(),
+            });
+            meta.emit(HubPayload::SessionUpsert {
+                session: summary.clone(),
+            });
+            meta.mark_dirty(true);
+            (summary, meta.to_persisted_meta_file())
+        };
+        drop(t_guard);
+        self.persist_meta_snapshot(&persisted);
+
+        let mut banner = if files_restored > 0 {
+            format!(
+                "Reverted turn · {files_restored} file{} restored (/redo to restore)",
+                if files_restored == 1 { "" } else { "s" }
+            )
+        } else {
+            "Reverted turn (/redo to restore)".to_string()
+        };
+        if snapshot_warning {
+            banner.push_str(" (warning: file snapshot unavailable)");
+        }
+        if persist_warning {
+            banner.push_str(" (warning: turn state save failed)");
+        }
+
+        Ok(TurnRevertResponse {
+            session: summary,
+            messages: surviving_msgs,
+            restored_text: Some(restored_text),
+            restored_attachments,
+            reverted_turns_remaining,
+            files_restored,
+            banner,
+        })
+    }
+
+    pub(crate) async fn redo_turn_op(
+        &self,
+        id: String,
+    ) -> Result<TurnRevertResponse, CoordinatorErr> {
+        if !is_valid_session_filename(&id) {
+            return Err(CoordinatorErr::not_found());
+        }
+        let sid = SessionId::from(id.as_str());
+        let session_cwd = {
+            let meta = self.meta_store.read();
+            let Some(entry) = meta.sessions.get(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            if entry.lifecycle.is_archived() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "session_archived",
+                ));
+            }
+            if matches!(
+                entry.phase,
+                SessionPhase::Working | SessionPhase::WaitingInput
+            ) {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "Cannot /redo while a turn is running",
+                ));
+            }
+            entry.cwd.clone()
+        };
+
+        let t_arc = match self.transcript_store.get_or_load(&sid).await {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(CoordinatorErr::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                ));
+            }
+        };
+        let mut t_guard = t_arc.lock().await;
+        let Some(reverted) = t_guard.reverted_turns.pop() else {
+            return Err(CoordinatorErr::json(
+                StatusCode::CONFLICT,
+                "Nothing to redo",
+            ));
+        };
+
+        let (files_restored, snapshot_warning) = if let Some(ref redo_tree) = reverted.redo_tree {
+            let cur_tree = self
+                .snapshot_store
+                .capture_tree(Path::new(&session_cwd))
+                .await;
+            let count = match cur_tree.as_deref() {
+                Some(cur) => {
+                    self.snapshot_store
+                        .restore_between_trees(Path::new(&session_cwd), cur, redo_tree)
+                        .await
+                }
+                None => 0,
+            };
+            (count, cur_tree.is_none())
+        } else {
+            (0, false)
+        };
+
+        t_guard.push_checkpoint(reverted.checkpoint);
+        for m in reverted.messages {
+            t_guard.fold_message(m);
+        }
+        t_guard.needs_backend_branch = !t_guard.reverted_turns.is_empty();
+        let persist_warning = if let Err(e) = self
+            .transcript_store
+            .rewrite_transcript_locked(&sid, &mut t_guard)
+            .await
+        {
+            eprintln!("warn: failed saving redone transcript for {}: {e}", sid.0);
+            true
+        } else {
+            false
+        };
+
+        let (restored_text, restored_attachments) = match t_guard.reverted_turns.last() {
+            Some(still_undone) => (
+                Some(still_undone.checkpoint.raw_text.clone()),
+                still_undone.checkpoint.attachments.clone(),
+            ),
+            None => (Some(String::new()), Vec::new()),
+        };
+        let reverted_turns_remaining = t_guard.reverted_turns.len();
+        let next_msgs = t_guard.snapshot_messages();
+        let msg_count = next_msgs.len();
+        let last_preview = next_msgs
+            .iter()
+            .rev()
+            .find(|m| !m.text.trim().is_empty())
+            .map(|m| m.text.clone());
+
+        let (summary, persisted) = {
+            let now = now_ms();
+            let mut meta = self.meta_store.write();
+            let Some(entry) = meta.sessions.get_mut(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            entry.message_count = msg_count;
+            entry.reverted_turn_count = reverted_turns_remaining;
+            entry.last_message_preview = last_preview;
+            entry.rev = entry.rev.saturating_add(1);
+            entry.updated_at_ms = now;
+            let summary = meta.to_summary_lite(&sid).unwrap();
+            meta.emit(HubPayload::TranscriptReplaced {
+                session_id: id.clone(),
+                messages: next_msgs.clone(),
+            });
+            meta.emit(HubPayload::SessionUpsert {
+                session: summary.clone(),
+            });
+            meta.mark_dirty(true);
+            (summary, meta.to_persisted_meta_file())
+        };
+        drop(t_guard);
+        self.persist_meta_snapshot(&persisted);
+
+        let mut banner = if files_restored > 0 {
+            format!(
+                "Restored turn · {files_restored} file{} reapplied",
+                if files_restored == 1 { "" } else { "s" }
+            )
+        } else {
+            "Restored reverted turn".to_string()
+        };
+        if snapshot_warning {
+            banner.push_str(" (warning: file snapshot unavailable)");
+        }
+        if persist_warning {
+            banner.push_str(" (warning: turn state save failed)");
+        }
+
+        Ok(TurnRevertResponse {
+            session: summary,
+            messages: next_msgs,
+            restored_text,
+            restored_attachments,
+            reverted_turns_remaining,
+            files_restored,
+            banner,
+        })
     }
 
     pub(crate) fn cancel_turn_op(&self, id: String) -> Result<SessionSummaryLite, CoordinatorErr> {
@@ -1036,7 +1794,7 @@ impl AppContext {
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: Some(now + 4_000),
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         let inbox = meta.toast_engine.inbox();
@@ -1062,7 +1820,7 @@ impl AppContext {
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: Some(now + 5_000),
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         let inbox = meta.toast_engine.inbox();

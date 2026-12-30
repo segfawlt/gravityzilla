@@ -149,15 +149,27 @@ pub fn read_full_margin_and_tasks_with_homes(
     let brain_roots = [brain_dir.to_path_buf()];
 
     // Apply legacy fallback first so `.system_generated/margin/*` overrides if both exist.
+    let mut latest_user_step: Option<u64> = None;
+    let mut pending_outcomes: Vec<Value> = Vec::new();
     for base in [brain_dir, &sys_margin] {
         if let Some(v) = read_json_under(&brain_roots, &base.join("topics.json")) {
+            if let Some(step) = v
+                .get("askUserStep")
+                .or_else(|| v.get("at"))
+                .and_then(Value::as_u64)
+            {
+                latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+            }
             apply_topics(&mut m, &v);
         }
         if let Some(v) = read_json_under(&brain_roots, &base.join("intent.json")) {
+            if let Some(step) = v.get("userStep").and_then(Value::as_u64) {
+                latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+            }
             apply_intent(&mut m, &v);
         }
         if let Some(v) = read_json_under(&brain_roots, &base.join("outcome.json")) {
-            apply_outcome(&mut m, &v);
+            pending_outcomes.push(v);
         }
         if let Some(v) = read_json_under(&brain_roots, &base.join("used.json")) {
             merge_used_object(&mut m, &v);
@@ -167,10 +179,19 @@ pub fn read_full_margin_and_tasks_with_homes(
 
     let sys_transcript = brain_dir.join(".system_generated/logs/transcript.jsonl");
     let legacy_transcript = brain_dir.join("transcript.jsonl");
-    if fs::symlink_metadata(&sys_transcript).is_ok() {
-        scan_transcript_used(&brain_roots, &sys_transcript, &mut m);
+    let transcript_user_step = if fs::symlink_metadata(&sys_transcript).is_ok() {
+        scan_transcript_used(&brain_roots, &sys_transcript, &mut m)
     } else if fs::symlink_metadata(&legacy_transcript).is_ok() {
-        scan_transcript_used(&brain_roots, &legacy_transcript, &mut m);
+        scan_transcript_used(&brain_roots, &legacy_transcript, &mut m)
+    } else {
+        None
+    };
+    if let Some(step) = transcript_user_step {
+        latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+    }
+
+    for v in &pending_outcomes {
+        apply_outcome(&mut m, v, latest_user_step);
     }
 
     for (k, c) in m.used_counts.clone() {
@@ -563,8 +584,19 @@ fn default_mark_for_kind(kind: &str) -> &'static str {
     }
 }
 
-fn apply_outcome(m: &mut MarginSummary, v: &Value) {
-    if let Some(o) = v.get("outcome").and_then(Value::as_object) {
+fn apply_outcome(m: &mut MarginSummary, v: &Value, latest_user_step: Option<u64>) {
+    let outcome_running = v.get("running").and_then(Value::as_bool) == Some(true);
+    let outcome_user_step = v
+        .get("userStep")
+        .or_else(|| v.get("targetUserStep"))
+        .and_then(Value::as_u64);
+    let outcome_stale = outcome_running
+        || outcome_user_step
+            .is_some_and(|os| latest_user_step.is_some_and(|ls| os < ls));
+
+    if outcome_stale {
+        // Keep current-turn outcome empty when outcome.json belongs to an older turn or is still running.
+    } else if let Some(o) = v.get("outcome").and_then(Value::as_object) {
         let label = o
             .get("label")
             .and_then(Value::as_str)
@@ -1083,16 +1115,26 @@ fn classify_transcript_tool_call(call: &Value, m: &mut MarginSummary) {
     }
 }
 
-fn scan_transcript_used(allowed_roots: &[PathBuf], path: &Path, m: &mut MarginSummary) {
+fn scan_transcript_used(
+    allowed_roots: &[PathBuf],
+    path: &Path,
+    m: &mut MarginSummary,
+) -> Option<u64> {
     let Ok(raw) =
         read_regular_file_tail_nofollow(path, allowed_roots, MAX_MARGIN_TRANSCRIPT_TAIL_BYTES)
     else {
-        return;
+        return None;
     };
+    let mut latest_user_step: Option<u64> = None;
     for line in raw.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if v.get("type").and_then(Value::as_str) == Some("USER_EXPLICIT")
+            && let Some(step) = v.get("step_index").and_then(Value::as_u64)
+        {
+            latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+        }
         if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
                 classify_transcript_tool_call(call, m);
@@ -1117,6 +1159,7 @@ fn scan_transcript_used(allowed_roots: &[PathBuf], path: &Path, m: &mut MarginSu
             }
         }
     }
+    latest_user_step
 }
 
 fn scan_bg_tasks(
@@ -1570,5 +1613,69 @@ mod tests {
         assert!(m.ask.is_none());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ignores_stale_previous_turn_and_running_outcome_json() {
+        let root = tmp_dir("stale_outcome");
+        let cid = "cid-stale-1";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let margin_dir = brain.join(".system_generated/margin");
+        let logs_dir = brain.join(".system_generated/logs");
+        fs::create_dir_all(&margin_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        fs::write(
+            margin_dir.join("intent.json"),
+            r#"{"userStep":5,"wants":"second task","take":{"stance":"fine","label":"clear"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            margin_dir.join("outcome.json"),
+            r#"{"userStep":2,"kind":"clear","label":"old done","summary":"from turn 1"}"#,
+        )
+        .unwrap();
+        let (m_old, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert_eq!(m_old.wants.as_deref(), Some("second task"));
+        assert!(m_old.outcome.is_none());
+        assert!(m_old.outcome_label.is_none());
+
+        fs::write(
+            margin_dir.join("outcome.json"),
+            r#"{"userStep":5,"running":true,"kind":"clear","label":"pending"}"#,
+        )
+        .unwrap();
+        let (m_run, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert!(m_run.outcome.is_none());
+        assert!(m_run.outcome_label.is_none());
+
+        // Matching userStep from transcript with running=false applies cleanly.
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            "{\"type\":\"USER_EXPLICIT\",\"step_index\":7}\n",
+        )
+        .unwrap();
+        fs::write(
+            margin_dir.join("outcome.json"),
+            r#"{"userStep":7,"running":false,"kind":"clear","label":"turn 3 done"}"#,
+        )
+        .unwrap();
+        let (m_fresh, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert_eq!(m_fresh.outcome_label.as_deref(), Some("turn 3 done"));
+
+        // Older outcome behind transcript USER_EXPLICIT step is ignored even without intent.json update.
+        fs::write(
+            margin_dir.join("outcome.json"),
+            r#"{"userStep":6,"running":false,"kind":"clear","label":"stale"}"#,
+        )
+        .unwrap();
+        let (m_behind, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert!(m_behind.outcome_label.is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -106,7 +106,30 @@ impl ToastEngine {
         }
     }
 
+    fn prune_expired_active(&mut self, now_ms: u64) {
+        if now_ms == 0 {
+            return;
+        }
+        let mut expired_ids = Vec::new();
+        self.active.retain(|r| {
+            let has_undo = r.actions.iter().any(|a| a.undo_token.is_some());
+            if !has_undo && r.expires_at_ms.is_some_and(|exp| now_ms > exp) {
+                expired_ids.push(r.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for tid in expired_ids {
+            if let Some(rec) = self.inbox.iter_mut().find(|r| r.id == tid) {
+                rec.resolved = true;
+                rec.updated_at_ms = now_ms;
+            }
+        }
+    }
+
     pub fn prune(&mut self, now_ms: u64) {
+        self.prune_expired_active(now_ms);
         self.dialogs.retain(|_, d| {
             !d.resolved
                 || d.resolved_at_ms
@@ -218,8 +241,6 @@ impl ToastEngine {
                 if let Some(ref dk) = rec.dedupe_key {
                     self.insert_resolved_dedupe(dk.clone());
                 }
-            } else {
-                self.active.push(rec.clone());
             }
         }
         self.inbox = records;
@@ -283,6 +304,7 @@ impl ToastEngine {
     }
 
     pub fn upsert(&mut self, mut record: ToastRecord) -> ToastEvent {
+        self.prune_expired_active(record.updated_at_ms);
         if let Some(ref dk) = record.dedupe_key
             && self.resolved_dedupe_keys.contains(dk)
         {

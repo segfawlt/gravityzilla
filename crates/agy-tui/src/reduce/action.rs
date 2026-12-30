@@ -1,21 +1,23 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agy_protocol::session::{
-    AttachmentPayload, ElicitFieldKind, ModelEntry, PermissionMode, SessionId, SessionPhase,
-    SessionSummaryLite,
+    AttachmentPayload, EffortLevel, ElicitFieldKind, ModelEntry, PermissionMode, PromptDelivery,
+    SessionId, SessionPhase, SessionSummaryLite,
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BtwActionRequest, CreateSessionRequest,
-    PatchSessionModelRequest,
+    PatchSessionModelRequest, SendPromptRequest,
 };
 
 use crate::app::{App, HubCommand};
 use crate::state::modal::{
-    AppModal, FolderPickerState, ModelPickerState, PendingFolderDraft, TriageEditorField,
-    TriageEditorState, UsageModalState,
+    AppModal, FolderPickerState, ModelPickerState, TriageEditorField, TriageEditorState,
+    UsageModalState,
 };
-use crate::state::view::{FocusPane, FrameOutput, PickerRow, RightDockMode};
+use crate::state::view::{
+    DraftSession, FocusPane, FrameOutput, PickerRow, RightDockMode, ViewedChat,
+};
 use crate::widgets::picker_state::{
     PickerConfigTab, group_models_by_provider, move_within_group_order,
 };
@@ -177,20 +179,30 @@ pub(crate) fn flush_expired_freezes(app: &mut App, now_ms: u64) {
     {
         us.refresh_started_at_ms = None;
     }
+    app.replica.prune_expired_toasts(now_ms);
     app.view.prune_expired_local_toasts(now_ms);
+    app.view.sync_status_banner_timer(now_ms);
+    app.view.prune_expired_status_banner(now_ms);
 }
 
 pub(crate) fn take_unsent_home_draft_if_any(app: &mut App) -> Option<(String, Vec<AttachmentPayload>)> {
     let is_home_empty = app
         .active_summary()
-        .is_some_and(|s| crate::queries::sessions::is_untouched_home_session(&app.view, s));
+        .is_some_and(|s| crate::queries::sessions::is_untouched_home_session(&app.view, s))
+        || app.view.draft().is_some_and(|d| {
+            crate::queries::sessions::is_home_dir_for_mode(
+                Path::new(&d.cwd),
+                app.view.home_dir.as_deref(),
+                app.view.is_remote,
+            ) && !d.home_guard_approved
+        });
     if !is_home_empty {
         return None;
     }
     if app.view.composer_editor.text.is_empty() && app.view.queued_attachments.is_empty() {
         return None;
     }
-    if let Some(old_id) = app.view.viewed_session_id.clone() {
+    if let Some(old_id) = app.view.viewed_session_id().cloned() {
         app.view.session_drafts.remove(&old_id);
     }
     let text = app.view.composer_editor.text.clone();
@@ -214,26 +226,6 @@ pub(crate) fn restore_carried_draft(app: &mut App, carried: Option<(String, Vec<
     }
 }
 
-pub(crate) fn stage_pending_folder_draft(app: &mut App, target_cwd: PathBuf) {
-    if let Some((text, attachments)) = take_unsent_home_draft_if_any(app) {
-        if let Some(ref mut existing) = app.view.pending_folder_draft {
-            existing.target_cwd = target_cwd;
-            if existing.text.is_empty() {
-                existing.text = text;
-            }
-            existing.attachments.extend(attachments);
-        } else {
-            app.view.pending_folder_draft = Some(PendingFolderDraft {
-                target_cwd,
-                text,
-                attachments,
-            });
-        }
-    } else if let Some(ref mut existing) = app.view.pending_folder_draft {
-        existing.target_cwd = target_cwd;
-    }
-}
-
 pub(crate) fn restore_failed_prompt(app: &mut App,
     session_id: &SessionId,
     text: String,
@@ -242,7 +234,7 @@ pub(crate) fn restore_failed_prompt(app: &mut App,
     if !app.replica.sessions.contains_key(session_id) {
         return;
     }
-    if app.view.viewed_session_id.as_ref() == Some(session_id) {
+    if app.view.viewed_session_id() == Some(session_id) {
         if app.view.composer_editor.text.is_empty() && !text.is_empty() {
             let len = text.len();
             app.view.composer_editor.set_text(text);
@@ -272,41 +264,10 @@ pub(crate) fn restore_failed_prompt(app: &mut App,
     }
 }
 
-pub(crate) fn restore_pending_folder_draft_on_error(app: &mut App) {
-    let Some(pending) = app.view.pending_folder_draft.take() else {
-        return;
-    };
-    restore_carried_draft(app, Some((pending.text, pending.attachments)));
-    app.view.status_banner = Some("Folder create failed; draft restored.".to_string());
-}
-
-pub(crate) fn take_pending_draft_for_session(app: &mut App, summary: &SessionSummaryLite) {
-    if summary.message_count > 0 {
-        return;
-    }
-    let matches = app
-        .view
-        .pending_folder_draft
-        .as_ref()
-        .is_some_and(|p| {
-            crate::queries::sessions::normalize_clean_path_for_mode(
-                Path::new(&summary.cwd),
-                app.view.is_remote,
-            ) == p.target_cwd
-        });
-    if matches && let Some(pending) = app.view.pending_folder_draft.take() {
-        restore_carried_draft(app, Some((pending.text, pending.attachments)));
-    }
-}
-
 pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
     app.view.cancel_divider_drag();
     app.view.visual_select.clear();
-    app.view.switcher.active_session_id = app
-        .view
-        .viewed_session_id
-        .as_ref()
-        .map(|id| id.0.clone());
+    app.view.switcher.active_session_id = app.view.viewed_session_id().map(|id| id.0.clone());
     let all = app.replica.all_sessions_sorted();
     app.view.switcher.open_with_seed(seed, &all, now_ms);
     app.view.frozen_slots.freeze(now_ms);
@@ -326,10 +287,7 @@ pub(crate) fn open_folder_picker(app: &mut App,
 ) -> Vec<HubCommand> {
     app.view.cancel_divider_drag();
     app.view.visual_select.clear();
-    let cur_cwd = app
-        .active_summary()
-        .map(|s| s.cwd.clone())
-        .unwrap_or_else(|| app.view.default_cwd.clone());
+    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
     let candidates = crate::queries::sessions::fallback_folder_candidates(
         &cur_cwd,
         &app.replica.sessions,
@@ -350,20 +308,60 @@ pub(crate) fn open_folder_picker(app: &mut App,
     }]
 }
 
+pub(crate) fn find_draft_model<'a>(
+    models: &'a [ModelEntry],
+    model_id: Option<&str>,
+) -> Option<&'a ModelEntry> {
+    if let Some(mid) = model_id
+        && let Some(m) = models
+            .iter()
+            .find(|m| m.canonical_key() == mid || m.id == mid)
+    {
+        return Some(m);
+    }
+    models.first()
+}
+
 pub(crate) fn open_model_picker(app: &mut App) {
     app.view.cancel_divider_drag();
     app.view.visual_select.clear();
     let mut mp = ModelPickerState::default();
-    if let Some((desired, active_model_id)) = app
+    let active_target = app
         .active_summary()
-        .map(|a| (a.desired_effort, a.model_id.clone()))
-    {
-        mp.preview_effort = desired;
-        let rows = crate::queries::catalog::visible_models_with(&app.replica, &app.view, "", false);
-        if let Some(idx) = rows.iter().position(|r| {
-            matches!(r, PickerRow::Model { model, .. } if model.id == active_model_id)
-        }) {
-            mp.selected_idx = idx;
+        .map(|a| {
+            (
+                Some(a.desired_effort),
+                Some(format!("{}/{}", a.effective_provider_slug(), a.model_id)),
+                Some(a.model_id.clone()),
+            )
+        })
+        .or_else(|| {
+            app.view
+                .draft()
+                .map(|d| (d.desired_effort, d.model_id.clone(), d.model_id.clone()))
+        });
+    if let Some((desired_opt, canonical_opt, raw_id_opt)) = active_target {
+        if let Some(desired) = desired_opt {
+            mp.preview_effort = desired;
+        }
+        if let Some(active_canonical) = canonical_opt {
+            let rows =
+                crate::queries::catalog::visible_models_with(&app.replica, &app.view, "", false);
+            if let Some(idx) = rows
+                .iter()
+                .position(|r| {
+                    matches!(r, PickerRow::Model { model, .. } if model.canonical_key() == active_canonical)
+                })
+                .or_else(|| {
+                    raw_id_opt.as_deref().and_then(|raw_id| {
+                        rows.iter().position(|r| {
+                            matches!(r, PickerRow::Model { model, .. } if model.id == raw_id || model.canonical_key() == raw_id)
+                        })
+                    })
+                })
+            {
+                mp.selected_idx = idx;
+            }
         }
     }
     app.modal = AppModal::ModelPicker(mp);
@@ -521,23 +519,274 @@ pub(crate) fn explicit_close_targets(_app: &App, targets: Vec<SessionSummaryLite
     cmds
 }
 
-pub(crate) fn create_new_session_in_cwd(app: &mut App,
+pub(crate) fn build_draft_session(
+    app: &App,
     cwd: String,
     auto_worktree_slug: Option<String>,
+) -> DraftSession {
+    let (model_id, desired_effort, mode) =
+        if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) {
+            let eff = crate::queries::catalog::session_supports_reasoning(&app.replica, active)
+                .then_some(active.desired_effort);
+            let canonical = format!("{}/{}", active.effective_provider_slug(), active.model_id);
+            (Some(canonical), eff, PermissionMode::Default)
+        } else if let Some(d) = app.view.draft() {
+            (d.model_id.clone(), d.desired_effort, d.mode)
+        } else if let Some(first_model) = app.replica.models.first() {
+            let eff = crate::queries::catalog::resolve_preview_effort(
+                &app.view.model_efforts,
+                first_model,
+                EffortLevel::Medium,
+            );
+            (Some(first_model.canonical_key()), eff, PermissionMode::Default)
+        } else {
+            (None, None, PermissionMode::Default)
+        };
+    DraftSession {
+        cwd,
+        auto_worktree_slug,
+        model_id,
+        desired_effort,
+        mode,
+        home_guard_approved: false,
+        submission_id: None,
+    }
+}
+
+pub(crate) fn open_draft_session_in_cwd(
+    app: &mut App,
+    cwd: String,
+    auto_worktree_slug: Option<String>,
+    preserve_composer_if_draft: bool,
 ) -> Vec<HubCommand> {
-    let model_id = crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone());
+    if app.view.board_only {
+        app.view.status_banner = Some("Cannot open a draft chat in board-only mode.".to_string());
+        return Vec::new();
+    }
+    app.replica.cancel_hydration();
+    app.view.fullscreen_board = false;
     app.modal = AppModal::None;
+    app.view.status_banner = None;
+    if preserve_composer_if_draft && let ViewedChat::Draft(ref mut existing) = app.view.viewed_chat {
+        if existing.cwd != cwd {
+            existing.home_guard_approved = false;
+        }
+        existing.cwd = cwd;
+        existing.auto_worktree_slug = auto_worktree_slug;
+        existing.submission_id = None;
+        app.set_focus(FocusPane::CenterComposer);
+        app.view.composer_editor.enter_insert_mode();
+        return Vec::new();
+    }
+
+    let draft = build_draft_session(app, cwd, auto_worktree_slug);
+    let carried = if preserve_composer_if_draft {
+        take_unsent_home_draft_if_any(app)
+    } else {
+        None
+    };
+    app.view.open_draft_chat(draft, false);
+    restore_carried_draft(app, carried);
     app.set_focus(FocusPane::CenterComposer);
     app.view.composer_editor.enter_insert_mode();
-    app.view.status_banner = None;
-    vec![HubCommand::CreateSession(CreateSessionRequest {
-        cwd,
-        title: None,
-        auto_worktree_slug,
-        parent_id: None,
-        model_id,
-        organizer_triage: false,
-    })]
+    Vec::new()
+}
+
+pub(crate) fn close_active_draft(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    let target = app
+        .view
+        .last_viewed_session_id
+        .as_ref()
+        .filter(|id| {
+            app.replica
+                .sessions
+                .get(*id)
+                .is_some_and(|s| s.lifecycle.is_active())
+        })
+        .cloned()
+        .or_else(|| {
+            app.replica
+                .active_sessions_sorted()
+                .first()
+                .map(|s| s.id.clone())
+        });
+    if let Some(tid) = target {
+        return crate::reduce::server::select_viewed_session(app, &tid, now_ms);
+    }
+    app.view.composer_editor.clear();
+    app.view.composer_editor.enter_insert_mode();
+    app.view.btw_editor.clear();
+    app.view.queued_attachments.clear();
+    if let Some(d) = app.view.draft_mut() {
+        d.home_guard_approved = false;
+        d.submission_id = None;
+    }
+    Vec::new()
+}
+
+pub(crate) fn submit_draft_prompt(
+    app: &mut App,
+    text: String,
+    delivery: PromptDelivery,
+    attachments: Vec<AttachmentPayload>,
+    clear_composer_on_send: bool,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    let Some(draft_check) = app.view.draft().cloned() else {
+        return Vec::new();
+    };
+    if draft_check.is_submitting() {
+        if !clear_composer_on_send {
+            if app.view.composer_editor.text.is_empty() && !text.is_empty() {
+                let len = text.len();
+                app.view.composer_editor.set_text(text);
+                app.view.composer_editor.cursor = len;
+                app.view.composer_editor.enter_insert_mode();
+            }
+            if !attachments.is_empty() {
+                let mut restored = attachments;
+                restored.append(&mut app.view.queued_attachments);
+                app.view.queued_attachments = restored;
+            }
+        }
+        app.view.set_status_banner("Starting chat...", now_ms);
+        return Vec::new();
+    }
+    if !text.starts_with('/')
+        && !text.starts_with('!')
+        && crate::queries::sessions::is_home_dir_for_mode(
+            Path::new(&draft_check.cwd),
+            app.view.home_dir.as_deref(),
+            app.view.is_remote,
+        )
+        && !draft_check.home_guard_approved
+    {
+        if !clear_composer_on_send {
+            if app.view.composer_editor.text.is_empty() && !text.is_empty() {
+                let len = text.len();
+                app.view.composer_editor.set_text(text);
+                app.view.composer_editor.cursor = len;
+                app.view.composer_editor.enter_insert_mode();
+            }
+            if !attachments.is_empty() {
+                app.view.queued_attachments = attachments;
+            }
+        }
+        app.modal = AppModal::HomeDirGuard { selected_idx: 0 };
+        return Vec::new();
+    }
+    if clear_composer_on_send {
+        let _ = app.view.composer_editor.take_submitted();
+        app.view.composer_editor.enter_insert_mode();
+    }
+    let final_attachments = if clear_composer_on_send {
+        std::mem::take(&mut app.view.queued_attachments)
+    } else {
+        attachments
+    };
+    app.view.scroll_offset_from_bottom = 0;
+    let client_msg_id = app.next_client_msg_id(now_ms);
+    let sub_id = app.next_draft_submission_id();
+    let mut draft_snapshot = draft_check;
+    draft_snapshot.submission_id = Some(sub_id);
+    if let Some(d) = app.view.draft_mut() {
+        d.submission_id = Some(sub_id);
+    }
+    vec![HubCommand::CreateSessionAndSend {
+        req: Box::new(CreateSessionRequest {
+            cwd: draft_snapshot.cwd.clone(),
+            title: None,
+            auto_worktree_slug: draft_snapshot.auto_worktree_slug.clone(),
+            parent_id: None,
+            model_id: draft_snapshot.model_id.clone(),
+            organizer_triage: false,
+            desired_effort: draft_snapshot.desired_effort,
+            mode: Some(draft_snapshot.mode),
+            initial_prompt: Some(SendPromptRequest {
+                client_msg_id,
+                text,
+                delivery,
+                attachments: final_attachments,
+            }),
+        }),
+        draft_snapshot: Box::new(draft_snapshot),
+    }]
+}
+
+pub(crate) fn complete_draft_submission(
+    app: &mut App,
+    summary: SessionSummaryLite,
+    submission_id: Option<u64>,
+    home_guard_approved: bool,
+    now_ms: u64,
+) {
+    let sid = summary.id.clone();
+    app.replica.update_summary(summary);
+    if home_guard_approved {
+        app.view.home_guard_approved_sessions.insert(sid.clone());
+    }
+    let matches_active_draft = submission_id.is_some()
+        && matches!(app.view.viewed_chat, ViewedChat::Draft(ref d) if d.submission_id == submission_id);
+    if matches_active_draft {
+        app.view.viewed_chat = ViewedChat::Session(sid.clone());
+        app.view.last_viewed_session_id = Some(sid.clone());
+        app.view.switcher.active_session_id = Some(sid.0.clone());
+        if app
+            .replica
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id != sid)
+        {
+            app.replica.active_detail = None;
+            app.replica.live_thinking_msg_id = None;
+        }
+        app.replica.begin_hydration(sid);
+    }
+    sync_frozen_slots(app, now_ms);
+}
+
+pub(crate) fn restore_failed_draft_send(
+    app: &mut App,
+    mut draft_snapshot: DraftSession,
+    text: String,
+    attachments: Vec<AttachmentPayload>,
+) {
+    let matches_active_draft = draft_snapshot.submission_id.is_some()
+        && matches!(
+            app.view.viewed_chat,
+            ViewedChat::Draft(ref d) if d.submission_id == draft_snapshot.submission_id
+        );
+    if !matches_active_draft {
+        // User already moved to another session or started a newer draft; never clobber it.
+        return;
+    }
+    draft_snapshot.submission_id = None;
+    app.view.viewed_chat = ViewedChat::Draft(draft_snapshot);
+    if app.view.composer_editor.text.is_empty() && !text.is_empty() {
+        let len = text.len();
+        app.view.composer_editor.set_text(text);
+        app.view.composer_editor.cursor = len;
+        app.view.composer_editor.enter_insert_mode();
+    }
+    if !attachments.is_empty() {
+        let mut restored = attachments;
+        restored.append(&mut app.view.queued_attachments);
+        app.view.queued_attachments = restored;
+    }
+    app.set_focus(FocusPane::CenterComposer);
+}
+
+pub(crate) fn apply_draft_model_selection(
+    app: &mut App,
+    model: &ModelEntry,
+    preview_effort: EffortLevel,
+) {
+    let eff = crate::queries::catalog::preview_effort_opt(&app.view, model, preview_effort);
+    let key = model.canonical_key();
+    if let Some(d) = app.view.draft_mut() {
+        d.model_id = Some(key);
+        d.desired_effort = eff;
+    }
 }
 
 pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
@@ -608,6 +857,7 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                 .replica
                 .active_detail
                 .as_ref()
+                .filter(|d| Some(&d.summary.id) == app.view.viewed_session_id())
                 .map(|d| d.full_margin.topics.len())
                 .unwrap_or(0);
             if len > 0 {
@@ -840,17 +1090,37 @@ pub(crate) fn cycle_session(app: &mut App, delta: isize, now_ms: u64) -> Vec<Hub
     }
     let cur_idx = app
         .view
-        .viewed_session_id
-        .as_ref()
+        .viewed_session_id()
         .and_then(|id| live.iter().position(|x| x == id))
         .unwrap_or(0);
-    let next_idx = (cur_idx as isize + delta).rem_euclid(live.len() as isize) as usize;
+    let next_idx = if app.view.is_draft() {
+        if delta >= 0 { 0 } else { live.len() - 1 }
+    } else {
+        (cur_idx as isize + delta).rem_euclid(live.len() as isize) as usize
+    };
     let target = live[next_idx].clone();
     crate::reduce::server::select_viewed_session(app, &target, now_ms)
 }
 
-pub(crate) fn cycle_model(app: &App, delta: isize) -> Vec<HubCommand> {
-    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
+pub(crate) fn cycle_model(app: &mut App, delta: isize) -> Vec<HubCommand> {
+    let active_opt = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned();
+    let cur_model_id = active_opt
+        .as_ref()
+        .map(|a| a.model_id.clone())
+        .or_else(|| app.view.draft().and_then(|d| d.model_id.clone()));
+    let Some(cur_model_id) = cur_model_id else {
+        if let Some(d) = app.view.draft()
+            && !app.replica.models.is_empty()
+        {
+            let pick = if delta < 0 {
+                app.replica.models.len() - 1
+            } else {
+                1 % app.replica.models.len()
+            };
+            let chosen = app.replica.models[pick].clone();
+            let prev = d.desired_effort.unwrap_or(EffortLevel::Medium);
+            apply_draft_model_selection(app, &chosen, prev);
+        }
         return Vec::new();
     };
     let mut candidates: Vec<ModelEntry> = app
@@ -858,15 +1128,23 @@ pub(crate) fn cycle_model(app: &App, delta: isize) -> Vec<HubCommand> {
         .into_iter()
         .filter_map(|row| match row {
             PickerRow::Model { model, .. }
-                if !model.leaving_soon || model.id == active.model_id =>
+                if !model.leaving_soon
+                    || model.id == cur_model_id
+                    || model.canonical_key() == cur_model_id =>
             {
                 Some(model)
             }
             _ => None,
         })
         .collect();
-    if !candidates.iter().any(|m| m.id == active.model_id)
-        && let Some(cur_model) = app.replica.models.iter().find(|m| m.id == active.model_id)
+    if !candidates
+        .iter()
+        .any(|m| m.id == cur_model_id || m.canonical_key() == cur_model_id)
+        && let Some(cur_model) = app
+            .replica
+            .models
+            .iter()
+            .find(|m| m.id == cur_model_id || m.canonical_key() == cur_model_id)
     {
         candidates.insert(0, cur_model.clone());
     }
@@ -875,81 +1153,127 @@ pub(crate) fn cycle_model(app: &App, delta: isize) -> Vec<HubCommand> {
     }
     let cur = candidates
         .iter()
-        .position(|m| m.id == active.model_id)
+        .position(|m| m.id == cur_model_id || m.canonical_key() == cur_model_id)
         .unwrap_or(0);
     let next = (cur as isize + delta).rem_euclid(candidates.len() as isize) as usize;
-    vec![HubCommand::PatchModel {
-        session_id: active.id.clone(),
-        req: PatchSessionModelRequest {
-            expected_rev: Some(active.rev),
-            model_id: Some(candidates[next].canonical_key()),
-            desired_effort: None,
-            mode: None,
-            locked: None,
-            force_interrupt_expected_seq: None,
-        },
-    }]
+    let chosen = candidates[next].clone();
+    if let Some(active) = active_opt {
+        vec![HubCommand::PatchModel {
+            session_id: active.id,
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
+                model_id: Some(chosen.canonical_key()),
+                desired_effort: None,
+                mode: None,
+                locked: None,
+                force_interrupt_expected_seq: None,
+            },
+        }]
+    } else if let Some(d) = app.view.draft() {
+        let prev = d.desired_effort.unwrap_or(EffortLevel::Medium);
+        apply_draft_model_selection(app, &chosen, prev);
+        Vec::new()
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn cycle_active_effort(app: &mut App) -> Vec<HubCommand> {
-    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
-        return Vec::new();
-    };
-    if !crate::queries::catalog::session_supports_reasoning(&app.replica, &active) {
-        app.view.status_banner = Some(format!(
-            "{} does not support reasoning effort.",
-            active.model_name
-        ));
-        return Vec::new();
+    if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
+        if !crate::queries::catalog::session_supports_reasoning(&app.replica, &active) {
+            app.view.status_banner = Some(format!(
+                "{} does not support reasoning effort.",
+                active.model_name
+            ));
+            return Vec::new();
+        }
+        let Some(supported) = crate::queries::catalog::active_model_entry(&app.replica, &active)
+            .map(|m| m.supported_efforts.as_slice())
+            .filter(|s| !s.is_empty())
+        else {
+            app.view.status_banner = Some(format!(
+                "Reasoning effort levels unavailable for {}.",
+                active.model_name
+            ));
+            return Vec::new();
+        };
+        let idx = supported
+            .iter()
+            .position(|e| *e == active.desired_effort)
+            .unwrap_or(0);
+        let next = supported[(idx + 1) % supported.len()];
+        return vec![HubCommand::PatchModel {
+            session_id: active.id,
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
+                model_id: None,
+                desired_effort: Some(next),
+                mode: None,
+                locked: None,
+                force_interrupt_expected_seq: None,
+            },
+        }];
     }
-    let Some(supported) = crate::queries::catalog::active_model_entry(&app.replica, &active)
-        .map(|m| m.supported_efforts.as_slice())
-        .filter(|s| !s.is_empty())
-    else {
-        app.view.status_banner = Some(format!(
-            "Reasoning effort levels unavailable for {}.",
-            active.model_name
-        ));
-        return Vec::new();
-    };
-    let idx = supported
-        .iter()
-        .position(|e| *e == active.desired_effort)
-        .unwrap_or(0);
-    let next = supported[(idx + 1) % supported.len()];
-    vec![HubCommand::PatchModel {
-        session_id: active.id,
-        req: PatchSessionModelRequest {
-            expected_rev: Some(active.rev),
-            model_id: None,
-            desired_effort: Some(next),
-            mode: None,
-            locked: None,
-            force_interrupt_expected_seq: None,
-        },
-    }]
+    if let Some(draft) = app.view.draft().cloned() {
+        let Some(model) = find_draft_model(&app.replica.models, draft.model_id.as_deref()).cloned()
+        else {
+            return Vec::new();
+        };
+        if !crate::queries::catalog::model_supports_reasoning(&model) {
+            app.view.status_banner = Some(format!(
+                "{} does not support reasoning effort.",
+                model.name
+            ));
+            return Vec::new();
+        }
+        if model.supported_efforts.is_empty() {
+            app.view.status_banner = Some(format!(
+                "Reasoning effort levels unavailable for {}.",
+                model.name
+            ));
+            return Vec::new();
+        }
+        let cur = draft.desired_effort.unwrap_or(EffortLevel::Medium);
+        let idx = model
+            .supported_efforts
+            .iter()
+            .position(|e| *e == cur)
+            .unwrap_or(0);
+        let next = model.supported_efforts[(idx + 1) % model.supported_efforts.len()];
+        app.view.model_efforts.insert(model.canonical_key(), next);
+        if let Some(d) = app.view.draft_mut() {
+            d.desired_effort = Some(next);
+        }
+    }
+    Vec::new()
 }
 
-pub(crate) fn cycle_active_mode(app: &App) -> Vec<HubCommand> {
-    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
-        return Vec::new();
-    };
-    let next: PermissionMode = active.mode.cycle_next();
-    vec![HubCommand::PatchModel {
-        session_id: active.id.clone(),
-        req: PatchSessionModelRequest {
-            expected_rev: Some(active.rev),
-            model_id: None,
-            desired_effort: None,
-            mode: Some(next),
-            locked: None,
-            force_interrupt_expected_seq: None,
-        },
-    }]
+pub(crate) fn cycle_active_mode(app: &mut App) -> Vec<HubCommand> {
+    if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) {
+        let next: PermissionMode = active.mode.cycle_next();
+        return vec![HubCommand::PatchModel {
+            session_id: active.id.clone(),
+            req: PatchSessionModelRequest {
+                expected_rev: Some(active.rev),
+                model_id: None,
+                desired_effort: None,
+                mode: Some(next),
+                locked: None,
+                force_interrupt_expected_seq: None,
+            },
+        }];
+    }
+    if let Some(d) = app.view.draft_mut() {
+        d.mode = d.mode.cycle_next();
+    }
+    Vec::new()
 }
 
-pub(crate) fn toggle_active_lock(app: &App) -> Vec<HubCommand> {
+pub(crate) fn toggle_active_lock(app: &mut App) -> Vec<HubCommand> {
     let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
+        if app.view.is_draft() {
+            app.view.status_banner = Some("Send a message first to lock model.".to_string());
+        }
         return Vec::new();
     };
     let next_locked = active.model_locked_by.is_none();
@@ -1002,8 +1326,12 @@ pub(crate) fn trigger_newest_undo(app: &App) -> Vec<HubCommand> {
 pub(crate) fn cancel_active_session_turn(app: &mut App) -> Vec<HubCommand> {
     let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
     else {
-        app.view.status_banner =
-            Some("Error: No active session. Press Alt+N or type /new.".to_string());
+        let msg = if app.view.is_draft() {
+            "No running task to stop."
+        } else {
+            "Error: No active session. Press Alt+N or type /new."
+        };
+        app.view.status_banner = Some(msg.to_string());
         return Vec::new();
     };
     let is_cancellable = matches!(
@@ -1024,7 +1352,7 @@ pub(crate) fn cancel_active_task(app: &mut App) -> Vec<HubCommand> {
         || (app.view.focus == FocusPane::RightDock
             && app.view.right_dock_mode == RightDockMode::Btw);
     if in_btw
-        && let Some(sid) = app.view.viewed_session_id.clone()
+        && let Some(sid) = app.view.viewed_session_id().cloned()
         && let Some(detail) = app
             .replica
             .active_detail
@@ -1049,4 +1377,30 @@ pub(crate) fn cancel_active_task(app: &mut App) -> Vec<HubCommand> {
         }
     }
     cancel_active_session_turn(app)
+}
+
+pub(crate) fn revert_active_turn(app: &mut App) -> Vec<HubCommand> {
+    let Some(sid) = app.view.viewed_session_id().cloned() else {
+        let msg = if app.view.is_draft() {
+            "Send a message first to undo."
+        } else {
+            "Error: No active session. Press Alt+N or type /new."
+        };
+        app.view.status_banner = Some(msg.to_string());
+        return Vec::new();
+    };
+    vec![HubCommand::RevertTurn(sid)]
+}
+
+pub(crate) fn redo_active_turn(app: &mut App) -> Vec<HubCommand> {
+    let Some(sid) = app.view.viewed_session_id().cloned() else {
+        let msg = if app.view.is_draft() {
+            "Send a message first to redo."
+        } else {
+            "Error: No active session. Press Alt+N or type /new."
+        };
+        app.view.status_banner = Some(msg.to_string());
+        return Vec::new();
+    };
+    vec![HubCommand::RedoTurn(sid)]
 }

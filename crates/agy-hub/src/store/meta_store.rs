@@ -214,6 +214,7 @@ pub struct SessionMetaEntry {
     pub post_compact_stale: bool,
     pub gw_status: Option<GeminiWebStatus>,
     pub busy_step: Option<String>,
+    pub reverted_turn_count: usize,
     pub btw_tabs: Vec<BtwTab>,
     pub active_btw_tab: Option<String>,
     pub external_run_anchor: Option<ExternalRunAnchor>,
@@ -259,6 +260,7 @@ impl Default for SessionMetaEntry {
             post_compact_stale: false,
             gw_status: None,
             busy_step: None,
+            reverted_turn_count: 0,
             btw_tabs: Vec::new(),
             active_btw_tab: None,
             external_run_anchor: None,
@@ -320,6 +322,7 @@ impl SessionMetaEntry {
             post_compact_stale: self.post_compact_stale,
             gw_status: self.gw_status.clone(),
             busy_step: self.busy_step.clone(),
+            reverted_turn_count: self.reverted_turn_count,
         }
     }
 
@@ -381,6 +384,7 @@ impl SessionMetaEntry {
             post_compact_stale: s.post_compact_stale,
             gw_status: s.gw_status,
             busy_step: None,
+            reverted_turn_count: s.reverted_turn_count,
             btw_tabs: p.btw_tabs,
             active_btw_tab: p.active_btw_tab,
             external_run_anchor: p.external_run_anchor,

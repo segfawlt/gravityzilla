@@ -204,11 +204,20 @@ pub(super) fn render_model_picker_modal(
             }
         }
         let active_summary_ref = active_summary(replica, view);
+        let draft_model_entry = active_summary_ref
+            .is_none()
+            .then(|| view.draft())
+            .flatten()
+            .and_then(|d| {
+                crate::reduce::action::find_draft_model(&replica.models, d.model_id.as_deref())
+            });
         let active_model_id = active_summary_ref
             .map(|s| s.model_id.as_str())
+            .or_else(|| draft_model_entry.map(|m| m.id.as_str()))
             .unwrap_or("");
         let active_provider_slug = active_summary_ref
             .map(|s| s.effective_provider_slug())
+            .or_else(|| draft_model_entry.map(|m| m.provider_slug()))
             .unwrap_or("");
 
         let mut provider_totals: BTreeMap<String, usize> = BTreeMap::new();

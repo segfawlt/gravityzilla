@@ -24,8 +24,8 @@ use crate::queries::sessions::{
     active_messages, active_summary, is_active_cwd_home, is_detail_open, shortcuts_visible,
 };
 use crate::ui::{
-    inner_h_margin, line_plain_text, render_editor_lines_with_visual,
-    render_horizontal_rule, render_toasts, trunc_to_width,
+    inner_h_margin, line_plain_text, notification_fade_and_ratio,
+    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
 };
 use crate::widgets::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
 use crate::widgets::word_edit::VimMode;
@@ -134,11 +134,23 @@ pub fn render_center_chat(
     } else {
         Vec::new()
     };
+    let visible_banner = view.status_banner.as_deref().filter(|banner| {
+        !view
+            .status_banner_timer
+            .as_ref()
+            .is_some_and(|t| t.text == *banner && now_ms >= t.expires_at_ms)
+    });
+    let is_draft_submitting = view.draft().is_some_and(|d| d.is_submitting());
     let status_chips_h = u16::from(
-        view.status_banner.is_some()
+        visible_banner.is_some()
             || !view.queued_attachments.is_empty()
             || !slash_hints.is_empty()
-            || summary.is_some_and(|s| !s.queued_prompts.is_empty() || s.gw_status.is_some()),
+            || is_draft_submitting
+            || summary.is_some_and(|s| {
+                !s.queued_prompts.is_empty()
+                    || s.gw_status.is_some()
+                    || s.reverted_turn_count > 0
+            }),
     );
     let max_editor_lines = if short_mode { 2usize } else { 4usize };
     let inner_w = inner_h_margin(area).width as usize;
@@ -185,13 +197,12 @@ pub fn render_center_chat(
     let msgs = active_messages(replica, view);
 
     let is_hydrating_active = view
-        .viewed_session_id
-        .as_ref()
+        .viewed_session_id()
         .is_some_and(|id| replica.is_hydrating(id))
         && replica
             .active_detail
             .as_ref()
-            .is_none_or(|d| Some(&d.summary.id) != view.viewed_session_id.as_ref());
+            .is_none_or(|d| Some(&d.summary.id) != view.viewed_session_id());
 
     if is_hydrating_active {
         let pl = format!("{gutter}{} Loading session…", spinner_frame(now_ms));
@@ -210,6 +221,25 @@ pub fn render_center_chat(
             "   Working in ~ (no project rules loaded) · Type /folder to pick a project folder"
         };
         let clipped = trunc_to_width(hint, t_w);
+        rows.push(RenderedTranscriptRow {
+            line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
+            plain: clipped,
+            copy_code_payload: None,
+            copy_col_start: 0,
+            copy_width: 0,
+            details_toggle: None,
+        });
+    } else if let Some(draft) = view.draft() {
+        let folder = agy_protocol::wire::format_display_path(
+            &draft.cwd,
+            view.home_dir.as_deref(),
+        );
+        let hint = if let Some(ref slug) = draft.auto_worktree_slug {
+            format!("   New chat in {folder} (worktree {slug}) · Send a message to start")
+        } else {
+            format!("   New chat in {folder} · Send a message to start")
+        };
+        let clipped = trunc_to_width(&strip_ansi_and_controls(&hint), t_w);
         rows.push(RenderedTranscriptRow {
             line: Line::from(Span::styled(clipped.clone(), th.muted_style())),
             plain: clipped,
@@ -640,7 +670,7 @@ pub fn render_center_chat(
         Paragraph::new(slice_lines).style(th.canvas_style()),
         transcript_rect,
     );
-    render_toasts(frame, chunks[0], replica, view, modal, th, hit_map);
+    render_toasts(frame, chunks[0], replica, view, modal, th, now_ms, hit_map);
 
     let gutter_rect = inner_h_margin(chunks[1]);
     if view.scroll_offset_from_bottom > 0 && gutter_rect.width > 0 {
@@ -695,6 +725,18 @@ pub fn render_center_chat(
                     Style::default().fg(to_ratatui_color(p.alert_amber)),
                 ));
             }
+            if s.reverted_turn_count > 0 {
+                chip_spans.push(Span::styled(
+                    format!("[↶ {} reverted · /redo] ", s.reverted_turn_count),
+                    Style::default().fg(to_ratatui_color(p.alert_amber)),
+                ));
+            }
+        }
+        if is_draft_submitting {
+            chip_spans.push(Span::styled(
+                format!("[{} starting chat…] ", spinner_frame(now_ms)),
+                Style::default().fg(to_ratatui_color(p.accent_primary)),
+            ));
         }
         if !view.queued_attachments.is_empty() {
             chip_spans.push(Span::styled(
@@ -702,14 +744,69 @@ pub fn render_center_chat(
                 Style::default().fg(to_ratatui_color(p.accent_secondary)),
             ));
         }
-        if let Some(ref banner) = view.status_banner {
+        if let Some(banner) = visible_banner {
             let clean = strip_ansi_and_controls(banner);
-            let st = if clean.starts_with("Error:") {
-                Style::default().fg(to_ratatui_color(p.alert_red))
+            let is_err = clean.starts_with("Error:");
+            let base_fg = if is_err {
+                p.alert_red
             } else {
-                th.muted_style()
+                p.text_muted
             };
-            chip_spans.push(Span::styled(clean, st));
+            let accent_fg = if is_err {
+                p.alert_red
+            } else {
+                p.accent_primary
+            };
+            if let Some(timer) = view
+                .status_banner_timer
+                .as_ref()
+                .filter(|t| t.text == banner)
+            {
+                let (bar_ratio, fade_alpha) =
+                    notification_fade_and_ratio(timer.started_at_ms, timer.expires_at_ms, now_ms);
+                let rem_ms = timer.expires_at_ms.saturating_sub(now_ms);
+                let bar_cells = 6usize;
+                let filled = ((bar_ratio * bar_cells as f64).ceil() as usize)
+                    .clamp(usize::from(rem_ms > 0), bar_cells);
+                let empty = bar_cells.saturating_sub(filled);
+                let (bar_st, track_st, txt_st) = if p.no_bg {
+                    let dim = if fade_alpha < 0.74 {
+                        Modifier::DIM
+                    } else {
+                        Modifier::empty()
+                    };
+                    (
+                        Style::default()
+                            .fg(to_ratatui_color(accent_fg))
+                            .add_modifier(Modifier::BOLD | dim),
+                        th.muted_style().add_modifier(dim),
+                        Style::default()
+                            .fg(to_ratatui_color(base_fg))
+                            .add_modifier(dim),
+                    )
+                } else {
+                    (
+                        Style::default()
+                            .fg(to_ratatui_color(p.canvas_bg.mix(accent_fg, fade_alpha)))
+                            .add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(to_ratatui_color(p.canvas_bg.mix(p.rule_fg, fade_alpha))),
+                        Style::default()
+                            .fg(to_ratatui_color(p.canvas_bg.mix(base_fg, fade_alpha))),
+                    )
+                };
+                chip_spans.push(Span::styled("━".repeat(filled), bar_st));
+                chip_spans.push(Span::styled("─".repeat(empty), track_st));
+                chip_spans.push(Span::raw(" "));
+                chip_spans.push(Span::styled(clean, txt_st));
+            } else {
+                let st = if is_err {
+                    Style::default().fg(to_ratatui_color(p.alert_red))
+                } else {
+                    th.muted_style()
+                };
+                chip_spans.push(Span::styled(clean, st));
+            }
             if !slash_hints.is_empty() {
                 chip_spans.push(Span::raw("  "));
             }
@@ -797,7 +894,7 @@ fn render_footer_bar(
     let detail_margin = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| &d.full_margin);
 
     let mut l1_spans: Vec<Span<'static>> = Vec::new();
@@ -893,6 +990,57 @@ fn render_footer_bar(
                 format!(" ~{}", s.git.modified),
                 th.tone_style(SemanticTone::WarningAmber, false),
             ));
+        }
+    } else if let Some(draft) = view.draft() {
+        let dir_raw = Path::new(&draft.cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&draft.cwd);
+        let dir = strip_ansi_and_controls(dir_raw);
+        let resolved_model =
+            crate::reduce::action::find_draft_model(&replica.models, draft.model_id.as_deref());
+        let model_clean = resolved_model
+            .map(|m| strip_ansi_and_controls(&m.name))
+            .or_else(|| draft.model_id.as_deref().map(strip_ansi_and_controls))
+            .unwrap_or_else(|| "default".to_string());
+        let mode_tone = match draft.mode {
+            PermissionMode::Auto => SemanticTone::AccentPrimary,
+            PermissionMode::Plan => SemanticTone::WarningAmber,
+            PermissionMode::Default => SemanticTone::AccentSecondary,
+        };
+        r1_spans.push(Span::styled(
+            draft.mode.as_str().to_string(),
+            th.tone_style(mode_tone, false),
+        ));
+        r1_spans.push(Span::styled(" · ", th.muted_style()));
+        r1_spans.push(Span::styled(
+            model_clean,
+            Style::default().fg(to_ratatui_color(p.text_primary)),
+        ));
+        let supports_reasoning = resolved_model
+            .is_some_and(crate::queries::catalog::model_supports_reasoning);
+        if supports_reasoning && let Some(eff) = draft.desired_effort {
+            r1_spans.push(Span::styled(" · ", th.muted_style()));
+            r1_spans.push(Span::styled(
+                eff.as_str().to_string(),
+                th.tone_style(SemanticTone::AccentPrimary, false),
+            ));
+        }
+        l2_spans.push(Span::styled(
+            if draft.is_submitting() {
+                "starting…"
+            } else {
+                "draft"
+            },
+            th.muted_style(),
+        ));
+        if let Some(ref slug) = draft.auto_worktree_slug {
+            r2_spans.push(Span::styled(
+                format!("{dir} (⎇ {})", strip_ansi_and_controls(slug)),
+                th.muted_style(),
+            ));
+        } else {
+            r2_spans.push(Span::styled(dir, th.muted_style()));
         }
     } else {
         r1_spans.push(Span::styled("idle", th.muted_style()));

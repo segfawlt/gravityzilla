@@ -33,6 +33,7 @@ use crate::providers::gemini_web::{
 use crate::store::meta_store::MetaState;
 use crate::{AppContext, now_ms};
 
+#[derive(Debug)]
 pub(crate) enum CoordinatorErr {
     Empty(StatusCode),
     Json(StatusCode, serde_json::Value),
@@ -71,6 +72,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) next_btw_turn_gen: u64,
     pub(crate) btw_tasks: BTreeMap<String, ActiveBtwTask>,
     pub(crate) last_margin_emitted: Option<MarginSummary>,
+    pub(crate) last_margin_sync_ms: u64,
 }
 
 /// Encapsulates mutable per-session runtime state, interactive waiters, worker
@@ -551,7 +553,7 @@ pub(crate) fn apply_promoted_switch(
         actions: Vec::new(),
         created_at_ms: now,
         updated_at_ms: now,
-        expires_at_ms: Some(now + 4_000),
+        expires_at_ms: Some(now + 3_000),
         resolved: false,
     });
     meta.emit(HubPayload::Toast { event: ev });
@@ -708,7 +710,7 @@ pub(crate) async fn handle_acp_send_prompt_error(
             actions: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
-            expires_at_ms: Some(now + 8_000),
+            expires_at_ms: Some(now + 3_000),
             resolved: false,
         });
         meta.emit(HubPayload::Toast { event: tev });
@@ -783,6 +785,96 @@ impl AppContext {
                 .and_then(|rt| rt.active_prompt_msg_id.as_deref())
                 == Some(message_id)
         })
+    }
+
+    pub(crate) fn sync_session_margin_from_disk(
+        &self,
+        sid: &SessionId,
+        invalidate_cache: bool,
+    ) -> Option<MarginSummary> {
+        let acp_cid = self
+            .meta_store
+            .read()
+            .sessions
+            .get(sid)
+            .and_then(|entry| entry.acp_session_id.clone())?;
+        if invalidate_cache {
+            self.disk_cache.invalidate_session(&acp_cid);
+        }
+        let (full_margin, tasks, _) = self.load_margin_and_tasks_for_session(Some(&acp_cid));
+        let now = now_ms();
+        let (summary_changed, persisted) = {
+            let mut meta = self.meta_store.write();
+            if !meta
+                .sessions
+                .get(sid)
+                .is_some_and(|e| e.acp_session_id.as_deref() == Some(acp_cid.as_str()))
+            {
+                return None;
+            }
+            let margin_changed = self.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.entry(sid.clone()).or_default();
+                rt.last_margin_sync_ms = now;
+                let ch = rt.last_margin_emitted.as_ref() != Some(&full_margin);
+                if ch {
+                    rt.last_margin_emitted = Some(full_margin.clone());
+                }
+                ch
+            });
+            let mut changed = false;
+            if let Some(entry) = meta.sessions.get_mut(sid) {
+                let mut preview = full_margin.to_preview();
+                let is_busy = matches!(
+                    entry.phase,
+                    SessionPhase::Working | SessionPhase::WaitingInput
+                );
+                if is_busy {
+                    preview.outcome_label = None;
+                    preview.outcome_kind = None;
+                    if preview.steps_total == 0 && entry.margin_preview.steps_total > 0 {
+                        preview.steps_done = entry.margin_preview.steps_done;
+                        preview.steps_total = entry.margin_preview.steps_total;
+                    }
+                }
+                let merged = if is_busy {
+                    let mut m = tasks;
+                    for existing in &entry.bg_tasks {
+                        if !m.iter().any(|t| t.id == existing.id) {
+                            m.push(existing.clone());
+                        }
+                    }
+                    m
+                } else {
+                    tasks
+                };
+                if entry.margin_preview != preview || entry.bg_tasks != merged {
+                    entry.margin_preview = preview;
+                    entry.bg_tasks = merged;
+                    entry.rev = entry.rev.saturating_add(1);
+                    changed = true;
+                }
+            }
+            if changed && let Some(summary) = meta.to_summary_lite(sid) {
+                meta.mark_dirty(false);
+                meta.emit(HubPayload::SessionUpsert { session: summary });
+            }
+            if margin_changed {
+                meta.emit(HubPayload::MarginUpdated {
+                    session_id: sid.clone(),
+                    margin: full_margin.clone(),
+                });
+            }
+            (changed, changed.then(|| meta.to_persisted_meta_file()))
+        };
+        if let Some(p) = persisted {
+            if invalidate_cache {
+                self.persist_meta_snapshot(&p);
+            } else {
+                self.schedule_debounced_meta_persist();
+            }
+        }
+        let _ = summary_changed;
+        Some(full_margin)
     }
 
     pub fn spawn_acp_turn(&self, init: AcpSessionInit, job: AcpPromptJob) {

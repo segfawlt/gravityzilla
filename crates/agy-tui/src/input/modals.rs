@@ -269,6 +269,7 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
             }
             if let KeyCode::Char(ch) = key.code
                 && !ctrl
+                && !ch.is_control()
             {
                 text_editor.insert_char(ch);
                 commit_editor(*field_idx, values, text_editor);
@@ -447,7 +448,7 @@ pub(crate) fn handle_confirm_delete_key(app: &mut App, key: KeyEvent) -> Vec<Hub
                 AppModal::ConfirmDelete { targets } => targets,
                 _ => Vec::new(),
             };
-            let viewed = app.view.viewed_session_id.clone();
+            let viewed = app.view.viewed_session_id().cloned();
             let mut rest = Vec::new();
             let mut last_viewed = Vec::new();
             for (sid, _, rev) in targets {
@@ -499,6 +500,7 @@ pub(crate) fn handle_rename_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                 && !crate::input::keymap::apply_readline_key(editor, key, app.view.kitty_enhanced)
                 && let KeyCode::Char(ch) = key.code
                 && !ctrl
+                && !ch.is_control()
             {
                 editor.insert_char(ch);
             }
@@ -562,6 +564,7 @@ pub(crate) fn handle_saved_sessions_key(app: &mut App, key: KeyEvent) -> Vec<Hub
                     AgyCommandRequest::LoadSavedSession {
                         acp_session_id: entry.acp_session_id,
                         cwd: entry.cwd,
+                        title: Some(entry.title),
                     },
                 )];
             }
@@ -625,7 +628,9 @@ pub(crate) fn confirm_home_dir_guard_choice(app: &mut App, choice: usize, now_ms
             Vec::new()
         }
         _ => {
-            if let Some(sid) = app.view.viewed_session_id.clone() {
+            if let Some(d) = app.view.draft_mut() {
+                d.home_guard_approved = true;
+            } else if let Some(sid) = app.view.viewed_session_id().cloned() {
                 app.view.home_guard_approved_sessions.insert(sid);
             }
             app.modal = AppModal::None;
@@ -697,6 +702,7 @@ pub(crate) fn handle_triage_editor_key(app: &mut App, key: KeyEvent) -> Vec<HubC
                 if !crate::input::keymap::apply_readline_key(&mut te.cluster_editor, key, app.view.kitty_enhanced)
                     && let KeyCode::Char(ch) = key.code
                     && !ctrl
+                    && !ch.is_control()
                 {
                     te.cluster_editor.insert_char(ch);
                 }
@@ -734,6 +740,51 @@ pub(crate) fn handle_triage_editor_key(app: &mut App, key: KeyEvent) -> Vec<HubC
 
 pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     app.view.frozen_slots.freeze(now_ms);
+    let km = app.view.ui_config.keymaps.clone();
+    if app.view.fullscreen_board {
+        app.modal = AppModal::None;
+        if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
+            return Vec::new();
+        }
+        app.view.board_filter_open = false;
+        if crate::input::keymap::key_matches(&key, &km.toggle_session_board) {
+            return crate::input::board::toggle_session_board(app, now_ms);
+        }
+        if crate::input::keymap::key_matches(&key, &km.fullscreen_btw) {
+            crate::input::board::toggle_fullscreen_btw(app);
+            return Vec::new();
+        }
+        return match key.code {
+            KeyCode::Char('K') => {
+                app.modal = AppModal::KeymapHelp;
+                Vec::new()
+            }
+            KeyCode::Char('s') => {
+                crate::reduce::action::open_switcher(app, "", now_ms);
+                Vec::new()
+            }
+            KeyCode::Char('n') => {
+                let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+                crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
+            }
+            KeyCode::Enter
+            | KeyCode::Char(' ')
+            | KeyCode::Tab
+            | KeyCode::Char(
+                '/' | 'm' | 'z' | 'f' | 'a' | 'r' | 'e' | 'w' | 'W' | 'p' | 'P' | 'v' | 'x' | 'X'
+                | 'u' | 'd' | 'h' | 'j' | 'k' | 'l' | '{' | '}' | 'g' | 'G' | '?',
+            )
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown => crate::input::board::handle_board_key(app, key, now_ms),
+            _ => Vec::new(),
+        };
+    }
     if let AppModal::Leader { group_filter } = &mut app.modal {
         match key.code {
             KeyCode::Char('?') => {
@@ -769,7 +820,13 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
 
     let is_gw = crate::queries::sessions::is_active_session_gw(&app.replica, &app.view);
     app.modal = AppModal::None;
+    if app.replica.pending_dialogs.is_empty()
+        && crate::input::keymap::key_matches(&key, &km.toggle_session_board)
+    {
+        return crate::input::board::toggle_session_board(app, now_ms);
+    }
     match key.code {
+        KeyCode::Char('B') => crate::input::board::toggle_session_board(app, now_ms),
         KeyCode::Char('1') => crate::input::slash::dispatch_slash_command(app, SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Auto)),
             now_ms,),
         KeyCode::Char('2') => crate::input::slash::dispatch_slash_command(app, SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Plan)),
@@ -781,11 +838,8 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('n') => {
-            let cwd = app
-                .active_summary()
-                .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| app.view.default_cwd.clone());
-            crate::reduce::action::create_new_session_in_cwd(app, cwd, None)
+            let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
         }
         KeyCode::Char('r') if is_gw => {
             crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Reload), now_ms)
@@ -793,8 +847,12 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         KeyCode::Char('t') => {
             if is_gw {
                 crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Status), now_ms)
+            } else if app.view.is_draft() {
+                app.view.status_banner =
+                    Some("Send a message first to tag or triage this chat.".to_string());
+                Vec::new()
             } else {
-                if let Some(sid) = app.view.viewed_session_id.clone() {
+                if let Some(sid) = app.view.viewed_session_id().cloned() {
                     crate::reduce::action::open_triage_editor(app, sid);
                 }
                 Vec::new()
@@ -885,7 +943,9 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('x') => {
-            if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
+            if app.view.is_draft() {
+                crate::reduce::action::close_active_draft(app, now_ms)
+            } else if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
                 crate::reduce::action::explicit_close_targets(app, vec![active])
             } else {
                 Vec::new()
@@ -914,6 +974,13 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
                 crate::reduce::action::open_confirm_delete(app, active.id, active.title, active.rev);
             }
             Vec::new()
+        }
+        KeyCode::Char('u')
+            if !app.view.fullscreen_btw
+                && !(app.view.focus == FocusPane::RightDock
+                    && app.view.right_dock_mode == RightDockMode::Btw) =>
+        {
+            crate::reduce::action::revert_active_turn(app)
         }
         KeyCode::Char('z') => crate::reduce::action::trigger_newest_undo(app),
         KeyCode::Char('c') if !app.view.fullscreen_board => {
@@ -1054,14 +1121,7 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
         return Vec::new();
     }
 
-    crate::reduce::action::stage_pending_folder_draft(
-        app,
-        crate::queries::sessions::normalize_clean_path_for_mode(
-            Path::new(&resolved_cwd),
-            app.view.is_remote,
-        ),
-    );
-    crate::reduce::action::create_new_session_in_cwd(app, resolved_cwd, parsed.worktree_slug)
+    crate::reduce::action::open_draft_session_in_cwd(app, resolved_cwd, parsed.worktree_slug, true)
 }
 
 pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
@@ -1136,7 +1196,7 @@ pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64
             fp.filtered = fp.candidates.clone();
             Vec::new()
         }
-        KeyCode::Char('w' | 'W') if ctrl => {
+        _ if crate::input::keymap::is_word_backspace_key(&key) => {
             let mut ed = TextEditor::with_text(fp.query.clone());
             ed.delete_word_back();
             fp.query = ed.text;
@@ -1147,14 +1207,8 @@ pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64
                 cwd: Some(cur_cwd),
             }]
         }
-        KeyCode::Backspace => {
-            if ctrl || alt {
-                let mut ed = TextEditor::with_text(fp.query.clone());
-                ed.delete_word_back();
-                fp.query = ed.text;
-            } else {
-                fp.query.pop();
-            }
+        _ if crate::input::keymap::is_plain_backspace_key(&key) => {
+            fp.query.pop();
             fp.selected_idx = 0;
             fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
             vec![HubCommand::FetchFolders {
@@ -1162,7 +1216,7 @@ pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64
                 cwd: Some(cur_cwd),
             }]
         }
-        KeyCode::Char(ch) if !ctrl && !alt => {
+        KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
             fp.query.push(ch);
             fp.selected_idx = 0;
             fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
@@ -1241,16 +1295,10 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 }
                 return close_selected_switcher_sessions(app);
             }
-            KeyCode::Char('h' | 'H') if search_mode => {
-                let mut q = app.view.switcher.query.clone();
-                if app.view.kitty_enhanced {
-                    let mut ed = TextEditor::with_text(q);
-                    ed.delete_word_back();
-                    q = ed.text;
-                } else {
-                    q.pop();
-                }
-                app.view.switcher.set_query(q, &all_sessions, now_ms);
+            _ if search_mode && crate::input::keymap::is_word_backspace_key(&key) => {
+                let mut ed = TextEditor::with_text(app.view.switcher.query.clone());
+                ed.delete_word_back();
+                app.view.switcher.set_query(ed.text, &all_sessions, now_ms);
                 return Vec::new();
             }
             KeyCode::Char('u' | 'U') => {
@@ -1344,20 +1392,36 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 }
                 Vec::new()
             }
-            KeyCode::Backspace => {
+            _ if crate::input::keymap::is_word_backspace_key(&key) => {
+                let mut ed = TextEditor::with_text(app.view.switcher.query.clone());
+                ed.delete_word_back();
+                app.view.switcher.set_query(ed.text, &all_sessions, now_ms);
+                Vec::new()
+            }
+            _ if crate::input::keymap::is_plain_backspace_key(&key) => {
                 let mut q = app.view.switcher.query.clone();
-                if ctrl || alt {
-                    let mut ed = TextEditor::with_text(q);
-                    ed.delete_word_back();
-                    q = ed.text;
-                } else {
-                    q.pop();
-                }
+                q.pop();
                 app.view.switcher.set_query(q, &all_sessions, now_ms);
                 Vec::new()
             }
             KeyCode::Enter => {
                 let mode = parse_switcher_query(&app.view.switcher.query);
+                let actionable_indices: Vec<usize> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, it)| match it {
+                        DisplaySwitcherItem::HiddenEmptyToggle { .. } => None,
+                        DisplaySwitcherItem::Session { row, .. } if row.tombstoned => None,
+                        _ => Some(i),
+                    })
+                    .collect();
+                if !matches!(mode, SwitcherMode::StatusFilter { .. })
+                    && !app.view.switcher.query.trim().is_empty()
+                    && actionable_indices.len() == 1
+                {
+                    app.view.switcher.selected_idx = actionable_indices[0];
+                    return activate_selected_switcher_item(app, &items, now_ms);
+                }
                 let lock_filter = match mode {
                     SwitcherMode::Sessions { ref query } => !query.trim().is_empty(),
                     SwitcherMode::StatusFilter { .. } => true,
@@ -1376,7 +1440,7 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                     activate_selected_switcher_item(app, &items, now_ms)
                 }
             }
-            KeyCode::Char(ch) if !ctrl => {
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
                 let mut q = app.view.switcher.query.clone();
                 q.push(ch);
                 app.view.switcher.set_query(q, &all_sessions, now_ms);
@@ -1534,26 +1598,31 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 let cwd = selected_switcher_session(app, &items)
                     .and_then(|(id, _, _)| app.replica.sessions.get(&id))
                     .map(|s| s.cwd.clone())
-                    .or_else(|| crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.cwd.clone()))
-                    .unwrap_or_else(|| app.view.default_cwd.clone());
-                crate::reduce::action::create_new_session_in_cwd(app, cwd, None)
+                    .unwrap_or_else(|| {
+                        crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string()
+                    });
+                crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
             }
             KeyCode::Char('f') => {
-                let parent_id = selected_switcher_session(app, &items)
+                let Some(parent_id) = selected_switcher_session(app, &items)
                     .map(|(id, _, _)| id.0)
-                    .or_else(|| app.view.viewed_session_id.as_ref().map(|id| id.0.clone()));
-                let cwd = app
-                    .active_summary()
-                    .map(|s| s.cwd.clone())
-                    .unwrap_or_else(|| app.view.default_cwd.clone());
+                    .or_else(|| app.view.viewed_session_id().map(|id| id.0.clone()))
+                else {
+                    app.modal = AppModal::None;
+                    app.view.status_banner =
+                        Some("Send a message first to fork this chat.".to_string());
+                    return Vec::new();
+                };
+                let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
                 app.modal = AppModal::None;
                 vec![HubCommand::CreateSession(CreateSessionRequest {
                     cwd,
                     title: None,
                     auto_worktree_slug: None,
-                    parent_id,
+                    parent_id: Some(parent_id),
                     model_id: crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone()),
                     organizer_triage: false,
+                    ..Default::default()
                 })]
             }
             KeyCode::Char('r' | 'R') => {
@@ -1654,7 +1723,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                 .sessions
                 .get(&sid)
                 .is_some_and(|s| s.lifecycle.is_archived());
-            let carried = if app.view.viewed_session_id.as_ref() != Some(&sid) {
+            let carried = if app.view.viewed_session_id() != Some(&sid) {
                 crate::reduce::action::take_unsent_home_draft_if_any(app)
             } else {
                 None
@@ -1670,15 +1739,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
             cmds
         }
         DisplaySwitcherItem::CreateWorktree { cwd, slug } => {
-            app.modal = AppModal::None;
-            vec![HubCommand::CreateSession(CreateSessionRequest {
-                cwd: cwd.clone(),
-                title: None,
-                auto_worktree_slug: slug.clone(),
-                parent_id: None,
-                model_id: crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone()),
-                organizer_triage: false,
-            })]
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd.clone(), slug.clone(), true)
         }
         DisplaySwitcherItem::WebChat(entry) => {
             app.modal = AppModal::None;
@@ -1703,14 +1764,12 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
         DisplaySwitcherItem::ActionCmd { id, .. } => {
             app.modal = AppModal::None;
             match *id {
-                "new" => vec![HubCommand::CreateSession(CreateSessionRequest {
-                    cwd: app.view.default_cwd.clone(),
-                    title: None,
-                    auto_worktree_slug: None,
-                    parent_id: None,
-                    model_id: None,
-                    organizer_triage: false,
-                })],
+                "new" => crate::reduce::action::open_draft_session_in_cwd(
+                    app,
+                    crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string(),
+                    None,
+                    false,
+                ),
                 "folder" => crate::reduce::action::open_folder_picker(app, true, false, now_ms),
                 "btw" => {
                     app.view.right_dock_mode = match app.view.right_dock_mode {
@@ -1724,7 +1783,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                     Vec::new()
                 }
                 "triage" => {
-                    if let Some(sid) = app.view.viewed_session_id.clone() {
+                    if let Some(sid) = app.view.viewed_session_id().cloned() {
                         crate::reduce::action::open_triage_editor(app, sid);
                     }
                     Vec::new()
@@ -1738,12 +1797,17 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                     Vec::new()
                 }
                 "lock" => crate::reduce::action::toggle_active_lock(app),
-                "archive" => app
-                    .view
-                    .viewed_session_id
-                    .clone()
-                    .map(|sid| vec![HubCommand::ArchiveSession(sid)])
-                    .unwrap_or_default(),
+                "archive" => {
+                    if app.view.is_draft() {
+                        crate::reduce::action::close_active_draft(app, now_ms)
+                    } else {
+                        app.view
+                            .viewed_session_id()
+                            .cloned()
+                            .map(|sid| vec![HubCommand::ArchiveSession(sid)])
+                            .unwrap_or_default()
+                    }
+                }
                 "quit" => {
                     app.should_quit = true;
                     vec![HubCommand::Quit]
@@ -1791,6 +1855,43 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
         } else {
             sel_idx
         };
+        let apply_single = key.code == KeyCode::Enter
+            && !ctrl
+            && !alt
+            && !config_mode
+            && row_len == 1
+            && matches!(
+                &app.modal,
+                AppModal::ModelPicker(mp) if !mp.query.trim().is_empty()
+            );
+        if apply_single
+            && let Some(PickerRow::Model { model, .. }) = rows.first()
+        {
+            if let Some(active) =
+                crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
+            {
+                let eff =
+                    crate::queries::catalog::preview_effort_opt(&app.view, model, preview_effort);
+                let force_seq = shift.then_some(app.replica.last_seq);
+                app.modal = AppModal::None;
+                return vec![HubCommand::PatchModel {
+                    session_id: active.id,
+                    req: PatchSessionModelRequest {
+                        expected_rev: Some(active.rev),
+                        model_id: Some(model.canonical_key()),
+                        desired_effort: eff,
+                        mode: None,
+                        locked: None,
+                        force_interrupt_expected_seq: force_seq,
+                    },
+                }];
+            } else if app.view.is_draft() {
+                let model = model.clone();
+                crate::reduce::action::apply_draft_model_selection(app, &model, preview_effort);
+                app.modal = AppModal::None;
+                return Vec::new();
+            }
+        }
         let AppModal::ModelPicker(ref mut mp) = app.modal else {
             return Vec::new();
         };
@@ -1872,34 +1973,16 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                 }
                 Vec::new()
             }
-            KeyCode::Backspace => {
-                if ctrl || alt {
-                    let mut ed = TextEditor::with_text(mp.query.clone());
-                    ed.delete_word_back();
-                    mp.query = ed.text;
-                } else {
-                    mp.query.pop();
-                }
-                mp.selected_idx = 0;
-                mp.provider_cursor_idx = 0;
-                Vec::new()
-            }
-            KeyCode::Char('h' | 'H') if ctrl => {
-                if app.view.kitty_enhanced {
-                    let mut ed = TextEditor::with_text(mp.query.clone());
-                    ed.delete_word_back();
-                    mp.query = ed.text;
-                } else {
-                    mp.query.pop();
-                }
-                mp.selected_idx = 0;
-                mp.provider_cursor_idx = 0;
-                Vec::new()
-            }
-            KeyCode::Char('w' | 'W') if ctrl => {
+            _ if crate::input::keymap::is_word_backspace_key(&key) => {
                 let mut ed = TextEditor::with_text(mp.query.clone());
                 ed.delete_word_back();
                 mp.query = ed.text;
+                mp.selected_idx = 0;
+                mp.provider_cursor_idx = 0;
+                Vec::new()
+            }
+            _ if crate::input::keymap::is_plain_backspace_key(&key) => {
+                mp.query.pop();
                 mp.selected_idx = 0;
                 mp.provider_cursor_idx = 0;
                 Vec::new()
@@ -1910,7 +1993,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                 mp.provider_cursor_idx = 0;
                 Vec::new()
             }
-            KeyCode::Char(ch) if !ctrl && !alt => {
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
                 mp.query.push(ch);
                 mp.selected_idx = 0;
                 mp.provider_cursor_idx = 0;
@@ -2444,23 +2527,39 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
             };
             match row {
                 PickerRow::Model { model, .. } => {
-                    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() else {
-                        return Vec::new();
-                    };
-                    let eff = crate::queries::catalog::preview_effort_opt(&app.view, model, preview_effort);
-                    let force_seq = shift.then_some(app.replica.last_seq);
-                    app.modal = AppModal::None;
-                    vec![HubCommand::PatchModel {
-                        session_id: active.id,
-                        req: PatchSessionModelRequest {
-                            expected_rev: Some(active.rev),
-                            model_id: Some(model.canonical_key()),
-                            desired_effort: eff,
-                            mode: None,
-                            locked: None,
-                            force_interrupt_expected_seq: force_seq,
-                        },
-                    }]
+                    if let Some(active) =
+                        crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
+                    {
+                        let eff = crate::queries::catalog::preview_effort_opt(
+                            &app.view,
+                            model,
+                            preview_effort,
+                        );
+                        let force_seq = shift.then_some(app.replica.last_seq);
+                        app.modal = AppModal::None;
+                        vec![HubCommand::PatchModel {
+                            session_id: active.id,
+                            req: PatchSessionModelRequest {
+                                expected_rev: Some(active.rev),
+                                model_id: Some(model.canonical_key()),
+                                desired_effort: eff,
+                                mode: None,
+                                locked: None,
+                                force_interrupt_expected_seq: force_seq,
+                            },
+                        }]
+                    } else if app.view.is_draft() {
+                        let model = model.clone();
+                        crate::reduce::action::apply_draft_model_selection(
+                            app,
+                            &model,
+                            preview_effort,
+                        );
+                        app.modal = AppModal::None;
+                        Vec::new()
+                    } else {
+                        Vec::new()
+                    }
                 }
             }
         }

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
-use agy_protocol::session::{AttachmentPayload, EffortLevel, SessionId};
+use agy_protocol::session::{EffortLevel, SessionId};
 use agy_protocol::wire::{FolderCandidateDto, SavedAcpSessionEntry};
 
 use crate::widgets::picker_state::PickerConfigTab;
@@ -16,13 +15,6 @@ pub struct FolderPickerState {
     pub started_in_folder_mode: bool,
     pub return_to_web_chat: bool,
     pub last_click: Option<(usize, u64)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingFolderDraft {
-    pub target_cwd: PathBuf,
-    pub text: String,
-    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

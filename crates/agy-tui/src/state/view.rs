@@ -4,21 +4,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agy_protocol::config_dto::PiAgyConfig;
 use agy_protocol::session::{
-    AttachmentPayload, EffortLevel, ModelEntry, SessionId, SessionPhase, SessionSummaryLite,
-    ToastRecord, ToastSeverity, WebChatImportEntry,
+    AttachmentPayload, EffortLevel, ModelEntry, PermissionMode, SessionId, SessionPhase,
+    SessionSummaryLite, ToastRecord, ToastSeverity, WebChatImportEntry,
 };
 use agy_protocol::triage::{BoardColumn, TriageBucket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use ratatui::layout::Rect;
 
-use crate::state::modal::PendingFolderDraft;
 use crate::widgets::switcher_state::{SwitcherRow, SwitcherState};
 use crate::widgets::visual_select::VisualRangeSelection;
 use crate::widgets::word_edit::{TextEditor, clamp_char_boundary};
 
 pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
 pub const BARE_ALT_MAX_MS: u64 = 250;
-pub const COPY_TOAST_TTL_MS: u64 = 2_500;
+pub const NOTIFICATION_TTL_MS: u64 = 3_000;
+pub const COPY_TOAST_TTL_MS: u64 = NOTIFICATION_TTL_MS;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBannerTimer {
+    pub text: String,
+    pub started_at_ms: u64,
+    pub expires_at_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightDockMode {
@@ -326,7 +333,8 @@ pub struct UiHitMap {
     pub last_detail_key: Option<(String, bool)>,
     pub left_card_hitboxes: Vec<(Rect, SessionId)>,
     pub dock_tab_hitboxes: Vec<(Rect, RightDockTabHit)>,
-    pub leader_hitboxes: Vec<(Rect, char)>,
+    pub leader_modal_rect: Option<Rect>,
+    pub leader_hitboxes: Vec<(Rect, KeyEvent)>,
     pub switcher_row_hitboxes: Vec<(Rect, usize)>,
     pub picker_row_hitboxes: Vec<(Rect, usize)>,
     pub home_guard_hitboxes: Vec<(Rect, usize)>,
@@ -517,9 +525,35 @@ impl FrozenSlotMap {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftSession {
+    pub cwd: String,
+    pub auto_worktree_slug: Option<String>,
+    pub model_id: Option<String>,
+    pub desired_effort: Option<EffortLevel>,
+    pub mode: PermissionMode,
+    pub home_guard_approved: bool,
+    pub submission_id: Option<u64>,
+}
+
+impl DraftSession {
+    pub fn is_submitting(&self) -> bool {
+        self.submission_id.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ViewedChat {
+    #[default]
+    None,
+    Session(SessionId),
+    Draft(DraftSession),
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientViewState {
-    pub viewed_session_id: Option<SessionId>,
+    pub viewed_chat: ViewedChat,
+    pub last_viewed_session_id: Option<SessionId>,
     pub focus: FocusPane,
     pub show_left_sidebar: bool,
     pub show_right_dock: bool,
@@ -553,12 +587,12 @@ pub struct ClientViewState {
     pub last_detail_key: Option<(String, bool)>,
     pub leader_pinned: bool,
     pub status_banner: Option<String>,
+    pub status_banner_timer: Option<StatusBannerTimer>,
     pub local_toasts: Vec<ToastRecord>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
     pub is_remote: bool,
     pub home_guard_approved_sessions: HashSet<SessionId>,
-    pub pending_folder_draft: Option<PendingFolderDraft>,
     pub kitty_enhanced: bool,
     pub bare_alt: BareAltDetector,
     pub drag_selection: PaneDragSelection,
@@ -590,7 +624,8 @@ pub struct ClientViewState {
 impl ClientViewState {
     pub fn new(default_cwd: String, home_dir: Option<PathBuf>) -> Self {
         Self {
-            viewed_session_id: None,
+            viewed_chat: ViewedChat::None,
+            last_viewed_session_id: None,
             focus: FocusPane::CenterComposer,
             show_left_sidebar: true,
             show_right_dock: true,
@@ -624,12 +659,12 @@ impl ClientViewState {
             last_detail_key: None,
             leader_pinned: false,
             status_banner: None,
+            status_banner_timer: None,
             local_toasts: Vec::new(),
             default_cwd,
             home_dir,
             is_remote: false,
             home_guard_approved_sessions: HashSet::new(),
-            pending_folder_draft: None,
             kitty_enhanced: false,
             bare_alt: BareAltDetector::new(),
             drag_selection: PaneDragSelection::default(),
@@ -705,6 +740,54 @@ impl ClientViewState {
         });
     }
 
+    pub fn set_status_banner(&mut self, msg: impl Into<String>, now_ms: u64) {
+        let text = msg.into();
+        let persistent = text.starts_with("SSE ") && text.contains("reconnecting");
+        if persistent {
+            self.status_banner_timer = None;
+        } else {
+            self.status_banner_timer = Some(StatusBannerTimer {
+                text: text.clone(),
+                started_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(NOTIFICATION_TTL_MS),
+            });
+        }
+        self.status_banner = Some(text);
+    }
+
+    pub fn sync_status_banner_timer(&mut self, now_ms: u64) {
+        let Some(text) = self.status_banner.as_deref() else {
+            self.status_banner_timer = None;
+            return;
+        };
+        if text.starts_with("SSE ") && text.contains("reconnecting") {
+            self.status_banner_timer = None;
+            return;
+        }
+        let matches = self
+            .status_banner_timer
+            .as_ref()
+            .is_some_and(|t| t.text == text);
+        if !matches {
+            self.status_banner_timer = Some(StatusBannerTimer {
+                text: text.to_string(),
+                started_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(NOTIFICATION_TTL_MS),
+            });
+        }
+    }
+
+    pub fn prune_expired_status_banner(&mut self, now_ms: u64) {
+        if self
+            .status_banner_timer
+            .as_ref()
+            .is_some_and(|t| now_ms >= t.expires_at_ms)
+        {
+            self.status_banner = None;
+            self.status_banner_timer = None;
+        }
+    }
+
     pub fn prune_expired_local_toasts(&mut self, now_ms: u64) {
         self.local_toasts
             .retain(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp));
@@ -734,37 +817,91 @@ impl ClientViewState {
         self.ui_config_loaded = true;
     }
 
-    pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {
-        if self.viewed_session_id.as_ref() == next_id {
+    pub fn viewed_session_id(&self) -> Option<&SessionId> {
+        match &self.viewed_chat {
+            ViewedChat::Session(id) => Some(id),
+            ViewedChat::None | ViewedChat::Draft(_) => None,
+        }
+    }
+
+    pub fn draft(&self) -> Option<&DraftSession> {
+        match &self.viewed_chat {
+            ViewedChat::Draft(d) => Some(d),
+            ViewedChat::None | ViewedChat::Session(_) => None,
+        }
+    }
+
+    pub fn draft_mut(&mut self) -> Option<&mut DraftSession> {
+        match &mut self.viewed_chat {
+            ViewedChat::Draft(d) => Some(d),
+            ViewedChat::None | ViewedChat::Session(_) => None,
+        }
+    }
+
+    pub fn is_draft(&self) -> bool {
+        matches!(self.viewed_chat, ViewedChat::Draft(_))
+    }
+
+    fn save_active_session_drafts(&mut self) {
+        let Some(prev_id) = self.viewed_session_id().cloned() else {
             return;
+        };
+        if self.composer_editor.text.is_empty() {
+            self.session_drafts.remove(&prev_id);
+        } else {
+            self.session_drafts.insert(
+                prev_id.clone(),
+                (
+                    self.composer_editor.text.clone(),
+                    self.composer_editor.cursor,
+                ),
+            );
         }
-        if let Some(prev_id) = self.viewed_session_id.clone() {
-            if self.composer_editor.text.is_empty() {
-                self.session_drafts.remove(&prev_id);
-            } else {
-                self.session_drafts.insert(
-                    prev_id.clone(),
-                    (
-                        self.composer_editor.text.clone(),
-                        self.composer_editor.cursor,
-                    ),
-                );
-            }
-            if self.btw_editor.text.is_empty() {
-                self.btw_drafts.remove(&prev_id);
-            } else {
-                self.btw_drafts.insert(
-                    prev_id.clone(),
-                    (self.btw_editor.text.clone(), self.btw_editor.cursor),
-                );
-            }
-            if self.queued_attachments.is_empty() {
-                self.attachment_drafts.remove(&prev_id);
-            } else {
-                self.attachment_drafts
-                    .insert(prev_id, std::mem::take(&mut self.queued_attachments));
-            }
+        if self.btw_editor.text.is_empty() {
+            self.btw_drafts.remove(&prev_id);
+        } else {
+            self.btw_drafts.insert(
+                prev_id.clone(),
+                (self.btw_editor.text.clone(), self.btw_editor.cursor),
+            );
         }
+        if self.queued_attachments.is_empty() {
+            self.attachment_drafts.remove(&prev_id);
+        } else {
+            self.attachment_drafts
+                .insert(prev_id.clone(), std::mem::take(&mut self.queued_attachments));
+        }
+        self.last_viewed_session_id = Some(prev_id);
+    }
+
+    pub fn open_draft_chat(&mut self, draft: DraftSession, preserve_composer: bool) {
+        self.save_active_session_drafts();
+        self.composer_editor.reset_transient_vim_state();
+        self.btw_editor.reset_transient_vim_state();
+        if !preserve_composer {
+            self.composer_editor.clear();
+            self.btw_editor.clear();
+            self.queued_attachments.clear();
+        }
+        self.composer_editor.enter_insert_mode();
+        self.btw_editor.enter_insert_mode();
+        self.scroll_offset_from_bottom = 0;
+        self.margin_scroll = 0;
+        self.btw_scroll = 0;
+        self.visual_select.clear();
+        self.fullscreen_btw = false;
+        self.right_dock_mode = RightDockMode::Margin;
+        self.viewed_chat = ViewedChat::Draft(draft);
+        self.switcher.active_session_id = None;
+    }
+
+    pub fn switch_session_draft(&mut self, next_id: Option<&SessionId>) {
+        match (&self.viewed_chat, next_id) {
+            (ViewedChat::Session(cur), Some(nid)) if cur == nid => return,
+            (ViewedChat::None, None) => return,
+            _ => {}
+        }
+        self.save_active_session_drafts();
         self.composer_editor.reset_transient_vim_state();
         self.btw_editor.reset_transient_vim_state();
         if let Some(nid) = next_id
@@ -788,7 +925,13 @@ impl ClientViewState {
             .unwrap_or_default();
         self.composer_editor.enter_insert_mode();
         self.btw_editor.enter_insert_mode();
-        self.viewed_session_id = next_id.cloned();
+        self.viewed_chat = match next_id {
+            Some(nid) => {
+                self.last_viewed_session_id = Some(nid.clone());
+                ViewedChat::Session(nid.clone())
+            }
+            None => ViewedChat::None,
+        };
         self.switcher.active_session_id = next_id.map(|id| id.0.clone());
     }
 
@@ -797,6 +940,9 @@ impl ClientViewState {
         self.btw_drafts.remove(session_id);
         self.attachment_drafts.remove(session_id);
         self.home_guard_approved_sessions.remove(session_id);
+        if self.last_viewed_session_id.as_ref() == Some(session_id) {
+            self.last_viewed_session_id = None;
+        }
     }
 }
 

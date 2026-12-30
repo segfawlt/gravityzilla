@@ -19,9 +19,12 @@ use crate::queries::sessions::{
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{BoardViewMode, ClientViewState, UiHitMap};
 use crate::theme::{SemanticTone, ThemeStyles, to_ratatui_color};
-use crate::ui::margin_dock::build_margin_summary_lines;
+use crate::ui::margin_dock::{
+    MarginRenderOpts, build_margin_summary_lines, meaningful_session_title,
+};
 use crate::ui::{
-    centered_rect, format_elapsed, render_rounded_modal_frame, trunc_to_width, truncate_chars,
+    format_elapsed, line_plain_text, render_modal_divider, render_rounded_modal_frame,
+    trunc_to_width, truncate_chars, wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 
@@ -77,13 +80,66 @@ fn col_slim_label(col: BoardColumn) -> &'static str {
 
 fn col_ltree_tag(col: BoardColumn) -> &'static str {
     match col {
-        BoardColumn::NeedsDecision => "[NEEDS   ]",
-        BoardColumn::Running => "[RUNNING ]",
-        BoardColumn::Waiting => "[WAITING ]",
-        BoardColumn::Later => "[LATER   ]",
-        BoardColumn::Done => "[DONE    ]",
-        BoardColumn::Parked => "[PARKED  ]",
+        BoardColumn::NeedsDecision => "[NEEDS]  ",
+        BoardColumn::Running => "[RUNNING]",
+        BoardColumn::Waiting => "[WAITING]",
+        BoardColumn::Later => "[LATER]  ",
+        BoardColumn::Done => "[DONE]   ",
+        BoardColumn::Parked => "[PARKED] ",
     }
+}
+
+fn board_card_title(s: &SessionSummaryLite) -> String {
+    let cleaned = strip_ansi_and_controls(&s.title);
+    if let Some(t) = meaningful_session_title(&cleaned) {
+        return t.to_string();
+    }
+    if let Some(g) = s
+        .margin_preview
+        .goal
+        .as_deref()
+        .map(strip_ansi_and_controls)
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+    {
+        return g;
+    }
+    cleaned
+}
+
+fn restore_heavy_badge_style(line: &mut Line<'static>, base_style: Style, th: &ThemeStyles) {
+    let badge_st = heavy_badge_style(base_style, th);
+    for span in &mut line.spans {
+        if span.content.as_ref() == "[1ST]" {
+            span.style = badge_st;
+        }
+    }
+}
+
+fn heavy_badge_style(base_style: Style, th: &ThemeStyles) -> Style {
+    let mut st = base_style
+        .fg(th.tone_color(SemanticTone::WarningAmber))
+        .add_modifier(Modifier::BOLD);
+    if !th.palette.no_bg {
+        st = st.bg(to_ratatui_color(th.palette.tint_warning_bg));
+    }
+    st
+}
+
+fn format_leader_hint(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| {
+            let mut chars = part.trim().chars();
+            match chars.next() {
+                Some(first) => {
+                    let rest: String = chars.collect();
+                    format!("{}{rest}", first.to_ascii_uppercase())
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn col_accent_color(col: BoardColumn, th: &ThemeStyles) -> Color {
@@ -256,7 +312,7 @@ fn render_top_chrome(
     ));
     left_spans.push(Span::styled(mode_pill, th.muted_style()));
 
-    if let Some(open_id) = view.viewed_session_id.as_ref()
+    if let Some(open_id) = view.viewed_session_id()
         && let Some(open_s) = replica.sessions.get(open_id)
     {
         left_spans.push(Span::styled(
@@ -268,13 +324,12 @@ fn render_top_chrome(
     let right_txt = if view.board_filter_open || !view.board_filter_editor.text().is_empty() {
         format!("/filter: {}", view.board_filter_editor.text())
     } else {
-        "Alt+A chat · Enter open · Space peek · m margin · f 1st · w wait · e done · x close · d del"
-            .to_string()
+        String::new()
     };
     let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
     let total_w = area.width as usize;
     let avail_right = total_w.saturating_sub(left_w + 2);
-    if avail_right > 4 {
+    if !right_txt.is_empty() && avail_right > 4 {
         let right_cut = trunc_to_width(&right_txt, avail_right);
         let pad = total_w.saturating_sub(left_w + right_cut.width());
         left_spans.push(Span::raw(" ".repeat(pad)));
@@ -404,7 +459,7 @@ fn render_board_card(
         return;
     }
     let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
-    let is_open_chat = view.viewed_session_id.as_ref() == Some(&s.id);
+    let is_open_chat = view.viewed_session_id() == Some(&s.id);
     let is_visual = visual_ids.contains(&s.id);
 
     let (base_style, bar_fg) = if is_open_chat {
@@ -441,7 +496,7 @@ fn render_board_card(
     };
     let bar = Span::styled("▌", bar_style);
     let w = rect.width as usize;
-    let inner_w = w.saturating_sub(2); // "▌ " prefix
+    let inner_w = if w >= 6 { w - 3 } else { w.saturating_sub(2) };
 
     // Line 1: ▌ @worktree [1ST]   phase_badge
     let slug = format!("@{}", worktree_slug(s));
@@ -458,12 +513,8 @@ fn render_board_card(
         Span::styled(slug_cut, base_style.add_modifier(Modifier::BOLD)),
     ];
     if s.triage.heavy_next {
-        l1_spans.push(Span::styled(
-            " [1ST]",
-            base_style
-                .fg(th.tone_color(SemanticTone::WarningAmber))
-                .add_modifier(Modifier::BOLD),
-        ));
+        l1_spans.push(Span::styled(" ", base_style));
+        l1_spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
     }
     if inner_w > used_left + badge_w {
         let gap = inner_w.saturating_sub(used_left + badge_w);
@@ -475,17 +526,12 @@ fn render_board_card(
         };
         l1_spans.push(Span::styled(badge_txt, bs));
     }
-    let (l1, _) = pad_line_full_width(Line::from(l1_spans), w, base_style, th.palette.no_bg, true);
+    let (mut l1, _) = pad_line_full_width(Line::from(l1_spans), w, base_style, th.palette.no_bg, true);
+    if s.triage.heavy_next {
+        restore_heavy_badge_style(&mut l1, base_style, th);
+    }
 
-    // Line 2: goal or title
-    let goal_src = s
-        .margin_preview
-        .goal
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .unwrap_or(s.title.as_str());
-    let goal_clean = truncate_chars(&strip_ansi_and_controls(goal_src), inner_w);
+    let goal_clean = truncate_chars(&board_card_title(s), inner_w);
     let l2_raw = Line::from(vec![
         bar.clone(),
         Span::styled(" ", base_style),
@@ -992,7 +1038,7 @@ fn render_ltree_body(
                     height: 1,
                 };
                 let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
-                let is_open_chat = view.viewed_session_id.as_ref() == Some(&s.id);
+                let is_open_chat = view.viewed_session_id() == Some(&s.id);
                 let is_visual = visual_ids.contains(&s.id);
                 let (base_style, bar_fg) = if is_open_chat {
                     let mut st = th.board_open_card_style();
@@ -1026,13 +1072,7 @@ fn render_ltree_body(
                 } else {
                     String::new()
                 };
-                let goal_src = s
-                    .margin_preview
-                    .goal
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|g| !g.is_empty())
-                    .unwrap_or(s.title.as_str());
+                let goal_src = board_card_title(s);
                 let w = row_rect.width as usize;
                 let mut spans = vec![
                     Span::styled("▌", base_style.fg(bar_fg).add_modifier(Modifier::BOLD)),
@@ -1044,18 +1084,14 @@ fn render_ltree_body(
                     Span::styled(slug, base_style.add_modifier(Modifier::BOLD)),
                 ];
                 if s.triage.heavy_next {
-                    spans.push(Span::styled(
-                        " [1ST]",
-                        base_style
-                            .fg(th.tone_color(SemanticTone::WarningAmber))
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                    spans.push(Span::styled(" ", base_style));
+                    spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
                 }
                 let used: usize = spans.iter().map(|sp| sp.content.width()).sum();
                 let right_reserve = badge_txt.width() + tasks_txt.width() + 2;
                 let goal_w = w.saturating_sub(used + right_reserve + 1);
                 if goal_w > 3 {
-                    let gc = truncate_chars(&strip_ansi_and_controls(goal_src), goal_w);
+                    let gc = truncate_chars(&goal_src, goal_w);
                     spans.push(Span::styled(format!(" {gc}"), base_style));
                 }
                 if !tasks_txt.is_empty() {
@@ -1075,8 +1111,11 @@ fn render_ltree_body(
                     };
                     spans.push(Span::styled(badge_txt, bs));
                 }
-                let (padded, _) =
+                let (mut padded, _) =
                     pad_line_full_width(Line::from(spans), w, base_style, th.palette.no_bg, true);
+                if s.triage.heavy_next {
+                    restore_heavy_badge_style(&mut padded, base_style, th);
+                }
                 frame.render_widget(Paragraph::new(padded).style(base_style), row_rect);
                 hit_map
                     .board_cards
@@ -1098,27 +1137,12 @@ fn render_margin_peek_overlay(
     let Some(cursor_id) = view.board_cursor_id.as_ref() else {
         return;
     };
-    let modal_rect = centered_rect(area, 68, 70, 48, 12);
-    hit_map.board_margin_peek_rect = Some(modal_rect);
-    let slug = replica
-        .sessions
-        .get(cursor_id)
+    let session = replica.sessions.get(cursor_id);
+    let session_title = session.map(|s| s.title.as_str());
+    let slug = session
         .map(worktree_slug)
         .unwrap_or_else(|| strip_ansi_and_controls(cursor_id.as_str()));
-    let inner = render_rounded_modal_frame(
-        frame,
-        modal_rect,
-        &format!("Margin Overview · @{slug}"),
-        th,
-        true,
-    );
-    if inner.height < 2 || inner.width < 8 {
-        return;
-    }
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
+    let title = format!("Margin Overview · @{slug}");
 
     let cached_margin = replica
         .margin_cache
@@ -1131,30 +1155,101 @@ fn render_margin_peek_overlay(
                 .filter(|d| &d.summary.id == cursor_id)
                 .map(|d| &d.full_margin)
         });
-    let lines = build_margin_summary_lines(
+
+    let probe_lines = build_margin_summary_lines(
         cached_margin,
-        chunks[0].width as usize,
-        None,
+        MarginRenderOpts {
+            inner_width: 64,
+            plan_cap: None,
+            in_modal: true,
+            session_title,
+        },
         Vec::new(),
         None,
         th,
     );
-    let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
+    let max_content_w = probe_lines
+        .iter()
+        .map(line_plain_text)
+        .filter(|plain| {
+            let trimmed = plain.trim();
+            !trimmed.is_empty() && !trimmed.chars().all(|c| c == '─')
+        })
+        .map(|plain| plain.width())
+        .max()
+        .unwrap_or(0);
+    let max_avail_w = area.width.saturating_sub(4).max(area.width.min(20));
+    let natural_w = max_content_w.max(title.width() + 4).max(28) + 4;
+    let modal_w = (natural_w as u16).clamp(44, 72).min(max_avail_w);
+    let pad = if modal_w >= 6 { 2u16 } else { 1u16 };
+    let inner_w = modal_w.saturating_sub(pad * 2) as usize;
+
+    let lines = build_margin_summary_lines(
+        cached_margin,
+        MarginRenderOpts {
+            inner_width: inner_w,
+            plan_cap: None,
+            in_modal: true,
+            session_title,
+        },
+        Vec::new(),
+        None,
+        th,
+    );
+    let wrapped_rows: usize = lines
+        .iter()
+        .map(|line| {
+            wrap_display_width(&line_plain_text(line), inner_w.max(1), usize::MAX)
+                .len()
+                .max(1)
+        })
+        .sum();
+    let desired_h = (wrapped_rows as u16).saturating_add(4).max(7);
+    let max_avail_h = area.height.saturating_sub(4).max(area.height.min(7));
+    let modal_h = desired_h.min(max_avail_h).min(area.height);
+    let modal_rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    hit_map.board_margin_peek_rect = Some(modal_rect);
+
+    let inner = render_rounded_modal_frame(frame, modal_rect, &title, th, true);
+    if inner.height < 3 || inner.width < 8 {
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let max_scroll = wrapped_rows.saturating_sub(chunks[0].height as usize);
     let scroll = (view.board_margin_scroll as usize).min(max_scroll);
-    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
     frame.render_widget(
-        Paragraph::new(visible)
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll as u16, 0))
             .style(th.modal_style()),
         chunks[0],
     );
+    render_modal_divider(frame, modal_rect, chunks[1].y, th);
+    let footer_txt = if wrapped_rows > chunks[0].height as usize {
+        "m/Esc close · Ctrl+d/u scroll"
+    } else {
+        "m/Esc close"
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "m/Esc close · Ctrl+d/u scroll",
+            trunc_to_width(footer_txt, chunks[2].width as usize),
             th.modal_muted_style(),
         )))
         .style(th.modal_style()),
-        chunks[1],
+        chunks[2],
     );
 }
 
@@ -1183,12 +1278,34 @@ fn render_footer(
             hier.parked_count
         ));
     }
-    parts.push("h/j/k/l move · {/} repo · r later · e done · X close Done · Tab L-Tree · / filter · ? keys".to_string());
-    let text = trunc_to_width(&format!(" {}", parts.join(" · ")), area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(text, th.muted_style()))).style(th.canvas_style()),
-        area,
+    let left_txt = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" · "))
+    };
+    let hint = format!(
+        "{} keys ",
+        format_leader_hint(&view.ui_config.keymaps.leader_mode)
     );
+    let total_w = area.width as usize;
+    let left_cut = trunc_to_width(&left_txt, total_w);
+    let rem = total_w.saturating_sub(left_cut.width());
+    let line = if rem >= hint.width() + 2 {
+        let gap = rem.saturating_sub(hint.width());
+        Line::from(vec![
+            Span::styled(left_cut, th.muted_style()),
+            Span::styled(" ".repeat(gap), th.canvas_style()),
+            Span::styled(hint, th.muted_style()),
+        ])
+    } else {
+        let joined = if left_txt.is_empty() {
+            format!(" {}", hint.trim())
+        } else {
+            format!("{left_txt} · {}", hint.trim())
+        };
+        Line::from(Span::styled(trunc_to_width(&joined, total_w), th.muted_style()))
+    };
+    frame.render_widget(Paragraph::new(line).style(th.canvas_style()), area);
 }
 
 pub fn render_session_board(
@@ -1313,6 +1430,7 @@ mod tests {
             busy_step: None,
             gw_status: None,
             post_compact_stale: false,
+            reverted_turn_count: 0,
         }
     }
 
@@ -1389,7 +1507,7 @@ mod tests {
         for s in [s_blocker, s_wait1, s_wait2, s_run, s_later, s_done, s_parked] {
             replica.sessions.insert(s.id.clone(), s);
         }
-        view.viewed_session_id = Some(SessionId::from("s4"));
+        view.viewed_chat = crate::state::view::ViewedChat::Session(SessionId::from("s4"));
         view.board_cursor_id = Some(SessionId::from("s1"));
 
         let (term, hit_map) = render_board(180, 45, &replica, &view);
@@ -1518,7 +1636,7 @@ mod tests {
                 },
             ),
         );
-        view.viewed_session_id = Some(SessionId::from("a"));
+        view.viewed_chat = crate::state::view::ViewedChat::Session(SessionId::from("a"));
         view.board_cursor_id = Some(SessionId::from("b"));
         view.board_margin_peek_open = true;
 
@@ -1529,7 +1647,7 @@ mod tests {
         assert!(text.contains("Board Renderer Refactor"));
         assert!(text.contains("PLAN"));
         assert!(text.contains("Verify margin peek overlay"));
-        assert_eq!(view.viewed_session_id, Some(SessionId::from("a")));
+        assert_eq!(view.viewed_session_id(), Some(&SessionId::from("a")));
 
         // Empty cache renders "No margin telemetry".
         replica.margin_cache.clear();
@@ -1571,7 +1689,7 @@ mod tests {
             replica.sessions.insert(s.id.clone(), s);
         }
         view.board_cursor_id = Some(SessionId::from("s0"));
-        view.viewed_session_id = Some(SessionId::from("s1"));
+        view.viewed_chat = crate::state::view::ViewedChat::Session(SessionId::from("s1"));
 
         let backend = TestBackend::new(180, 50);
         let mut terminal = Terminal::new(backend).unwrap();

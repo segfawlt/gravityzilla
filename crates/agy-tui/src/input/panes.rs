@@ -277,9 +277,10 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
             let cwd = live
                 .get(clamped)
                 .map(|s| s.cwd.clone())
-                .or_else(|| crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.cwd.clone()))
-                .unwrap_or_else(|| app.view.default_cwd.clone());
-            crate::reduce::action::create_new_session_in_cwd(app, cwd, None)
+                .unwrap_or_else(|| {
+                    crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string()
+                });
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
         }
         KeyCode::Char('s' | 'S') => {
             app.view.visual_select.clear();
@@ -293,22 +294,27 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
             crate::reduce::action::open_folder_picker(app, true, false, now_ms)
         }
         KeyCode::Char('f') => {
-            let (parent_id, cwd) = live
+            let Some((parent_id, cwd)) = live
                 .get(clamped)
-                .map(|s| (Some(s.id.0.clone()), s.cwd.clone()))
-                .unwrap_or_else(|| {
-                    (
-                        app.view.viewed_session_id.as_ref().map(|id| id.0.clone()),
-                        app.view.default_cwd.clone(),
-                    )
-                });
+                .map(|s| (s.id.0.clone(), s.cwd.clone()))
+                .or_else(|| {
+                    app.active_summary()
+                        .map(|s| (s.id.0.clone(), s.cwd.clone()))
+                })
+            else {
+                app.view.status_banner =
+                    Some("Send a message first to fork this chat.".to_string());
+                return Vec::new();
+            };
             vec![HubCommand::CreateSession(CreateSessionRequest {
                 cwd,
                 title: None,
                 auto_worktree_slug: None,
-                parent_id,
-                model_id: crate::queries::sessions::active_summary(&app.replica, &app.view).map(|s| s.model_id.clone()),
+                parent_id: Some(parent_id),
+                model_id: crate::queries::sessions::active_summary(&app.replica, &app.view)
+                    .map(|s| s.model_id.clone()),
                 organizer_triage: false,
+                ..Default::default()
             })]
         }
         KeyCode::Esc | KeyCode::Char('q') => {
@@ -389,7 +395,7 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent) -> Vec<HubComm
         }
         KeyCode::Char('r' | 'R') => {
             let mut cmds = vec![HubCommand::AgyCommand(AgyCommandRequest::RefreshQuota)];
-            if let Some(id) = app.view.viewed_session_id.clone() {
+            if let Some(id) = app.view.viewed_session_id().cloned() {
                 cmds.push(HubCommand::LoadSessionMargin(id));
             }
             cmds
@@ -405,7 +411,7 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent) -> Vec<HubComm
 pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let Some(sid) = app.view.viewed_session_id.clone() else {
+    let Some(sid) = app.view.viewed_session_id().cloned() else {
         return Vec::new();
     };
     let active_tab = app
@@ -550,6 +556,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 if !crate::input::keymap::apply_readline_key(&mut app.view.btw_editor, key, app.view.kitty_enhanced)
                     && let KeyCode::Char(ch) = key.code
                     && !ctrl
+                    && !ch.is_control()
                 {
                     app.view.btw_editor.insert_char(ch);
                 }
@@ -655,28 +662,85 @@ pub(crate) fn submit_composer(app: &mut App, delivery: PromptDelivery, now_ms: u
     if !text.is_empty()
         && let Some(parsed) = parse_slash_command(&text, &app.replica.available_commands)
     {
-        let _ = app.view.composer_editor.take_submitted();
-        app.view.composer_editor.enter_insert_mode();
-        if let Some(sid) = app.view.viewed_session_id.as_ref() {
-            app.view.session_drafts.remove(sid);
-        }
-        app.view.scroll_offset_from_bottom = 0;
-        return match parsed {
-            Ok(cmd) => crate::input::slash::dispatch_slash_command(app, cmd, now_ms),
+        match parsed {
+            Ok(cmd) => {
+                let _ = app.view.composer_editor.take_submitted();
+                app.view.composer_editor.enter_insert_mode();
+                if let Some(sid) = app.view.viewed_session_id().cloned() {
+                    app.view.session_drafts.remove(&sid);
+                }
+                app.view.scroll_offset_from_bottom = 0;
+                return crate::input::slash::dispatch_slash_command(app, cmd, now_ms);
+            }
             Err(err) => {
+                if !text.contains(char::is_whitespace) && !text[1..].contains('/') {
+                    let matches = autocomplete_composer_slash_commands(
+                        &text,
+                        &app.replica.available_commands,
+                    );
+                    if matches.len() == 1 {
+                        let cmd_token = matches[0]
+                            .0
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or(matches[0].0.as_str())
+                            .to_string();
+                        if let Some(resolved) =
+                            parse_slash_command(&cmd_token, &app.replica.available_commands)
+                        {
+                            return match resolved {
+                                Ok(cmd) => {
+                                    let _ = app.view.composer_editor.take_submitted();
+                                    app.view.composer_editor.enter_insert_mode();
+                                    if let Some(sid) = app.view.viewed_session_id().cloned() {
+                                        app.view.session_drafts.remove(&sid);
+                                    }
+                                    app.view.scroll_offset_from_bottom = 0;
+                                    crate::input::slash::dispatch_slash_command(app, cmd, now_ms)
+                                }
+                                Err(_) => {
+                                    app.view.composer_editor.push_undo();
+                                    app.view
+                                        .composer_editor
+                                        .set_text(format!("{cmd_token} "));
+                                    app.view.composer_editor.enter_insert_mode();
+                                    Vec::new()
+                                }
+                            };
+                        }
+                    }
+                }
+                let _ = app.view.composer_editor.take_submitted();
+                app.view.composer_editor.enter_insert_mode();
+                if let Some(sid) = app.view.viewed_session_id().cloned() {
+                    app.view.session_drafts.remove(&sid);
+                }
+                app.view.scroll_offset_from_bottom = 0;
                 let msg = if err.starts_with("Error:") {
                     err
                 } else {
                     format!("Error: {err}")
                 };
-                app.view.status_banner = Some(msg);
-                Vec::new()
+                app.view.set_status_banner(msg, now_ms);
+                return Vec::new();
             }
-        };
+        }
     }
-    let Some(sid) = app.view.viewed_session_id.clone() else {
-        app.view.status_banner =
-            Some("Error: No active session. Press Alt+N or type /new.".to_string());
+    if app.view.is_draft() {
+        return crate::reduce::action::submit_draft_prompt(
+            app,
+            text,
+            delivery,
+            Vec::new(),
+            true,
+            now_ms,
+        );
+    }
+    let Some(sid) = app.view.viewed_session_id().cloned() else {
+        app.view.set_status_banner(
+            "Error: No active session. Press Alt+N or type /new.",
+            now_ms,
+        );
         return Vec::new();
     };
     if !text.starts_with('/')
@@ -801,6 +865,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                     app.view.kitty_enhanced,
                 ) && let KeyCode::Char(ch) = key.code
                     && !ctrl
+                    && !ch.is_control()
                 {
                     app.view.composer_editor.insert_char(ch);
                 }

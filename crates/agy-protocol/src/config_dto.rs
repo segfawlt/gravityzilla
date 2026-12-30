@@ -157,6 +157,15 @@ fn is_default_cancel_turn(s: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("alt+c")
 }
 
+fn default_revert_turn() -> String {
+    "alt+u".to_string()
+}
+
+fn is_default_revert_turn(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("alt+u")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PiKeymapsConfig {
@@ -203,6 +212,11 @@ pub struct PiKeymapsConfig {
         skip_serializing_if = "is_default_cancel_turn"
     )]
     pub cancel_turn: String,
+    #[serde(
+        default = "default_revert_turn",
+        skip_serializing_if = "is_default_revert_turn"
+    )]
+    pub revert_turn: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -237,6 +251,7 @@ impl Default for PiKeymapsConfig {
             gw_action_bar: default_gw_action_bar(),
             toggle_session_board: default_toggle_session_board(),
             cancel_turn: default_cancel_turn(),
+            revert_turn: default_revert_turn(),
             extra: BTreeMap::new(),
         }
     }
@@ -349,6 +364,12 @@ impl PiAgyConfig {
             default_cancel_turn()
         } else {
             cancel_turn.to_string()
+        };
+        let revert_turn = self.keymaps.revert_turn.trim();
+        self.keymaps.revert_turn = if revert_turn.is_empty() {
+            default_revert_turn()
+        } else {
+            revert_turn.to_string()
         };
     }
 

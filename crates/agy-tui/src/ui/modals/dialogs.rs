@@ -94,7 +94,7 @@ pub(super) fn render_keymap_help_modal(
     view: &ClientViewState,
     th: &ThemeStyles,
 ) {
-    let modal = centered_rect(area, 68, 78, 52, 27);
+    let modal = centered_rect(area, 68, 78, 52, 28);
     let inner = render_rounded_modal_frame(frame, modal, "Keymap Reference", th, true);
     let km = &view.ui_config.keymaps;
     let lines = vec![
@@ -111,6 +111,7 @@ pub(super) fn render_keymap_help_modal(
         Line::from(format!("Toggle /btw:  {}", km.toggle_btw)),
         Line::from(format!("Full /btw:    {}", km.fullscreen_btw)),
         Line::from(format!("Stop task:    {} (/stop)", km.cancel_turn)),
+        Line::from(format!("Revert turn:  {} (/redo)", km.revert_turn)),
         Line::from(""),
         Line::from(Span::styled(
             format!("Session Board ({} / --board)", km.toggle_session_board),
@@ -398,7 +399,7 @@ pub(super) fn render_topics_modal(
     let topics = replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| d.full_margin.topics.as_slice())
         .unwrap_or(&[]);
     let mut lines = Vec::new();

@@ -10,7 +10,7 @@ use crate::routers::{
     get_web_chats, health, mark_session_read, open_web_chat, patch_model, patch_triage_operator,
     pin_model, rename_session, reply_dialog, reply_elicitation, resolve_launch_cwd_handler,
     send_prompt, set_capabilities, toast_action, unarchive_session, unpin_model, update_config,
-    workspaces,
+    workspaces, revert_turn, redo_turn,
 };
 
 pub fn build_operator_unix_router(ctx: AppContext) -> Router {
@@ -18,7 +18,10 @@ pub fn build_operator_unix_router(ctx: AppContext) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/events", get(events_sse))
-        .route("/v1/sessions", post(create_session_operator))
+        .route(
+            "/v1/sessions",
+            post(create_session_operator).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT_BYTES)),
+        )
         .route("/v1/sessions/{id}", get(get_session).delete(delete_session))
         .route("/v1/sessions/{id}/margin", get(get_session_margin))
         .route("/v1/sessions/{id}/read", post(mark_session_read))
@@ -31,6 +34,8 @@ pub fn build_operator_unix_router(ctx: AppContext) -> Router {
             post(send_prompt).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT_BYTES)),
         )
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
+        .route("/v1/sessions/{id}/revert", post(revert_turn))
+        .route("/v1/sessions/{id}/redo", post(redo_turn))
         .route("/v1/sessions/{id}/model", patch(patch_model))
         .route(
             "/v1/sessions/{id}/btw",

@@ -210,7 +210,7 @@ pub enum LaunchCwdAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub cwd: String,
     pub title: Option<String>,
@@ -219,6 +219,12 @@ pub struct CreateSessionRequest {
     pub model_id: Option<String>,
     #[serde(default)]
     pub organizer_triage: bool,
+    #[serde(default)]
+    pub desired_effort: Option<EffortLevel>,
+    #[serde(default)]
+    pub mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub initial_prompt: Option<SendPromptRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +352,12 @@ pub struct BtwActionResponse {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AgyCommandRequest {
     ListSavedSessions { cwd: String },
-    LoadSavedSession { acp_session_id: String, cwd: String },
+    LoadSavedSession {
+        acp_session_id: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     AuthStatus,
     Logout,
     GwReload,
@@ -408,6 +419,21 @@ pub struct OpenWebChatRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRevertResponse {
+    pub session: SessionSummaryLite,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub restored_text: Option<String>,
+    #[serde(default)]
+    pub restored_attachments: Vec<AttachmentPayload>,
+    #[serde(default)]
+    pub reverted_turns_remaining: usize,
+    #[serde(default)]
+    pub files_restored: usize,
+    pub banner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubPayload {
@@ -420,6 +446,10 @@ pub enum HubPayload {
     MessageAppended {
         session_id: String,
         message: ChatMessage,
+    },
+    TranscriptReplaced {
+        session_id: String,
+        messages: Vec<ChatMessage>,
     },
     TurnDelta {
         session_id: String,
@@ -726,5 +756,31 @@ mod tests {
         let legacy: BootstrapResponse = serde_json::from_value(legacy_val).unwrap();
         assert_eq!(legacy.host_home_dir, None);
         assert_eq!(legacy.host_name, None);
+
+        let legacy_create_json =
+            r#"{"cwd":"/tmp/proj","title":null,"auto_worktree_slug":null,"parent_id":null,"model_id":null}"#;
+        let legacy_create: CreateSessionRequest =
+            serde_json::from_str(legacy_create_json).unwrap();
+        assert_eq!(legacy_create.cwd, "/tmp/proj");
+        assert_eq!(legacy_create.desired_effort, None);
+        assert_eq!(legacy_create.mode, None);
+        assert_eq!(legacy_create.initial_prompt, None);
+
+        let full_create = CreateSessionRequest {
+            cwd: "/tmp/proj".into(),
+            desired_effort: Some(EffortLevel::High),
+            mode: Some(PermissionMode::Auto),
+            initial_prompt: Some(SendPromptRequest {
+                client_msg_id: "cli-1".into(),
+                text: "hello".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let full_create_json = serde_json::to_string(&full_create).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateSessionRequest>(&full_create_json).unwrap(),
+            full_create
+        );
     }
 }

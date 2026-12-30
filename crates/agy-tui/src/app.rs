@@ -8,7 +8,8 @@ use agy_protocol::session::{
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
     CreateSessionRequest, FolderCandidateDto, HubEnvelope, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, SendPromptRequest, WorkspaceActionRequest,
+    PatchSessionModelRequest, PatchTriageRequest, SendPromptRequest, TurnRevertResponse,
+    WorkspaceActionRequest,
 };
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -18,7 +19,9 @@ pub use crate::queries::catalog::{
 pub use crate::reduce::action::coalesce_batch_commands;
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::replica::ReplicaStore;
-use crate::state::view::{ClientViewState, DisplaySwitcherItem, FocusPane, FrameOutput, PickerRow};
+use crate::state::view::{
+    ClientViewState, DisplaySwitcherItem, DraftSession, FocusPane, FrameOutput, PickerRow,
+};
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -49,6 +52,10 @@ pub enum HubCommand {
         up_to_seq: u64,
     },
     CreateSession(CreateSessionRequest),
+    CreateSessionAndSend {
+        req: Box<CreateSessionRequest>,
+        draft_snapshot: Box<DraftSession>,
+    },
     ArchiveSession(SessionId),
     UnarchiveSession(SessionId),
     DeleteSessionCas {
@@ -65,6 +72,8 @@ pub enum HubCommand {
         req: SendPromptRequest,
     },
     CancelTurn(SessionId),
+    RevertTurn(SessionId),
+    RedoTurn(SessionId),
     PatchModel {
         session_id: SessionId,
         req: PatchSessionModelRequest,
@@ -120,6 +129,7 @@ pub struct App {
     pub modal: AppModal,
     pub should_quit: bool,
     pub(crate) next_client_msg_seq: u64,
+    pub(crate) next_draft_submission_seq: u64,
     pub(crate) last_triage_editor_focus: Option<(SessionId, TriageEditorField, usize)>,
 }
 
@@ -145,6 +155,7 @@ impl App {
             modal: AppModal::None,
             should_quit: false,
             next_client_msg_seq: 1,
+            next_draft_submission_seq: 1,
             last_triage_editor_focus: None,
         }
     }
@@ -207,6 +218,19 @@ impl App {
         crate::reduce::action::force_refresh_frozen_slots(self, now_ms);
     }
 
+    pub fn has_active_timed_notifications(&self, now_ms: u64) -> bool {
+        self.replica
+            .active_toasts
+            .iter()
+            .chain(self.view.local_toasts.iter())
+            .any(|t| !t.resolved && t.expires_at_ms.is_some_and(|exp| now_ms < exp))
+            || self
+                .view
+                .status_banner_timer
+                .as_ref()
+                .is_some_and(|t| now_ms < t.expires_at_ms)
+    }
+
     pub fn flush_expired_freezes(&mut self, now_ms: u64) {
         crate::reduce::action::flush_expired_freezes(self, now_ms);
     }
@@ -236,8 +260,49 @@ impl App {
         crate::reduce::server::dismiss_stale_elicitation(self, request_id);
     }
 
-    pub fn restore_pending_folder_draft_on_error(&mut self) {
-        crate::reduce::action::restore_pending_folder_draft_on_error(self);
+    pub fn open_draft_session_in_cwd(
+        &mut self,
+        cwd: String,
+        auto_worktree_slug: Option<String>,
+        preserve_composer_if_draft: bool,
+    ) -> Vec<HubCommand> {
+        crate::reduce::action::open_draft_session_in_cwd(
+            self,
+            cwd,
+            auto_worktree_slug,
+            preserve_composer_if_draft,
+        )
+    }
+
+    pub fn next_draft_submission_id(&mut self) -> u64 {
+        let seq = self.next_draft_submission_seq;
+        self.next_draft_submission_seq = self.next_draft_submission_seq.saturating_add(1);
+        seq
+    }
+
+    pub fn complete_draft_submission(
+        &mut self,
+        summary: SessionSummaryLite,
+        submission_id: Option<u64>,
+        home_guard_approved: bool,
+        now_ms: u64,
+    ) {
+        crate::reduce::action::complete_draft_submission(
+            self,
+            summary,
+            submission_id,
+            home_guard_approved,
+            now_ms,
+        );
+    }
+
+    pub fn restore_failed_draft_send(
+        &mut self,
+        draft_snapshot: DraftSession,
+        text: String,
+        attachments: Vec<AttachmentPayload>,
+    ) {
+        crate::reduce::action::restore_failed_draft_send(self, draft_snapshot, text, attachments);
     }
 
     pub fn select_viewed_session(
@@ -370,6 +435,49 @@ impl App {
             error_message,
             now_ms,
         );
+    }
+
+    pub fn apply_turn_revert_response(
+        &mut self,
+        session_id: &SessionId,
+        resp: TurnRevertResponse,
+    ) {
+        self.replica.update_summary(resp.session);
+        if let Some(ref mut det) = self.replica.active_detail
+            && &det.summary.id == session_id
+        {
+            det.total_messages = resp.messages.len();
+            det.has_older = false;
+            det.messages = resp.messages;
+            self.replica.live_thinking_msg_id = None;
+        }
+        if self.view.viewed_session_id() == Some(session_id) {
+            if let Some(text) = resp.restored_text {
+                self.view.composer_editor.push_undo();
+                self.view.composer_editor.set_text(text);
+                self.view.composer_editor.cursor = self.view.composer_editor.text.len();
+                self.view.composer_editor.history_idx = None;
+                self.view.composer_editor.enter_insert_mode();
+                self.view.queued_attachments = resp.restored_attachments;
+                self.set_focus(FocusPane::CenterComposer);
+                self.view.scroll_offset_from_bottom = 0;
+            }
+        } else if let Some(text) = resp.restored_text {
+            if text.is_empty() {
+                self.view.session_drafts.remove(session_id);
+            } else {
+                let len = text.len();
+                self.view.session_drafts.insert(session_id.clone(), (text, len));
+            }
+            if resp.restored_attachments.is_empty() {
+                self.view.attachment_drafts.remove(session_id);
+            } else {
+                self.view
+                    .attachment_drafts
+                    .insert(session_id.clone(), resp.restored_attachments);
+            }
+        }
+        self.view.status_banner = Some(resp.banner);
     }
 
     pub fn session_supports_reasoning(&self, s: &SessionSummaryLite) -> bool {

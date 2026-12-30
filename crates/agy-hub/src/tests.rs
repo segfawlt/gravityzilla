@@ -1113,6 +1113,7 @@ async fn df10_failed_or_aborted_session_halts_queued_prompt_drain() {
             text: "should stay queued".into(),
             attachments: Vec::new(),
             is_compact: false,
+            ..Default::default()
         },
     );
     {
@@ -1852,6 +1853,7 @@ async fn dispatch_next_queued_emits_assistant_placeholder_message() {
             text: "run queued".into(),
             attachments: Vec::new(),
             is_compact: false,
+            ..Default::default()
         },
     );
 
@@ -2727,6 +2729,7 @@ for raw in sys.stdin:
             text: "stale".into(),
             attachments: vec![],
             is_compact: false,
+            ..Default::default()
         }),
     );
     let _ = abort_session_runtime(&ctx, &sess.id);
@@ -2896,6 +2899,7 @@ async fn turn_start_direct_and_queued_clears_heavy_next_and_disposition() {
             text: "queued follow-up".into(),
             attachments: Vec::new(),
             is_compact: false,
+            ..Default::default()
         },
     );
 
@@ -2918,6 +2922,1078 @@ async fn turn_start_direct_and_queued_clears_heavy_next_and_disposition() {
         saw_queued_cleared,
         "expected SessionUpsert clearing heavy_next and disposition on queued turn start"
     );
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, body).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+async fn wait_session_idle(ctx: &AppContext, sid: &SessionId, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let phase = ctx
+            .meta_store
+            .read()
+            .sessions
+            .get(sid)
+            .map(|e| e.phase);
+        if matches!(
+            phase,
+            Some(SessionPhase::Idle | SessionPhase::Aborted | SessionPhase::Failed)
+        ) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session {} to settle (last phase={phase:?})",
+            sid.0
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn saved_acp_session_paginates_replays_history_and_resumes_same_acp_id() {
+    let paths = temp_paths("saved-acp-replay");
+    let work_dir = paths.state_dir.join("repo");
+    fs::create_dir_all(&work_dir).unwrap();
+    let log_path = paths.state_dir.join("rpc.log");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-replay.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = open({:?}, "a", buffering=1)
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/list":
+        cur = params.get("cursor")
+        if not cur:
+            res = {{
+                "sessions": [{{"sessionId": "pi-acp-1", "title": "Pi Debug Thread", "cwd": {:?}, "updatedAt": "2026-12-30T01:00:00Z"}}],
+                "nextCursor": "page2"
+            }}
+        else:
+            res = {{
+                "sessions": [
+                    {{"sessionId": "pi-acp-1", "title": "Duplicate Ignored", "cwd": {:?}}},
+                    {{"sessionId": "pi-acp-2", "title": "Second Page Thread", "cwd": {:?}}}
+                ]
+            }}
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":res}}) + "\n")
+    elif meth == "session/load":
+        cur_sid = params.get("sessionId")
+        LOG.write(f"load:{{cur_sid}}\n")
+        for upd in [
+            {{"sessionUpdate": "user_message_chunk", "content": {{"type": "text", "text": "hello "}}}},
+            {{"sessionUpdate": "user_message_chunk", "content": {{"type": "text", "text": "pi"}}}},
+            {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "thinking..."}}}},
+            {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "read", "title": "main.rs", "status": "completed"}},
+            {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "hi from agy"}}}},
+            {{"sessionUpdate": "session_info_update", "title": "Replayed Real Title"}},
+            {{"sessionUpdate": "usage_update", "used": 1234, "size": 200000}},
+        ]:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":upd}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "sessionId": cur_sid,
+            "configOptions": [
+                {{"id": "model", "category": "model", "currentValue": "gemini-helium", "options": [{{"value": "gemini-helium", "name": "Gemini Helium"}}]}},
+                {{"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{{"value": "low"}}, {{"value": "high"}}]}},
+                {{"id": "mode", "category": "mode", "currentValue": "plan", "options": [{{"value": "default"}}, {{"value": "plan"}}]}}
+            ]
+        }}}}) + "\n")
+    elif meth == "session/new":
+        cur_sid = "unexpected-fresh-session"
+        LOG.write("new:unexpected\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        LOG.write(f"prompt:{{cur_sid}}:{{params['prompt'][0]['text']}}\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"continued cleanly"}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path.display().to_string(),
+            work_dir.display().to_string(),
+            work_dir.display().to_string(),
+            work_dir.display().to_string(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let list_resp = ctx
+        .acp_manager()
+        .run_agy_command(&agy_protocol::wire::AgyCommandRequest::ListSavedSessions {
+            cwd: work_dir.display().to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(list_resp.saved_sessions.len(), 2);
+    assert_eq!(list_resp.saved_sessions[0].acp_session_id, "pi-acp-1");
+    assert_eq!(list_resp.saved_sessions[1].acp_session_id, "pi-acp-2");
+
+    let loaded = ctx
+        .load_saved_session_op("pi-acp-1", &work_dir.display().to_string(), Some("Fallback Title"))
+        .await
+        .unwrap();
+    assert_eq!(loaded.title, "Replayed Real Title");
+    assert_eq!(loaded.acp_session_id.as_deref(), Some("pi-acp-1"));
+    assert_eq!(loaded.model_id, "gemini-helium");
+    assert_eq!(loaded.effective_effort, EffortLevel::High);
+    assert_eq!(loaded.mode, PermissionMode::Plan);
+    assert_eq!(loaded.context_tokens, 1234);
+    assert_eq!(loaded.max_context_tokens, 200000);
+    assert_eq!(loaded.message_count, 2);
+
+    let msgs = ctx.transcript_store.snapshot_messages(&loaded.id).await.unwrap();
+    assert_eq!(msgs[0].role, MessageRole::User);
+    assert_eq!(msgs[0].text, "hello pi");
+    assert_eq!(msgs[1].role, MessageRole::Assistant);
+    assert_eq!(msgs[1].text, "hi from agy");
+    assert_eq!(msgs[1].thought.as_deref(), Some("thinking..."));
+    assert_eq!(msgs[1].tool_calls.len(), 1);
+    assert_eq!(msgs[1].tool_calls[0].id, "tc-1");
+
+    // Follow-up prompt must reload the exact same ACP session (no "saved state diverged" reset).
+    let _ = ctx
+        .send_prompt_op(
+            loaded.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "c-followup".into(),
+                text: "follow up".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_session_idle(&ctx, &loaded.id, Duration::from_secs(5)).await;
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("prompt:pi-acp-1:follow up"), "unexpected log: {log}");
+    assert!(!log.contains("new:unexpected"), "must not reset diverged session: {log}");
+    assert_eq!(
+        ctx.meta_store.read().sessions[&loaded.id].acp_session_id.as_deref(),
+        Some("pi-acp-1")
+    );
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn revert_redo_git_worktree_multistep_mtime_and_branch_context() {
+    let paths = temp_paths("revert-redo-git");
+    let repo = paths.state_dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("keep.txt"), "unchanged\n").unwrap();
+    fs::write(repo.join("target.txt"), "v0\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    fs::write(repo.join(".git/info/exclude"), "local-only.txt\n").unwrap();
+    fs::write(repo.join("local-only.txt"), "keep excluded\n").unwrap();
+
+    let keep_mtime_before = fs::metadata(repo.join("keep.txt")).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let log_path = paths.state_dir.join("branch.log");
+    let state_json = paths.state_dir.join("acp_turns.json");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-edit.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+REPO = Path({:?})
+LOG = open({:?}, "a", buffering=1)
+STATE = Path({:?})
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {{}}
+def save_state(d):
+    STATE.write_text(json.dumps(d))
+session_counter = 0
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/new":
+        session_counter += 1
+        cur_sid = f"acp-s{{session_counter}}-{{os.getpid()}}"
+        LOG.write(f"new:{{cur_sid}}\n")
+        d = load_state()
+        d[cur_sid] = 0
+        save_state(d)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/load":
+        cur_sid = params["sessionId"]
+        LOG.write(f"load:{{cur_sid}}\n")
+        count = load_state().get(cur_sid, 0)
+        for i in range(count):
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"user_message","content":{{"type":"text","text":f"u{{i}}"}}}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"a{{i}}"}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        blocks = params["prompt"]
+        LOG.write(f"prompt:{{cur_sid}}:{{json.dumps(blocks)}}\n")
+        d = load_state()
+        d[cur_sid] = d.get(cur_sid, 0) + 1
+        save_state(d)
+        txt = blocks[-1].get("text", "")
+        if "turn1" in txt:
+            (REPO / "target.txt").write_text("v1\n")
+            (REPO / "turn1.txt").write_text("created in turn 1\n")
+        elif "turn2" in txt:
+            (REPO / "target.txt").write_text("v2\n")
+            (REPO / "sub").mkdir(exist_ok=True)
+            (REPO / "sub" / "turn2.txt").write_text("created in turn 2\n")
+            (REPO / "excluded-new.txt").write_text("do not delete\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"done {{txt}}"}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            repo.display().to_string(),
+            log_path.display().to_string(),
+            state_json.display().to_string(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo.display().to_string(),
+                title: Some("Edit Test".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Turn 1
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "t1".into(),
+                text: "turn1 edit".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    let orig_acp_id = ctx
+        .meta_store
+        .read()
+        .sessions[&sess.id]
+        .acp_session_id
+        .clone()
+        .unwrap();
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v1\n");
+    assert!(repo.join("turn1.txt").is_file());
+
+    // Turn 2 (also add a file excluded in .git/info/exclude during turn 2)
+    fs::write(repo.join(".git/info/exclude"), "local-only.txt\nexcluded-new.txt\n").unwrap();
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "t2".into(),
+                text: "turn2 edit".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v2\n");
+    assert!(repo.join("sub/turn2.txt").is_file());
+    assert!(repo.join("excluded-new.txt").is_file());
+
+    // Revert Turn 2
+    let r1 = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(r1.restored_text.as_deref(), Some("turn2 edit"));
+    assert_eq!(r1.reverted_turns_remaining, 1);
+    assert_eq!(r1.messages.len(), 2);
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v1\n");
+    assert!(!repo.join("sub/turn2.txt").exists());
+    assert!(!repo.join("sub").exists(), "empty parent dir should be pruned");
+    assert!(
+        repo.join("excluded-new.txt").is_file(),
+        "file excluded via .git/info/exclude must not be reverted/deleted"
+    );
+    assert!(repo.join("local-only.txt").is_file());
+    assert_eq!(
+        fs::metadata(repo.join("keep.txt")).unwrap().modified().unwrap(),
+        keep_mtime_before,
+        "untouched file mtime must not change"
+    );
+
+    // Revert Turn 1
+    let r2 = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(r2.restored_text.as_deref(), Some("turn1 edit"));
+    assert_eq!(r2.reverted_turns_remaining, 2);
+    assert!(r2.messages.is_empty());
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v0\n");
+    assert!(!repo.join("turn1.txt").exists());
+
+    // Redo Turn 1 -> restores turn 1 files and leaves turn 2 prompt staged
+    let d1 = ctx.redo_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(d1.reverted_turns_remaining, 1);
+    assert_eq!(d1.restored_text.as_deref(), Some("turn2 edit"));
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v1\n");
+    assert!(repo.join("turn1.txt").is_file());
+    assert!(!repo.join("sub/turn2.txt").exists());
+
+    // Redo Turn 2 -> restores original ACP session parity without branching
+    let d2 = ctx.redo_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(d2.reverted_turns_remaining, 0);
+    assert_eq!(d2.restored_text.as_deref(), Some(""));
+    assert_eq!(fs::read_to_string(repo.join("target.txt")).unwrap(), "v2\n");
+    assert!(repo.join("sub/turn2.txt").is_file());
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some(orig_acp_id.as_str())
+    );
+
+    // Revert Turn 2 again and send a brand-new prompt -> branches ACP session with surviving context
+    let _ = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "t3".into(),
+                text: "branched followup".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    let new_acp_id = ctx
+        .meta_store
+        .read()
+        .sessions[&sess.id]
+        .acp_session_id
+        .clone()
+        .unwrap();
+    assert_ne!(new_acp_id, orig_acp_id, "branching must open a fresh ACP session");
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].reverted_turn_count, 0);
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("context://conversation-so-far") && log.contains("turn1 edit"),
+        "expected surviving context seeded into branched prompt, got: {log}"
+    );
+    assert!(
+        ctx.redo_turn_op(sess.id.0.clone()).await.is_err(),
+        "redo stack must be cleared once a new prompt branches"
+    );
+
+    // Respawn worker after branching -> Turn 4 must reload new_acp_id (1 replayed user turn, not 2).
+    ctx.acp_manager().close_session(sess.id.as_str()).await;
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "t4".into(),
+                text: "post-branch reload".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some(new_acp_id.as_str()),
+        "branched session must keep same acp_session_id across worker respawn"
+    );
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn revert_turn_mid_turn_cancels_active_and_handles_non_git() {
+    let paths = temp_paths("revert-mid-nongit");
+    let plain_dir = paths.state_dir.join("plain");
+    fs::create_dir_all(&plain_dir).unwrap();
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-hang.py",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+cancel_ev = threading.Event()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-hang"}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif meth == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if "hang" in txt:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-hang","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial..."}}}}) + "\n")
+            def finish(tid):
+                cancel_ev.wait(timeout=3.0)
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":tid,"result":{"stopReason":"cancelled"}}) + "\n")
+                sys.stdout.flush()
+            threading.Thread(target=finish, args=(mid,), daemon=True).start()
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-hang","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+    elif meth == "session/cancel":
+        cancel_ev.set()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: plain_dir.display().to_string(),
+                title: Some("Non-Git".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Start hanging turn and revert mid-flight
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "h1".into(),
+                text: "hang forever".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let rev = ctx.revert_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(rev.restored_text.as_deref(), Some("hang forever"));
+    assert_eq!(rev.files_restored, 0);
+    assert!(rev.messages.is_empty());
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].phase, SessionPhase::Idle);
+
+    // Redo restores even in non-git dir
+    let redo = ctx.redo_turn_op(sess.id.0.clone()).await.unwrap();
+    assert_eq!(redo.files_restored, 0);
+    assert_eq!(redo.messages.len(), 2);
+    assert_eq!(redo.reverted_turns_remaining, 0);
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn sync_margin_updates_detail_summary_mid_turn_and_post_turn_settle() {
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME set"));
+    let cid = format!(
+        "test-hub-margin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let brain = home.join(".gemini/antigravity/brain").join(&cid);
+    let margin_dir = brain.join(".system_generated/margin");
+    fs::create_dir_all(&margin_dir).unwrap();
+    let _brain_guard = DirCleanup(brain.clone());
+
+    let paths = temp_paths("margin_live_sync");
+    let plain_dir = paths.state_dir.join("repo");
+    fs::create_dir_all(&plain_dir).unwrap();
+    let script = write_exec_script(
+        &paths.state_dir,
+        "margin_acp.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys, pathlib
+cid = {cid:?}
+mdir = pathlib.Path.home() / ".gemini/antigravity/brain" / cid / ".system_generated/margin"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}) + "\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":cid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        (mdir / "intent.json").write_text(json.dumps({{"userStep":1,"wants":"mid-turn goal","take":{{"stance":"fine","label":"ok"}}}}))
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cid,"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"edit_file foo.rs","kind":"edit","status":"completed"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: plain_dir.display().to_string(),
+                title: Some("Live Margin".into()),
+                auto_worktree_slug: None,
+                parent_id: None,
+                model_id: None,
+                organizer_triage: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // 1. get_session_detail_op syncs summary.margin_preview directly from disk.
+    fs::write(
+        margin_dir.join("intent.json"),
+        r#"{"userStep":1,"wants":"initial goal","take":{"stance":"fine","label":"clear"}}"#,
+    )
+    .unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.bind_acp_session_id(&sess.id, Some(cid.clone()));
+    }
+    let (det, _) = ctx
+        .get_session_detail_op(sess.id.as_str(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(det.summary.margin_preview.goal.as_deref(), Some("initial goal"));
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id]
+            .margin_preview
+            .goal
+            .as_deref(),
+        Some("initial goal")
+    );
+
+    // 2. Active turn ToolCallUpsert syncs updated intent.json mid-turn, and delayed outcome.json settles post-turn.
+    let mut rx = ctx.meta_store.read().tx.subscribe();
+    let _ = ctx
+        .send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "m1".into(),
+                text: "run task".into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut saw_mid_goal = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && let HubPayload::SessionUpsert { session } = env.payload
+            && session.id == sess.id
+        {
+            if session.margin_preview.goal.as_deref() == Some("mid-turn goal") {
+                saw_mid_goal = true;
+            }
+            if saw_mid_goal && session.phase == SessionPhase::Idle {
+                break;
+            }
+        }
+    }
+    assert!(saw_mid_goal, "expected mid-turn/completed SessionUpsert with updated margin goal");
+
+    // Simulate detached Stop-hook outcome-worker writing outcome.json ~80ms after TurnCompleted.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    fs::write(
+        margin_dir.join("outcome.json"),
+        r#"{"userStep":1,"running":false,"kind":"clear","label":"settled ok","summary":"done"}"#,
+    )
+    .unwrap();
+
+    let mut saw_settled_outcome = false;
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < settle_deadline {
+        if ctx.meta_store.read().sessions[&sess.id]
+            .margin_preview
+            .outcome_label
+            .as_deref()
+            == Some("settled ok")
+        {
+            saw_settled_outcome = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_settled_outcome,
+        "expected delayed post-turn outcome.json to settle into meta_store margin_preview"
+    );
+
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn atomic_create_and_send_skips_empty_upsert_and_persists_effort_and_mode() {
+    let paths = temp_paths("atomic-create-ok");
+    let work_dir = paths.runtime_dir.parent().unwrap().join("proj");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let mut rx = ctx.meta_store.read().tx.subscribe();
+
+    let created = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: work_dir.display().to_string(),
+                desired_effort: Some(EffortLevel::High),
+                mode: Some(PermissionMode::Plan),
+                initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                    client_msg_id: "atomic-1".into(),
+                    text: "ship lazy drafts".into(),
+                    delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                    attachments: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(created.touched);
+    assert!(created.message_count >= 1);
+    assert_eq!(created.title, "ship lazy drafts");
+    assert_eq!(created.desired_effort, EffortLevel::High);
+    assert_eq!(created.mode, PermissionMode::Plan);
+
+    let mut saw_real_upsert = false;
+    let mut saw_msg_before_upsert = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.payload {
+            HubPayload::SessionUpsert { session } => {
+                assert_ne!(
+                    session.title, "(empty session)",
+                    "must never emit intermediate (empty session) upsert"
+                );
+                if session.id == created.id {
+                    saw_real_upsert = true;
+                }
+            }
+            HubPayload::MessageAppended { session_id, .. } if session_id == created.id.0 => {
+                if !saw_real_upsert {
+                    saw_msg_before_upsert = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_real_upsert, "expected real SessionUpsert for created session");
+    assert!(
+        !saw_msg_before_upsert,
+        "SessionUpsert must precede MessageAppended for atomic create-and-send"
+    );
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn atomic_create_and_send_clamps_non_reasoning_orchestrator_effort_to_medium() {
+    let paths = temp_paths("atomic-orch-effort");
+    let work_dir = paths.runtime_dir.parent().unwrap().join("proj");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.models.push(ModelEntry {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator (Neon)".into(),
+            family: "Gemini".into(),
+            supported_efforts: Vec::new(),
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: ProviderSourceKind::Extension,
+            default_effort: None,
+        });
+    }
+
+    let created = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: work_dir.display().to_string(),
+                model_id: Some("antigravity/gemini-pro-orchestrator-neon".into()),
+                desired_effort: Some(EffortLevel::High),
+                initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                    client_msg_id: "orch-1".into(),
+                    text: "plan work".into(),
+                    delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                    attachments: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(created.desired_effort, EffortLevel::Medium);
+    assert_eq!(created.effective_effort, EffortLevel::Medium);
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn atomic_create_and_send_prevalidates_before_worktree_or_session_creation() {
+    let paths = temp_paths("atomic-preval");
+    let repo = paths.runtime_dir.parent().unwrap().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "t@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "hi\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.models.push(ModelEntry {
+            id: "ext-model".into(),
+            name: "Ext Model".into(),
+            family: "External".into(),
+            supported_efforts: Vec::new(),
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: ProviderKind::External,
+            provider_slug: Some("opencode-free".into()),
+            provider_source: ProviderSourceKind::ModelsJson,
+            default_effort: None,
+        });
+    }
+
+    let make_att = |i: usize| agy_protocol::session::AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: format!("a{i}.png"),
+        base64_data: "AAAA".into(),
+    };
+
+    let cases = [
+        // Empty prompt
+        agy_protocol::wire::CreateSessionRequest {
+            cwd: repo.display().to_string(),
+            auto_worktree_slug: Some("wt-bad".into()),
+            initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "e1".into(),
+                text: "   ".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        // Too many attachments
+        agy_protocol::wire::CreateSessionRequest {
+            cwd: repo.display().to_string(),
+            auto_worktree_slug: Some("wt-bad".into()),
+            initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "e2".into(),
+                text: "hi".into(),
+                attachments: (0..5).map(make_att).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        // parent_id + initial_prompt
+        agy_protocol::wire::CreateSessionRequest {
+            cwd: repo.display().to_string(),
+            parent_id: Some("sess-parent".into()),
+            auto_worktree_slug: Some("wt-bad".into()),
+            initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "e3".into(),
+                text: "hi".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        // External provider
+        agy_protocol::wire::CreateSessionRequest {
+            cwd: repo.display().to_string(),
+            model_id: Some("opencode-free/ext-model".into()),
+            auto_worktree_slug: Some("wt-bad".into()),
+            initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                client_msg_id: "e4".into(),
+                text: "hi".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+
+    for req in cases {
+        let err = ctx.create_session_op(req, true).await.unwrap_err();
+        let status = match err {
+            crate::coordinator::CoordinatorErr::Json(s, _)
+            | crate::coordinator::CoordinatorErr::Empty(s) => s,
+        };
+        assert_eq!(status, http::StatusCode::BAD_REQUEST);
+    }
+
+    assert!(ctx.meta_store.read().sessions.is_empty());
+    assert!(!repo.join(".worktrees/wt-bad").exists());
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn atomic_create_and_send_rolls_back_session_transcript_and_worktree_on_send_error() {
+    let paths = temp_paths("atomic-rollback");
+    let repo = paths.runtime_dir.parent().unwrap().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "t@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "hi\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let mut rx = ctx.meta_store.read().tx.subscribe();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.models.push(ModelEntry {
+            id: "quota-zero-model".into(),
+            name: "Zero Model".into(),
+            family: "Gemini".into(),
+            supported_efforts: vec![EffortLevel::Medium],
+            quota_group_key: Some("zero-grp".into()),
+            leaving_soon: false,
+            provider: ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: ProviderSourceKind::Extension,
+            default_effort: Some(EffortLevel::Medium),
+        });
+        meta.quota.groups.push(agy_protocol::session::QuotaGroup {
+            key: "zero-grp".into(),
+            name: "Zero Group".into(),
+            short_name: "Zero".into(),
+            buckets: vec![agy_protocol::session::QuotaBucket {
+                id: "b1".into(),
+                window: "5h".into(),
+                remaining_pct: 0,
+                reset_at_ms: None,
+                disabled: false,
+            }],
+        });
+    }
+
+    let err = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo.display().to_string(),
+                model_id: Some("antigravity/quota-zero-model".into()),
+                auto_worktree_slug: Some("wt-rollback".into()),
+                initial_prompt: Some(agy_protocol::wire::SendPromptRequest {
+                    client_msg_id: "rb-1".into(),
+                    text: "should roll back".into(),
+                    delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                    attachments: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+    match err {
+        crate::coordinator::CoordinatorErr::Json(status, body) => {
+            assert_eq!(status, http::StatusCode::CONFLICT);
+            assert!(body.to_string().contains("quota_exhausted"));
+        }
+        crate::coordinator::CoordinatorErr::Empty(status) => {
+            panic!("expected quota_exhausted json error, got empty {status}");
+        }
+    }
+
+    assert!(ctx.meta_store.read().sessions.is_empty());
+    let transcripts_dir = paths.state_dir.join("transcripts");
+    if transcripts_dir.is_dir() {
+        assert_eq!(fs::read_dir(&transcripts_dir).unwrap().count(), 0);
+    }
+    assert!(!repo.join(".worktrees/wt-rollback").exists());
+    let branch_check = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["branch", "--list", "wt-rollback"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&branch_check.stdout).trim().is_empty());
+
+    while let Ok(env) = rx.try_recv() {
+        assert!(
+            !matches!(env.payload, HubPayload::SessionUpsert { .. }),
+            "rolled-back session must never emit SessionUpsert"
+        );
+        assert!(
+            !matches!(env.payload, HubPayload::Toast { .. }),
+            "pre-checked quota failure must never emit dangling Toast"
+        );
+    }
 
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }

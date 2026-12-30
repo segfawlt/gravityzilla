@@ -59,20 +59,21 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         app.view.fullscreen_btw = false;
         app.view.board_scroll_follow_cursor = true;
         app.view.frozen_slots.freeze(now_ms);
-        if app.view.board_cursor_id.is_none()
-            || app
-                .view
-                .board_cursor_id
-                .as_ref()
-                .is_none_or(|id| !app.replica.sessions.get(id).is_some_and(|s| s.lifecycle.is_active()))
+        let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+        let visible_viewed = app
+            .view
+            .viewed_session_id()
+            .cloned()
+            .filter(|id| hier.visible_ids.contains(id));
+        if let Some(vid) = visible_viewed {
+            app.view.board_cursor_id = Some(vid);
+        } else if app
+            .view
+            .board_cursor_id
+            .as_ref()
+            .is_none_or(|id| !hier.visible_ids.contains(id))
         {
-            let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
-            app.view.board_cursor_id = app
-                .view
-                .viewed_session_id
-                .clone()
-                .filter(|id| app.replica.sessions.get(id).is_some_and(|s| s.lifecycle.is_active()))
-                .or_else(|| hier.visible_ids.first().cloned());
+            app.view.board_cursor_id = hier.visible_ids.first().cloned();
         }
         maybe_load_cursor_margin(app).into_iter().collect()
     } else if !app.view.board_only {
@@ -113,14 +114,14 @@ pub(crate) fn open_board_session(
             app.view.last_board_card_click = None;
             app.set_focus(FocusPane::CenterComposer);
         } else {
-            app.view.viewed_session_id = Some(session_id.clone());
+            app.view.viewed_chat = crate::state::view::ViewedChat::Session(session_id.clone());
         }
     } else if !app.view.board_only {
         cmds.extend(crate::reduce::server::select_viewed_session(
             app, session_id, now_ms,
         ));
     } else {
-        app.view.viewed_session_id = Some(session_id.clone());
+        app.view.viewed_chat = crate::state::view::ViewedChat::Session(session_id.clone());
     }
     cmds
 }
@@ -332,32 +333,28 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
             resume_board_scroll_follow(app);
             crate::reduce::server::clamp_board_cursor(app, now_ms);
         }
-        KeyCode::Char('u' | 'U') if ctrl => {
-            app.view.board_filter_editor.clear();
-            resume_board_scroll_follow(app);
-            crate::reduce::server::clamp_board_cursor(app, now_ms);
+        _ => {
+            let prev = app.view.board_filter_editor.text.clone();
+            if crate::input::keymap::apply_readline_key(
+                &mut app.view.board_filter_editor,
+                key,
+                app.view.kitty_enhanced,
+            ) {
+                if app.view.board_filter_editor.text != prev {
+                    resume_board_scroll_follow(app);
+                    crate::reduce::server::clamp_board_cursor(app, now_ms);
+                }
+            } else if let KeyCode::Char(ch) = key.code
+                && !ctrl
+                && !alt
+                && !ch.is_control()
+            {
+                app.view.board_filter_editor.insert_char(ch);
+                resume_board_scroll_follow(app);
+                let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+                let _ = resolve_cursor_id(app, &hier);
+            }
         }
-        KeyCode::Backspace => {
-            app.view.board_filter_editor.backspace();
-            resume_board_scroll_follow(app);
-            crate::reduce::server::clamp_board_cursor(app, now_ms);
-        }
-        KeyCode::Delete => {
-            app.view.board_filter_editor.delete_forward();
-            resume_board_scroll_follow(app);
-            crate::reduce::server::clamp_board_cursor(app, now_ms);
-        }
-        KeyCode::Left => app.view.board_filter_editor.move_left(),
-        KeyCode::Right => app.view.board_filter_editor.move_right(),
-        KeyCode::Home => app.view.board_filter_editor.move_line_start(),
-        KeyCode::End => app.view.board_filter_editor.move_line_end(),
-        KeyCode::Char(ch) if !ctrl && !alt => {
-            app.view.board_filter_editor.insert_char(ch);
-            resume_board_scroll_follow(app);
-            let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
-            let _ = resolve_cursor_id(app, &hier);
-        }
-        _ => {}
     }
     Vec::new()
 }

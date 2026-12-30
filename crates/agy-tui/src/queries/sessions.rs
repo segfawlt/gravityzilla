@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use agy_protocol::session::{
     ChatMessage, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
 };
-use agy_protocol::triage::{BoardColumn, TriageBucket, derive_board_column};
+use agy_protocol::triage::{BoardColumn, derive_board_column};
 use agy_protocol::wire::{
     FolderCandidateDto, FolderSourceDto, expand_folder_query_path, format_display_path,
     normalize_lexical_path, parse_folder_input,
@@ -53,15 +53,6 @@ pub fn is_blank_untitled(s: &SessionSummaryLite) -> bool {
     s.message_count == 0 && !s.touched && s.phase == SessionPhase::Idle
 }
 
-pub fn triage_bucket_rank(bucket: Option<TriageBucket>) -> u8 {
-    match bucket {
-        Some(TriageBucket::NeedsDecision) => 0,
-        Some(TriageBucket::Running) => 1,
-        Some(TriageBucket::Parked) => 2,
-        Some(TriageBucket::Idle) | None => 3,
-    }
-}
-
 pub fn shortcuts_visible(view: &ClientViewState, modal: &AppModal) -> bool {
     modal.is_leader() || view.leader_pinned
 }
@@ -76,7 +67,7 @@ pub fn active_summary<'a>(
     replica: &'a ReplicaStore,
     view: &ClientViewState,
 ) -> Option<&'a SessionSummaryLite> {
-    let id = view.viewed_session_id.as_ref()?;
+    let id = view.viewed_session_id()?;
     replica
         .sessions
         .get(id)
@@ -94,7 +85,7 @@ pub fn active_messages<'a>(replica: &'a ReplicaStore, view: &ClientViewState) ->
     replica
         .active_detail
         .as_ref()
-        .filter(|d| Some(&d.summary.id) == view.viewed_session_id.as_ref())
+        .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| d.messages.as_slice())
         .unwrap_or(&[])
 }
@@ -115,8 +106,176 @@ pub fn attributed_working_session<'a>(
         .min_by_key(|s| (s.lifecycle.slot_number().unwrap_or(u16::MAX), &s.id))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarFolderMeta {
+    pub key: String,
+    pub label: String,
+    pub worktree: Option<String>,
+}
+
+fn split_dot_worktree(path: &Path) -> (PathBuf, Option<String>) {
+    let Some(slug) = path.file_name().filter(|s| !s.is_empty()) else {
+        return (path.to_path_buf(), None);
+    };
+    let Some(wt_dir) = path.parent() else {
+        return (path.to_path_buf(), None);
+    };
+    if wt_dir.file_name() != Some(std::ffi::OsStr::new(".worktrees")) {
+        return (path.to_path_buf(), None);
+    }
+    let Some(repo_root) = wt_dir.parent() else {
+        return (path.to_path_buf(), None);
+    };
+    if repo_root.as_os_str().is_empty() || repo_root == Path::new("/") {
+        return (path.to_path_buf(), None);
+    }
+    (
+        repo_root.to_path_buf(),
+        Some(slug.to_string_lossy().into_owned()),
+    )
+}
+
+fn sidebar_folder_identity(
+    s: &SessionSummaryLite,
+    view: &ClientViewState,
+    cwd_cache: &mut HashMap<String, PathBuf>,
+) -> (String, Option<PathBuf>, Option<String>) {
+    let raw = s.cwd.trim();
+    if !raw.is_empty() {
+        let norm = cwd_cache
+            .entry(raw.to_string())
+            .or_insert_with(|| normalize_clean_path_for_mode(Path::new(raw), view.is_remote))
+            .clone();
+        let (repo_root, wt) = split_dot_worktree(&norm);
+        let key = repo_root.to_string_lossy().into_owned();
+        return (key, Some(repo_root), wt);
+    }
+    let rg = s.repo_group.trim();
+    if !rg.is_empty() {
+        return (format!("repo:{rg}"), None, None);
+    }
+    (String::new(), None, None)
+}
+
+pub fn resolve_sidebar_folders(
+    sessions: &[&SessionSummaryLite],
+    view: &ClientViewState,
+) -> HashMap<SessionId, SidebarFolderMeta> {
+    struct FolderBaseInfo {
+        display_cwd: String,
+        special: bool,
+        segments: Vec<String>,
+        base: String,
+    }
+
+    let effective_home: Option<PathBuf> = view
+        .home_dir
+        .as_deref()
+        .map(|h| normalize_clean_path_for_mode(h, view.is_remote));
+    let mut cwd_cache: HashMap<String, PathBuf> = HashMap::new();
+    let mut per_session: Vec<(SessionId, String, Option<String>)> =
+        Vec::with_capacity(sessions.len());
+    let mut infos: HashMap<String, FolderBaseInfo> = HashMap::new();
+
+    for s in sessions {
+        let (key, repo_root, worktree) = sidebar_folder_identity(s, view, &mut cwd_cache);
+        infos.entry(key.clone()).or_insert_with(|| {
+            let (display_cwd, special) = if let Some(root) = repo_root {
+                let disp = format_display_path(&root.to_string_lossy(), effective_home.as_deref());
+                let sp = matches!(disp.as_str(), "~" | "/" | "(unknown folder)");
+                (disp, sp)
+            } else if let Some(rg) = key.strip_prefix("repo:") {
+                (rg.to_string(), true)
+            } else {
+                ("(unknown folder)".to_string(), true)
+            };
+            let segments: Vec<String> = if special {
+                Vec::new()
+            } else {
+                display_cwd
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let base = if special {
+                display_cwd.clone()
+            } else {
+                segments
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| display_cwd.clone())
+            };
+            FolderBaseInfo {
+                display_cwd,
+                special,
+                segments,
+                base,
+            }
+        });
+        per_session.push((s.id.clone(), key, worktree));
+    }
+
+    let mut keys_by_base: HashMap<String, usize> = HashMap::new();
+    for info in infos.values() {
+        *keys_by_base.entry(info.base.clone()).or_insert(0) += 1;
+    }
+
+    let mut two_seg_by_key: HashMap<String, String> = HashMap::with_capacity(infos.len());
+    let mut keys_by_two_seg: HashMap<String, usize> = HashMap::new();
+    for (key, info) in &infos {
+        let two_seg = if !info.special && keys_by_base.get(&info.base).copied().unwrap_or(0) > 1 {
+            if info.segments.len() >= 2 {
+                format!(
+                    "{}/{}",
+                    info.segments[info.segments.len() - 2],
+                    info.segments[info.segments.len() - 1]
+                )
+            } else {
+                info.display_cwd.clone()
+            }
+        } else {
+            info.base.clone()
+        };
+        *keys_by_two_seg.entry(two_seg.clone()).or_insert(0) += 1;
+        two_seg_by_key.insert(key.clone(), two_seg);
+    }
+
+    let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(infos.len());
+    for (key, info) in &infos {
+        let two_seg = two_seg_by_key
+            .remove(key)
+            .unwrap_or_else(|| info.base.clone());
+        let label = if !info.special && keys_by_two_seg.get(&two_seg).copied().unwrap_or(0) > 1 {
+            info.display_cwd.clone()
+        } else {
+            two_seg
+        };
+        label_by_key.insert(key.clone(), label);
+    }
+
+    let mut out = HashMap::with_capacity(per_session.len());
+    for (sid, key, worktree) in per_session {
+        let label = label_by_key
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| "(unknown folder)".to_string());
+        out.insert(
+            sid,
+            SidebarFolderMeta {
+                key,
+                label,
+                worktree,
+            },
+        );
+    }
+    out
+}
+
 pub fn triage_ordered_active_ids(replica: &ReplicaStore, view: &ClientViewState) -> Vec<SessionId> {
-    let mut active: Vec<&SessionSummaryLite> = replica
+    let mut cwd_cache: HashMap<String, PathBuf> = HashMap::new();
+    let mut groups: HashMap<String, Vec<&SessionSummaryLite>> = HashMap::new();
+    for s in replica
         .sessions
         .values()
         .filter(|s| s.lifecycle.is_active())
@@ -126,15 +285,26 @@ pub fn triage_ordered_active_ids(replica: &ReplicaStore, view: &ClientViewState)
                 .as_deref()
                 .is_none_or(|c| s.triage.cluster.as_deref() == Some(c))
         })
-        .collect();
-    active.sort_by_key(|s| {
-        (
-            triage_bucket_rank(s.bucket),
-            s.lifecycle.slot_number().unwrap_or(u16::MAX),
-            &s.id,
-        )
-    });
-    active.into_iter().map(|s| s.id.clone()).collect()
+    {
+        let (key, _, _) = sidebar_folder_identity(s, view, &mut cwd_cache);
+        groups.entry(key).or_default().push(s);
+    }
+
+    let mut grouped: Vec<(u16, String, Vec<&SessionSummaryLite>)> =
+        Vec::with_capacity(groups.len());
+    for (key, mut items) in groups {
+        items.sort_by_key(|s| (s.lifecycle.slot_number().unwrap_or(u16::MAX), &s.id));
+        let min_slot = items
+            .first()
+            .and_then(|s| s.lifecycle.slot_number())
+            .unwrap_or(u16::MAX);
+        grouped.push((min_slot, key, items));
+    }
+    grouped.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    grouped
+        .into_iter()
+        .flat_map(|(_, _, items)| items.into_iter().map(|s| s.id.clone()))
+        .collect()
 }
 
 pub fn distinct_active_clusters(replica: &ReplicaStore) -> Vec<String> {
@@ -180,10 +350,18 @@ pub fn sidebar_sessions<'a>(
         .collect()
 }
 
+pub fn active_cwd<'a>(replica: &'a ReplicaStore, view: &'a ClientViewState) -> &'a str {
+    if let Some(s) = active_summary(replica, view) {
+        return s.cwd.as_str();
+    }
+    if let Some(d) = view.draft() {
+        return d.cwd.as_str();
+    }
+    view.default_cwd.as_str()
+}
+
 pub fn is_active_cwd_home(replica: &ReplicaStore, view: &ClientViewState) -> bool {
-    let cwd = active_summary(replica, view)
-        .map(|s| s.cwd.as_str())
-        .unwrap_or(view.default_cwd.as_str());
+    let cwd = active_cwd(replica, view);
     is_home_dir_for_mode(Path::new(cwd), view.home_dir.as_deref(), view.is_remote)
 }
 
@@ -208,9 +386,8 @@ pub fn is_untouched_home_session(view: &ClientViewState, s: &SessionSummaryLite)
 }
 
 pub fn active_attachment_cwd(replica: &ReplicaStore, view: &ClientViewState) -> Option<PathBuf> {
-    active_summary(replica, view)
-        .map(|s| PathBuf::from(&s.cwd))
-        .or_else(|| (!view.default_cwd.is_empty()).then(|| PathBuf::from(&view.default_cwd)))
+    let cwd = active_cwd(replica, view);
+    (!cwd.is_empty()).then(|| PathBuf::from(cwd))
 }
 
 pub fn triage_editor_candidates(
@@ -307,9 +484,7 @@ pub fn build_switcher_items(
     match mode {
         SwitcherMode::FolderWorktree { path_query } => {
             let parsed = parse_folder_input(&path_query);
-            let base_cwd = active_summary(replica, view)
-                .map(|s| s.cwd.as_str())
-                .unwrap_or(view.default_cwd.as_str());
+            let base_cwd = active_cwd(replica, view);
             let candidates =
                 fallback_folder_candidates(base_cwd, &replica.sessions, view.home_dir.as_deref());
             let filtered = filter_folder_candidates_local(&candidates, &path_query);
@@ -383,7 +558,7 @@ pub fn build_switcher_items(
                 .collect();
             let has_inactive_empty = replica.sessions.values().any(|s| {
                 s.lifecycle.is_active()
-                    && view.viewed_session_id.as_ref() != Some(&s.id)
+                    && view.viewed_session_id() != Some(&s.id)
                     && should_auto_reap_on_switch_away(s)
             });
             if hidden_empty > 0 || (view.switcher.empty_expanded && has_inactive_empty) {
@@ -402,13 +577,11 @@ pub fn switcher_section_label(
     view: &ClientViewState,
     s: &SessionSummaryLite,
 ) -> String {
-    let is_active = view.viewed_session_id.as_ref() == Some(&s.id);
+    let is_active = view.viewed_session_id() == Some(&s.id);
     if is_active || matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput) {
         return "Opened".to_string();
     }
-    let active_cwd = active_summary(replica, view)
-        .map(|a| normalize_clean_path_for_mode(Path::new(&a.cwd), view.is_remote))
-        .unwrap_or_else(|| normalize_clean_path_for_mode(Path::new(&view.default_cwd), view.is_remote));
+    let active_cwd = normalize_clean_path_for_mode(Path::new(active_cwd(replica, view)), view.is_remote);
     if normalize_clean_path_for_mode(Path::new(&s.cwd), view.is_remote) == active_cwd {
         let name = Path::new(&s.cwd)
             .file_name()

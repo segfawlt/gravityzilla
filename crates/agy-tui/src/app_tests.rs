@@ -105,7 +105,7 @@ fn seed_app(sessions: Vec<SessionSummaryLite>) -> App {
             100,
         );
     }
-    assert_eq!(app.view.viewed_session_id, first_id);
+    assert_eq!(app.view.viewed_session_id(), first_id.as_ref());
     app
 }
 
@@ -457,7 +457,7 @@ fn archive_during_freeze_keeps_tombstone_and_blocks_digit_jump() {
     // Pressing '1' in sidebar MUST NOT jump to tombstoned s1 (nor shift '1' to s2)!
     let jump1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_250);
     assert!(jump1.is_empty());
-    assert_ne!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_ne!(app.view.viewed_session_id(), Some(&s1.id));
 
     // Pressing '1' in switcher MUST ALSO block jumping to tombstoned s1!
     app.open_switcher("", 1_300);
@@ -471,7 +471,7 @@ fn archive_during_freeze_keeps_tombstone_and_blocks_digit_jump() {
         sw_jump2.as_slice(),
         [HubCommand::LoadSessionDetail(id)] if id == &s2.id
     ));
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
 
     // Once freeze expires (t=3_000), flushing drops tombstoned s1 from sidebar_sessions.
     app.flush_expired_freezes(3_000);
@@ -496,8 +496,8 @@ fn left_sidebar_direct_triage_hotkeys_and_filters_preserve_slots_without_false_t
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), 1_000);
     assert_eq!(app.view.focus, FocusPane::LeftSessions);
 
-    // Move cursor to s1 (Running s2 is row 0, Idle s1 is row 1) and press 'p' -> direct park toggle CAS.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_010);
+    // Both sessions share /tmp/repo, so stable slot order puts s1 (slot 1, Idle) at row 0
+    // and s2 (slot 2, Running) at row 1. Press 'p' on row 0 -> direct park toggle CAS for s1.
     let park_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 1_020);
     assert!(matches!(
         park_cmds.as_slice(),
@@ -886,7 +886,7 @@ fn viewed_archive_and_removal_without_fallback_cancels_hydration_and_resets_scro
         },
         50,
     );
-    assert_eq!(app.view.viewed_session_id, None);
+    assert!(app.view.is_draft());
     assert!(!app.replica.is_hydrating(&s1.id));
     assert_eq!(app.view.scroll_offset_from_bottom, 0);
     assert_eq!(app.view.margin_scroll, 0);
@@ -913,7 +913,7 @@ fn viewed_archive_and_removal_without_fallback_cancels_hydration_and_resets_scro
         },
         60,
     );
-    assert_eq!(app2.view.viewed_session_id, None);
+    assert!(app2.view.is_draft());
     assert!(!app2.replica.is_hydrating(&s1.id));
     assert_eq!(app2.view.scroll_offset_from_bottom, 0);
     assert_eq!(app2.view.margin_scroll, 0);
@@ -2241,7 +2241,7 @@ fn rf3_usage_modal_clamps_on_session_remove_archive_and_supports_page_keys() {
         parked_before_archive: false,
     };
     app.replica.sessions.insert(s1_id.clone(), archived.clone());
-    app.view.viewed_session_id = Some(s1_id);
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1_id);
     if let AppModal::Usage(ref mut us) = app.modal {
         us.cursor_idx = 2;
     }
@@ -2448,7 +2448,7 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
     app.replica
         .sessions
         .insert(s_narrow.id.clone(), s_narrow.clone());
-    app.view.viewed_session_id = Some(s_narrow.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s_narrow.id.clone());
     app.sync_frozen_slots(100);
     term.draw(|f| {
         let mut hm = crate::state::view::UiHitMap::default();
@@ -2699,10 +2699,8 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
         },
         10,
     );
-    assert!(matches!(
-        cd_cmds.as_slice(),
-        [HubCommand::CreateSession(req)] if req.cwd == expected
-    ));
+    assert!(cd_cmds.is_empty());
+    assert_eq!(app.view.draft().map(|d| d.cwd.as_str()), Some(expected));
 
     app.modal = AppModal::FolderPicker(crate::state::modal::FolderPickerState {
         candidates: Vec::new(),
@@ -2714,10 +2712,8 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
         last_click: None,
     });
     let fp_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
-    assert!(matches!(
-        fp_cmds.as_slice(),
-        [HubCommand::CreateSession(req)] if req.cwd == expected
-    ));
+    assert!(fp_cmds.is_empty());
+    assert_eq!(app.view.draft().map(|d| d.cwd.as_str()), Some(expected));
 
     let updated_cfg = PublicRuntimeConfig {
         auto_compact_enabled: true,
@@ -2767,19 +2763,12 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
     std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
     let link_str = link_dir.display().to_string();
     app.view.composer_editor.set_text("keep remote draft");
-    app.view.pending_folder_draft = Some(crate::state::modal::PendingFolderDraft {
-        target_cwd: link_dir.clone(),
-        text: "keep remote draft".into(),
-        attachments: Vec::new(),
-    });
-    app.view.composer_editor.set_text(String::new());
-    let created = sample_session("s-sym", 2, "Sym");
-    let mut created_sym = created;
-    created_sym.cwd = link_str;
-    created_sym.message_count = 0;
-    crate::reduce::action::take_pending_draft_for_session(&mut app, &created_sym);
-    assert!(app.view.pending_folder_draft.is_none());
+    let _ = app.open_draft_session_in_cwd(link_str.clone(), None, true);
     assert_eq!(app.view.composer_editor.text, "keep remote draft");
+    assert_eq!(
+        app.view.draft().map(|d| d.cwd.as_str()),
+        Some(link_str.as_str())
+    );
     let _ = std::fs::remove_dir_all(&sym_base);
 }
 
@@ -3034,13 +3023,13 @@ fn local_copy_toast_coalesces_survives_bootstrap_and_expires() {
     });
     assert_eq!(app.view.local_toasts.len(), 1);
 
-    app.flush_expired_freezes(3_999);
+    app.flush_expired_freezes(4_499);
     assert_eq!(app.view.local_toasts.len(), 1);
     // Copying after expiry but before a tick must start a fresh toast, not revive ×3.
-    app.view.push_copy_toast("fresh", 4_050);
+    app.view.push_copy_toast("fresh", 4_550);
     assert_eq!(app.view.local_toasts.len(), 1);
     assert_eq!(app.view.local_toasts[0].repeat_count, 1);
-    app.flush_expired_freezes(6_600);
+    app.flush_expired_freezes(7_600);
     assert!(app.view.local_toasts.is_empty());
 
     // Clicking inside an active toast must not trigger occluded code-copy hitboxes.
@@ -3212,7 +3201,7 @@ fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
     app.replica.hub_epoch = 1;
     app.replica.sessions.insert(s_a.id.clone(), s_a.clone());
     app.replica.sessions.insert(s_b.id.clone(), s_b.clone());
-    app.view.viewed_session_id = Some(s_a.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s_a.id.clone());
     app.replica.active_detail = Some(SessionDetailEnvelope {
         hub_epoch: 1,
         snapshot_seq: 1,
@@ -3244,7 +3233,7 @@ fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
         app.replica.margin_cache.get(&s_b.id),
         Some(&(s_b.rev, margin_b))
     );
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_a.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s_a.id));
     let active_det = app.replica.active_detail.as_ref().unwrap();
     assert_eq!(active_det.summary.id, s_a.id);
     assert_eq!(active_det.full_margin.topic.as_deref(), Some("Alpha goal"));
@@ -3252,7 +3241,7 @@ fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
     // Pressing m again closes peek without changing viewed_session_id.
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_010);
     assert!(!app.view.board_margin_peek_open);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_a.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s_a.id));
 }
 
 #[test]
@@ -3260,7 +3249,7 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
     let mut app = App::with_home_dir("/tmp/proj".into(), None);
     let s1 = sample_session("s-1", 1, "One");
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     app.view.composer_editor.enter_insert_mode();
 
     // 1. Dialog-first: when pending_dialogs is non-empty, Alt+A replies Allow and keeps board closed.
@@ -3306,7 +3295,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
     app.replica.last_seq = 1;
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     app.view.fullscreen_board = true;
 
     let self_client = app.view.client_id.clone();
@@ -3325,7 +3314,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
         },
         1_000,
     );
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
     assert!(app.view.fullscreen_board);
     assert!(!cmds_self.iter().any(|c| matches!(c, HubCommand::LoadSessionDetail(id) if id == &s2.id)));
 
@@ -3344,7 +3333,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
         1_010,
     );
     assert_eq!(app.view.last_applied_focus_seq, 5);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
     assert!(!app.view.fullscreen_board);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
     assert!(cmds_foreign.iter().any(|c| matches!(c, HubCommand::LoadSessionDetail(id) if id == &s2.id)));
@@ -3363,7 +3352,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
         },
         1_020,
     );
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s2.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
 
     // board_only (--board) instance ignores incoming FocusSession completely.
     let mut board_app = App::with_home_dir("/tmp/proj".into(), None);
@@ -3372,7 +3361,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
     board_app.replica.hub_epoch = 1;
     board_app.replica.sessions.insert(s1.id.clone(), s1.clone());
     board_app.replica.sessions.insert(s2.id.clone(), s2.clone());
-    board_app.view.viewed_session_id = Some(s1.id.clone());
+    board_app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     let _ = board_app.apply_envelope(
         HubEnvelope {
             hub_epoch: 1,
@@ -3386,7 +3375,7 @@ fn board_focus_session_echo_suppression_and_cross_monitor() {
         },
         1_030,
     );
-    assert_eq!(board_app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(board_app.view.viewed_session_id(), Some(&s1.id));
     assert!(board_app.view.fullscreen_board);
 }
 
@@ -3654,7 +3643,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.replica.last_seq = 1;
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
 
     // (a) Alt+A board exit clears margin peek state and last_board_card_click.
     app.view.fullscreen_board = true;
@@ -3719,7 +3708,7 @@ fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card
     app.replica.sessions.insert(s_open.id.clone(), s_open.clone());
     app.replica.sessions.insert(s_gamma.id.clone(), s_gamma.clone());
     app.replica.sessions.insert(s_delta.id.clone(), s_delta.clone());
-    app.view.viewed_session_id = Some(s_open.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s_open.id.clone());
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s_open.id.clone());
 
@@ -3762,7 +3751,7 @@ fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card
     // Click 2 at t=1080 (80ms later) at original coordinates still opens gamma into chat composer!
     let cmds2 = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_080);
     assert!(!app.view.fullscreen_board);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s_gamma.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s_gamma.id));
     assert!(cmds2.iter().any(|c| matches!(
         c,
         HubCommand::FocusSession {
@@ -3980,7 +3969,7 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     let s2 = sample_session("s2", 2, "Two");
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
-    app.view.viewed_session_id = Some(s1.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
@@ -3993,9 +3982,8 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
         100,
     ));
 
-    // Trigger fullscreen_btw via leader -> f.
-    app.modal = crate::state::modal::AppModal::Leader { group_filter: None };
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_050);
+    // Trigger fullscreen_btw via Alt+F (Board Leader 'f' now toggles [1ST]).
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_050);
     assert!(app.view.fullscreen_btw);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
@@ -4031,8 +4019,7 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     // Re-open Board and check board_only ignores fullscreen_btw toggle.
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_200);
     app.view.board_only = true;
-    app.modal = crate::state::modal::AppModal::Leader { group_filter: None };
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_250);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_250);
     assert!(!app.view.fullscreen_btw);
     assert!(app.view.fullscreen_board);
 }
@@ -4203,7 +4190,7 @@ fn board_rf4c_bootstrap_epoch_resets_focus_seq_and_margin_cache() {
         2_000,
     );
     assert_eq!(app.view.last_applied_focus_seq, 1);
-    assert_eq!(app.view.viewed_session_id.as_ref(), Some(&s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
 }
 
 #[test]
@@ -4506,3 +4493,1014 @@ fn esc_is_strictly_vim_only_while_alt_c_leader_and_slash_cancel_task() {
     }
 }
 
+#[test]
+fn leader_always_opens_centered_popup_in_chat_and_board() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let s1 = sample_session("s1", 1, "Alpha");
+    let mut app = seed_app(vec![s1.clone()]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    let render_screen = |term: &mut Terminal<TestBackend>, app: &mut App| -> String {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+        let buf = term.backend().buffer();
+        let mut txt = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                txt.push_str(buf[(x, y)].symbol());
+            }
+            txt.push('\n');
+        }
+        txt
+    };
+
+    app.view.leader_pinned = true;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_000);
+    assert!(app.modal.is_leader());
+    let chat_txt = render_screen(&mut term, &mut app);
+    let chat_rect = app.view.hit_map.leader_modal_rect.expect("chat leader rect");
+    assert!(chat_rect.width <= 60, "width={}", chat_rect.width);
+    assert!(chat_rect.height <= 26, "height={}", chat_rect.height);
+    assert!(chat_txt.contains("Triage"), "left sidebar should stay visible");
+    assert!(chat_txt.contains("Session board"));
+    assert!(chat_txt.contains("Toggle left"));
+    assert!(chat_txt.contains("Full /btw"));
+    assert!(chat_txt.contains("Toggle right"));
+
+    // Outside click dismisses centered Leader popup.
+    let _ = app.handle_mouse_at(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_005,
+    );
+    assert!(!app.modal.is_leader());
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_010);
+    let _ = render_screen(&mut term, &mut app);
+    let board_hit = app
+        .view
+        .hit_map
+        .leader_hitboxes
+        .iter()
+        .find(|(_, ev)| ev.code == KeyCode::Char('B'))
+        .map(|(r, _)| *r)
+        .expect("Session board hitbox");
+    let _ = app.handle_mouse_at(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: board_hit.x,
+            row: board_hit.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_020,
+    );
+    assert!(app.view.fullscreen_board);
+    assert!(!app.modal.is_leader());
+
+    let board_txt = render_screen(&mut term, &mut app);
+    assert!(!board_txt.contains("Alt+A chat"));
+    assert!(!board_txt.contains("h/j/k/l move"));
+    assert!(board_txt.contains("Alt+Space keys"));
+
+    // Pressing 'q' in Board Leader dismisses modal without quitting TUI.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_025);
+    let q_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 1_026);
+    assert!(q_cmds.is_empty());
+    assert!(!app.should_quit);
+    assert!(!app.modal.is_leader());
+
+    // Active board_filter_open must not hijack Board Leader action keys.
+    app.view.board_filter_open = true;
+    app.view.board_filter_editor.clear();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_030);
+    let b_leader_txt = render_screen(&mut term, &mut app);
+    let b_rect = app.view.hit_map.leader_modal_rect.expect("board leader rect");
+    assert!(b_rect.width <= 60, "width={}", b_rect.width);
+    assert!(b_rect.height <= 26, "height={}", b_rect.height);
+    assert!(b_leader_txt.contains("Keys · Session Board"));
+    assert!(b_leader_txt.contains("Toggle [1ST]"));
+
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_040);
+    assert!(!app.modal.is_leader());
+    assert!(!app.view.board_filter_open);
+    assert!(app.view.board_filter_editor.text.is_empty());
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::PatchTriage { session_id, req }
+            if session_id == &s1.id && req.heavy_next == Some(true)
+    )));
+}
+
+#[test]
+fn board_margin_peek_fits_content_uses_modal_rule_bg_and_dedupes_prompt() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut s1 = sample_session("s1", 1, "Explain content-fitted modals");
+    s1.rev = 2;
+    let prompt = "Reply with 3 short bullets on why content-fitted modals beat…";
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.margin_cache.insert(
+        s1.id.clone(),
+        (
+            2,
+            MarginSummary {
+                topic: Some(prompt.into()),
+                sess_summary: Some(prompt.into()),
+                ask: Some(prompt.into()),
+                ..Default::default()
+            },
+        ),
+    );
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.board_margin_peek_open = true;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 44)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+
+    let rect = app
+        .view
+        .hit_map
+        .board_margin_peek_rect
+        .expect("peek rect");
+    assert!(rect.width <= 72, "width={}", rect.width);
+    assert!(rect.height <= 12, "height={}", rect.height);
+    let buf = term.backend().buffer();
+    let mut modal_txt = String::new();
+    let mut found_rule = false;
+    let modal_bg = crate::theme::to_ratatui_color(th.palette.modal_bg);
+    for y in (rect.y + 1)..(rect.y + rect.height - 1) {
+        for x in (rect.x + 1)..(rect.x + rect.width - 1) {
+            let cell = &buf[(x, y)];
+            modal_txt.push_str(cell.symbol());
+            if cell.symbol() == "─" && y < rect.y + rect.height - 3 {
+                found_rule = true;
+                assert_eq!(cell.bg, modal_bg, "divider at ({x},{y}) must use modal_bg");
+            }
+        }
+        modal_txt.push('\n');
+    }
+    assert!(found_rule, "expected internal divider rule");
+    assert!(modal_txt.contains("Explain content-fitted modals"));
+    assert_eq!(
+        modal_txt.matches(prompt).count(),
+        1,
+        "repeated prompt should appear once:\n{modal_txt}"
+    );
+
+    // Empty margin telemetry stays compact (<= 56 x <= 12).
+    app.replica.margin_cache.clear();
+    app.replica.active_detail = None;
+    let mut out2 = None;
+    term.draw(|f| {
+        out2 = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    let empty_rect = out2
+        .unwrap()
+        .hit_map
+        .board_margin_peek_rect
+        .expect("empty peek rect");
+    assert!(empty_rect.width <= 56, "empty width={}", empty_rect.width);
+    assert!(empty_rect.height <= 12, "empty height={}", empty_rect.height);
+}
+
+#[test]
+fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let s1 = sample_session("s1", 1, "First session");
+    let mut s2 = sample_session(
+        "s2",
+        2,
+        "A very long descriptive session title for right padding check",
+    );
+    s2.triage.heavy_next = true;
+    s2.triage.disposition = Some(agy_protocol::triage::BoardDisposition::Later);
+
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+    app.view.board_cursor_id = Some(s1.id.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s2.id.clone());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    assert!(app.view.fullscreen_board);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s2.id));
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+    let s2_rect = app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, id)| id == &s2.id)
+        .map(|(r, _, _)| *r)
+        .expect("s2 card rendered");
+    let buf = term.backend().buffer();
+    let right_x = s2_rect.x + s2_rect.width - 1;
+    for y in s2_rect.y..(s2_rect.y + s2_rect.height) {
+        assert_eq!(buf[(right_x, y)].symbol(), " ", "missing 1-col right pad at row {y}");
+    }
+    let row0: String = (s2_rect.x..s2_rect.x + s2_rect.width)
+        .map(|x| buf[(x, s2_rect.y)].symbol())
+        .collect();
+    let byte_off = row0.find("[1ST]").expect("[1ST] rendered on open card");
+    let first_off = unicode_width::UnicodeWidthStr::width(&row0[..byte_off]) as u16;
+    let first_cell = &buf[(s2_rect.x + first_off, s2_rect.y)];
+    assert_eq!(first_cell.symbol(), "[");
+    assert_eq!(
+        first_cell.fg,
+        th.tone_color(crate::theme::SemanticTone::WarningAmber)
+    );
+    assert_eq!(
+        first_cell.bg,
+        crate::theme::to_ratatui_color(th.palette.tint_warning_bg)
+    );
+
+    app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+    })
+    .unwrap();
+    let ltree_buf = term.backend().buffer();
+    let ltree_txt: String = (0..ltree_buf.area.height)
+        .flat_map(|y| (0..ltree_buf.area.width).map(move |x| ltree_buf[(x, y)].symbol()))
+        .collect();
+    assert!(ltree_txt.contains("[LATER]"));
+    assert!(!ltree_txt.contains("[LATER   ]"));
+}
+
+#[test]
+fn alt_u_undo_redo_leader_and_reverted_chip_behave_like_opencode() {
+    use agy_protocol::session::AttachmentPayload;
+    use agy_protocol::wire::{AgyCommandRequest, SavedAcpSessionEntry, TurnRevertResponse};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    // Default keymap omits revertTurn so ~/.pi/agent/pi-agy.json stays byte-identical.
+    let cfg = agy_protocol::config_dto::PiAgyConfig::default();
+    assert_eq!(cfg.keymaps.revert_turn, "alt+u");
+    let json = serde_json::to_string(&cfg.keymaps).unwrap();
+    assert!(!json.contains("revertTurn"), "default revertTurn should be skipped: {json}");
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1.clone()]);
+
+    // Alt+U in workspace emits RevertTurn.
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), 1_000);
+    assert_eq!(cmds, vec![HubCommand::RevertTurn(s1.id.clone())]);
+
+    // Alt+Space u in workspace leader emits RevertTurn.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_010);
+    let cmds_leader = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_020);
+    assert_eq!(cmds_leader, vec![HubCommand::RevertTurn(s1.id.clone())]);
+
+    // /undo and /redo dispatch RevertTurn / RedoTurn.
+    assert_eq!(
+        app.dispatch_slash_command(SlashCommand::UndoTurn, 1_030),
+        vec![HubCommand::RevertTurn(s1.id.clone())]
+    );
+    assert_eq!(
+        app.dispatch_slash_command(SlashCommand::RedoTurn, 1_040),
+        vec![HubCommand::RedoTurn(s1.id.clone())]
+    );
+    assert_eq!(
+        crate::commands::parse_slash_command("/redo", &[]),
+        Some(Ok(SlashCommand::RedoTurn))
+    );
+    assert_eq!(
+        crate::commands::parse_slash_command("/undo", &[]),
+        Some(Ok(SlashCommand::UndoTurn))
+    );
+
+    // Alt+U does NOT hijack btw pane, focused RightDockMode::Btw, or fullscreen board.
+    app.view.fullscreen_btw = true;
+    assert!(!matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), 1_050).as_slice(),
+        [HubCommand::RevertTurn(_)]
+    ));
+    app.view.fullscreen_btw = false;
+    app.view.focus = FocusPane::RightDock;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
+    assert!(!matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), 1_052).as_slice(),
+        [HubCommand::RevertTurn(_)]
+    ));
+    app.view.focus = FocusPane::CenterComposer;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Margin;
+    app.view.fullscreen_board = true;
+    assert!(!matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), 1_060).as_slice(),
+        [HubCommand::RevertTurn(_)]
+    ));
+    app.view.fullscreen_board = false;
+
+    // apply_turn_revert_response restores prompt text + attachments in Insert mode and renders chip.
+    let mut updated = s1.clone();
+    updated.reverted_turn_count = 1;
+    let att = AttachmentPayload {
+        filename: "shot.png".into(),
+        mime_type: "image/png".into(),
+        base64_data: "AAAA".into(),
+    };
+    app.apply_turn_revert_response(
+        &s1.id,
+        TurnRevertResponse {
+            session: updated,
+            messages: Vec::new(),
+            restored_text: Some("fix this query".into()),
+            restored_attachments: vec![att.clone()],
+            reverted_turns_remaining: 1,
+            files_restored: 2,
+            banner: "Reverted turn · 2 files restored (/redo to restore)".into(),
+        },
+    );
+    assert_eq!(app.view.composer_editor.text, "fix this query");
+    assert_eq!(app.view.composer_editor.cursor, "fix this query".len());
+    assert_eq!(app.view.composer_editor.history_idx, None);
+    assert_eq!(
+        app.view.composer_editor.vim_mode(),
+        crate::widgets::word_edit::VimMode::Insert
+    );
+    assert_eq!(app.view.queued_attachments, vec![att]);
+    if let Some(ref det) = app.replica.active_detail {
+        assert!(!det.has_older);
+        assert_eq!(det.total_messages, det.messages.len());
+    }
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_070);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(screen.contains("1 reverted · /redo"), "expected reverted chip in rendered screen");
+
+    // SavedAcpSessions modal forwards title to LoadSavedSession.
+    app.modal = AppModal::SavedAcpSessions {
+        entries: vec![SavedAcpSessionEntry {
+            acp_session_id: "pi-1".into(),
+            title: "Pi Saved Thread".into(),
+            cwd: "/tmp/proj".into(),
+            updated_at: None,
+        }],
+        cursor_idx: 0,
+    };
+    let load_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_080);
+    assert_eq!(
+        load_cmds,
+        vec![HubCommand::AgyCommand(AgyCommandRequest::LoadSavedSession {
+            acp_session_id: "pi-1".into(),
+            cwd: "/tmp/proj".into(),
+            title: Some("Pi Saved Thread".into()),
+        })]
+    );
+}
+
+#[test]
+fn partial_slash_unique_match_executes_or_expands_and_ambiguous_errors() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+
+    app.view.composer_editor.set_text("/us");
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_000);
+    assert!(matches!(app.modal, AppModal::Usage(_)), "expected /us to open Usage");
+    assert!(app.view.composer_editor.is_empty());
+    assert!(cmds.is_empty() || matches!(cmds.as_slice(), [HubCommand::AgyCommand(_)]));
+
+    app.modal = AppModal::None;
+    app.view.composer_editor.set_text("/rel");
+    let rel_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_100);
+    assert_eq!(rel_cmds, vec![HubCommand::ReloadConfig]);
+    assert!(app.view.composer_editor.is_empty());
+
+    // Required-argument slash command expands in place without clearing or erroring.
+    app.view.status_banner = None;
+    app.view.composer_editor.set_text("/swar");
+    let sw_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
+    assert!(sw_cmds.is_empty());
+    assert_eq!(app.view.composer_editor.text, "/swarm ");
+    assert!(app.view.status_banner.is_none());
+
+    // Ambiguous prefix (/sw -> /switch, /swarm) keeps error behavior.
+    app.view.composer_editor.set_text("/sw");
+    let amb_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_300);
+    assert!(amb_cmds.is_empty());
+    assert!(
+        app.view
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("Unknown command '/sw'"))
+    );
+}
+
+#[test]
+fn model_picker_and_switcher_search_enter_selects_unique_result() {
+    let mut s1 = sample_session("s1", 1, "Alpha Auth");
+    s1.model_id = "gemini-helium".into();
+    s1.model_name = "Gemini Helium".into();
+    let s2 = sample_session("s2", 2, "Beta Docs");
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+    app.replica.models = vec![
+        ModelEntry {
+            id: "gemini-helium".into(),
+            name: "Gemini Helium".into(),
+            family: "Gemini".into(),
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            ..Default::default()
+        },
+        ModelEntry {
+            id: "claude-sonnet".into(),
+            name: "Claude Sonnet".into(),
+            family: "Claude".into(),
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            ..Default::default()
+        },
+    ];
+
+    app.open_model_picker();
+    if let AppModal::ModelPicker(ref mut mp) = app.modal {
+        mp.search_mode = true;
+        mp.query = "sonnet".into();
+    }
+    let pick_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_000);
+    assert!(matches!(app.modal, AppModal::None));
+    assert!(matches!(
+        pick_cmds.as_slice(),
+        [HubCommand::PatchModel { req, .. }]
+            if req.model_id.as_deref() == Some("antigravity/claude-sonnet")
+    ));
+
+    // Switcher search_mode: single actionable match activates immediately on Enter.
+    app.open_switcher("Beta", 1_100);
+    let sw_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_110);
+    assert!(matches!(app.modal, AppModal::None));
+    assert_eq!(app.view.viewed_session_id(), Some(&s2.id));
+    assert!(matches!(
+        sw_cmds.as_slice(),
+        [HubCommand::LoadSessionDetail(id)] if id == &s2.id
+    ));
+}
+
+#[test]
+fn ctrl_backspace_encodings_delete_word_across_all_editors() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    app.set_kitty_enhanced(false);
+
+    let encodings = [
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+    ];
+
+    for key in encodings {
+        // Composer
+        app.modal = AppModal::None;
+        app.view.fullscreen_board = false;
+        app.set_focus(FocusPane::CenterComposer);
+        app.view.composer_editor.set_text("hello world");
+        app.view.composer_editor.enter_insert_mode();
+        let _ = app.handle_key(key, 1_000);
+        assert_eq!(app.view.composer_editor.text, "hello ", "composer failed for {key:?}");
+
+        // /btw editor
+        app.view.show_right_dock = true;
+        app.view.right_dock_mode = RightDockMode::Btw;
+        app.set_focus(FocusPane::RightDock);
+        app.view.btw_editor.set_text("ask more");
+        app.view.btw_editor.enter_insert_mode();
+        let _ = app.handle_key(key, 1_010);
+        assert_eq!(app.view.btw_editor.text, "ask ", "btw failed for {key:?}");
+
+        // ModelPicker search
+        app.open_model_picker();
+        if let AppModal::ModelPicker(ref mut mp) = app.modal {
+            mp.search_mode = true;
+            mp.query = "gemini pro".into();
+        }
+        let _ = app.handle_key(key, 1_020);
+        assert!(
+            matches!(&app.modal, AppModal::ModelPicker(mp) if mp.query == "gemini "),
+            "model picker failed for {key:?}"
+        );
+
+        // SessionSwitcher search
+        app.open_switcher("alpha beta", 1_030);
+        let _ = app.handle_key(key, 1_040);
+        assert_eq!(app.view.switcher.query, "alpha ", "switcher failed for {key:?}");
+
+        // FolderPicker
+        let _ = app.open_folder_picker(true, false, 1_050);
+        if let AppModal::FolderPicker(ref mut fp) = app.modal {
+            fp.query = "proj sub".into();
+        }
+        let _ = app.handle_key(key, 1_060);
+        assert!(
+            matches!(&app.modal, AppModal::FolderPicker(fp) if fp.query == "proj "),
+            "folder picker failed for {key:?}"
+        );
+
+        // Board filter
+        app.modal = AppModal::None;
+        app.view.fullscreen_board = true;
+        app.view.board_filter_open = true;
+        app.view.board_filter_editor.set_text("repo fix");
+        app.view.board_filter_editor.enter_insert_mode();
+        let _ = app.handle_key(key, 1_070);
+        assert_eq!(
+            app.view.board_filter_editor.text, "repo ",
+            "board filter failed for {key:?}"
+        );
+    }
+}
+
+#[test]
+fn toast_and_status_banner_fade_with_3s_timer_bar_and_expire() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    app.replica.active_toasts.push(agy_protocol::session::ToastRecord {
+        id: "t-fade".into(),
+        dedupe_key: None,
+        session_id: None,
+        severity: agy_protocol::session::ToastSeverity::Info,
+        title: "Saved".into(),
+        body: "Done".into(),
+        progress_pct: None,
+        repeat_count: 1,
+        actions: Vec::new(),
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+        expires_at_ms: Some(4_000),
+        resolved: false,
+    });
+    app.view.set_status_banner("Reloaded config", 1_000);
+    assert!(app.has_active_timed_notifications(1_000));
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let sample_at = |term: &mut Terminal<TestBackend>, app: &App, now: u64| {
+        term.draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, now);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let bottom_row_idx = (0..buf.area.height)
+            .find(|&y| (0..buf.area.width).any(|x| buf[(x, y)].symbol() == "╰"))
+            .expect("toast bottom border row present");
+        let bottom_row: String = (0..buf.area.width)
+            .map(|x| buf[(x, bottom_row_idx)].symbol())
+            .collect();
+        let filled = bottom_row.chars().filter(|&c| c == '━').count();
+        let fg_cell = (0..buf.area.width)
+            .find(|&x| buf[(x, bottom_row_idx)].symbol() == "━")
+            .map(|x| buf[(x, bottom_row_idx)].fg);
+        let screen: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        (filled, fg_cell, screen)
+    };
+
+    let (filled_early, fg_early, scr_early) = sample_at(&mut term, &app, 1_100);
+    let (filled_mid, fg_mid, _) = sample_at(&mut term, &app, 2_500);
+    let (filled_late, fg_late, _) = sample_at(&mut term, &app, 3_800);
+
+    assert!(scr_early.contains("Saved") && scr_early.contains("Reloaded config"));
+    assert!(filled_early > filled_mid && filled_mid > filled_late && filled_late >= 1);
+    assert_ne!(fg_early, fg_mid);
+    assert_ne!(fg_mid, fg_late);
+
+    app.flush_expired_freezes(4_000);
+    assert!(app.replica.active_toasts.is_empty());
+    assert!(app.view.status_banner.is_none());
+    assert!(!app.has_active_timed_notifications(4_000));
+}
+
+#[test]
+fn draft_chat_stays_local_across_sse_and_bootstrap_and_supports_pre_send_controls() {
+    use agy_protocol::session::EffortLevel;
+
+    let s1 = sample_session("s1", 1, "Existing");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.models = vec![
+        ModelEntry {
+            id: "gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            family: "gemini".into(),
+            supported_efforts: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_protocol::session::ProviderSourceKind::Extension,
+            default_effort: Some(EffortLevel::Medium),
+        },
+        ModelEntry {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator (Neon)".into(),
+            family: "gemini".into(),
+            supported_efforts: Vec::new(),
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_protocol::session::ProviderSourceKind::Extension,
+            default_effort: None,
+        },
+    ];
+
+    // Alt+N opens local draft with zero hub commands.
+    let new_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), 1_000);
+    assert!(new_cmds.is_empty());
+    assert!(app.view.is_draft());
+    assert_eq!(app.view.viewed_session_id(), None);
+
+    // Background SSE SessionUpsert and Bootstrap must NOT yank user out of Draft.
+    let s2 = sample_session("s2", 2, "Background");
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::SessionUpsert { session: s2 },
+        },
+        1_010,
+    );
+    assert!(app.view.is_draft());
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 3,
+        sessions: vec![s1.clone()],
+        models: app.replica.models.clone(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: Default::default(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    assert!(app.view.is_draft());
+
+    // Pre-send controls: /effort, /mode, Leader mode 2, ModelPicker normal + single-result search, worktree.
+    assert!(app.dispatch_slash_command(SlashCommand::Effort(Some(EffortLevel::High)), 1_020).is_empty());
+    assert_eq!(app.view.draft().unwrap().desired_effort, Some(EffortLevel::High));
+    assert!(app.dispatch_slash_command(SlashCommand::Mode(crate::commands::ModeCmdAction::Set(PermissionMode::Auto)), 1_025).is_empty());
+    assert_eq!(app.view.draft().unwrap().mode, PermissionMode::Auto);
+    app.modal = AppModal::Leader { group_filter: None };
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 1_030).is_empty());
+    assert_eq!(app.view.draft().unwrap().mode, PermissionMode::Plan);
+
+    // Single-result ModelPicker search Enter picks non-reasoning Orchestrator and clears desired_effort.
+    app.open_model_picker();
+    if let AppModal::ModelPicker(ref mut mp) = app.modal {
+        mp.search_mode = true;
+        mp.query = "orchestrator".into();
+    }
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_040).is_empty());
+    assert_eq!(
+        app.view.draft().unwrap().model_id.as_deref(),
+        Some("antigravity/gemini-pro-orchestrator-neon")
+    );
+    assert_eq!(app.view.draft().unwrap().desired_effort, None);
+
+    // Normal ModelPicker Enter picks Neon back (picker opened highlighting Orchestrator).
+    app.open_model_picker();
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 1_045).is_empty());
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_050).is_empty());
+    assert_eq!(
+        app.view.draft().unwrap().model_id.as_deref(),
+        Some("antigravity/gemini-4-neon")
+    );
+    assert_eq!(app.view.draft().unwrap().desired_effort, Some(EffortLevel::High));
+
+    // Switcher CreateWorktree keeps composer text and stages auto_worktree_slug in draft.
+    app.view.composer_editor.set_text("hello worktree");
+    app.view.queued_attachments.push(AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: "pic.png".into(),
+        base64_data: "AAAA".into(),
+    });
+    app.open_switcher("/tmp/proj -w feat-x", 1_060);
+    let wt_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_065);
+    assert!(wt_cmds.is_empty());
+    assert_eq!(app.view.composer_editor.text, "hello worktree");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(
+        app.view.draft().unwrap().auto_worktree_slug.as_deref(),
+        Some("feat-x")
+    );
+
+    // Verify footer renders staged worktree + draft settings.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_070);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(screen.contains("⎇ feat-x"));
+    assert!(screen.contains("plan"));
+    assert!(screen.contains("high"));
+
+    // Send emits atomic CreateSessionAndSend; double-Enter while submitting is ignored.
+    let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_080);
+    assert_eq!(send_cmds.len(), 1);
+    let (req, snap) = match &send_cmds[0] {
+        HubCommand::CreateSessionAndSend { req, draft_snapshot } => (req.clone(), draft_snapshot.clone()),
+        other => panic!("expected CreateSessionAndSend, got {other:?}"),
+    };
+    assert_eq!(req.auto_worktree_slug.as_deref(), Some("feat-x"));
+    assert_eq!(req.desired_effort, Some(EffortLevel::High));
+    assert_eq!(req.mode, Some(PermissionMode::Plan));
+    assert_eq!(req.initial_prompt.as_ref().unwrap().text, "hello worktree");
+    assert_eq!(req.initial_prompt.as_ref().unwrap().attachments.len(), 1);
+    assert!(app.view.draft().unwrap().is_submitting());
+    app.view.composer_editor.set_text("duplicate");
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_090).is_empty());
+
+    // Stale failure with non-matching submission_id must NOT clobber current draft.
+    let mut stale_snap = (*snap).clone();
+    stale_snap.submission_id = Some(999_999);
+    app.restore_failed_draft_send(stale_snap, "stale".into(), Vec::new());
+    assert!(app.view.draft().unwrap().is_submitting());
+    assert_eq!(app.view.composer_editor.text, "duplicate");
+
+    // Failure restores draft snapshot, prompt text, and attachments.
+    app.view.composer_editor.clear();
+    let p = req.initial_prompt.unwrap();
+    app.restore_failed_draft_send(*snap, p.text, p.attachments);
+    assert!(!app.view.draft().unwrap().is_submitting());
+    assert_eq!(app.view.composer_editor.text, "hello worktree");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+
+    // Slash prompt senders (/attach send, /swarm) work from Draft too.
+    app.view.composer_editor.clear();
+    let att_cmds = app.dispatch_slash_command(
+        SlashCommand::Attach(crate::commands::AttachCmd::Send {
+            caption: Some("caption".into()),
+        }),
+        1_100,
+    );
+    assert!(matches!(att_cmds.as_slice(), [HubCommand::CreateSessionAndSend { .. }]));
+    if let HubCommand::CreateSessionAndSend { draft_snapshot, .. } = att_cmds.into_iter().next().unwrap() {
+        app.restore_failed_draft_send(*draft_snapshot, String::new(), Vec::new());
+    }
+    let swarm_cmds = app.dispatch_slash_command(
+        SlashCommand::Orchestrator {
+            kind: crate::commands::OrchestratorKind::Swarm,
+            task: "ship it".into(),
+        },
+        1_110,
+    );
+    assert!(matches!(swarm_cmds.as_slice(), [HubCommand::CreateSessionAndSend { .. }]));
+}
+
+#[test]
+fn draft_home_dir_guard_all_choices_and_close_and_board_only_isolation() {
+    let home = std::env::temp_dir().join(format!("agy-draft-home-{}", std::process::id()));
+    let proj = std::env::temp_dir().join(format!("agy-draft-proj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&proj);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let mut s1 = sample_session("s1", 1, "Project Chat");
+    s1.cwd = proj.display().to_string();
+    let mut app = App::with_home_dir(home.display().to_string(), Some(home.clone()));
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: vec![s1.clone()],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: Default::default(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    let _ = app.open_draft_session_in_cwd(home.display().to_string(), None, false);
+    app.view.composer_editor.set_text("fix auth");
+    app.view.queued_attachments.push(AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: "err.png".into(),
+        base64_data: "BBBB".into(),
+    });
+
+    // Submitting in ~ opens HomeDirGuard.
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_000).is_empty());
+    assert!(matches!(app.modal, AppModal::HomeDirGuard { .. }));
+
+    // Choice 1: FolderPicker updates draft.cwd while keeping text + attachment.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_010);
+    assert!(matches!(app.modal, AppModal::FolderPicker(_)));
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.query = proj.display().to_string();
+        fp.filtered.clear();
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_020);
+    assert_eq!(app.view.draft().unwrap().cwd, proj.display().to_string());
+    assert_eq!(app.view.composer_editor.text, "fix auth");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+
+    // Move draft back to ~, trigger guard, test Choice 3 (continue in ~ transfers approval).
+    let _ = app.open_draft_session_in_cwd(home.display().to_string(), None, true);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_030).is_empty());
+    assert!(matches!(app.modal, AppModal::HomeDirGuard { .. }));
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), 1_040);
+    assert_eq!(cmds.len(), 1);
+    let snap = match &cmds[0] {
+        HubCommand::CreateSessionAndSend { draft_snapshot, .. } => draft_snapshot.clone(),
+        other => panic!("expected CreateSessionAndSend, got {other:?}"),
+    };
+    assert!(snap.home_guard_approved);
+    let mut created = sample_session("s-home-ok", 2, "fix auth");
+    created.cwd = home.display().to_string();
+    app.complete_draft_submission(
+        created.clone(),
+        snap.submission_id,
+        snap.home_guard_approved,
+        1_050,
+    );
+    assert!(app.view.home_guard_approved_sessions.contains(&created.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&created.id));
+
+    // Choice 2: Switcher carries unsent draft text to existing session.
+    let _ = app.open_draft_session_in_cwd(home.display().to_string(), None, false);
+    app.view.composer_editor.set_text("carry me");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_060);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 1_070);
+    assert!(app.modal.is_switcher());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_080);
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+    assert_eq!(app.view.composer_editor.text, "carry me");
+
+    // /close from draft returns to last_viewed_session_id with zero hub commands.
+    let _ = app.open_draft_session_in_cwd(proj.display().to_string(), None, false);
+    assert!(app.view.is_draft());
+    let close_cmds = app.dispatch_slash_command(SlashCommand::ArchiveActive, 1_090);
+    assert!(matches!(close_cmds.as_slice(), [HubCommand::LoadSessionDetail(id)] if id == &s1.id));
+    assert_eq!(app.view.viewed_session_id(), Some(&s1.id));
+
+    // Closing or deleting via keybinds on a draft also closes the draft cleanly.
+    let _ = app.open_draft_session_in_cwd(proj.display().to_string(), None, false);
+    let close_key = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), 1_092);
+    assert!(matches!(close_key.as_slice(), [HubCommand::LoadSessionDetail(id)] if id == &s1.id));
+    let _ = app.open_draft_session_in_cwd(proj.display().to_string(), None, false);
+    // In-flight LoadSessionDetail for previous session must NOT hijack the open draft.
+    app.replica.begin_hydration(s1.id.clone());
+    let _ = app.open_draft_session_in_cwd(proj.display().to_string(), None, false);
+    let late_detail = SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 99,
+        summary: s1.clone(),
+        messages: Vec::new(),
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 0,
+    };
+    assert!(app.apply_session_detail(late_detail, 1_094).is_empty());
+    assert!(app.view.is_draft());
+    // Fork ('f') in sidebar or switcher with 0 sessions must NOT emit CreateSession { parent_id: None }.
+    app.replica.sessions.clear();
+    app.view.focus = FocusPane::LeftSessions;
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_095).is_empty());
+    app.open_switcher("", 1_096);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_097).is_empty());
+    assert!(app.view.is_draft());
+
+    // 0-session startup opens ready draft unless board_only.
+    let mut empty_app = App::new(proj.display().to_string());
+    let _ = empty_app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: Vec::new(),
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: Default::default(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    assert!(empty_app.view.is_draft());
+
+    let mut board_app = App::new(proj.display().to_string());
+    board_app.view.board_only = true;
+    board_app.view.fullscreen_board = true;
+    let _ = board_app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: Vec::new(),
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: Default::default(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    assert!(matches!(board_app.view.viewed_chat, crate::state::view::ViewedChat::None));
+    assert!(board_app.open_draft_session_in_cwd(proj.display().to_string(), None, false).is_empty());
+    assert!(matches!(board_app.view.viewed_chat, crate::state::view::ViewedChat::None));
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&proj);
+}

@@ -2,13 +2,60 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use agy_protocol::config_dto::PublicRuntimeConfig;
 use agy_protocol::session::{
-    ChatMessage, DialogRequest, EffortLevel, ElicitationRequest, MarginSummary, MessageRole,
-    ModelEntry, QuotaSnapshot, SessionDetailEnvelope, SessionId, SessionPhase,
-    SessionSummaryLite, ToastEvent, ToastRecord, WebChatImportEntry,
+    ChatMessage, DialogRequest, EffortLevel, ElicitationRequest, MarginSummary,
+    MessageRole, ModelEntry, QuotaSnapshot, SessionDetailEnvelope, SessionId, SessionPhase,
+    SessionSummaryLite, ToastEvent, ToastRecord, ToastSeverity, WebChatImportEntry,
 };
+use agy_protocol::triage::derive_triage_bucket_with_outcome;
 use agy_protocol::wire::{BootstrapResponse, HubEnvelope, HubPayload};
 
 const MARGIN_CACHE_MAX: usize = 64;
+const DEFAULT_TOAST_TTL_MS: u64 = 3_000;
+
+fn ensure_toast_default_expiry(rec: &mut ToastRecord, now_ms: u64) {
+    if rec.resolved {
+        return;
+    }
+    if let Some(exp) = rec.expires_at_ms {
+        // Re-anchor remote/skewed host timestamps (>1.5s drift) to client clock so
+        // remote toasts neither vanish immediately nor linger past their intended TTL.
+        if rec.updated_at_ms > 0
+            && exp > rec.updated_at_ms
+            && now_ms.abs_diff(rec.updated_at_ms) > 1_500
+        {
+            let ttl = exp.saturating_sub(rec.updated_at_ms);
+            rec.updated_at_ms = now_ms;
+            rec.expires_at_ms = Some(now_ms.saturating_add(ttl));
+        }
+        return;
+    }
+    if rec.actions.is_empty() && rec.severity != ToastSeverity::ActionRequired {
+        rec.expires_at_ms = Some(now_ms.saturating_add(DEFAULT_TOAST_TTL_MS));
+    }
+}
+
+fn apply_margin_preview_to_summary(s: &mut SessionSummaryLite, margin: &MarginSummary) {
+    let mut preview = margin.to_preview();
+    if matches!(s.phase, SessionPhase::Working | SessionPhase::WaitingInput) {
+        preview.outcome_label = None;
+        preview.outcome_kind = None;
+        if preview.steps_total == 0 && s.margin_preview.steps_total > 0 {
+            preview.steps_done = s.margin_preview.steps_done;
+            preview.steps_total = s.margin_preview.steps_total;
+        }
+    }
+    s.margin_preview = preview;
+    let has_bg = s.bg_tasks.iter().any(|t| t.running);
+    s.bucket = derive_triage_bucket_with_outcome(
+        &s.lifecycle,
+        s.phase,
+        s.has_pending_prompt,
+        s.unread_done,
+        has_bg,
+        s.triage.alert.as_ref(),
+        s.margin_preview.outcome_kind.as_deref(),
+    );
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplicaEffect {
@@ -115,6 +162,10 @@ impl ReplicaStore {
         }
     }
 
+    pub fn cancel_hydration(&mut self) {
+        self.hydrating_session = None;
+    }
+
     pub fn is_hydrating(&self, session_id: &SessionId) -> bool {
         self.hydrating_session
             .as_ref()
@@ -139,6 +190,10 @@ impl ReplicaStore {
         let snapshot_seq = envelope.snapshot_seq;
         let envelope_epoch = envelope.hub_epoch;
 
+        let mut envelope = envelope;
+        if envelope.full_margin != MarginSummary::default() {
+            apply_margin_preview_to_summary(&mut envelope.summary, &envelope.full_margin);
+        }
         self.sessions
             .insert(target_id.clone(), envelope.summary.clone());
         if self.hub_epoch == 0 || self.hub_epoch == envelope_epoch {
@@ -199,10 +254,9 @@ impl ReplicaStore {
                 HubPayload::MarginUpdated { session_id, margin } => {
                     let sid = session_id.clone();
                     let m = margin.clone();
-                    let preview = m.to_preview();
-                    self.insert_margin_cache(sid.clone(), m);
+                    self.insert_margin_cache(sid.clone(), m.clone());
                     if let Some(s) = self.sessions.get_mut(&sid) {
-                        s.margin_preview = preview;
+                        apply_margin_preview_to_summary(s, &m);
                     }
                     if let Some((_, ref mut buf)) = self.hydrating_session {
                         buf.push(env);
@@ -210,6 +264,7 @@ impl ReplicaStore {
                     return ReplicaEffect::None;
                 }
                 HubPayload::MessageAppended { .. }
+                | HubPayload::TranscriptReplaced { .. }
                 | HubPayload::TurnDelta { .. }
                 | HubPayload::BtwUpdated { .. }
                 | HubPayload::BtwDelta { .. } => {
@@ -257,6 +312,9 @@ impl ReplicaStore {
             }
             HubPayload::MarginUpdated { session_id, margin } => {
                 self.insert_margin_cache(session_id.clone(), margin.clone());
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    apply_margin_preview_to_summary(s, &margin);
+                }
                 let detail_matches = self
                     .active_detail
                     .as_ref()
@@ -268,12 +326,11 @@ impl ReplicaStore {
                         HubPayload::MarginUpdated { session_id, margin },
                         now_ms,
                     );
-                } else if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.margin_preview = margin.to_preview();
                 }
                 ReplicaEffect::None
             }
             HubPayload::MessageAppended { .. }
+            | HubPayload::TranscriptReplaced { .. }
             | HubPayload::TurnDelta { .. }
             | HubPayload::BtwUpdated { .. }
             | HubPayload::BtwDelta { .. } => {
@@ -282,8 +339,10 @@ impl ReplicaStore {
             }
             HubPayload::Toast { event } => {
                 match event {
-                    ToastEvent::Upsert { record } => {
-                        if record.resolved {
+                    ToastEvent::Upsert { mut record } => {
+                        ensure_toast_default_expiry(&mut record, now_ms);
+                        let expired = record.expires_at_ms.is_some_and(|exp| now_ms >= exp);
+                        if record.resolved || expired {
                             self.active_toasts.retain(|t| t.id != record.id);
                         } else if let Some(pos) = self.active_toasts.iter().position(|t| {
                             t.id == record.id
@@ -309,7 +368,11 @@ impl ReplicaStore {
                             rec.resolved = true;
                         }
                     }
-                    ToastEvent::Snapshot { active, inbox } => {
+                    ToastEvent::Snapshot { mut active, inbox } => {
+                        for rec in &mut active {
+                            ensure_toast_default_expiry(rec, now_ms);
+                        }
+                        active.retain(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp));
                         self.active_toasts = active;
                         self.toast_inbox = inbox;
                     }
@@ -427,6 +490,15 @@ impl ReplicaStore {
                     det.messages.push(message);
                 }
             }
+            HubPayload::TranscriptReplaced {
+                session_id,
+                messages,
+            } if det.summary.id.as_str() == session_id => {
+                det.total_messages = messages.len();
+                det.has_older = false;
+                det.messages = messages;
+                self.live_thinking_msg_id = None;
+            }
             HubPayload::TurnDelta {
                 session_id,
                 message_id,
@@ -509,10 +581,10 @@ impl ReplicaStore {
                 }
             }
             HubPayload::MarginUpdated { session_id, margin } if det.summary.id == session_id => {
-                det.summary.margin_preview = margin.to_preview();
+                apply_margin_preview_to_summary(&mut det.summary, &margin);
                 det.full_margin = margin.clone();
                 if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.margin_preview = det.summary.margin_preview.clone();
+                    apply_margin_preview_to_summary(s, &margin);
                 }
             }
             _ => {}
@@ -549,6 +621,11 @@ impl ReplicaStore {
 
     pub fn update_summary(&mut self, summary: SessionSummaryLite) {
         let sid = summary.id.clone();
+        if let Some(existing) = self.sessions.get(&sid)
+            && summary.rev < existing.rev
+        {
+            return;
+        }
         self.sessions.insert(sid.clone(), summary.clone());
         if let Some(ref mut det) = self.active_detail
             && det.summary.id == sid
@@ -572,17 +649,28 @@ impl ReplicaStore {
     }
 
     pub fn update_margin(&mut self, session_id: &SessionId, margin: MarginSummary) {
-        let preview = margin.to_preview();
         self.insert_margin_cache(session_id.clone(), margin.clone());
         if let Some(s) = self.sessions.get_mut(session_id) {
-            s.margin_preview = preview.clone();
+            apply_margin_preview_to_summary(s, &margin);
         }
         if let Some(ref mut det) = self.active_detail
             && &det.summary.id == session_id
         {
-            det.summary.margin_preview = preview;
+            apply_margin_preview_to_summary(&mut det.summary, &margin);
             det.full_margin = margin;
         }
+    }
+
+    pub fn stamp_default_toast_expiries(&mut self, now_ms: u64) {
+        for rec in &mut self.active_toasts {
+            ensure_toast_default_expiry(rec, now_ms);
+        }
+        self.prune_expired_toasts(now_ms);
+    }
+
+    pub fn prune_expired_toasts(&mut self, now_ms: u64) {
+        self.active_toasts
+            .retain(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp));
     }
 
     pub fn active_sessions_sorted(&self) -> Vec<&SessionSummaryLite> {
@@ -620,6 +708,7 @@ fn payload_session_id(payload: &HubPayload) -> Option<&str> {
         HubPayload::SessionUpsert { session } => Some(session.id.as_str()),
         HubPayload::SessionRemoved { session_id }
         | HubPayload::MessageAppended { session_id, .. }
+        | HubPayload::TranscriptReplaced { session_id, .. }
         | HubPayload::TurnDelta { session_id, .. }
         | HubPayload::BtwUpdated { session_id, .. }
         | HubPayload::BtwDelta { session_id, .. } => Some(session_id.as_str()),

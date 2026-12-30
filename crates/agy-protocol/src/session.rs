@@ -753,6 +753,8 @@ pub struct SessionSummaryLite {
     pub gw_status: Option<GeminiWebStatus>,
     #[serde(default)]
     pub busy_step: Option<String>,
+    #[serde(default)]
+    pub reverted_turn_count: usize,
 }
 
 impl SessionSummaryLite {

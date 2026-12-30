@@ -76,9 +76,21 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                 AcpWorkerEvent::AcpSessionBound {
                     session_id,
                     acp_session_id,
-                    ..
+                    reloaded,
                 } => {
                     let sid = SessionId::from(session_id.as_str());
+                    if !reloaded
+                        && ctx.meta_store.read().sessions.contains_key(&sid)
+                        && let Ok(t_arc) = ctx.transcript_store.get_or_load(&sid).await
+                    {
+                        let mut t_guard = t_arc.lock().await;
+                        if t_guard.needs_backend_branch {
+                            t_guard.needs_backend_branch = false;
+                            let state = t_guard.to_persisted_turn_state();
+                            let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                        }
+                        drop(t_guard);
+                    }
                     let persisted = {
                         let mut meta = ctx.meta_store.write();
                         if meta.bind_acp_session_id(&sid, Some(acp_session_id)) {
@@ -238,6 +250,11 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     {
                         entry.phase = SessionPhase::Working;
                         entry.started_work_at_ms = Some(now);
+                        entry.busy_step = None;
+                        entry.margin_preview.outcome_label = None;
+                        entry.margin_preview.outcome_kind = None;
+                        entry.margin_preview.steps_done = 0;
+                        entry.margin_preview.steps_total = 0;
                         updated = true;
                     }
                     if updated && let Some(summary) = meta.to_summary_lite(&sid) {
@@ -261,6 +278,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         continue;
                     };
                     let mut t_guard = t_arc.lock().await;
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     let created_placeholder = if t_guard.find_message(&message_id).is_some() {
                         t_guard.apply_delta(&message_id, &text_delta, thought_delta.as_deref());
                         None
@@ -321,13 +341,20 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         continue;
                     };
                     let mut t_guard = t_arc.lock().await;
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
+                    let tool_finished = !matches!(
+                        tool_call.status.as_str(),
+                        "running" | "pending" | "in_progress"
+                    );
                     let busy = format!("{} {}", tool_call.verb_active, tool_call.target);
                     let updated_msg = t_guard.upsert_tool_call(&message_id, tool_call, now);
                     let msg_count = t_guard.messages.len();
-                    let removed = {
+                    let (removed, should_sync_margin) = {
                         let mut meta = ctx.meta_store.write();
                         if !meta.sessions.contains_key(&sid) {
-                            true
+                            (true, false)
                         } else {
                             let mut updated = false;
                             if let Some(entry) = meta.sessions.get_mut(&sid) {
@@ -335,6 +362,12 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 entry.message_count = msg_count;
                                 updated = true;
                             }
+                            let last_sync = ctx.coordinator.with_runtime(|rt_map| {
+                                rt_map
+                                    .get(&sid)
+                                    .map(|rt| rt.last_margin_sync_ms)
+                                    .unwrap_or(0)
+                            });
                             if updated && let Some(summary) = meta.to_summary_lite(&sid) {
                                 meta.emit(HubPayload::MessageAppended {
                                     session_id: session_id.clone(),
@@ -342,14 +375,20 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 });
                                 meta.emit(HubPayload::SessionUpsert { session: summary });
                             }
-                            false
+                            (false, tool_finished || now.saturating_sub(last_sync) >= 400)
                         }
                     };
-                    drop(t_guard);
                     if removed {
+                        drop(t_guard);
                         let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
                     } else {
-                        ctx.append_transcript_if_exists(&sid, &[updated_msg]).await;
+                        let _ = ctx
+                            .transcript_store
+                            .append_messages_locked(&sid, &mut t_guard, &[updated_msg]);
+                        drop(t_guard);
+                        if should_sync_margin {
+                            ctx.sync_session_margin_from_disk(&sid, false);
+                        }
                     }
                 }
                 AcpWorkerEvent::BgTasksChanged {
@@ -397,11 +436,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             == Some(message_id.as_str())
                     });
                     if !is_active_turn {
-                        let partial_msg = t_guard.find_message(&message_id).cloned();
                         drop(t_guard);
-                        if let Some(msg) = partial_msg {
-                            ctx.append_transcript_if_exists(&sid, &[msg]).await;
-                        }
                         continue;
                     }
 
@@ -531,7 +566,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                     actions: Vec::new(),
                                     created_at_ms: now,
                                     updated_at_ms: now,
-                                    expires_at_ms: Some(now + 8_000),
+                                    expires_at_ms: Some(now + 3_000),
                                     resolved: false,
                                 });
                                 meta.emit(HubPayload::Toast { event: tev });
@@ -560,62 +595,51 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             ))
                         }
                     };
+                    if outcome_opt.is_some()
+                        && let Some(msg) = final_msg
+                    {
+                        let _ = ctx
+                            .transcript_store
+                            .append_messages_locked(&sid, &mut t_guard, &[msg]);
+                    }
                     drop(t_guard);
                     let Some((acp_cid, persisted, inbox)) = outcome_opt else {
                         let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
                         continue;
                     };
 
-                    if let Some(msg) = final_msg {
-                        ctx.append_transcript_if_exists(&sid, &[msg]).await;
-                    }
                     ctx.persist_meta_snapshot(&persisted);
                     ctx.persist_inbox_snapshot(&inbox);
 
-                    if let Some(cid) = acp_cid {
-                        ctx.disk_cache.invalidate_session(&cid);
-                        let (full_margin, tasks, _) =
-                            ctx.load_margin_and_tasks_for_session(Some(&cid));
-                        let preview = full_margin.to_preview();
-                        let margin_changed = ctx.coordinator.with_runtime_mut(|rt_map| {
-                            let rt = rt_map.entry(sid.clone()).or_default();
-                            let ch = rt.last_margin_emitted.as_ref() != Some(&full_margin);
-                            if ch {
-                                rt.last_margin_emitted = Some(full_margin.clone());
+                    if acp_cid.is_some() {
+                        ctx.sync_session_margin_from_disk(&sid, true);
+                        let settle_ctx = ctx.clone();
+                        let settle_sid = sid.clone();
+                        let mut shutdown_rx = ctx.shutdown_tx.subscribe();
+                        tokio::spawn(async move {
+                            for delay_ms in [150u64, 450u64, 1_400u64] {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                                    _ = shutdown_rx.changed() => break,
+                                }
+                                let still_idle = settle_ctx
+                                    .meta_store
+                                    .read()
+                                    .sessions
+                                    .get(&settle_sid)
+                                    .is_some_and(|e| {
+                                        e.lifecycle.is_active()
+                                            && !matches!(
+                                                e.phase,
+                                                SessionPhase::Working | SessionPhase::WaitingInput
+                                            )
+                                    });
+                                if !still_idle {
+                                    break;
+                                }
+                                settle_ctx.sync_session_margin_from_disk(&settle_sid, false);
                             }
-                            ch
                         });
-                        let updated_persisted = {
-                            let mut meta = ctx.meta_store.write();
-                            let mut changed = false;
-                            if let Some(entry) = meta.sessions.get_mut(&sid) {
-                                let mut merged = tasks;
-                                for existing in &entry.bg_tasks {
-                                    if !merged.iter().any(|t| t.id == existing.id) {
-                                        merged.push(existing.clone());
-                                    }
-                                }
-                                if entry.margin_preview != preview || entry.bg_tasks != merged {
-                                    entry.margin_preview = preview;
-                                    entry.bg_tasks = merged;
-                                    entry.rev = entry.rev.saturating_add(1);
-                                    changed = true;
-                                }
-                            }
-                            if changed && let Some(summary) = meta.to_summary_lite(&sid) {
-                                meta.emit(HubPayload::SessionUpsert { session: summary });
-                            }
-                            if margin_changed {
-                                meta.emit(HubPayload::MarginUpdated {
-                                    session_id: sid.clone(),
-                                    margin: full_margin,
-                                });
-                            }
-                            changed.then(|| meta.to_persisted_meta_file())
-                        };
-                        if let Some(p) = updated_persisted {
-                            ctx.persist_meta_snapshot(&p);
-                        }
                     }
 
                     if phase == SessionPhase::Idle && error.is_none() {
@@ -745,7 +769,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: None,
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         meta.emit(HubPayload::Toast { event: ev });
@@ -774,7 +798,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: None,
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         meta.emit(HubPayload::Toast { event: ev });
@@ -843,7 +867,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 actions: Vec::new(),
                                 created_at_ms: now,
                                 updated_at_ms: now,
-                                expires_at_ms: None,
+                                expires_at_ms: Some(now + 3_000),
                                 resolved: false,
                             });
                             meta.emit(HubPayload::Toast { event: tev });
@@ -916,6 +940,9 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                         continue;
                     };
                     let mut t_guard = t_arc.lock().await;
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     t_guard.apply_delta(&message_id, &text_delta, thought_delta.as_deref());
                     let removed = {
                         let mut meta = ctx.meta_store.write();
@@ -990,6 +1017,12 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                         continue;
                     };
                     let mut t_guard = t_arc.lock().await;
+                    if !ctx
+                        .coordinator
+                        .with_runtime(|rt_map| rt_guard_active(rt_map.get(&sid)))
+                    {
+                        continue;
+                    }
                     t_guard.fold_message(message.clone());
                     let msg_count = t_guard.messages.len();
                     let removed = {
@@ -1010,11 +1043,14 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             false
                         }
                     };
-                    drop(t_guard);
                     if removed {
+                        drop(t_guard);
                         let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
                     } else {
-                        ctx.append_transcript_if_exists(&sid, &[message]).await;
+                        let _ = ctx
+                            .transcript_store
+                            .append_messages_locked(&sid, &mut t_guard, &[message]);
+                        drop(t_guard);
                     }
                 }
                 GwEvent::TurnCompleted {
@@ -1030,7 +1066,10 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                     let Ok(t_arc) = ctx.transcript_store.get_or_load(&sid).await else {
                         continue;
                     };
-                    let t_guard = t_arc.lock().await;
+                    let mut t_guard = t_arc.lock().await;
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     let final_msg = t_guard.find_message(&message_id).cloned();
                     let msg_count = t_guard.messages.len();
                     let last_preview = t_guard
@@ -1089,15 +1128,19 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             Some(meta.to_persisted_meta_file())
                         }
                     };
+                    if persisted_opt.is_some()
+                        && let Some(msg) = final_msg
+                    {
+                        let _ = ctx
+                            .transcript_store
+                            .append_messages_locked(&sid, &mut t_guard, &[msg]);
+                    }
                     drop(t_guard);
 
                     let Some(persisted) = persisted_opt else {
                         let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
                         continue;
                     };
-                    if let Some(msg) = final_msg {
-                        ctx.append_transcript_if_exists(&sid, &[msg]).await;
-                    }
                     ctx.persist_meta_snapshot(&persisted);
                     if phase == SessionPhase::Idle && error.is_none() {
                         ctx.dispatch_next_queued(session_id).await;
@@ -1124,7 +1167,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             actions: Vec::new(),
                             created_at_ms: now,
                             updated_at_ms: now,
-                            expires_at_ms: None,
+                            expires_at_ms: Some(now + 3_000),
                             resolved: false,
                         });
                         meta.emit(HubPayload::Toast { event: ev });
