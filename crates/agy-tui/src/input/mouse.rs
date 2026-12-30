@@ -631,15 +631,18 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             }
             if app.view.drag_selection.active {
                 let _ = app.view.drag_selection.update_drag(col, row);
-                let pane_idx = match app.view.drag_selection.pane {
-                    PaneId::LeftSessions => 0,
-                    PaneId::CenterChat | PaneId::ModalPreview => 1,
-                    PaneId::RightMargin | PaneId::BtwPane => 2,
+                let selected = if app.view.drag_selection.is_dragged() {
+                    let pane_idx = match app.view.drag_selection.pane {
+                        PaneId::LeftSessions => 0,
+                        PaneId::CenterChat | PaneId::ModalPreview => 1,
+                        PaneId::RightMargin | PaneId::BtwPane => 2,
+                    };
+                    app.view
+                        .drag_selection
+                        .extract_text(&app.view.hit_map.pane_lines[pane_idx])
+                } else {
+                    String::new()
                 };
-                let selected = app
-                    .view
-                    .drag_selection
-                    .extract_text(&app.view.hit_map.pane_lines[pane_idx]);
                 app.view.drag_selection.active = false;
                 if !selected.is_empty() {
                     return vec![HubCommand::CopyOsc52(selected)];

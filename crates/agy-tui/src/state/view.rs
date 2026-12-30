@@ -118,6 +118,10 @@ impl PaneDragSelection {
         }
     }
 
+    pub fn is_dragged(&self) -> bool {
+        self.active && (self.head_col != self.anchor_col || self.head_row != self.anchor_row)
+    }
+
     fn normalized(&self) -> ((u16, u16), (u16, u16)) {
         let a = (self.anchor_row, self.anchor_col);
         let b = (self.head_row, self.head_col);
@@ -1250,5 +1254,28 @@ mod tests {
             active: true,
         };
         assert_eq!(sel_second.extract_text(&lines), "x\u{0308}");
+    }
+
+    #[test]
+    fn is_dragged_requires_active_selection_moved_from_anchor() {
+        let bounds = Rect::new(2, 1, 10, 5);
+        let mut sel = PaneDragSelection::begin(PaneId::CenterChat, bounds, 4, 2).expect("begin");
+        assert!(!sel.is_dragged());
+
+        let _ = sel.update_drag(4, 2);
+        assert!(!sel.is_dragged());
+
+        let _ = sel.update_drag(5, 2);
+        assert!(sel.is_dragged());
+
+        let _ = sel.update_drag(4, 3);
+        assert!(sel.is_dragged());
+
+        let _ = sel.update_drag(4, 2);
+        assert!(!sel.is_dragged());
+
+        let _ = sel.update_drag(6, 2);
+        sel.active = false;
+        assert!(!sel.is_dragged());
     }
 }
