@@ -237,6 +237,10 @@ impl ThemeStyles {
             .add_modifier(Modifier::BOLD)
     }
 
+    pub fn sidebar_repo_label_style(&self) -> Style {
+        Style::default().fg(to_ratatui_color(self.palette.accent_tertiary))
+    }
+
     pub fn active_bar_style(&self) -> Style {
         Style::default()
             .fg(to_ratatui_color(self.palette.accent_primary))

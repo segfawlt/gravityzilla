@@ -6,8 +6,7 @@ pub mod question_dock;
 pub mod session_board;
 pub mod triage_sidebar;
 
-use agy_protocol::session::{MAX_VISIBLE_TOASTS, SessionPhase, ToastRecord, ToastSeverity};
-use agy_protocol::triage::TriageBucket;
+use agy_protocol::session::{MAX_VISIBLE_TOASTS, ToastRecord, ToastSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -15,7 +14,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::spinner_frame;
 #[cfg(test)]
 pub(crate) use crate::queries::catalog::preview_effort_opt;
 use crate::queries::sessions::shortcuts_visible;
@@ -716,47 +714,6 @@ pub(crate) fn wrap_display_width(text: &str, width: usize, max_lines: usize) -> 
     out
 }
 
-pub(crate) fn phase_badge(
-    th: &ThemeStyles,
-    phase: SessionPhase,
-    unread_done: bool,
-    started_work_at_ms: Option<u64>,
-    now_ms: u64,
-) -> Span<'static> {
-    let p = &th.palette;
-    match phase {
-        SessionPhase::Idle if unread_done => Span::styled(
-            "✓ done",
-            Style::default()
-                .fg(to_ratatui_color(p.alert_green))
-                .add_modifier(Modifier::BOLD),
-        ),
-        SessionPhase::Idle => Span::styled("· idle", th.muted_style()),
-        SessionPhase::Working => Span::styled(
-            format!(
-                "{} {}",
-                spinner_frame(now_ms),
-                format_elapsed(started_work_at_ms, now_ms)
-            ),
-            Style::default()
-                .fg(to_ratatui_color(p.accent_primary))
-                .add_modifier(Modifier::BOLD),
-        ),
-        SessionPhase::WaitingInput => Span::styled(
-            "◆ input",
-            Style::default()
-                .fg(to_ratatui_color(p.accent_secondary))
-                .add_modifier(Modifier::BOLD),
-        ),
-        SessionPhase::Aborted => {
-            Span::styled("× aborted", Style::default().fg(to_ratatui_color(p.alert_red)))
-        }
-        SessionPhase::Failed => {
-            Span::styled("! failed", Style::default().fg(to_ratatui_color(p.alert_red)))
-        }
-    }
-}
-
 pub(crate) fn render_editor_lines_with_visual(
     editor: &TextEditor,
     wrap_w: usize,
@@ -1152,37 +1109,5 @@ pub(crate) fn render_toasts(
         frame.render_widget(Paragraph::new(lines).style(bg_style), rect);
         hit_map.toast_rects.push(rect);
         y += 3;
-    }
-}
-
-pub(crate) fn card_tint_for_bucket(
-    th: &ThemeStyles,
-    bucket: Option<TriageBucket>,
-    phase: SessionPhase,
-    unread_done: bool,
-) -> Style {
-    match bucket {
-        Some(TriageBucket::NeedsDecision) => {
-            if phase == SessionPhase::Failed {
-                th.card_tint_style(Some(ToastSeverity::Error))
-            } else if phase == SessionPhase::WaitingInput {
-                th.card_tint_style(Some(ToastSeverity::Warning))
-            } else if unread_done {
-                th.card_tint_style(Some(ToastSeverity::Success))
-            } else {
-                th.card_tint_style(Some(ToastSeverity::ActionRequired))
-            }
-        }
-        Some(TriageBucket::Running) => th.canvas_style(),
-        Some(TriageBucket::Parked) => th.canvas_style(),
-        Some(TriageBucket::Idle) | None => {
-            if phase == SessionPhase::Failed {
-                th.card_tint_style(Some(ToastSeverity::Error))
-            } else if unread_done {
-                th.card_tint_style(Some(ToastSeverity::Success))
-            } else {
-                th.canvas_style()
-            }
-        }
     }
 }

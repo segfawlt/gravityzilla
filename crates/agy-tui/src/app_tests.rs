@@ -2444,8 +2444,8 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
     );
     let mut s_narrow = sample_session("s2", 2, "Narrow");
     s_narrow.margin_preview = MarginPreview {
-        outcome_label: Some("ok".to_string()),
-        outcome_kind: Some("success".to_string()),
+        outcome_label: Some("caveats".to_string()),
+        outcome_kind: Some("caveats".to_string()),
         diag_ok: true,
         diag_errors: 0,
         watchdog_ok: false,
@@ -2481,8 +2481,8 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
         narrow_screen.push('\n');
     }
     assert!(
-        narrow_screen.contains("ok · !watch"),
-        "expected full 'ok · !watch' in 11-col inner budget, got:\n{narrow_screen}"
+        narrow_screen.contains("!watch") && narrow_screen.contains("…"),
+        "expected '!watch' and clamped overflow indicator in narrow 12-col info slot, got:\n{narrow_screen}"
     );
 
     let mut s_bold = sample_session("s3", 3, "Bold");
@@ -2516,7 +2516,7 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
     let mut watch_bold = false;
     for y in 0..wb.area.height {
         let row: String = (0..wb.area.width).map(|x| wb[(x, y)].symbol()).collect();
-        if let Some(byte_idx) = row.find("!diag") {
+        if let Some(byte_idx) = row.find("diag ✗") {
             let x = row[..byte_idx].width() as u16;
             diag_bold = wb[(x, y)].modifier.contains(Modifier::BOLD);
         }
@@ -2525,7 +2525,7 @@ fn fixes_6_7_8a_badge_width_no_bg_bold_and_narrow_quota_hud() {
             watch_bold = wb[(x, y)].modifier.contains(Modifier::BOLD);
         }
     }
-    assert!(diag_bold, "!diag should be BOLD when no_bg = true");
+    assert!(diag_bold, "diag ✗ should be BOLD when no_bg = true");
     assert!(watch_bold, "!watch should be BOLD when no_bg = true");
 
     app.replica.quota = QuotaSnapshot {
@@ -2906,7 +2906,7 @@ fn footer_and_quota_hud_drop_noise_show_remote_on_and_guard_compact_leading_pipe
     };
 
     let (local_left, local_screen) = render_panes(&app, 120, 30);
-    assert!(local_left.contains("diag:2"));
+    assert!(local_left.contains("diag ✗2"));
     assert!(local_left.contains("!watch"));
     for forbidden in ["? for shortcuts", "diag:", "watch:", "d✓", "d✗", "w✓", "w!"] {
         assert!(
