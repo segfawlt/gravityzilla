@@ -6109,4 +6109,3 @@ fn pane_click_and_drag_copy_only_after_moving() {
     let edge_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), edge_x - 1, row), 1_110);
     assert!(edge_cmds.is_empty(), "clamped edge drag back to anchor must not copy: {edge_cmds:?}");
 }
-
