@@ -41,63 +41,848 @@ struct RenderedTranscriptRow {
     details_toggle: Option<(String, bool)>,
 }
 
-fn tool_call_line(
-    th: &ThemeStyles,
-    tc: &ToolCallView,
-    gutter: &str,
-    now_ms: u64,
-    suffix: Option<&str>,
-) -> Line<'static> {
-    let p = &th.palette;
-    let (glyph, g_style) = tool_call_glyph(tc, spinner_frame(now_ms), th);
-    let is_running = matches!(tc.status.as_str(), "running" | "pending" | "in_progress");
-    let verb = if is_running {
-        if tc.verb_active.is_empty() {
-            "Running"
-        } else {
-            &tc.verb_active
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolGroupBucket {
+    Explore,
+    Edit,
+    Agent,
+    Command,
+}
+
+enum ToolRenderItem<'a> {
+    Single {
+        tc_idx: usize,
+        tc: &'a ToolCallView,
+    },
+    Group {
+        bucket: ToolGroupBucket,
+        first_idx: usize,
+        items: Vec<(usize, &'a ToolCallView)>,
+    },
+}
+
+fn is_tool_running(tc: &ToolCallView) -> bool {
+    tc.status.eq_ignore_ascii_case("running")
+        || tc.status.eq_ignore_ascii_case("pending")
+        || tc.status.eq_ignore_ascii_case("in_progress")
+}
+
+fn is_tool_failed(tc: &ToolCallView) -> bool {
+    tc.status.eq_ignore_ascii_case("failed") || tc.status.eq_ignore_ascii_case("error")
+}
+
+fn normalize_tool_verb(tc: &ToolCallView, is_running: bool) -> &'static str {
+    let raw = if is_running {
+        tc.verb_active.as_str()
+    } else {
+        tc.verb_done.as_str()
+    };
+    match (raw, is_running) {
+        ("Analyzed", false) | ("Read", false) => "Read",
+        ("Analyzing", true) | ("Reading", true) => "Reading",
+        ("Edited", false) => "Edited",
+        ("Editing", true) => "Editing",
+        ("Deleted", false) => "Deleted",
+        ("Deleting", true) => "Deleting",
+        ("Moved", false) => "Moved",
+        ("Moving", true) => "Moving",
+        ("Searched", false) => "Searched",
+        ("Searching", true) => "Searching",
+        ("Fetched", false) => "Fetched",
+        ("Fetching", true) => "Fetching",
+        ("Delegated", false) => "Delegated",
+        ("Delegating", true) => "Delegating",
+        ("Thought", false) => "Thought",
+        ("Thinking", true) => "Thinking",
+        ("Switched", false) => "Switched",
+        ("Switching", true) => "Switching",
+        ("Used", false) => "Used",
+        ("Using", true) => "Using",
+        ("Ran", false) => "Ran",
+        ("Running", true) => "Running",
+        _ => match tc.kind.to_ascii_lowercase().as_str() {
+            k if k.contains("read") || k.contains("view") => {
+                if is_running { "Reading" } else { "Read" }
+            }
+            k if k.contains("edit") || k.contains("write") || k.contains("patch") => {
+                if is_running { "Editing" } else { "Edited" }
+            }
+            k if k.contains("delete") || k.contains("remove") => {
+                if is_running { "Deleting" } else { "Deleted" }
+            }
+            k if k.contains("move") || k.contains("rename") => {
+                if is_running { "Moving" } else { "Moved" }
+            }
+            k if k.contains("search")
+                || k.contains("grep")
+                || k.contains("find")
+                || k.contains("glob") =>
+            {
+                if is_running { "Searching" } else { "Searched" }
+            }
+            k if k.contains("fetch") || k.contains("web") || k.contains("browse") => {
+                if is_running { "Fetching" } else { "Fetched" }
+            }
+            k if k.contains("subagent") => {
+                if is_running { "Delegating" } else { "Delegated" }
+            }
+            "mcp" => {
+                if is_running { "Using" } else { "Used" }
+            }
+            _ => {
+                if is_running { "Running" } else { "Ran" }
+            }
+        },
+    }
+}
+
+fn tool_group_bucket(tc: &ToolCallView) -> Option<ToolGroupBucket> {
+    let k = tc.kind.to_ascii_lowercase();
+    let v = tc.verb_done.as_str();
+    if tc.added > 0
+        || tc.removed > 0
+        || k.contains("edit")
+        || k.contains("write")
+        || k.contains("patch")
+        || k.contains("delete")
+        || k.contains("remove")
+        || k.contains("move")
+        || k.contains("rename")
+        || matches!(v, "Edited" | "Deleted" | "Moved")
+    {
+        Some(ToolGroupBucket::Edit)
+    } else if k.contains("read")
+        || k.contains("view")
+        || k.contains("search")
+        || k.contains("grep")
+        || k.contains("find")
+        || k.contains("glob")
+        || k.contains("fetch")
+        || k.contains("web")
+        || k.contains("browse")
+        || matches!(v, "Read" | "Analyzed" | "Searched" | "Fetched")
+    {
+        Some(ToolGroupBucket::Explore)
+    } else if k.contains("subagent") || v == "Delegated" {
+        Some(ToolGroupBucket::Agent)
+    } else if k.contains("think")
+        || k.contains("switch")
+        || k.contains("mode")
+        || matches!(v, "Thought" | "Switched")
+    {
+        None
+    } else {
+        Some(ToolGroupBucket::Command)
+    }
+}
+
+fn group_tool_calls<'a>(tool_calls: &'a [ToolCallView]) -> Vec<ToolRenderItem<'a>> {
+    let mut out = Vec::new();
+    let mut cur_bucket: Option<ToolGroupBucket> = None;
+    let mut cur_items: Vec<(usize, &'a ToolCallView)> = Vec::new();
+
+    let flush = |out: &mut Vec<ToolRenderItem<'a>>,
+                 cur_bucket: &mut Option<ToolGroupBucket>,
+                 cur_items: &mut Vec<(usize, &'a ToolCallView)>| {
+        if let Some(bucket) = cur_bucket.take() {
+            let drained = std::mem::take(cur_items);
+            if drained.len() == 1 {
+                let (tc_idx, tc) = drained[0];
+                out.push(ToolRenderItem::Single { tc_idx, tc });
+            } else if !drained.is_empty() {
+                let first_idx = drained[0].0;
+                out.push(ToolRenderItem::Group {
+                    bucket,
+                    first_idx,
+                    items: drained,
+                });
+            }
         }
-    } else if tc.verb_done.is_empty() {
-        "Ran"
-    } else {
-        &tc.verb_done
     };
-    let badge = if tc.badge_glyph.is_empty() {
-        String::new()
+
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        if is_tool_failed(tc) {
+            flush(&mut out, &mut cur_bucket, &mut cur_items);
+            out.push(ToolRenderItem::Single { tc_idx: idx, tc });
+            continue;
+        }
+        let Some(bucket) = tool_group_bucket(tc) else {
+            flush(&mut out, &mut cur_bucket, &mut cur_items);
+            out.push(ToolRenderItem::Single { tc_idx: idx, tc });
+            continue;
+        };
+        if cur_bucket == Some(bucket) {
+            cur_items.push((idx, tc));
+        } else {
+            flush(&mut out, &mut cur_bucket, &mut cur_items);
+            cur_bucket = Some(bucket);
+            cur_items.push((idx, tc));
+        }
+    }
+    flush(&mut out, &mut cur_bucket, &mut cur_items);
+    out
+}
+
+fn compact_tool_target(
+    raw_target: &str,
+    session_cwd: Option<&str>,
+    home_dir: Option<&Path>,
+) -> String {
+    let cleaned = strip_ansi_clean(raw_target);
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = collapsed
+        .strip_prefix("File ")
+        .or_else(|| collapsed.strip_prefix("MCP Tool "))
+        .unwrap_or(&collapsed)
+        .trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(stripped);
+    if path.is_absolute() {
+        if let Some(cwd) = session_cwd.filter(|c| !c.is_empty())
+            && let Ok(rel) = path.strip_prefix(Path::new(cwd))
+        {
+            let rel_s = rel.to_string_lossy();
+            return if rel_s.is_empty() {
+                ".".to_string()
+            } else {
+                rel_s.into_owned()
+            };
+        }
+        if let Some(home) = home_dir
+            && let Ok(rel) = path.strip_prefix(home)
+        {
+            let rel_s = rel.to_string_lossy();
+            return if rel_s.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_s}")
+            };
+        }
+    }
+    stripped.to_string()
+}
+
+fn short_target_basename(compact_target: &str) -> String {
+    if compact_target.is_empty() {
+        return String::new();
+    }
+    let label = if compact_target.contains('/') && !compact_target.contains(' ') {
+        Path::new(compact_target)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(compact_target)
     } else {
-        format!(" [{}]", tc.badge_glyph)
+        compact_target
     };
-    let lr = tc
-        .line_range
-        .as_deref()
+    trunc_to_width(label, 24)
+}
+
+fn format_line_range_suffix(line_range: Option<&str>) -> String {
+    line_range
+        .map(|r| r.trim().trim_start_matches('#'))
+        .filter(|r| !r.is_empty())
         .map(|r| format!("#{r}"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn format_preview_list(labels: &[String], max_shown: usize) -> String {
+    let mut distinct: Vec<&str> = Vec::new();
+    for label in labels {
+        let s = label.as_str();
+        if !s.is_empty() && !distinct.contains(&s) {
+            distinct.push(s);
+        }
+    }
+    if distinct.is_empty() {
+        return String::new();
+    }
+    let shown = &distinct[..distinct.len().min(max_shown)];
+    let rest = distinct.len().saturating_sub(shown.len());
+    if rest > 0 {
+        format!(" ({}, +{rest})", shown.join(", "))
+    } else {
+        format!(" ({})", shown.join(", "))
+    }
+}
+
+fn diff_line_style(line: &str, th: &ThemeStyles, fallback: Style) -> Style {
+    let p = &th.palette;
+    if line.starts_with('+') && !line.starts_with("+++") {
+        Style::default()
+            .fg(to_ratatui_color(p.alert_green))
+            .add_modifier(Modifier::DIM)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Style::default()
+            .fg(to_ratatui_color(p.alert_red))
+            .add_modifier(Modifier::DIM)
+    } else {
+        fallback
+    }
+}
+
+struct NestedOutputOpts<'a> {
+    is_err: bool,
+    colorize_diff: bool,
+    first_prefix: &'a str,
+    cont_prefix: &'a str,
+    max_lines: usize,
+}
+
+fn append_nested_output_rows(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    gutter: &str,
+    t_w: usize,
+    out_txt: &str,
+    opts: NestedOutputOpts<'_>,
+    th: &ThemeStyles,
+) {
+    let p = &th.palette;
+    let base_st = if opts.is_err {
+        Style::default().fg(to_ratatui_color(p.alert_red))
+    } else {
+        th.muted_style().add_modifier(Modifier::DIM)
+    };
+    let all_lns: Vec<String> = strip_ansi_clean(out_txt)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let pfx_w = opts.first_prefix.width().max(opts.cont_prefix.width());
+    let bw = t_w.saturating_sub(gutter.width() + pfx_w).max(4);
+    for (idx, bl) in all_lns.iter().take(opts.max_lines).enumerate() {
+        let pfx = if idx == 0 {
+            opts.first_prefix
+        } else {
+            opts.cont_prefix
+        };
+        let clipped = trunc_to_width(bl, bw);
+        let txt_st = if opts.is_err || !opts.colorize_diff {
+            base_st
+        } else {
+            diff_line_style(&clipped, th, base_st)
+        };
+        let pl = format!("{gutter}{pfx}{clipped}");
+        rows.push(RenderedTranscriptRow {
+            line: Line::from(vec![
+                Span::raw(gutter.to_string()),
+                Span::styled(pfx.to_string(), th.faint_style()),
+                Span::styled(clipped, txt_st),
+            ]),
+            plain: pl,
+            copy_code_payload: None,
+            copy_col_start: 0,
+            copy_width: 0,
+            details_toggle: None,
+        });
+    }
+    if all_lns.len() > opts.max_lines {
+        let extra = format!(
+            "{gutter}{}… ({} more lines)",
+            opts.cont_prefix,
+            all_lns.len() - opts.max_lines
+        );
+        let clipped = trunc_to_width(&extra, t_w);
+        rows.push(RenderedTranscriptRow {
+            line: Line::from(Span::styled(clipped.clone(), th.faint_style())),
+            plain: clipped,
+            copy_code_payload: None,
+            copy_col_start: 0,
+            copy_width: 0,
+            details_toggle: None,
+        });
+    }
+}
+
+struct ToolHeaderRow<'a> {
+    glyph: &'a str,
+    glyph_style: Style,
+    verb: &'a str,
+    verb_style: Style,
+    target_text: &'a str,
+    target_style: Style,
+    lr_suffix: &'a str,
+    extra_preview: &'a str,
+    added: u32,
+    removed: u32,
+    toggle_suffix: Option<&'a str>,
+    details_toggle: Option<(String, bool)>,
+}
+
+fn push_tool_header_row(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    gutter: &str,
+    t_w: usize,
+    hdr: ToolHeaderRow<'_>,
+    th: &ThemeStyles,
+) {
+    let p = &th.palette;
+    let add_str = if hdr.added > 0 {
+        format!(" +{}", hdr.added)
+    } else {
+        String::new()
+    };
+    let rem_str = if hdr.removed > 0 {
+        format!(" -{}", hdr.removed)
+    } else {
+        String::new()
+    };
+    let sfx_str = hdr.toggle_suffix.unwrap_or("");
+    let fixed_w = gutter.width()
+        + hdr.glyph.width()
+        + 1
+        + hdr.verb.width()
+        + hdr.lr_suffix.width()
+        + add_str.width()
+        + rem_str.width()
+        + sfx_str.width();
+
+    let mut rem_w = t_w.saturating_sub(fixed_w);
+    let shown_target = if !hdr.target_text.is_empty() && rem_w >= 2 {
+        let cut = trunc_to_width(hdr.target_text, rem_w.saturating_sub(1));
+        rem_w = rem_w.saturating_sub(cut.width() + 1);
+        cut
+    } else {
+        String::new()
+    };
+    let shown_preview = if !hdr.extra_preview.is_empty() && rem_w >= 4 {
+        trunc_to_width(hdr.extra_preview, rem_w)
+    } else {
+        String::new()
+    };
+
     let mut spans = vec![
         Span::raw(gutter.to_string()),
-        Span::styled(format!("{glyph} "), g_style),
-        Span::styled(verb.to_string(), th.heading_style()),
-        Span::styled(
-            badge,
-            Style::default().fg(to_ratatui_color(p.accent_secondary)),
-        ),
-        Span::raw(format!(" {}{lr}", strip_ansi_clean(&tc.target))),
+        Span::styled(format!("{} ", hdr.glyph), hdr.glyph_style),
+        Span::styled(hdr.verb.to_string(), hdr.verb_style),
     ];
-    if tc.added > 0 {
+    if !shown_target.is_empty() {
+        spans.push(Span::styled(format!(" {shown_target}"), hdr.target_style));
+    }
+    if !hdr.lr_suffix.is_empty() && (!shown_target.is_empty() || hdr.target_text.is_empty()) {
+        spans.push(Span::styled(hdr.lr_suffix.to_string(), hdr.target_style));
+    }
+    if !shown_preview.is_empty() {
+        spans.push(Span::styled(shown_preview, th.faint_style()));
+    }
+    if !add_str.is_empty() {
         spans.push(Span::styled(
-            format!(" +{}", tc.added),
-            Style::default().fg(to_ratatui_color(p.alert_green)),
+            add_str,
+            Style::default()
+                .fg(to_ratatui_color(p.alert_green))
+                .add_modifier(Modifier::DIM),
         ));
     }
-    if tc.removed > 0 {
+    if !rem_str.is_empty() {
         spans.push(Span::styled(
-            format!(" -{}", tc.removed),
-            Style::default().fg(to_ratatui_color(p.alert_red)),
+            rem_str,
+            Style::default()
+                .fg(to_ratatui_color(p.alert_red))
+                .add_modifier(Modifier::DIM),
         ));
     }
-    if let Some(sfx) = suffix {
-        spans.push(Span::styled(sfx.to_string(), th.muted_style()));
+    if !sfx_str.is_empty() {
+        spans.push(Span::styled(sfx_str.to_string(), th.faint_style()));
     }
-    Line::from(spans)
+    let line = Line::from(spans);
+    let plain = line_plain_text(&line).trim_end().to_string();
+    rows.push(RenderedTranscriptRow {
+        line,
+        plain,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        details_toggle: hdr.details_toggle,
+    });
+}
+
+fn explore_summary_text(items: &[(usize, &ToolCallView)], any_running: bool) -> String {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut fetches = 0usize;
+    for (_, tc) in items {
+        let k = tc.kind.to_ascii_lowercase();
+        let v = tc.verb_done.as_str();
+        if k.contains("search")
+            || k.contains("grep")
+            || k.contains("find")
+            || k.contains("glob")
+            || v == "Searched"
+        {
+            searches += 1;
+        } else if k.contains("fetch") || k.contains("web") || k.contains("browse") || v == "Fetched"
+        {
+            fetches += 1;
+        } else {
+            reads += 1;
+        }
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    if reads > 0 {
+        let verb = if any_running { "Reading" } else { "Read" };
+        let noun = if reads == 1 { "file" } else { "files" };
+        clauses.push(format!("{verb} {reads} {noun}"));
+    }
+    if searches > 0 {
+        let verb = if any_running {
+            if clauses.is_empty() { "Searching" } else { "searching" }
+        } else if clauses.is_empty() {
+            "Searched"
+        } else {
+            "searched"
+        };
+        let noun = if searches == 1 { "pattern" } else { "patterns" };
+        clauses.push(format!("{verb} {searches} {noun}"));
+    }
+    if fetches > 0 {
+        let verb = if any_running {
+            if clauses.is_empty() { "Fetching" } else { "fetching" }
+        } else if clauses.is_empty() {
+            "Fetched"
+        } else {
+            "fetched"
+        };
+        let noun = if fetches == 1 { "source" } else { "sources" };
+        clauses.push(format!("{verb} {fetches} {noun}"));
+    }
+    clauses.join(", ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_rows(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    last_detail: &mut Option<(String, bool)>,
+    msg_idx: usize,
+    tool_calls: &[ToolCallView],
+    session_cwd: Option<&str>,
+    home_dir: Option<&Path>,
+    gutter: &str,
+    t_w: usize,
+    now_ms: u64,
+    view: &ClientViewState,
+    th: &ThemeStyles,
+) {
+    let p = &th.palette;
+    let faint_st = th.faint_style();
+    let dim_muted_st = th.muted_style().add_modifier(Modifier::DIM);
+    let running_verb_st = th.muted_style();
+    let running_target_st = Style::default().fg(to_ratatui_color(p.text_muted));
+    let err_st = Style::default().fg(to_ratatui_color(p.alert_red));
+
+    for item in group_tool_calls(tool_calls) {
+        match item {
+            ToolRenderItem::Single { tc_idx, tc } => {
+                let is_running = is_tool_running(tc);
+                let is_err = is_tool_failed(tc);
+                let verb = normalize_tool_verb(tc, is_running);
+                let target = compact_tool_target(&tc.target, session_cwd, home_dir);
+                let lr = format_line_range_suffix(tc.line_range.as_deref());
+                let (glyph, g_style) = tool_call_glyph(tc, spinner_frame(now_ms), th);
+                let is_read_like = {
+                    let k = tc.kind.to_ascii_lowercase();
+                    k.contains("read")
+                        || k.contains("view")
+                        || matches!(tc.verb_done.as_str(), "Read" | "Analyzed")
+                };
+                let payload = if is_err {
+                    tc.error_preview
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| tc.raw_output.as_deref().filter(|s| !s.trim().is_empty()))
+                } else if is_read_like {
+                    None
+                } else {
+                    tc.raw_output.as_deref().filter(|s| !s.trim().is_empty())
+                };
+                let (v_st, t_st) = if is_err {
+                    (err_st, err_st)
+                } else if is_running {
+                    (running_verb_st, running_target_st)
+                } else {
+                    (faint_st, dim_muted_st)
+                };
+                if let Some(out_txt) = payload {
+                    let default_open = is_err || tc.expanded;
+                    let tkey = format!("tool:{msg_idx}:{tc_idx}:{}", tc.id);
+                    let open = is_detail_open(view, &tkey, default_open);
+                    *last_detail = Some((tkey.clone(), default_open));
+                    let sfx = if open { " ▾" } else { " ▸" };
+                    push_tool_header_row(
+                        rows,
+                        gutter,
+                        t_w,
+                        ToolHeaderRow {
+                            glyph,
+                            glyph_style: g_style,
+                            verb,
+                            verb_style: v_st,
+                            target_text: &target,
+                            target_style: t_st,
+                            lr_suffix: &lr,
+                            extra_preview: "",
+                            added: tc.added,
+                            removed: tc.removed,
+                            toggle_suffix: Some(sfx),
+                            details_toggle: Some((tkey, default_open)),
+                        },
+                        th,
+                    );
+                    if open {
+                        let colorize_diff =
+                            tool_group_bucket(tc) == Some(ToolGroupBucket::Edit);
+                        append_nested_output_rows(
+                            rows,
+                            gutter,
+                            t_w,
+                            out_txt,
+                            NestedOutputOpts {
+                                is_err,
+                                colorize_diff,
+                                first_prefix: "  ⎿  ",
+                                cont_prefix: "     ",
+                                max_lines: 12,
+                            },
+                            th,
+                        );
+                    }
+                } else {
+                    push_tool_header_row(
+                        rows,
+                        gutter,
+                        t_w,
+                        ToolHeaderRow {
+                            glyph,
+                            glyph_style: g_style,
+                            verb,
+                            verb_style: v_st,
+                            target_text: &target,
+                            target_style: t_st,
+                            lr_suffix: &lr,
+                            extra_preview: "",
+                            added: tc.added,
+                            removed: tc.removed,
+                            toggle_suffix: None,
+                            details_toggle: None,
+                        },
+                        th,
+                    );
+                }
+            }
+            ToolRenderItem::Group {
+                bucket,
+                first_idx,
+                items,
+            } => {
+                let any_running = items.iter().any(|(_, tc)| is_tool_running(tc));
+                let active_target = items
+                    .iter()
+                    .rev()
+                    .find(|(_, tc)| is_tool_running(tc))
+                    .map(|(_, tc)| {
+                        short_target_basename(&compact_tool_target(
+                            &tc.target,
+                            session_cwd,
+                            home_dir,
+                        ))
+                    })
+                    .filter(|s| !s.is_empty());
+                let compact_targets: Vec<String> = items
+                    .iter()
+                    .map(|(_, tc)| compact_tool_target(&tc.target, session_cwd, home_dir))
+                    .collect();
+                let preview = if let Some(ref cur) = active_target {
+                    format!(" ({cur})")
+                } else {
+                    let basenames: Vec<String> = compact_targets
+                        .iter()
+                        .map(|t| short_target_basename(t))
+                        .collect();
+                    format_preview_list(&basenames, 3)
+                };
+
+                let (summary_text, total_added, total_removed) = match bucket {
+                    ToolGroupBucket::Explore => (explore_summary_text(&items, any_running), 0, 0),
+                    ToolGroupBucket::Edit => {
+                        let mut uniq: Vec<&str> = Vec::new();
+                        let mut add_sum = 0u32;
+                        let mut rem_sum = 0u32;
+                        for (idx, (_, tc)) in items.iter().enumerate() {
+                            add_sum = add_sum.saturating_add(tc.added);
+                            rem_sum = rem_sum.saturating_add(tc.removed);
+                            let t = compact_targets[idx].as_str();
+                            if !t.is_empty() && !uniq.contains(&t) {
+                                uniq.push(t);
+                            }
+                        }
+                        let file_count = if uniq.is_empty() {
+                            items.len()
+                        } else {
+                            uniq.len()
+                        };
+                        let verb = if any_running { "Editing" } else { "Edited" };
+                        let text = if file_count == 1 && items.len() > 1 {
+                            format!("{verb} 1 file ({} edits)", items.len())
+                        } else if file_count == 1 {
+                            format!("{verb} 1 file")
+                        } else {
+                            format!("{verb} {file_count} files")
+                        };
+                        (text, add_sum, rem_sum)
+                    }
+                    ToolGroupBucket::Agent => {
+                        let verb = if any_running {
+                            "Delegating"
+                        } else {
+                            "Delegated"
+                        };
+                        (format!("{verb} {} subagents", items.len()), 0, 0)
+                    }
+                    ToolGroupBucket::Command => {
+                        let all_mcp = items.iter().all(|(_, tc)| {
+                            tc.kind.eq_ignore_ascii_case("mcp") || tc.verb_done == "Used"
+                        });
+                        let text = if all_mcp {
+                            let verb = if any_running { "Using" } else { "Used" };
+                            format!("{verb} {} tools", items.len())
+                        } else {
+                            let verb = if any_running { "Running" } else { "Ran" };
+                            format!("{verb} {} commands", items.len())
+                        };
+                        (text, 0, 0)
+                    }
+                };
+
+                let gkey = format!("toolgrp:{msg_idx}:{first_idx}:{}", items[0].1.id);
+                let default_open = false;
+                let open = is_detail_open(view, &gkey, default_open);
+                *last_detail = Some((gkey.clone(), default_open));
+                let sfx = if open { " ▾" } else { " ▸" };
+                let (glyph, g_style, v_st) = if any_running {
+                    (
+                        spinner_frame(now_ms),
+                        Style::default().fg(to_ratatui_color(p.accent_primary)),
+                        running_verb_st,
+                    )
+                } else {
+                    ("·", faint_st, faint_st)
+                };
+                push_tool_header_row(
+                    rows,
+                    gutter,
+                    t_w,
+                    ToolHeaderRow {
+                        glyph,
+                        glyph_style: g_style,
+                        verb: &summary_text,
+                        verb_style: v_st,
+                        target_text: "",
+                        target_style: dim_muted_st,
+                        lr_suffix: "",
+                        extra_preview: &preview,
+                        added: total_added,
+                        removed: total_removed,
+                        toggle_suffix: Some(sfx),
+                        details_toggle: Some((gkey, default_open)),
+                    },
+                    th,
+                );
+                if open {
+                    for (pos, (_, tc)) in items.iter().enumerate() {
+                        let child_running = is_tool_running(tc);
+                        let child_verb = normalize_tool_verb(tc, child_running);
+                        let child_target = &compact_targets[pos];
+                        let child_lr = format_line_range_suffix(tc.line_range.as_deref());
+                        let child_add = if tc.added > 0 {
+                            format!(" +{}", tc.added)
+                        } else {
+                            String::new()
+                        };
+                        let child_rem = if tc.removed > 0 {
+                            format!(" -{}", tc.removed)
+                        } else {
+                            String::new()
+                        };
+                        let label_budget = t_w
+                            .saturating_sub(
+                                gutter.width()
+                                    + "  ⎿  ".width()
+                                    + child_verb.width()
+                                    + child_lr.width()
+                                    + child_add.width()
+                                    + child_rem.width()
+                                    + 1,
+                            )
+                            .max(4);
+                        let shown_target = trunc_to_width(child_target, label_budget);
+                        let mut spans = vec![
+                            Span::raw(gutter.to_string()),
+                            Span::styled("  ⎿  ", faint_st),
+                            Span::styled(
+                                child_verb.to_string(),
+                                if child_running { running_verb_st } else { faint_st },
+                            ),
+                        ];
+                        if !shown_target.is_empty() {
+                            spans.push(Span::styled(
+                                format!(" {shown_target}"),
+                                if child_running { running_target_st } else { dim_muted_st },
+                            ));
+                        }
+                        if !child_lr.is_empty() {
+                            spans.push(Span::styled(child_lr, dim_muted_st));
+                        }
+                        if !child_add.is_empty() {
+                            spans.push(Span::styled(
+                                child_add,
+                                Style::default()
+                                    .fg(to_ratatui_color(p.alert_green))
+                                    .add_modifier(Modifier::DIM),
+                            ));
+                        }
+                        if !child_rem.is_empty() {
+                            spans.push(Span::styled(
+                                child_rem,
+                                Style::default()
+                                    .fg(to_ratatui_color(p.alert_red))
+                                    .add_modifier(Modifier::DIM),
+                            ));
+                        }
+                        let line = Line::from(spans);
+                        let plain = line_plain_text(&line).trim_end().to_string();
+                        rows.push(RenderedTranscriptRow {
+                            line,
+                            plain,
+                            copy_code_payload: None,
+                            copy_col_start: 0,
+                            copy_width: 0,
+                            details_toggle: None,
+                        });
+                        if matches!(bucket, ToolGroupBucket::Edit | ToolGroupBucket::Command)
+                            && let Some(out_txt) =
+                                tc.raw_output.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            let max_lines = if bucket == ToolGroupBucket::Edit { 6 } else { 4 };
+                            append_nested_output_rows(
+                                rows,
+                                gutter,
+                                t_w,
+                                out_txt,
+                                NestedOutputOpts {
+                                    is_err: false,
+                                    colorize_diff: bucket == ToolGroupBucket::Edit,
+                                    first_prefix: "     ",
+                                    cont_prefix: "     ",
+                                    max_lines,
+                                },
+                                th,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,82 +1191,19 @@ pub fn render_center_chat(
             }
         }
 
-        for (tc_idx, tc) in m.tool_calls.iter().enumerate() {
-            let payload = tc
-                .error_preview
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| tc.raw_output.as_deref().filter(|s| !s.trim().is_empty()));
-            if let Some(out_txt) = payload {
-                let is_err = matches!(tc.status.as_str(), "failed" | "error");
-                let default_open = is_err || tc.expanded;
-                let tkey = format!("tool:{msg_idx}:{tc_idx}:{}", tc.id);
-                let open = is_detail_open(view, &tkey, default_open);
-                last_detail = Some((tkey.clone(), default_open));
-                let sfx = if open { " [-]" } else { " [+]" };
-                let ln = tool_call_line(th, tc, gutter, now_ms, Some(sfx));
-                let pl = line_plain_text(&ln).trim_end().to_string();
-                rows.push(RenderedTranscriptRow {
-                    line: ln,
-                    plain: pl,
-                    copy_code_payload: None,
-                    copy_col_start: 0,
-                    copy_width: 0,
-                    details_toggle: Some((tkey, default_open)),
-                });
-                if open {
-                    let all_lns: Vec<String> = strip_ansi_clean(out_txt)
-                        .lines()
-                        .map(str::to_string)
-                        .collect();
-                    let st = if is_err {
-                        Style::default().fg(to_ratatui_color(p.alert_red))
-                    } else {
-                        th.muted_style()
-                    };
-                    let bw = t_w.saturating_sub(gutter.len() + 4).max(4);
-                    for bl in all_lns.iter().take(16) {
-                        let clipped = trunc_to_width(bl, bw);
-                        let pl = format!("{gutter}  ┃ {clipped}");
-                        rows.push(RenderedTranscriptRow {
-                            line: Line::from(vec![
-                                Span::raw(format!("{gutter}  ")),
-                                Span::styled("┃ ", th.quote_bar_style()),
-                                Span::styled(clipped, st),
-                            ]),
-                            plain: pl,
-                            copy_code_payload: None,
-                            copy_col_start: 0,
-                            copy_width: 0,
-                            details_toggle: None,
-                        });
-                    }
-                    if all_lns.len() > 16 {
-                        let extra =
-                            format!("{gutter}  ┃ … ({} more lines)", all_lns.len() - 16);
-                        rows.push(RenderedTranscriptRow {
-                            line: Line::from(Span::styled(extra.clone(), th.muted_style())),
-                            plain: extra,
-                            copy_code_payload: None,
-                            copy_col_start: 0,
-                            copy_width: 0,
-                            details_toggle: None,
-                        });
-                    }
-                }
-            } else {
-                let ln = tool_call_line(th, tc, gutter, now_ms, None);
-                let pl = line_plain_text(&ln).trim_end().to_string();
-                rows.push(RenderedTranscriptRow {
-                    line: ln,
-                    plain: pl,
-                    copy_code_payload: None,
-                    copy_col_start: 0,
-                    copy_width: 0,
-                    details_toggle: None,
-                });
-            }
-        }
+        render_tool_rows(
+            &mut rows,
+            &mut last_detail,
+            msg_idx,
+            &m.tool_calls,
+            summary.map(|s| s.cwd.as_str()),
+            view.home_dir.as_deref(),
+            gutter,
+            t_w,
+            now_ms,
+            view,
+            th,
+        );
 
         let segments = parse_details_blocks(&m.text);
         if segments.is_empty() && m.thought.is_none() && m.tool_calls.is_empty() {
