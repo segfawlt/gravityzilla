@@ -187,11 +187,16 @@ async fn execute_hub_command(
                 set_error(app, err);
             }
         }
-        HubCommand::CancelTurn(id) => {
-            if let Err(err) = client.cancel_turn(id.as_str()).await {
-                set_error(app, err);
+        HubCommand::CancelTurn(id) => match client.cancel_turn(id.as_str()).await {
+            Ok(summary) => {
+                app.replica.update_summary(summary);
+                app.sync_frozen_slots(now_ms());
+                if app.view.status_banner.as_deref() == Some("Stopping task...") {
+                    app.view.status_banner = None;
+                }
             }
-        }
+            Err(err) => set_error(app, err),
+        },
         HubCommand::PatchModel { session_id, req } => {
             match client.patch_model_cas(session_id.as_str(), &req).await {
                 Ok(summary) => app.replica.update_summary(summary),
@@ -319,21 +324,29 @@ async fn execute_hub_command(
             }
         },
         HubCommand::BtwAction { session_id, req } => {
-            if let Err((status, err)) = client.btw_action_with_status(session_id.as_str(), &req).await
-            {
-                if status.is_some_and(|s| s.as_u16() == 404)
-                    && matches!(
-                        req,
-                        BtwActionRequest::SelectTab { .. } | BtwActionRequest::PromoteTab { .. }
-                    )
-                {
-                    app.view.status_banner =
-                        Some("BTW tab no longer exists; refreshing session.".to_string());
-                    if app.view.viewed_session_id.as_ref() == Some(&session_id) {
-                        fetch_and_apply_detail(client, app, &session_id, sse_cursor).await;
+            match client.btw_action_with_status(session_id.as_str(), &req).await {
+                Ok(_) => {
+                    if matches!(req, BtwActionRequest::AbortTab { .. })
+                        && app.view.status_banner.as_deref() == Some("Stopping /btw...")
+                    {
+                        app.view.status_banner = None;
                     }
-                } else {
-                    set_error(app, err);
+                }
+                Err((status, err)) => {
+                    if status.is_some_and(|s| s.as_u16() == 404)
+                        && matches!(
+                            req,
+                            BtwActionRequest::SelectTab { .. } | BtwActionRequest::PromoteTab { .. }
+                        )
+                    {
+                        app.view.status_banner =
+                            Some("BTW tab no longer exists; refreshing session.".to_string());
+                        if app.view.viewed_session_id.as_ref() == Some(&session_id) {
+                            fetch_and_apply_detail(client, app, &session_id, sse_cursor).await;
+                        }
+                    } else {
+                        set_error(app, err);
+                    }
                 }
             }
         }

@@ -148,6 +148,15 @@ fn is_default_toggle_session_board(s: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("alt+a")
 }
 
+fn default_cancel_turn() -> String {
+    "alt+c".to_string()
+}
+
+fn is_default_cancel_turn(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("alt+c")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PiKeymapsConfig {
@@ -189,6 +198,11 @@ pub struct PiKeymapsConfig {
         skip_serializing_if = "is_default_toggle_session_board"
     )]
     pub toggle_session_board: String,
+    #[serde(
+        default = "default_cancel_turn",
+        skip_serializing_if = "is_default_cancel_turn"
+    )]
+    pub cancel_turn: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -222,6 +236,7 @@ impl Default for PiKeymapsConfig {
             open_folder: default_open_folder(),
             gw_action_bar: default_gw_action_bar(),
             toggle_session_board: default_toggle_session_board(),
+            cancel_turn: default_cancel_turn(),
             extra: BTreeMap::new(),
         }
     }
@@ -328,6 +343,12 @@ impl PiAgyConfig {
             default_toggle_session_board()
         } else {
             toggle_session_board.to_string()
+        };
+        let cancel_turn = self.keymaps.cancel_turn.trim();
+        self.keymaps.cancel_turn = if cancel_turn.is_empty() {
+            default_cancel_turn()
+        } else {
+            cancel_turn.to_string()
         };
     }
 
@@ -449,14 +470,29 @@ mod tests {
         assert_eq!(parsed.session_mux.sidebar_width, None);
         assert_eq!(parsed.margin_overview.sidebar_width, None);
         assert_eq!(parsed.keymaps.toggle_session_board, "alt+a");
+        assert_eq!(parsed.keymaps.cancel_turn, "alt+c");
 
         let serialized = serde_json::to_string(&parsed).unwrap();
         assert!(!serialized.contains("warnPct"));
         assert!(!serialized.contains("critPct"));
         assert!(!serialized.contains("sidebarWidth"));
         assert!(!serialized.contains("toggleSessionBoard"));
+        assert!(!serialized.contains("cancelTurn"));
 
         let legacy_keymaps: PiKeymapsConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy_keymaps.toggle_session_board, "alt+a");
+        assert_eq!(legacy_keymaps.cancel_turn, "alt+c");
+
+        let mut custom = PiAgyConfig::default();
+        custom.keymaps.cancel_turn = "ctrl+x".to_string();
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(custom_json.contains(r#""cancelTurn":"ctrl+x""#));
+        let roundtrip: PiAgyConfig = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(roundtrip.keymaps.cancel_turn, "ctrl+x");
+
+        let mut blank = PiAgyConfig::default();
+        blank.keymaps.cancel_turn = "   ".to_string();
+        blank.normalize();
+        assert_eq!(blank.keymaps.cancel_turn, "alt+c");
     }
 }

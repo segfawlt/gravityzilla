@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use agy_protocol::session::{
-    AttachmentPayload, ElicitFieldKind, ModelEntry, PermissionMode, SessionId,
+    AttachmentPayload, ElicitFieldKind, ModelEntry, PermissionMode, SessionId, SessionPhase,
     SessionSummaryLite,
 };
 use agy_protocol::wire::{
-    ActionReplyRequest, AgyCommandRequest, CreateSessionRequest, PatchSessionModelRequest,
+    ActionReplyRequest, AgyCommandRequest, BtwActionRequest, CreateSessionRequest,
+    PatchSessionModelRequest,
 };
 
 use crate::app::{App, HubCommand};
@@ -996,4 +997,56 @@ pub(crate) fn trigger_newest_undo(app: &App) -> Vec<HubCommand> {
         }
     }
     Vec::new()
+}
+
+pub(crate) fn cancel_active_session_turn(app: &mut App) -> Vec<HubCommand> {
+    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
+    else {
+        app.view.status_banner =
+            Some("Error: No active session. Press Alt+N or type /new.".to_string());
+        return Vec::new();
+    };
+    let is_cancellable = matches!(
+        active.phase,
+        SessionPhase::Working | SessionPhase::WaitingInput
+    ) || !active.queued_prompts.is_empty();
+    if is_cancellable {
+        app.view.status_banner = Some("Stopping task...".to_string());
+        vec![HubCommand::CancelTurn(active.id)]
+    } else {
+        app.view.status_banner = Some("No running task to stop.".to_string());
+        Vec::new()
+    }
+}
+
+pub(crate) fn cancel_active_task(app: &mut App) -> Vec<HubCommand> {
+    let in_btw = app.view.fullscreen_btw
+        || (app.view.focus == FocusPane::RightDock
+            && app.view.right_dock_mode == RightDockMode::Btw);
+    if in_btw
+        && let Some(sid) = app.view.viewed_session_id.clone()
+        && let Some(detail) = app
+            .replica
+            .active_detail
+            .as_ref()
+            .filter(|d| d.summary.id == sid)
+    {
+        let active_tab = detail
+            .active_btw_tab
+            .clone()
+            .unwrap_or_else(|| "btw-1".to_string());
+        if detail
+            .btw_tabs
+            .iter()
+            .find(|t| t.id == active_tab)
+            .is_some_and(|t| t.working)
+        {
+            app.view.status_banner = Some("Stopping /btw...".to_string());
+            return vec![HubCommand::BtwAction {
+                session_id: sid,
+                req: BtwActionRequest::AbortTab { tab_id: active_tab },
+            }];
+        }
+    }
+    cancel_active_session_turn(app)
 }

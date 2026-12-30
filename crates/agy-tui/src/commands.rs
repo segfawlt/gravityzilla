@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 24] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 25] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -24,6 +24,7 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 24] = [
     SlashCommandSpec { name: "mode", usage: "/mode [auto|plan|default|lock|unlock|status]", summary: "Inspect, set, or lock permission mode" },
     SlashCommandSpec { name: "autocompact", usage: "/autocompact [on|off|status|<tokens>]", summary: "Toggle or tune auto-compaction threshold" },
     SlashCommandSpec { name: "compact", usage: "/compact", summary: "Compact active ACP session context" },
+    SlashCommandSpec { name: "stop", usage: "/stop", summary: "Stop or interrupt active running task (Alt+C)" },
     SlashCommandSpec { name: "swarm", usage: "/swarm <task>", summary: "Launch multi-agent swarm prompt" },
     SlashCommandSpec { name: "boost", usage: "/boost <task>", summary: "Launch Boost orchestrator prompt" },
     SlashCommandSpec { name: "teamwork", usage: "/teamwork <task>", summary: "Launch teamwork orchestrator prompt" },
@@ -54,6 +55,7 @@ pub const CORE_PI_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "reload", usage: "/reload", summary: "Reload config and bootstrap from hub" },
     SlashCommandSpec { name: "help", usage: "/help", summary: "Open keymap help overlay" },
     SlashCommandSpec { name: "hotkeys", usage: "/hotkeys", summary: "Open keymap help overlay" },
+    SlashCommandSpec { name: "cancel", usage: "/cancel", summary: "Stop or interrupt active running task (Alt+C)" },
     SlashCommandSpec { name: "quit", usage: "/quit", summary: "Quit agy-tui client" },
     SlashCommandSpec { name: "exit", usage: "/exit", summary: "Quit agy-tui client" },
 ];
@@ -184,6 +186,7 @@ pub enum SlashCommand {
     Mode(ModeCmdAction),
     AutoCompact(AutoCompactCmdAction),
     Compact,
+    CancelTurn,
     Orchestrator { kind: OrchestratorKind, task: String },
     Details(DetailsCmdAction),
     Attach(AttachCmd),
@@ -323,6 +326,7 @@ pub fn parse_slash_command(
         "mode" => parse_mode(rest),
         "autocompact" => parse_autocompact(rest),
         "compact" => Ok(SlashCommand::Compact),
+        "stop" | "cancel" => Ok(SlashCommand::CancelTurn),
         "swarm" => parse_orchestrator(OrchestratorKind::Swarm, rest),
         "boost" => parse_orchestrator(OrchestratorKind::Boost, rest),
         "teamwork" => parse_orchestrator(OrchestratorKind::Teamwork, rest),
@@ -749,13 +753,14 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_24_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 24);
+    fn catalog_has_all_25_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 25);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 25);
+        assert_eq!(all.len(), 26);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
+        assert!(all.iter().any(|(u, _)| u == "/stop"));
 
         let filtered = autocomplete_slash_commands("/sw", &dyn_cmds);
         assert_eq!(filtered.len(), 2);
@@ -1000,7 +1005,22 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 24);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 25);
+        assert_eq!(p("/stop"), SlashCommand::CancelTurn);
+        assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
+        assert_eq!(p("/STOP"), SlashCommand::CancelTurn);
+        assert_eq!(
+            autocomplete_composer_slash_commands("/sto", &[])
+                .first()
+                .map(|(u, _)| u.as_str()),
+            Some("/stop")
+        );
+        assert_eq!(
+            autocomplete_composer_slash_commands("/can", &[])
+                .first()
+                .map(|(u, _)| u.as_str()),
+            Some("/cancel")
+        );
         assert_eq!(p("/usage"), SlashCommand::Usage);
         assert_eq!(
             p("/model gem"),

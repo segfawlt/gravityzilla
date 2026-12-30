@@ -4274,3 +4274,235 @@ fn board_rf5_session_removed_cleanup_and_ansi_sanitization() {
     }
 }
 
+#[test]
+fn esc_is_strictly_vim_only_while_alt_c_leader_and_slash_cancel_task() {
+    use crate::widgets::word_edit::VimMode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut s1 = sample_session("s1", 1, "Working");
+    s1.phase = SessionPhase::Working;
+    let mut app = seed_app(vec![s1.clone()]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.btw_tabs[0].working = true;
+    }
+
+    // 1. Esc in composer Insert (empty & non-empty) and Normal never emits CancelTurn.
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Insert);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_000);
+    assert!(cmds.is_empty(), "empty Insert Esc must not cancel turn: {cmds:?}");
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_010);
+    assert!(cmds.is_empty(), "empty Normal Esc must not cancel turn: {cmds:?}");
+
+    app.view.composer_editor.enter_insert_mode();
+    app.view.composer_editor.set_text("draft reply");
+    app.view.composer_editor.cursor = 5;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_020);
+    assert!(cmds.is_empty(), "non-empty Insert Esc must not cancel turn: {cmds:?}");
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.composer_editor.text, "draft reply");
+
+    // 2. Esc in /btw Insert and Normal on a working /btw tab never emits AbortTab.
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
+    app.view.focus = FocusPane::RightDock;
+    app.view.btw_editor.enter_insert_mode();
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_030);
+    assert!(cmds.is_empty(), "/btw Insert Esc must not abort tab: {cmds:?}");
+    assert_eq!(app.view.btw_editor.vim_mode(), VimMode::Normal);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_040);
+    assert!(cmds.is_empty(), "/btw Normal Esc must not abort tab: {cmds:?}");
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // 3. Alt+C on Working and WaitingInput preserves draft, cursor, and Vim mode (Insert & Normal).
+    app.view.focus = FocusPane::CenterComposer;
+    app.view.composer_editor.set_text("keep my draft");
+    app.view.composer_editor.cursor = 4;
+    app.view.composer_editor.enter_normal_mode();
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_050);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())]);
+    assert_eq!(app.view.composer_editor.text, "keep my draft");
+    assert_eq!(app.view.composer_editor.cursor, 4);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Normal);
+    assert_eq!(app.view.status_banner.as_deref(), Some("Stopping task..."));
+
+    app.replica.sessions.get_mut(&s1.id).unwrap().phase = SessionPhase::WaitingInput;
+    app.view.composer_editor.enter_insert_mode();
+    app.view.composer_editor.cursor = 7;
+    app.view.status_banner = None;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_060);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())]);
+    assert_eq!(app.view.composer_editor.text, "keep my draft");
+    assert_eq!(app.view.composer_editor.cursor, 7);
+    assert_eq!(app.view.composer_editor.vim_mode(), VimMode::Insert);
+    assert_eq!(app.view.status_banner.as_deref(), Some("Stopping task..."));
+
+    // 4. Alt+C on Idle with queued prompts cancels; truly idle shows banner with no command.
+    app.replica.sessions.get_mut(&s1.id).unwrap().phase = SessionPhase::Idle;
+    app.replica.sessions.get_mut(&s1.id).unwrap().queued_prompts = vec!["queued-1".into()];
+    app.view.status_banner = None;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_070);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())]);
+    assert_eq!(app.view.status_banner.as_deref(), Some("Stopping task..."));
+
+    app.replica.sessions.get_mut(&s1.id).unwrap().queued_prompts.clear();
+    app.view.status_banner = None;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_080);
+    assert!(cmds.is_empty());
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("No running task to stop.")
+    );
+
+    // 5. Alt+C in /btw (dock & fullscreen) aborts working /btw tab; falls through when /btw is idle.
+    app.replica.sessions.get_mut(&s1.id).unwrap().phase = SessionPhase::Working;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Btw;
+    app.view.focus = FocusPane::RightDock;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_090);
+    assert_eq!(
+        cmds,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::AbortTab {
+                tab_id: "btw-1".into(),
+            },
+        }]
+    );
+    assert_eq!(app.view.status_banner.as_deref(), Some("Stopping /btw..."));
+
+    app.view.focus = FocusPane::CenterComposer;
+    app.view.fullscreen_btw = true;
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_100);
+    assert_eq!(
+        cmds,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::AbortTab {
+                tab_id: "btw-1".into(),
+            },
+        }]
+    );
+
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.btw_tabs[0].working = false;
+    }
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_110);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())]);
+    app.view.fullscreen_btw = false;
+
+    // 6. Alt+C works from LeftSessions and RightDock (Margin); suppressed on fullscreen board and modals.
+    app.view.focus = FocusPane::LeftSessions;
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_120),
+        vec![HubCommand::CancelTurn(s1.id.clone())]
+    );
+    app.view.focus = FocusPane::RightDock;
+    app.view.right_dock_mode = crate::state::view::RightDockMode::Margin;
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_130),
+        vec![HubCommand::CancelTurn(s1.id.clone())]
+    );
+    app.view.focus = FocusPane::CenterComposer;
+    app.view.fullscreen_board = true;
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_140)
+            .is_empty()
+    );
+    app.view.fullscreen_board = false;
+
+    app.modal = AppModal::KeymapHelp;
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_150)
+            .is_empty()
+    );
+
+    // 7. Rebinding cancel_turn fires on new chord and ignores Alt+C.
+    app.modal = AppModal::None;
+    app.view.ui_config.keymaps.cancel_turn = "ctrl+x".into();
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 1_160)
+            .is_empty()
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL), 1_170),
+        vec![HubCommand::CancelTurn(s1.id.clone())]
+    );
+    app.view.ui_config.keymaps.cancel_turn = "alt+c".into();
+
+    // 8. Leader Alt+Space -> c cancels task, suppressed on fullscreen board.
+    app.modal = AppModal::Leader { group_filter: None };
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 1_180);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())]);
+
+    app.view.fullscreen_board = true;
+    app.modal = AppModal::Leader { group_filter: None };
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), 1_190)
+            .is_empty()
+    );
+    app.view.fullscreen_board = false;
+
+    // 9. Far-right leader rail (120x30), centered Leader overlay (100x30), and KeymapHelp render without clipping.
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    app.modal = AppModal::Leader { group_filter: None };
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_200);
+    })
+    .unwrap();
+    let leader_buf = term.backend().buffer();
+    let leader_screen: String = (0..leader_buf.area.height)
+        .flat_map(|y| (0..leader_buf.area.width).map(move |x| leader_buf[(x, y)].symbol()))
+        .collect();
+    assert!(leader_screen.contains("Stop task"), "Far-right leader rail missing Stop task");
+
+    let mut narrow_term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    narrow_term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_205);
+    })
+    .unwrap();
+    let narrow_buf = narrow_term.backend().buffer();
+    let narrow_screen: String = (0..narrow_buf.area.height)
+        .flat_map(|y| (0..narrow_buf.area.width).map(move |x| narrow_buf[(x, y)].symbol()))
+        .collect();
+    assert!(narrow_screen.contains("Stop task"), "Centered leader overlay missing Stop task");
+    assert!(narrow_screen.contains("View media"), "Centered leader overlay clipped last line");
+
+    app.modal = AppModal::KeymapHelp;
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_210);
+    })
+    .unwrap();
+    let help_buf = term.backend().buffer();
+    let help_screen: String = (0..help_buf.area.height)
+        .flat_map(|y| (0..help_buf.area.width).map(move |x| help_buf[(x, y)].symbol()))
+        .collect();
+    assert!(help_screen.contains("Stop task:"), "KeymapHelp missing Stop task label");
+    assert!(help_screen.contains("alt+c (/stop)"), "KeymapHelp missing alt+c (/stop)");
+    assert!(help_screen.contains("Esc close"), "KeymapHelp clipped Esc close footer");
+
+    // 10. /stop and /cancel slash commands dispatch CancelTurn when running and banner when idle.
+    app.modal = AppModal::None;
+    for raw in ["/stop", "/cancel"] {
+        app.view.status_banner = None;
+        app.replica.sessions.get_mut(&s1.id).unwrap().phase = SessionPhase::Working;
+        app.view.composer_editor.set_text(raw);
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_220);
+        assert_eq!(cmds, vec![HubCommand::CancelTurn(s1.id.clone())], "{raw} failed while Working");
+        assert_eq!(app.view.status_banner.as_deref(), Some("Stopping task..."));
+
+        app.view.status_banner = None;
+        app.replica.sessions.get_mut(&s1.id).unwrap().phase = SessionPhase::Idle;
+        app.view.composer_editor.set_text(raw);
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_230);
+        assert!(cmds.is_empty(), "{raw} must not cancel when Idle");
+        assert_eq!(
+            app.view.status_banner.as_deref(),
+            Some("No running task to stop.")
+        );
+    }
+}
+

@@ -398,6 +398,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 },
             }]
         }
+        SlashCommand::CancelTurn => crate::reduce::action::cancel_active_session_turn(app),
         SlashCommand::Orchestrator { kind, task } => {
             let Some(sid) = app.view.viewed_session_id.clone() else {
                 return Vec::new();

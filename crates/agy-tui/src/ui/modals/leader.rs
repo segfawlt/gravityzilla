@@ -117,6 +117,7 @@ fn build_leader_lines(
                 th.repo_header_style(),
             )));
             push_pair(&mut lines, hitboxes, 'p', "Model picker", None);
+            push_pair(&mut lines, hitboxes, 'c', "Stop task", None);
             push_pair(&mut lines, hitboxes, 'm', "Cycle effort", None);
             push_pair(&mut lines, hitboxes, '[', "Prev", Some((']', "Next model")));
             for (ch, pm, lbl) in [
@@ -162,6 +163,7 @@ fn build_leader_lines(
         } else {
             lines.push(Line::from(Span::styled("MODEL", th.repo_header_style())));
             push_pair(&mut lines, hitboxes, 'p', "Model picker", None);
+            push_pair(&mut lines, hitboxes, 'c', "Stop task", None);
             push_pair(&mut lines, hitboxes, '[', "Prev", Some((']', "Next model")));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled("WEB TASK", th.repo_header_style())));
@@ -238,7 +240,7 @@ pub(super) fn render_leader_overlay(
     th: &ThemeStyles,
     hit_map: &mut UiHitMap,
 ) {
-    let modal = centered_rect(area, 58, 72, 46, 16);
+    let modal = centered_rect(area, 58, 72, 46, 25);
     let pin_badge = if view.leader_pinned { " [PINNED]" } else { "" };
     let filter_tag = group_filter
         .map(|g| format!(" · group {g}"))

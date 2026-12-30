@@ -94,7 +94,7 @@ pub(super) fn render_keymap_help_modal(
     view: &ClientViewState,
     th: &ThemeStyles,
 ) {
-    let modal = centered_rect(area, 68, 78, 52, 22);
+    let modal = centered_rect(area, 68, 78, 52, 27);
     let inner = render_rounded_modal_frame(frame, modal, "Keymap Reference", th, true);
     let km = &view.ui_config.keymaps;
     let lines = vec![
@@ -110,6 +110,7 @@ pub(super) fn render_keymap_help_modal(
         Line::from(format!("Focus right:  {}", km.focus_margin_sidebar)),
         Line::from(format!("Toggle /btw:  {}", km.toggle_btw)),
         Line::from(format!("Full /btw:    {}", km.fullscreen_btw)),
+        Line::from(format!("Stop task:    {} (/stop)", km.cancel_turn)),
         Line::from(""),
         Line::from(Span::styled(
             format!("Session Board ({} / --board)", km.toggle_session_board),
