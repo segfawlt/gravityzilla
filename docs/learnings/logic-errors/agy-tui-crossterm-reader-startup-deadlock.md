@@ -46,8 +46,8 @@ In `crossterm 0.29.0`, `supports_keyboard_enhancement()` writes `\x1b[?u\x1b[c` 
 
 ## Prevention
 
-Always finish all synchronous terminal capability queries (`supports_keyboard_enhancement`, cursor-position probes, `enable_raw_mode`) inside `TerminalGuard::enter()` before spawning any background `crossterm::event::read()` or `poll()` loop. Verify cold PTY startup deterministically with a real pseudo-terminal harness (`raw_pty_bytes` well above the 7-byte probe and rendered UI frame present).
+Always finish all synchronous terminal capability queries (`supports_keyboard_enhancement`, cursor-position probes, `enable_raw_mode`) inside `TerminalGuard::enter()` before spawning any background `crossterm::event::read()` or `poll()` loop. For OSC palette probing after Kitty detection, see [Order OSC 10/11/4 palette probing after Kitty detection and avoid /dev/tty writes](../platform-issues/agy-tui-osc-palette-probe-ordering-and-pty-fd.md). Verify cold PTY startup deterministically with a real pseudo-terminal harness (`raw_pty_bytes` well above the 7-byte probe and rendered UI frame present).
 
 ## References
 
-0
+1
