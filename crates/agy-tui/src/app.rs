@@ -225,6 +225,16 @@ impl App {
                 .status_banner_timer
                 .as_ref()
                 .is_some_and(|t| now_ms < t.expires_at_ms)
+            || self
+                .view
+                .copy_tooltip
+                .as_ref()
+                .is_some_and(|t| now_ms < t.expires_at_ms)
+            || self
+                .view
+                .copied_code_block
+                .as_ref()
+                .is_some_and(|(_, exp)| now_ms < *exp)
     }
 
     pub fn flush_expired_freezes(&mut self, now_ms: u64) {

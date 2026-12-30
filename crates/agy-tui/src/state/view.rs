@@ -21,6 +21,17 @@ pub const NOTIFICATION_TTL_MS: u64 = 3_000;
 pub const COPY_TOAST_TTL_MS: u64 = NOTIFICATION_TTL_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyTooltipPopup {
+    pub anchor_col: u16,
+    pub anchor_row: u16,
+    pub bounds: Rect,
+    pub summary: String,
+    pub repeat_count: u32,
+    pub started_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBannerTimer {
     pub text: String,
     pub started_at_ms: u64,
@@ -359,6 +370,7 @@ pub struct UiHitMap {
     pub slot_right: Option<Rect>,
     pub pane_lines: [Vec<String>; 3],
     pub code_copy_hitboxes: Vec<(Rect, String)>,
+    pub code_copy_block_ids: Vec<String>,
     pub scroll_pill_rect: Option<Rect>,
     pub usage_hud_rect: Option<Rect>,
     pub usage_modal_rect: Option<Rect>,
@@ -642,6 +654,10 @@ pub struct ClientViewState {
     pub status_banner: Option<String>,
     pub status_banner_timer: Option<StatusBannerTimer>,
     pub local_toasts: Vec<ToastRecord>,
+    pub copy_tooltip: Option<CopyTooltipPopup>,
+    pub pending_copy_anchor: Option<(u16, u16, Rect)>,
+    pub copied_code_block: Option<(String, u64)>,
+    pub pending_copied_code_block: Option<String>,
     pub default_cwd: String,
     pub home_dir: Option<PathBuf>,
     pub is_remote: bool,
@@ -719,6 +735,10 @@ impl ClientViewState {
             status_banner: None,
             status_banner_timer: None,
             local_toasts: Vec::new(),
+            copy_tooltip: None,
+            pending_copy_anchor: None,
+            copied_code_block: None,
+            pending_copied_code_block: None,
             default_cwd,
             home_dir,
             is_remote: false,
@@ -757,19 +777,85 @@ impl ClientViewState {
         self.env_thresholds = crate::queries::telemetry::EnvThresholdOverrides::from_env();
     }
 
-    pub fn push_copy_toast(&mut self, text: &str, now_ms: u64) {
-        self.prune_expired_local_toasts(now_ms);
+    pub fn format_copy_summary(text: &str) -> String {
         let char_count = text.chars().count();
         let line_count = if text.is_empty() {
             0
         } else {
             text.lines().count().max(1)
         };
-        let body = if line_count <= 1 {
+        if line_count <= 1 {
             format!("{char_count} chars")
         } else {
             format!("{line_count} lines · {char_count} chars")
-        };
+        }
+    }
+
+    pub fn push_selection_copy_tooltip(
+        &mut self,
+        anchor_col: u16,
+        anchor_row: u16,
+        bounds: Rect,
+        text: &str,
+        now_ms: u64,
+    ) {
+        self.prune_expired_local_toasts(now_ms);
+        self.local_toasts
+            .retain(|t| t.dedupe_key.as_deref() != Some("clipboard_copy"));
+        let summary = Self::format_copy_summary(text);
+        let expires_at_ms = now_ms.saturating_add(COPY_TOAST_TTL_MS);
+        if let Some(ref mut existing) = self.copy_tooltip
+            && now_ms < existing.expires_at_ms
+        {
+            existing.anchor_col = anchor_col;
+            existing.anchor_row = anchor_row;
+            existing.bounds = bounds;
+            existing.summary = summary;
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.started_at_ms = now_ms;
+            existing.expires_at_ms = expires_at_ms;
+            return;
+        }
+        self.copy_tooltip = Some(CopyTooltipPopup {
+            anchor_col,
+            anchor_row,
+            bounds,
+            summary,
+            repeat_count: 1,
+            started_at_ms: now_ms,
+            expires_at_ms,
+        });
+    }
+
+    pub fn mark_code_block_copied(&mut self, block_id: String, now_ms: u64) {
+        self.prune_expired_local_toasts(now_ms);
+        self.copied_code_block = Some((block_id, now_ms.saturating_add(COPY_TOAST_TTL_MS)));
+    }
+
+    pub fn is_code_block_copied(&self, block_id: &str, now_ms: u64) -> bool {
+        !block_id.is_empty()
+            && self
+                .copied_code_block
+                .as_ref()
+                .is_some_and(|(id, exp)| id == block_id && now_ms < *exp)
+    }
+
+    pub fn record_clipboard_copy(&mut self, text: &str, now_ms: u64) {
+        if let Some(block_id) = self.pending_copied_code_block.take() {
+            self.pending_copy_anchor = None;
+            self.mark_code_block_copied(block_id, now_ms);
+        } else if let Some((col, row, bounds)) = self.pending_copy_anchor.take() {
+            self.push_selection_copy_tooltip(col, row, bounds, text, now_ms);
+        } else {
+            self.copy_tooltip = None;
+            self.push_copy_toast(text, now_ms);
+        }
+    }
+
+    pub fn push_copy_toast(&mut self, text: &str, now_ms: u64) {
+        self.prune_expired_local_toasts(now_ms);
+        self.copy_tooltip = None;
+        let body = Self::format_copy_summary(text);
         let expires = Some(now_ms.saturating_add(COPY_TOAST_TTL_MS));
         if let Some(existing) = self
             .local_toasts
@@ -850,6 +936,20 @@ impl ClientViewState {
     pub fn prune_expired_local_toasts(&mut self, now_ms: u64) {
         self.local_toasts
             .retain(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp));
+        if self
+            .copy_tooltip
+            .as_ref()
+            .is_some_and(|t| now_ms >= t.expires_at_ms)
+        {
+            self.copy_tooltip = None;
+        }
+        if self
+            .copied_code_block
+            .as_ref()
+            .is_some_and(|(_, exp)| now_ms >= *exp)
+        {
+            self.copied_code_block = None;
+        }
     }
 
     pub fn cancel_divider_drag(&mut self) {

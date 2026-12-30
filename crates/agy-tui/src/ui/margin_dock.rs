@@ -83,7 +83,7 @@ pub fn render_fullscreen_btw(
     );
     render_horizontal_rule(frame, chunks[1], th.rule_style(false));
     let btw_max_scroll =
-        render_btw_body(frame, inner_h_margin(chunks[2]), replica, view, th, hit_map);
+        render_btw_body(frame, inner_h_margin(chunks[2]), replica, view, th, now_ms, hit_map);
     render_toasts(frame, chunks[2], replica, view, modal, th, now_ms, hit_map);
     render_horizontal_rule(frame, chunks[3], th.rule_style(false));
     let comp_inner = inner_h_margin(chunks[4]);
@@ -302,7 +302,7 @@ pub fn render_right_dock(
                 Constraint::Length(btw_comp_h),
             ])
             .split(body_inner);
-        let max_btw = render_btw_body(frame, btw_chunks[0], replica, view, th, hit_map);
+        let max_btw = render_btw_body(frame, btw_chunks[0], replica, view, th, now_ms, hit_map);
         render_horizontal_rule(
             frame,
             Rect {
@@ -332,7 +332,7 @@ pub fn render_right_dock(
             btw_max_scroll: Some(max_btw),
         }
     } else if is_btw {
-        let max_btw = render_btw_body(frame, body_inner, replica, view, th, hit_map);
+        let max_btw = render_btw_body(frame, body_inner, replica, view, th, now_ms, hit_map);
         RightDockFrameMetrics {
             margin_max_scroll: None,
             history_max_scroll: None,
@@ -1209,6 +1209,7 @@ struct RenderedBtwRow {
     copy_code_payload: Option<String>,
     copy_col_start: u16,
     copy_width: u16,
+    copy_block_id: String,
     details_toggle: Option<(String, bool)>,
 }
 
@@ -1219,11 +1220,21 @@ fn push_btw_simple(rows: &mut Vec<RenderedBtwRow>, line: Line<'static>, plain: S
         copy_code_payload: None,
         copy_col_start: 0,
         copy_width: 0,
+        copy_block_id: String::new(),
         details_toggle: None,
     });
 }
 
-fn push_btw_formatted_block(rows: &mut Vec<RenderedBtwRow>, blk: FormattedBlock) {
+#[allow(clippy::too_many_arguments)]
+fn push_btw_formatted_block(
+    rows: &mut Vec<RenderedBtwRow>,
+    blk: FormattedBlock,
+    block_id_prefix: &str,
+    fence_idx: &mut usize,
+    view: &ClientViewState,
+    now_ms: u64,
+    th: &ThemeStyles,
+) {
     match blk {
         FormattedBlock::Line(line, plain) => push_btw_simple(rows, line, plain),
         FormattedBlock::CodeHeader {
@@ -1232,14 +1243,32 @@ fn push_btw_formatted_block(rows: &mut Vec<RenderedBtwRow>, blk: FormattedBlock)
             copy_payload,
             copy_col_start,
             copy_width,
-        } => rows.push(RenderedBtwRow {
-            line,
-            plain,
-            copy_code_payload: Some(copy_payload),
-            copy_col_start,
-            copy_width,
-            details_toggle: None,
-        }),
+            spec,
+        } => {
+            let block_id = format!("{block_id_prefix}:{}", *fence_idx);
+            *fence_idx += 1;
+            let (line, plain, copy_col_start, copy_width) =
+                if view.is_code_block_copied(&block_id, now_ms) {
+                    crate::markdown::build_code_header_row(
+                        &spec.prefix_spans,
+                        &spec.lang,
+                        spec.body_w,
+                        true,
+                        th,
+                    )
+                } else {
+                    (line, plain, copy_col_start, copy_width)
+                };
+            rows.push(RenderedBtwRow {
+                line,
+                plain,
+                copy_code_payload: Some(copy_payload),
+                copy_col_start,
+                copy_width,
+                copy_block_id: block_id,
+                details_toggle: None,
+            });
+        }
     }
 }
 
@@ -1249,6 +1278,7 @@ fn render_btw_body(
     replica: &ReplicaStore,
     view: &ClientViewState,
     th: &ThemeStyles,
+    now_ms: u64,
     hit_map: &mut UiHitMap,
 ) -> usize {
     let p = &th.palette;
@@ -1308,11 +1338,25 @@ fn render_btw_body(
                     push_btw_simple(&mut rows, Line::from(Span::styled("…", th.muted_style())), "…".to_string());
                     continue;
                 }
+                let sid = view
+                    .viewed_session_id()
+                    .map(|s| s.as_str())
+                    .unwrap_or("draft");
+                let mut fence_idx = 0usize;
+                let block_id_prefix = format!("btw:{sid}:{}:{msg_idx}:{}", tab.id, m.id);
                 for (seg_idx, seg) in segments.into_iter().enumerate() {
                     match seg {
                         MessageSegment::Prose(text) => {
                             for blk in format_markdown_blocks(&text, "", w, th) {
-                                push_btw_formatted_block(&mut rows, blk);
+                                push_btw_formatted_block(
+                                    &mut rows,
+                                    blk,
+                                    &block_id_prefix,
+                                    &mut fence_idx,
+                                    view,
+                                    now_ms,
+                                    th,
+                                );
                             }
                         }
                         MessageSegment::Details {
@@ -1337,6 +1381,7 @@ fn render_btw_body(
                                 copy_code_payload: None,
                                 copy_col_start: 0,
                                 copy_width: 0,
+                                copy_block_id: String::new(),
                                 details_toggle: Some((key, default_open)),
                             });
                             if expanded {
@@ -1348,7 +1393,15 @@ fn render_btw_body(
                                     None,
                                     th,
                                 ) {
-                                    push_btw_formatted_block(&mut rows, blk);
+                                    push_btw_formatted_block(
+                                        &mut rows,
+                                        blk,
+                                        &block_id_prefix,
+                                        &mut fence_idx,
+                                        view,
+                                        now_ms,
+                                        th,
+                                    );
                                 }
                             }
                         }
@@ -1406,6 +1459,7 @@ fn render_btw_body(
                 },
                 payload.clone(),
             ));
+            hit_map.code_copy_block_ids.push(row.copy_block_id.clone());
         }
         if let Some((ref key, def_open)) = row.details_toggle {
             hit_map.details_hitboxes.push((

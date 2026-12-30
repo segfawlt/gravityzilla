@@ -35,6 +35,8 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             app.view.drag_selection.active = false;
+            app.view.pending_copy_anchor = None;
+            app.view.pending_copied_code_block = None;
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
@@ -207,6 +209,16 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 return Vec::new();
             }
 
+            if app
+                .view
+                .hit_map
+                .toast_rects
+                .iter()
+                .any(|r| rect_contains(*r, col, row))
+            {
+                return Vec::new();
+            }
+
             if app.view.leader_pinned {
                 let rail_hit = app
                     .view
@@ -303,16 +315,6 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             {
                 return crate::reduce::action::open_usage_modal(app, now_ms);
             }
-
-            if app
-                .view
-                .hit_map
-                .toast_rects
-                .iter()
-                .any(|r| rect_contains(*r, col, row))
-            {
-                return Vec::new();
-            }
             if app
                 .view
                 .hit_map
@@ -323,13 +325,21 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 app.view.history_pinned_msg_id = None;
                 return Vec::new();
             }
-            if let Some((_, code)) = app
+            if let Some((idx, (_, code))) = app
                 .view
                 .hit_map
                 .code_copy_hitboxes
                 .iter()
-                .find(|(r, _)| rect_contains(*r, col, row))
+                .enumerate()
+                .find(|(_, (r, _))| rect_contains(*r, col, row))
             {
+                app.view.pending_copied_code_block = app
+                    .view
+                    .hit_map
+                    .code_copy_block_ids
+                    .get(idx)
+                    .filter(|id| !id.is_empty())
+                    .cloned();
                 return vec![HubCommand::CopyOsc52(code.clone())];
             }
             if let Some((_, key, def_open)) = app
@@ -703,6 +713,9 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             }
             if app.view.drag_selection.active {
                 let _ = app.view.drag_selection.update_drag(col, row);
+                let release_col = app.view.drag_selection.head_col;
+                let release_row = app.view.drag_selection.head_row;
+                let sel_bounds = app.view.drag_selection.bounds;
                 let selected = if app.view.drag_selection.is_dragged() {
                     let pane_idx = match app.view.drag_selection.pane {
                         PaneId::LeftSessions => 0,
@@ -717,6 +730,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 };
                 app.view.drag_selection.active = false;
                 if !selected.is_empty() {
+                    app.view.pending_copy_anchor = Some((release_col, release_row, sel_bounds));
                     return vec![HubCommand::CopyOsc52(selected)];
                 }
             }
