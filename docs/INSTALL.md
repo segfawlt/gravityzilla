@@ -34,12 +34,12 @@
 | `ship` | On | `ship` skill + `~/.local/bin/git-wt-sync` |
 | `margin` | On | Headless `margin_intent` MCP + detached topic/outcome workers |
 | `diagnostics` | On | `diagnostics` plugin + `agy-diagnostics` |
-| `watchdog` | On | `watchdog` plugin + `agy-watch` |
-| `memory` | On | `memory` plugin + `agent-memory` + `agy-compound` |
+| `compound` | On | `agy-compound` postmortem archiver for repo `docs/learnings/` |
 | `rtk` | On | `rtk` plugin + `config.toml`/`filters.toml` + external/latest `rtk` |
 | `stats` | Opt-in | `stats` plugin + `agy-stats` + `config.json` |
+| `watchdog` | Opt-in | `watchdog` plugin + `agy-watch` (disabled by default) |
 | `playwright` | Opt-in | `playwright` plugin (disabled by default in `config.json`) |
-| `agy-tui` | On | Builds and links `agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`, `agy-ctl` plugin, and `systemd` user socket units |
+| `agy-tui` | On | Builds and links `agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`, and `systemd` user socket units |
 
 ---
 
@@ -47,7 +47,7 @@
 
 | Target Path | Deployment | Notes |
 | :--- | :--- | :--- |
-| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-pstack`, `agy-watch`, `agy-diagnostics`, `agent-memory`, `agy-compound`, `git-wt-sync`, optional `agy-stats`) and Rust binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) |
+| `~/.local/bin/` | Symlink or copy | Helper CLIs (`agy-pstack`, `agy-diagnostics`, `agy-compound`, `git-wt-sync`, optional `agy-stats` and `agy-watch`) and Rust binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) |
 | `~/.config/systemd/user/` | Symlink or copy | `agy-hub.socket` and `agy-hub.service` user activation units |
 | `~/.local/share/gravityzilla/` | Copy (`--copy` mode) | `manifest.txt` |
 | `~/.agents/skills/<skill>` | Per-skill link or copy | Preserves user-local skills inside `~/.agents/skills/` |
@@ -91,10 +91,10 @@ Each candidate is verified with `<bin> hook antigravity --help`:
 
 | Tool | Used by | Purpose |
 | :--- | :--- | :--- |
-| `python3` (`>= 3.11`) | `agy-pstack`, `agy-diagnostics`, `agy-watch`, `agy-stats`, `agent-memory`, `agy-compound` | Core hooks & TOML diagnostics (`tomllib` degrades on `< 3.11`) |
+| `python3` (`>= 3.11`) | `agy-pstack`, `agy-diagnostics`, `agy-compound`, `agy-stats`, `agy-watch` | Core hooks & TOML diagnostics (`tomllib` degrades on `< 3.11`) |
 | `rustc` / `cargo` (`>= 1.85`) | `agy-tui` component (`crates/`) | Builds Rust 2024 release binaries (`agy-hub`, `agy-tui`, `agy-remote`, `agy-ctl`) |
 | `node` (`>= 22.13`) | `margin`, UI skills | `margin_intent` MCP server & background topic/outcome workers |
-| `git`, `curl`, `agy` | Installer, `ship`, `agy-watch`, `agent-memory`, `agy-compound` | Git guards, RTK download, background workers |
+| `git`, `curl`, `agy` | Installer, `ship`, `agy-compound`, `agy-watch` | Git guards, RTK download, background workers |
 | `sqlite3` | `margin` (`agy-worker.mjs`) | Cleans ephemeral worker DB rows |
 | `npx` | `drawio`, `playwright`, `create-verification-skill` | Launches MCP / Playwright packages |
 | `bun`, `ruff`, `shellcheck`, `gofmt`, `PyYAML` | `agy-diagnostics` | Fast TS/JS/JSONC/YAML/Lint checks |
@@ -126,7 +126,7 @@ Useful agent flags: `--copy` (tracked copies via `~/.local/share/gravityzilla/ma
 ## Verification
 
 ```bash
-python3 -m py_compile ~/.local/bin/{agy-pstack,agy-compound,agy-diagnostics,agy-watch,agent-memory} ~/.gemini/config/plugins/pstack/scripts/pstack-hook.py ~/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py
+python3 -m py_compile ~/.local/bin/{agy-pstack,agy-compound,agy-diagnostics} ~/.gemini/config/plugins/pstack/scripts/pstack-hook.py ~/.gemini/config/plugins/rtk/scripts/rtk-safe-hook.py
 node --test config/plugins/margin/tests/margin.test.mjs
 "$REPO/install.sh" --status --json
 ```

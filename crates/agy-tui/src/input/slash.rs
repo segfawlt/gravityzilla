@@ -7,7 +7,7 @@ use agy_protocol::wire::{
 use crate::app::{App, HubCommand};
 use crate::commands::{
     AgyCmdAction, AttachCmd, AutoCompactCmdAction, ClipTarget, DetailsCmdAction,
-    GeminiWebConfigAction, GwCmdAction, KeysCmdAction, MarginCmdAction, MemoryCmdAction,
+    GeminiWebConfigAction, GwCmdAction, KeysCmdAction, MarginCmdAction,
     ModeCmdAction, PotetoModeCmdAction, SlashCommand, command_drains_attachments, expand_orchestrator_prompt,
 };
 use crate::state::modal::AppModal;
@@ -715,14 +715,6 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 app.replica.web_chats.len()
             ));
             Vec::new()
-        }
-        SlashCommand::Memory(MemoryCmdAction::Status) => {
-            app.view.status_banner = Some("Memory status requested.".to_string());
-            vec![HubCommand::AgyCommand(AgyCommandRequest::MemoryStatus)]
-        }
-        SlashCommand::Memory(MemoryCmdAction::Sync) => {
-            app.view.status_banner = Some("Memory sync requested.".to_string());
-            vec![HubCommand::AgyCommand(AgyCommandRequest::MemorySync)]
         }
         SlashCommand::UndoTurn => crate::reduce::action::revert_active_turn(app),
         SlashCommand::RedoTurn => crate::reduce::action::redo_active_turn(app),

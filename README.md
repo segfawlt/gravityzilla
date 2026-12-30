@@ -37,14 +37,14 @@ gravityzilla/
 │   ├── agy-core/                # Shared config, model catalog, margin reader, quota parser, file guards
 │   ├── agy-hub/                 # Session daemon (agy-hub) and Tailscale helper (agy-remote)
 │   ├── agy-tui/                 # Native Ratatui client (agy-tui) talking to agy-hub over sockets
-│   └── agy-ctl/                 # Scoped peer CLI and stdio MCP server (agy-ctl)
+│   └── agy-ctl/                 # Scoped peer CLI (agy-ctl)
 ├── config/
 │   ├── GEMINI.md                # Global agent rules & git/verification contract
 │   ├── mcp_config.json          # Base MCP config
 │   ├── skills/                  # 30 portable cross-agent skills (29 core + ship; linked into ~/.agents/skills/ and agy)
 │   ├── agy-skills/              # 5 Antigravity-only skills (linked into ~/.gemini/{config,antigravity-cli}/skills/)
-│   └── plugins/                 # Headless agy plugins: pstack, margin, memory, watchdog, diagnostics, rtk, stats, playwright, agy-ctl
-├── bin/                         # agy-pstack, agy-watch, agent-memory, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
+│   └── plugins/                 # Headless agy plugins: pstack, margin, diagnostics, rtk, watchdog, stats, playwright
+├── bin/                         # agy-pstack, agy-compound, agy-diagnostics, agy-watch, agy-stats, git-wt-sync
 ├── config-extra/                # agy-pstack, rtk, and agy-stats config templates
 └── templates/                   # agy CLI settings.json template
 ```
@@ -59,9 +59,9 @@ gravityzilla/
 | **pstack Router** | `agy-pstack`, `config/plugins/pstack/` | `<15 ms` opt-in `/poteto-mode` & `/pstack` router (`off` by default; per-chat lock, lenses) + `poteto-agent` / `comment-sicko` subagents |
 | **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
-| **Memory** | `agent-memory` | 2-stage memory under `~/.agents/memories/` (`memory.db` FTS5 + `~280`-token `SessionStart`) |
-| **Watchdog** | `agy-watch` | Loop circuit-breaker (`>=3` identical calls), `ABAB` oscillation, error thrash, hang cleanup |
+| **Compound** | `agy-compound` | Captures durable verified bug fixes and postmortems in repo `docs/learnings/` |
 | **RTK** | `rtk-safe-hook.py` | Reuses or downloads latest `rtk-ai/rtk` + Git/Shell safety gate (blocks `.env`, bad worktrees) |
+| **Watchdog** *(opt-in)* | `agy-watch` | Loop circuit-breaker (`>=3` identical calls), `ABAB` oscillation, error thrash, hang cleanup (disabled by default) |
 | **Stats** *(opt-in)* | `agy-stats` | Zero-LLM `/stats` slash commands (`5h`, `today`, `days`, `quota`) + web dashboard (`:3872`) |
 | **Playwright** *(opt-in)* | `config/plugins/playwright/` | On-demand browser audit MCP (disabled by default) |
 
@@ -92,7 +92,7 @@ The Rust workspace builds four binaries (`agy-hub`, `agy-tui`, `agy-remote`, `ag
 | **Core Library** | `crates/agy-core` | Config paths, model catalog, margin parser, quota formatter, and `openat` `O_NOFOLLOW` file guards |
 | **Session Daemon** | `crates/agy-hub` (`agy-hub`) | Coordinator, routers, stores, live `/btw` runner, and listeners on `%t/agy/hub.sock`, `%t/agy/peers.sock`, and `127.0.0.1:8788` |
 | **Custom TUI** | `crates/agy-tui` (`agy-tui`) | Native Ratatui client with queries, input handlers, reducers, modal views, switcher, quota picker, and toasts |
-| **Peer CLI / MCP** | `crates/agy-ctl` (`agy-ctl`) | Scoped peer-session inspection and organizer triage CLI/stdio MCP client over `peers.sock` |
+| **Peer CLI** | `crates/agy-ctl` (`agy-ctl`) | Scoped peer-session inspection and organizer triage CLI over `peers.sock` |
 | **Remote Helper** | `crates/agy-hub` (`agy-remote`) | Non-blocking Tailscale helper (`on`, `off`, `status [--json]`) forwarding HTTPS `:9443` to `127.0.0.1:8788` |
 
 ### Systemd Socket Activation
@@ -144,8 +144,8 @@ TERM=xterm-256color cargo test --workspace --quiet
 bash -n install.sh
 ./install.sh --status --json
 node --test config/plugins/margin/tests/*.test.mjs
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/pstack/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests -v
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/memory/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests -v

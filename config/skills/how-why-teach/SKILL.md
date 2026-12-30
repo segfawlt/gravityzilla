@@ -6,7 +6,9 @@ disable-slash-command: true
 
 # Subsystem Understanding (`how` · `why` · `teach`)
 
-Strictly read-only workflows. Mutate zero files.
+Strictly read-only workflows (`~/.gemini/config/skills/pstack/playbooks/investigation.md`). Mutate zero files and open zero PRs; if the investigation uncovers a real defect and the user asks to fix it, switch to `bug-fix`, `audit-and-fix`, or `feature`.
+
+- **Premise pushback & delivery contract:** Check the question's premise against live code first and push back candidly if an assumed mechanism, bottleneck, or invariant does not exist. Lead with the plain answer (`What matters`), map state owners, boundaries, invariants, and tradeoffs, and put clickable `file:line` citations plus `Observed` vs `Inferred` claim tags inside `Tech proof`.
 
 ## 1. `how` — Trace Live Mechanics
 

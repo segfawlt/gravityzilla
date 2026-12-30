@@ -1,5 +1,4 @@
 mod client;
-mod mcp;
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
@@ -33,7 +32,6 @@ enum Command {
         waiting_on: Option<BTreeSet<SessionId>>,
         json: bool,
     },
-    Mcp,
     Help,
 }
 
@@ -43,7 +41,6 @@ Usage:
   agy-ctl peers list [--cluster <slug>] [--bucket <needs_decision|running|parked|idle>] [--include-self] [--limit <1..50>] [--json]
   agy-ctl peers get <sess-id-or-acp-uuid> [--json]
   agy-ctl triage set <sess-id-or-acp-uuid> --expected-rev <u64> [--parked <true|false>] [--cluster <slug|none>] [--wait-on <id1,id2|none>] [--json]
-  agy-ctl mcp
 "
 }
 
@@ -68,12 +65,6 @@ fn parse_cli(args: &[String]) -> Result<Command, String> {
     }
     match args[0].as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "mcp" => {
-            if args.len() > 1 {
-                return Err(format!("unexpected argument '{}' for 'mcp'", args[1]));
-            }
-            Ok(Command::Mcp)
-        }
         "peers" => {
             let sub = args
                 .get(1)
@@ -326,13 +317,6 @@ async fn main() -> ExitCode {
             print!("{}", usage());
             ExitCode::SUCCESS
         }
-        Command::Mcp => {
-            if let Err(err) = mcp::serve_stdio().await {
-                eprintln!("mcp error: {err}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
         Command::PeersList {
             cluster,
             bucket,
@@ -431,7 +415,7 @@ mod tests {
     fn parse_cli_covers_all_subcommands() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
-        assert_eq!(parse_cli(&s(&["mcp"])).unwrap(), Command::Mcp);
+        assert!(parse_cli(&s(&["mcp"])).is_err());
 
         assert_eq!(
             parse_cli(&s(&[

@@ -15,7 +15,10 @@ Use when a task is too cross-cutting, novel, or long-running for any single `pst
    - Build the baseline verification harness first (`old vs new`).
    - Order riskiest unknown first; run `~/.agents/skills/architect/SKILL.md` (and `/arena` on one-way-door seams); isolate parallel slices in separate `.worktrees/<slug>` or `workspace="branch"` workers (`principle-separate-before-serializing-shared-state`).
    - Populate `update_steps` with the designed phases.
-3. **Hypothesis loop:** Each unit tests one smallest change against the real artifact — commit if it advances the predicate, revert if it stalls/regresses, and log a TSV row immediately. Never label `INCONCLUSIVE` as `VERIFIED`.
+3. **Hypothesis loop (`autonomous-run.md`):** Isolate edits inside `.worktrees/<slug>`, lock a pass/fail finish predicate (never weaken it on plateaus — stop and document root cause instead), and test one smallest change per iteration against the real artifact: commit selectively if it advances the predicate, revert immediately if it stalls or regresses, use `schedule` timers instead of shell `sleep`, and log a TSV row either way. Never label `INCONCLUSIVE` as `VERIFIED`.
+4. **Overnight multi-slice queues (`autopilot-pr` vs `autopilot-merge`):**
+   - **Want reviewable PRs waiting in the morning (1, many, or chained)?** Pick `~/.gemini/config/skills/pstack/playbooks/autopilot-pr.md` (per-item `.worktrees/<slug>`, cold non-author live verifier, smart trunk-drift/restack check, `<= 40`-line PRs frozen at green without merging).
+   - **Want verified work already landed on `main`?** Pick `~/.gemini/config/skills/pstack/playbooks/autopilot-merge.md` (per-item `.worktrees/<slug>`, cold non-author live verifier, trunk-drift/patch-id gate, and bottom-up merge read-back onto `main`).
 
 ## 2. Reviewable Decision Trail (`show-me-your-work`)
 

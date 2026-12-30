@@ -1,7 +1,7 @@
 ---
 title: Ephemeral agy worker sessions and 0-step CLI stubs require SQLite/flock-guarded cleanup
 category: integration-issues
-module: bin/agent-memory
+module: bin/agy-compound
 tags: [agy, worker, sqlite, cleanup, cli-log, json-schema, flock, zero-step-stubs]
 problem_type: integration-issue
 date: 2026-11-18
@@ -41,7 +41,7 @@ Removing `.db` (+ WAL/SHM) across all Antigravity product directories prevents `
 
 ## Prevention
 
-Covered by unit tests in `config/plugins/memory/tests/test_worker_cleanup.py` (including `test_reap_zero_step_stubs_respects_locks_age_and_artifacts`) and verified live against `call_llm_json()` + `agent-memory doctor --fix`.
+Covered by unit tests in `config/plugins/pstack/tests/test_worker_cleanup.py` (`test_compound_purges_all_ephemeral_worker_artifacts`).
 
 ## References
 

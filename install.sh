@@ -61,9 +61,9 @@ ALL_COMPONENTS=(
   ship
   margin
   diagnostics
+  compound
   stats
   watchdog
-  memory
   rtk
   playwright
   agy-tui
@@ -72,16 +72,16 @@ ALL_COMPONENTS=(
 declare -A COMP_DESC=(
   [rules]="Global GEMINI.md rules, base mcp_config.json, config.json, settings.json"
   [skills]="Portable cross-agent skills (29 core skills under ~/.agents/skills/, linked into agy)"
-  [pstack]="Passive /pstack router, 5 agy-only skills, & poteto-agent/comment-sicko agents"
+  [pstack]="Opt-in /poteto-mode & /pstack router, 5 agy-only skills, & poteto/comment-sicko agents"
   [ship]="/ship worktree workflow + git-wt-sync"
   [margin]="Headless Margin intent MCP + background topic/outcome workers"
   [diagnostics]="Instant post-edit syntax checks (agy-diagnostics)"
+  [compound]="In-repo learnings & postmortem archiver (agy-compound)"
   [stats]="/stats telemetry, quota, & web dashboard (agy-stats, opt-in)"
-  [watchdog]="Loop circuit-breaker & hang recovery (agy-watch)"
-  [memory]="Cross-session memory & compound learnings (agent-memory, agy-compound)"
+  [watchdog]="Loop circuit-breaker & hang recovery (agy-watch, opt-in)"
   [rtk]="Command output condenser + Git/Shell guard (reuses or downloads rtk)"
   [playwright]="On-demand Playwright UI audit MCP (opt-in, disabled by default)"
-  [agy-tui]="Pure-Rust Layer 2 daemon, custom TUI, & peer CLI/MCP (agy-hub, agy-tui, agy-remote, agy-ctl + systemd socket)"
+  [agy-tui]="Pure-Rust Layer 2 daemon, custom TUI, & peer CLI (agy-hub, agy-tui, agy-remote, agy-ctl + systemd socket)"
 )
 
 declare -A COMP_SELECTED=()
@@ -118,8 +118,8 @@ Selection & Flags (agent / automation friendly):
   -h, --help         Show this help message
 
 Components:
-  Core:   rules, skills, pstack, ship, margin, diagnostics, watchdog, memory, rtk, agy-tui
-  Opt-in: stats, playwright
+  Core:   rules, skills, pstack, ship, margin, diagnostics, compound, rtk, agy-tui
+  Opt-in: stats, watchdog, playwright
 EOF
   exit 0
 }
@@ -274,6 +274,7 @@ detect_rtk() {
 
 RETIRED_PORTABLE_SKILLS=(
   avoid-ai-design
+  memory
   stats
   systematic-debugging
 )
@@ -362,11 +363,12 @@ probe_all_components() {
   # 2b. pstack
   local pstack_cfg="fresh"
   [[ -f "$HOME/.config/agy-pstack/config.json" ]] && pstack_cfg="existing config"
-  local p_total=4 p_present=0 asname
+  local p_total=5 p_present=0 asname
   is_link_or_copy_present "$HOME/.local/bin/agy-pstack" && p_present=$((p_present + 1))
   is_link_or_copy_present "$HOME/.gemini/config/plugins/pstack" && p_present=$((p_present + 1))
   is_link_or_copy_present "$HOME/.gemini/config/agents/poteto-agent.md" && p_present=$((p_present + 1))
   is_link_or_copy_present "$HOME/.gemini/config/agents/comment-sicko.md" && p_present=$((p_present + 1))
+  is_link_or_copy_present "$HOME/.gemini/config/agents/poteto.md" && p_present=$((p_present + 1))
   while IFS= read -r asname; do
     p_total=$((p_total + 2))
     is_link_or_copy_present "$HOME/.gemini/config/skills/$asname" && p_present=$((p_present + 1))
@@ -435,12 +437,12 @@ probe_all_components() {
     COMP_INSTALLED[watchdog]="not installed"
   fi
 
-  # 8. memory
-  COMP_DETECTED[memory]="python: $py_ver, $sq, agy: $agy_ver"
-  if is_link_or_copy_present "$HOME/.local/bin/agent-memory" && is_link_or_copy_present "$HOME/.local/bin/agy-compound" && is_link_or_copy_present "$HOME/.gemini/config/plugins/memory"; then
-    COMP_INSTALLED[memory]="installed"
+  # 8. compound
+  COMP_DETECTED[compound]="python: $py_ver, agy: $agy_ver"
+  if is_link_or_copy_present "$HOME/.local/bin/agy-compound"; then
+    COMP_INSTALLED[compound]="installed"
   else
-    COMP_INSTALLED[memory]="not installed"
+    COMP_INSTALLED[compound]="not installed"
   fi
 
   # 9. rtk
@@ -484,14 +486,13 @@ probe_all_components() {
       tui_present=$((tui_present + 1))
     fi
   done
-  is_link_or_copy_present "$HOME/.gemini/config/plugins/agy-ctl" && tui_present=$((tui_present + 1))
   is_link_or_copy_present "$HOME/.config/systemd/user/agy-hub.socket" && tui_present=$((tui_present + 1))
   is_link_or_copy_present "$HOME/.config/systemd/user/agy-hub.service" && tui_present=$((tui_present + 1))
   COMP_DETECTED[agy-tui]="cargo: $cargo_ver"
-  if [[ "$tui_present" -eq 7 ]]; then
+  if [[ "$tui_present" -eq 6 ]]; then
     COMP_INSTALLED[agy-tui]="installed"
   elif [[ "$tui_present" -gt 0 ]]; then
-    COMP_INSTALLED[agy-tui]="partial ($tui_present/7)"
+    COMP_INSTALLED[agy-tui]="partial ($tui_present/6)"
   else
     COMP_INSTALLED[agy-tui]="not installed"
   fi
@@ -515,7 +516,7 @@ resolve_selection() {
   else
     for c in "${ALL_COMPONENTS[@]}"; do
       case "$c" in
-        stats|playwright) COMP_SELECTED[$c]=false ;;
+        stats|watchdog|playwright) COMP_SELECTED[$c]=false ;;
         *) COMP_SELECTED[$c]=true ;;
       esac
     done
@@ -1019,11 +1020,20 @@ run_status_human() {
     check_entry "$SCRIPT_DIR/config/plugins/watchdog" "$HOME/.gemini/config/plugins/watchdog" "~/.gemini/config/plugins/watchdog" || true
   fi
 
-  if should_check_comp memory; then
-    echo "-- [memory] (detected: ${COMP_DETECTED[memory]}):"
-    check_entry "$SCRIPT_DIR/bin/agent-memory" "$HOME/.local/bin/agent-memory" "~/.local/bin/agent-memory" || true
+  if should_check_comp compound; then
+    echo "-- [compound] (detected: ${COMP_DETECTED[compound]}):"
     check_entry "$SCRIPT_DIR/bin/agy-compound" "$HOME/.local/bin/agy-compound" "~/.local/bin/agy-compound" || true
-    check_entry "$SCRIPT_DIR/config/plugins/memory" "$HOME/.gemini/config/plugins/memory" "~/.gemini/config/plugins/memory" || true
+  fi
+
+  for retired_plug in memory agy-ctl; do
+    if is_managed_retired_target "$HOME/.gemini/config/plugins/$retired_plug"; then
+      printf '  %b[DRIFT]%b   ~/.gemini/config/plugins/%s (retired plugin still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST" "$retired_plug"
+      DRIFT_COUNT=$((DRIFT_COUNT + 1))
+    fi
+  done
+  if is_managed_retired_target "$HOME/.local/bin/agent-memory"; then
+    printf '  %b[DRIFT]%b   ~/.local/bin/agent-memory (retired binary still present; run ./install.sh to clean up)\n' "$C_YELLOW" "$C_RST"
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
   fi
 
   if should_check_comp rtk; then
@@ -1051,7 +1061,6 @@ run_status_human() {
         DRIFT_COUNT=$((DRIFT_COUNT + 1))
       fi
     done
-    check_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl" "~/.gemini/config/plugins/agy-ctl" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket" "~/.config/systemd/user/agy-hub.socket" || true
     check_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service" "~/.config/systemd/user/agy-hub.service" || true
   fi
@@ -1210,10 +1219,11 @@ run_uninstall() {
     remove_target_if_managed "$HOME/.gemini/config/plugins/watchdog"
   fi
 
-  if [[ "${rm_comp[memory]}" == true ]]; then
-    remove_target_if_managed "$HOME/.local/bin/agent-memory"
+  if [[ "${rm_comp[compound]}" == true ]]; then
     remove_target_if_managed "$HOME/.local/bin/agy-compound"
+    remove_target_if_managed "$HOME/.local/bin/agent-memory"
     remove_target_if_managed "$HOME/.gemini/config/plugins/memory"
+    remove_retired_skill "memory"
   fi
 
   if [[ "${rm_comp[rtk]}" == true ]]; then
@@ -1521,7 +1531,6 @@ deploy_agy_tui() {
     fi
   done
 
-  deploy_entry "$SCRIPT_DIR/config/plugins/agy-ctl" "$HOME/.gemini/config/plugins/agy-ctl"
   deploy_entry "$SCRIPT_DIR/systemd/agy-hub.socket" "$HOME/.config/systemd/user/agy-hub.socket"
   deploy_entry "$SCRIPT_DIR/systemd/agy-hub.service" "$HOME/.config/systemd/user/agy-hub.service"
 
@@ -1648,8 +1657,70 @@ render_settings_json() {
   local src="$SCRIPT_DIR/templates/settings.json.template"
   local dest="$HOME/.gemini/antigravity-cli/settings.json"
 
-  if [[ -f "$dest" && "$FORCE" == false ]]; then
-    echo "  [KEEP]    ~/.gemini/antigravity-cli/settings.json (preserving existing)"
+  if [[ -f "$dest" && ! -L "$dest" && "$FORCE" == false ]]; then
+    local sync_status=""
+    sync_status="$(python3 - "$src" "$dest" "$HOME" <<'PY'
+import json, os, pathlib, sys, tempfile
+src, dest, home = sys.argv[1], sys.argv[2], sys.argv[3]
+esc_home = json.dumps(home)[1:-1]
+tmpl = json.loads(pathlib.Path(src).read_text(encoding="utf-8").replace("{{HOME}}", esc_home))
+tmpl_deny = tmpl.get("permissions", {}).get("deny", [])
+dest_path = pathlib.Path(dest)
+try:
+    cur = json.loads(dest_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"warn:invalid JSON ({exc})")
+    sys.exit(0)
+if not isinstance(cur, dict):
+    print("warn:root is not a JSON object")
+    sys.exit(0)
+perms = cur.setdefault("permissions", {})
+if not isinstance(perms, dict):
+    print("warn:permissions is not a JSON object")
+    sys.exit(0)
+cur_deny = perms.setdefault("deny", [])
+if not isinstance(cur_deny, list):
+    print("warn:permissions.deny is not a JSON array")
+    sys.exit(0)
+def norm(r: object) -> str:
+    return str(r).replace("~/", home.rstrip("/") + "/")
+existing_norm = {norm(r) for r in cur_deny if isinstance(r, str)}
+added = 0
+for rule in tmpl_deny:
+    nr = norm(rule)
+    if nr not in existing_norm:
+        cur_deny.append(rule)
+        existing_norm.add(nr)
+        added += 1
+if added > 0:
+    mode = os.stat(dest_path).st_mode & 0o777
+    payload = (json.dumps(cur, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=str(dest_path.parent))
+    try:
+        os.chmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    print(f"synced:{added}")
+else:
+    print("keep")
+PY
+)"
+    if [[ "$sync_status" == synced:* ]]; then
+      echo "  [SYNC]    ~/.gemini/antigravity-cli/settings.json (added ${sync_status#synced:} missing permissions.deny rules)"
+    elif [[ "$sync_status" == warn:* ]]; then
+      printf '  %b[WARN]%b    ~/.gemini/antigravity-cli/settings.json skipped deny sync: %s\n' "$C_YELLOW" "$C_RST" "${sync_status#warn:}" >&2
+    else
+      echo "  [KEEP]    ~/.gemini/antigravity-cli/settings.json (preserving existing)"
+    fi
     return 0
   fi
   if [[ -e "$dest" || -L "$dest" ]]; then
@@ -1663,14 +1734,86 @@ render_settings_json() {
 
   mkdir -p "$(dirname "$dest")"
   python3 - "$src" "$dest" "$HOME" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys, tempfile
 src, dest, home = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = pathlib.Path(src).read_text(encoding="utf-8").replace("{{HOME}}", home)
+esc_home = json.dumps(home)[1:-1]
+raw = pathlib.Path(src).read_text(encoding="utf-8").replace("{{HOME}}", esc_home)
 data = json.loads(raw)
 data.pop("statusLine", None)
-pathlib.Path(dest).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+dest_path = pathlib.Path(dest)
+payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+fd, tmp_name = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=str(dest_path.parent))
+try:
+    os.chmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_name, dest_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 PY
   echo "  [INIT]    ~/.gemini/antigravity-cli/settings.json (HOME=$HOME)"
+}
+
+sync_local_plugin_enabled() {
+  local plugin_name="$1"
+  local enabled_bool="$2"
+  local cfg="$HOME/.gemini/config/config.json"
+  if [[ ! -e "$cfg" && ! -L "$cfg" && "$enabled_bool" == "true" ]]; then
+    deploy_template "$SCRIPT_DIR/config/config.json" "$cfg" "~/.gemini/config/config.json"
+  fi
+  [[ -f "$cfg" && ! -L "$cfg" ]] || return 0
+  local sync_res=""
+  sync_res="$(python3 - "$cfg" "$plugin_name" "$enabled_bool" <<'PY'
+import json, os, pathlib, sys, tempfile
+cfg_path = pathlib.Path(sys.argv[1])
+plugin_name = sys.argv[2]
+want = sys.argv[3].lower() == "true"
+try:
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"warn:invalid JSON ({exc})")
+    sys.exit(0)
+if not isinstance(data, dict):
+    print("warn:root is not a JSON object")
+    sys.exit(0)
+plugins = data.setdefault("plugins", {})
+if not isinstance(plugins, dict):
+    print("warn:plugins is not a JSON object")
+    sys.exit(0)
+entry = plugins.setdefault(plugin_name, {})
+if not isinstance(entry, dict):
+    print(f"warn:plugins.{plugin_name} is not a JSON object")
+    sys.exit(0)
+if entry.get("enabled") is want:
+    sys.exit(0)
+entry["enabled"] = want
+mode = os.stat(cfg_path).st_mode & 0o777
+payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(cfg_path.parent))
+try:
+    os.chmod(fd, mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_name, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+)"
+  if [[ "$sync_res" == warn:* ]]; then
+    printf '  %b[WARN]%b    ~/.gemini/config/config.json skipped %s toggle: %s\n' "$C_YELLOW" "$C_RST" "$plugin_name" "${sync_res#warn:}" >&2
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1760,18 +1903,33 @@ ensure_real_plugins_dir
 ensure_real_skills_dir
 ensure_real_agy_skills_dirs
 
-# Remove obsolete legacy & retired Desktop components
+# Remove obsolete legacy, retired Desktop, and retired memory/agy-ctl MCP components
 rm -rf "$HOME/.gemini/config/plugins/ledger" "$HOME/.local/bin/agy-ledger" "$HOME/.agents/ledger" \
        "$HOME/.gemini/config/plugins/advisor" "$HOME/.gemini/config/agents/advisor-core.md" \
        "$HOME/.local/bin/agy-advisor" "$HOME/.agents/advisor" \
        "$MANIFEST_DIR/desktop-patch"
+for retired_target in \
+    "$HOME/.local/bin/agy-desktop-patch" \
+    "$HOME/.local/bin/agy-statusline" \
+    "$HOME/.local/bin/agent-memory" \
+    "$HOME/.gemini/config/plugins/memory" \
+    "$HOME/.gemini/config/plugins/agy-ctl"; do
+  remove_target_if_managed "$retired_target"
+done
+remove_retired_skill "memory"
 for retired_bin in "$HOME/.local/bin/agy-desktop-patch" "$HOME/.local/bin/agy-statusline"; do
-  remove_target_if_managed "$retired_bin"
   if [[ -f "$retired_bin" ]] && grep -q "gravityzilla/desktop-patch/patch.mjs" "$retired_bin" 2>/dev/null; then
     rm -f "$retired_bin"
     remove_from_manifest "$retired_bin"
   fi
 done
+if [[ "${COMP_SELECTED[watchdog]}" != true && -z "$ONLY_RAW" ]]; then
+  remove_target_if_managed "$HOME/.gemini/config/plugins/watchdog"
+  remove_target_if_managed "$HOME/.local/bin/agy-watch"
+  if [[ ! -e "$HOME/.gemini/config/plugins/watchdog" && ! -L "$HOME/.gemini/config/plugins/watchdog" ]]; then
+    sync_local_plugin_enabled "watchdog" "false"
+  fi
+fi
 if [[ -L "$HOME/.gemini/config/agents" && ! -e "$HOME/.gemini/config/agents" ]]; then
   rm -f "$HOME/.gemini/config/agents"
 fi
@@ -1861,14 +2019,13 @@ if [[ "${COMP_SELECTED[watchdog]}" == true ]]; then
   mkdir -p "$HOME/.agents/watchdog"
   deploy_entry "$SCRIPT_DIR/bin/agy-watch" "$HOME/.local/bin/agy-watch" "true"
   deploy_entry "$SCRIPT_DIR/config/plugins/watchdog" "$HOME/.gemini/config/plugins/watchdog"
+  sync_local_plugin_enabled "watchdog" "true"
 fi
 
-if [[ "${COMP_SELECTED[memory]}" == true ]]; then
-  printf '%b-- [memory]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[memory]}" "$C_RST"
-  mkdir -p "$HOME/.agents/memories" "$HOME/.agents/compound"
-  deploy_entry "$SCRIPT_DIR/bin/agent-memory" "$HOME/.local/bin/agent-memory" "true"
+if [[ "${COMP_SELECTED[compound]}" == true ]]; then
+  printf '%b-- [compound]%b %b(detected: %s)%b\n' "$C_BOLD" "$C_RST" "$C_CYAN" "${COMP_DETECTED[compound]}" "$C_RST"
+  mkdir -p "$HOME/.agents/compound"
   deploy_entry "$SCRIPT_DIR/bin/agy-compound" "$HOME/.local/bin/agy-compound" "true"
-  deploy_entry "$SCRIPT_DIR/config/plugins/memory" "$HOME/.gemini/config/plugins/memory"
 fi
 
 if [[ "${COMP_SELECTED[rtk]}" == true ]]; then
@@ -1903,7 +2060,7 @@ fi
 
 # 4. Syntax verification of deployed artifacts
 printf '%b==> Verifying deployed scripts...%b\n' "$C_CYAN" "$C_RST"
-for py_bin in agy-pstack agy-compound agy-diagnostics agy-stats agy-watch agent-memory; do
+for py_bin in agy-pstack agy-compound agy-diagnostics agy-stats agy-watch; do
   if [[ -f "$HOME/.local/bin/$py_bin" ]]; then
     python3 -m py_compile "$HOME/.local/bin/$py_bin" >/dev/null 2>&1 && \
       printf '  %b[PASS]%b    %s syntax OK\n' "$C_GREEN" "$C_RST" "$py_bin" || \

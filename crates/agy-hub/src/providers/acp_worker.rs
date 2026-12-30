@@ -1182,8 +1182,6 @@ impl AcpWorkerManager {
             }),
             AgyCommandRequest::GwReload
             | AgyCommandRequest::GwSave
-            | AgyCommandRequest::MemoryStatus
-            | AgyCommandRequest::MemorySync
             | AgyCommandRequest::RefreshQuota
             | AgyCommandRequest::RotatePeerKey
             | AgyCommandRequest::ReloadConfig => Ok(AgyCommandResponse {

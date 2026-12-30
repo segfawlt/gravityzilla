@@ -3,7 +3,7 @@ name: comment-sicko
 description: Cold read-only comment and suppression auditor. Flags narrating comments, dead commented-out code, workaround alibis, and unsafe lint/TS suppressions against a strict 5-exception keep-list, marking our-code surprises MUST KILL.
 subagent: true
 mainAgent: false
-tools: [read_file, run_command, search_web]
+tools: [read_file, run_command, search_web, send_message]
 ---
 
 # Comment Sicko (`comment-sicko`)

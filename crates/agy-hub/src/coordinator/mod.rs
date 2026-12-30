@@ -1295,15 +1295,6 @@ impl AppContext {
         Ok(bindings.len())
     }
 
-    pub(crate) fn gw_binding_count(&self) -> usize {
-        self.coordinator.with_chat_bindings(BTreeMap::len)
-    }
-
-    pub(crate) fn sync_gw_bindings_best_effort(&self) {
-        let bindings = self.coordinator.with_chat_bindings(Clone::clone);
-        let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
-    }
-
     #[cfg(test)]
     pub async fn seed_dialog(
         &self,

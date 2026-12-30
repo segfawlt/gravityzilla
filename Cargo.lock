@@ -17,7 +17,6 @@ name = "agy-ctl"
 version = "0.1.0"
 dependencies = [
  "agy-protocol",
- "base64",
  "bytes",
  "http",
  "http-body-util",

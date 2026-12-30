@@ -8,8 +8,9 @@ description: Audit, sync, merge, verify, prune, and push parallel Git worktrees 
 Execute this runbook autonomously from start to finish whenever the user runs `/ship`, says **"everything is finished"**, **"merge all worktrees"**, or asks to clean up worktrees and push.
 
 - **Default (`/ship`):** Reconcile all worktrees into `main`, verify `main`, prune merged trees/branches, and push `main` to remote.
-- **Local-only mode:** When the user asks to sync/merge worktrees *without* pushing (e.g., *"merge worktrees locally"*, *"sync worktrees, don't push"*, `/ship --local`) — or when no Git remote is configured — run Steps 1–5 + restore any pre-merge stash, and skip remote push in Step 6.
-- **Stacked remote GitHub PRs:** `/ship` (`git wt-sync`) reconciles local `.worktrees/<slug>` branches into `main`; when landing a chain of open remote GitHub PRs bottom-up with per-PR non-author verdicts, use `~/.gemini/config/skills/pstack/playbooks/shipping.md`.
+- **Local-only mode (`/ship --local`):** When the user asks to sync/merge worktrees *without* pushing (e.g., *"merge worktrees locally"*, *"sync worktrees, don't push"*, `/ship --local`) — or when no Git remote is configured — run Steps 1–5 + restore any pre-merge stash, and skip remote push in Step 6.
+- **Stacked GitHub PR mode (`/ship --stack`, unified with `~/.gemini/config/skills/pstack/playbooks/shipping.md`):** When landing a chain of open remote GitHub PRs bottom-up, run Section A (`--stack`) instead of local worktree merging.
+- **Worktree & disk cleanup mode (`/ship --cleanup`, unified with `~/.gemini/config/skills/pstack/playbooks/worktree-cleanup.md`):** When reclaiming disk space or pruning stale worktrees without merging unmerged branches, run Section B (`--cleanup`).
 
 > **Hard Safety & Non-Destructive Invariants:**
 > 1. **Never `git push` broken code:** Full verification (`typecheck`, `lint`, `test` / `build`) MUST pass on `main` before pruning or pushing.
@@ -165,3 +166,22 @@ Report briefly:
 - Verification commands run and passed (`Observed`).
 - Secondary worktrees and branches pruned.
 - Remote push status (`origin/main` commit range pushed, or `local-only — push skipped`).
+
+---
+
+## Section A: Stacked GitHub PR Landing (`/ship --stack` · `shipping.md`)
+
+When landing stacked open GitHub PRs bottom-up:
+1. **Cold non-author live verification per PR:** Spawn one cold verifier (`poteto-agent` or `self` on `Model: "pro"`, `Workspace: "branch"`) per open PR in the stack to drive the real artifact (`verify-<app>`, CLI, browser) against its head SHA and record `PASS`, `PASS+NOTES`, or `FAIL`. Green CI and bot approvals never substitute for live verification.
+2. **Contiguous verified ceiling:** Walk upward from the lowest unmerged PR and stop before the first PR lacking `PASS` / `PASS+NOTES`. Verified PRs above an unverified gap wait.
+3. **`git patch-id --stable` restack check:** After any parent merge/rebase, compare `git diff <base>...HEAD | git patch-id --stable` at the verified SHA vs current head; re-run live verification whenever runtime paths or `patch-id` drifted.
+4. **Bottom-up merge & read-back:** Merge the lowest verified PR (`gh pr merge <pr> --squash`), confirm `gh pr view <pr> --json state,mergedAt,baseRefName` actually reads `MERGED` into trunk (merge-queue enqueue != merged), retarget the immediate child (`gh pr edit <child> --base <trunk>`), rebase onto trunk, `git push --force-with-lease`, re-check `patch-id` + CI, and repeat up to the verified ceiling.
+
+---
+
+## Section B: Stale Worktree & Disk Cleanup (`/ship --cleanup` · `worktree-cleanup.md`)
+
+When reclaiming disk space across `.worktrees/<slug>` and build caches:
+1. **Measure baseline & classify:** Record `df -h .` before touching anything, then run `~/.agents/skills/ship/scripts/git-wt-sync`, `git worktree list`, and `du -sh` to classify every worktree by merge/patch-equivalence state and dirty files.
+2. **Active-session holdbacks:** Cross-check recent workspace sessions in `~/.gemini/antigravity-cli/conversation_summaries.db` and active background subagents; hold back any worktree actively used by a live chat, even if clean.
+3. **Zero silent data loss:** Prune clean, merged/patch-equivalent, inactive worktrees (`git worktree remove <path>` + `git worktree prune`). Always pause and show diff/status before removing any worktree with dirty tracked edits or unmerged commits, or before clearing large caches (`target/`, `node_modules/`). Report `df -h .` before → after (`Measured` space reclaimed) and 1-line hold reasons.

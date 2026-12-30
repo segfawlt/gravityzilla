@@ -32,7 +32,7 @@ Adapted from [`cursor/plugins/pstack`](https://github.com/cursor/plugins/tree/ma
    - Adversarial execution-proven diff breaking → `~/.gemini/config/skills/interrogate/SKILL.md`. Downstream callers check → `~/.agents/skills/blast-radius/SKILL.md`.
    - Cheap behavioral bug oracle → `~/.agents/skills/tdd/SKILL.md`. Measured performance number → `~/.agents/skills/benchmark-checklist/SKILL.md`.
    - Docs, READMEs, commits, PR bodies → `~/.agents/skills/writing-standards/SKILL.md` (`unslop` + `technical-writing`). Comment/suppression sweep → `~/.gemini/config/skills/no-comments/SKILL.md` (`comment-sicko`).
-   - Long or unattended `/goal` run → `~/.agents/skills/figure-it-out/SKILL.md` (`decisions.tsv` via `scripts/log-decision.sh`). Morning catch-up → `~/.agents/skills/ketchup/SKILL.md`.
+   - Long or unattended `/goal` run → `~/.agents/skills/figure-it-out/SKILL.md` (`decisions.tsv` via `scripts/log-decision.sh`) or `playbooks/autonomous-run.md`. Want reviewable PRs waiting in the morning (1, many, or chained)? Pick `playbooks/autopilot-pr.md`. Want verified work already landed on `main`? Pick `playbooks/autopilot-merge.md`. Morning catch-up → `~/.agents/skills/ketchup/SKILL.md`.
 
 ## Principles Index (`references/principles.md`)
 
@@ -50,6 +50,7 @@ Open `references/principles.md` and read the full section for every principle th
   - Read-only file/history scouting (`how`, `why`, `recall` slices): `TypeName: "research"`, `Model: "flash"`.
   - Scoped coding, bug-fix, refactor, and `poteto-agent` delegates: `Model: "pro"` (or `Gemini Neon` / `Gemini Carbon` effort tiers under `run_workflow`).
   - Orthogonal review/design panels (`/arena`, `/interrogate`): pair `Carbon (High)` against `Neon (XHigh)` with distinct starting postures and isolated `workspace="branch"` worktrees via `run_workflow` (optional `claude -p` cross-vendor seat via `~/.agents/skills/claude-headless/SKILL.md` only when explicitly requested).
+  - Blinded skill/prompt evaluations (`playbooks/eval.md`): spawn **direct subagents** via `invoke_subagent` (`TypeName: "self"`, `Workspace: "branch"`) on `Model: "Gemini Neon (High)"` and `Model: "Gemini Carbon (High)"` for both candidate cells and order-swapped blinded judges.
 - **Fresh subagents by default:** Spawn a fresh subagent for each new slice, retry, or independent verification pass; resume an existing subagent only when live process/worktree state lives inside it.
 
 ## Reply & `Tech proof` Contract (Harmonized with `GEMINI.md`)
@@ -63,4 +64,4 @@ Open `references/principles.md` and read the full section for every principle th
 
 ## Playbooks Catalog (`playbooks/<slug>.md`)
 
-`investigation`, `bug-fix`, `perf-issue`, `hillclimb`, `runtime-forensics`, `trace-forensics`, `feature`, `refactoring`, `prototype`, `visual-parity`, `authoring-a-skill`, `eval`, `audit-and-fix`, `babysit`, `shipping`, `autonomous-run`, `autopilot-full`, `autopilot-stack`, `session-pickup`, `pause-safely`, `multi-phase-plan`, `worktree-cleanup`, `opening-a-pr`.
+`investigation`, `bug-fix`, `perf-issue`, `hillclimb`, `runtime-forensics`, `trace-forensics`, `feature`, `refactoring`, `prototype`, `visual-parity`, `authoring-a-skill`, `eval`, `audit-and-fix`, `babysit`, `shipping`, `autonomous-run`, `autopilot-pr`, `autopilot-merge`, `session-pickup`, `pause-safely`, `multi-phase-plan`, `worktree-cleanup`, `opening-a-pr`.

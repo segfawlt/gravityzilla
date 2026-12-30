@@ -1212,8 +1212,6 @@ async fn unarchive_restores_lifecycle_btw_abort_and_agy_commands() {
     for req in [
         agy_protocol::wire::AgyCommandRequest::GwReload,
         agy_protocol::wire::AgyCommandRequest::GwSave,
-        agy_protocol::wire::AgyCommandRequest::MemoryStatus,
-        agy_protocol::wire::AgyCommandRequest::MemorySync,
         agy_protocol::wire::AgyCommandRequest::RotatePeerKey,
         agy_protocol::wire::AgyCommandRequest::ReloadConfig,
     ] {

@@ -1,6 +1,6 @@
 # Zero-Token Execution Watchdog (`watchdog` v1.0.0)
 
-Deterministic step timestamping, retry/error loop circuit-breaking, and silent `stdin`/hang recovery for Antigravity CLI (`agy`) with **zero LLM tokens**.
+Deterministic step timestamping, retry/error loop circuit-breaking, and silent `stdin`/hang recovery for Antigravity CLI (`agy`) with **zero LLM tokens**. Opt-in component (`./install.sh --only watchdog`, disabled by default).
 
 ## Architecture
 

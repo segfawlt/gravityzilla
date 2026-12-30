@@ -11,7 +11,7 @@ pub struct SlashCommandSpec {
     pub summary: &'static str,
 }
 
-pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
+pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 28] = [
     SlashCommandSpec { name: "agy", usage: "/agy [status|sessions|login|logout|mode <auto|plan|default>]", summary: "Control Antigravity status, auth, and mode" },
     SlashCommandSpec { name: "sessions", usage: "/sessions [workspace setup|save [name]|restore [name]|clear|status|dir|folder [path]]", summary: "Open session switcher or manage workspaces" },
     SlashCommandSpec { name: "switch", usage: "/switch [query]", summary: "Open session switcher seeded with query" },
@@ -38,7 +38,6 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
     SlashCommandSpec { name: "gw", usage: "/gw [reload|status|chats|open <cid>|save|config]", summary: "Control Gemini Web bridge" },
     SlashCommandSpec { name: "gemini-web-config", usage: "/gemini-web-config [url <u>|system on|off|project on|off|custom <text>|timeout <ms>]", summary: "Configure Gemini Web bridge settings" },
     SlashCommandSpec { name: "gemini-web-status", usage: "/gemini-web-status", summary: "Show Gemini Web bridge status" },
-    SlashCommandSpec { name: "memory", usage: "/memory [status|sync]", summary: "Inspect or sync memory state" },
     SlashCommandSpec { name: "poteto-mode", usage: "/poteto-mode [on|off|status|<task>]", summary: "Run task in poteto-mode (Alt+Enter locks for chat)" },
     SlashCommandSpec { name: "pstack", usage: "/pstack [on|off|status|session|lens|<task>]", summary: "Control pstack router, lenses, or run one-shot task" },
 ];
@@ -155,12 +154,6 @@ pub enum GeminiWebConfigAction {
     TimeoutMs(u64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryCmdAction {
-    Status,
-    Sync,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PotetoModeCmdAction {
     ToggleSession,
@@ -210,7 +203,6 @@ pub enum SlashCommand {
     Gw(GwCmdAction),
     GeminiWebConfig(GeminiWebConfigAction),
     GeminiWebStatus,
-    Memory(MemoryCmdAction),
     PotetoMode(PotetoModeCmdAction),
     DynamicAcp { raw: String },
 }
@@ -356,7 +348,6 @@ pub fn parse_slash_command(
         "gw" => parse_gw(rest),
         "gemini-web-config" => parse_gemini_web_config(rest),
         "gemini-web-status" => Ok(SlashCommand::GeminiWebStatus),
-        "memory" => parse_memory(rest),
         "poteto-mode" => parse_poteto_mode(rest),
         "pstack" => parse_pstack_shortcut(trimmed, rest),
         _ => {
@@ -799,15 +790,6 @@ fn parse_gemini_web_config(rest: &str) -> Result<SlashCommand, String> {
     Ok(SlashCommand::GeminiWebConfig(action))
 }
 
-fn parse_memory(rest: &str) -> Result<SlashCommand, String> {
-    let action = match rest.to_ascii_lowercase().as_str() {
-        "" | "status" => MemoryCmdAction::Status,
-        "sync" => MemoryCmdAction::Sync,
-        _ => return Err("Usage: /memory [status|sync]".to_string()),
-    };
-    Ok(SlashCommand::Memory(action))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,11 +801,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_29_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
+    fn catalog_has_all_28_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 28);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 29);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
         assert!(all.iter().any(|(u, _)| u == "/stop"));
@@ -997,11 +979,6 @@ mod tests {
             SlashCommand::GeminiWebConfig(GeminiWebConfigAction::System(true))
         );
         assert_eq!(p("/gemini-web-status"), SlashCommand::GeminiWebStatus);
-        assert_eq!(p("/memory"), SlashCommand::Memory(MemoryCmdAction::Status));
-        assert_eq!(
-            p("/memory sync"),
-            SlashCommand::Memory(MemoryCmdAction::Sync)
-        );
     }
 
     #[test]
@@ -1060,7 +1037,6 @@ mod tests {
             p("/gw status"),
             p("/gemini-web-config"),
             p("/gemini-web-status"),
-            p("/memory status"),
         ];
         for cmd in &non_draining {
             assert!(
@@ -1073,7 +1049,7 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 28);
         assert_eq!(p("/stop"), SlashCommand::CancelTurn);
         assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
         assert_eq!(p("/STOP"), SlashCommand::CancelTurn);
