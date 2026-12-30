@@ -39,6 +39,8 @@ In-place upserts match `agy-hub`'s `ToolCallUpsert` wire contract without invent
 
 Keep regression tests verifying: (1) placeholder `MessageAppended` -> thought delta -> preamble text -> same-ID `MessageAppended` tool call -> second-step thought delta renders live without calling `apply_session_detail`; (2) `dispatch_next_queued()` emits an assistant placeholder; (3) `sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag` delivers 1,200 deltas with zero `SnapshotRequired`; and (4) `apply_session_detail_at` skips overlapping `TurnDelta`s while still applying non-transcript events.
 
+Related: [ACP Partial tool_call_update Merge, Read-Body Suppression, and Full-File Diff Counts](../integration-issues/acp-partial-tool-call-update-merge-and-diff-stats.md).
+
 ## References
 
 0
