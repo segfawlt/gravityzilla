@@ -344,36 +344,6 @@ pub(crate) async fn agy_command(
             )
                 .into_response();
         }
-        AgyCommandRequest::MemoryStatus => {
-            let sess_count = ctx.meta_store.read().sessions.len();
-            let bind_count = ctx.gw_binding_count();
-            return (
-                StatusCode::OK,
-                Json(AgyCommandResponse {
-                    message: format!(
-                        "Memory status: {sess_count} sessions, {bind_count} web bindings"
-                    ),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
-                }),
-            )
-                .into_response();
-        }
-        AgyCommandRequest::MemorySync => {
-            let sess_count = ctx.meta_store.read().sessions.len();
-            ctx.sync_gw_bindings_best_effort();
-            return (
-                StatusCode::OK,
-                Json(AgyCommandResponse {
-                    message: format!("Memory synced ({sess_count} sessions)"),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
-                }),
-            )
-                .into_response();
-        }
         AgyCommandRequest::RefreshQuota => {
             ctx.disk_cache.invalidate_quota();
             let refresh_ctx = ctx.clone();
@@ -481,19 +451,6 @@ pub(crate) async fn agy_command_remote(
     Json(req): Json<AgyCommandRequest>,
 ) -> Response {
     match req {
-        AgyCommandRequest::MemoryStatus => {
-            let sess_count = ctx.meta_store.read().sessions.len();
-            (
-                StatusCode::OK,
-                Json(AgyCommandResponse {
-                    message: format!("Memory status: {sess_count} sessions"),
-                    auth_methods: vec![],
-                    saved_sessions: vec![],
-                    loaded_session: None,
-                }),
-            )
-                .into_response()
-        }
         AgyCommandRequest::ListSavedSessions { .. }
         | AgyCommandRequest::LoadSavedSession { .. }
         | AgyCommandRequest::RefreshQuota
@@ -502,8 +459,7 @@ pub(crate) async fn agy_command_remote(
         | AgyCommandRequest::AuthStatus
         | AgyCommandRequest::Logout
         | AgyCommandRequest::GwReload
-        | AgyCommandRequest::GwSave
-        | AgyCommandRequest::MemorySync => err_json(
+        | AgyCommandRequest::GwSave => err_json(
             StatusCode::FORBIDDEN,
             "command requires local operator socket",
         ),

@@ -7,11 +7,11 @@ description: "Mine the active session transcript (/reflect) for durable workflow
 
 Mine the current conversation for **skill-level workflow improvements** and propose concrete diffs to existing skills.
 
-## Layer Boundary (Zero Conflict with `memory`, `compound`, and `correct`)
+## Layer Boundary (Zero Conflict with `AGENTS.md`, `compound`, and `correct`)
 
 | Layer | Owns | Tool / Skill |
 | --- | --- | --- |
-| Cross-session project status & user prefs | `~/.agents/memories/<slug>/` | `memory` (`agent-memory`) |
+| Repo architecture, boundaries & verification commands | `<repo>/AGENTS.md` | Tracked repo handbook |
 | Repo-specific bug postmortems & code invariants | `<repo>/docs/learnings/` | `compound` (`agy-compound`) |
 | Mechanically enforceable repeat mistakes | Types, lints, scripts, tests | `/correct` (`~/.agents/skills/correct/SKILL.md`) |
 | **Reusable agent procedure & trigger tuning** | **`.agents/skills/<skill>/SKILL.md`** | **`/reflect` (this skill)** |
@@ -26,7 +26,11 @@ Mine the current conversation for **skill-level workflow improvements** and prop
    - Drop one-off typos, transient SHAs/versions, repo-specific bug facts (route those to `compound`), and rules enforceable by code/lints/tests (route those to `Backlog → /correct`).
 3. **Resolve real editable skill path (symlink-aware):**
    - Never edit builtin `~/.gemini/antigravity-cli/builtin/skills/` directly. Resolve symlinks under `~/.agents/skills/<skill>` or `~/.gemini/config/skills/<skill>` (`readlink -f`) so edits target the canonical source (`gravityzilla/config/{skills,agy-skills}/<skill>/SKILL.md` or workspace `.agents/skills/<skill>/SKILL.md`), or copy a builtin/cached skill into `.agents/skills/<skill>/` first if customizing locally.
-4. **Present proposal & wait for approval (never auto-mutate skills):**
+4. **Skill authoring & edit checklist (`~/.gemini/config/skills/pstack/playbooks/authoring-a-skill.md`):**
+   - Keep YAML frontmatter `name` matching the folder name and `description` trigger-precise (shared `20,000`-token customization cap); set `disable-slash-command: true` on passive `[lens:domain]` / `[lens:review]` skills.
+   - Keep `SKILL.md` single-read concise (`~30–120` lines, `<45 KiB`), move bulky catalogs/checks to `references/*.md` and `scripts/*`, delete sentences that change zero decisions, and verify every linked path and command on disk.
+   - For subtle behavioral edits on active skills, offer blinded validation via `~/.gemini/config/skills/pstack/playbooks/eval.md` (direct `Gemini Neon (High)` and `Gemini Carbon (High)` subagents).
+5. **Present proposal & wait for approval (never auto-mutate skills):**
    - **Accepted:** target skill path, observed session failure, and exact concise diff (written through `~/.agents/skills/writing-standards/SKILL.md`).
    - **Rejected:** candidate + 1-line reason dropped.
    - **Backlog (`/correct` or `compound`):** items better enforced structurally in code/lints or logged in `docs/learnings/`.

@@ -35,17 +35,17 @@ System-level contract and `agy` harness conventions. Repo-specific rules belong 
 
 ## Antigravity Execution & Subagents
 
-- **Batching & Scouting (`invoke_subagent`):** Stay inline for `<= 3` known lookups in one parallel batch. Allow max 2 inline broad searches per turn (Watchdog warns on the 3rd per Pick `2A` without blocking); delegate `4+` unknown files, `2+` independent subsystems, or large logs to 1–3 parallel `research` (`Model: "flash"`) scouts. Use `poteto-agent` (`Model: "pro"`) for scoped `pstack` coding/verification slices and `comment-sicko` for cold comment/suppression audits; on `TypeName: "self"`, pass `Model: "flash"` (mechanical) or `Model: "pro"` (heavy refactors, audits, complex debugging — never `"inherit"`). Keep one subagent per workstream (`send_message`) and verify cited `file:line`s directly.
+- **Batching & Scouting (`invoke_subagent`):** Stay inline for `<= 3` known lookups in one parallel batch. Allow max 2 inline broad searches per turn; delegate `4+` unknown files, `2+` independent subsystems, or large logs to 1–3 parallel `research` (`Model: "flash"`) scouts. Use `poteto-agent` (`Model: "pro"`) for scoped `pstack` coding/verification slices and `comment-sicko` for cold comment/suppression audits; on `TypeName: "self"`, pass `Model: "flash"` (mechanical) or `Model: "pro"` (heavy refactors, audits, complex debugging — never `"inherit"`). Keep one subagent per workstream (`send_message`) and verify cited `file:line`s directly.
 - **Swarm Model Tiering:** Under Orchestrator, pin `model: "gemini-4-carbon-high"` on `verifier*` and complex authors/integrators; leave `model` unset (Flash) for mechanical/monitor/narrator. Under non-Orchestrator manual model, leave `model` unset.
 - **Contracts & Phased E2E:** State exact `Interfaces: Consumes / Produces` in parallel worker briefs. Require `research` scouts to return only `| file:line | what | quote |` (zero prose). Dispatch live/E2E tests in discrete phases, inspect raw DB/API/UI output, and treat empty/skipped checks as suspected bugs.
 - **Harness Boundaries:** Never use `xd://lsp` or `vibe_send`. Trace symbols with `rg` + repo typecheckers (`pnpm typecheck`); keep git worktrees inside `.worktrees/<slug>` or `Workspace: "share"`. Keep portable cross-agent skills in `~/.agents/skills/` and Antigravity-only skills (`run_workflow`, `agy` subagents/hooks) in `~/.gemini/{config,antigravity-cli}/skills/` or plugin `skills/`.
 
-## Verification, Evidence & Memory
+## Verification, Evidence & Learnings
 
 - **Prove It on the Real Artifact:** Run/drive the changed app, CLI, server, or UI entrypoint explicitly and inspect live output — compile/mocked tests/mtimes/subagent claims are not proof.
 - **Auto-Review Gate:** On `3+` edited code files or changes touching auth, concurrency, schemas/migrations, or shared contracts, run `review` before committing or declaring done (skip 1–2 file/docs/config edits or unchanged reviewed diffs).
 - **Script & Label Honestly:** Prefer rerunnable scripts/tests (`verify-<app>` or suggest `create-verification-skill`); suspect the check setup first on surprises; enforce repeated mistakes in types/lint/tests (`correct`). Tag `Observed` vs `Inferred` in `Tech proof`; mark unchecked paths `unverified` with cheapest check.
-- **Learnings & Memory:** Inspect matching tags in `docs/learnings/README.md` before work and capture durable fixes with `compound`. Open linked `docs/learnings/` or `MEMORY.md` files before irreversible ops (catalogue != fact). Re-verify `@sha` claims behind `HEAD`. Keep code invariants in `<repo>/docs/learnings/` and runbooks/prefs in `~/.agents/memories/`.
+- **Learnings & Handbooks:** Inspect repo `AGENTS.md` and matching tags in `docs/learnings/README.md` before work, and capture durable fixes with `compound`. Open linked `docs/learnings/` files before irreversible ops (catalogue != fact). Re-verify `@sha` claims behind `HEAD`, and keep durable code invariants in `<repo>/docs/learnings/`.
 
 ## Global Git Hygiene, Commits & PRs
 
@@ -55,7 +55,7 @@ System-level contract and `agy` harness conventions. Repo-specific rules belong 
 
 ## Protected Paths & Commands (Hard Rules)
 
-Enforced mechanically by Watchdog `PreToolUse` (Desktop + CLI) and CLI `~/.gemini/antigravity-cli/settings.json` `permissions.deny`. Never attempt workarounds.
+Enforced mechanically across CLI `~/.gemini/antigravity-cli/settings.json` `permissions.deny`, `rtk-safe-hook.py` git secret-staging guards, and optional Watchdog `PreToolUse` when opted in. Never attempt workarounds.
 
 - **Blocked paths (read/write/list/grep/`@`/rm):** `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.git-credentials`, `.env*` (except `.env.example`/`.env.sample`/`.env.template`), `*.pem`, `*.key`, `*.p12`, `*.jks`, `*credentials*`.
 - **Blocked env dumps:** Standalone `env`, `printenv`, bare `set`, `export -p`, `declare -x`, `/proc/*/environ`, or echoing secrets. If a specific env value is needed, ask the user.

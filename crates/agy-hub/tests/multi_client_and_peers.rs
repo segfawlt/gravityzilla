@@ -417,16 +417,16 @@ fn ensure_agy_ctl_binary() -> &'static PathBuf {
     })
 }
 
-async fn run_agy_ctl_mcp(
+async fn run_agy_ctl_cli(
     peers_sock: &Path,
     peer_token: Option<&str>,
-    requests: &[Value],
-) -> Vec<Value> {
+    args: &[&str],
+) -> (bool, String, String) {
     let bin = ensure_agy_ctl_binary();
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("mcp")
+    cmd.args(args)
         .env("AGY_PEERS_SOCK", peers_sock)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match peer_token {
@@ -437,32 +437,15 @@ async fn run_agy_ctl_mcp(
             cmd.env_remove("AGY_PEER_TOKEN");
         }
     }
-    let mut child = cmd.spawn().expect("failed to spawn agy-ctl mcp");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for req in requests {
-            let mut line = serde_json::to_string(req).unwrap();
-            line.push('\n');
-            stdin.write_all(line.as_bytes()).await.unwrap();
-        }
-        stdin.shutdown().await.unwrap();
-    }
-    let output = child
-        .wait_with_output()
+    let output = cmd
+        .output()
         .await
-        .expect("agy-ctl mcp wait failed");
-    assert!(
+        .expect("failed to execute agy-ctl cli");
+    (
         output.status.success(),
-        "agy-ctl mcp exited with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
-        .collect()
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 struct EnvRestoreGuard(Vec<(String, Option<String>)>);
@@ -851,95 +834,40 @@ async fn peer_token_survives_hub_restart_and_enforces_socket_scopes() {
     assert_eq!(stale_latest.triage.rev, 2);
     assert_eq!(stale_latest.triage.cluster.as_deref(), Some("ops"));
 
-    // Spawn real `agy-ctl mcp` subprocesses across empty, PeerRead, and OrganizerTriage tokens.
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "protocolVersion": "2024-11-05" }
-    });
-    let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    // Spawn real `agy-ctl` CLI subprocesses across empty, PeerRead, and OrganizerTriage tokens.
+    let (empty_ok, _, empty_err) =
+        run_agy_ctl_cli(&paths.peers_sock_path, Some(""), &["peers", "list", "--json"]).await;
+    assert!(!empty_ok, "empty AGY_PEER_TOKEN must reject peers list");
+    assert!(empty_err.contains("AGY_PEER_TOKEN"), "stderr: {empty_err}");
 
-    // 1) Empty AGY_PEER_TOKEN -> initialize succeeds, tools/list returns [].
-    let empty_resps = run_agy_ctl_mcp(
-        &paths.peers_sock_path,
-        Some(""),
-        &[init_req.clone(), list_req.clone()],
-    )
-    .await;
-    assert_eq!(empty_resps.len(), 2);
-    assert_eq!(empty_resps[0]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(empty_resps[1]["result"]["tools"], json!([]));
-
-    // 2) PeerRead token -> [peer_sessions_list, peer_session_get] and live peer_session_get works.
-    let peer_get_call = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "peer_session_get",
-            "arguments": { "session_id": "acp-uuid-s1" }
-        }
-    });
-    let read_resps = run_agy_ctl_mcp(
+    let (get_ok, get_out, get_err) = run_agy_ctl_cli(
         &paths.peers_sock_path,
         Some(&read_tok),
-        &[init_req.clone(), list_req.clone(), peer_get_call],
+        &["peers", "get", "acp-uuid-s1", "--json"],
     )
     .await;
-    assert_eq!(read_resps.len(), 3);
-    let read_names: Vec<&str> = read_resps[1]["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(read_names, vec!["peer_sessions_list", "peer_session_get"]);
-    assert_eq!(read_resps[2]["result"]["isError"], false);
-    assert!(
-        read_resps[2]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("acp-uuid-s1")
-    );
+    assert!(get_ok, "agy-ctl peers get failed: {get_err}");
+    let cli_peer: Value = serde_json::from_str(&get_out).expect("valid peer json");
+    assert_eq!(cli_peer["acp_session_id"], "acp-uuid-s1");
 
-    // 3) OrganizerTriage token -> includes session_triage_set and mutates triage on live peers.sock.
-    let triage_call = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "session_triage_set",
-            "arguments": {
-                "session_id": s1.id.as_str(),
-                "expected_triage_rev": 2,
-                "parked": false,
-                "cluster": "mcp-triaged"
-            }
-        }
-    });
-    let org_resps = run_agy_ctl_mcp(
+    let (triage_ok, _, triage_err) = run_agy_ctl_cli(
         &paths.peers_sock_path,
         Some(&org_tok),
-        &[init_req, list_req, triage_call],
+        &[
+            "triage",
+            "set",
+            s1.id.as_str(),
+            "--expected-rev",
+            "2",
+            "--parked",
+            "false",
+            "--cluster",
+            "cli-triaged",
+            "--json",
+        ],
     )
     .await;
-    assert_eq!(org_resps.len(), 3);
-    let org_names: Vec<&str> = org_resps[1]["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        org_names,
-        vec![
-            "peer_sessions_list",
-            "peer_session_get",
-            "session_triage_set"
-        ]
-    );
-    assert_eq!(org_resps[2]["result"]["isError"], false);
+    assert!(triage_ok, "agy-ctl triage set failed: {triage_err}");
 
     let (d_code, d_body) = http_req_uds(
         &paths.sock_path,
@@ -952,7 +880,7 @@ async fn peer_token_survives_hub_restart_and_enforces_socket_scopes() {
     assert_eq!(d_code, 200);
     let detail: SessionDetailEnvelope = serde_json::from_str(&d_body).unwrap();
     assert_eq!(detail.summary.triage.rev, 3);
-    assert_eq!(detail.summary.triage.cluster.as_deref(), Some("mcp-triaged"));
+    assert_eq!(detail.summary.triage.cluster.as_deref(), Some("cli-triaged"));
     assert!(!detail.summary.lifecycle.is_parked());
 
     hub2.shutdown().await;
@@ -3079,7 +3007,7 @@ async fn remote_commands_and_workspaces_enforce_surface_policy() {
     let hdrs = [("Tailscale-User-Login", "owner@example.com")];
     let key_before = fs::read(&paths.peer_hmac_key_path).unwrap();
 
-    for allowed in [json!({ "command": "reload_config" }), json!({ "command": "memory_status" })] {
+    for allowed in [json!({ "command": "reload_config" })] {
         let (code, body) = http_req_tcp(
             hub.remote_addr,
             "POST",
@@ -3089,19 +3017,12 @@ async fn remote_commands_and_workspaces_enforce_surface_policy() {
         )
         .await;
         assert_eq!(code, 200, "expected 200 for {allowed}, got {code}: {body}");
-        if allowed["command"] == "memory_status" {
-            assert!(
-                !body.contains("web bindings"),
-                "remote memory_status must omit hidden web binding count: {body}"
-            );
-        }
     }
 
     for denied in [
         json!({ "command": "rotate_peer_key" }),
         json!({ "command": "gw_reload" }),
         json!({ "command": "gw_save" }),
-        json!({ "command": "memory_sync" }),
         json!({ "command": "auth_status" }),
         json!({ "command": "logout" }),
     ] {

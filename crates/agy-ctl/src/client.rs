@@ -2,38 +2,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agy_protocol::session::{SessionId, SessionSummaryLite};
+use agy_protocol::session::SessionSummaryLite;
 use agy_protocol::triage::TriageBucket;
 use agy_protocol::wire::{PatchTriageRequest, PeerSessionView};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
-const TOKEN_PREFIX: &str = "v1";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerScope {
-    PeerRead,
-    OrganizerTriage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerTokenClaims {
-    pub sid: SessionId,
-    pub acp_sid: Option<String>,
-    pub scope: PeerScope,
-    pub iat_ms: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -108,22 +89,6 @@ pub fn resolve_peer_token() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-pub fn decode_unverified_claims(token: &str) -> Option<PeerTokenClaims> {
-    let mut parts = token.trim().split('.');
-    let prefix = parts.next()?;
-    let claims_b64 = parts.next()?;
-    let sig_b64 = parts.next()?;
-    if parts.next().is_some()
-        || prefix != TOKEN_PREFIX
-        || claims_b64.is_empty()
-        || sig_b64.is_empty()
-    {
-        return None;
-    }
-    let claims_bytes = URL_SAFE_NO_PAD.decode(claims_b64.as_bytes()).ok()?;
-    serde_json::from_slice(&claims_bytes).ok()
 }
 
 pub fn bucket_to_str(bucket: TriageBucket) -> &'static str {
@@ -352,24 +317,6 @@ mod tests {
             resolve_peers_sock_from_env(None, None, None, Some("/home/u")),
             PathBuf::from("/home/u/.local/state/agy/peers.sock")
         );
-    }
-
-    #[test]
-    fn decode_claims_parses_valid_and_rejects_malformed() {
-        let claims = PeerTokenClaims {
-            sid: SessionId::from("sess-2"),
-            acp_sid: Some("acp-123".into()),
-            scope: PeerScope::OrganizerTriage,
-            iat_ms: 1_700_000_000_000,
-        };
-        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-        let token = format!("v1.{payload}.fakesig");
-        assert_eq!(decode_unverified_claims(&token), Some(claims));
-
-        assert_eq!(decode_unverified_claims(""), None);
-        assert_eq!(decode_unverified_claims("v2.abc.def"), None);
-        assert_eq!(decode_unverified_claims("v1.not-json.sig"), None);
-        assert_eq!(decode_unverified_claims("v1.abc"), None);
     }
 
     #[tokio::test]

@@ -36,7 +36,7 @@ Preserving `""` until the unified resolver runs lets parent-title inheritance, a
 
 ## Prevention
 
-Tested in `config/plugins/memory/tests/test_worker_cleanup.py` (`test_agy_stats_resolve_session_display_title`).
+Tested in `config/plugins/stats/tests/test_title_resolution.py` (`test_agy_stats_resolve_session_display_title`).
 
 ## References
 

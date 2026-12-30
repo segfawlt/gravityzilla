@@ -6,8 +6,8 @@ description: Audit and refresh docs/learnings/ and .agents/rules/ for stale guid
 # Compound Refresh
 
 Keep `docs/learnings/` (and promoted `.agents/rules/*.md` guardrails) accurate, searchable, and
-aligned with current code. This workflow maintains version-controlled team knowledge; it does not
-mirror lessons into auto memory (`~/.agents/memories/`) or managed skills.
+aligned with current code. This workflow maintains version-controlled team knowledge without
+duplicating managed skills.
 
 ## Scope
 

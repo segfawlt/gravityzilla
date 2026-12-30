@@ -69,3 +69,12 @@ Before presenting the port URL to the user (and after every major visual revisio
 ## Step 5: Production Handoff
 
 When implementing an approved prototype into production, if the new design introduces or retires shared UI primitives, changes tokens or motion, or shifts container/layout grammar rules, update the repository's root `DESIGN.md` (rules, not page inventory) in the same change.
+
+---
+
+## Step 6: Pixel-Exact Migration Mode (`visual-parity.md`)
+
+When migrating or refactoring an existing UI for pixel-for-pixel equivalence (`~/.gemini/config/skills/pstack/playbooks/visual-parity.md`):
+1. **Freeze baseline screenshots first (blocking prerequisite):** Before editing target code, capture deterministic baseline screenshots in `<artifactDir>/scratch/baselines/` across required viewports, themes, and states (Heavy, Clean, Edge) via headless Playwright/Chromium or `niri-computer-use`.
+2. **Anti-tamper baseline lock:** Never overwrite baseline PNGs, loosen pixel-diff thresholds, or reshape fixtures to hide drift; if a baseline screenshot exposes a pre-existing bug, pause and ask the user.
+3. **Shared primitives first, zero-diff exit gate:** Migrate shared tokens/primitives before leaf screens (isolating parallel component slices across `.worktrees/<slug>`), run automated pixel-diff comparison after each unit, and eliminate all unexplained nonzero deltas before advancing.

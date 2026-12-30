@@ -18,9 +18,8 @@ Layer boundaries (do not duplicate a lesson across them):
 | `docs/learnings/` (this skill) | Full technical postmortems, root causes, dead ends, patterns |
 | `/learn` (built-in) | Immediate workspace or global rule/skill creation or update after an explicit correction or tricky setup (mandatory proposal artifact) |
 | `/correct` | Structural enforcement (architecture, types, lint, tests) for repeated mistake classes |
-| Auto memory (`~/.agents/memories/`) | Non-code only: user, feedback, project status, references |
 
-Never write a technical lesson into auto memory, and never write personal preferences here.
+Never write personal preferences or transient status notes into `docs/learnings/`.
 
 ## Strict Gate
 

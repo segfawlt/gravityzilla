@@ -3,7 +3,7 @@ name: poteto-agent
 description: Delegate coding and verification subagent for pstack playbooks. Reads pstack worker.md and SKILL.md principles first, executes scoped work without blocking on reversible decisions, and returns verified artifact output.
 subagent: true
 mainAgent: false
-tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web, send_message]
 ---
 
 # Poteto Subagent (`poteto-agent`)

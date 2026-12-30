@@ -724,6 +724,39 @@ class PstackPluginTests(unittest.TestCase):
             else:
                 os.environ["AGY_PSTACK_SKILLS_DIR"] = orig_override
 
+    def test_autopilot_pr_and_merge_routing_and_playbook_disk_parity(self) -> None:
+        playbooks_dir = REPO_ROOT / "config" / "agy-skills" / "pstack" / "playbooks"
+        disk_slugs = {p.stem for p in playbooks_dir.glob("*.md")}
+        hint_keys = {name for name, _ in pstack.PLAYBOOK_HINTS}
+        self.assertEqual(disk_slugs, hint_keys)
+        self.assertEqual(set(pstack.PLAYBOOK_SUMMARIES.keys()), disk_slugs)
+        self.assertIn("autopilot-pr", disk_slugs)
+        self.assertIn("autopilot-merge", disk_slugs)
+        self.assertNotIn("autopilot-full", disk_slugs)
+        self.assertNotIn("autopilot-stack", disk_slugs)
+
+        self.assertEqual(
+            pstack.match_playbook_hint("Queue these 3 slices so I have prs waiting in the morning"),
+            "autopilot-pr",
+        )
+        self.assertEqual(
+            pstack.match_playbook_hint("Run autopilot-pr for this chained stack"),
+            "autopilot-pr",
+        )
+        self.assertEqual(
+            pstack.match_playbook_hint("Queue these fixes and have them merged by morning"),
+            "autopilot-merge",
+        )
+        self.assertEqual(
+            pstack.match_playbook_hint("Run autopilot-merge on the verified worktrees"),
+            "autopilot-merge",
+        )
+
+        eval_txt = (playbooks_dir / "eval.md").read_text(encoding="utf-8")
+        self.assertIn("Gemini Neon (High)", eval_txt)
+        self.assertIn("Gemini Carbon (High)", eval_txt)
+        self.assertIn("invoke_subagent", eval_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

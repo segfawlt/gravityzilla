@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 agy-protocol.workspace = true
-base64.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

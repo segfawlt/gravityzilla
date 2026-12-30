@@ -2,6 +2,9 @@
   "plugins": {
     "playwright": {
       "enabled": false
+    },
+    "watchdog": {
+      "enabled": false
     }
   },
   "userSettings": {

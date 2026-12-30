@@ -366,8 +366,6 @@ pub enum AgyCommandRequest {
     Logout,
     GwReload,
     GwSave,
-    MemoryStatus,
-    MemorySync,
     RefreshQuota,
     RotatePeerKey,
     ReloadConfig,

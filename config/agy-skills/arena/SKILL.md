@@ -39,3 +39,10 @@ Run the full test suite and live-surface check (`principle-prove-it-works`) on t
 ## Output
 
 Report the chosen base and rubric scores, any cross-judge agreement/disagreement, each grafted improvement (with source candidate), rejected ideas, and verbatim verification output inside `Tech proof`.
+
+## Blinded Skill & Prompt A/B Eval Mode (`eval.md`)
+
+When benchmarking a skill, prompt, or rule change rather than synthesizing code (`~/.gemini/config/skills/pstack/playbooks/eval.md`):
+1. **Zero meta-cues + negative control:** Strip all eval jargon (`eval`, `benchmark`, `rubric`, `variant`, `ablation`) from subject prompts and paths, and always include a **negative-control task** that must remain unaffected.
+2. **Direct subagents on `Gemini Neon (High)` and `Gemini Carbon (High)`:** Run every `(task, arm)` cell directly via `invoke_subagent` (`TypeName: "self"`, `Workspace: "branch"`) across **both** `Model: "Gemini Neon (High)"` and `Model: "Gemini Carbon (High)"` (no Orchestrator wrapper).
+3. **Order-swapped blinded judging & transcript audit:** Run deterministic probes first; for subjective rubric dimensions, spawn direct read-only judge subagents via `invoke_subagent` (`TypeName: "self"`, `Model: "Gemini Neon (High)"` and `Model: "Gemini Carbon (High)"`) across swapped `A/B` and `B/A` passes on anonymized `Arm-1`/`Arm-2` labels, then audit `transcript_full.jsonl` to confirm skill loading and zero cross-arm leakage.

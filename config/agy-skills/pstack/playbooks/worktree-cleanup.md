@@ -4,7 +4,7 @@
 
 1. **Audit deterministically first (`principle-build-the-lever`):**
    - Record `df -h .` before touching anything.
-   - Run `~/.agents/skills/ship/scripts/git-wt-sync` plus `git worktree list` (never hand-guess worktree paths) to classify every worktree by merge/patch-equivalence state, dirty tracked edits (`wip`), untracked scratch files, and size (`du -sh`).
+   - Run `git wt-sync` (`~/.local/bin/git-wt-sync` or `~/.agents/skills/ship/scripts/git-wt-sync`, unified with `/ship --cleanup` in `~/.agents/skills/ship/SKILL.md`) plus `git worktree list` (never hand-guess worktree paths) to classify every worktree by merge/patch-equivalence state, dirty tracked edits (`wip`), untracked scratch files, and size (`du -sh`).
 2. **Cross-check active & recent sessions (`principle-prove-it-works`):**
    - Query recent workspace sessions in `conversation_summaries.db` (and active subagent branches via `research` `flash` subagents if uncertain) so worktrees actively used by another live chat or background arena/interrogate worker are **held back**, even if clean.
 3. **Pause on irreversible loss:**
