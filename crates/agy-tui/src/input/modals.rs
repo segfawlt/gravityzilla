@@ -930,6 +930,8 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             app.view.right_dock_mode = RightDockMode::Margin;
             if app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80 {
                 app.set_focus(FocusPane::RightDock);
+            } else {
+                app.set_focus(FocusPane::CenterComposer);
             }
             Vec::new()
         }
@@ -937,7 +939,11 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             app.view.fullscreen_btw = false;
             app.view.show_right_dock = true;
             app.view.right_dock_mode = RightDockMode::History;
-            app.set_focus(FocusPane::RightDock);
+            if app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80 {
+                app.set_focus(FocusPane::RightDock);
+            } else {
+                app.set_focus(FocusPane::CenterComposer);
+            }
             Vec::new()
         }
         KeyCode::Char('b') => {

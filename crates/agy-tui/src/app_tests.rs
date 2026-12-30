@@ -7158,3 +7158,27 @@ fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
     let dot_x = find_cell_x(&done_buf, done_y, "·").unwrap();
     assert!(done_buf[(dot_x, done_y)].modifier.contains(ratatui::style::Modifier::DIM));
 }
+
+#[test]
+fn leader_l_and_h_exit_fullscreen_btw_and_focus_center_when_narrow() {
+    let s1 = sample_session("s1", 1, "Narrow");
+    let mut app = seed_app(vec![s1]);
+    app.view.hit_map.frame_width = 70;
+    app.view.fullscreen_btw = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_000);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    app.view.fullscreen_btw = true;
+    app.set_focus(FocusPane::RightDock);
+    app.modal = AppModal::Leader { group_filter: None };
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), 1_010);
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.right_dock_mode, RightDockMode::History);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+}

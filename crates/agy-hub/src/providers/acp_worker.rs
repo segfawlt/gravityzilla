@@ -1811,9 +1811,9 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                             let (tc, _) = classify_tool_call(&tid, u);
                             let msg = cap.ensure_open_asst();
                             if let Some(pos) = msg.tool_calls.iter().position(|t| t.id == tc.id) {
-                                msg.tool_calls[pos] = tc;
+                                msg.tool_calls[pos].merge_update(tc);
                             } else {
-                                msg.tool_calls.push(tc);
+                                msg.tool_calls.push(tc.with_fallbacks());
                             }
                         }
                         "session_info_update" => {
@@ -4005,5 +4005,84 @@ for raw in sys.stdin:
         assert_eq!(mcp_read_tc.kind, "mcp");
         assert_eq!(mcp_read_tc.target, "read_resource");
         assert_eq!(mcp_read_tc.raw_output.as_deref(), Some("resource payload"));
+    }
+
+    #[test]
+    fn replay_capture_merges_partial_tool_call_update_and_suppresses_read_body() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (event_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sh = WorkerShared {
+            session_id: "s-rep".into(),
+            cwd: PathBuf::from("/tmp"),
+            stdin_tx: tx,
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: AtomicU64::new(1),
+            terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            active_msg_id: Mutex::new(None),
+            has_emitted_text_in_turn: AtomicBool::new(false),
+            saw_tool_since_text: AtomicBool::new(false),
+            last_text_trailing_nl: AtomicU8::new(0),
+            replaying: AtomicBool::new(true),
+            in_replay_user_chunk: AtomicBool::new(false),
+            replayed_user_turns: AtomicU64::new(0),
+            replay_capture: Mutex::new(Some(ReplayCapture::new(1_000))),
+            accepts_embedded_context: AtomicBool::new(false),
+            acp_session_id: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pid: 0,
+            start_ticks: None,
+            peers_sock_path: None,
+            peer_token: None,
+            peer_auth_tag: Default::default(),
+            exit_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_notify: None,
+            event_tx,
+        };
+        handle_update(
+            &sh,
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "r-1",
+                    "kind": "read",
+                    "title": "File src/lib.rs",
+                    "status": "running",
+                    "rawInput": { "Path": "/repo/src/lib.rs", "StartLine": 1, "EndLine": 40 }
+                }
+            }),
+        );
+        handle_update(
+            &sh,
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "r-1",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "text": "secret body" } }]
+                }
+            }),
+        );
+        handle_update(
+            &sh,
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "u-1",
+                    "status": "completed"
+                }
+            }),
+        );
+        let cap = sh.replay_capture.lock().unwrap().take().unwrap();
+        let tcs = &cap.messages[0].tool_calls;
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0].kind, "read");
+        assert_eq!(tcs[0].verb_done, "Read");
+        assert_eq!(tcs[0].target, "/repo/src/lib.rs");
+        assert_eq!(tcs[0].line_range.as_deref(), Some("L1-40"));
+        assert_eq!(tcs[0].status, "completed");
+        assert_eq!(tcs[0].raw_output, None);
+        assert_eq!(tcs[1].verb_done, "Ran");
     }
 }

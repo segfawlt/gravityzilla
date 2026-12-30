@@ -559,11 +559,6 @@ pub(crate) fn apply_promoted_switch(
     meta.emit(HubPayload::Toast { event: ev });
 }
 
-#[allow(dead_code)]
-pub(crate) async fn complete_mock_turn(ctx: AppContext, sid: SessionId) {
-    complete_mock_turn_with_compact(ctx, sid, false).await;
-}
-
 pub(crate) async fn complete_mock_turn_with_compact(
     ctx: AppContext,
     sid: SessionId,

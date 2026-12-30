@@ -928,6 +928,9 @@ impl ClientViewState {
         self.btw_editor.enter_insert_mode();
         self.scroll_offset_from_bottom = 0;
         self.margin_scroll = 0;
+        self.history_scroll = 0;
+        self.history_cursor_idx = 0;
+        self.history_pinned_msg_id = None;
         self.btw_scroll = 0;
         self.visual_select.clear();
         self.fullscreen_btw = false;
