@@ -395,6 +395,7 @@ pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
     let all = app.replica.all_sessions_sorted();
     app.view.switcher.open_with_seed(seed, &all, now_ms);
     app.view.frozen_slots.freeze(now_ms);
+    collapse_elicitation_modal(app);
     app.modal = AppModal::SessionSwitcher {
         search_mode: !seed.is_empty(),
         notice: None,
@@ -417,6 +418,7 @@ pub(crate) fn open_folder_picker(app: &mut App,
         &app.replica.sessions,
         app.view.home_dir.as_deref(),
     );
+    collapse_elicitation_modal(app);
     app.modal = AppModal::FolderPicker(FolderPickerState {
         filtered: candidates.clone(),
         candidates,
@@ -488,6 +490,7 @@ pub(crate) fn open_model_picker(app: &mut App) {
             }
         }
     }
+    collapse_elicitation_modal(app);
     app.modal = AppModal::ModelPicker(mp);
 }
 
@@ -505,6 +508,7 @@ pub(crate) fn open_usage_modal(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
     app.view.drag_selection.active = false;
     app.view.visual_select.clear();
     let needs_refresh = app.replica.quota.fetched_at_ms == 0;
+    collapse_elicitation_modal(app);
     app.modal = AppModal::Usage(UsageModalState {
         cursor_idx: 0,
         refresh_started_at_ms: needs_refresh.then_some(now_ms),
@@ -538,6 +542,7 @@ pub(crate) fn open_triage_editor_with_field(app: &mut App,
     let candidates = crate::queries::sessions::triage_editor_candidates(&app.replica, &session_id, &summary.triage.waiting_on);
     let cluster_editor =
         TextEditor::with_text(summary.triage.cluster.clone().unwrap_or_default());
+    collapse_elicitation_modal(app);
     app.modal = AppModal::TriageEditor(TriageEditorState {
         session_id,
         expected_triage_rev: summary.triage.rev,
@@ -563,23 +568,21 @@ pub(crate) fn clear_triage_editor_focus(app: &mut App, session_id: &SessionId) {
 
 pub(crate) fn open_elicitation_modal(app: &mut App, req: &agy_protocol::session::ElicitationRequest) {
     app.view.cancel_divider_drag();
+    if let Some(draft) = app.view.collapsed_elicitations.remove(&req.request_id) {
+        app.modal = AppModal::Elicitation {
+            request_id: req.request_id.clone(),
+            field_idx: draft.field_idx,
+            values: draft.values,
+            text_editor: draft.text_editor,
+            ui: draft.ui,
+        };
+        return;
+    }
     let mut values = BTreeMap::new();
     for field in &req.fields {
         match &field.kind {
-            ElicitFieldKind::Boolean => {
-                values.insert(field.name.clone(), serde_json::Value::Bool(false));
-            }
-            ElicitFieldKind::Enum { options, multi } => {
-                let v = if *multi {
-                    serde_json::Value::Array(Vec::new())
-                } else {
-                    options
-                        .first()
-                        .cloned()
-                        .map(serde_json::Value::String)
-                        .unwrap_or(serde_json::Value::Null)
-                };
-                values.insert(field.name.clone(), v);
+            ElicitFieldKind::Enum { multi: true, .. } => {
+                values.insert(field.name.clone(), serde_json::Value::Array(Vec::new()));
             }
             ElicitFieldKind::Text { .. } => {
                 values.insert(
@@ -587,24 +590,59 @@ pub(crate) fn open_elicitation_modal(app: &mut App, req: &agy_protocol::session:
                     serde_json::Value::String(String::new()),
                 );
             }
-            ElicitFieldKind::Number => {}
+            ElicitFieldKind::Boolean | ElicitFieldKind::Enum { multi: false, .. } | ElicitFieldKind::Number => {}
         }
     }
+    let steps = crate::ui::question_dock::build_elicit_steps(&req.fields);
+    let field_idx = steps.first().map(|s| s.field_idx()).unwrap_or(0);
     let mut text_editor = TextEditor::new();
-    if let Some(first_field) = req.fields.first()
+    if let Some(first_field) = req.fields.get(field_idx)
+        && matches!(
+            first_field.kind,
+            ElicitFieldKind::Text { .. } | ElicitFieldKind::Number
+        )
         && let Some(serde_json::Value::String(s)) = values.get(&first_field.name)
     {
         text_editor.set_text(s.clone());
     }
     app.modal = AppModal::Elicitation {
         request_id: req.request_id.clone(),
-        field_idx: 0,
+        field_idx,
         values,
         text_editor,
+        ui: crate::state::modal::ElicitationUiState::default(),
     };
 }
 
+pub(crate) fn collapse_elicitation_modal(app: &mut App) {
+    crate::input::modals::commit_current_elicitation_editor(app);
+    let AppModal::Elicitation {
+        request_id,
+        field_idx,
+        values,
+        text_editor,
+        ui,
+    } = std::mem::replace(&mut app.modal, AppModal::None)
+    else {
+        return;
+    };
+    app.view.collapsed_elicitations.insert(
+        request_id,
+        crate::state::modal::ElicitationDraft {
+            field_idx,
+            values,
+            text_editor,
+            ui,
+        },
+    );
+}
+
+pub(crate) fn expand_elicitation_modal(app: &mut App, req: &agy_protocol::session::ElicitationRequest) {
+    open_elicitation_modal(app, req);
+}
+
 pub(crate) fn open_rename_modal(app: &mut App, session_id: SessionId, current_title: String) {
+    collapse_elicitation_modal(app);
     app.view.cancel_divider_drag();
     app.modal = AppModal::Rename {
         session_id,
@@ -613,6 +651,7 @@ pub(crate) fn open_rename_modal(app: &mut App, session_id: SessionId, current_ti
 }
 
 pub(crate) fn open_confirm_delete(app: &mut App, session_id: SessionId, title: String, rev: u64) {
+    collapse_elicitation_modal(app);
     app.view.cancel_divider_drag();
     app.modal = AppModal::ConfirmDelete {
         targets: vec![(session_id, title, rev)],
@@ -623,6 +662,7 @@ pub(crate) fn open_confirm_delete_many(app: &mut App, targets: Vec<(SessionId, S
     if targets.is_empty() {
         return;
     }
+    collapse_elicitation_modal(app);
     app.view.cancel_divider_drag();
     app.modal = AppModal::ConfirmDelete { targets };
 }
@@ -689,6 +729,7 @@ pub(crate) fn open_draft_session_in_cwd(
     }
     app.replica.cancel_hydration();
     app.view.fullscreen_board = false;
+    collapse_elicitation_modal(app);
     app.modal = AppModal::None;
     app.view.status_banner = None;
     if preserve_composer_if_draft && let ViewedChat::Draft(ref mut existing) = app.view.viewed_chat {
@@ -796,6 +837,7 @@ pub(crate) fn submit_draft_prompt(
                 app.view.queued_attachments = attachments;
             }
         }
+        collapse_elicitation_modal(app);
         app.modal = AppModal::HomeDirGuard { selected_idx: 0 };
         return Vec::new();
     }
@@ -1004,6 +1046,39 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
             if len > 0 {
                 *cursor_idx =
                     (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        AppModal::Elicitation {
+            request_id,
+            values,
+            ui,
+            ..
+        } if app
+            .view
+            .hit_map
+            .elicitation_dock_rect
+            .is_some_and(|r| crate::input::mouse::rect_contains(r, col, row)) =>
+        {
+            let dock_rect = app.view.hit_map.elicitation_dock_rect.unwrap();
+            let th = crate::theme::ThemeStyles::from_palette(
+                crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+            );
+            let max_s = crate::ui::question_dock::dock_max_scroll(
+                &app.replica,
+                request_id,
+                values,
+                ui,
+                dock_rect,
+                &th,
+            );
+            ui.follow_focus = false;
+            if delta < 0 {
+                ui.list_scroll = ui.list_scroll.min(max_s).saturating_sub(delta.unsigned_abs());
+            } else {
+                ui.list_scroll = ui
+                    .list_scroll
+                    .saturating_add(delta.unsigned_abs())
+                    .min(max_s);
             }
         }
         _ => {

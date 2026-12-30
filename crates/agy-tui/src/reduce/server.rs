@@ -11,10 +11,31 @@ use crate::state::replica::ReplicaEffect;
 use crate::state::view::FocusPane;
 use crate::widgets::word_edit::TextEditor;
 
+fn prune_collapsed_elicitations(app: &mut App) {
+    app.view.collapsed_elicitations.retain(|id, _| {
+        app.replica
+            .pending_elicitations
+            .iter()
+            .any(|e| &e.request_id == id)
+    });
+}
+
+fn first_uncollapsed_elicitation(
+    app: &App,
+) -> Option<agy_protocol::session::ElicitationRequest> {
+    app.replica
+        .pending_elicitations
+        .iter()
+        .find(|e| !app.view.collapsed_elicitations.contains_key(&e.request_id))
+        .cloned()
+}
+
 pub(crate) fn dismiss_stale_elicitation(app: &mut App, request_id: &str) {
     app.replica
         .pending_elicitations
         .retain(|e| e.request_id != request_id);
+    app.view.collapsed_elicitations.remove(request_id);
+    prune_collapsed_elicitations(app);
     if matches!(
         &app.modal,
         AppModal::Elicitation {
@@ -22,7 +43,7 @@ pub(crate) fn dismiss_stale_elicitation(app: &mut App, request_id: &str) {
             ..
         } if cur_id == request_id
     ) {
-        if let Some(next_elic) = app.replica.pending_elicitations.first().cloned() {
+        if let Some(next_elic) = first_uncollapsed_elicitation(app) {
             crate::reduce::action::open_elicitation_modal(app, &next_elic);
         } else {
             app.modal = AppModal::None;
@@ -87,6 +108,7 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
     app.replica.apply_bootstrap(boot);
     if app.replica.hub_epoch != prev_epoch {
         app.view.last_applied_focus_seq = 0;
+        app.view.collapsed_elicitations.clear();
     }
     app.view.switcher.is_remote = app.view.is_remote;
     if app.view.is_remote {
@@ -247,7 +269,7 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
                 .iter()
                 .any(|e| &e.request_id == request_id);
             if !still_pending {
-                if let Some(next_elic) = app.replica.pending_elicitations.first().cloned() {
+                if let Some(next_elic) = first_uncollapsed_elicitation(app) {
                     crate::reduce::action::open_elicitation_modal(app, &next_elic);
                 } else {
                     app.modal = AppModal::None;
@@ -261,7 +283,8 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         }
         _ => {}
     }
-    if let Some(first_elic) = app.replica.pending_elicitations.first().cloned()
+    prune_collapsed_elicitations(app);
+    if let Some(first_elic) = first_uncollapsed_elicitation(app)
         && !app.modal.is_open()
     {
         crate::reduce::action::open_elicitation_modal(app, &first_elic);
@@ -453,6 +476,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
             }
         }
         ReplicaEffect::ElicitationChanged => {
+            prune_collapsed_elicitations(app);
             if app.replica.pending_elicitations.is_empty() {
                 if matches!(app.modal, AppModal::Elicitation { .. }) {
                     app.modal = AppModal::None;
@@ -468,8 +492,11 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                     _ => false,
                 };
                 if should_open {
-                    let first = app.replica.pending_elicitations[0].clone();
-                    crate::reduce::action::open_elicitation_modal(app, &first);
+                    if let Some(first) = first_uncollapsed_elicitation(app) {
+                        crate::reduce::action::open_elicitation_modal(app, &first);
+                    } else if matches!(app.modal, AppModal::Elicitation { .. }) {
+                        app.modal = AppModal::None;
+                    }
                 }
             }
         }
@@ -500,6 +527,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                     cmds.extend(select_viewed_session(app, &session_id, now_ms));
                 }
                 if focus_composer {
+                    crate::reduce::action::collapse_elicitation_modal(app);
                     app.view.fullscreen_board = false;
                     app.view.fullscreen_btw = false;
                     app.view.board_margin_peek_open = false;
@@ -692,6 +720,7 @@ pub(crate) fn on_patch_triage_error(app: &mut App,
             raw_cursor.min(candidates.len() - 1)
         };
         app.view.cancel_divider_drag();
+        crate::reduce::action::collapse_elicitation_modal(app);
         app.modal = AppModal::TriageEditor(TriageEditorState {
             session_id: session_id.clone(),
             expected_triage_rev: summary.triage.rev,

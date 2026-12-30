@@ -319,6 +319,18 @@ pub enum TriageEditorHit {
     WaitingRow(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElicitationHit {
+    ToggleCollapse,
+    Tab(usize),
+    PrevTab,
+    NextTab,
+    Option(usize),
+    CustomInput,
+    Submit,
+    Dismiss,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoardViewMode {
     #[default]
@@ -370,6 +382,9 @@ pub struct UiHitMap {
     pub picker_row_hitboxes: Vec<(Rect, usize)>,
     pub home_guard_hitboxes: Vec<(Rect, usize)>,
     pub triage_editor_hitboxes: Vec<(Rect, TriageEditorHit)>,
+    pub elicitation_dock_rect: Option<Rect>,
+    pub elicitation_hitboxes: Vec<(Rect, ElicitationHit)>,
+    pub elicitation_collapsed_rect: Option<Rect>,
     pub board_cards: Vec<(Rect, BoardColumn, SessionId)>,
     pub board_repos: Vec<(Rect, String)>,
     pub board_parked_toggle: Option<Rect>,
@@ -656,6 +671,7 @@ pub struct ClientViewState {
     pub board_scroll_follow_cursor: bool,
     pub board_close_undo: Vec<Vec<SessionId>>,
     pub last_board_card_click: Option<(SessionId, Rect, u64)>,
+    pub collapsed_elicitations: HashMap<String, crate::state::modal::ElicitationDraft>,
 }
 
 impl ClientViewState {
@@ -732,6 +748,7 @@ impl ClientViewState {
             board_scroll_follow_cursor: true,
             board_close_undo: Vec::new(),
             last_board_card_click: None,
+            collapsed_elicitations: HashMap::new(),
         }
     }
 

@@ -183,6 +183,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         app.modal = if app.modal.is_leader() {
             AppModal::None
         } else {
+            crate::reduce::action::collapse_elicitation_modal(app);
             app.view.cancel_divider_drag();
             app.view.frozen_slots.freeze(now_ms);
             AppModal::Leader { group_filter: None }
@@ -211,6 +212,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             app.modal = AppModal::None;
             app.view.visual_select.clear();
             if let Some(request_id) = elic_req_id {
+                app.view.collapsed_elicitations.remove(&request_id);
                 return vec![HubCommand::ReplyElicitation {
                     request_id,
                     req: ElicitationReplyRequest {

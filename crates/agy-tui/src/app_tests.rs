@@ -7182,3 +7182,706 @@ fn leader_l_and_h_exit_fullscreen_btw_and_focus_center_when_narrow() {
     assert_eq!(app.view.right_dock_mode, RightDockMode::History);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
 }
+
+#[test]
+fn question_dock_collapse_expand_preserves_draft_and_ignores_sse_churn() {
+    use agy_protocol::session::{ElicitField, ElicitationRequest, ToastRecord, ToastSeverity};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Chat");
+    let mut app = seed_app(vec![s1]);
+    app.replica.active_detail.as_mut().unwrap().messages.push(ChatMessage {
+        id: "m1".into(),
+        role: MessageRole::Assistant,
+        text: "TRANSCRIPT_STAYS_VISIBLE".into(),
+        thought: None,
+        tool_calls: Vec::new(),
+        created_at_ms: 10,
+        is_recovered: false,
+    });
+
+    let req = ElicitationRequest {
+        request_id: "eq-1".into(),
+        session_id: "s1".into(),
+        toast_id: "t-eq-1".into(),
+        is_url: false,
+        title: "Setup".into(),
+        message: "Pick settings".into(),
+        url: None,
+        fields: vec![
+            ElicitField {
+                name: "mode".into(),
+                label: "Mode".into(),
+                required: true,
+                kind: ElicitFieldKind::Enum {
+                    options: vec!["Fast".into(), "Safe".into()],
+                    multi: false,
+                },
+            },
+            ElicitField {
+                name: "note".into(),
+                label: "Note".into(),
+                required: false,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            },
+        ],
+        created_at_ms: 10,
+    };
+    app.replica.active_toasts.push(ToastRecord {
+        id: "t-eq-1".into(),
+        dedupe_key: Some("elicit:eq-1".into()),
+        session_id: Some("s1".into()),
+        severity: ToastSeverity::ActionRequired,
+        title: "Setup".into(),
+        body: "DUPLICATE_TOAST_SHOULD_HIDE".into(),
+        progress_pct: None,
+        repeat_count: 1,
+        actions: Vec::new(),
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        expires_at_ms: None,
+        resolved: false,
+    });
+
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::ElicitationRequested {
+                elicitation: req.clone(),
+            },
+        },
+        20,
+    );
+    assert!(matches!(app.modal, AppModal::Elicitation { .. }));
+
+    // Pick option 2 ("Safe") -> advances to tab 1 ("Note"), type partial text.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 30);
+    for ch in "keep-me".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 40);
+    }
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    let render_frame = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut screen = String::new();
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 50);
+            app.view.hit_map = out.hit_map;
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    };
+
+    let expanded = render_frame(&mut term, &mut app);
+    assert!(expanded.contains("TRANSCRIPT_STAYS_VISIBLE"));
+    assert!(!expanded.contains("DUPLICATE_TOAST_SHOULD_HIDE"));
+    assert!(expanded.contains("▾ Hide"));
+    assert!(expanded.contains("keep-me"));
+
+    // Click [ ▾ Hide ] to collapse.
+    let hide_rect = app
+        .view
+        .hit_map
+        .elicitation_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::ElicitationHit::ToggleCollapse)
+        .map(|(r, _)| *r)
+        .expect("ToggleCollapse hitbox missing");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hide_rect.x,
+            row: hide_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        60,
+    );
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.collapsed_elicitations.contains_key("eq-1"));
+
+    // Another elicitation event on pending list must NOT auto-reopen collapsed eq-1.
+    let mut req2 = req.clone();
+    req2.request_id = "eq-2".into();
+    req2.toast_id = "t-eq-2".into();
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 3,
+            payload: HubPayload::ElicitationRequested { elicitation: req2 },
+        },
+        70,
+    );
+    assert!(matches!(
+        &app.modal,
+        AppModal::Elicitation { request_id, .. } if request_id == "eq-2"
+    ));
+    // Resolve eq-2: eq-1 is collapsed so modal must stay closed (None).
+    let _ = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 4,
+            payload: HubPayload::ElicitationResolved {
+                request_id: "eq-2".into(),
+                action: agy_protocol::session::ElicitationReplyAction::Cancel,
+            },
+        },
+        80,
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    let collapsed = render_frame(&mut term, &mut app);
+    assert!(collapsed.contains("Setup · 2/2 answered"));
+    assert!(collapsed.contains("▸ Expand"));
+    assert!(!collapsed.contains("DUPLICATE_TOAST_SHOULD_HIDE"));
+
+    // Wheel scroll outside dock works while collapsed (scrolls chat transcript), and clicking collapsed bar re-expands with draft intact.
+    let prev_scroll = app.view.scroll_offset_from_bottom;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        85,
+    );
+    assert!(app.view.scroll_offset_from_bottom >= prev_scroll);
+    let exp_rect = app
+        .view
+        .hit_map
+        .elicitation_collapsed_rect
+        .expect("collapsed bar rect missing");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: exp_rect.x + exp_rect.width.saturating_sub(2),
+            row: exp_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        90,
+    );
+    match &app.modal {
+        AppModal::Elicitation {
+            request_id,
+            values,
+            text_editor,
+            ui,
+            ..
+        } => {
+            assert_eq!(request_id, "eq-1");
+            assert_eq!(ui.active_tab, 1);
+            assert_eq!(
+                values.get("mode").and_then(|v| v.as_str()),
+                Some("Safe")
+            );
+            assert_eq!(text_editor.text, "keep-me");
+        }
+        other => panic!("expected restored Elicitation modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn question_dock_mouse_validation_other_inline_and_fullscreen_overlay() {
+    use agy_protocol::session::{
+        ElicitField, ElicitationReplyAction, ElicitationRequest,
+    };
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Chat");
+    let mut app = seed_app(vec![s1]);
+    let req = ElicitationRequest {
+        request_id: "eq-v".into(),
+        session_id: "s1".into(),
+        toast_id: "t-eq-v".into(),
+        is_url: false,
+        title: "Details".into(),
+        message: "Provide details".into(),
+        url: None,
+        fields: vec![
+            ElicitField {
+                name: "color".into(),
+                label: "Color".into(),
+                required: false,
+                kind: ElicitFieldKind::Enum {
+                    options: vec!["Red".into(), "Blue".into()],
+                    multi: false,
+                },
+            },
+            ElicitField {
+                name: "other".into(),
+                label: "Other".into(),
+                required: false,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            },
+            ElicitField {
+                name: "branch".into(),
+                label: "Branch".into(),
+                required: true,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            },
+        ],
+        created_at_ms: 10,
+    };
+    app.replica.pending_elicitations = vec![req.clone()];
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+
+    // Move to paired virtual "Type your own answer" (index 2), press Enter to edit, type, Esc exits edit only.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 10);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 11);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 12);
+    for ch in "Teal".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 13);
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 14);
+    match &app.modal {
+        AppModal::Elicitation { values, ui, .. } => {
+            assert!(!ui.custom_editing);
+            assert_eq!(values.get("other").and_then(|v| v.as_str()), Some("Teal"));
+        }
+        other => panic!("Esc from custom edit should stay open, got {other:?}"),
+    }
+
+    // Jump to Confirm tab (index 2) and click Submit with required "branch" empty -> jumps to tab 1 with error.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 15);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 16);
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 17);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    let submit_rect = app
+        .view
+        .hit_map
+        .elicitation_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::ElicitationHit::Submit)
+        .map(|(r, _)| *r)
+        .expect("Submit hitbox missing on Confirm tab");
+    let blocked = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: submit_rect.x,
+            row: submit_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        18,
+    );
+    assert!(blocked.is_empty());
+    match &app.modal {
+        AppModal::Elicitation { ui, .. } => {
+            assert_eq!(ui.active_tab, 1);
+            assert!(ui.validation_error.as_deref().unwrap_or("").contains("required"));
+        }
+        other => panic!("expected validation error keeping modal open, got {other:?}"),
+    }
+
+    // Fill required branch in fullscreen_btw overlay mode and verify overlay renders & submits cleanly.
+    app.view.fullscreen_btw = true;
+    for ch in "main".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 19);
+    }
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 20);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert!(app.view.hit_map.elicitation_dock_rect.is_some());
+
+    // Advance to Confirm and hit Enter -> emits Accept with both custom other and branch.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 21);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 22);
+    assert!(matches!(
+        cmds.as_slice(),
+        [HubCommand::ReplyElicitation { request_id, req }]
+            if request_id == "eq-v"
+                && req.action == ElicitationReplyAction::Accept
+                && req.values.get("other").and_then(|v| v.as_str()) == Some("Teal")
+                && req.values.get("branch").and_then(|v| v.as_str()) == Some("main")
+    ));
+    assert_eq!(app.modal, AppModal::None);
+}
+
+#[test]
+fn question_dock_wheel_scrolls_dock_inside_and_chat_outside() {
+    use agy_protocol::session::{ElicitField, ElicitationRequest};
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Chat");
+    let mut app = seed_app(vec![s1]);
+    let msgs = &mut app.replica.active_detail.as_mut().unwrap().messages;
+    for i in 0..40 {
+        msgs.push(ChatMessage {
+            id: format!("m-{i}"),
+            role: MessageRole::Assistant,
+            text: format!("Line {i}"),
+            thought: None,
+            tool_calls: Vec::new(),
+            created_at_ms: i as u64,
+            is_recovered: false,
+        });
+    }
+    let req = ElicitationRequest {
+        request_id: "eq-scroll".into(),
+        session_id: "s1".into(),
+        toast_id: "t-eq-scroll".into(),
+        is_url: false,
+        title: "Long".into(),
+        message: "Pick one".into(),
+        url: None,
+        fields: vec![ElicitField {
+            name: "choice".into(),
+            label: "Choice".into(),
+            required: false,
+            kind: ElicitFieldKind::Enum {
+                options: (1..=15).map(|n| format!("Option {n}")).collect(),
+                multi: false,
+            },
+        }],
+        created_at_ms: 1,
+    };
+    app.replica.pending_elicitations = vec![req.clone()];
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(110, 22)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 5);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    let dock = app.view.hit_map.elicitation_dock_rect.expect("dock rect missing");
+
+    // Scroll inside dock updates ui.list_scroll AND stays scrolled on re-render (no snap-back to focused option).
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: dock.x + 2,
+            row: dock.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        10,
+    );
+    match &app.modal {
+        AppModal::Elicitation { ui, .. } => {
+            assert!(ui.list_scroll > 0);
+            assert!(!ui.follow_focus);
+        }
+        other => panic!("expected Elicitation modal, got {other:?}"),
+    }
+    let mut scrolled_screen = String::new();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 10);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    for y in dock.y..dock.y + dock.height {
+        for x in dock.x..dock.x + dock.width {
+            scrolled_screen.push_str(buf[(x, y)].symbol());
+        }
+        scrolled_screen.push('\n');
+    }
+    assert!(
+        !scrolled_screen.contains("1. Option 1"),
+        "expected wheel scroll to move past Option 1:\n{scrolled_screen}"
+    );
+    assert_eq!(app.view.scroll_offset_from_bottom, 0);
+
+    // Extreme scroll down clamps to exact max_scroll instead of drifting to 1024.
+    for t in 0..20u64 {
+        let _ = app.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: dock.x + 2,
+                row: dock.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            10 + t,
+        );
+    }
+    match &app.modal {
+        AppModal::Elicitation { ui, .. } => assert!(ui.list_scroll <= 20),
+        other => panic!("expected Elicitation modal, got {other:?}"),
+    }
+
+    // Scroll above dock updates transcript scroll_offset_from_bottom.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: dock.x + 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        40,
+    );
+    assert!(app.view.scroll_offset_from_bottom > 0);
+}
+
+#[test]
+fn question_dock_review_fixes_pattern_inline_other_ctrld_bare_alt_and_epoch() {
+    use agy_protocol::session::{ElicitField, ElicitationRequest};
+    use crossterm::event::{KeyEventKind, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    // 1. Multi-select inline "Other": Space-toggle off & backspace-clear prune "Other", clicking another option exits custom_editing.
+    let s1 = sample_session("s1", 1, "Chat");
+    let mut app = seed_app(vec![s1]);
+    let req = ElicitationRequest {
+        request_id: "eq-inline".into(),
+        session_id: "s1".into(),
+        toast_id: "t-inline".into(),
+        is_url: false,
+        title: "Tools".into(),
+        message: "Pick tools".into(),
+        url: None,
+        fields: vec![
+            ElicitField {
+                name: "tools".into(),
+                label: "Tools".into(),
+                required: false,
+                kind: ElicitFieldKind::Enum {
+                    options: vec!["Git".into(), "Other".into()],
+                    multi: true,
+                },
+            },
+            ElicitField {
+                name: "other".into(),
+                label: "Other".into(),
+                required: false,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: Some("^[a-zA-Z0-9_-]+$".into()),
+                },
+            },
+        ],
+        created_at_ms: 1,
+    };
+    app.replica.pending_elicitations = vec![req.clone()];
+    crate::reduce::action::open_elicitation_modal(&mut app, &req);
+
+    // Toggle Git (0), enter Other (1), type "Bazel", test Ctrl+D forward-delete while typing!
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 2);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 3);
+    for ch in "Bazel".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 4);
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), 5);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 6);
+    match &app.modal {
+        AppModal::Elicitation { text_editor, .. } => {
+            assert_eq!(text_editor.text, "Baze");
+        }
+        other => panic!("Ctrl+D while typing must delete char, not decline: {other:?}"),
+    }
+
+    // Mouse-clicking "1. Git" clears custom_editing cleanly.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 7);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    let opt0 = app
+        .view
+        .hit_map
+        .elicitation_hitboxes
+        .iter()
+        .find(|(_, h)| *h == crate::state::view::ElicitationHit::Option(0))
+        .map(|(r, _)| *r)
+        .expect("Option(0) hitbox missing");
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: opt0.x,
+            row: opt0.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        8,
+    );
+    match &app.modal {
+        AppModal::Elicitation { ui, .. } => assert!(!ui.custom_editing),
+        other => panic!("expected Elicitation open, got {other:?}"),
+    }
+
+    // Focus Other (1) and press Space to toggle off -> both "other" and sentinel "Other" removed!
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 9);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
+    match &app.modal {
+        AppModal::Elicitation { values, .. } => {
+            assert!(!values.contains_key("other"));
+            let tools = values
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!tools.iter().any(|v| v.as_str() == Some("Other")));
+        }
+        other => panic!("expected Elicitation open, got {other:?}"),
+    }
+
+    // Pattern mismatch blocks submit inline without wiping draft.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 11);
+    for ch in "bad val!".chars() {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 12);
+    }
+    let blocked = crate::input::modals::handle_elicitation_click(
+        &mut app,
+        crate::state::view::ElicitationHit::Submit,
+    );
+    assert!(blocked.is_empty());
+    match &app.modal {
+        AppModal::Elicitation { ui, .. } => {
+            assert!(ui.validation_error.as_deref().unwrap_or("").contains("does not match"));
+        }
+        other => panic!("pattern failure must keep dock open, got {other:?}"),
+    }
+
+    // Bare Alt Leader collapses active elicitation preserving draft!
+    let _ = app.handle_key(
+        KeyEvent {
+            code: KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        },
+        20,
+    );
+    let _ = app.handle_key(
+        KeyEvent {
+            code: KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        },
+        50,
+    );
+    assert!(app.modal.is_leader());
+    assert!(app.view.collapsed_elicitations.contains_key("eq-inline"));
+
+    // Hub epoch change clears collapsed_elicitations to prevent reused request_id inheriting stale draft.
+    let boot = BootstrapResponse {
+        hub_epoch: 99,
+        snapshot_seq: 1,
+        sessions: vec![sample_session("s1", 1, "Chat")],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: vec![req],
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    };
+    let _ = app.apply_bootstrap(boot);
+    assert!(app.view.collapsed_elicitations.is_empty());
+}
+
+#[test]
+fn question_dock_does_not_pair_other_notes_or_fallback_on_mismatched_id() {
+    use agy_protocol::session::{ElicitField, ElicitationRequest};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let req = ElicitationRequest {
+        request_id: "eq-notes".into(),
+        session_id: "s1".into(),
+        toast_id: "t-notes".into(),
+        is_url: false,
+        title: "Form".into(),
+        message: "Fill form".into(),
+        url: None,
+        fields: vec![
+            ElicitField {
+                name: "color".into(),
+                label: "Color".into(),
+                required: false,
+                kind: ElicitFieldKind::Enum {
+                    options: vec!["Red".into(), "Blue".into()],
+                    multi: false,
+                },
+            },
+            ElicitField {
+                name: "other_notes".into(),
+                label: "Other notes".into(),
+                required: false,
+                kind: ElicitFieldKind::Text {
+                    max_len: None,
+                    pattern: None,
+                },
+            },
+        ],
+        created_at_ms: 1,
+    };
+    let steps = crate::ui::question_dock::build_elicit_steps(&req.fields);
+    assert_eq!(steps.len(), 2, "Other notes must stay its own step");
+
+    // Mismatched request_id renders "No pending question" instead of falling back to first pending request.
+    let s1 = sample_session("s1", 1, "Chat");
+    let mut app = seed_app(vec![s1]);
+    app.replica.pending_elicitations = vec![req];
+    app.modal = AppModal::Elicitation {
+        request_id: "stale-id".into(),
+        field_idx: 0,
+        values: std::collections::BTreeMap::new(),
+        text_editor: crate::widgets::word_edit::TextEditor::new(),
+        ui: crate::state::modal::ElicitationUiState::default(),
+    };
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 22)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 5);
+    })
+    .unwrap();
+    let mut txt = String::new();
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            txt.push_str(buf[(x, y)].symbol());
+        }
+        txt.push('\n');
+    }
+    assert!(txt.contains("No pending question"));
+    assert!(!txt.contains("Fill form"));
+}

@@ -2958,6 +2958,30 @@ fn parse_models(sv: &Value) -> Vec<ModelEntry> {
     sanitize_antigravity_models(out)
 }
 
+fn extract_schema_options(obj: &Value) -> Option<Vec<String>> {
+    if let Some(opts) = obj.get("enum").and_then(Value::as_array) {
+        return Some(
+            opts.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        );
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(opts) = obj.get(key).and_then(Value::as_array) {
+            let vals: Vec<String> = opts
+                .iter()
+                .filter_map(|item| item.get("const").and_then(Value::as_str))
+                .map(String::from)
+                .collect();
+            if !vals.is_empty() && vals.len() == opts.len() {
+                return Some(vals);
+            }
+        }
+    }
+    None
+}
+
 fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
     let Some(props) = schema
         .and_then(|s| s.get("properties"))
@@ -2982,26 +3006,17 @@ fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
                 .to_string();
             let required = req_set.contains(&name.as_str());
             let ty = prop.get("type").and_then(Value::as_str).unwrap_or("string");
-            let kind = if let Some(opts) = prop.get("enum").and_then(Value::as_array) {
+            let kind = if let Some(options) = extract_schema_options(prop) {
                 ElicitFieldKind::Enum {
-                    options: opts
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect(),
+                    options,
                     multi: false,
                 }
             } else if ty == "array"
-                && let Some(opts) = prop
-                    .pointer("/items/enum")
-                    .and_then(Value::as_array)
+                && let Some(items) = prop.get("items")
+                && let Some(options) = extract_schema_options(items)
             {
                 ElicitFieldKind::Enum {
-                    options: opts
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect(),
+                    options,
                     multi: true,
                 }
             } else if ty == "boolean" {
@@ -4084,5 +4099,59 @@ for raw in sys.stdin:
         assert_eq!(tcs[0].status, "completed");
         assert_eq!(tcs[0].raw_output, None);
         assert_eq!(tcs[1].verb_done, "Ran");
+    }
+
+    #[test]
+    fn parse_elicit_fields_supports_one_of_and_any_of_choices() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "color": {
+                    "type": "string",
+                    "title": "Color",
+                    "oneOf": [
+                        { "const": "red", "title": "Red" },
+                        { "const": "blue", "title": "Blue" }
+                    ]
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "const": "a", "title": "Alpha" },
+                            { "const": "b", "title": "Beta" }
+                        ]
+                    }
+                },
+                "untyped": {
+                    "type": "string",
+                    "oneOf": [{ "type": "string" }]
+                },
+                "mixed": {
+                    "type": "string",
+                    "anyOf": [{ "const": "main" }, { "type": "string" }]
+                }
+            },
+            "required": ["color"]
+        });
+        let fields = parse_elicit_fields(Some(&schema));
+        let by_name = |n: &str| fields.iter().find(|f| f.name == n).unwrap();
+        assert!(by_name("color").required);
+        assert_eq!(
+            by_name("color").kind,
+            ElicitFieldKind::Enum {
+                options: vec!["red".into(), "blue".into()],
+                multi: false
+            }
+        );
+        assert_eq!(
+            by_name("tags").kind,
+            ElicitFieldKind::Enum {
+                options: vec!["a".into(), "b".into()],
+                multi: true
+            }
+        );
+        assert!(matches!(by_name("untyped").kind, ElicitFieldKind::Text { .. }));
+        assert!(matches!(by_name("mixed").kind, ElicitFieldKind::Text { .. }));
     }
 }

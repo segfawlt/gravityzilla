@@ -256,6 +256,10 @@ impl App {
         crate::reduce::server::dismiss_stale_elicitation(self, request_id);
     }
 
+    pub fn collapse_elicitation_modal(&mut self) {
+        crate::reduce::action::collapse_elicitation_modal(self);
+    }
+
     pub fn open_draft_session_in_cwd(
         &mut self,
         cwd: String,

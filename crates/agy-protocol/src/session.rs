@@ -1026,6 +1026,25 @@ pub struct ElicitationReplyRequest {
     pub values: BTreeMap<String, serde_json::Value>,
 }
 
+pub fn matches_simple_pattern(input: &str, pattern: &str) -> bool {
+    match pattern {
+        "^[0-9]+$" | r"^\d+$" => !input.is_empty() && input.chars().all(|c| c.is_ascii_digit()),
+        "^[a-zA-Z0-9_-]+$" => {
+            !input.is_empty()
+                && input
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        "^[a-zA-Z0-9_.-]+$" => {
+            !input.is_empty()
+                && input
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        }
+        _ => !input.chars().any(char::is_control),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

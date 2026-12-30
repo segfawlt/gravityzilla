@@ -69,6 +69,37 @@ pub struct TriageEditorState {
     pub error_notice: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationUiState {
+    pub active_tab: usize,
+    pub option_cursor: usize,
+    pub custom_editing: bool,
+    pub validation_error: Option<String>,
+    pub list_scroll: usize,
+    pub follow_focus: bool,
+}
+
+impl Default for ElicitationUiState {
+    fn default() -> Self {
+        Self {
+            active_tab: 0,
+            option_cursor: 0,
+            custom_editing: false,
+            validation_error: None,
+            list_scroll: 0,
+            follow_focus: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationDraft {
+    pub field_idx: usize,
+    pub values: BTreeMap<String, serde_json::Value>,
+    pub text_editor: TextEditor,
+    pub ui: ElicitationUiState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AppModal {
     #[default]
@@ -95,6 +126,7 @@ pub enum AppModal {
         field_idx: usize,
         values: BTreeMap<String, serde_json::Value>,
         text_editor: TextEditor,
+        ui: ElicitationUiState,
     },
     Topics {
         cursor_idx: usize,

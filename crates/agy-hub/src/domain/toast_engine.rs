@@ -2,6 +2,7 @@ pub use agy_protocol::session::MAX_VISIBLE_TOASTS;
 use agy_protocol::session::{
     CasOutcome, DialogRequest, ElicitFieldKind, ElicitationReplyAction, ElicitationReplyRequest,
     ElicitationRequest, ToastAction, ToastEvent, ToastRecord, ToastSeverity,
+    matches_simple_pattern,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,25 +49,6 @@ struct ElicitationEntry {
     request: ElicitationRequest,
     resolved: bool,
     resolved_at_ms: Option<u64>,
-}
-
-fn matches_simple_pattern(input: &str, pattern: &str) -> bool {
-    match pattern {
-        "^[0-9]+$" | r"^\d+$" => !input.is_empty() && input.chars().all(|c| c.is_ascii_digit()),
-        "^[a-zA-Z0-9_-]+$" => {
-            !input.is_empty()
-                && input
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        }
-        "^[a-zA-Z0-9_.-]+$" => {
-            !input.is_empty()
-                && input
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        }
-        _ => !input.chars().any(char::is_control),
-    }
 }
 
 #[derive(Debug, Clone, Default)]

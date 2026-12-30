@@ -2,6 +2,7 @@ pub mod chat_pane;
 pub mod history_dock;
 pub mod margin_dock;
 pub mod modals;
+pub mod question_dock;
 pub mod session_board;
 pub mod triage_sidebar;
 
@@ -955,11 +956,22 @@ pub(crate) fn render_toasts(
     hit_map.toast_rects.clear();
     let p = &th.palette;
     let show_keys = shortcuts_visible(view, modal);
+    let suppress_elicit_toasts = matches!(modal, AppModal::Elicitation { .. })
+        || (!view.fullscreen_btw
+            && !view.fullscreen_board
+            && question_dock::active_collapsed_elicitation(replica, view).is_some());
     let unresolved: Vec<&ToastRecord> = replica
         .active_toasts
         .iter()
         .chain(view.local_toasts.iter())
-        .filter(|t| !t.resolved && t.expires_at_ms.is_none_or(|exp| now_ms < exp))
+        .filter(|t| {
+            !t.resolved
+                && t.expires_at_ms.is_none_or(|exp| now_ms < exp)
+                && !(suppress_elicit_toasts
+                    && t.dedupe_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("elicit:")))
+        })
         .collect();
     if unresolved.is_empty() || transcript_area.width < 16 || transcript_area.height < 2 {
         return;

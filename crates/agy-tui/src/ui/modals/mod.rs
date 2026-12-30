@@ -17,9 +17,9 @@ use crate::state::view::{ClientViewState, UiHitMap};
 use crate::theme::ThemeStyles;
 
 use dialogs::{
-    render_attachment_preview_modal, render_confirm_delete_modal, render_elicitation_modal,
-    render_home_dir_guard_modal, render_inbox_overlay, render_keymap_help_modal,
-    render_rename_modal, render_saved_acp_sessions_modal, render_topics_modal, render_used_modal,
+    render_attachment_preview_modal, render_confirm_delete_modal, render_home_dir_guard_modal,
+    render_inbox_overlay, render_keymap_help_modal, render_rename_modal,
+    render_saved_acp_sessions_modal, render_topics_modal, render_used_modal,
 };
 use folder_picker::render_folder_picker_modal;
 use leader::render_leader_overlay;
@@ -86,21 +86,13 @@ pub fn render_modal(
             render_inbox_overlay(frame, area, replica, *selected_idx, th)
         }
         AppModal::KeymapHelp => render_keymap_help_modal(frame, area, view, th),
-        AppModal::Elicitation {
-            request_id,
-            field_idx,
-            values,
-            text_editor,
-        } => render_elicitation_modal(
-            frame,
-            area,
-            replica,
-            request_id,
-            *field_idx,
-            values,
-            text_editor,
-            th,
-        ),
+        AppModal::Elicitation { .. } => {
+            if view.fullscreen_board || view.fullscreen_btw {
+                crate::ui::question_dock::render_question_dock_overlay(
+                    frame, area, replica, view, modal, th, hit_map,
+                );
+            }
+        }
         AppModal::Topics { cursor_idx } => {
             render_topics_modal(frame, area, replica, view, *cursor_idx, th)
         }

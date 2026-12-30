@@ -950,6 +950,23 @@ pub fn render_center_chat(
         th,
     );
     let composer_h = (comp_lines.len() as u16).clamp(1, max_editor_lines as u16);
+    let dock_expanded = matches!(modal, AppModal::Elicitation { .. });
+    let collapsed_dock_h = u16::from(
+        !dock_expanded
+            && crate::ui::question_dock::active_collapsed_elicitation(replica, view).is_some(),
+    );
+    let expanded_dock_h = if dock_expanded {
+        crate::ui::question_dock::desired_dock_height(
+            area.width,
+            area.height,
+            replica,
+            view,
+            modal,
+            th,
+        )
+    } else {
+        0
+    };
     let statusline_h = if short_mode { 1u16 } else { 2u16 };
     let inline_quota_h = if include_inline_quota_footer { 4u16 } else { 0u16 };
 
@@ -958,9 +975,14 @@ pub fn render_center_chat(
         .constraints([
             Constraint::Min(1),
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(status_chips_h),
-            Constraint::Length(composer_h),
+            Constraint::Length(collapsed_dock_h),
+            Constraint::Length(u16::from(!dock_expanded)),
+            Constraint::Length(if dock_expanded { 0 } else { status_chips_h }),
+            Constraint::Length(if dock_expanded {
+                expanded_dock_h
+            } else {
+                composer_h
+            }),
             Constraint::Length(1),
             Constraint::Length(statusline_h),
             Constraint::Length(inline_quota_h),
@@ -1491,11 +1513,19 @@ pub fn render_center_chat(
         );
     }
 
-    let comp_focused = view.focus == FocusPane::CenterComposer;
-    render_horizontal_rule(frame, chunks[2], th.rule_style(comp_focused));
+    if collapsed_dock_h > 0 {
+        crate::ui::question_dock::render_question_dock_collapsed(
+            frame, chunks[2], replica, view, th, hit_map,
+        );
+    }
 
-    if status_chips_h > 0 {
-        let chips_inner = inner_h_margin(chunks[3]);
+    let comp_focused = !dock_expanded && view.focus == FocusPane::CenterComposer;
+    if !dock_expanded {
+        render_horizontal_rule(frame, chunks[3], th.rule_style(comp_focused));
+    }
+
+    if !dock_expanded && status_chips_h > 0 {
+        let chips_inner = inner_h_margin(chunks[4]);
         let mut chip_spans = Vec::new();
         if let Some(s) = summary {
             if let Some(ref gw) = s.gw_status {
@@ -1622,32 +1652,54 @@ pub fn render_center_chat(
         );
     }
 
-    let comp_inner = inner_h_margin(chunks[4]);
-    frame.render_widget(
-        Paragraph::new(comp_lines).style(th.canvas_style()),
-        comp_inner,
-    );
-    if !modal.is_open() && comp_focused && comp_inner.width > 2 {
-        let cx = comp_inner.x + 2 + (ed_cur_col as u16).min(comp_inner.width.saturating_sub(3));
-        let cy = comp_inner.y + (ed_cur_row as u16).min(comp_inner.height.saturating_sub(1));
-        frame.set_cursor_position((cx, cy));
+    if let AppModal::Elicitation {
+        request_id,
+        values,
+        text_editor,
+        ui,
+        ..
+    } = modal
+    {
+        crate::ui::question_dock::render_question_dock_expanded(
+            frame,
+            chunks[5],
+            replica,
+            view,
+            request_id,
+            values,
+            text_editor,
+            ui,
+            th,
+            hit_map,
+        );
+    } else {
+        let comp_inner = inner_h_margin(chunks[5]);
+        frame.render_widget(
+            Paragraph::new(comp_lines).style(th.canvas_style()),
+            comp_inner,
+        );
+        if !modal.is_open() && comp_focused && comp_inner.width > 2 {
+            let cx = comp_inner.x + 2 + (ed_cur_col as u16).min(comp_inner.width.saturating_sub(3));
+            let cy = comp_inner.y + (ed_cur_row as u16).min(comp_inner.height.saturating_sub(1));
+            frame.set_cursor_position((cx, cy));
+        }
     }
 
-    render_horizontal_rule(frame, chunks[5], th.rule_style(comp_focused));
+    render_horizontal_rule(frame, chunks[6], th.rule_style(comp_focused));
     render_footer_bar(
         frame,
-        inner_h_margin(chunks[6]),
+        inner_h_margin(chunks[7]),
         replica,
         view,
         th,
         short_mode,
     );
 
-    if include_inline_quota_footer && chunks[7].height >= 4 {
+    if include_inline_quota_footer && chunks[8].height >= 4 {
         let f_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(3)])
-            .split(chunks[7]);
+            .split(chunks[8]);
         render_horizontal_rule(frame, f_chunks[0], th.rule_style(false));
         render_pinned_quota_hud(
             frame,

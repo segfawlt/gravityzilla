@@ -13,19 +13,265 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, HubCommand};
 use crate::commands::{ClipTarget, GwCmdAction, ModeCmdAction, SlashCommand};
-use crate::state::modal::{AppModal, TriageEditorField};
-use crate::state::view::{DisplaySwitcherItem, FocusPane, PickerRow, RightDockMode};
+use crate::state::modal::{AppModal, ElicitationUiState, TriageEditorField};
+use crate::state::view::{DisplaySwitcherItem, ElicitationHit, FocusPane, PickerRow, RightDockMode};
+use crate::ui::question_dock::{
+    ElicitStep, build_elicit_steps, is_confirm_tab, is_other_option, step_option_count,
+    total_tabs, validate_elicitation_values,
+};
 use crate::widgets::picker_state::{PickerConfigTab, move_item_in_order, step_effort_opt};
 use crate::widgets::switcher_state::{SwitcherMode, parse_switcher_query};
 use crate::widgets::word_edit::TextEditor;
 
-pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+fn remove_inline_other_option(
+    req: &agy_protocol::session::ElicitationRequest,
+    step: ElicitStep,
+    vals: &mut BTreeMap<String, serde_json::Value>,
+) {
+    if let ElicitStep::Choice {
+        field_idx,
+        other_inline_option_idx: Some(oi),
+        ..
+    } = step
+        && let Some(choice_field) = req.fields.get(field_idx)
+        && let ElicitFieldKind::Enum { options, multi } = &choice_field.kind
+        && let Some(other_lbl) = options.get(oi)
+    {
+        if *multi {
+            if let Some(serde_json::Value::Array(arr)) = vals.get_mut(&choice_field.name) {
+                arr.retain(|v| v.as_str() != Some(other_lbl.as_str()));
+            }
+        } else if vals.get(&choice_field.name).and_then(serde_json::Value::as_str)
+            == Some(other_lbl.as_str())
+        {
+            vals.remove(&choice_field.name);
+        }
+    }
+}
+
+fn commit_elicit_editor_for_step(
+    req: &agy_protocol::session::ElicitationRequest,
+    step: ElicitStep,
+    custom_editing: bool,
+    vals: &mut BTreeMap<String, serde_json::Value>,
+    ed: &TextEditor,
+) {
+    if custom_editing {
+        if let Some(other_idx) = step.other_field_idx()
+            && let Some(other_field) = req.fields.get(other_idx)
+        {
+            let trimmed = ed.text.trim();
+            if trimmed.is_empty() {
+                vals.remove(&other_field.name);
+                remove_inline_other_option(req, step, vals);
+            } else {
+                vals.insert(
+                    other_field.name.clone(),
+                    serde_json::Value::String(ed.text.clone()),
+                );
+                if let ElicitStep::Choice {
+                    field_idx,
+                    other_inline_option_idx,
+                    ..
+                } = step
+                    && let Some(choice_field) = req.fields.get(field_idx)
+                    && let ElicitFieldKind::Enum { options, multi } = &choice_field.kind
+                {
+                    if let Some(oi) = other_inline_option_idx
+                        && let Some(other_lbl) = options.get(oi)
+                    {
+                        if *multi {
+                            let mut set: BTreeSet<String> = vals
+                                .get(&choice_field.name)
+                                .and_then(serde_json::Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            set.insert(other_lbl.clone());
+                            let ordered: Vec<serde_json::Value> = options
+                                .iter()
+                                .filter(|o| set.contains(o.as_str()))
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect();
+                            vals.insert(
+                                choice_field.name.clone(),
+                                serde_json::Value::Array(ordered),
+                            );
+                        } else {
+                            vals.insert(
+                                choice_field.name.clone(),
+                                serde_json::Value::String(other_lbl.clone()),
+                            );
+                        }
+                    } else if !*multi {
+                        vals.remove(&choice_field.name);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let Some(field) = req.fields.get(step.field_idx()) else {
+        return;
+    };
+    match field.kind {
+        ElicitFieldKind::Text { .. } => {
+            if ed.text.is_empty() {
+                vals.remove(&field.name);
+            } else {
+                vals.insert(
+                    field.name.clone(),
+                    serde_json::Value::String(ed.text.clone()),
+                );
+            }
+        }
+        ElicitFieldKind::Number => {
+            let raw = ed.text.trim();
+            if raw.is_empty() {
+                vals.remove(&field.name);
+            } else if let Ok(int_val) = raw.parse::<i64>() {
+                vals.insert(
+                    field.name.clone(),
+                    serde_json::Value::Number(serde_json::Number::from(int_val)),
+                );
+            } else {
+                let val = raw
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or_else(|| serde_json::Value::String(raw.to_string()));
+                vals.insert(field.name.clone(), val);
+            }
+        }
+        ElicitFieldKind::Boolean | ElicitFieldKind::Enum { .. } => {}
+    }
+}
+
+fn load_elicit_editor_for_step(
+    req: &agy_protocol::session::ElicitationRequest,
+    step: ElicitStep,
+    custom_editing: bool,
+    vals: &BTreeMap<String, serde_json::Value>,
+    ed: &mut TextEditor,
+) {
+    let target_idx = if custom_editing {
+        step.other_field_idx()
+    } else {
+        matches!(step, ElicitStep::Text { .. } | ElicitStep::Number { .. })
+            .then_some(step.field_idx())
+    };
+    let Some(field) = target_idx.and_then(|idx| req.fields.get(idx)) else {
+        ed.clear();
+        return;
+    };
+    let text = match vals.get(&field.name) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    ed.set_text(text);
+}
+
+fn switch_elicit_tab(
+    req: Option<&agy_protocol::session::ElicitationRequest>,
+    steps: &[ElicitStep],
+    target_tab: usize,
+    field_idx: &mut usize,
+    vals: &mut BTreeMap<String, serde_json::Value>,
+    ed: &mut TextEditor,
+    ui: &mut ElicitationUiState,
+) {
+    if let Some(r) = req
+        && !is_confirm_tab(steps, ui.active_tab)
+        && let Some(cur_step) = steps.get(ui.active_tab).copied()
+    {
+        commit_elicit_editor_for_step(r, cur_step, ui.custom_editing, vals, ed);
+    }
+    let count = total_tabs(steps);
+    let next = target_tab.min(count.saturating_sub(1));
+    ui.active_tab = next;
+    ui.custom_editing = false;
+    ui.option_cursor = 0;
+    ui.list_scroll = 0;
+    ui.follow_focus = true;
+    ui.validation_error = None;
+    if let Some(r) = req
+        && !is_confirm_tab(steps, next)
+        && let Some(next_step) = steps.get(next).copied()
+    {
+        *field_idx = next_step.field_idx();
+        load_elicit_editor_for_step(r, next_step, false, vals, ed);
+    } else {
+        ed.clear();
+    }
+}
+
+fn toggle_multi_option(
+    field_name: &str,
+    options: &[String],
+    opt_idx: usize,
+    vals: &mut BTreeMap<String, serde_json::Value>,
+) {
+    let Some(target_opt) = options.get(opt_idx) else {
+        return;
+    };
+    let mut selected: BTreeSet<String> = vals
+        .get(field_name)
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !selected.remove(target_opt) {
+        selected.insert(target_opt.clone());
+    }
+    let ordered: Vec<serde_json::Value> = options
+        .iter()
+        .filter(|o| selected.contains(o.as_str()))
+        .cloned()
+        .map(serde_json::Value::String)
+        .collect();
+    vals.insert(field_name.to_string(), serde_json::Value::Array(ordered));
+}
+
+fn pick_single_choice(
+    req: &agy_protocol::session::ElicitationRequest,
+    step: ElicitStep,
+    opt_idx: usize,
+    vals: &mut BTreeMap<String, serde_json::Value>,
+) {
+    let Some(field) = req.fields.get(step.field_idx()) else {
+        return;
+    };
+    if let ElicitFieldKind::Enum { options, multi: false } = &field.kind
+        && let Some(chosen) = options.get(opt_idx)
+    {
+        vals.insert(field.name.clone(), serde_json::Value::String(chosen.clone()));
+        if !is_other_option(req, step, opt_idx)
+            && let Some(other_idx) = step.other_field_idx()
+            && let Some(other_field) = req.fields.get(other_idx)
+        {
+            vals.remove(&other_field.name);
+        }
+    }
+}
+
+fn try_submit_elicitation(app: &mut App) -> Vec<HubCommand> {
     let AppModal::Elicitation {
         request_id,
         field_idx,
         values,
         text_editor,
+        ui,
     } = &mut app.modal
     else {
         return Vec::new();
@@ -37,9 +283,357 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
         .iter()
         .find(|r| r.request_id == req_id)
         .cloned();
-    let field_count = req_opt.as_ref().map(|r| r.fields.len()).unwrap_or(0);
+    if let Some(ref req) = req_opt {
+        let steps = build_elicit_steps(&req.fields);
+        if !is_confirm_tab(&steps, ui.active_tab)
+            && let Some(cur_step) = steps.get(ui.active_tab).copied()
+        {
+            commit_elicit_editor_for_step(req, cur_step, ui.custom_editing, values, text_editor);
+        }
+        if let Err((fail_step, msg)) = validate_elicitation_values(req, values) {
+            if fail_step != ui.active_tab {
+                switch_elicit_tab(Some(req), &steps, fail_step, field_idx, values, text_editor, ui);
+            }
+            ui.validation_error = Some(msg);
+            return Vec::new();
+        }
+    }
+    let accepted_values = values.clone();
+    app.view.collapsed_elicitations.remove(&req_id);
+    app.modal = AppModal::None;
+    vec![HubCommand::ReplyElicitation {
+        request_id: req_id,
+        req: ElicitationReplyRequest {
+            action: ElicitationReplyAction::Accept,
+            values: accepted_values,
+        },
+    }]
+}
 
-    if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+pub(crate) fn commit_current_elicitation_editor(app: &mut App) {
+    let AppModal::Elicitation {
+        request_id,
+        values,
+        text_editor,
+        ui,
+        ..
+    } = &mut app.modal
+    else {
+        return;
+    };
+    let Some(req) = app
+        .replica
+        .pending_elicitations
+        .iter()
+        .find(|r| r.request_id == *request_id)
+        .cloned()
+    else {
+        return;
+    };
+    let steps = build_elicit_steps(&req.fields);
+    if !is_confirm_tab(&steps, ui.active_tab)
+        && let Some(step) = steps.get(ui.active_tab).copied()
+    {
+        commit_elicit_editor_for_step(&req, step, ui.custom_editing, values, text_editor);
+    }
+}
+
+fn select_elicitation_option(app: &mut App, opt_idx: usize, auto_advance: bool) -> Vec<HubCommand> {
+    let should_submit = {
+        let AppModal::Elicitation {
+            request_id,
+            field_idx,
+            values,
+            text_editor,
+            ui,
+        } = &mut app.modal
+        else {
+            return Vec::new();
+        };
+        let Some(req) = app
+            .replica
+            .pending_elicitations
+            .iter()
+            .find(|r| r.request_id == *request_id)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let steps = build_elicit_steps(&req.fields);
+        if is_confirm_tab(&steps, ui.active_tab) {
+            return Vec::new();
+        }
+        let Some(step) = steps.get(ui.active_tab).copied() else {
+            return Vec::new();
+        };
+        let opt_count = step_option_count(&req, step);
+        if opt_idx >= opt_count {
+            return Vec::new();
+        }
+        ui.option_cursor = opt_idx;
+        ui.follow_focus = true;
+        ui.validation_error = None;
+        match step {
+            ElicitStep::Choice {
+                field_idx: fidx,
+                other_field_idx,
+                ..
+            } => {
+                let Some(field) = req.fields.get(fidx) else {
+                    return Vec::new();
+                };
+                let ElicitFieldKind::Enum { options, multi } = &field.kind else {
+                    return Vec::new();
+                };
+                if is_other_option(&req, step, opt_idx) {
+                    if *multi
+                        && let Some(oi) = other_field_idx
+                        && let Some(other_field) = req.fields.get(oi)
+                        && let Some(serde_json::Value::String(existing)) =
+                            values.get(&other_field.name)
+                        && !existing.trim().is_empty()
+                        && !auto_advance
+                    {
+                        values.remove(&other_field.name);
+                        remove_inline_other_option(&req, step, values);
+                        return Vec::new();
+                    }
+                    ui.custom_editing = true;
+                    load_elicit_editor_for_step(&req, step, true, values, text_editor);
+                    return Vec::new();
+                }
+                if ui.custom_editing {
+                    commit_elicit_editor_for_step(&req, step, true, values, text_editor);
+                    ui.custom_editing = false;
+                }
+                if *multi {
+                    toggle_multi_option(&field.name, options, opt_idx, values);
+                    false
+                } else {
+                    pick_single_choice(&req, step, opt_idx, values);
+                    if auto_advance {
+                        if steps.len() == 1 {
+                            true
+                        } else {
+                            let next_tab = ui.active_tab + 1;
+                            switch_elicit_tab(
+                                Some(&req),
+                                &steps,
+                                next_tab,
+                                field_idx,
+                                values,
+                                text_editor,
+                                ui,
+                            );
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+            ElicitStep::Boolean { field_idx: fidx } => {
+                let Some(field) = req.fields.get(fidx) else {
+                    return Vec::new();
+                };
+                values.insert(field.name.clone(), serde_json::Value::Bool(opt_idx == 0));
+                if auto_advance {
+                    if steps.len() == 1 {
+                        true
+                    } else {
+                        let next_tab = ui.active_tab + 1;
+                        switch_elicit_tab(
+                            Some(&req),
+                            &steps,
+                            next_tab,
+                            field_idx,
+                            values,
+                            text_editor,
+                            ui,
+                        );
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+    if should_submit {
+        try_submit_elicitation(app)
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn handle_elicitation_click(app: &mut App, hit: ElicitationHit) -> Vec<HubCommand> {
+    match hit {
+        ElicitationHit::ToggleCollapse => {
+            crate::reduce::action::collapse_elicitation_modal(app);
+            Vec::new()
+        }
+        ElicitationHit::Dismiss => {
+            let AppModal::Elicitation { request_id, .. } =
+                std::mem::replace(&mut app.modal, AppModal::None)
+            else {
+                return Vec::new();
+            };
+            app.view.collapsed_elicitations.remove(&request_id);
+            vec![HubCommand::ReplyElicitation {
+                request_id,
+                req: ElicitationReplyRequest {
+                    action: ElicitationReplyAction::Cancel,
+                    values: BTreeMap::new(),
+                },
+            }]
+        }
+        ElicitationHit::Submit => try_submit_elicitation(app),
+        ElicitationHit::Tab(idx) => {
+            let AppModal::Elicitation {
+                request_id,
+                field_idx,
+                values,
+                text_editor,
+                ui,
+            } = &mut app.modal
+            else {
+                return Vec::new();
+            };
+            let req = app
+                .replica
+                .pending_elicitations
+                .iter()
+                .find(|r| r.request_id == *request_id)
+                .cloned();
+            let steps = req
+                .as_ref()
+                .map(|r| build_elicit_steps(&r.fields))
+                .unwrap_or_default();
+            switch_elicit_tab(req.as_ref(), &steps, idx, field_idx, values, text_editor, ui);
+            Vec::new()
+        }
+        ElicitationHit::PrevTab | ElicitationHit::NextTab => {
+            let AppModal::Elicitation {
+                request_id,
+                field_idx,
+                values,
+                text_editor,
+                ui,
+            } = &mut app.modal
+            else {
+                return Vec::new();
+            };
+            let req = app
+                .replica
+                .pending_elicitations
+                .iter()
+                .find(|r| r.request_id == *request_id)
+                .cloned();
+            let steps = req
+                .as_ref()
+                .map(|r| build_elicit_steps(&r.fields))
+                .unwrap_or_default();
+            let cnt = total_tabs(&steps);
+            let target = if hit == ElicitationHit::NextTab {
+                (ui.active_tab + 1) % cnt
+            } else {
+                (ui.active_tab + cnt - 1) % cnt
+            };
+            switch_elicit_tab(req.as_ref(), &steps, target, field_idx, values, text_editor, ui);
+            Vec::new()
+        }
+        ElicitationHit::Option(oi) => select_elicitation_option(app, oi, true),
+        ElicitationHit::CustomInput => {
+            let AppModal::Elicitation {
+                request_id,
+                values,
+                text_editor,
+                ui,
+                ..
+            } = &mut app.modal
+            else {
+                return Vec::new();
+            };
+            let Some(req) = app
+                .replica
+                .pending_elicitations
+                .iter()
+                .find(|r| r.request_id == *request_id)
+                .cloned()
+            else {
+                return Vec::new();
+            };
+            let steps = build_elicit_steps(&req.fields);
+            if let Some(step) = steps.get(ui.active_tab).copied()
+                && let ElicitStep::Choice {
+                    field_idx: fidx,
+                    other_field_idx: Some(_),
+                    other_inline_option_idx,
+                } = step
+            {
+                let opt_pos = other_inline_option_idx.unwrap_or_else(|| {
+                    req.fields
+                        .get(fidx)
+                        .and_then(|f| match &f.kind {
+                            ElicitFieldKind::Enum { options, .. } => Some(options.len()),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                });
+                ui.option_cursor = opt_pos;
+                ui.custom_editing = true;
+                ui.follow_focus = true;
+                load_elicit_editor_for_step(&req, step, true, values, text_editor);
+            }
+            Vec::new()
+        }
+    }
+}
+
+pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let (req_id, req_opt, steps, active_tab, custom_editing) = {
+        let AppModal::Elicitation { request_id, ui, .. } = &app.modal else {
+            return Vec::new();
+        };
+        let req_opt = app
+            .replica
+            .pending_elicitations
+            .iter()
+            .find(|r| r.request_id == *request_id)
+            .cloned();
+        let steps = req_opt
+            .as_ref()
+            .map(|r| build_elicit_steps(&r.fields))
+            .unwrap_or_default();
+        (
+            request_id.clone(),
+            req_opt,
+            steps,
+            ui.active_tab,
+            ui.custom_editing,
+        )
+    };
+
+    let confirm = is_confirm_tab(&steps, active_tab);
+    let active_step = if confirm {
+        None
+    } else {
+        steps.get(active_tab).copied()
+    };
+    let is_typing = custom_editing
+        || matches!(
+            active_step,
+            Some(ElicitStep::Text { .. } | ElicitStep::Number { .. })
+        );
+    let opt_count = match (&req_opt, active_step) {
+        (Some(req), Some(step)) => step_option_count(req, step),
+        _ => 0,
+    };
+
+    if ctrl && !is_typing && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        app.view.collapsed_elicitations.remove(&req_id);
         app.modal = AppModal::None;
         return vec![HubCommand::ReplyElicitation {
             request_id: req_id,
@@ -50,69 +644,24 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
         }];
     }
 
-    let commit_editor = |fidx: usize,
-                         vals: &mut BTreeMap<String, serde_json::Value>,
-                         ed: &TextEditor| {
-        let Some(ref req) = req_opt else {
-            return;
-        };
-        let Some(field) = req.fields.get(fidx) else {
-            return;
-        };
-        match field.kind {
-            ElicitFieldKind::Text { .. } => {
-                vals.insert(
-                    field.name.clone(),
-                    serde_json::Value::String(ed.text.clone()),
-                );
-            }
-            ElicitFieldKind::Number => {
-                let raw = ed.text.trim();
-                if raw.is_empty() {
-                    vals.remove(&field.name);
-                } else if let Ok(int_val) = raw.parse::<i64>() {
-                    vals.insert(
-                        field.name.clone(),
-                        serde_json::Value::Number(serde_json::Number::from(int_val)),
-                    );
-                } else {
-                    let val = raw
-                        .parse::<f64>()
-                        .ok()
-                        .and_then(serde_json::Number::from_f64)
-                        .map(serde_json::Value::Number)
-                        .unwrap_or_else(|| serde_json::Value::String(raw.to_string()));
-                    vals.insert(field.name.clone(), val);
-                }
-            }
-            ElicitFieldKind::Boolean | ElicitFieldKind::Enum { .. } => {}
-        }
-    };
-
-    let load_editor = |fidx: usize,
-                       vals: &BTreeMap<String, serde_json::Value>,
-                       ed: &mut TextEditor| {
-        let Some(ref req) = req_opt else {
-            ed.clear();
-            return;
-        };
-        let Some(field) = req.fields.get(fidx) else {
-            ed.clear();
-            return;
-        };
-        let text = match vals.get(&field.name) {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
-        ed.set_text(text);
-        if matches!(field.kind, ElicitFieldKind::Enum { multi: true, .. }) {
-            ed.cursor = 0;
-        }
-    };
-
     match key.code {
         KeyCode::Esc => {
+            if custom_editing {
+                if let AppModal::Elicitation {
+                    values,
+                    text_editor,
+                    ui,
+                    ..
+                } = &mut app.modal
+                {
+                    if let (Some(req), Some(step)) = (&req_opt, active_step) {
+                        commit_elicit_editor_for_step(req, step, true, values, text_editor);
+                    }
+                    ui.custom_editing = false;
+                }
+                return Vec::new();
+            }
+            app.view.collapsed_elicitations.remove(&req_id);
             app.modal = AppModal::None;
             vec![HubCommand::ReplyElicitation {
                 request_id: req_id,
@@ -122,157 +671,378 @@ pub(crate) fn handle_elicitation_key(app: &mut App, key: KeyEvent) -> Vec<HubCom
                 },
             }]
         }
-        KeyCode::Tab | KeyCode::Down => {
-            commit_editor(*field_idx, values, text_editor);
-            if field_count > 0 {
-                *field_idx = (*field_idx + 1) % field_count;
-                load_editor(*field_idx, values, text_editor);
+        KeyCode::Tab => {
+            if steps.len() > 1
+                && let AppModal::Elicitation {
+                    field_idx,
+                    values,
+                    text_editor,
+                    ui,
+                    ..
+                } = &mut app.modal
+            {
+                let cnt = total_tabs(&steps);
+                switch_elicit_tab(
+                    req_opt.as_ref(),
+                    &steps,
+                    (ui.active_tab + 1) % cnt,
+                    field_idx,
+                    values,
+                    text_editor,
+                    ui,
+                );
             }
             Vec::new()
         }
-        KeyCode::BackTab | KeyCode::Up => {
-            commit_editor(*field_idx, values, text_editor);
-            if field_count > 0 {
-                *field_idx = (*field_idx + field_count - 1) % field_count;
-                load_editor(*field_idx, values, text_editor);
+        KeyCode::BackTab => {
+            if steps.len() > 1
+                && let AppModal::Elicitation {
+                    field_idx,
+                    values,
+                    text_editor,
+                    ui,
+                    ..
+                } = &mut app.modal
+            {
+                let cnt = total_tabs(&steps);
+                switch_elicit_tab(
+                    req_opt.as_ref(),
+                    &steps,
+                    (ui.active_tab + cnt - 1) % cnt,
+                    field_idx,
+                    values,
+                    text_editor,
+                    ui,
+                );
+            }
+            Vec::new()
+        }
+        KeyCode::Left | KeyCode::Char('h') if !is_typing && !ctrl => {
+            if let AppModal::Elicitation {
+                field_idx,
+                values,
+                text_editor,
+                ui,
+                ..
+            } = &mut app.modal
+            {
+                if steps.len() > 1 {
+                    let cnt = total_tabs(&steps);
+                    switch_elicit_tab(
+                        req_opt.as_ref(),
+                        &steps,
+                        (ui.active_tab + cnt - 1) % cnt,
+                        field_idx,
+                        values,
+                        text_editor,
+                        ui,
+                    );
+                } else if opt_count > 0 {
+                    ui.option_cursor = (ui.option_cursor + opt_count - 1) % opt_count;
+                    ui.follow_focus = true;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Right | KeyCode::Char('l') if !is_typing && !ctrl => {
+            if let AppModal::Elicitation {
+                field_idx,
+                values,
+                text_editor,
+                ui,
+                ..
+            } = &mut app.modal
+            {
+                if steps.len() > 1 {
+                    let cnt = total_tabs(&steps);
+                    switch_elicit_tab(
+                        req_opt.as_ref(),
+                        &steps,
+                        (ui.active_tab + 1) % cnt,
+                        field_idx,
+                        values,
+                        text_editor,
+                        ui,
+                    );
+                } else if opt_count > 0 {
+                    ui.option_cursor = (ui.option_cursor + 1) % opt_count;
+                    ui.follow_focus = true;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Up if custom_editing => {
+            if let AppModal::Elicitation {
+                values,
+                text_editor,
+                ui,
+                ..
+            } = &mut app.modal
+            {
+                if let (Some(req), Some(step)) = (&req_opt, active_step) {
+                    commit_elicit_editor_for_step(req, step, true, values, text_editor);
+                }
+                ui.custom_editing = false;
+                ui.follow_focus = true;
+                if opt_count > 0 {
+                    ui.option_cursor = ui.option_cursor.saturating_sub(1);
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Up | KeyCode::Char('k') if !is_typing && !ctrl => {
+            if let AppModal::Elicitation {
+                request_id,
+                values,
+                ui,
+                ..
+            } = &mut app.modal
+            {
+                if confirm {
+                    let max_s = app
+                        .view
+                        .hit_map
+                        .elicitation_dock_rect
+                        .map(|rect| {
+                            let th = crate::theme::ThemeStyles::from_palette(
+                                crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+                            );
+                            crate::ui::question_dock::dock_max_scroll(
+                                &app.replica,
+                                request_id,
+                                values,
+                                ui,
+                                rect,
+                                &th,
+                            )
+                        })
+                        .unwrap_or(1024);
+                    ui.follow_focus = false;
+                    ui.list_scroll = ui.list_scroll.min(max_s).saturating_sub(1);
+                } else if opt_count > 0 {
+                    ui.option_cursor = (ui.option_cursor + opt_count - 1) % opt_count;
+                    ui.follow_focus = true;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Down | KeyCode::Char('j') if !is_typing && !ctrl => {
+            if let AppModal::Elicitation {
+                request_id,
+                values,
+                ui,
+                ..
+            } = &mut app.modal
+            {
+                if confirm {
+                    let max_s = app
+                        .view
+                        .hit_map
+                        .elicitation_dock_rect
+                        .map(|rect| {
+                            let th = crate::theme::ThemeStyles::from_palette(
+                                crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+                            );
+                            crate::ui::question_dock::dock_max_scroll(
+                                &app.replica,
+                                request_id,
+                                values,
+                                ui,
+                                rect,
+                                &th,
+                            )
+                        })
+                        .unwrap_or(1024);
+                    ui.follow_focus = false;
+                    ui.list_scroll = ui.list_scroll.saturating_add(1).min(max_s);
+                } else if opt_count > 0 {
+                    ui.option_cursor = (ui.option_cursor + 1) % opt_count;
+                    ui.follow_focus = true;
+                }
+            }
+            Vec::new()
+        }
+        KeyCode::Char(ch @ '1'..='9') if !ctrl && !is_typing && !confirm => {
+            let idx = usize::from((ch as u8) - b'1');
+            if idx < opt_count {
+                return select_elicitation_option(app, idx, true);
+            }
+            Vec::new()
+        }
+        KeyCode::Char(' ') if !is_typing && !confirm => {
+            let cur_opt = match &app.modal {
+                AppModal::Elicitation { ui, .. } => ui.option_cursor,
+                _ => 0,
+            };
+            if opt_count > 0 {
+                return select_elicitation_option(app, cur_opt.min(opt_count - 1), false);
             }
             Vec::new()
         }
         KeyCode::Enter => {
-            commit_editor(*field_idx, values, text_editor);
-            let accepted_values = values.clone();
-            app.modal = AppModal::None;
-            vec![HubCommand::ReplyElicitation {
-                request_id: req_id,
-                req: ElicitationReplyRequest {
-                    action: ElicitationReplyAction::Accept,
-                    values: accepted_values,
-                },
-            }]
-        }
-        KeyCode::Char(' ') => {
-            if let Some(field) = req_opt.as_ref().and_then(|r| r.fields.get(*field_idx)) {
-                match &field.kind {
-                    ElicitFieldKind::Boolean => {
-                        let cur = values
-                            .get(&field.name)
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
-                        values.insert(field.name.clone(), serde_json::Value::Bool(!cur));
-                        return Vec::new();
-                    }
-                    ElicitFieldKind::Enum { options, multi } => {
-                        if !options.is_empty() {
-                            if *multi {
-                                let opt_idx = text_editor.cursor % options.len();
-                                let target_opt = &options[opt_idx];
-                                let mut selected: BTreeSet<String> = values
-                                    .get(&field.name)
-                                    .and_then(serde_json::Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(serde_json::Value::as_str)
-                                            .map(str::to_string)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if !selected.remove(target_opt) {
-                                    selected.insert(target_opt.clone());
-                                }
-                                let ordered: Vec<serde_json::Value> = options
-                                    .iter()
-                                    .filter(|o| selected.contains(o.as_str()))
-                                    .cloned()
-                                    .map(serde_json::Value::String)
-                                    .collect();
-                                values
-                                    .insert(field.name.clone(), serde_json::Value::Array(ordered));
-                            } else {
-                                let cur = values
-                                    .get(&field.name)
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("");
-                                let idx = options.iter().position(|o| o == cur).unwrap_or(0);
-                                let next = options[(idx + 1) % options.len()].clone();
-                                values.insert(field.name.clone(), serde_json::Value::String(next));
-                            }
-                        }
-                        return Vec::new();
-                    }
-                    _ => {}
-                }
+            if confirm || steps.is_empty() {
+                return try_submit_elicitation(app);
             }
-            text_editor.insert_char(' ');
-            commit_editor(*field_idx, values, text_editor);
-            Vec::new()
-        }
-        _ => {
-            if let Some(kind) = req_opt
-                .as_ref()
-                .and_then(|r| r.fields.get(*field_idx))
-                .map(|f| &f.kind)
-            {
-                match kind {
-                    ElicitFieldKind::Boolean => return Vec::new(),
-                    ElicitFieldKind::Enum { options, multi } => {
-                        if *multi && !options.is_empty() {
-                            let field_name = req_opt.as_ref().unwrap().fields[*field_idx].name.clone();
-                            match key.code {
-                                KeyCode::Left | KeyCode::Char('h') => {
-                                    let cur = text_editor.cursor % options.len();
-                                    text_editor.cursor = (cur + options.len() - 1) % options.len();
-                                }
-                                KeyCode::Right | KeyCode::Char('l') => {
-                                    let cur = text_editor.cursor % options.len();
-                                    text_editor.cursor = (cur + 1) % options.len();
-                                }
-                                KeyCode::Char(ch @ '1'..='9') if !ctrl => {
-                                    let idx = usize::from((ch as u8) - b'1');
-                                    if let Some(target_opt) = options.get(idx) {
-                                        text_editor.cursor = idx;
-                                        let mut selected: BTreeSet<String> = values
-                                            .get(&field_name)
-                                            .and_then(serde_json::Value::as_array)
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .filter_map(serde_json::Value::as_str)
-                                                    .map(str::to_string)
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                        if !selected.remove(target_opt) {
-                                            selected.insert(target_opt.clone());
-                                        }
-                                        let ordered: Vec<serde_json::Value> = options
-                                            .iter()
-                                            .filter(|o| selected.contains(o.as_str()))
-                                            .cloned()
-                                            .map(serde_json::Value::String)
-                                            .collect();
-                                        values.insert(
-                                            field_name,
-                                            serde_json::Value::Array(ordered),
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
+            let Some(step) = active_step else {
+                return try_submit_elicitation(app);
+            };
+            if custom_editing {
+                let should_submit = {
+                    let AppModal::Elicitation {
+                        field_idx,
+                        values,
+                        text_editor,
+                        ui,
+                        ..
+                    } = &mut app.modal
+                    else {
                         return Vec::new();
+                    };
+                    let trimmed_non_empty = !text_editor.text.trim().is_empty();
+                    let is_multi = req_opt
+                        .as_ref()
+                        .and_then(|r| r.fields.get(step.field_idx()))
+                        .is_some_and(|f| {
+                            matches!(f.kind, ElicitFieldKind::Enum { multi: true, .. })
+                        });
+                    if let Some(ref req) = req_opt {
+                        commit_elicit_editor_for_step(req, step, true, values, text_editor);
                     }
-                    _ => {}
+                    ui.custom_editing = false;
+                    ui.follow_focus = true;
+                    ui.validation_error = None;
+                    if !is_multi && trimmed_non_empty {
+                        if steps.len() == 1 {
+                            true
+                        } else {
+                            switch_elicit_tab(
+                                req_opt.as_ref(),
+                                &steps,
+                                ui.active_tab + 1,
+                                field_idx,
+                                values,
+                                text_editor,
+                                ui,
+                            );
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_submit {
+                    return try_submit_elicitation(app);
                 }
-            }
-            if crate::input::keymap::apply_readline_key(text_editor, key, app.view.kitty_enhanced) {
-                commit_editor(*field_idx, values, text_editor);
                 return Vec::new();
             }
-            if let KeyCode::Char(ch) = key.code
-                && !ctrl
-                && !ch.is_control()
-            {
-                text_editor.insert_char(ch);
-                commit_editor(*field_idx, values, text_editor);
+            match step {
+                ElicitStep::Choice { field_idx: fidx, .. } => {
+                    let is_multi = req_opt
+                        .as_ref()
+                        .and_then(|r| r.fields.get(fidx))
+                        .is_some_and(|f| {
+                            matches!(f.kind, ElicitFieldKind::Enum { multi: true, .. })
+                        });
+                    let cur_opt = match &app.modal {
+                        AppModal::Elicitation { ui, .. } => ui.option_cursor,
+                        _ => 0,
+                    };
+                    let on_other = req_opt
+                        .as_ref()
+                        .is_some_and(|r| is_other_option(r, step, cur_opt));
+                    if on_other {
+                        return select_elicitation_option(app, cur_opt, true);
+                    }
+                    if is_multi {
+                        if steps.len() == 1 || opt_count == 0 {
+                            return try_submit_elicitation(app);
+                        }
+                        if let AppModal::Elicitation {
+                            field_idx,
+                            values,
+                            text_editor,
+                            ui,
+                            ..
+                        } = &mut app.modal
+                        {
+                            switch_elicit_tab(
+                                req_opt.as_ref(),
+                                &steps,
+                                ui.active_tab + 1,
+                                field_idx,
+                                values,
+                                text_editor,
+                                ui,
+                            );
+                        }
+                        Vec::new()
+                    } else if opt_count > 0 {
+                        select_elicitation_option(app, cur_opt.min(opt_count - 1), true)
+                    } else {
+                        try_submit_elicitation(app)
+                    }
+                }
+                ElicitStep::Boolean { .. } => {
+                    let cur_opt = match &app.modal {
+                        AppModal::Elicitation { ui, .. } => ui.option_cursor,
+                        _ => 0,
+                    };
+                    select_elicitation_option(app, cur_opt.min(1), true)
+                }
+                ElicitStep::Text { .. } | ElicitStep::Number { .. } => {
+                    if steps.len() == 1 {
+                        return try_submit_elicitation(app);
+                    }
+                    if let AppModal::Elicitation {
+                        field_idx,
+                        values,
+                        text_editor,
+                        ui,
+                        ..
+                    } = &mut app.modal
+                    {
+                        switch_elicit_tab(
+                            req_opt.as_ref(),
+                            &steps,
+                            ui.active_tab + 1,
+                            field_idx,
+                            values,
+                            text_editor,
+                            ui,
+                        );
+                    }
+                    Vec::new()
+                }
+            }
+        }
+        _ => {
+            if !is_typing {
+                return Vec::new();
+            }
+            let AppModal::Elicitation {
+                values,
+                text_editor,
+                ui,
+                ..
+            } = &mut app.modal
+            else {
+                return Vec::new();
+            };
+            let changed =
+                crate::input::keymap::apply_readline_key(text_editor, key, app.view.kitty_enhanced)
+                    || match key.code {
+                        KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                            text_editor.insert_char(ch);
+                            true
+                        }
+                        _ => false,
+                    };
+            if changed {
+                ui.follow_focus = true;
+                ui.validation_error = None;
+                if let (Some(req), Some(step)) = (&req_opt, active_step) {
+                    commit_elicit_editor_for_step(req, step, ui.custom_editing, values, text_editor);
+                }
             }
             Vec::new()
         }

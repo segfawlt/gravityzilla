@@ -190,6 +190,18 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                             us.cursor_idx = *idx;
                         }
                     }
+                    AppModal::Elicitation { .. } => {
+                        let hit = app
+                            .view
+                            .hit_map
+                            .elicitation_hitboxes
+                            .iter()
+                            .find(|(r, _)| rect_contains(*r, col, row))
+                            .map(|(_, h)| *h);
+                        if let Some(h) = hit {
+                            return crate::input::modals::handle_elicitation_click(app, h);
+                        }
+                    }
                     _ => {}
                 }
                 return Vec::new();
@@ -265,6 +277,21 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 app.view.divider_drag_origin = Some(origin);
                 app.view.divider_width_dirty = false;
                 app.view.last_divider_click = Some((side, now_ms));
+                return Vec::new();
+            }
+
+            if app
+                .view
+                .hit_map
+                .elicitation_collapsed_rect
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                if let Some(req) =
+                    crate::ui::question_dock::active_collapsed_elicitation(&app.replica, &app.view)
+                        .cloned()
+                {
+                    crate::reduce::action::expand_elicitation_modal(app, &req);
+                }
                 return Vec::new();
             }
 
