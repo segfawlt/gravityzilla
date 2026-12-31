@@ -46,6 +46,7 @@ pub enum TranscriptPageError {
 
 pub const MAX_TURN_CHECKPOINTS: usize = 50;
 pub const MAX_REVERTED_TURNS: usize = 20;
+pub const PENDING_ACP_EPOCH_SENTINEL: &str = "__pending_acp_epoch__";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
@@ -73,8 +74,12 @@ pub struct PersistedTurnState {
     pub reverted_turns: Vec<RevertedTurnEntry>,
     #[serde(default)]
     pub needs_backend_branch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_fallback_context: bool,
     #[serde(default)]
     pub acp_expected_user_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_epoch_msg_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_through_msg_id: Option<String>,
 }
@@ -84,7 +89,9 @@ impl PersistedTurnState {
         self.checkpoints.is_empty()
             && self.reverted_turns.is_empty()
             && !self.needs_backend_branch
+            && !self.needs_fallback_context
             && self.acp_expected_user_turns.is_none()
+            && self.acp_epoch_msg_id.is_none()
             && self.compacted_through_msg_id.is_none()
     }
 }
@@ -97,7 +104,9 @@ pub struct SessionTranscript {
     pub checkpoints: Vec<TurnCheckpoint>,
     pub reverted_turns: Vec<RevertedTurnEntry>,
     pub needs_backend_branch: bool,
+    pub needs_fallback_context: bool,
     pub acp_expected_user_turns: Option<usize>,
+    pub acp_epoch_msg_id: Option<String>,
     pub compacted_through_msg_id: Option<String>,
 }
 
@@ -110,7 +119,9 @@ impl SessionTranscript {
             checkpoints: Vec::new(),
             reverted_turns: Vec::new(),
             needs_backend_branch: false,
+            needs_fallback_context: false,
             acp_expected_user_turns: None,
+            acp_epoch_msg_id: None,
             compacted_through_msg_id: None,
         }
     }
@@ -147,13 +158,99 @@ impl SessionTranscript {
         }
     }
 
+    fn is_terminal_failure_text(text: &str) -> bool {
+        text.trim() == "[compact cancelled]"
+            || text.contains("ACP worker error:")
+            || text.contains("[Quota exhausted (0%) — paused;")
+    }
+
+    pub fn message_index(&self, id: &str) -> Option<usize> {
+        self.id_index.get(id).copied()
+    }
+
+    pub fn turn_bounds_for_slice(slice: &[ChatMessage]) -> (usize, usize) {
+        let mut max_turns = 0usize;
+        let mut definite_turns = 0usize;
+        let mut saw_any_real_activity = false;
+        let mut i = 0usize;
+        while i < slice.len() {
+            if slice[i].role != MessageRole::User {
+                i += 1;
+                continue;
+            }
+            max_turns += 1;
+            let is_compact = is_compact_prompt_text(&slice[i].text);
+            let mut has_completed_real_text = false;
+            let mut has_real_activity = false;
+            i += 1;
+            while i < slice.len() && slice[i].role != MessageRole::User {
+                let msg = &slice[i];
+                if msg.role == MessageRole::Assistant {
+                    let failed_or_cancelled = Self::is_terminal_failure_text(&msg.text);
+                    if !msg.text.trim().is_empty() && !failed_or_cancelled {
+                        has_completed_real_text = true;
+                        has_real_activity = true;
+                    }
+                    if !failed_or_cancelled
+                        && (msg
+                            .thought
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                            || !msg.tool_calls.is_empty())
+                    {
+                        has_real_activity = true;
+                    }
+                }
+                i += 1;
+            }
+            if !is_compact && has_completed_real_text {
+                definite_turns += 1;
+            }
+            if !is_compact && has_real_activity {
+                saw_any_real_activity = true;
+            }
+        }
+        let min_turns = if definite_turns == 0 && saw_any_real_activity {
+            1
+        } else {
+            definite_turns
+        };
+        (min_turns, max_turns)
+    }
+
+    pub fn expected_acp_user_turn_bounds(&self) -> (usize, usize) {
+        if let Some(ref epoch_id) = self.acp_epoch_msg_id {
+            if epoch_id == PENDING_ACP_EPOCH_SENTINEL {
+                return (0, 0);
+            }
+            if let Some(&start_idx) = self.id_index.get(epoch_id) {
+                return Self::turn_bounds_for_slice(&self.messages[start_idx..]);
+            }
+            return (0, 0);
+        }
+        if let Some(legacy_k) = self.acp_expected_user_turns {
+            if legacy_k == 0 {
+                return (0, 0);
+            }
+            let mut seen_non_compact = 0usize;
+            let mut start_idx = 0usize;
+            for (idx, msg) in self.messages.iter().enumerate().rev() {
+                if msg.role == MessageRole::User && !is_compact_prompt_text(&msg.text) {
+                    seen_non_compact += 1;
+                    if seen_non_compact == legacy_k {
+                        start_idx = idx;
+                        break;
+                    }
+                }
+            }
+            let (min_s, max_s) = Self::turn_bounds_for_slice(&self.messages[start_idx..]);
+            return (min_s.min(legacy_k), max_s.max(legacy_k));
+        }
+        Self::turn_bounds_for_slice(&self.messages)
+    }
+
     pub fn expected_acp_user_turns(&self) -> usize {
-        self.acp_expected_user_turns.unwrap_or_else(|| {
-            self.messages
-                .iter()
-                .filter(|m| m.role == MessageRole::User)
-                .count()
-        })
+        self.expected_acp_user_turn_bounds().1
     }
 
     pub fn reverted_prompt_summaries(&self) -> Vec<RevertedPromptSummary> {
@@ -229,7 +326,9 @@ impl SessionTranscript {
             checkpoints: self.checkpoints[cp_start..].to_vec(),
             reverted_turns: self.reverted_turns[rv_start..].to_vec(),
             needs_backend_branch: self.needs_backend_branch,
+            needs_fallback_context: self.needs_fallback_context,
             acp_expected_user_turns: self.acp_expected_user_turns,
+            acp_epoch_msg_id: self.acp_epoch_msg_id.clone(),
             compacted_through_msg_id: self.compacted_through_msg_id.clone(),
         }
     }
@@ -238,7 +337,9 @@ impl SessionTranscript {
         self.checkpoints = state.checkpoints;
         self.reverted_turns = state.reverted_turns;
         self.needs_backend_branch = state.needs_backend_branch;
+        self.needs_fallback_context = state.needs_fallback_context;
         self.acp_expected_user_turns = state.acp_expected_user_turns;
+        self.acp_epoch_msg_id = state.acp_epoch_msg_id;
         self.compacted_through_msg_id = state.compacted_through_msg_id;
     }
 
@@ -1300,5 +1401,134 @@ mod tests {
         assert_eq!(fresh.tool_calls[1].kind, "run");
         assert_eq!(fresh.tool_calls[1].verb_done, "Ran");
         assert_eq!(fresh.tool_calls[1].verb_active, "Running");
+    }
+
+    #[test]
+    fn turn_bounds_tolerate_compact_steered_and_error_turns_and_respect_epoch() {
+        let mk_user = |id: &str, text: &str| ChatMessage {
+            id: id.into(),
+            role: MessageRole::User,
+            text: text.into(),
+            thought: None,
+            created_at_ms: 1,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        };
+        let mk_asst = |id: &str, text: &str, thought: Option<&str>, with_tc: bool| ChatMessage {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            text: text.into(),
+            thought: thought.map(str::to_string),
+            created_at_ms: 2,
+            tool_calls: if with_tc {
+                vec![ToolCallView {
+                    id: format!("tc-{id}"),
+                    kind: "read".into(),
+                    status: "completed".into(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            },
+            is_recovered: false,
+        };
+
+        // 3 completed turns -> (3, 3)
+        let tr3 = SessionTranscript::from_messages(
+            SessionId::from("s3"),
+            vec![
+                mk_user("u1", "one"),
+                mk_asst("a1", "r1", None, false),
+                mk_user("u2", "two"),
+                mk_asst("a2", "r2", None, false),
+                mk_user("u3", "three"),
+                mk_asst("a3", "r3", None, false),
+            ],
+        );
+        assert_eq!(tr3.expected_acp_user_turn_bounds(), (3, 3));
+
+        // sess-292 pattern: empty steered, thought+tool steered, /compact, 3 completed -> (3, 7)
+        let mut tr_292 = SessionTranscript::from_messages(
+            SessionId::from("s292"),
+            vec![
+                mk_user("u1", "ask1"),
+                mk_asst("a1", "", None, false),
+                mk_user("u2", "ask2"),
+                mk_asst("a2", "", Some("thinking"), true),
+                mk_user("u3", "ask3"),
+                mk_asst("a3", "", Some("thinking"), true),
+                mk_user("u4", "what is this?"),
+                mk_asst("a4", "answer 4", None, false),
+                mk_user("u5", "continue"),
+                mk_asst("a5", "answer 5", None, false),
+                mk_user("u6", "/compact"),
+                mk_asst("a6", "", None, false),
+                mk_user("u7", "commit"),
+                mk_asst("a7", "committed", None, false),
+            ],
+        );
+        assert_eq!(tr_292.expected_acp_user_turn_bounds(), (3, 7));
+
+        // Failed worker errors and quota pauses are excluded from min.
+        let tr_err = SessionTranscript::from_messages(
+            SessionId::from("serr"),
+            vec![
+                mk_user("u1", "ok"),
+                mk_asst("a1", "done", None, false),
+                mk_user("u2", "boom"),
+                mk_asst("a2", "ACP worker error: timeout", Some("partial"), true),
+                mk_user("u3", "paused"),
+                mk_asst(
+                    "a3",
+                    "[Quota exhausted (0%) — paused; auto-resuming at 03:00]",
+                    None,
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(tr_err.expected_acp_user_turn_bounds(), (1, 3));
+
+        // Only thought/tool real activity yields min = 1 (not 0).
+        let tr_act = SessionTranscript::from_messages(
+            SessionId::from("sact"),
+            vec![
+                mk_user("u1", "started"),
+                mk_asst("a1", "", Some("thinking"), true),
+            ],
+        );
+        assert_eq!(tr_act.expected_acp_user_turn_bounds(), (1, 1));
+
+        // Epoch anchor slices from fallback message forward, and is_empty() stays false.
+        tr_292.acp_epoch_msg_id = Some("u6".into());
+        assert!(!tr_292.to_persisted_turn_state().is_empty());
+        assert_eq!(tr_292.expected_acp_user_turn_bounds(), (1, 2));
+
+        tr_292.acp_epoch_msg_id = Some(PENDING_ACP_EPOCH_SENTINEL.into());
+        assert_eq!(tr_292.expected_acp_user_turn_bounds(), (0, 0));
+
+        tr_292.acp_epoch_msg_id = Some("missing-popped".into());
+        assert_eq!(tr_292.expected_acp_user_turn_bounds(), (0, 0));
+
+        // Compact-only slice with summary text must stay (0, 1), never (1, 1).
+        let tr_compact_only = SessionTranscript::from_messages(
+            SessionId::from("scomp"),
+            vec![
+                mk_user("u1", "/compact"),
+                mk_asst("a1", "Summary text", Some("thinking"), true),
+            ],
+        );
+        assert_eq!(tr_compact_only.expected_acp_user_turn_bounds(), (0, 1));
+
+        // Legacy acp_expected_user_turns skips /compact backward and keeps min <= legacy_k <= max.
+        let mut tr_legacy = tr_292.clone();
+        tr_legacy.acp_epoch_msg_id = None;
+        tr_legacy.acp_expected_user_turns = Some(2);
+        assert_eq!(tr_legacy.expected_acp_user_turn_bounds(), (2, 3));
+
+        // needs_fallback_context alone marks PersistedTurnState non-empty.
+        let mut st_fb = PersistedTurnState::default();
+        assert!(st_fb.is_empty());
+        st_fb.needs_fallback_context = true;
+        assert!(!st_fb.is_empty());
     }
 }

@@ -5402,3 +5402,782 @@ for line in sys.stdin:
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn compact_and_steered_turns_reload_same_acp_session_after_worker_respawn() {
+    let paths = temp_paths("compact-steered-reload");
+    let state_json = paths.state_dir.join("acp_state.json");
+    let log_path = paths.state_dir.join("acp.log");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-compact-reload.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+STATE = Path({:?})
+LOG = open({:?}, "a", buffering=1)
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {{"seq": 0, "sessions": {{}}}}
+def save_state(d):
+    STATE.write_text(json.dumps(d))
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/new":
+        st = load_state()
+        st["seq"] += 1
+        cur_sid = f"acp-{{st['seq']}}"
+        st["sessions"][cur_sid] = []
+        save_state(st)
+        LOG.write(f"new:{{cur_sid}}\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/load":
+        req_sid = params["sessionId"]
+        st = load_state()
+        if req_sid not in st["sessions"]:
+            LOG.write(f"load_miss:{{req_sid}}\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":f"Session not found: {{req_sid}}"}}}}) + "\n")
+        else:
+            cur_sid = req_sid
+            LOG.write(f"load_ok:{{cur_sid}}\n")
+            for u_text, reply in st["sessions"][cur_sid]:
+                sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":u_text}}}}}}}}) + "\n")
+                if reply is not None:
+                    sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        txt = "".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+        st = load_state()
+        LOG.write(f"prompt:{{cur_sid}}:{{txt}}\n")
+        if txt.strip() == "/compact":
+            st["sessions"].setdefault(cur_sid, []).append((txt, None))
+            save_state(st)
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        elif txt.strip() == "steered-empty":
+            st["sessions"].setdefault(cur_sid, []).append((txt, None))
+            save_state(st)
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}) + "\n")
+        else:
+            reply = f"echo:{{txt}}"
+            st["sessions"].setdefault(cur_sid, []).append((txt, reply))
+            save_state(st)
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif meth == "session/cancel":
+        pass
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            state_json.display(),
+            log_path.display(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    ctx.ensure_pumps_started();
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.display().to_string(),
+                title: Some("Compact Reload".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    for (cid, text) in [
+        ("c1", "first task"),
+        ("c2", "/compact"),
+        ("c3", "commit"),
+        ("c4", "steered-empty"),
+        ("c5", "follow up"),
+    ] {
+        ctx.send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: cid.into(),
+                text: text.into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    }
+
+    let orig_acp_sid = ctx.meta_store.read().sessions[&sess.id]
+        .acp_session_id
+        .clone()
+        .expect("bound acp session");
+    assert_eq!(orig_acp_sid, "acp-1");
+
+    // Simulate idle timeout / daemon revisit.
+    ctx.acp_manager().close_all().await;
+
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "c6".into(),
+            text: "launch again".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some("acp-1"),
+        "compact + steered-empty session must reload acp-1 without false divergence"
+    );
+    let warn_toasts: Vec<String> = ctx
+        .meta_store
+        .read()
+        .toast_engine
+        .inbox()
+        .into_iter()
+        .filter(|t| t.title.contains("Reopened fresh ACP session"))
+        .map(|t| format!("{}: {}", t.title, t.body))
+        .collect();
+    assert!(warn_toasts.is_empty(), "unexpected reset toasts: {warn_toasts:?}");
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("load_ok:acp-1"), "expected clean load_ok: {log}");
+    assert!(log.contains("prompt:acp-1:launch again"), "expected follow-up on acp-1: {log}");
+    assert!(!log.contains("new:acp-2"), "must not spawn replacement acp-2: {log}");
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn missing_or_diverged_acp_session_forwards_history_once_and_breaks_reset_loop() {
+    let paths = temp_paths("missing-acp-fallback");
+    let state_json = paths.state_dir.join("acp_state.json");
+    let prompts_json = paths.state_dir.join("prompts.jsonl");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-fallback.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+STATE = Path({:?})
+PROMPTS = open({:?}, "a", buffering=1)
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {{"seq": 0, "sessions": {{}}}}
+def save_state(d):
+    STATE.write_text(json.dumps(d))
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/new":
+        st = load_state()
+        st["seq"] += 1
+        cur_sid = f"acp-{{st['seq']}}"
+        st["sessions"][cur_sid] = []
+        save_state(st)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/load":
+        req_sid = params["sessionId"]
+        st = load_state()
+        if req_sid not in st["sessions"]:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":f"Session not found: {{req_sid}}"}}}}) + "\n")
+        else:
+            cur_sid = req_sid
+            for entry in st["sessions"][cur_sid]:
+                for blk in entry["blocks"]:
+                    sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":blk}}}}}}}}) + "\n")
+                sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":entry["reply"]}}}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        ctx_texts = []
+        user_texts = []
+        replayed_blocks = []
+        for b in prompt_blocks:
+            if b.get("type") == "resource":
+                res = b.get("resource") or {{}}
+                if res.get("uri") == "context://conversation-so-far":
+                    t = res.get("text", "")
+                    ctx_texts.append(t)
+                    replayed_blocks.append(f"Content of context://conversation-so-far:\n{{t}}")
+            elif b.get("type") == "text":
+                t = b.get("text", "")
+                user_texts.append(t)
+                replayed_blocks.append(t)
+        reply = f"ack:{{' '.join(user_texts)}}"
+        PROMPTS.write(json.dumps({{"sid": cur_sid, "ctx": ctx_texts, "text": user_texts}}) + "\n")
+        st = load_state()
+        st["sessions"].setdefault(cur_sid, []).append({{"blocks": replayed_blocks, "reply": reply}})
+        save_state(st)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            state_json.display(),
+            prompts_json.display(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    ctx.ensure_pumps_started();
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.display().to_string(),
+                title: Some("Fallback Test".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    for (cid, text) in [
+        ("m1", "restyle ask question modal to inline bottom dock"),
+        ("m2", "put preview in tmux"),
+    ] {
+        ctx.send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: cid.into(),
+                text: text.into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+    }
+
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some("acp-1")
+    );
+
+    // Delete acp-1 from backend and kill worker to simulate missing DB / diverged session.
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+    st["sessions"].as_object_mut().unwrap().remove("acp-1");
+    fs::write(&state_json, serde_json::to_string(&st).unwrap()).unwrap();
+    ctx.acp_manager().close_all().await;
+
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "m3".into(),
+            text: "launch again".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some("acp-2")
+    );
+    let warn_count = ctx
+        .meta_store
+        .read()
+        .toast_engine
+        .inbox()
+        .into_iter()
+        .filter(|t| t.title.contains("Reopened fresh ACP session"))
+        .count();
+    assert_eq!(warn_count, 1, "expected exactly one fallback toast");
+
+    // Verify turn 3's user message is anchored in .turns.json.
+    let msgs_after_3 = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let turn3_uid = msgs_after_3
+        .iter()
+        .find(|m| m.role == MessageRole::User && m.text == "launch again")
+        .map(|m| m.id.clone())
+        .expect("turn 3 user msg");
+    let turns_raw: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(paths.state_dir.join("transcripts").join(format!("{}.turns.json", sess.id))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        turns_raw.get("acp_epoch_msg_id").and_then(|v| v.as_str()),
+        Some(turn3_uid.as_str()),
+        "expected acp_epoch_msg_id anchored to turn 3: {turns_raw}"
+    );
+
+    // Respawn again and verify acp-2 reloads cleanly without looping to acp-3 or resending ctx.
+    ctx.acp_manager().close_all().await;
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "m4".into(),
+            text: "still there?".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some("acp-2"),
+        "second respawn must reload acp-2 without looping to acp-3"
+    );
+
+    let prompt_rows: Vec<serde_json::Value> = fs::read_to_string(&prompts_json)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(prompt_rows.len(), 4);
+    let t3_ctx = prompt_rows[2]["ctx"].as_array().unwrap();
+    assert_eq!(t3_ctx.len(), 1, "turn 3 must receive fallback context: {:?}", prompt_rows[2]);
+    let t3_ctx_text = t3_ctx[0].as_str().unwrap();
+    assert!(t3_ctx_text.contains("restyle ask question modal to inline bottom dock"));
+    assert!(t3_ctx_text.contains("put preview in tmux"));
+    assert!(
+        prompt_rows[3]["ctx"].as_array().unwrap().is_empty(),
+        "turn 4 must not resend fallback context: {:?}",
+        prompt_rows[3]
+    );
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn fallback_context_survives_compact_restart_and_rpc_drop_retry() {
+    let paths = temp_paths("fallback-durable-retry");
+    let state_json = paths.state_dir.join("acp_state.json");
+    let prompts_json = paths.state_dir.join("prompts.jsonl");
+    let drop_flag = paths.state_dir.join("drop_once.flag");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-durable-fallback.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+STATE = Path({:?})
+PROMPTS = open({:?}, "a", buffering=1)
+DROP_FLAG = Path({:?})
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {{"seq": 0, "sessions": {{}}}}
+def save_state(d):
+    STATE.write_text(json.dumps(d))
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/new":
+        st = load_state()
+        st["seq"] += 1
+        cur_sid = f"acp-{{st['seq']}}"
+        st["sessions"][cur_sid] = []
+        save_state(st)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/load":
+        req_sid = params["sessionId"]
+        st = load_state()
+        if req_sid not in st["sessions"]:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":f"Session not found: {{req_sid}}"}}}}) + "\n")
+        else:
+            cur_sid = req_sid
+            for entry in st["sessions"][cur_sid]:
+                for blk in entry["blocks"]:
+                    sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":blk}}}}}}}}) + "\n")
+                if entry["reply"] is not None:
+                    sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":entry["reply"]}}}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        ctx_texts = []
+        user_texts = []
+        replayed_blocks = []
+        for b in prompt_blocks:
+            if b.get("type") == "resource":
+                res = b.get("resource") or {{}}
+                if res.get("uri") == "context://conversation-so-far":
+                    t = res.get("text", "")
+                    ctx_texts.append(t)
+                    replayed_blocks.append(f"Content of context://conversation-so-far:\n{{t}}")
+            elif b.get("type") == "text":
+                t = b.get("text", "")
+                user_texts.append(t)
+                replayed_blocks.append(t)
+        joined = " ".join(user_texts)
+        if joined.strip() == "follow up" and DROP_FLAG.exists():
+            DROP_FLAG.unlink()
+            PROMPTS.write(json.dumps({{"sid": cur_sid, "dropped": True, "ctx": ctx_texts, "text": joined}}) + "\n")
+            sys.stdout.flush()
+            sys.exit(1)
+        reply = None if joined.strip() == "/compact" else f"ack:{{joined}}"
+        PROMPTS.write(json.dumps({{"sid": cur_sid, "dropped": False, "ctx": ctx_texts, "text": joined}}) + "\n")
+        st = load_state()
+        st["sessions"].setdefault(cur_sid, []).append({{"blocks": replayed_blocks, "reply": reply}})
+        save_state(st)
+        if reply is not None:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif mid is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            state_json.display(),
+            prompts_json.display(),
+            drop_flag.display(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    ctx.ensure_pumps_started();
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.display().to_string(),
+                title: Some("Durable Fallback".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Establish initial history on acp-1.
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "d1".into(),
+            text: "important initial requirement".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    // Delete acp-1, close workers, and run /compact (triggers fallback to acp-2 without consuming context).
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+    st["sessions"].as_object_mut().unwrap().remove("acp-1");
+    fs::write(&state_json, serde_json::to_string(&st).unwrap()).unwrap();
+    ctx.acp_manager().close_all().await;
+
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "d2".into(),
+            text: "/compact".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    let turns_path = paths
+        .state_dir
+        .join("transcripts")
+        .join(format!("{}.turns.json", sess.id));
+    let turns_after_compact: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&turns_path).unwrap()).unwrap();
+    assert_eq!(
+        turns_after_compact.get("needs_fallback_context").and_then(|v| v.as_bool()),
+        Some(true),
+        "needs_fallback_context must persist across /compact fallback: {turns_after_compact}"
+    );
+    assert_eq!(
+        ctx.meta_store.read().sessions[&sess.id].acp_session_id.as_deref(),
+        Some("acp-2")
+    );
+
+    // Close worker to simulate restart, arm one stdout drop (-32099) on "follow up".
+    ctx.acp_manager().close_all().await;
+    fs::write(&drop_flag, "1").unwrap();
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "d3".into(),
+            text: "follow up".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    // Wait briefly for FallbackContextDelivered pump writeback.
+    for _ in 0..40 {
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&turns_path).unwrap()).unwrap();
+        if raw.get("needs_fallback_context").and_then(|v| v.as_bool()) != Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let turns_after_d3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&turns_path).unwrap()).unwrap();
+    assert_ne!(
+        turns_after_d3.get("needs_fallback_context").and_then(|v| v.as_bool()),
+        Some(true),
+        "needs_fallback_context must clear after non-compact turn succeeds: {turns_after_d3}"
+    );
+
+    let fallback_toasts = ctx
+        .meta_store
+        .read()
+        .toast_engine
+        .inbox()
+        .into_iter()
+        .filter(|t| t.title.contains("Reopened fresh ACP session"))
+        .count();
+    assert_eq!(fallback_toasts, 1, "retry must not emit duplicate fallback toast");
+
+    // Subsequent respawn must reload acp-2 cleanly without resending context.
+    ctx.acp_manager().close_all().await;
+    ctx.send_prompt_op(
+        sess.id.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            client_msg_id: "d4".into(),
+            text: "after retry".into(),
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&prompts_json)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5, "expected d1, d2(/compact), d3(dropped), d3(retry), d4: {rows:?}");
+    assert_eq!(rows[2]["dropped"], true);
+    assert_eq!(rows[3]["dropped"], false);
+    assert_eq!(rows[3]["sid"], "acp-2");
+    let retry_ctx = rows[3]["ctx"].as_array().unwrap();
+    assert_eq!(retry_ctx.len(), 1, "retry must still carry fallback context: {:?}", rows[3]);
+    assert!(retry_ctx[0].as_str().unwrap().contains("important initial requirement"));
+    assert_eq!(rows[4]["sid"], "acp-2");
+    assert!(rows[4]["ctx"].as_array().unwrap().is_empty(), "d4 must not resend context: {:?}", rows[4]);
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn can_load_false_skips_fallback_context_and_cancelled_bind_keeps_originating_epoch() {
+    let paths = temp_paths("no-load-and-cancelled-bind");
+    let prompts_json = paths.state_dir.join("prompts.jsonl");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "fake-acp-noload.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+PROMPTS = open({:?}, "a", buffering=1)
+seq = 0
+cur_sid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": False, "promptCapabilities": {{"embeddedContext": True}}}}
+        }}}}) + "\n")
+    elif meth == "session/new":
+        seq += 1
+        cur_sid = f"noload-{{seq}}"
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId": cur_sid}}}}) + "\n")
+    elif meth == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        PROMPTS.write(json.dumps({{"sid": cur_sid, "blocks": prompt_blocks}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":cur_sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok"}}}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+    elif mid is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            prompts_json.display(),
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("segfawlt@github"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    ctx.ensure_pumps_started();
+
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: paths.state_dir.display().to_string(),
+                title: Some("NoLoad".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    for (cid, text) in [("n1", "first"), ("n2", "second")] {
+        ctx.send_prompt_op(
+            sess.id.0.clone(),
+            agy_protocol::wire::SendPromptRequest {
+                client_msg_id: cid.into(),
+                text: text.into(),
+                delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+        if cid == "n1" {
+            ctx.acp_manager().close_all().await;
+        }
+    }
+
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&prompts_json)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[1]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b.get("type").and_then(|t| t.as_str()) != Some("resource")),
+        "loadSession=false must not inject fallback context: {:?}",
+        rows[1]
+    );
+
+    // Simulate a late AcpSessionBound whose active_prompt_msg_id was already cleared by cancel.
+    let msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let second_user_id = msgs[2].id.clone();
+    let second_asst_id = msgs[3].id.clone();
+    {
+        let t_arc = ctx.transcript_store.get_or_load(&sess.id).await.unwrap();
+        let mut t_guard = t_arc.lock().await;
+        t_guard.acp_epoch_msg_id = None;
+    }
+    let _ = ctx
+        .coordinator
+        .test_acp_tx()
+        .send(crate::providers::acp_worker::AcpWorkerEvent::AcpSessionBound {
+            session_id: sess.id.0.clone(),
+            acp_session_id: "noload-cancelled".into(),
+            reloaded: false,
+            replayed_user_turns: None,
+            originating_turn_msg_id: Some(second_asst_id),
+            fallback_triggered: false,
+        });
+    for _ in 0..40 {
+        let t_arc = ctx.transcript_store.get_or_load(&sess.id).await.unwrap();
+        if t_arc.lock().await.acp_epoch_msg_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let epoch_after = ctx
+        .transcript_store
+        .get_or_load(&sess.id)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .acp_epoch_msg_id
+        .clone();
+    assert_eq!(
+        epoch_after.as_deref(),
+        Some(second_user_id.as_str()),
+        "cancelled bind must anchor to originating user message, not sentinel"
+    );
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

@@ -1274,7 +1274,9 @@ impl AppContext {
         t_guard.checkpoints = imported_checkpoints;
         t_guard.reverted_turns.clear();
         t_guard.needs_backend_branch = false;
+        t_guard.needs_fallback_context = false;
         t_guard.acp_expected_user_turns = None;
+        t_guard.acp_epoch_msg_id = None;
         t_guard.compacted_through_msg_id = None;
         if let Err(e) = self
             .transcript_store

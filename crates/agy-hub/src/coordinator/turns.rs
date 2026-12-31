@@ -141,15 +141,16 @@ impl AppContext {
                 .is_some_and(|j| j.is_compact)
         });
         let branching = !t_guard.reverted_turns.is_empty() || t_guard.needs_backend_branch;
+        let need_fallback_ctx = t_guard.needs_fallback_context;
         let rewound_context = if branching && !next_is_compact {
             format_rewound_history_context(&t_guard.messages)
         } else {
             None
         };
-        let expected_turns = if branching && !next_is_compact {
-            0
+        let (min_expected_turns, expected_turns) = if branching && !next_is_compact {
+            (0, 0)
         } else {
-            t_guard.expected_acp_user_turns()
+            t_guard.expected_acp_user_turn_bounds()
         };
 
         let dispatch = {
@@ -282,16 +283,30 @@ impl AppContext {
         ) = dispatch;
 
         let new_msgs = [user_msg.clone(), asst_msg];
+        let mut anchored_pending_epoch = false;
+        if !is_gw
+            && t_guard.acp_epoch_msg_id.as_deref()
+                == Some(crate::store::transcript_store::PENDING_ACP_EPOCH_SENTINEL)
+        {
+            t_guard.acp_epoch_msg_id = Some(user_msg.id.clone());
+            t_guard.acp_expected_user_turns = None;
+            anchored_pending_epoch = true;
+        }
         if !job.is_compact {
             if branching {
                 t_guard.reverted_turns.clear();
                 if is_gw {
                     t_guard.needs_backend_branch = false;
+                    t_guard.needs_fallback_context = false;
                     t_guard.acp_expected_user_turns = None;
+                    t_guard.acp_epoch_msg_id = None;
                 } else {
-                    t_guard.acp_expected_user_turns = Some(1);
+                    t_guard.needs_fallback_context = false;
+                    t_guard.acp_epoch_msg_id = Some(user_msg.id.clone());
+                    t_guard.acp_expected_user_turns = None;
                 }
             } else if !is_gw
+                && t_guard.acp_epoch_msg_id.is_none()
                 && let Some(n) = t_guard.acp_expected_user_turns.as_mut()
             {
                 *n = n.saturating_add(1);
@@ -303,16 +318,26 @@ impl AppContext {
                 pre_tree,
             });
         }
-        let turn_state = (!job.is_compact).then(|| t_guard.to_persisted_turn_state());
-        let _ = self
-            .transcript_store
-            .append_messages_locked(&session_id, &mut t_guard, &new_msgs);
+        let turn_state =
+            (!job.is_compact || anchored_pending_epoch).then(|| t_guard.to_persisted_turn_state());
+        let fallback_context = if !is_gw
+            && !job.is_compact
+            && !branching
+            && (acp_sid.is_some() || need_fallback_ctx)
+        {
+            format_rewound_history_context(&t_guard.messages)
+        } else {
+            None
+        };
         if let Some(state) = turn_state {
             let _ = self
                 .transcript_store
                 .save_turn_state_async(&session_id, state)
                 .await;
         }
+        let _ = self
+            .transcript_store
+            .append_messages_locked(&session_id, &mut t_guard, &new_msgs);
         let hist = t_guard.snapshot_messages();
         drop(t_guard);
         self.persist_meta_snapshot(&persisted);
@@ -362,13 +387,21 @@ impl AppContext {
         } else {
             let (peers_sock_path, peer_token, peer_auth_tag) =
                 self.mint_worker_peer_env(&session_id, acp_sid.clone(), organizer_triage);
+            let mut job = job;
+            if !job.is_compact && !branching {
+                job.fallback_context_prefix = fallback_context;
+            }
             let init = AcpSessionInit {
                 session_id: sid,
                 cwd: PathBuf::from(&cwd),
                 existing_acp_session_id: acp_sid,
                 expected_user_turns: expected_turns,
+                min_expected_user_turns: Some(min_expected_turns),
                 allow_missing_failed_turn: false,
                 force_fresh_session: branching && !job.is_compact,
+                originating_turn_msg_id: Some(job.message_id.clone()),
+                needs_fallback_context: need_fallback_ctx && !(branching && !job.is_compact),
+                suppress_fallback_toast: false,
                 model_id,
                 effort,
                 mode,
@@ -653,6 +686,7 @@ impl AppContext {
         let is_new_session = new_session_entry.is_some();
         let current_msg_count = t_guard.messages.len();
         let branching = !t_guard.reverted_turns.is_empty() || t_guard.needs_backend_branch;
+        let need_fallback_ctx = t_guard.needs_fallback_context;
         let manual_compact = agy_protocol::session::is_compact_prompt_text(&req.text);
         if manual_compact && branching {
             return Err(CoordinatorErr::json(
@@ -665,10 +699,10 @@ impl AppContext {
         } else {
             None
         };
-        let expected_turns = if branching {
-            0
+        let (min_expected_turns, expected_turns) = if branching {
+            (0, 0)
         } else {
-            t_guard.expected_acp_user_turns()
+            t_guard.expected_acp_user_turn_bounds()
         };
         let raw_prompt_text = req.text.clone();
         let raw_prompt_attachments = req.attachments.clone();
@@ -877,6 +911,7 @@ impl AppContext {
                                 attachments: req.attachments,
                                 is_compact: manual_compact,
                                 context_prefix: None,
+                                fallback_context_prefix: None,
                             });
                             let list = rt
                                 .queued_prompts
@@ -1123,6 +1158,7 @@ impl AppContext {
                     context_prefix: (branching && !manual_compact)
                         .then_some(rewound_context)
                         .flatten(),
+                    fallback_context_prefix: None,
                 };
                 let effective_compact_cfg = if branching {
                     AutoCompactConfig {
@@ -1200,8 +1236,12 @@ impl AppContext {
                     cwd: PathBuf::from(&session_cwd),
                     existing_acp_session_id: effective_acp_sid,
                     expected_user_turns: expected_turns,
+                    min_expected_user_turns: Some(min_expected_turns),
                     allow_missing_failed_turn,
                     force_fresh_session: clear_branch,
+                    originating_turn_msg_id: Some(job.message_id.clone()),
+                    needs_fallback_context: need_fallback_ctx && !clear_branch,
+                    suppress_fallback_toast: false,
                     model_id: turn_model_id,
                     effort: turn_effort,
                     mode: turn_mode,
@@ -1334,7 +1374,9 @@ impl AppContext {
                 if clear_branch {
                     t_guard.reverted_turns.clear();
                     t_guard.needs_backend_branch = false;
+                    t_guard.needs_fallback_context = false;
                     t_guard.acp_expected_user_turns = None;
+                    t_guard.acp_epoch_msg_id = None;
                 }
                 if let Some(cp) = checkpoint {
                     t_guard.push_checkpoint(cp);
@@ -1362,7 +1404,7 @@ impl AppContext {
                 summary,
                 seq_now,
                 init,
-                job,
+                mut job,
                 steer_cancel,
                 new_msgs,
                 checkpoint,
@@ -1370,10 +1412,24 @@ impl AppContext {
                 persisted,
                 inbox,
             } => {
+                if !clear_branch
+                    && !job.is_compact
+                    && (init.existing_acp_session_id.is_some() || need_fallback_ctx)
+                {
+                    job.fallback_context_prefix = format_rewound_history_context(&t_guard.messages);
+                }
                 if clear_branch {
                     t_guard.reverted_turns.clear();
-                    t_guard.acp_expected_user_turns = Some(1);
+                    t_guard.needs_fallback_context = false;
+                    t_guard.acp_epoch_msg_id = Some(new_msgs[0].id.clone());
+                    t_guard.acp_expected_user_turns = None;
+                } else if t_guard.acp_epoch_msg_id.as_deref()
+                    == Some(crate::store::transcript_store::PENDING_ACP_EPOCH_SENTINEL)
+                {
+                    t_guard.acp_epoch_msg_id = Some(new_msgs[0].id.clone());
+                    t_guard.acp_expected_user_turns = None;
                 } else if checkpoint.is_some()
+                    && t_guard.acp_epoch_msg_id.is_none()
                     && let Some(n) = t_guard.acp_expected_user_turns.as_mut()
                 {
                     *n = n.saturating_add(1);
@@ -1413,7 +1469,9 @@ impl AppContext {
                 if clear_branch {
                     t_guard.reverted_turns.clear();
                     t_guard.needs_backend_branch = false;
+                    t_guard.needs_fallback_context = false;
                     t_guard.acp_expected_user_turns = None;
+                    t_guard.acp_epoch_msg_id = None;
                 }
                 if let Some(cp) = checkpoint {
                     t_guard.push_checkpoint(cp);

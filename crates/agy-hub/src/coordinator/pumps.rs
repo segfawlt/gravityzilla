@@ -84,6 +84,8 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     acp_session_id,
                     reloaded,
                     replayed_user_turns,
+                    originating_turn_msg_id,
+                    fallback_triggered,
                 } => {
                     let sid = SessionId::from(session_id.as_str());
                     if ctx.meta_store.read().sessions.contains_key(&sid)
@@ -91,18 +93,68 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     {
                         let mut t_guard = t_arc.lock().await;
                         let mut dirty_turns = false;
-                        if !reloaded && t_guard.needs_backend_branch {
-                            t_guard.needs_backend_branch = false;
+                        if fallback_triggered && !t_guard.needs_fallback_context {
+                            t_guard.needs_fallback_context = true;
                             dirty_turns = true;
                         }
-                        if reloaded
+                        if !reloaded {
+                            if t_guard.needs_backend_branch {
+                                t_guard.needs_backend_branch = false;
+                                dirty_turns = true;
+                            }
+                            if let Some(ref orig_asst_id) = originating_turn_msg_id {
+                                let epoch_uid = t_guard
+                                    .messages
+                                    .iter()
+                                    .rposition(|m| m.id == *orig_asst_id)
+                                    .and_then(|pos| {
+                                        t_guard.messages[..pos]
+                                            .iter()
+                                            .rev()
+                                            .find(|m| m.role == MessageRole::User)
+                                            .map(|m| m.id.clone())
+                                    });
+                                let first_id = t_guard.messages.first().map(|m| m.id.as_str());
+                                if let Some(uid) = epoch_uid {
+                                    let is_very_first_msg = first_id == Some(uid.as_str());
+                                    let cur_epoch_is_newer = t_guard
+                                        .acp_epoch_msg_id
+                                        .as_deref()
+                                        .filter(|id| {
+                                            *id != crate::store::transcript_store::PENDING_ACP_EPOCH_SENTINEL
+                                        })
+                                        .and_then(|cur| t_guard.message_index(cur))
+                                        .zip(t_guard.message_index(&uid))
+                                        .is_some_and(|(cur_idx, new_idx)| cur_idx > new_idx);
+                                    if is_very_first_msg {
+                                        if t_guard.acp_expected_user_turns.is_some() {
+                                            t_guard.acp_expected_user_turns = None;
+                                            dirty_turns = true;
+                                        }
+                                    } else if !cur_epoch_is_newer
+                                        && (t_guard.acp_epoch_msg_id.as_deref()
+                                            != Some(uid.as_str())
+                                            || t_guard.acp_expected_user_turns.is_some())
+                                    {
+                                        t_guard.acp_epoch_msg_id = Some(uid);
+                                        t_guard.acp_expected_user_turns = None;
+                                        dirty_turns = true;
+                                    }
+                                }
+                            } else if !t_guard.messages.is_empty()
+                                && t_guard.acp_epoch_msg_id.is_none()
+                            {
+                                t_guard.acp_epoch_msg_id = Some(
+                                    crate::store::transcript_store::PENDING_ACP_EPOCH_SENTINEL
+                                        .to_string(),
+                                );
+                                t_guard.acp_expected_user_turns = None;
+                                dirty_turns = true;
+                            }
+                        } else if t_guard.acp_epoch_msg_id.is_none()
                             && let Some(rep) = replayed_user_turns
-                            && ctx.coordinator.with_runtime(|rt_map| {
-                                rt_map
-                                    .get(&sid)
-                                    .is_some_and(|rt| rt.active_prompt_msg_id.is_some())
-                            })
-                            && t_guard.expected_acp_user_turns() > rep.saturating_add(1)
+                            && originating_turn_msg_id.is_some()
+                            && t_guard.expected_acp_user_turn_bounds().0 > rep.saturating_add(1)
                         {
                             t_guard.acp_expected_user_turns = Some(rep.saturating_add(1));
                             dirty_turns = true;
@@ -168,6 +220,19 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     }
                     if let Some(p) = persisted {
                         ctx.persist_meta_snapshot(&p);
+                    }
+                }
+                AcpWorkerEvent::FallbackContextDelivered { session_id } => {
+                    let sid = SessionId::from(session_id.as_str());
+                    if ctx.meta_store.read().sessions.contains_key(&sid)
+                        && let Ok(t_arc) = ctx.transcript_store.get_or_load(&sid).await
+                    {
+                        let mut t_guard = t_arc.lock().await;
+                        if t_guard.needs_fallback_context {
+                            t_guard.needs_fallback_context = false;
+                            let state = t_guard.to_persisted_turn_state();
+                            let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
+                        }
                     }
                 }
                 AcpWorkerEvent::SessionInfoUpdated { session_id, title } => {
