@@ -170,7 +170,9 @@ pub(crate) fn apply_readline_key(
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
-    let cmds = handle_key_inner(app, key, now_ms);
+    let was_hidden = crate::reduce::server::chat_is_hidden_by_overlay(&app.view);
+    let mut cmds = handle_key_inner(app, key, now_ms);
+    crate::reduce::server::maybe_append_revealed_mark_read(app, was_hidden, &mut cmds);
     if app.modal.is_open() {
         app.view.cancel_divider_drag();
     }

@@ -24,7 +24,9 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Vec<HubCommand> {
 }
 
 pub fn handle_mouse_at(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<HubCommand> {
-    let cmds = handle_mouse_at_inner(app, mouse, now_ms);
+    let was_hidden = crate::reduce::server::chat_is_hidden_by_overlay(&app.view);
+    let mut cmds = handle_mouse_at_inner(app, mouse, now_ms);
+    crate::reduce::server::maybe_append_revealed_mark_read(app, was_hidden, &mut cmds);
     app.view.sync_status_banner_timer(now_ms);
     cmds
 }
@@ -476,26 +478,9 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     app.view.board_margin_scroll = 0;
                     return Vec::new();
                 }
-                const BOARD_DBL_CLICK_MS: u64 = 450;
-                if now_ms > 0
-                    && let Some((prev_id, prev_rect, prev_ms)) =
-                        app.view.last_board_card_click.clone()
-                    && now_ms.saturating_sub(prev_ms) <= BOARD_DBL_CLICK_MS
-                    && rect_contains(prev_rect, col, row)
-                    && app
-                        .replica
-                        .sessions
-                        .get(&prev_id)
-                        .is_some_and(|s| s.lifecycle.is_active())
-                {
-                    app.view.last_board_card_click = None;
-                    app.view.board_cursor_id = Some(prev_id.clone());
-                    return crate::input::board::open_board_session(app, &prev_id, true, now_ms);
-                }
                 if let Some(toggle_rect) = app.view.hit_map.board_parked_toggle
                     && rect_contains(toggle_rect, col, row)
                 {
-                    app.view.last_board_card_click = None;
                     app.view.board_show_parked = !app.view.board_show_parked;
                     return Vec::new();
                 }
@@ -507,24 +492,34 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     .find(|(r, _)| rect_contains(*r, col, row))
                     .map(|(_, rk)| rk.clone())
                 {
-                    app.view.last_board_card_click = None;
                     if !app.view.board_folded_repos.remove(&repo_key) {
                         app.view.board_folded_repos.insert(repo_key);
                     }
                     return Vec::new();
                 }
-                if let Some((card_rect, target_sid)) = app
+                if let Some(target_sid) = app
                     .view
                     .hit_map
                     .board_cards
                     .iter()
                     .find(|(r, _, _)| rect_contains(*r, col, row))
-                    .map(|(r, _, sid)| (*r, sid.clone()))
+                    .map(|(_, _, sid)| sid.clone())
                 {
-                    app.view.last_board_card_click =
-                        (now_ms > 0).then(|| (target_sid.clone(), card_rect, now_ms));
-                    app.view.board_cursor_id = Some(target_sid.clone());
-                    return crate::input::board::open_board_session(app, &target_sid, false, now_ms);
+                    if app
+                        .replica
+                        .sessions
+                        .get(&target_sid)
+                        .is_some_and(|s| s.lifecycle.is_active())
+                    {
+                        app.view.board_cursor_id = Some(target_sid.clone());
+                        return crate::input::board::open_board_session(
+                            app,
+                            &target_sid,
+                            true,
+                            now_ms,
+                        );
+                    }
+                    return Vec::new();
                 }
                 return Vec::new();
             }

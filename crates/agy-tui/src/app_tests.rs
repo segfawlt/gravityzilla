@@ -3519,7 +3519,7 @@ fn board_hierarchy_sort_pairing_and_perf() {
 }
 
 #[test]
-fn board_margin_peek_blocks_click_through_dismisses_outside_and_double_click_opens_chat() {
+fn board_margin_peek_blocks_click_through_dismisses_outside_and_click_opens_chat() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -3620,27 +3620,21 @@ fn board_margin_peek_blocks_click_through_dismisses_outside_and_double_click_ope
             .any(|c| matches!(c, HubCommand::FocusSession { .. }))
     );
 
-    // 3. Single-click card B at t=1000 selects B with focus_composer=false and stays on board.
-    let cmds_click1 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_000);
+    // 3. Single left-click on card B opens chat immediately with focus_composer=true.
+    let cmds_click = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_000);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&sb.id));
-    assert!(app.view.fullscreen_board);
-    assert!(cmds_click1.iter().any(|c| matches!(
-        c,
-        HubCommand::FocusSession {
-            session_id,
-            focus_composer: false,
-        } if session_id == &sb.id
-    )));
-
-    // 4. Second click on card B at t=1200 (<= 450ms) opens chat with focus_composer=true.
-    let cmds_click2 = app.handle_mouse_at(left_down(b_rect.x, b_rect.y), 1_200);
     assert!(!app.view.fullscreen_board);
-    assert!(cmds_click2.iter().any(|c| matches!(
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(cmds_click.iter().any(|c| matches!(
         c,
         HubCommand::FocusSession {
             session_id,
             focus_composer: true,
         } if session_id == &sb.id
+    )));
+    assert!(cmds_click.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(id) if id == &sb.id
     )));
 }
 
@@ -3655,36 +3649,31 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
 
-    // (a) Alt+A board exit clears margin peek state and last_board_card_click.
+    // (a) Alt+A board exit clears margin peek state.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 4;
-    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 900));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
-    assert!(app.view.last_board_card_click.is_none());
 
-    // (b) Enter open-in-chat exit clears margin peek state and last_board_card_click.
+    // (b) Enter open-in-chat exit clears margin peek state.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s2.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 3;
-    app.view.last_board_card_click = Some((s2.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_100));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
-    assert!(app.view.last_board_card_click.is_none());
 
     // (c) Incoming foreign FocusSession { focus_composer: true } clears margin peek state.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 5;
-    app.view.last_board_card_click = Some((s1.id.clone(), ratatui::layout::Rect::new(0, 0, 10, 3), 1_300));
     let _ = app.apply_envelope(
         HubEnvelope {
             hub_epoch: 1,
@@ -3701,23 +3690,21 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
-    assert!(app.view.last_board_card_click.is_none());
 }
 
 
 #[test]
-fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card() {
+fn board_single_click_opens_unread_done_card_and_marks_read_after_exit() {
     use ratatui::{Terminal, backend::TestBackend};
     let mut app = App::with_home_dir("/tmp/proj".into(), None);
     let s_open = sample_session("s-open", 1, "Open");
     let mut s_gamma = sample_session("s-gamma", 2, "Gamma Unread");
     s_gamma.unread_done = true;
-    let mut s_delta = sample_session("s-delta", 3, "Delta Waiting");
-    s_delta.has_pending_prompt = true;
-
+    s_gamma.last_completed_turn_seq = 5;
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
     app.replica.sessions.insert(s_open.id.clone(), s_open.clone());
     app.replica.sessions.insert(s_gamma.id.clone(), s_gamma.clone());
-    app.replica.sessions.insert(s_delta.id.clone(), s_delta.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s_open.id.clone());
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s_open.id.clone());
@@ -3748,27 +3735,397 @@ fn board_double_click_opens_unread_done_card_even_after_mark_read_recolumns_card
         modifiers: crossterm::event::KeyModifiers::NONE,
     };
 
-    // Click 1 at t=1000 selects gamma; MarkRead clears unread_done and re-renders board,
-    // moving gamma to Later and shifting delta into NeedsDecision before Click 2 arrives.
-    let _ = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_000);
-    app.replica.sessions.get_mut(&s_gamma.id).unwrap().unread_done = false;
-    term.draw(|f| {
-        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_040);
-        app.view.hit_map = out.hit_map;
-    })
-    .unwrap();
-
-    // Click 2 at t=1080 (80ms later) at original coordinates still opens gamma into chat composer!
-    let cmds2 = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_080);
+    let cmds = app.handle_mouse_at(left_down(gamma_rect.x + 1, gamma_rect.y + 1), 1_000);
     assert!(!app.view.fullscreen_board);
     assert_eq!(app.view.viewed_session_id(), Some(&s_gamma.id));
-    assert!(cmds2.iter().any(|c| matches!(
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(cmds.iter().any(|c| matches!(
         c,
         HubCommand::FocusSession {
             session_id,
             focus_composer: true,
         } if session_id == &s_gamma.id
     )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(id) if id == &s_gamma.id
+    )));
+    assert!(!cmds.iter().any(|c| matches!(c, HubCommand::MarkRead { .. })));
+
+    let detail_cmds = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 5,
+            summary: s_gamma.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        1_040,
+    );
+    assert!(matches!(
+        detail_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 5,
+        }] if session_id == &s_gamma.id
+    ));
+}
+
+#[test]
+fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
+    use agy_protocol::triage::{BoardColumn, derive_board_column};
+
+    let mut s1 = sample_session("s1", 1, "Unread One");
+    s1.unread_done = true;
+    s1.last_completed_turn_seq = 5;
+    s1.last_read_seq = 0;
+
+    let mut app = App::with_home_dir("/tmp/proj".into(), None);
+    app.replica.hub_epoch = 1;
+    app.replica.last_seq = 1;
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+
+    // Space syncs hidden chat while keeping fullscreen_board open; detail hydration must NOT MarkRead.
+    let space_cmds = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 1_000);
+    assert!(app.view.fullscreen_board);
+    assert!(space_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(id) if id == &s1.id
+    )));
+    let detail_cmds = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 5,
+            summary: s1.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        1_020,
+    );
+    assert!(
+        !detail_cmds.iter().any(|c| matches!(c, HubCommand::MarkRead { .. })),
+        "hidden board must not mark read on detail hydration, got {detail_cmds:?}"
+    );
+    assert!(app.replica.sessions.get(&s1.id).unwrap().unread_done);
+    assert_eq!(
+        derive_board_column(app.replica.sessions.get(&s1.id).unwrap()),
+        Some(BoardColumn::NeedsDecision)
+    );
+
+    // Live SSE SessionUpsert marking the background viewed session unread while on board emits zero MarkRead.
+    let mut s1_turn2 = s1.clone();
+    s1_turn2.last_completed_turn_seq = 9;
+    s1_turn2.unread_done = true;
+    let sse_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 9,
+            payload: HubPayload::SessionUpsert { session: s1_turn2 },
+        },
+        1_050,
+    );
+    assert!(
+        !sse_cmds.iter().any(|c| matches!(c, HubCommand::MarkRead { .. })),
+        "hidden board must not mark read on live SSE upsert, got {sse_cmds:?}"
+    );
+
+    // Dismissing board margin peek via Esc or q keeps fullscreen_board open and emits zero MarkRead.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_060);
+    assert!(app.view.board_margin_peek_open);
+    let peek_esc = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_070);
+    assert!(app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert!(peek_esc.is_empty());
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_080);
+    assert!(app.view.board_margin_peek_open);
+    let peek_q = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 1_090);
+    assert!(app.view.fullscreen_board);
+    assert!(!app.view.board_margin_peek_open);
+    assert!(peek_q.is_empty());
+
+    // Exiting via Alt+A emits MarkRead once for the hydrated unread session.
+    let alt_a_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_100);
+    assert!(!app.view.fullscreen_board);
+    assert!(matches!(
+        alt_a_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    // Reopen and exit via Esc -> emits MarkRead once.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_110);
+    assert!(app.view.fullscreen_board);
+    let esc_cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_120);
+    assert!(!app.view.fullscreen_board);
+    assert!(matches!(
+        esc_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    // Reopen and exit via q -> emits MarkRead once.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_130);
+    assert!(app.view.fullscreen_board);
+    let q_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 1_140);
+    assert!(!app.view.fullscreen_board);
+    assert!(matches!(
+        q_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    // Alt+A -> Alt+F (fullscreen_btw covers chat) emits zero MarkRead; exiting fullscreen_btw
+    // via Alt+F, Esc, or Ctrl+C reveals chat and emits MarkRead once.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_142);
+    let btw_open = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_143);
+    assert!(!app.view.fullscreen_board);
+    assert!(app.view.fullscreen_btw);
+    assert!(btw_open.is_empty());
+    let btw_close_alt_f = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_144);
+    assert!(!app.view.fullscreen_btw);
+    assert!(matches!(
+        btw_close_alt_f.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_145);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_146);
+    app.set_focus(FocusPane::RightDock);
+    app.view.btw_editor.enter_normal_mode();
+    let btw_close_esc = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_147);
+    assert!(!app.view.fullscreen_btw);
+    assert!(matches!(
+        btw_close_esc.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_148);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_149);
+    let btw_close_ctrl_c =
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_149);
+    assert!(!app.view.fullscreen_btw);
+    assert!(matches!(
+        btw_close_ctrl_c.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 9,
+        }] if session_id == &s1.id
+    ));
+
+    // Reopen and exit via foreign FocusSession { focus_composer: true } onto already-hydrated session.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_150);
+    assert!(app.view.fullscreen_board);
+    let focus_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 10,
+            payload: HubPayload::FocusSession {
+                session_id: s1.id.clone(),
+                origin_client_id: "monitor-2-board".into(),
+                focus_seq: 10,
+                focus_composer: true,
+            },
+        },
+        1_160,
+    );
+    assert!(!app.view.fullscreen_board);
+    assert!(
+        !focus_cmds.iter().any(|c| matches!(c, HubCommand::LoadSessionDetail(_))),
+        "already-hydrated session should not re-hydrate on FocusSession, got {focus_cmds:?}"
+    );
+    assert!(matches!(
+        focus_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 10,
+        }] if session_id == &s1.id
+    ));
+
+    // Once marked read, reopening and exiting Alt+A emits zero MarkRead.
+    let s1_mut = app.replica.sessions.get_mut(&s1.id).unwrap();
+    s1_mut.unread_done = false;
+    s1_mut.last_read_seq = 10;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_170);
+    let already_read_exit =
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_180);
+    assert!(!app.view.fullscreen_board);
+    assert!(already_read_exit.is_empty());
+}
+
+#[test]
+fn board_only_single_click_syncs_focus_without_hydrating_or_marking_read() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut s1 = sample_session("s1", 1, "Unread Board Only");
+    s1.unread_done = true;
+    s1.last_completed_turn_seq = 5;
+    s1.last_read_seq = 0;
+
+    let mut board_app = App::with_home_dir("/tmp/proj".into(), None);
+    board_app.view.board_only = true;
+    board_app.view.fullscreen_board = true;
+    board_app.replica.hub_epoch = 1;
+    board_app.replica.last_seq = 1;
+    board_app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    board_app.view.board_cursor_id = Some(s1.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 42)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(
+            f,
+            &board_app.replica,
+            &board_app.view,
+            &board_app.modal,
+            &theme,
+            1_000,
+        );
+        board_app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+
+    let s1_rect = board_app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, id)| id == &s1.id)
+        .map(|(r, _, _)| *r)
+        .expect("s1 card rendered");
+
+    let click_cmds = board_app.handle_mouse_at(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: s1_rect.x + 1,
+            row: s1_rect.y + 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        1_000,
+    );
+    assert!(board_app.view.fullscreen_board);
+    assert!(matches!(
+        click_cmds.as_slice(),
+        [HubCommand::FocusSession {
+            session_id,
+            focus_composer: true,
+        }] if session_id == &s1.id
+    ));
+
+    // Subsequent SSE updates and reconnect bootstrap on --board never hydrate or MarkRead.
+    let mut s1_turn2 = s1.clone();
+    s1_turn2.last_completed_turn_seq = 8;
+    let sse_cmds = board_app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 8,
+            payload: HubPayload::SessionUpsert { session: s1_turn2.clone() },
+        },
+        1_050,
+    );
+    assert!(!sse_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(_) | HubCommand::MarkRead { .. }
+    )));
+
+    let boot_cmds = board_app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 9,
+        sessions: vec![s1_turn2],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: BTreeMap::new(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+    assert!(!boot_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(_) | HubCommand::MarkRead { .. }
+    )));
+
+    // Paired non-board chat window receiving FocusSession closes board, hydrates, and marks read.
+    let mut chat_app = App::with_home_dir("/tmp/proj".into(), None);
+    chat_app.view.fullscreen_board = true;
+    chat_app.replica.hub_epoch = 1;
+    chat_app.replica.last_seq = 1;
+    chat_app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    let focus_cmds = chat_app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 2,
+            payload: HubPayload::FocusSession {
+                session_id: s1.id.clone(),
+                origin_client_id: board_app.view.client_id.clone(),
+                focus_seq: 1,
+                focus_composer: true,
+            },
+        },
+        1_100,
+    );
+    assert!(!chat_app.view.fullscreen_board);
+    assert!(focus_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::LoadSessionDetail(id) if id == &s1.id
+    )));
+    let detail_cmds = chat_app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 5,
+            summary: s1.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        1_120,
+    );
+    assert!(matches!(
+        detail_cmds.as_slice(),
+        [HubCommand::MarkRead {
+            session_id,
+            up_to_seq: 5,
+        }] if session_id == &s1.id
+    ));
 }
 
 #[test]
@@ -3986,11 +4343,6 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     app.view.board_margin_scroll = 5;
     app.view.board_filter_open = true;
     app.view.board_visual.toggle(s1.id.0.clone());
-    app.view.last_board_card_click = Some((
-        s1.id.clone(),
-        ratatui::layout::Rect::new(0, 0, 10, 3),
-        100,
-    ));
 
     // Trigger fullscreen_btw via Alt+F (Board Leader 'f' now toggles [1ST]).
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_050);
@@ -4000,7 +4352,6 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     assert_eq!(app.view.board_margin_scroll, 0);
     assert!(!app.view.board_filter_open);
     assert!(!app.view.board_visual.is_active());
-    assert!(app.view.last_board_card_click.is_none());
 
     // Pressing j/x while fullscreen_btw is open must NOT drive the hidden board.
     let cursor_before = app.view.board_cursor_id.clone();
@@ -4014,17 +4365,11 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     assert!(app.view.fullscreen_board);
     assert!(!app.view.fullscreen_btw);
 
-    // Exiting Board with Esc must also clear board_margin_scroll and last_board_card_click.
+    // Exiting Board with Esc must also clear board_margin_scroll.
     app.view.board_margin_scroll = 5;
-    app.view.last_board_card_click = Some((
-        s1.id.clone(),
-        ratatui::layout::Rect::new(0, 0, 10, 3),
-        1_160,
-    ));
     let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_170);
     assert!(!app.view.fullscreen_board);
     assert_eq!(app.view.board_margin_scroll, 0);
-    assert!(app.view.last_board_card_click.is_none());
 
     // Re-open Board and check board_only ignores fullscreen_btw toggle.
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_200);
@@ -4215,11 +4560,6 @@ fn board_rf5_session_removed_cleanup_and_ansi_sanitization() {
     app.view.board_margin_peek_open = true;
     app.view.board_visual.toggle(s1.id.0.clone());
     app.view.board_close_undo.push(vec![s1.id.clone()]);
-    app.view.last_board_card_click = Some((
-        s1.id.clone(),
-        ratatui::layout::Rect::new(0, 0, 10, 3),
-        1_000,
-    ));
 
     let _ = app.apply_envelope(
         HubEnvelope {
@@ -4232,7 +4572,6 @@ fn board_rf5_session_removed_cleanup_and_ansi_sanitization() {
         1_500,
     );
     assert!(app.view.board_close_undo.is_empty());
-    assert!(app.view.last_board_card_click.is_none());
     assert!(!app.view.board_visual.is_active());
     assert!(!app.view.board_margin_peek_open);
 

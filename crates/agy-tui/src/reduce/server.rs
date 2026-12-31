@@ -293,12 +293,69 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         app.view.cancel_divider_drag();
     }
 
-    if let Some(vid) = app.view.viewed_session_id().cloned() {
+    if !app.view.board_only
+        && let Some(vid) = app.view.viewed_session_id().cloned()
+    {
         app.replica.begin_hydration(vid.clone());
         vec![HubCommand::LoadSessionDetail(vid)]
     } else {
         Vec::new()
     }
+}
+
+pub(crate) fn chat_is_hidden_by_overlay(view: &crate::state::view::ClientViewState) -> bool {
+    view.fullscreen_board || view.fullscreen_btw || view.board_only
+}
+
+pub(crate) fn maybe_append_revealed_mark_read(
+    app: &App,
+    was_hidden: bool,
+    cmds: &mut Vec<HubCommand>,
+) {
+    if !was_hidden || chat_is_hidden_by_overlay(&app.view) {
+        return;
+    }
+    if cmds
+        .iter()
+        .any(|c| matches!(c, HubCommand::LoadSessionDetail(_) | HubCommand::MarkRead { .. }))
+    {
+        return;
+    }
+    if let Some(cmd) = mark_viewed_session_read_if_visible(app) {
+        cmds.push(cmd);
+    }
+}
+
+pub(crate) fn mark_viewed_session_read_if_visible(app: &App) -> Option<HubCommand> {
+    if chat_is_hidden_by_overlay(&app.view) || app.view.is_draft() {
+        return None;
+    }
+    let sid = app.view.viewed_session_id()?;
+    if app.replica.is_hydrating(sid) {
+        return None;
+    }
+    let detail = app.replica.active_detail.as_ref()?;
+    if &detail.summary.id != sid {
+        return None;
+    }
+    if app.replica.hub_epoch != 0 && detail.hub_epoch != app.replica.hub_epoch {
+        return None;
+    }
+    let s = app.replica.sessions.get(sid)?;
+    if s.lifecycle.is_archived() {
+        return None;
+    }
+    if !s.unread_done && s.last_completed_turn_seq <= s.last_read_seq {
+        return None;
+    }
+    let up_to_seq = s
+        .last_completed_turn_seq
+        .max(detail.snapshot_seq)
+        .max(app.replica.last_seq);
+    Some(HubCommand::MarkRead {
+        session_id: sid.clone(),
+        up_to_seq,
+    })
 }
 
 pub(crate) fn apply_session_detail(app: &mut App,
@@ -310,7 +367,6 @@ pub(crate) fn apply_session_detail(app: &mut App,
     }
     let switched = app.view.viewed_session_id() != Some(&detail.summary.id);
     let summary_clone = detail.summary.clone();
-    let snapshot_seq = detail.snapshot_seq;
     if !app.replica.finish_hydration(detail, now_ms) {
         return Vec::new();
     }
@@ -324,20 +380,11 @@ pub(crate) fn apply_session_detail(app: &mut App,
         app.view.btw_scroll = 0;
     }
     crate::reduce::action::sync_frozen_slots(app, now_ms);
-    if !summary_clone.lifecycle.is_archived()
-        && (summary_clone.unread_done
-            || summary_clone.last_completed_turn_seq > summary_clone.last_read_seq)
-    {
-        let up_to_seq = summary_clone.last_completed_turn_seq.max(snapshot_seq);
-        return vec![HubCommand::MarkRead {
-            session_id: summary_clone.id,
-            up_to_seq,
-        }];
-    }
-    Vec::new()
+    mark_viewed_session_read_if_visible(app).into_iter().collect()
 }
 
 pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Vec<HubCommand> {
+    let was_hidden = chat_is_hidden_by_overlay(&app.view);
     let env_epoch = env.hub_epoch;
     let env_seq = env.seq;
     let prev_epoch = app.replica.hub_epoch;
@@ -391,14 +438,6 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 batch.retain(|id| id != &removed_id);
             }
             app.view.board_close_undo.retain(|batch| !batch.is_empty());
-            if app
-                .view
-                .last_board_card_click
-                .as_ref()
-                .is_some_and(|(id, _, _)| id == &removed_id)
-            {
-                app.view.last_board_card_click = None;
-            }
             if app.view.board_visual.anchor_key() == Some(removed_id.as_str()) {
                 app.view.board_visual.clear();
             }
@@ -528,11 +567,8 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 }
                 if focus_composer {
                     crate::reduce::action::collapse_elicitation_modal(app);
-                    app.view.fullscreen_board = false;
+                    crate::input::board::close_fullscreen_board(app);
                     app.view.fullscreen_btw = false;
-                    app.view.board_margin_peek_open = false;
-                    app.view.board_margin_scroll = 0;
-                    app.view.last_board_card_click = None;
                     app.modal = AppModal::None;
                     app.set_focus(FocusPane::CenterComposer);
                 }
@@ -581,11 +617,12 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
             app.view.status_banner = Some(format!(
                 "Viewed session \"{archived_title}\" was archived."
             ));
-        } else if app
-            .replica
-            .active_detail
-            .as_ref()
-            .is_none_or(|d| &d.summary.id != vid)
+        } else if !app.view.board_only
+            && app
+                .replica
+                .active_detail
+                .as_ref()
+                .is_none_or(|d| &d.summary.id != vid)
             && !app.replica.is_hydrating(vid)
         {
             app.replica.begin_hydration(vid.clone());
@@ -595,6 +632,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
 
     if let Some((upsert_sid, prev_unread, prev_completed)) = upsert_prev
         && (prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq))
+        && !chat_is_hidden_by_overlay(&app.view)
         && app.view.viewed_session_id() == Some(&upsert_sid)
         && !app.replica.is_hydrating(&upsert_sid)
         && app
@@ -615,6 +653,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
             });
         }
     }
+    maybe_append_revealed_mark_read(app, was_hidden, &mut cmds);
 
     if let AppModal::TriageEditor(ref mut state) = app.modal {
         if app

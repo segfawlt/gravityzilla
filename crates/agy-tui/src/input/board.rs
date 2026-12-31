@@ -27,13 +27,12 @@ pub(crate) fn maybe_load_cursor_margin(app: &App) -> Option<HubCommand> {
     Some(HubCommand::LoadSessionMargin(cid.clone()))
 }
 
-fn close_fullscreen_board(app: &mut App) {
+pub(crate) fn close_fullscreen_board(app: &mut App) {
     app.view.fullscreen_board = false;
     app.view.board_visual.clear();
     app.view.board_filter_open = false;
     app.view.board_margin_peek_open = false;
     app.view.board_margin_scroll = 0;
-    app.view.last_board_card_click = None;
 }
 
 fn resume_board_scroll_follow(app: &mut App) {
@@ -103,25 +102,14 @@ pub(crate) fn open_board_session(
             focus_composer,
         });
     }
-    if focus_composer {
-        if !app.view.board_only {
-            cmds.extend(crate::reduce::server::select_viewed_session(
-                app, session_id, now_ms,
-            ));
-            app.view.fullscreen_board = false;
-            app.view.board_visual.clear();
-            app.view.board_filter_open = false;
-            app.view.board_margin_peek_open = false;
-            app.view.board_margin_scroll = 0;
-            app.view.last_board_card_click = None;
-            app.set_focus(FocusPane::CenterComposer);
-        } else {
-            app.view.viewed_chat = crate::state::view::ViewedChat::Session(session_id.clone());
-        }
-    } else if !app.view.board_only {
+    if !app.view.board_only {
         cmds.extend(crate::reduce::server::select_viewed_session(
             app, session_id, now_ms,
         ));
+        if focus_composer {
+            close_fullscreen_board(app);
+            app.set_focus(FocusPane::CenterComposer);
+        }
     } else {
         app.view.viewed_chat = crate::state::view::ViewedChat::Session(session_id.clone());
     }
