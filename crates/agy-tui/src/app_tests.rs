@@ -3824,18 +3824,28 @@ fn board_visual_selection_lock_paired_and_ltree() {
         term.backend().buffer()[(rect.x, rect.y)].fg
     }
 
-    // PairedColumns: s1..=s3 selected in Later; s2 gets visual accent, r1 and parked cards do not.
+    fn bar_bg(term: &Terminal<TestBackend>, hit_map: &crate::state::view::UiHitMap, id: &SessionId) -> ratatui::style::Color {
+        let rect = hit_map
+            .board_cards
+            .iter()
+            .find(|(_, _, cid)| cid == id)
+            .map(|(r, _, _)| *r)
+            .expect("card rendered");
+        term.backend().buffer()[(rect.x, rect.y)].bg
+    }
+
+    // PairedColumns: s1..=s3 selected in Later; s2 gets visual accent, r1 and parked cards stay calm Spotlight.
     assert_eq!(
         bar_fg(&term, &app.view.hit_map, &s2.id),
         theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
     );
     assert_eq!(
         bar_fg(&term, &app.view.hit_map, &r1.id),
-        theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
+        crate::theme::to_ratatui_color(theme.palette.rule_fg)
     );
     assert_eq!(
         bar_fg(&term, &app.view.hit_map, &p1.id),
-        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+        crate::theme::to_ratatui_color(theme.palette.rule_fg)
     );
 
     // Parked range selection inside Later column when show_parked is true.
@@ -3853,12 +3863,12 @@ fn board_visual_selection_lock_paired_and_ltree() {
         theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
     );
     assert_eq!(
-        bar_fg(&term, &app.view.hit_map, &p2.id),
+        bar_bg(&term, &app.view.hit_map, &p2.id),
         theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
     );
     assert_eq!(
         bar_fg(&term, &app.view.hit_map, &s1.id),
-        theme.tone_color(crate::theme::SemanticTone::NeutralMuted)
+        crate::theme::to_ratatui_color(theme.palette.rule_fg)
     );
 
     // LTree mode: visual selection walks ltree_order across all visible cards.
@@ -4778,7 +4788,7 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
     );
     assert_eq!(
         first_cell.bg,
-        crate::theme::to_ratatui_color(th.palette.tint_warning_bg)
+        crate::theme::to_ratatui_color(th.palette.canvas_bg)
     );
 
     app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;

@@ -27,6 +27,7 @@ use crate::ui::{
     trunc_to_width, truncate_chars, wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
+use crate::widgets::dms_theme::ThemeMode;
 
 const INTER_COL_GAP: u16 = 2;
 const SLIM_COL_WIDTH: u16 = 12;
@@ -114,6 +115,104 @@ fn restore_heavy_badge_style(line: &mut Line<'static>, base_style: Style, th: &T
             span.style = badge_st;
         }
     }
+}
+
+fn restore_span_styles(line: &mut Line<'static>, targets: &[(String, Style)]) {
+    for span in &mut line.spans {
+        for (needle, st) in targets {
+            if span.content.as_ref() == needle.as_str() {
+                span.style = *st;
+                break;
+            }
+        }
+    }
+}
+
+fn card_is_urgent(s: &SessionSummaryLite) -> bool {
+    s.has_pending_prompt
+        || s.phase == SessionPhase::WaitingInput
+        || s.phase == SessionPhase::Failed
+        || matches!(s.triage.alert, Some(TriageAlert::BlockerFailed { .. }))
+}
+
+fn focus_body_bg(th: &ThemeStyles) -> Color {
+    let w = if th.palette.mode == ThemeMode::Dark {
+        0.16
+    } else {
+        0.14
+    };
+    to_ratatui_color(th.palette.modal_bg.mix(th.palette.accent_primary, w))
+}
+
+fn visual_card_bg(th: &ThemeStyles) -> Color {
+    to_ratatui_color(th.palette.modal_bg.mix(th.palette.accent_secondary, 0.12))
+}
+
+fn ribbon_contrast_fg(th: &ThemeStyles) -> Color {
+    let accent_l = th.palette.accent_primary.luminance();
+    let canvas_diff = (th.palette.canvas_bg.luminance() - accent_l).abs();
+    let text_diff = (th.palette.text_primary.luminance() - accent_l).abs();
+    let (best_rgb, best_diff) = if canvas_diff >= text_diff {
+        (th.palette.canvas_bg, canvas_diff)
+    } else {
+        (th.palette.text_primary, text_diff)
+    };
+    if best_diff >= 80.0 {
+        to_ratatui_color(best_rgb)
+    } else if accent_l >= 128.0 {
+        Color::Rgb(12, 14, 18)
+    } else {
+        Color::Rgb(248, 250, 252)
+    }
+}
+
+fn ribbon_style(th: &ThemeStyles) -> Style {
+    if th.palette.no_bg {
+        th.selected_style()
+    } else {
+        Style::default()
+            .bg(th.tone_color(SemanticTone::AccentPrimary))
+            .fg(ribbon_contrast_fg(th))
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn inset_pill_style(fg: Color, th: &ThemeStyles) -> Style {
+    if th.palette.no_bg {
+        th.selected_style().fg(fg)
+    } else {
+        Style::default()
+            .fg(fg)
+            .bg(to_ratatui_color(th.palette.canvas_bg))
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn cursor_board_column(hier: &BoardHierarchy, cursor_id: Option<&SessionId>) -> Option<BoardColumn> {
+    let cid = cursor_id?;
+    for repo in &hier.repos {
+        if repo.folded {
+            continue;
+        }
+        for sr in &repo.subrows {
+            for (ci, cell) in sr.cells.iter().enumerate() {
+                if cell.as_ref() == Some(cid) {
+                    return BOARD_MAIN_COLUMNS.get(ci).copied();
+                }
+            }
+        }
+    }
+    if hier.effective_show_parked {
+        for repo in &hier.repos {
+            if repo.folded {
+                continue;
+            }
+            if repo.parked_cards.iter().any(|pid| pid == cid) {
+                return Some(BoardColumn::Later);
+            }
+        }
+    }
+    None
 }
 
 fn heavy_badge_style(base_style: Style, th: &ThemeStyles) -> Style {
@@ -360,36 +459,52 @@ fn render_winged_column_headers(
     header_y: u16,
     col_rects: &[Rect; 5],
     hier: &BoardHierarchy,
+    active_col: Option<BoardColumn>,
     th: &ThemeStyles,
 ) {
-    let wing_style = th.rule_style(false);
+    let inactive_wing_style = th.rule_style(false);
+    let mut active_style = th.tone_style(SemanticTone::AccentPrimary, true);
+    if !th.palette.no_bg {
+        active_style = active_style.bg(to_ratatui_color(th.palette.canvas_bg));
+    }
     for (i, &col) in BOARD_MAIN_COLUMNS.iter().enumerate() {
         let r = col_rects[i];
         if r.width == 0 {
             continue;
         }
+        let is_active = active_col == Some(col);
         let count = hier.counts[i];
         let w = r.width as usize;
-        let label = if w <= 14 {
-            format!(" {} ({}) ", col_slim_label(col), count)
+        let (label, wing_ch, wing_style, title_style) = if is_active {
+            let lbl = if w <= 16 {
+                format!(" ❯ {} ({}) ", col_slim_label(col), count)
+            } else {
+                format!(" ❯ {} ({}) ", col_full_label(col), count)
+            };
+            (lbl, "━", active_style, active_style)
         } else {
-            format!(" {} ({}) ", col_full_label(col), count)
+            let lbl = if w <= 14 {
+                format!(" {} ({}) ", col_slim_label(col), count)
+            } else {
+                format!(" {} ({}) ", col_full_label(col), count)
+            };
+            let tst = Style::default()
+                .fg(col_accent_color(col, th))
+                .add_modifier(Modifier::BOLD);
+            (lbl, "─", inactive_wing_style, tst)
         };
         let label_cut = trunc_to_width(&label, w);
         let lw = label_cut.width();
         let rem = w.saturating_sub(lw);
         let left_wing = rem / 2;
         let right_wing = rem.saturating_sub(left_wing);
-        let title_style = Style::default()
-            .fg(col_accent_color(col, th))
-            .add_modifier(Modifier::BOLD);
         let mut line_spans = Vec::with_capacity(3);
         if left_wing > 0 {
-            line_spans.push(Span::styled("─".repeat(left_wing), wing_style));
+            line_spans.push(Span::styled(wing_ch.repeat(left_wing), wing_style));
         }
         line_spans.push(Span::styled(label_cut, title_style));
         if right_wing > 0 {
-            line_spans.push(Span::styled("─".repeat(right_wing), wing_style));
+            line_spans.push(Span::styled(wing_ch.repeat(right_wing), wing_style));
         }
         frame.render_widget(
             Paragraph::new(Line::from(line_spans)).style(th.canvas_style()),
@@ -469,69 +584,155 @@ fn render_board_card(
     }
     let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
     let is_visual = visual_ids.contains(&s.id);
+    let urgent = card_is_urgent(s);
+    let w = rect.width as usize;
+    let inner_w = if w >= 6 { w - 3 } else { w.saturating_sub(2) };
+    let slug = format!("@{}", worktree_slug(s));
+    let (badge_txt, badge_style) = card_phase_badge(s, now_ms, th);
 
-    let (base_style, bar_fg) = if is_cursor {
-        (th.selected_style(), th.tone_color(SemanticTone::AccentPrimary))
-    } else if is_visual {
-        let mut st = th.active_card_style();
-        if th.palette.no_bg {
-            st = st.add_modifier(Modifier::REVERSED);
-        }
-        (st, th.tone_color(SemanticTone::AccentSecondary))
-    } else {
+    let (base_style, bar_ch, bar_fg) = if is_cursor {
         let st = if th.palette.no_bg {
-            Style::default().fg(to_ratatui_color(th.palette.text_primary))
+            th.selected_style()
         } else {
             Style::default()
                 .fg(to_ratatui_color(th.palette.text_primary))
-                .bg(to_ratatui_color(th.palette.modal_bg))
+                .bg(focus_body_bg(th))
+                .add_modifier(Modifier::BOLD)
         };
-        (st, col_accent_color(col, th))
+        (st, "▌", th.tone_color(SemanticTone::AccentPrimary))
+    } else if is_visual {
+        let st = if th.palette.no_bg {
+            th.active_card_style().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .fg(to_ratatui_color(th.palette.text_primary))
+                .bg(visual_card_bg(th))
+        };
+        (st, "▌", th.tone_color(SemanticTone::AccentSecondary))
+    } else {
+        let bfg = if urgent {
+            col_accent_color(col, th)
+        } else {
+            to_ratatui_color(th.palette.rule_fg)
+        };
+        (th.canvas_style(), "│", bfg)
     };
 
-    let bar_style = base_style.fg(bar_fg).add_modifier(Modifier::BOLD);
-    let bar = Span::styled("▌", bar_style);
-    let w = rect.width as usize;
-    let inner_w = if w >= 6 { w - 3 } else { w.saturating_sub(2) };
+    let bar_style = if is_cursor || is_visual {
+        base_style.fg(bar_fg).add_modifier(Modifier::BOLD)
+    } else {
+        base_style.fg(bar_fg)
+    };
+    let bar = Span::styled(bar_ch, bar_style);
 
-    // Line 1: ▌ @worktree [1ST]   phase_badge
-    let slug = format!("@{}", worktree_slug(s));
-    let (badge_txt, badge_style) = card_phase_badge(s, now_ms, th);
-    let heavy_txt = if s.triage.heavy_next { " [1ST]" } else { "" };
-    let heavy_w = heavy_txt.width();
-    let badge_w = badge_txt.width();
-    let slug_budget = inner_w.saturating_sub(heavy_w + if inner_w > badge_w + 5 { badge_w + 1 } else { 0 });
-    let slug_cut = truncate_chars(&slug, slug_budget);
-    let used_left = slug_cut.width() + heavy_w;
-    let mut l1_spans = vec![
-        bar.clone(),
-        Span::styled(" ", base_style),
-        Span::styled(slug_cut, base_style.add_modifier(Modifier::BOLD)),
-    ];
-    if s.triage.heavy_next {
-        l1_spans.push(Span::styled(" ", base_style));
-        l1_spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
-    }
-    if inner_w > used_left + badge_w {
-        let gap = inner_w.saturating_sub(used_left + badge_w);
-        l1_spans.push(Span::styled(" ".repeat(gap), base_style));
-        let bs = if let Some(bg) = base_style.bg {
-            badge_style.bg(bg)
+    let l1 = if is_cursor {
+        let l1_base = ribbon_style(th);
+        let pill_heavy = !th.palette.no_bg && inner_w >= 14;
+        let heavy_txt = if s.triage.heavy_next {
+            if pill_heavy { " [1ST] " } else { "[1ST]" }
         } else {
-            badge_style
+            ""
         };
-        l1_spans.push(Span::styled(badge_txt, bs));
-    }
-    let (mut l1, _) = pad_line_full_width(Line::from(l1_spans), w, base_style, th.palette.no_bg, true);
-    if s.triage.heavy_next {
-        restore_heavy_badge_style(&mut l1, base_style, th);
-    }
+        let heavy_w = if s.triage.heavy_next {
+            heavy_txt.width() + 1
+        } else {
+            0
+        };
+        let badge_pill_txt = format!(" {badge_txt} ");
+        let use_badge_pill = !th.palette.no_bg && inner_w > badge_pill_txt.width() + 6;
+        let badge_draw_txt = if use_badge_pill {
+            badge_pill_txt.as_str()
+        } else {
+            badge_txt.as_str()
+        };
+        let badge_w = badge_draw_txt.width();
+        let slug_budget = inner_w
+            .saturating_sub(heavy_w + if inner_w > badge_w + 5 { badge_w + 1 } else { 0 });
+        let slug_cut = truncate_chars(&slug, slug_budget);
+        let used_left = slug_cut.width() + heavy_w;
+        let mut l1_spans = vec![
+            Span::styled("❯", l1_base),
+            Span::styled(" ", l1_base),
+            Span::styled(slug_cut, l1_base),
+        ];
+        let mut pill_restores: Vec<(String, Style)> = Vec::new();
+        if s.triage.heavy_next {
+            let h_st = inset_pill_style(th.tone_color(SemanticTone::WarningAmber), th);
+            l1_spans.push(Span::styled(" ", l1_base));
+            l1_spans.push(Span::styled(heavy_txt.to_string(), h_st));
+            pill_restores.push((heavy_txt.to_string(), h_st));
+        }
+        if use_badge_pill && inner_w > used_left + badge_pill_txt.width() {
+            let gap = inner_w.saturating_sub(used_left + badge_pill_txt.width());
+            let b_fg = badge_style
+                .fg
+                .unwrap_or_else(|| to_ratatui_color(th.palette.text_primary));
+            let b_st = inset_pill_style(b_fg, th);
+            l1_spans.push(Span::styled(" ".repeat(gap), l1_base));
+            l1_spans.push(Span::styled(badge_pill_txt.clone(), b_st));
+            pill_restores.push((badge_pill_txt, b_st));
+        } else if inner_w > used_left + badge_txt.width() {
+            let gap = inner_w.saturating_sub(used_left + badge_txt.width());
+            l1_spans.push(Span::styled(" ".repeat(gap), l1_base));
+            l1_spans.push(Span::styled(badge_txt, l1_base));
+        }
+        let (mut padded, _) =
+            pad_line_full_width(Line::from(l1_spans), w, l1_base, th.palette.no_bg, true);
+        if !pill_restores.is_empty() {
+            restore_span_styles(&mut padded, &pill_restores);
+        }
+        padded
+    } else {
+        // Line 1: bar @worktree [1ST]   phase_badge
+        let heavy_txt = if s.triage.heavy_next { " [1ST]" } else { "" };
+        let heavy_w = heavy_txt.width();
+        let badge_w = badge_txt.width();
+        let slug_budget = inner_w
+            .saturating_sub(heavy_w + if inner_w > badge_w + 5 { badge_w + 1 } else { 0 });
+        let slug_cut = truncate_chars(&slug, slug_budget);
+        let used_left = slug_cut.width() + heavy_w;
+        let slug_style = if is_visual || urgent {
+            base_style.add_modifier(Modifier::BOLD)
+        } else {
+            base_style.fg(to_ratatui_color(th.palette.text_muted))
+        };
+        let mut l1_spans = vec![
+            bar.clone(),
+            Span::styled(" ", base_style),
+            Span::styled(slug_cut, slug_style),
+        ];
+        if s.triage.heavy_next {
+            l1_spans.push(Span::styled(" ", base_style));
+            l1_spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
+        }
+        if inner_w > used_left + badge_w {
+            let gap = inner_w.saturating_sub(used_left + badge_w);
+            l1_spans.push(Span::styled(" ".repeat(gap), base_style));
+            let bs = if let Some(bg) = base_style.bg {
+                badge_style.bg(bg)
+            } else {
+                badge_style
+            };
+            l1_spans.push(Span::styled(badge_txt, bs));
+        }
+        let (mut padded, _) =
+            pad_line_full_width(Line::from(l1_spans), w, base_style, th.palette.no_bg, true);
+        if s.triage.heavy_next {
+            restore_heavy_badge_style(&mut padded, base_style, th);
+        }
+        padded
+    };
 
     let goal_clean = truncate_chars(&board_card_title(s), inner_w);
+    let l2_style = if is_cursor || is_visual {
+        base_style
+    } else {
+        base_style.fg(to_ratatui_color(th.palette.text_muted))
+    };
     let l2_raw = Line::from(vec![
         bar.clone(),
         Span::styled(" ", base_style),
-        Span::styled(goal_clean, base_style),
+        Span::styled(goal_clean, l2_style),
     ]);
     let (l2, _) = pad_line_full_width(l2_raw, w, base_style, th.palette.no_bg, true);
 
@@ -547,7 +748,12 @@ fn render_board_card(
             .add_modifier(Modifier::BOLD);
         l3_spans.push(Span::styled(d_cut, ds));
         if !l3_main.is_empty() && rem > 3 {
-            l3_spans.push(Span::styled(" · ", base_style.fg(th.tone_color(SemanticTone::NeutralMuted))));
+            let sep_st = if is_cursor {
+                base_style
+            } else {
+                base_style.fg(to_ratatui_color(th.palette.text_muted))
+            };
+            l3_spans.push(Span::styled(" · ", sep_st));
             rem = rem.saturating_sub(3);
         }
     }
@@ -555,8 +761,12 @@ fn render_board_card(
         let m_cut = truncate_chars(&l3_main, rem);
         let ms = if is_cursor {
             base_style
+        } else if is_visual {
+            base_style.fg(to_ratatui_color(th.palette.text_muted))
         } else {
-            base_style.fg(th.tone_color(SemanticTone::NeutralMuted))
+            base_style
+                .fg(to_ratatui_color(th.palette.text_faint))
+                .add_modifier(Modifier::DIM)
         };
         l3_spans.push(Span::styled(m_cut, ms));
     }
@@ -1035,16 +1245,25 @@ fn render_ltree_body(
                 };
                 let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
                 let is_visual = visual_ids.contains(&s.id);
-                let (base_style, bar_fg) = if is_cursor {
-                    (th.selected_style(), th.tone_color(SemanticTone::AccentPrimary))
+                let urgent = card_is_urgent(s);
+                let (base_style, lead_ch, lead_fg) = if is_cursor {
+                    (ribbon_style(th), "❯ ", None)
                 } else if is_visual {
-                    let mut st = th.active_card_style();
-                    if th.palette.no_bg {
-                        st = st.add_modifier(Modifier::REVERSED);
-                    }
-                    (st, th.tone_color(SemanticTone::AccentSecondary))
+                    let st = if th.palette.no_bg {
+                        th.active_card_style().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                            .fg(to_ratatui_color(th.palette.text_primary))
+                            .bg(visual_card_bg(th))
+                    };
+                    (st, "▌ ", Some(th.tone_color(SemanticTone::AccentSecondary)))
                 } else {
-                    (th.canvas_style(), col_accent_color(node.col, th))
+                    let fg = if urgent {
+                        col_accent_color(node.col, th)
+                    } else {
+                        to_ratatui_color(th.palette.rule_fg)
+                    };
+                    (th.canvas_style(), "│ ", Some(fg))
                 };
 
                 let indent = if node.depth == 0 {
@@ -1067,37 +1286,96 @@ fn render_ltree_body(
                 };
                 let goal_src = board_card_title(s);
                 let w = row_rect.width as usize;
-                let mut spans = vec![
-                    Span::styled("▌", base_style.fg(bar_fg).add_modifier(Modifier::BOLD)),
-                    Span::styled(indent, base_style.fg(th.tone_color(SemanticTone::AccentSecondary))),
-                    Span::styled(
-                        format!("{tag} "),
-                        base_style.fg(col_accent_color(node.col, th)),
-                    ),
-                    Span::styled(slug, base_style.add_modifier(Modifier::BOLD)),
-                ];
+                let lead_style = match lead_fg {
+                    Some(fg) if is_visual => base_style.fg(fg).add_modifier(Modifier::BOLD),
+                    Some(fg) => base_style.fg(fg),
+                    None => base_style,
+                };
+                let mut pill_restores: Vec<(String, Style)> = Vec::new();
+                let mut spans = if is_cursor {
+                    vec![
+                        Span::styled(lead_ch, lead_style),
+                        Span::styled(indent, base_style),
+                        Span::styled(format!("{tag} "), base_style),
+                        Span::styled(slug, base_style),
+                    ]
+                } else {
+                    let slug_st = if is_visual || urgent {
+                        base_style.add_modifier(Modifier::BOLD)
+                    } else {
+                        base_style.fg(to_ratatui_color(th.palette.text_muted))
+                    };
+                    vec![
+                        Span::styled(lead_ch, lead_style),
+                        Span::styled(
+                            indent,
+                            base_style.fg(th.tone_color(SemanticTone::AccentSecondary)),
+                        ),
+                        Span::styled(
+                            format!("{tag} "),
+                            base_style.fg(col_accent_color(node.col, th)),
+                        ),
+                        Span::styled(slug, slug_st),
+                    ]
+                };
                 if s.triage.heavy_next {
                     spans.push(Span::styled(" ", base_style));
-                    spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
+                    if is_cursor {
+                        let h_txt = if th.palette.no_bg { "[1ST]" } else { " [1ST] " };
+                        let h_st = inset_pill_style(th.tone_color(SemanticTone::WarningAmber), th);
+                        spans.push(Span::styled(h_txt.to_string(), h_st));
+                        pill_restores.push((h_txt.to_string(), h_st));
+                    } else {
+                        spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
+                    }
                 }
+                let badge_pill_txt = format!(" {badge_txt} ");
+                let use_badge_pill = is_cursor && !th.palette.no_bg;
+                let badge_reserve = if use_badge_pill {
+                    badge_pill_txt.width()
+                } else {
+                    badge_txt.width()
+                };
                 let used: usize = spans.iter().map(|sp| sp.content.width()).sum();
-                let right_reserve = badge_txt.width() + tasks_txt.width() + 2;
+                let right_reserve = badge_reserve + tasks_txt.width() + 2;
                 let goal_w = w.saturating_sub(used + right_reserve + 1);
                 if goal_w > 3 {
                     let gc = truncate_chars(&goal_src, goal_w);
-                    spans.push(Span::styled(format!(" {gc}"), base_style));
+                    let goal_st = if is_cursor || is_visual || urgent {
+                        base_style
+                    } else {
+                        base_style.fg(to_ratatui_color(th.palette.text_muted))
+                    };
+                    spans.push(Span::styled(format!(" {gc}"), goal_st));
                 }
                 if !tasks_txt.is_empty() {
-                    spans.push(Span::styled(
-                        tasks_txt,
-                        base_style.fg(th.tone_color(SemanticTone::NeutralMuted)),
-                    ));
+                    let tasks_st = if is_cursor {
+                        base_style
+                    } else if is_visual {
+                        base_style.fg(to_ratatui_color(th.palette.text_muted))
+                    } else {
+                        base_style
+                            .fg(to_ratatui_color(th.palette.text_faint))
+                            .add_modifier(Modifier::DIM)
+                    };
+                    spans.push(Span::styled(tasks_txt, tasks_st));
                 }
                 let used_now: usize = spans.iter().map(|sp| sp.content.width()).sum();
-                if w > used_now + badge_txt.width() + 1 {
+                if use_badge_pill && w > used_now + badge_pill_txt.width() + 1 {
+                    let pad = w.saturating_sub(used_now + badge_pill_txt.width());
+                    let b_fg = badge_style
+                        .fg
+                        .unwrap_or_else(|| to_ratatui_color(th.palette.text_primary));
+                    let b_st = inset_pill_style(b_fg, th);
+                    spans.push(Span::styled(" ".repeat(pad), base_style));
+                    spans.push(Span::styled(badge_pill_txt.clone(), b_st));
+                    pill_restores.push((badge_pill_txt, b_st));
+                } else if w > used_now + badge_txt.width() + 1 {
                     let pad = w.saturating_sub(used_now + badge_txt.width());
                     spans.push(Span::styled(" ".repeat(pad), base_style));
-                    let bs = if let Some(bg) = base_style.bg {
+                    let bs = if is_cursor {
+                        base_style
+                    } else if let Some(bg) = base_style.bg {
                         badge_style.bg(bg)
                     } else {
                         badge_style
@@ -1106,7 +1384,11 @@ fn render_ltree_body(
                 }
                 let (mut padded, _) =
                     pad_line_full_width(Line::from(spans), w, base_style, th.palette.no_bg, true);
-                if s.triage.heavy_next {
+                if is_cursor {
+                    if !pill_restores.is_empty() {
+                        restore_span_styles(&mut padded, &pill_restores);
+                    }
+                } else if s.triage.heavy_next {
                     restore_heavy_badge_style(&mut padded, base_style, th);
                 }
                 frame.render_widget(Paragraph::new(padded).style(base_style), row_rect);
@@ -1351,7 +1633,8 @@ pub fn render_session_board(
             ])
             .split(outer[1]);
         let col_rects = compute_column_rects(mid[0], &hier);
-        render_winged_column_headers(frame, mid[0].y, &col_rects, &hier, th);
+        let active_col = cursor_board_column(&hier, view.board_cursor_id.as_ref());
+        render_winged_column_headers(frame, mid[0].y, &col_rects, &hier, active_col, th);
         render_paired_columns_body(frame, mid[1], &col_rects, &hier, &ctx, hit_map);
     }
 
@@ -1524,7 +1807,7 @@ mod tests {
         assert!(text.contains("PARKED (1)"), "missing parked drawer");
         assert!(text.contains('▸'), "missing horizontal arrow tip");
 
-        // Only cursor card (s1) is highlighted; previously opened card (s4) keeps normal card styling.
+        // Only cursor card (s1) is highlighted; previously opened card (s4, non-urgent) stays calm Spotlight.
         let open_rect = hit_map
             .board_cards
             .iter()
@@ -1532,9 +1815,9 @@ mod tests {
             .unwrap()
             .0;
         let open_cell = &term.backend().buffer()[(open_rect.x, open_rect.y)];
-        assert_eq!(open_cell.symbol(), "▌");
-        assert_eq!(open_cell.fg, col_accent_color(BoardColumn::Running, &theme));
-        assert_eq!(open_cell.bg, to_ratatui_color(theme.palette.modal_bg));
+        assert_eq!(open_cell.symbol(), "│");
+        assert_eq!(open_cell.fg, to_ratatui_color(theme.palette.rule_fg));
+        assert_eq!(open_cell.bg, theme.canvas_style().bg.unwrap());
 
         let cur_rect = hit_map
             .board_cards
@@ -1543,15 +1826,22 @@ mod tests {
             .unwrap()
             .0;
         let cur_cell = &term.backend().buffer()[(cur_rect.x, cur_rect.y)];
-        assert_eq!(cur_cell.symbol(), "▌");
-        assert_eq!(cur_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
-        assert_eq!(cur_cell.bg, theme.selected_style().bg.unwrap());
+        assert_eq!(cur_cell.symbol(), "❯");
+        assert_eq!(cur_cell.fg, ribbon_contrast_fg(&theme));
+        assert_eq!(cur_cell.bg, theme.tone_color(SemanticTone::AccentPrimary));
         assert_ne!(cur_cell.bg, open_cell.bg);
 
-        // Header row (y = 1) must not contain arrow tips.
+        let cur_body_cell = &term.backend().buffer()[(cur_rect.x, cur_rect.y + 1)];
+        assert_eq!(cur_body_cell.symbol(), "▌");
+        assert_eq!(cur_body_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
+        assert_eq!(cur_body_cell.bg, focus_body_bg(&theme));
+
+        // Header row (y = 1) highlights the active column crosshair and contains no arrow tips.
         let hdr_row: String = (0..180)
             .map(|x| term.backend().buffer()[(x, 1)].symbol())
             .collect();
+        assert!(hdr_row.contains("❯ NEEDS DECISION"), "missing active column crosshair");
+        assert!(hdr_row.contains('━'), "missing bold active column wings");
         assert!(!hdr_row.contains('▸'), "arrow leaked into header row");
     }
 
@@ -1570,7 +1860,7 @@ mod tests {
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
 
-        // 1. Paired columns: cursor == open chat uses standard cursor styling (no special open tint or underline).
+        // 1. Paired columns: cursor == open chat uses ribbon + arrow styling (no underline).
         let (term_same, hit_same) = render_board(140, 36, &replica, &view);
         let same_rect = hit_same
             .board_cards
@@ -1579,11 +1869,12 @@ mod tests {
             .unwrap()
             .0;
         let same_cell = &term_same.backend().buffer()[(same_rect.x, same_rect.y)];
-        assert_eq!(same_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
-        assert_eq!(same_cell.bg, theme.selected_style().bg.unwrap());
+        assert_eq!(same_cell.symbol(), "❯");
+        assert_eq!(same_cell.fg, ribbon_contrast_fg(&theme));
+        assert_eq!(same_cell.bg, theme.tone_color(SemanticTone::AccentPrimary));
         assert!(!same_cell.modifier.contains(Modifier::UNDERLINED));
 
-        // 2. L-Tree mode (84x36): cursor (s2) gets selected styling; open chat (s1) stays normal canvas styling.
+        // 2. L-Tree mode (84x36): cursor (s2) gets ribbon styling; open chat (s1) stays calm canvas styling.
         view.board_cursor_id = Some(s2.id.clone());
         let (term_lt, hit_lt) = render_board(84, 36, &replica, &view);
         let lt_s1 = hit_lt
@@ -1599,12 +1890,14 @@ mod tests {
             .unwrap()
             .0;
         let lt_buf = term_lt.backend().buffer();
-        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].fg, col_accent_color(BoardColumn::Running, &theme));
+        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].symbol(), "│");
+        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].fg, to_ratatui_color(theme.palette.rule_fg));
         assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].bg, theme.canvas_style().bg.unwrap());
-        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].fg, theme.tone_color(SemanticTone::AccentPrimary));
-        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].bg, theme.selected_style().bg.unwrap());
+        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].symbol(), "❯");
+        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].fg, ribbon_contrast_fg(&theme));
+        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].bg, theme.tone_color(SemanticTone::AccentPrimary));
 
-        // 3. no_bg mode: only cursor card (s2) uses REVERSED | BOLD; open chat (s1) does not.
+        // 3. no_bg mode: only cursor card (s2) uses "❯" + REVERSED | BOLD + bg None; open chat (s1) stays calm.
         let no_bg_theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(true));
         let mut nb_term = Terminal::new(TestBackend::new(140, 36)).unwrap();
         let mut nb_hit = UiHitMap::default();
@@ -1634,11 +1927,14 @@ mod tests {
             .unwrap()
             .0;
         let nb_buf = nb_term.backend().buffer();
+        assert_eq!(nb_buf[(nb_s1.x, nb_s1.y)].symbol(), "│");
         assert!(!nb_buf[(nb_s1.x, nb_s1.y)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(nb_buf[(nb_s2.x, nb_s2.y)].symbol(), "❯");
+        assert_eq!(nb_buf[(nb_s2.x, nb_s2.y)].bg, Color::Reset);
         assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::REVERSED));
         assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::BOLD));
 
-        // 4. L-Tree no_bg visual range marks non-cursor visual row (s1) with REVERSED.
+        // 4. L-Tree no_bg visual range marks non-cursor visual row (s1) with "▌" + REVERSED.
         view.board_visual.toggle(s1.id.0.clone());
         let mut nb_lt_term = Terminal::new(TestBackend::new(84, 36)).unwrap();
         let mut nb_lt_hit = UiHitMap::default();
@@ -1662,6 +1958,7 @@ mod tests {
             .unwrap()
             .0;
         let nblt_buf = nb_lt_term.backend().buffer();
+        assert_eq!(nblt_buf[(nblt_s1.x, nblt_s1.y)].symbol(), "▌");
         assert!(nblt_buf[(nblt_s1.x, nblt_s1.y)].modifier.contains(Modifier::REVERSED));
     }
 
@@ -1829,5 +2126,169 @@ mod tests {
             avg_ms < limit_ms,
             "avg frame time {avg_ms:.3}ms exceeded limit {limit_ms:.1}ms"
         );
+    }
+
+    #[test]
+    fn spotlight_ribbon_restores_pills_light_contrast_parked_hdr_urgent_and_narrow() {
+        use crate::widgets::dms_theme::{DmsPaletteInput, RgbColor, palette_from_dms};
+
+        let mut replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/work".into(), None);
+        view.fullscreen_board = true;
+        view.board_show_parked = true;
+
+        let mut s_cur = make_session("cur", "alpha", "auth-fix", 1, SessionPhase::WaitingInput);
+        s_cur.has_pending_prompt = true;
+        s_cur.triage.heavy_next = true;
+        let mut s_urg = make_session("urg", "alpha", "fail-wt", 2, SessionPhase::Failed);
+        s_urg.triage.alert = Some(TriageAlert::BlockerFailed {
+            session_id: SessionId::from("cur"),
+        });
+        let s_calm = make_session("calm", "alpha", "run-wt", 3, SessionPhase::Working);
+        let mut s_wait = make_session("wait", "alpha", "wait-wt", 4, SessionPhase::Idle);
+        s_wait.triage.waiting_on.insert(SessionId::from("cur"));
+        let mut s_later = make_session("later", "alpha", "later-wt", 5, SessionPhase::Idle);
+        s_later.triage.disposition = Some(BoardDisposition::Later);
+        let mut s_done = make_session("done", "alpha", "done-wt", 6, SessionPhase::Idle);
+        s_done.triage.disposition = Some(BoardDisposition::Done);
+        let mut s_park = make_session("park", "alpha", "park-wt", 7, SessionPhase::Idle);
+        s_park.lifecycle = LifecycleState::Active {
+            slot_number: Some(7),
+            parked: true,
+        };
+        for s in [s_cur, s_urg, s_calm, s_wait, s_later, s_done, s_park] {
+            replica.sessions.insert(s.id.clone(), s);
+        }
+        view.board_cursor_id = Some(SessionId::from("cur"));
+
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let canvas_bg = to_ratatui_color(theme.palette.canvas_bg);
+        let accent = theme.tone_color(SemanticTone::AccentPrimary);
+
+        // 1. Inset pills restored after pad_line_full_width (Paired Columns + L-Tree).
+        let (term, hit) = render_board(180, 40, &replica, &view);
+        let buf = term.backend().buffer();
+        let cur_rect = hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("cur"))
+            .unwrap()
+            .0;
+        let row0: String = (cur_rect.x..cur_rect.x + cur_rect.width)
+            .map(|x| buf[(x, cur_rect.y)].symbol())
+            .collect();
+        let off_1st = row0[..row0.find("[1ST]").expect("missing [1ST] pill")].width() as u16;
+        let cell_1st = &buf[(cur_rect.x + off_1st, cur_rect.y)];
+        assert_eq!(cell_1st.fg, theme.tone_color(SemanticTone::WarningAmber));
+        assert_eq!(cell_1st.bg, canvas_bg);
+        assert_ne!(cell_1st.bg, accent);
+        let off_badge = row0[..row0.find("◆ input").expect("missing badge pill")].width() as u16;
+        let cell_badge = &buf[(cur_rect.x + off_badge, cur_rect.y)];
+        assert_eq!(cell_badge.fg, theme.tone_color(SemanticTone::WarningAmber));
+        assert_eq!(cell_badge.bg, canvas_bg);
+
+        // Urgent vs calm unfocused Spotlight bars.
+        let urg_rect = hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("urg"))
+            .unwrap()
+            .0;
+        let calm_rect = hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("calm"))
+            .unwrap()
+            .0;
+        assert_eq!(buf[(urg_rect.x, urg_rect.y)].symbol(), "│");
+        assert_eq!(buf[(urg_rect.x, urg_rect.y)].fg, col_accent_color(BoardColumn::NeedsDecision, &theme));
+        assert_eq!(buf[(calm_rect.x, calm_rect.y)].symbol(), "│");
+        assert_eq!(buf[(calm_rect.x, calm_rect.y)].fg, to_ratatui_color(theme.palette.rule_fg));
+
+        // L-Tree cursor pill restoration.
+        let (lt_term, lt_hit) = render_board(90, 30, &replica, &view);
+        let lt_buf = lt_term.backend().buffer();
+        let lt_cur = lt_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("cur"))
+            .unwrap()
+            .0;
+        let lt_row: String = (lt_cur.x..lt_cur.x + lt_cur.width)
+            .map(|x| lt_buf[(x, lt_cur.y)].symbol())
+            .collect();
+        let lt_1st_off = lt_row[..lt_row.find("[1ST]").expect("ltree [1ST]")].width() as u16;
+        assert_eq!(lt_buf[(lt_cur.x + lt_1st_off, lt_cur.y)].bg, canvas_bg);
+        let lt_badge_off = lt_row[..lt_row.find("◆ input").expect("ltree badge")].width() as u16;
+        assert_eq!(lt_buf[(lt_cur.x + lt_badge_off, lt_cur.y)].bg, canvas_bg);
+
+        // 2. Light DMS theme contrast picks light surface text on dark blue accent.
+        let light_input = DmsPaletteInput {
+            mode: ThemeMode::Light,
+            surface: RgbColor::from_hex("#f6f6fb").unwrap(),
+            surface_container_low: RgbColor::from_hex("#f0f0f6").unwrap(),
+            surface_container: RgbColor::from_hex("#e7e8ee").unwrap(),
+            surface_container_high: RgbColor::from_hex("#e1e2e9").unwrap(),
+            surface_container_highest: RgbColor::from_hex("#dcdce4").unwrap(),
+            on_surface: RgbColor::from_hex("#2a2b30").unwrap(),
+            on_surface_variant: RgbColor::from_hex("#535459").unwrap(),
+            outline: RgbColor::from_hex("#6f7075").unwrap(),
+            outline_variant: RgbColor::from_hex("#9d9da2").unwrap(),
+            primary: RgbColor::from_hex("#2e558d").unwrap(),
+            secondary: RgbColor::from_hex("#405579").unwrap(),
+            tertiary: RgbColor::from_hex("#6b4c9a").unwrap(),
+            error: RgbColor::from_hex("#a9121f").unwrap(),
+            color0: RgbColor::from_hex("#f6f6fb").unwrap(),
+            color1: RgbColor::from_hex("#851938").unwrap(),
+            color2: RgbColor::from_hex("#0d691a").unwrap(),
+            color3: RgbColor::from_hex("#736f00").unwrap(),
+            color4: RgbColor::from_hex("#2b5694").unwrap(),
+            color5: RgbColor::from_hex("#486ea7").unwrap(),
+            color6: RgbColor::from_hex("#2e558d").unwrap(),
+            color7: RgbColor::from_hex("#252627").unwrap(),
+        };
+        let light_th = ThemeStyles::from_palette(palette_from_dms(&light_input, None, false));
+        assert_eq!(ribbon_contrast_fg(&light_th), Color::Rgb(0xf6, 0xf6, 0xfb));
+        assert!(
+            (light_input.surface.luminance() - light_input.primary.luminance()).abs() >= 80.0
+        );
+        let mut l_term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut l_hit = UiHitMap::default();
+        l_term
+            .draw(|f| render_session_board(f, f.area(), &replica, &view, &light_th, 5000, &mut l_hit))
+            .unwrap();
+        let l_cur = l_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("cur"))
+            .unwrap()
+            .0;
+        let l_row0: String = (l_cur.x..l_cur.x + l_cur.width)
+            .map(|x| l_term.backend().buffer()[(x, l_cur.y)].symbol())
+            .collect();
+        let l_1st = l_row0[..l_row0.find("[1ST]").unwrap()].width() as u16;
+        assert_eq!(
+            l_term.backend().buffer()[(l_cur.x + l_1st, l_cur.y)].bg,
+            to_ratatui_color(light_th.palette.canvas_bg)
+        );
+
+        // 3. Expanded parked card highlights LATER column header.
+        view.board_cursor_id = Some(SessionId::from("park"));
+        let (p_term, _) = render_board(160, 40, &replica, &view);
+        let p_hdr: String = (0..160)
+            .map(|x| p_term.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(p_hdr.contains("❯ LATER"), "expected parked cursor to highlight LATER header");
+
+        // 4. Narrow 100x30 with all 5 columns populated preserves 1-col right pad without panicking.
+        view.board_cursor_id = Some(SessionId::from("cur"));
+        let (n_term, n_hit) = render_board(100, 30, &replica, &view);
+        let n_buf = n_term.backend().buffer();
+        for (rect, _, _) in &n_hit.board_cards {
+            let rx = rect.x + rect.width - 1;
+            for y in rect.y..(rect.y + rect.height) {
+                assert_eq!(n_buf[(rx, y)].symbol(), " ", "missing 1-col right pad at narrow width");
+            }
+        }
     }
 }
