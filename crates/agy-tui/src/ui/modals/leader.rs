@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use agy_protocol::session::PermissionMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -16,8 +18,68 @@ use crate::ui::{
     inner_h_margin, line_plain_text, render_horizontal_rule, render_modal_divider,
     render_rounded_modal_frame, trunc_to_width,
 };
+use crate::widgets::client_keymap::{ChordKey, KeyChord};
 
 type LeaderEntry = (KeyEvent, &'static str, &'static str);
+type DynLeaderEntry = (KeyEvent, Cow<'static, str>, &'static str);
+
+fn format_keymap_label(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| {
+            let mut chars = part.trim().chars();
+            match chars.next() {
+                Some(first) => {
+                    let rest: String = chars.collect();
+                    format!("{}{rest}", first.to_ascii_uppercase())
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn keymap_entry(spec: &str, desc: &'static str) -> DynLeaderEntry {
+    let Some(chord) = KeyChord::parse(spec) else {
+        return (
+            special_key(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            Cow::Borrowed("Alt+Shift+B"),
+            desc,
+        );
+    };
+    let mut mods = KeyModifiers::NONE;
+    if chord.alt {
+        mods |= KeyModifiers::ALT;
+    }
+    if chord.ctrl {
+        mods |= KeyModifiers::CONTROL;
+    }
+    if chord.shift {
+        mods |= KeyModifiers::SHIFT;
+    }
+    let code = match chord.key {
+        ChordKey::Char(c) if chord.shift && c.is_ascii_alphabetic() => {
+            KeyCode::Char(c.to_ascii_uppercase())
+        }
+        ChordKey::Char(c) => KeyCode::Char(c),
+        ChordKey::Space => KeyCode::Char(' '),
+        ChordKey::Enter => KeyCode::Enter,
+        ChordKey::Esc => KeyCode::Esc,
+        ChordKey::Backspace => KeyCode::Backspace,
+        ChordKey::Delete => KeyCode::Delete,
+        ChordKey::Tab if chord.shift => KeyCode::BackTab,
+        ChordKey::Tab => KeyCode::Tab,
+        ChordKey::Up => KeyCode::Up,
+        ChordKey::Down => KeyCode::Down,
+        ChordKey::Left => KeyCode::Left,
+        ChordKey::Right => KeyCode::Right,
+        ChordKey::Home => KeyCode::Home,
+        ChordKey::End => KeyCode::End,
+        ChordKey::PageUp => KeyCode::PageUp,
+        ChordKey::PageDown => KeyCode::PageDown,
+    };
+    (KeyEvent::new(code, mods), Cow::Owned(format_keymap_label(spec)), desc)
+}
 
 fn plain_key(ch: char) -> KeyEvent {
     let mods = if ch.is_ascii_uppercase() {
@@ -68,6 +130,26 @@ fn push_entry_pair(
     styles: (Style, Style, Style, Style),
     left: LeaderEntry,
     right: Option<LeaderEntry>,
+) {
+    push_dyn_entry_pair(
+        lines,
+        hitboxes,
+        body_area,
+        in_modal,
+        styles,
+        (left.0, Cow::Borrowed(left.1), left.2),
+        right.map(|(k, l, d)| (k, Cow::Borrowed(l), d)),
+    );
+}
+
+fn push_dyn_entry_pair(
+    lines: &mut Vec<Line<'static>>,
+    hitboxes: &mut Vec<(Rect, KeyEvent)>,
+    body_area: Rect,
+    in_modal: bool,
+    styles: (Style, Style, Style, Style),
+    left: DynLeaderEntry,
+    right: Option<DynLeaderEntry>,
 ) {
     let (text_st, sep_st, _, key_st) = styles;
     let max_y = body_area.height as usize;
@@ -222,6 +304,13 @@ fn build_chat_leader_lines(
                 (plain_key('p'), "p", "Model picker"),
                 Some((plain_key('m'), "m", "Cycle effort")),
             );
+            let lock_lbl = if active_summary(replica, view)
+                .is_some_and(|s| s.model_locked_by.is_some())
+            {
+                "Unlock model"
+            } else {
+                "Lock model"
+            };
             push_entry_pair(
                 &mut lines,
                 hitboxes,
@@ -229,7 +318,7 @@ fn build_chat_leader_lines(
                 in_modal,
                 styles,
                 (plain_key('c'), "c", "Stop task"),
-                None,
+                Some((plain_key('L'), "L", lock_lbl)),
             );
             push_entry_pair(
                 &mut lines,
@@ -463,17 +552,13 @@ fn build_board_leader_lines(
         Some((plain_key('z'), "z", "Fold repo")),
     );
     if !view.board_only {
-        push_entry_pair(
+        push_dyn_entry_pair(
             &mut lines,
             hitboxes,
             body_area,
             true,
             styles,
-            (
-                special_key(KeyCode::Char('a'), KeyModifiers::ALT),
-                "Alt+A",
-                "Back to chat",
-            ),
+            keymap_entry(&view.ui_config.keymaps.toggle_session_board, "Back to chat"),
             None,
         );
     }
@@ -486,7 +571,7 @@ fn build_board_leader_lines(
         body_area,
         true,
         styles,
-        (plain_key('f'), "f", "Toggle [1ST]"),
+        (plain_key('f'), "f / 1", "Toggle [1ST]"),
         Some((plain_key('a'), "a", "Mark Active")),
     );
     push_entry_pair(
@@ -495,8 +580,8 @@ fn build_board_leader_lines(
         body_area,
         true,
         styles,
-        (plain_key('r'), "r", "Mark Later"),
-        Some((plain_key('e'), "e", "Mark Done")),
+        (plain_key('L'), "L", "Mark Later"),
+        Some((plain_key('D'), "D", "Mark Done")),
     );
     push_entry_pair(
         &mut lines,

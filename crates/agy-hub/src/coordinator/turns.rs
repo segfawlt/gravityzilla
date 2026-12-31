@@ -2091,7 +2091,7 @@ impl AppContext {
                             session_id: Some(id.clone()),
                             severity: ToastSeverity::Warning,
                             title: "Model is locked".into(),
-                            body: format!("Locked by {locked_by} (press Alt+K to unlock)"),
+                            body: format!("Locked by {locked_by} (press Alt+Shift+L to unlock)"),
                             progress_pct: None,
                             repeat_count: 1,
                             actions: Vec::new(),

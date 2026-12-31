@@ -199,7 +199,6 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
 
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     if ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
         app.should_quit = true;
@@ -271,9 +270,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
                     app.modal = AppModal::None;
                     return Vec::new();
                 }
-                if key_matches(&key, &km.model_lock)
-                    || (alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')))
-                {
+                if key_matches(&key, &km.model_lock) {
                     return crate::reduce::action::toggle_active_lock(app);
                 }
                 if key_matches(&key, &km.toast_allow) && !app.replica.pending_dialogs.is_empty()
@@ -345,7 +342,9 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             }
             AppModal::Leader { .. } => crate::input::modals::handle_leader_key(app, key, now_ms),
             AppModal::KeymapHelp => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter)
+                    || key_matches(&key, &km.keymap_help)
+                {
                     app.modal = AppModal::None;
                 }
                 Vec::new()
@@ -509,10 +508,15 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         }
         return Vec::new();
     }
-    if alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')) {
-        return crate::reduce::action::toggle_active_lock(app);
+    if key_matches(&key, &km.keymap_help) {
+        app.modal = AppModal::KeymapHelp;
+        return Vec::new();
     }
-    if km.model_lock != km.prev_session && key_matches(&key, &km.model_lock) {
+    if !km.model_lock.trim().eq_ignore_ascii_case(km.prev_session.trim())
+        && !km.model_lock.trim().eq_ignore_ascii_case(km.focus_margin_sidebar.trim())
+        && !km.model_lock.trim().eq_ignore_ascii_case(km.keymap_help.trim())
+        && key_matches(&key, &km.model_lock)
+    {
         return crate::reduce::action::toggle_active_lock(app);
     }
     if key_matches(&key, &km.next_session) || (alt && matches!(key.code, KeyCode::Down)) {
@@ -548,17 +552,18 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     if key_matches(&key, &km.toggle_session_board) {
         return crate::input::board::toggle_session_board(app, now_ms);
     }
+    if key_matches(&key, "alt+shift+d")
+        && km.delete_session.trim().eq_ignore_ascii_case("alt+d")
+    {
+        return crate::reduce::action::open_delete_active_or_close_draft(app, now_ms);
+    }
     if key_matches(&key, &km.delete_session) {
-        if !app.replica.pending_dialogs.is_empty() && km.delete_session == km.toast_deny {
+        if !app.replica.pending_dialogs.is_empty()
+            && km.delete_session.trim().eq_ignore_ascii_case(km.toast_deny.trim())
+        {
             return crate::reduce::action::reply_newest_dialog(app, 1);
         }
-        if app.view.is_draft() {
-            return crate::reduce::action::close_active_draft(app, now_ms);
-        }
-        if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned() {
-            crate::reduce::action::open_confirm_delete(app, active.id, active.title, active.rev);
-        }
-        return Vec::new();
+        return crate::reduce::action::open_delete_active_or_close_draft(app, now_ms);
     }
     if key_matches(&key, &km.toast_undo) {
         return crate::reduce::action::trigger_newest_undo(app);

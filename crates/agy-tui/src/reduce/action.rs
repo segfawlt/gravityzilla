@@ -236,6 +236,17 @@ pub(crate) fn focus_btw_dock(app: &mut App) {
     app.view.btw_editor.enter_insert_mode();
 }
 
+pub(crate) fn open_delete_active_or_close_draft(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    if app.view.is_draft() {
+        return close_active_draft(app, now_ms);
+    }
+    if let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view).cloned()
+    {
+        open_confirm_delete(app, active.id, active.title, active.rev);
+    }
+    Vec::new()
+}
+
 pub(crate) fn exit_fullscreen_btw(app: &mut App) {
     app.view.fullscreen_btw = false;
     if app.view.focus == FocusPane::RightDock && !pane_is_visible(app, FocusPane::RightDock) {
