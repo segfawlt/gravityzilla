@@ -50,7 +50,10 @@ pub fn is_home_dir_for_mode(path: &Path, home: Option<&Path>, is_remote: bool) -
 }
 
 pub fn is_blank_untitled(s: &SessionSummaryLite) -> bool {
-    s.message_count == 0 && !s.touched && s.phase == SessionPhase::Idle
+    s.message_count == 0
+        && !s.touched
+        && s.phase == SessionPhase::Idle
+        && s.quota_resume_at_ms.is_none()
 }
 
 pub fn shortcuts_visible(view: &ClientViewState, modal: &AppModal) -> bool {
@@ -676,9 +679,14 @@ fn board_matches_filter(s: &SessionSummaryLite, query_lower: &str, repo_key: &st
     let goal = s.margin_preview.goal.as_deref().unwrap_or("");
     let busy = s.busy_step.as_deref().unwrap_or("");
     let outcome = s.margin_preview.outcome_label.as_deref().unwrap_or("");
+    let quota_tag = if s.quota_resume_at_ms.is_some() {
+        "quota wait"
+    } else {
+        ""
+    };
     let hay = format!(
-        "{} {} {} {} {} {}",
-        repo_key, wt_slug, s.title, goal, busy, outcome
+        "{} {} {} {} {} {} {}",
+        repo_key, wt_slug, s.title, goal, busy, outcome, quota_tag
     )
     .to_ascii_lowercase();
     tokens.iter().all(|tok| hay.contains(tok))

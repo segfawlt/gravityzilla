@@ -7,7 +7,11 @@ use agy_protocol::session::{
 use agy_protocol::wire::HubPayload;
 use tokio::sync::mpsc;
 
-use crate::coordinator::{apply_promoted_switch, cleanup_session_dialogs_and_elicitations};
+use crate::coordinator::{
+    append_assistant_text_to_transcript, apply_promoted_switch, apply_quota_wait_park_in_meta,
+    cleanup_session_dialogs_and_elicitations, extract_original_user_prompt,
+    format_quota_wait_notice, resolve_quota_wait_promoted_switch,
+};
 use crate::domain::triage::TriageDag;
 use crate::providers::acp_worker::AcpWorkerEvent;
 use crate::providers::gemini_web::{GwEvent, save_chat_bindings_0600};
@@ -79,15 +83,31 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     session_id,
                     acp_session_id,
                     reloaded,
+                    replayed_user_turns,
                 } => {
                     let sid = SessionId::from(session_id.as_str());
-                    if !reloaded
-                        && ctx.meta_store.read().sessions.contains_key(&sid)
+                    if ctx.meta_store.read().sessions.contains_key(&sid)
                         && let Ok(t_arc) = ctx.transcript_store.get_or_load(&sid).await
                     {
                         let mut t_guard = t_arc.lock().await;
-                        if t_guard.needs_backend_branch {
+                        let mut dirty_turns = false;
+                        if !reloaded && t_guard.needs_backend_branch {
                             t_guard.needs_backend_branch = false;
+                            dirty_turns = true;
+                        }
+                        if reloaded
+                            && let Some(rep) = replayed_user_turns
+                            && ctx.coordinator.with_runtime(|rt_map| {
+                                rt_map
+                                    .get(&sid)
+                                    .is_some_and(|rt| rt.active_prompt_msg_id.is_some())
+                            })
+                            && t_guard.expected_acp_user_turns() > rep.saturating_add(1)
+                        {
+                            t_guard.acp_expected_user_turns = Some(rep.saturating_add(1));
+                            dirty_turns = true;
+                        }
+                        if dirty_turns {
                             let state = t_guard.to_persisted_turn_state();
                             let _ = ctx.transcript_store.save_turn_state_async(&sid, state).await;
                         }
@@ -487,111 +507,103 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         continue;
                     }
 
-                    let mut err_delta_ev = None;
-                    let mut err_appended_ev = None;
-                    let mut err_toast_text = None;
-                    if let Some(ref err_raw) = error {
-                        let err_text = format!("ACP worker error: {err_raw}");
-                        if let Some(existing) = t_guard.find_message(&message_id).cloned() {
-                            if !existing.text.contains(&err_text) {
-                                let delta = if existing.text.is_empty() {
-                                    err_text.clone()
-                                } else {
-                                    format!("\n{err_text}")
-                                };
-                                t_guard.apply_delta(&message_id, &delta, None);
-                                err_delta_ev = Some(HubPayload::TurnDelta {
-                                    session_id: session_id.clone(),
-                                    message_id: message_id.clone(),
-                                    text_delta: delta,
-                                    thought_delta: None,
-                                });
-                            }
-                        } else {
-                            let msg = ChatMessage {
-                                id: message_id.clone(),
-                                role: MessageRole::Assistant,
-                                text: err_text.clone(),
-                                thought: None,
-                                created_at_ms: now,
-                                tool_calls: Vec::new(),
-                                is_recovered: false,
-                            };
-                            t_guard.fold_message(msg.clone());
-                            err_appended_ev = Some(HubPayload::MessageAppended {
-                                session_id: session_id.clone(),
-                                message: msg,
-                            });
-                        }
-                        err_toast_text = Some(err_text);
-                    }
-
                     let turn_ok = phase == SessionPhase::Idle && error.is_none();
                     let compact_ok = is_compact && turn_ok;
-                    if is_compact && !turn_ok && error.is_none() {
-                        let cancel_mark = "[compact cancelled]";
-                        if let Some(existing) = t_guard.find_message(&message_id).cloned() {
-                            if !existing.text.contains(cancel_mark) {
-                                let delta = if existing.text.is_empty() {
-                                    cancel_mark.to_string()
-                                } else {
-                                    format!("\n{cancel_mark}")
-                                };
-                                t_guard.apply_delta(&message_id, &delta, None);
-                                err_delta_ev = Some(HubPayload::TurnDelta {
-                                    session_id: session_id.clone(),
-                                    message_id: message_id.clone(),
-                                    text_delta: delta,
-                                    thought_delta: None,
-                                });
-                            }
-                        } else {
-                            let msg = ChatMessage {
-                                id: message_id.clone(),
-                                role: MessageRole::Assistant,
-                                text: cancel_mark.to_string(),
-                                thought: None,
-                                created_at_ms: now,
-                                tool_calls: Vec::new(),
-                                is_recovered: false,
+                    let is_failure = phase != SessionPhase::Aborted
+                        && (phase == SessionPhase::Failed || error.is_some());
+                    if is_failure {
+                        let last_user_prompt = extract_original_user_prompt(&t_guard.messages);
+                        drop(t_guard);
+                        let ctx_fail = ctx.clone();
+                        tokio::spawn(async move {
+                            let quota_wait_opt = ctx_fail
+                                .probe_quota_wait_for_failure(
+                                    &sid,
+                                    error.as_deref(),
+                                    is_compact,
+                                    last_user_prompt,
+                                )
+                                .await;
+                            let Ok(t_arc) = ctx_fail.transcript_store.get_or_load(&sid).await else {
+                                return;
                             };
-                            t_guard.fold_message(msg.clone());
-                            err_appended_ev = Some(HubPayload::MessageAppended {
-                                session_id: session_id.clone(),
-                                message: msg,
-                            });
-                        }
-                    }
-
-                    let final_msg = t_guard.find_message(&message_id).cloned();
-                    let msg_count = t_guard.messages.len();
-                    let last_preview = t_guard
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| !m.text.is_empty())
-                        .map(|m| m.text.clone());
-
-                    if compact_ok {
-                        let asst_pos = t_guard
-                            .messages
-                            .iter()
-                            .position(|m| m.id == message_id)
-                            .unwrap_or(t_guard.messages.len());
-                        let floor_uid = t_guard.messages[..asst_pos]
-                            .iter()
-                            .rev()
-                            .find(|m| m.role == MessageRole::User)
-                            .map(|m| m.id.clone())
-                            .unwrap_or_else(|| message_id.clone());
-                        t_guard.seal_compaction_floor(floor_uid);
+                            let mut t_guard = t_arc.lock().await;
+                            finalize_acp_failure_locked(
+                                &ctx_fail,
+                                FailureTurnInfo {
+                                    sid,
+                                    session_id,
+                                    message_id,
+                                    phase,
+                                    error,
+                                    is_compact,
+                                    now,
+                                },
+                                quota_wait_opt,
+                                &mut t_guard,
+                            )
+                            .await;
+                        });
+                        continue;
                     }
 
                     let outcome_opt = {
                         let mut meta = ctx.meta_store.write();
-                        if !meta.sessions.contains_key(&sid) {
+                        let still_active = meta.sessions.get(&sid).is_some_and(|e| {
+                            e.lifecycle.is_active()
+                                && matches!(e.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+                        }) && ctx.coordinator.with_runtime(|rt_map| {
+                            rt_map
+                                .get(&sid)
+                                .and_then(|rt| rt.active_prompt_msg_id.as_deref())
+                                == Some(message_id.as_str())
+                        });
+                        if !still_active {
                             None
                         } else {
+                            let mut err_delta_ev = None;
+                            let mut err_appended_ev = None;
+                            if is_compact && !turn_ok && error.is_none() {
+                                let cancel_mark = "[compact cancelled]";
+                                let (ev, _) = append_assistant_text_to_transcript(
+                                    &mut t_guard,
+                                    &session_id,
+                                    &message_id,
+                                    cancel_mark,
+                                    now,
+                                );
+                                match ev {
+                                    Some(HubPayload::TurnDelta { .. }) => err_delta_ev = ev,
+                                    Some(HubPayload::MessageAppended { .. }) => {
+                                        err_appended_ev = ev
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let final_msg = t_guard.find_message(&message_id).cloned();
+                            let msg_count = t_guard.messages.len();
+                            let last_preview = t_guard
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.text.is_empty())
+                                .map(|m| m.text.clone());
+
+                            if compact_ok {
+                                let asst_pos = t_guard
+                                    .messages
+                                    .iter()
+                                    .position(|m| m.id == message_id)
+                                    .unwrap_or(t_guard.messages.len());
+                                let floor_uid = t_guard.messages[..asst_pos]
+                                    .iter()
+                                    .rev()
+                                    .find(|m| m.role == MessageRole::User)
+                                    .map(|m| m.id.clone())
+                                    .unwrap_or_else(|| message_id.clone());
+                                t_guard.seal_compaction_floor(floor_uid);
+                            }
+
                             let (post_stale, queued_list) =
                                 ctx.coordinator.with_runtime_mut(|rt_map| {
                                     let rt = rt_map.entry(sid.clone()).or_default();
@@ -652,25 +664,6 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             if let Some(ev) = err_appended_ev {
                                 meta.emit(ev);
                             }
-                            if let Some(err_body) = err_toast_text {
-                                let tid = meta.alloc_id("tst");
-                                let tev = meta.toast_engine.upsert(ToastRecord {
-                                    id: tid,
-                                    dedupe_key: Some(format!("acp-send-err:{}", sid.0)),
-                                    session_id: Some(sid.0.clone()),
-                                    severity: ToastSeverity::Error,
-                                    title: "ACP worker error".into(),
-                                    body: err_body,
-                                    progress_pct: None,
-                                    repeat_count: 1,
-                                    actions: Vec::new(),
-                                    created_at_ms: now,
-                                    updated_at_ms: now,
-                                    expires_at_ms: Some(now + 3_000),
-                                    resolved: false,
-                                });
-                                meta.emit(HubPayload::Toast { event: tev });
-                            }
                             if let Some(q) = promoted {
                                 apply_promoted_switch(&mut meta, &sid, q, now);
                             }
@@ -689,18 +682,17 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             meta.mark_dirty(true);
                             meta.idle_notify.notify_waiters();
                             Some((
+                                final_msg,
                                 acp_cid,
                                 meta.to_persisted_meta_file(),
                                 meta.toast_engine.inbox(),
                             ))
                         }
                     };
-                    if outcome_opt.is_some()
-                        && let Some(msg) = final_msg
-                    {
+                    if let Some((Some(ref msg), _, _, _)) = outcome_opt {
                         let _ = ctx
                             .transcript_store
-                            .append_messages_locked(&sid, &mut t_guard, &[msg]);
+                            .append_messages_locked(&sid, &mut t_guard, std::slice::from_ref(msg));
                     }
                     if compact_ok && outcome_opt.is_some() {
                         let _ = ctx
@@ -709,8 +701,10 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             .await;
                     }
                     drop(t_guard);
-                    let Some((acp_cid, persisted, inbox)) = outcome_opt else {
-                        let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
+                    let Some((_, acp_cid, persisted, inbox)) = outcome_opt else {
+                        if !ctx.meta_store.read().sessions.contains_key(&sid) {
+                            let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
+                        }
                         continue;
                     };
 
@@ -1176,20 +1170,82 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                     if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
                         continue;
                     }
-                    let final_msg = t_guard.find_message(&message_id).cloned();
-                    let msg_count = t_guard.messages.len();
-                    let last_preview = t_guard
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| !m.text.is_empty())
-                        .map(|m| m.text.clone());
+                    let is_failure = phase != SessionPhase::Aborted
+                        && (phase == SessionPhase::Failed || error.is_some());
+                    if is_failure {
+                        let last_user_prompt = extract_original_user_prompt(&t_guard.messages);
+                        let expected_active_id = if message_id.is_empty() {
+                            ctx.coordinator.with_runtime(|rt_map| {
+                                rt_map
+                                    .get(&sid)
+                                    .and_then(|rt| rt.active_prompt_msg_id.clone())
+                            })
+                        } else {
+                            Some(message_id.clone())
+                        };
+                        drop(t_guard);
+                        let Some(expected_active_id) = expected_active_id else {
+                            continue;
+                        };
+                        let ctx_fail = ctx.clone();
+                        tokio::spawn(async move {
+                            let quota_wait_opt = ctx_fail
+                                .probe_quota_wait_for_failure(
+                                    &sid,
+                                    error.as_deref(),
+                                    false,
+                                    last_user_prompt,
+                                )
+                                .await;
+                            let Ok(t_arc) = ctx_fail.transcript_store.get_or_load(&sid).await else {
+                                return;
+                            };
+                            let mut t_guard = t_arc.lock().await;
+                            finalize_gw_failure_locked(
+                                &ctx_fail,
+                                FailureTurnInfo {
+                                    sid,
+                                    session_id,
+                                    message_id: if message_id.is_empty() {
+                                        expected_active_id
+                                    } else {
+                                        message_id
+                                    },
+                                    phase,
+                                    error,
+                                    is_compact: false,
+                                    now,
+                                },
+                                quota_wait_opt,
+                                &mut t_guard,
+                            );
+                        });
+                        continue;
+                    }
 
                     let persisted_opt = {
                         let mut meta = ctx.meta_store.write();
-                        if !meta.sessions.contains_key(&sid) {
+                        let still_active = meta.sessions.get(&sid).is_some_and(|e| {
+                            e.lifecycle.is_active()
+                                && matches!(e.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+                        }) && (message_id.is_empty()
+                            || ctx.coordinator.with_runtime(|rt_map| {
+                                rt_map
+                                    .get(&sid)
+                                    .and_then(|rt| rt.active_prompt_msg_id.as_deref())
+                                    == Some(message_id.as_str())
+                            }));
+                        if !still_active {
                             None
                         } else {
+                            let final_msg = t_guard.find_message(&message_id).cloned();
+                            let msg_count = t_guard.messages.len();
+                            let last_preview = t_guard
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.text.is_empty())
+                                .map(|m| m.text.clone());
                             ctx.coordinator.with_runtime_mut(|rt_map| {
                                 if let Some(rt) = rt_map.get_mut(&sid) {
                                     rt.gw_cancel_tx = None;
@@ -1231,20 +1287,20 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             }
                             meta.mark_dirty(true);
                             meta.idle_notify.notify_waiters();
-                            Some(meta.to_persisted_meta_file())
+                            Some((final_msg, meta.to_persisted_meta_file()))
                         }
                     };
-                    if persisted_opt.is_some()
-                        && let Some(msg) = final_msg
-                    {
+                    if let Some((Some(ref msg), _)) = persisted_opt {
                         let _ = ctx
                             .transcript_store
-                            .append_messages_locked(&sid, &mut t_guard, &[msg]);
+                            .append_messages_locked(&sid, &mut t_guard, std::slice::from_ref(msg));
                     }
                     drop(t_guard);
 
-                    let Some(persisted) = persisted_opt else {
-                        let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
+                    let Some((_, persisted)) = persisted_opt else {
+                        if !ctx.meta_store.read().sessions.contains_key(&sid) {
+                            let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
+                        }
                         continue;
                     };
                     ctx.persist_meta_snapshot(&persisted);
@@ -1285,4 +1341,343 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
             }
         }
     });
+}
+
+struct FailureTurnInfo {
+    sid: SessionId,
+    session_id: String,
+    message_id: String,
+    phase: SessionPhase,
+    error: Option<String>,
+    is_compact: bool,
+    now: u64,
+}
+
+async fn finalize_acp_failure_locked(
+    ctx: &AppContext,
+    info: FailureTurnInfo,
+    quota_wait_opt: Option<crate::store::meta_store::PersistedQuotaWait>,
+    t_guard: &mut crate::store::transcript_store::SessionTranscript,
+) {
+    let FailureTurnInfo {
+        sid,
+        session_id,
+        message_id,
+        phase,
+        error,
+        is_compact,
+        now,
+    } = info;
+    let outcome_opt = {
+        let mut meta = ctx.meta_store.write();
+        let still_active = meta.sessions.get(&sid).is_some_and(|e| {
+            e.lifecycle.is_active()
+                && matches!(e.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+        }) && ctx.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(&sid)
+                .and_then(|rt| rt.active_prompt_msg_id.as_deref())
+                == Some(message_id.as_str())
+        });
+        if !still_active {
+            None
+        } else if let Some(wait) = quota_wait_opt {
+            let resolved_wait = resolve_quota_wait_promoted_switch(ctx, &mut meta, &sid, wait, now);
+            let (_, _, notice) = format_quota_wait_notice(resolved_wait.resume_at_ms, now);
+            let combined = match &error {
+                Some(err_raw) => format!("ACP worker error: {err_raw}\n{notice}"),
+                None => notice,
+            };
+            let (ev, final_msg) = append_assistant_text_to_transcript(
+                t_guard,
+                &session_id,
+                &message_id,
+                &combined,
+                now,
+            );
+            let msg_count = t_guard.messages.len();
+            let last_preview = t_guard
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.text.is_empty())
+                .map(|m| m.text.clone());
+            let acp_cid = meta
+                .sessions
+                .get(&sid)
+                .and_then(|e| e.acp_session_id.clone());
+            let final_wait = apply_quota_wait_park_in_meta(
+                ctx,
+                &mut meta,
+                &sid,
+                resolved_wait,
+                msg_count,
+                last_preview,
+                now,
+            );
+            if let Some(ev) = ev {
+                meta.emit(ev);
+            }
+            Some((
+                final_msg,
+                acp_cid,
+                meta.to_persisted_meta_file(),
+                meta.toast_engine.inbox(),
+                Some(final_wait),
+            ))
+        } else {
+            let mut err_delta_ev = None;
+            let mut err_appended_ev = None;
+            let mut err_toast_text = None;
+            if let Some(ref err_raw) = error {
+                let err_text = format!("ACP worker error: {err_raw}");
+                let (ev, _) = append_assistant_text_to_transcript(
+                    t_guard,
+                    &session_id,
+                    &message_id,
+                    &err_text,
+                    now,
+                );
+                match ev {
+                    Some(HubPayload::TurnDelta { .. }) => err_delta_ev = ev,
+                    Some(HubPayload::MessageAppended { .. }) => err_appended_ev = ev,
+                    _ => {}
+                }
+                err_toast_text = Some(err_text);
+            }
+            let final_msg = t_guard.find_message(&message_id).cloned();
+            let msg_count = t_guard.messages.len();
+            let last_preview = t_guard
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.text.is_empty())
+                .map(|m| m.text.clone());
+            let (post_stale, queued_list) = ctx.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.entry(sid.clone()).or_default();
+                rt.active_prompt_msg_id = None;
+                if let Ok(Some(job)) = rt.compact_gate.on_turn_finished(is_compact, false) {
+                    rt.queued_prompts.push_front(job);
+                }
+                let list: Vec<String> = rt
+                    .queued_prompts
+                    .iter()
+                    .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                    .collect();
+                (rt.compact_gate.post_compact_stale, list)
+            });
+            let next_seq = meta.seq.saturating_add(1);
+            let (promoted, acp_cid) = if let Some(entry) = meta.sessions.get_mut(&sid) {
+                entry.phase = phase;
+                entry.busy_step = None;
+                entry.started_work_at_ms = None;
+                entry.updated_at_ms = now;
+                entry.message_count = msg_count;
+                if last_preview.is_some() {
+                    entry.last_message_preview = last_preview;
+                }
+                entry.last_completed_turn_seq = next_seq;
+                entry.post_compact_stale = post_stale;
+                entry.queued_prompts = queued_list;
+                entry.rev = entry.rev.saturating_add(1);
+                (entry.queued_switch.take(), entry.acp_session_id.clone())
+            } else {
+                (None, None)
+            };
+            cleanup_session_dialogs_and_elicitations(ctx, &mut meta, &session_id, now);
+            if let Some(ev) = err_delta_ev {
+                meta.emit(ev);
+            }
+            if let Some(ev) = err_appended_ev {
+                meta.emit(ev);
+            }
+            if let Some(err_body) = err_toast_text {
+                let tid = meta.alloc_id("tst");
+                let tev = meta.toast_engine.upsert(ToastRecord {
+                    id: tid,
+                    dedupe_key: Some(format!("acp-send-err:{}", sid.0)),
+                    session_id: Some(sid.0.clone()),
+                    severity: ToastSeverity::Error,
+                    title: "ACP worker error".into(),
+                    body: err_body,
+                    progress_pct: None,
+                    repeat_count: 1,
+                    actions: Vec::new(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    expires_at_ms: Some(now + 3_000),
+                    resolved: false,
+                });
+                meta.emit(HubPayload::Toast { event: tev });
+            }
+            if let Some(q) = promoted {
+                apply_promoted_switch(&mut meta, &sid, q, now);
+            }
+            if let Some(summary) = meta.to_summary_lite(&sid) {
+                meta.emit(HubPayload::SessionUpsert { session: summary });
+            }
+            let _ = TriageDag::settle_on_blocker_failed_or_aborted(&mut meta, &sid, now);
+            meta.mark_dirty(true);
+            meta.idle_notify.notify_waiters();
+            Some((
+                final_msg,
+                acp_cid,
+                meta.to_persisted_meta_file(),
+                meta.toast_engine.inbox(),
+                None,
+            ))
+        }
+    };
+    let Some((final_msg, acp_cid, persisted, inbox, armed_wait)) = outcome_opt else {
+        if !ctx.meta_store.read().sessions.contains_key(&sid) {
+            let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
+        }
+        return;
+    };
+    if let Some(ref msg) = final_msg {
+        let _ = ctx
+            .transcript_store
+            .append_messages_locked(&sid, t_guard, std::slice::from_ref(msg));
+    }
+    ctx.persist_meta_snapshot(&persisted);
+    ctx.persist_inbox_snapshot(&inbox);
+    if let Some(wait) = armed_wait {
+        ctx.arm_quota_resume_timer_if_current(sid, wait);
+        return;
+    }
+    if acp_cid.is_some() {
+        ctx.sync_session_margin_from_disk(&sid, true);
+    }
+}
+
+fn finalize_gw_failure_locked(
+    ctx: &AppContext,
+    info: FailureTurnInfo,
+    quota_wait_opt: Option<crate::store::meta_store::PersistedQuotaWait>,
+    t_guard: &mut crate::store::transcript_store::SessionTranscript,
+) {
+    let FailureTurnInfo {
+        sid,
+        session_id,
+        message_id,
+        phase,
+        error,
+        now,
+        ..
+    } = info;
+    let persisted_opt = {
+        let mut meta = ctx.meta_store.write();
+        let still_active = meta.sessions.get(&sid).is_some_and(|e| {
+            e.lifecycle.is_active()
+                && matches!(e.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+        }) && ctx.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(&sid)
+                .and_then(|rt| rt.active_prompt_msg_id.as_deref())
+                == Some(message_id.as_str())
+        });
+        if !still_active {
+            None
+        } else if let Some(wait) = quota_wait_opt {
+            let eff_msg_id = if message_id.is_empty() {
+                format!("gw-err-{now}")
+            } else {
+                message_id.clone()
+            };
+            let resolved_wait = resolve_quota_wait_promoted_switch(ctx, &mut meta, &sid, wait, now);
+            let (_, _, notice) = format_quota_wait_notice(resolved_wait.resume_at_ms, now);
+            let combined = match &error {
+                Some(err_raw) => format!("{err_raw}\n{notice}"),
+                None => notice,
+            };
+            let (ev, final_msg) = append_assistant_text_to_transcript(
+                t_guard,
+                &session_id,
+                &eff_msg_id,
+                &combined,
+                now,
+            );
+            let msg_count = t_guard.messages.len();
+            let last_preview = t_guard
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.text.is_empty())
+                .map(|m| m.text.clone());
+            let final_wait = apply_quota_wait_park_in_meta(
+                ctx,
+                &mut meta,
+                &sid,
+                resolved_wait,
+                msg_count,
+                last_preview,
+                now,
+            );
+            if let Some(ev) = ev {
+                meta.emit(ev);
+            }
+            Some((
+                final_msg,
+                meta.to_persisted_meta_file(),
+                Some(meta.toast_engine.inbox()),
+                Some(final_wait),
+            ))
+        } else {
+            let final_msg = t_guard.find_message(&message_id).cloned();
+            let msg_count = t_guard.messages.len();
+            let last_preview = t_guard
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.text.is_empty())
+                .map(|m| m.text.clone());
+            ctx.coordinator.with_runtime_mut(|rt_map| {
+                if let Some(rt) = rt_map.get_mut(&sid) {
+                    rt.gw_cancel_tx = None;
+                    rt.active_prompt_msg_id = None;
+                }
+            });
+            let next_seq = meta.seq.saturating_add(1);
+            let promoted = if let Some(entry) = meta.sessions.get_mut(&sid) {
+                entry.phase = phase;
+                entry.started_work_at_ms = None;
+                entry.external_run_anchor = None;
+                entry.updated_at_ms = now;
+                entry.message_count = msg_count;
+                if last_preview.is_some() {
+                    entry.last_message_preview = last_preview;
+                }
+                entry.last_completed_turn_seq = next_seq;
+                entry.rev = entry.rev.saturating_add(1);
+                entry.queued_switch.take()
+            } else {
+                None
+            };
+            if let Some(q) = promoted {
+                apply_promoted_switch(&mut meta, &sid, q, now);
+            }
+            if let Some(summary) = meta.to_summary_lite(&sid) {
+                meta.emit(HubPayload::SessionUpsert { session: summary });
+            }
+            let _ = TriageDag::settle_on_blocker_failed_or_aborted(&mut meta, &sid, now);
+            meta.mark_dirty(true);
+            meta.idle_notify.notify_waiters();
+            Some((final_msg, meta.to_persisted_meta_file(), None, None))
+        }
+    };
+    let Some((final_msg, persisted, inbox_opt, armed_wait)) = persisted_opt else {
+        return;
+    };
+    if let Some(ref msg) = final_msg {
+        let _ = ctx
+            .transcript_store
+            .append_messages_locked(&sid, t_guard, std::slice::from_ref(msg));
+    }
+    ctx.persist_meta_snapshot(&persisted);
+    if let Some(inb) = inbox_opt {
+        ctx.persist_inbox_snapshot(&inb);
+    }
+    if let Some(wait) = armed_wait {
+        ctx.arm_quota_resume_timer_if_current(sid, wait);
+    }
 }

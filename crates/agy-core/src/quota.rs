@@ -272,6 +272,114 @@ pub fn format_local_hhmm(epoch_ms: u64) -> String {
     format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
 }
 
+pub fn looks_like_quota_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("max_token_budget")
+        || lower.contains("attachments exceed")
+    {
+        return false;
+    }
+    [
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "429",
+        "usage limit",
+        "limit reached",
+        "credits exhausted",
+        "exhausted capacity",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn quota_exhausted_reset_detail(
+    quota: &QuotaSnapshot,
+    group_key: &str,
+    err_looks_like_quota: bool,
+    now_ms: u64,
+    buffer_ms: u64,
+    stale_fallback_ms: u64,
+) -> Option<(u64, bool)> {
+    let target = group_key.trim().to_ascii_lowercase();
+    let g = quota
+        .groups
+        .iter()
+        .find(|g| g.key.to_ascii_lowercase() == target)?;
+    let any_strict_zero = g
+        .buckets
+        .iter()
+        .any(|b| !b.disabled && b.remaining_pct == 0);
+    let mut blocked = false;
+    let mut max_reset: Option<u64> = None;
+    for b in g.buckets.iter().filter(|b| !b.disabled) {
+        let is_blocking = if any_strict_zero {
+            b.remaining_pct == 0
+        } else {
+            err_looks_like_quota
+                && b.remaining_pct <= 1
+                && b.reset_at_ms.is_some_and(|r| r > now_ms)
+        };
+        if !is_blocking {
+            continue;
+        }
+        blocked = true;
+        if let Some(r) = b.reset_at_ms {
+            max_reset = Some(max_reset.map_or(r, |cur| cur.max(r)));
+        }
+    }
+    if !blocked {
+        return None;
+    }
+    Some(match max_reset {
+        Some(r) if r > now_ms => (r.saturating_add(buffer_ms), true),
+        _ => (now_ms.saturating_add(stale_fallback_ms), false),
+    })
+}
+
+pub fn quota_exhausted_reset_at_ms(
+    quota: &QuotaSnapshot,
+    group_key: &str,
+    err_looks_like_quota: bool,
+    now_ms: u64,
+    buffer_ms: u64,
+    stale_fallback_ms: u64,
+) -> Option<u64> {
+    quota_exhausted_reset_detail(
+        quota,
+        group_key,
+        err_looks_like_quota,
+        now_ms,
+        buffer_ms,
+        stale_fallback_ms,
+    )
+    .map(|(ms, _)| ms)
+}
+
+pub fn quota_group_restored(quota: &QuotaSnapshot, group_key: &str, min_pct: u8) -> bool {
+    let target = group_key.trim().to_ascii_lowercase();
+    let Some(g) = quota
+        .groups
+        .iter()
+        .find(|g| g.key.to_ascii_lowercase() == target)
+    else {
+        return false;
+    };
+    let mut saw_active = false;
+    for b in g.buckets.iter().filter(|b| !b.disabled) {
+        saw_active = true;
+        if b.remaining_pct < min_pct {
+            return false;
+        }
+    }
+    saw_active
+}
+
 pub fn primary_remaining_pct(quota: &QuotaSnapshot, group_key: &str) -> Option<(u8, Option<u64>)> {
     let target = group_key.trim().to_ascii_lowercase();
     let g = quota.groups.iter().find(|g| g.key.to_ascii_lowercase() == target)?;
@@ -364,5 +472,198 @@ mod tests {
         let hh: u8 = clock[0..2].parse().unwrap();
         let mm: u8 = clock[3..5].parse().unwrap();
         assert!(hh < 24 && mm < 60);
+    }
+
+    #[test]
+    fn quota_error_and_reset_detection() {
+        assert!(looks_like_quota_error("RESOURCE_EXHAUSTED: quota hit"));
+        assert!(looks_like_quota_error("HTTP 429 Too Many Requests"));
+        assert!(!looks_like_quota_error("context length exceeded"));
+        assert!(!looks_like_quota_error("attachments exceed 14MB limit"));
+
+        let now = 1_000_000;
+        let snap = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: Some(now + 60_000),
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: Some(now + 3_600_000),
+                        disabled: false,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&snap, "gemini", false, now, 5_000, 30_000),
+            Some(now + 3_600_000 + 5_000)
+        );
+        assert!(!quota_group_restored(&snap, "gemini", 1));
+
+        let single_5h = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: Some(now + 60_000),
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: None,
+                        disabled: true,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&single_5h, "gemini", false, now, 5_000, 30_000),
+            Some(now + 65_000)
+        );
+
+        let disabled_zero = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: None,
+                        disabled: true,
+                    },
+                    QuotaBucket {
+                        id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_pct: 80,
+                        reset_at_ms: Some(now + 60_000),
+                        disabled: false,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&disabled_zero, "gemini", true, now, 5_000, 30_000),
+            None
+        );
+        assert!(quota_group_restored(&disabled_zero, "gemini", 2));
+
+        let rounded_one = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![QuotaBucket {
+                    id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_pct: 1,
+                    reset_at_ms: Some(now + 120_000),
+                    disabled: false,
+                }],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&rounded_one, "gemini", true, now, 5_000, 30_000),
+            Some(now + 125_000)
+        );
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&rounded_one, "gemini", false, now, 5_000, 30_000),
+            None
+        );
+        assert!(!quota_group_restored(&rounded_one, "gemini", 2));
+        assert!(quota_group_restored(&rounded_one, "gemini", 1));
+
+        let healthy_429 = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![QuotaBucket {
+                    id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_pct: 50,
+                    reset_at_ms: Some(now + 120_000),
+                    disabled: false,
+                }],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_at_ms(&healthy_429, "gemini", true, now, 5_000, 30_000),
+            None
+        );
+
+        let stale_zero = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![QuotaBucket {
+                    id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_pct: 0,
+                    reset_at_ms: Some(now - 1_000),
+                    disabled: false,
+                }],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_detail(&stale_zero, "gemini", false, now, 5_000, 30_000),
+            Some((now + 30_000, false))
+        );
+
+        let mixed_zero_and_one = QuotaSnapshot {
+            fetched_at_ms: now,
+            groups: vec![QuotaGroup {
+                key: "gemini".into(),
+                name: "Gemini".into(),
+                short_name: "Gemini".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_pct: 0,
+                        reset_at_ms: Some(now + 3_600_000),
+                        disabled: false,
+                    },
+                    QuotaBucket {
+                        id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_pct: 1,
+                        reset_at_ms: Some(now + 5 * 86_400_000),
+                        disabled: false,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            quota_exhausted_reset_detail(&mixed_zero_and_one, "gemini", true, now, 5_000, 30_000),
+            Some((now + 3_600_000 + 5_000, true))
+        );
     }
 }

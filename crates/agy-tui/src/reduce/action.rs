@@ -1547,7 +1547,8 @@ pub(crate) fn cancel_active_session_turn(app: &mut App) -> Vec<HubCommand> {
     let is_cancellable = matches!(
         active.phase,
         SessionPhase::Working | SessionPhase::WaitingInput
-    ) || !active.queued_prompts.is_empty();
+    ) || !active.queued_prompts.is_empty()
+        || active.quota_resume_at_ms.is_some();
     if is_cancellable {
         app.view.status_banner = Some("Stopping task...".to_string());
         vec![HubCommand::CancelTurn(active.id)]

@@ -419,6 +419,8 @@ pub struct AppContext {
     pub btw_bin_override: Option<PathBuf>,
     pub pstack_home: Option<PathBuf>,
     pub warn_missing_acp_bin: bool,
+    pub quota_resume_buffer_ms: u64,
+    pub quota_stale_backoff_ms: [u64; 5],
     pub shutdown_tx: watch::Sender<bool>,
     pub state_dir: PathBuf,
     pub cfg_path: PathBuf,
@@ -649,6 +651,8 @@ impl AppContext {
             btw_bin_override: None,
             pstack_home: None,
             warn_missing_acp_bin: false,
+            quota_resume_buffer_ms: 5_000,
+            quota_stale_backoff_ms: [15_000, 30_000, 60_000, 120_000, 120_000],
             shutdown_tx,
             state_dir: paths.state_dir.clone(),
             cfg_path,
@@ -862,12 +866,11 @@ impl AppContext {
         self.load_margin_and_tasks_for_session(acp_session_id).0
     }
 
-    pub async fn refresh_quota_from_cli(&self) -> bool {
-        let Ok(_refresh_guard) = self.quota_refresh_lock.try_lock() else {
-            return false;
-        };
-        let Some((bin, _)) = resolve_agy_agent_command() else {
-            return false;
+    async fn run_quota_cli_once(&self) -> Option<agy_protocol::session::QuotaSnapshot> {
+        let bin = match &self.acp_bin_override {
+            Some(p) if !p.as_os_str().is_empty() => p.clone(),
+            Some(_) => return None,
+            None => resolve_agy_agent_command()?.0,
         };
         let mut cmd = tokio::process::Command::new(bin);
         apply_clean_worker_env(&mut cmd, None, None);
@@ -876,16 +879,14 @@ impl AppContext {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_child_safety(&mut cmd);
-        let Ok(mut child) = cmd.spawn() else {
-            return false;
-        };
+        let mut child = cmd.spawn().ok()?;
         let child_pid = child.id();
         let Some(stdout) = child.stdout.take() else {
             if let Some(pid) = child_pid {
                 kill_process_group(pid);
             }
             let _ = child.wait().await;
-            return false;
+            return None;
         };
         let res = tokio::time::timeout(QUOTA_CLI_TIMEOUT, async {
             let out = read_pipe_draining(stdout, MAX_CHILD_PIPE_BYTES).await?;
@@ -898,21 +899,43 @@ impl AppContext {
                 kill_process_group(pid);
             }
             let _ = child.wait().await;
-            return false;
+            return None;
         };
         if !status.success() {
-            return false;
+            return None;
         }
-        if let Ok(raw) = String::from_utf8(out.bytes)
-            && let Some(snap) = parse_agy_usage_json(&raw, now_ms())
+        let raw = String::from_utf8(out.bytes).ok()?;
+        let snap = parse_agy_usage_json(&raw, now_ms())?;
+        self.disk_cache.set_quota(snap.clone());
         {
-            self.disk_cache.set_quota(snap.clone());
             let mut meta = self.meta_store.write();
             meta.quota = snap.clone();
-            meta.emit(HubPayload::QuotaUpdated { quota: snap });
-            return true;
+            meta.emit(HubPayload::QuotaUpdated { quota: snap.clone() });
         }
-        false
+        Some(snap)
+    }
+
+    pub async fn refresh_quota_from_cli(&self) -> bool {
+        let Ok(_refresh_guard) = self.quota_refresh_lock.try_lock() else {
+            return false;
+        };
+        let Some(snap) = self.run_quota_cli_once().await else {
+            return false;
+        };
+        self.notify_quota_restored_waiters(&snap);
+        true
+    }
+
+    pub async fn refresh_quota_blocking(&self, max_age_ms: u64) -> agy_protocol::session::QuotaSnapshot {
+        let _refresh_guard = self.quota_refresh_lock.lock().await;
+        let current = { self.meta_store.read().quota.clone() };
+        if !current.groups.is_empty()
+            && max_age_ms > 0
+            && now_ms().saturating_sub(current.fetched_at_ms) <= max_age_ms
+        {
+            return current;
+        }
+        self.run_quota_cli_once().await.unwrap_or(current)
     }
 }
 

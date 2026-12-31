@@ -8746,3 +8746,30 @@ fn poteto_mode_slash_commands_and_alt_enter_lock_preserve_steer() {
         [HubCommand::CreateSessionAndSend { req, .. }] if req.poteto_mode
     ));
 }
+
+#[test]
+fn quota_wait_cancel_and_board_column() {
+    let s1 = sample_session("s1", 1, "Quota parked");
+    let mut s1_waiting = s1.clone();
+    s1_waiting.phase = SessionPhase::Idle;
+    s1_waiting.unread_done = false;
+    s1_waiting.quota_resume_at_ms = Some(10_000_000);
+    assert_eq!(
+        agy_protocol::triage::derive_board_column(&s1_waiting),
+        Some(agy_protocol::triage::BoardColumn::Waiting)
+    );
+    assert!(!crate::queries::sessions::is_blank_untitled(&s1_waiting));
+    assert!(!crate::widgets::switcher_state::should_auto_reap_on_switch_away(
+        &s1_waiting
+    ));
+
+    let mut app = seed_app(vec![s1_waiting.clone()]);
+    app.view.composer_editor.clear();
+
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_000);
+    assert_eq!(cmds, vec![HubCommand::CancelTurn(s1_waiting.id.clone())]);
+    assert!(!app.should_quit);
+
+    let cancel_cmds = crate::reduce::action::cancel_active_session_turn(&mut app);
+    assert_eq!(cancel_cmds, vec![HubCommand::CancelTurn(s1_waiting.id)]);
+}
