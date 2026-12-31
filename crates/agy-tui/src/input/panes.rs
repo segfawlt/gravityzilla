@@ -244,7 +244,7 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
             crate::reduce::action::force_refresh_frozen_slots(app, now_ms);
             Vec::new()
         }
-        KeyCode::Char('x' | 'X' | 'a') => {
+        KeyCode::Char('x' | 'X') => {
             if app.view.visual_select.is_active() {
                 let keys: Vec<String> = live.iter().map(|s| s.id.0.clone()).collect();
                 let targets: Vec<SessionSummaryLite> = app

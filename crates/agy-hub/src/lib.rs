@@ -56,6 +56,7 @@ use store::disk_cache::DiskCache;
 use store::meta_store::{CatalogSlices, MetaState, MetaStore, PersistedMetaFile};
 use store::snapshot_store::SnapshotStore;
 use store::transcript_store::TranscriptStore;
+use store::trash_store::TrashStore;
 use store::{atomic_write_0600, ensure_dir_0700};
 
 pub const QUOTA_CLI_TIMEOUT: Duration = Duration::from_secs(15);
@@ -406,6 +407,7 @@ fn resolve_hub_agent_dir(paths: &AgyHubPaths) -> PathBuf {
 pub struct AppContext {
     pub meta_store: Arc<MetaStore>,
     pub transcript_store: Arc<TranscriptStore>,
+    pub trash_store: Arc<TrashStore>,
     pub snapshot_store: Arc<SnapshotStore>,
     pub disk_cache: Arc<DiskCache>,
     pub peer_signer: Arc<PeerTokenSigner>,
@@ -445,6 +447,7 @@ impl AppContext {
         ensure_dir_0700(&paths.state_dir)?;
         let hub_epoch = load_and_bump_epoch(&paths.meta_path)?;
         let transcript_store = Arc::new(TranscriptStore::new(paths.state_dir.clone()));
+        let trash_store = Arc::new(TrashStore::new(paths.state_dir.clone()));
         let persisted_meta = match transcript_store.init() {
             Ok(m) => m,
             Err(err) => {
@@ -462,7 +465,7 @@ impl AppContext {
 
         let cfg_path = resolve_cfg_path(paths);
         let agent_dir = resolve_hub_agent_dir(paths);
-        let mut config = load_pi_agy_config_from_path(&cfg_path);
+        let config = load_pi_agy_config_from_path(&cfg_path);
         let state_agy = load_state_catalog(&paths.state_dir.join("catalog.json"));
         let disk_agy = load_antigravity_catalog_strict(&agent_dir.join("antigravity/catalog.json"))
             .ok()
@@ -503,10 +506,8 @@ impl AppContext {
         let mut orphan_pids = Vec::new();
         let mut gw_anchors = Vec::new();
         let mut runtime_map = BTreeMap::new();
-        let mut archived_cfg_dirty = false;
         let mut boot_meta_dirty = false;
         let mut boot_failed_blockers = Vec::new();
-        let mut boot_archived_blockers = Vec::new();
 
         let home_boot = std::env::var_os("HOME").map(PathBuf::from);
         let mut reset_seq = meta_state.seq;
@@ -551,30 +552,6 @@ impl AppContext {
                     boot_meta_dirty = true;
                 }
             }
-            if config
-                .session_mux
-                .archived_sessions
-                .iter()
-                .any(|sid| sid == entry.id.as_str())
-                && entry.lifecycle.is_active()
-            {
-                let parked_before = entry.lifecycle.is_parked();
-                entry.lifecycle = agy_protocol::session::LifecycleState::Archived {
-                    archived_at_ms: entry.updated_at_ms,
-                    parked_before_archive: parked_before,
-                };
-                boot_archived_blockers.push(entry.id.clone());
-                boot_meta_dirty = true;
-            } else if entry.lifecycle.is_archived()
-                && !config
-                    .session_mux
-                    .archived_sessions
-                    .iter()
-                    .any(|sid| sid == entry.id.as_str())
-            {
-                config.session_mux.archived_sessions.push(entry.id.0.clone());
-                archived_cfg_dirty = true;
-            }
             if entry.lifecycle.is_active()
                 && let Some(ref cid) = entry.acp_session_id
                 && let Some(ref home) = home_boot
@@ -618,16 +595,11 @@ impl AppContext {
                 },
             );
         }
-        if archived_cfg_dirty {
-            meta_state.runtime_config = config;
-        }
         meta_state.seq = reset_seq;
         for failed_id in &boot_failed_blockers {
             let _ = TriageDag::settle_on_blocker_failed_or_aborted(&mut meta_state, failed_id, now);
         }
-        for archived_id in &boot_archived_blockers {
-            let _ = TriageDag::prune_on_archive_or_delete(&mut meta_state, archived_id, now);
-        }
+        let _ = trash_store.reap_expired(now);
         if boot_meta_dirty {
             meta_state.mark_dirty(true);
             let _ = transcript_store.save_meta(&meta_state.to_persisted_meta_file());
@@ -646,6 +618,7 @@ impl AppContext {
         Ok(Self {
             meta_store,
             transcript_store,
+            trash_store,
             snapshot_store: Arc::new(SnapshotStore::new(paths.state_dir.clone())),
             disk_cache,
             peer_signer,

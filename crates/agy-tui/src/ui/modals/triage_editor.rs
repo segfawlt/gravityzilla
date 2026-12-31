@@ -203,7 +203,7 @@ pub(super) fn render_triage_editor_modal(
             };
             let check = if checked { "[x]" } else { "[ ]" };
             let phase_tag = match replica.sessions.get(cid) {
-                Some(cs) if cs.lifecycle.is_archived() => " [archived]",
+                Some(cs) if cs.lifecycle.is_archived() => " [closed]",
                 Some(cs) if cs.phase == SessionPhase::Failed => " [failed]",
                 Some(cs) if cs.phase == SessionPhase::Aborted => " [aborted]",
                 _ => "",

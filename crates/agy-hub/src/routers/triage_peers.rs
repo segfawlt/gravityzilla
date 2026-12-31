@@ -48,7 +48,9 @@ pub(crate) async fn toast_action(
     AxumPath(toast_id): AxumPath<String>,
     Json(req): Json<ActionReplyRequest>,
 ) -> Response {
-    let outcome = ctx.resolve_toast_action_op(&toast_id, &req.action_id, req.undo_token.as_deref());
+    let outcome = ctx
+        .resolve_toast_action_op(&toast_id, &req.action_id, req.undo_token.as_deref())
+        .await;
     cas_outcome_response(outcome)
 }
 

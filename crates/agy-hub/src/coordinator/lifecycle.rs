@@ -737,7 +737,18 @@ impl AppContext {
         let sid = SessionId::from(id.as_str());
         let now = now_ms();
 
-        let (acp_sid, child_pid, btw_pids, btw_cids, gw_cancel_tx, persisted, cfg_to_save, inbox) = {
+        let (
+            acp_sid,
+            child_pid,
+            btw_pids,
+            btw_cids,
+            gw_cancel_tx,
+            persisted,
+            inbox,
+            should_trash,
+            persisted_entry,
+            acp_is_shared,
+        ) = {
             let mut meta = self.meta_store.write();
             let Some(entry) = meta.sessions.get(&sid) else {
                 return Err(CoordinatorErr::not_found());
@@ -773,6 +784,13 @@ impl AppContext {
                 ));
             }
 
+            let should_trash = !only_if_empty && (entry.message_count > 0 || entry.touched);
+            let persisted_entry = entry.to_persisted();
+            let acp_is_shared = acp_sid.as_ref().is_some_and(|cid| {
+                meta.sessions
+                    .values()
+                    .any(|o| o.id != sid && o.acp_session_id.as_deref() == Some(cid.as_str()))
+            });
             let btw_cids: Vec<String> = entry
                 .btw_tabs
                 .iter()
@@ -784,14 +802,6 @@ impl AppContext {
             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
             meta.remove_session(&sid);
             let _ = TriageDag::prune_on_archive_or_delete(&mut meta, &sid, now);
-
-            let prev_len = meta.runtime_config.session_mux.archived_sessions.len();
-            meta.runtime_config
-                .session_mux
-                .archived_sessions
-                .retain(|s| s != &id);
-            let cfg_to_save = (meta.runtime_config.session_mux.archived_sessions.len() != prev_len)
-                .then(|| meta.runtime_config.clone());
 
             meta.emit(HubPayload::SessionRemoved {
                 session_id: id.clone(),
@@ -806,8 +816,10 @@ impl AppContext {
                 btw_cids,
                 gw_cancel_tx,
                 persisted,
-                cfg_to_save,
                 inbox,
+                should_trash,
+                persisted_entry,
+                acp_is_shared,
             )
         };
 
@@ -821,7 +833,8 @@ impl AppContext {
         for pid in btw_pids {
             kill_process_group(pid);
         }
-        if !btw_cids.is_empty()
+        if !should_trash
+            && !btw_cids.is_empty()
             && let Some(bin) = self.resolve_btw_binary()
         {
             for cid in btw_cids {
@@ -834,21 +847,168 @@ impl AppContext {
         self.coordinator.remove_runtime(&sid);
         let removed_binding = self
             .coordinator
-            .with_chat_bindings_mut(|bindings| bindings.remove(&id).is_some().then(|| bindings.clone()));
-        if let Some(bindings) = removed_binding {
-            let _ = save_chat_bindings_0600(&self.state_dir, &bindings);
-        }
+            .with_chat_bindings_mut(|bindings| bindings.remove(&id).map(|val| (val, bindings.clone())));
+        let removed_gw_binding = if let Some((val, updated_bindings)) = removed_binding {
+            let _ = save_chat_bindings_0600(&self.state_dir, &updated_bindings);
+            Some(val)
+        } else {
+            None
+        };
         self.persist_inbox_snapshot(&inbox);
         self.persist_meta_snapshot(&persisted);
-        if cfg_to_save.is_some() {
-            self.persist_latest_runtime_config();
+        self.acp_manager().close_session(&id).await;
+        if should_trash {
+            self.transcript_store.evict_locked(&sid).await;
+            let trash_cid = (!acp_is_shared).then_some(acp_sid.as_deref()).flatten();
+            match self
+                .trash_store
+                .trash_session(persisted_entry.clone(), removed_gw_binding, trash_cid, now)
+                .await
+            {
+                Ok(_) => {
+                    let toast_now = now_ms();
+                    let undo_inbox = {
+                        let mut meta = self.meta_store.write();
+                        let undo_token = meta.alloc_id("undo");
+                        let ev = meta.toast_engine.register_undo_delete(
+                            &id,
+                            &persisted_entry.summary.title,
+                            &undo_token,
+                            UNDO_ARCHIVE_TTL_MS,
+                            toast_now,
+                        );
+                        meta.emit(HubPayload::Toast { event: ev });
+                        meta.toast_engine.inbox()
+                    };
+                    self.persist_inbox_snapshot(&undo_inbox);
+                }
+                Err(err) => {
+                    eprintln!("warn: failed to move session {id} to trash: {err}");
+                }
+            }
+        } else {
+            let _ = self.transcript_store.remove_session_transcript(&sid).await;
         }
-        let _ = self.transcript_store.remove_session_transcript(&sid).await;
-        let mgr = self.acp_manager();
-        tokio::spawn(async move {
-            mgr.close_session(&id).await;
-        });
         Ok(())
+    }
+
+    pub(crate) async fn restore_trashed_session_op(
+        &self,
+        id: &str,
+    ) -> Result<SessionSummaryLite, CoordinatorErr> {
+        if !is_valid_session_filename(id) {
+            return Err(CoordinatorErr::not_found());
+        }
+        let sid = SessionId::from(id);
+        if self.meta_store.read().sessions.contains_key(&sid) {
+            return Err(CoordinatorErr::json(
+                StatusCode::CONFLICT,
+                "session already active",
+            ));
+        }
+        let trash_store = self.trash_store.clone();
+        let sid_for_io = sid.clone();
+        let (persisted_meta, gw_binding) =
+            tokio::task::spawn_blocking(move || trash_store.restore_session(&sid_for_io))
+                .await
+                .map_err(|e| CoordinatorErr::json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        CoordinatorErr::not_found()
+                    } else {
+                        CoordinatorErr::json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                    }
+                })?;
+
+        self.transcript_store.evict_cached(&sid);
+        let now = now_ms();
+        let (summary, persisted) = {
+            let mut meta = self.meta_store.write();
+            if let Some(existing) = meta.to_summary_lite(&sid) {
+                return Ok(existing);
+            }
+            let slot_number = meta.alloc_first_free_slot();
+            let valid_waiting: std::collections::BTreeSet<SessionId> = persisted_meta
+                .summary
+                .triage
+                .waiting_on
+                .iter()
+                .filter(|tid| {
+                    meta.sessions.get(*tid).is_some_and(|t| {
+                        t.lifecycle.is_active()
+                            && !matches!(t.phase, SessionPhase::Failed | SessionPhase::Aborted)
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut entry = SessionMetaEntry::from_persisted(persisted_meta);
+            if let Some(n) = entry
+                .id
+                .as_str()
+                .strip_prefix("sess-")
+                .and_then(|s| s.parse::<u64>().ok())
+                && n >= meta.next_id
+            {
+                meta.next_id = n.saturating_add(1);
+            }
+            entry.phase = SessionPhase::Idle;
+            entry.started_work_at_ms = None;
+            entry.busy_step = None;
+            entry.active_worker_pid = None;
+            entry.queued_prompts.clear();
+            entry.bg_tasks.clear();
+            for tab in &mut entry.btw_tabs {
+                tab.working = false;
+                tab.queued_prompts.clear();
+            }
+            if let Some(ref cid) = entry.acp_session_id
+                && meta
+                    .acp_to_session
+                    .get(cid)
+                    .is_some_and(|owner| owner != &entry.id && meta.sessions.contains_key(owner))
+            {
+                entry.acp_session_id = None;
+            }
+            if entry.last_completed_turn_seq > meta.seq || entry.last_read_seq > meta.seq {
+                if entry.last_completed_turn_seq > entry.last_read_seq {
+                    entry.last_read_seq = 0;
+                    entry.last_completed_turn_seq = 1;
+                    meta.seq = meta.seq.max(1);
+                } else {
+                    entry.last_read_seq = 0;
+                    entry.last_completed_turn_seq = 0;
+                }
+            }
+            entry.lifecycle = LifecycleState::Active {
+                slot_number,
+                parked: false,
+            };
+            if entry.triage.waiting_on != valid_waiting {
+                entry.triage.waiting_on = valid_waiting;
+                entry.triage.rev = entry.triage.rev.saturating_add(1);
+                entry.triage.updated_at_ms = now;
+            }
+            entry.rev = entry.rev.saturating_add(1);
+            entry.updated_at_ms = now;
+            let summary = entry.to_summary_lite(&meta.toast_engine);
+            meta.insert_session(entry);
+            meta.mark_dirty(true);
+            meta.emit(HubPayload::SessionUpsert {
+                session: summary.clone(),
+            });
+            meta.idle_notify.notify_waiters();
+            let persisted = meta.to_persisted_meta_file();
+            (summary, persisted)
+        };
+        if let Some(binding) = gw_binding {
+            let updated_bindings = self.coordinator.with_chat_bindings_mut(|bindings| {
+                bindings.insert(id.to_string(), binding);
+                bindings.clone()
+            });
+            let _ = save_chat_bindings_0600(&self.state_dir, &updated_bindings);
+        }
+        self.persist_meta_snapshot(&persisted);
+        Ok(summary)
     }
 
     pub(crate) fn mark_session_read_op(
@@ -914,7 +1074,7 @@ impl AppContext {
     ) -> Result<SessionSummaryLite, CoordinatorErr> {
         let sid = SessionId::from(id.as_str());
         let now = now_ms();
-        let (summary, child_pid, gw_cancel_tx, was_working, persisted, cfg_to_save, inbox) = {
+        let (summary, child_pid, gw_cancel_tx, was_working, persisted, inbox) = {
             let mut meta = self.meta_store.write();
             let Some(existing) = meta.sessions.get(&sid) else {
                 return Err(CoordinatorErr::not_found());
@@ -946,23 +1106,6 @@ impl AppContext {
             };
             let _ = TriageDag::prune_on_archive_or_delete(&mut meta, &sid, now);
 
-            let cfg_changed = if !meta
-                .runtime_config
-                .session_mux
-                .archived_sessions
-                .iter()
-                .any(|s| s == &id)
-            {
-                meta.runtime_config
-                    .session_mux
-                    .archived_sessions
-                    .push(id.clone());
-                true
-            } else {
-                false
-            };
-            let cfg_to_save = cfg_changed.then(|| meta.runtime_config.clone());
-
             let ev = meta.toast_engine.register_undo_archive(
                 &id,
                 &summary.title,
@@ -974,15 +1117,7 @@ impl AppContext {
             meta.idle_notify.notify_waiters();
             let inbox = meta.toast_engine.inbox();
             let persisted = meta.to_persisted_meta_file();
-            (
-                summary,
-                child_pid,
-                gw_cancel_tx,
-                was_working,
-                persisted,
-                cfg_to_save,
-                inbox,
-            )
+            (summary, child_pid, gw_cancel_tx, was_working, persisted, inbox)
         };
         if let Some(pid) = child_pid {
             kill_process_group(pid);
@@ -998,9 +1133,6 @@ impl AppContext {
         }
         self.persist_inbox_snapshot(&inbox);
         self.persist_meta_snapshot(&persisted);
-        if cfg_to_save.is_some() {
-            self.persist_latest_runtime_config();
-        }
         Ok(summary)
     }
 
@@ -1010,25 +1142,15 @@ impl AppContext {
     ) -> Result<SessionSummaryLite, CoordinatorErr> {
         let sid = SessionId::from(id);
         let now = now_ms();
-        let (summary, persisted, cfg_to_save) = {
+        let (summary, persisted) = {
             let mut meta = self.meta_store.write();
             let Some(summary) = meta.unarchive_session(&sid, now) else {
                 return Err(CoordinatorErr::not_found());
             };
-            let prev_len = meta.runtime_config.session_mux.archived_sessions.len();
-            meta.runtime_config
-                .session_mux
-                .archived_sessions
-                .retain(|s| s != id);
-            let cfg_to_save = (meta.runtime_config.session_mux.archived_sessions.len() != prev_len)
-                .then(|| meta.runtime_config.clone());
             let persisted = meta.to_persisted_meta_file();
-            (summary, persisted, cfg_to_save)
+            (summary, persisted)
         };
         self.persist_meta_snapshot(&persisted);
-        if cfg_to_save.is_some() {
-            self.persist_latest_runtime_config();
-        }
         Ok(summary)
     }
 
@@ -1116,7 +1238,7 @@ impl AppContext {
                 false
             };
             if !needs_hydrate {
-                let (summary, persisted_opt, cfg_dirty) = {
+                let (summary, persisted_opt) = {
                     let mut meta = self.meta_store.write();
                     let was_archived = meta
                         .sessions
@@ -1127,24 +1249,11 @@ impl AppContext {
                     } else {
                         meta.to_summary_lite(ex_sid)
                     };
-                    let mut cfg_dirty = false;
-                    if was_archived {
-                        let prev = meta.runtime_config.session_mux.archived_sessions.len();
-                        meta.runtime_config
-                            .session_mux
-                            .archived_sessions
-                            .retain(|s| s != ex_sid.as_str());
-                        cfg_dirty =
-                            meta.runtime_config.session_mux.archived_sessions.len() != prev;
-                    }
                     let persisted = was_archived.then(|| meta.to_persisted_meta_file());
-                    (summary, persisted, cfg_dirty)
+                    (summary, persisted)
                 };
                 if let Some(persisted) = persisted_opt {
                     self.persist_meta_snapshot(&persisted);
-                }
-                if cfg_dirty {
-                    self.persist_latest_runtime_config();
                 }
                 if let Some(summary) = summary {
                     return Ok(summary);
@@ -1239,7 +1348,7 @@ impl AppContext {
 
         let imported_msgs = snapshot.messages.clone();
         if already_exists && imported_msgs.is_empty() {
-            let (summary, persisted_opt, cfg_dirty) = {
+            let (summary, persisted_opt) = {
                 let mut meta = self.meta_store.write();
                 let was_archived = meta
                     .sessions
@@ -1250,24 +1359,12 @@ impl AppContext {
                 } else {
                     meta.to_summary_lite(&target_sid)
                 };
-                let mut cfg_dirty = false;
-                if was_archived {
-                    let prev = meta.runtime_config.session_mux.archived_sessions.len();
-                    meta.runtime_config
-                        .session_mux
-                        .archived_sessions
-                        .retain(|s| s != target_sid.as_str());
-                    cfg_dirty = meta.runtime_config.session_mux.archived_sessions.len() != prev;
-                }
                 let persisted = was_archived.then(|| meta.to_persisted_meta_file());
-                (summary, persisted, cfg_dirty)
+                (summary, persisted)
             };
             drop(t_guard);
             if let Some(persisted) = persisted_opt {
                 self.persist_meta_snapshot(&persisted);
-            }
-            if cfg_dirty {
-                self.persist_latest_runtime_config();
             }
             if let Some(summary) = summary {
                 return Ok(summary);
@@ -1296,13 +1393,13 @@ impl AppContext {
         }
 
         let final_cwd = canon_cwd.display().to_string();
-        let (summary, persisted, catalog_to_persist, cfg_dirty, lost_race) = {
+        let (summary, persisted, catalog_to_persist, lost_race) = {
             let mut meta = self.meta_store.write();
             if let Some(winner_sid) = meta.resolve_session_id(trimmed_acp)
                 && winner_sid != target_sid
                 && let Some(winner_summary) = meta.to_summary_lite(&winner_sid)
             {
-                (winner_summary, None, None, false, true)
+                (winner_summary, None, None, true)
             } else {
                 let now = now_ms();
                 let mut catalog_to_persist = None;
@@ -1337,15 +1434,8 @@ impl AppContext {
                     .sessions
                     .get(&target_sid)
                     .is_some_and(|e| e.lifecycle.is_archived());
-                let mut cfg_dirty = false;
                 if was_archived {
                     let _ = meta.unarchive_session(&target_sid, now);
-                    let prev = meta.runtime_config.session_mux.archived_sessions.len();
-                    meta.runtime_config
-                        .session_mux
-                        .archived_sessions
-                        .retain(|s| s != target_sid.as_str());
-                    cfg_dirty = meta.runtime_config.session_mux.archived_sessions.len() != prev;
                 }
                 let summary = if let Some(entry) = meta.sessions.get_mut(&target_sid) {
                     if let Some(t) = imported_title.clone() {
@@ -1462,7 +1552,6 @@ impl AppContext {
                     summary,
                     Some(meta.to_persisted_meta_file()),
                     catalog_to_persist,
-                    cfg_dirty,
                     false,
                 )
             }
@@ -1480,9 +1569,6 @@ impl AppContext {
         }
         if let Some(persisted) = persisted {
             self.persist_meta_snapshot(&persisted);
-        }
-        if cfg_dirty {
-            self.persist_latest_runtime_config();
         }
         Ok(summary)
     }

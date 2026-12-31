@@ -369,6 +369,21 @@ pub enum AgyCommandRequest {
     RefreshQuota,
     RotatePeerKey,
     ReloadConfig,
+    ListTrash,
+    RestoreTrash { session_id: String },
+    DeleteTrash { session_id: String },
+    EmptyTrash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedSessionEntry {
+    pub session_id: SessionId,
+    pub title: String,
+    pub cwd: String,
+    pub repo_group: String,
+    pub deleted_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub message_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,12 +394,14 @@ pub struct SavedAcpSessionEntry {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgyCommandResponse {
     pub message: String,
     pub auth_methods: Vec<String>,
     pub saved_sessions: Vec<SavedAcpSessionEntry>,
     pub loaded_session: Option<SessionSummaryLite>,
+    #[serde(default)]
+    pub trashed_sessions: Vec<TrashedSessionEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

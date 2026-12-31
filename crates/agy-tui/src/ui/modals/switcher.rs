@@ -77,8 +77,6 @@ pub(super) fn render_switcher_modal(
     let is_web_mode = matches!(mode, SwitcherMode::WebChats { .. });
     let left_title = if is_web_mode {
         "Gemini Web Chats"
-    } else if view.switcher.show_archived {
-        "Archived Sessions"
     } else {
         "Sessions"
     };
@@ -88,7 +86,7 @@ pub(super) fn render_switcher_modal(
         .values()
         .filter(|s| s.lifecycle.is_active())
         .count();
-    let arch_count = replica
+    let closed_count = replica
         .sessions
         .values()
         .filter(|s| s.lifecycle.is_archived())
@@ -101,8 +99,8 @@ pub(super) fn render_switcher_modal(
         format!("[folder: {base}] · {} chats", replica.web_chats.len())
     } else {
         let mut s = format!("{live_count} opened");
-        if arch_count > 0 {
-            s.push_str(&format!(" · {arch_count} archived"));
+        if closed_count > 0 {
+            s.push_str(&format!(" · {closed_count} closed"));
         }
         if view.switcher.has_pending_updates() {
             s.push_str(" · ↻ ^R");
@@ -304,11 +302,9 @@ pub(super) fn render_switcher_modal(
     let footer_raw = if is_web_mode {
         "j/k move  / search  o folder  r reload  Enter import  Esc back"
     } else if view.visual_select.is_active() {
-        "j/k extend  ^A all  x/a archive  d delete  v/Esc clear"
-    } else if view.switcher.show_archived {
-        "j/k move  / search  Enter/u restore  d delete  A active  Esc back"
+        "j/k extend  ^A all  x close  d trash  v/Esc clear"
     } else {
-        "j/k move  Tab section  / search  v select  t triage  n new  o folder  w web  r rename  x close  a archive  d delete  Enter switch  Esc/q close"
+        "j/k move  Tab section  / search  v select  t triage  n new  o folder  w web  r rename  x close  d trash  Enter open  Esc/q close"
     };
     let footer_fit = truncate_chars(footer_raw, footer_rect.width as usize);
     frame.render_widget(
@@ -363,7 +359,7 @@ fn render_switcher_list(
     let grouped_default = matches!(
         parse_switcher_query(&view.switcher.query),
         SwitcherMode::Sessions { ref query } if query.trim().is_empty()
-    ) && !view.switcher.show_archived;
+    );
 
     let active_cwd_norm = normalize_clean_path_for_mode(
         Path::new(
@@ -454,7 +450,7 @@ fn render_switcher_list(
                     Line::from(vec![
                         bar,
                         Span::styled(
-                            format!("{} (archived)", strip_ansi_and_controls(&row.session_id)),
+                            format!("{} (closed)", strip_ansi_and_controls(&row.session_id)),
                             th.modal_muted_style(),
                         ),
                     ])
@@ -484,12 +480,7 @@ fn render_switcher_list(
                     } else {
                         raw_title
                     };
-                    let arch_tag = if s.lifecycle.is_archived() {
-                        " [archived]"
-                    } else {
-                        ""
-                    };
-                    let full_title = format!("{fork}{title_base}{arch_tag}");
+                    let full_title = format!("{fork}{title_base}");
 
                     let right_spans: Vec<Span<'static>> = if is_active {
                         vec![Span::styled(
@@ -737,7 +728,7 @@ fn render_switcher_preview(
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "x/a archive · d delete · Esc clear selection",
+                "x close · d trash · Esc clear selection",
                 th.modal_muted_style(),
             )));
             frame.render_widget(
@@ -768,6 +759,8 @@ fn render_switcher_preview(
             let is_active = view.viewed_session_id() == Some(&s.id);
             let (st_lbl, st_col) = if is_active {
                 ("Current", to_ratatui_color(p.accent_primary))
+            } else if s.lifecycle.is_archived() {
+                ("○ Closed", to_ratatui_color(p.text_muted))
             } else {
                 match s.phase {
                     SessionPhase::Working => ("◐ Working", to_ratatui_color(p.accent_primary)),

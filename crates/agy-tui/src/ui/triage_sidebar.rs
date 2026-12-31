@@ -387,7 +387,7 @@ fn build_status_right_parts(
     now_ms: u64,
 ) -> Vec<(String, Style)> {
     if tombstoned {
-        return vec![("· archived".to_string(), th.muted_style())];
+        return vec![("· closed".to_string(), th.muted_style())];
     }
     let is_busy = primary == CardPrimaryStatus::Working;
     let mp = &s.margin_preview;
@@ -1779,7 +1779,7 @@ mod tests {
         .unwrap();
         let frozen_txt = screen_text(&term);
         assert!(frozen_txt.contains("Worker"));
-        assert!(frozen_txt.contains("· archived"));
+        assert!(frozen_txt.contains("· closed"));
 
         let frozen_hitboxes = &frozen_out.unwrap().hit_map.left_card_hitboxes;
         assert!(

@@ -6419,3 +6419,250 @@ for raw in sys.stdin:
     ctx.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn delete_moves_non_empty_to_trash_emits_undo_after_bundle_and_restores() {
+    let paths = temp_paths("trash-flow");
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(PathBuf::new());
+    let op_addr = spawn_operator_tcp(ctx.clone()).await;
+    let rem_addr = spawn_remote_tcp(ctx.clone()).await;
+    let hdrs = [("Tailscale-User-Login", "owner@example.com")];
+    let cwd_json = serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string();
+
+    // Empty untouched sessions (both with and without only_if_empty) must NOT enter trash or emit undo toast.
+    let (_, b_e1) = http_req_tcp(op_addr, "POST", "/v1/sessions", Some(&cwd_json), &[]).await;
+    let s_e1: SessionSummaryLite = serde_json::from_str(&b_e1).unwrap();
+    let (st_e1, _) = http_req_tcp(
+        op_addr,
+        "DELETE",
+        &format!("/v1/sessions/{}?only_if_empty=true", s_e1.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_e1, 200);
+
+    let (_, b_e2) = http_req_tcp(op_addr, "POST", "/v1/sessions", Some(&cwd_json), &[]).await;
+    let s_e2: SessionSummaryLite = serde_json::from_str(&b_e2).unwrap();
+    let (st_e2, _) = http_req_tcp(op_addr, "DELETE", &format!("/v1/sessions/{}", s_e2.id), None, &[]).await;
+    assert_eq!(st_e2, 200);
+
+    assert!(ctx.trash_store.list_trashed(now_ms()).is_empty());
+    let (_, boot_empty_json) = http_req_tcp(op_addr, "GET", "/v1/bootstrap", None, &[]).await;
+    let boot_empty: BootstrapResponse = serde_json::from_str(&boot_empty_json).unwrap();
+    assert!(
+        !boot_empty
+            .active_toasts
+            .iter()
+            .any(|t| t.title == "Moved to trash")
+    );
+
+    // Non-empty session moves to trash and emits "Moved to trash" undo toast after bundle is on disk.
+    let (_, b_full) = http_req_tcp(op_addr, "POST", "/v1/sessions", Some(&cwd_json), &[]).await;
+    let s_full: SessionSummaryLite = serde_json::from_str(&b_full).unwrap();
+    let msg = ChatMessage {
+        id: "m-keep".into(),
+        role: MessageRole::User,
+        text: "keep me".into(),
+        thought: None,
+        created_at_ms: 10,
+        tool_calls: Vec::new(),
+        is_recovered: false,
+    };
+    ctx.transcript_store
+        .append_messages(&s_full.id, &[msg])
+        .await
+        .unwrap();
+    {
+        let mut meta = ctx.meta_store.write();
+        let entry = meta.sessions.get_mut(&s_full.id).unwrap();
+        entry.title = "Keep Session".into();
+        entry.message_count = 1;
+        entry.touched = true;
+    }
+
+    let (st_del, _) = http_req_tcp(
+        op_addr,
+        "DELETE",
+        &format!("/v1/sessions/{}", s_full.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_del, 200);
+    assert!(!ctx.meta_store.read().sessions.contains_key(&s_full.id));
+
+    let list_body = serde_json::to_string(&agy_protocol::wire::AgyCommandRequest::ListTrash).unwrap();
+    let (st_list, list_json) =
+        http_req_tcp(op_addr, "POST", "/v1/agy/command", Some(&list_body), &[]).await;
+    assert_eq!(st_list, 200);
+    let list_resp: agy_protocol::wire::AgyCommandResponse =
+        serde_json::from_str(&list_json).unwrap();
+    assert_eq!(list_resp.trashed_sessions.len(), 1);
+    assert_eq!(list_resp.trashed_sessions[0].session_id, s_full.id);
+
+    let (_, boot_json) = http_req_tcp(op_addr, "GET", "/v1/bootstrap", None, &[]).await;
+    let boot: BootstrapResponse = serde_json::from_str(&boot_json).unwrap();
+    let undo_toast = boot
+        .active_toasts
+        .iter()
+        .find(|t| t.title == "Moved to trash" && t.session_id.as_deref() == Some(s_full.id.as_str()))
+        .expect("expected Moved to trash undo toast");
+    let tok = undo_toast.actions[0].undo_token.as_deref().unwrap();
+    let (st_undo, _) = http_req_tcp(
+        op_addr,
+        "POST",
+        &format!("/v1/toasts/{}/action", undo_toast.id),
+        Some(&format!(r#"{{"action_id":"undo","undo_token":"{tok}"}}"#)),
+        &[],
+    )
+    .await;
+    assert_eq!(st_undo, 200);
+
+    let (st_det, det_json) =
+        http_req_tcp(op_addr, "GET", &format!("/v1/sessions/{}", s_full.id), None, &[]).await;
+    assert_eq!(st_det, 200);
+    let det: SessionDetailEnvelope = serde_json::from_str(&det_json).unwrap();
+    assert!(det.messages.iter().any(|m| m.text == "keep me"));
+    assert!(ctx.trash_store.list_trashed(now_ms()).is_empty());
+
+    // Delete again and verify remote TCP allows ListTrash/RestoreTrash while blocking DeleteTrash/EmptyTrash with 403.
+    let (st_del2, _) = http_req_tcp(
+        op_addr,
+        "DELETE",
+        &format!("/v1/sessions/{}", s_full.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_del2, 200);
+
+    let (st_rem_list, rem_list_json) =
+        http_req_tcp(rem_addr, "POST", "/v1/agy/command", Some(&list_body), &hdrs).await;
+    assert_eq!(st_rem_list, 200);
+    let rem_list: agy_protocol::wire::AgyCommandResponse =
+        serde_json::from_str(&rem_list_json).unwrap();
+    assert_eq!(rem_list.trashed_sessions.len(), 1);
+
+    let del_trash_body = serde_json::to_string(&agy_protocol::wire::AgyCommandRequest::DeleteTrash {
+        session_id: s_full.id.0.clone(),
+    })
+    .unwrap();
+    let empty_body = serde_json::to_string(&agy_protocol::wire::AgyCommandRequest::EmptyTrash).unwrap();
+    let (st_rem_del, _) =
+        http_req_tcp(rem_addr, "POST", "/v1/agy/command", Some(&del_trash_body), &hdrs).await;
+    assert_eq!(st_rem_del, 403);
+    let (st_rem_empty, _) =
+        http_req_tcp(rem_addr, "POST", "/v1/agy/command", Some(&empty_body), &hdrs).await;
+    assert_eq!(st_rem_empty, 403);
+
+    let restore_body = serde_json::to_string(&agy_protocol::wire::AgyCommandRequest::RestoreTrash {
+        session_id: s_full.id.0.clone(),
+    })
+    .unwrap();
+    let (st_rem_rest, _) =
+        http_req_tcp(rem_addr, "POST", "/v1/agy/command", Some(&restore_body), &hdrs).await;
+    assert_eq!(st_rem_rest, 200);
+    assert!(ctx.meta_store.read().sessions.contains_key(&s_full.id));
+
+    // Delete again and permanently remove via local operator socket.
+    let (st_del3, _) = http_req_tcp(
+        op_addr,
+        "DELETE",
+        &format!("/v1/sessions/{}", s_full.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_del3, 200);
+    let (_, boot3_json) = http_req_tcp(op_addr, "GET", "/v1/bootstrap", None, &[]).await;
+    let boot3: BootstrapResponse = serde_json::from_str(&boot3_json).unwrap();
+    let undo3 = boot3
+        .active_toasts
+        .iter()
+        .find(|t| t.title == "Moved to trash" && t.session_id.as_deref() == Some(s_full.id.as_str()))
+        .expect("expected third Moved to trash undo toast")
+        .clone();
+    let (st_op_del, _) =
+        http_req_tcp(op_addr, "POST", "/v1/agy/command", Some(&del_trash_body), &[]).await;
+    assert_eq!(st_op_del, 200);
+    assert!(ctx.trash_store.list_trashed(now_ms()).is_empty());
+
+    // Clicking stale UndoDelete after permanent deletion emits a "Restore failed" error toast.
+    let tok3 = undo3.actions[0].undo_token.as_deref().unwrap();
+    let (st_stale_undo, _) = http_req_tcp(
+        op_addr,
+        "POST",
+        &format!("/v1/toasts/{}/action", undo3.id),
+        Some(&format!(r#"{{"action_id":"undo","undo_token":"{tok3}"}}"#)),
+        &[],
+    )
+    .await;
+    assert_eq!(st_stale_undo, 200);
+    let (_, boot_err_json) = http_req_tcp(op_addr, "GET", "/v1/bootstrap", None, &[]).await;
+    let boot_err: BootstrapResponse = serde_json::from_str(&boot_err_json).unwrap();
+    assert!(
+        boot_err
+            .active_toasts
+            .iter()
+            .any(|t| t.title == "Restore failed" && t.session_id.as_deref() == Some(s_full.id.as_str()))
+    );
+
+    // Restoring clears stale working btw/bg state, normalizes high seqs, and refuses to steal acp_to_session.
+    let (_, b_live) = http_req_tcp(op_addr, "POST", "/v1/sessions", Some(&cwd_json), &[]).await;
+    let s_live: SessionSummaryLite = serde_json::from_str(&b_live).unwrap();
+    let (_, b_dup) = http_req_tcp(op_addr, "POST", "/v1/sessions", Some(&cwd_json), &[]).await;
+    let s_dup: SessionSummaryLite = serde_json::from_str(&b_dup).unwrap();
+    let shared_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string();
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&s_live.id).unwrap().acp_session_id = Some(shared_cid.clone());
+        meta.acp_to_session.insert(shared_cid.clone(), s_live.id.clone());
+        let dup = meta.sessions.get_mut(&s_dup.id).unwrap();
+        dup.acp_session_id = Some(shared_cid.clone());
+        dup.touched = true;
+        dup.message_count = 1;
+        dup.btw_tabs[0].working = true;
+        dup.btw_tabs[0].queued_prompts.push("stale-btw".into());
+        dup.last_completed_turn_seq = 9_999;
+        dup.last_read_seq = 9_998;
+    }
+    let (st_dup_del, _) = http_req_tcp(
+        op_addr,
+        "DELETE",
+        &format!("/v1/sessions/{}", s_dup.id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_dup_del, 200);
+    let dup_rest_body = serde_json::to_string(&agy_protocol::wire::AgyCommandRequest::RestoreTrash {
+        session_id: s_dup.id.0.clone(),
+    })
+    .unwrap();
+    let (st_dup_rest, _) =
+        http_req_tcp(op_addr, "POST", "/v1/agy/command", Some(&dup_rest_body), &[]).await;
+    assert_eq!(st_dup_rest, 200);
+    {
+        let meta = ctx.meta_store.read();
+        assert_eq!(
+            meta.acp_to_session.get(&shared_cid),
+            Some(&s_live.id),
+            "restore must not steal acp_to_session from active owner"
+        );
+        let restored = &meta.sessions[&s_dup.id];
+        assert_eq!(restored.acp_session_id, None);
+        assert!(!restored.btw_tabs[0].working);
+        assert!(restored.btw_tabs[0].queued_prompts.is_empty());
+        assert!(restored.last_completed_turn_seq <= meta.seq);
+    }
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

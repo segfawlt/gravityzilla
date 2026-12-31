@@ -357,6 +357,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             AppModal::Rename { .. } => crate::input::modals::handle_rename_key(app, key),
             AppModal::AttachmentPreview { .. } => crate::input::modals::handle_attachment_preview_key(app, key),
             AppModal::SavedAcpSessions { .. } => crate::input::modals::handle_saved_sessions_key(app, key),
+            AppModal::TrashSessions { .. } => crate::input::modals::handle_trash_sessions_key(app, key),
             AppModal::HomeDirGuard { .. } => crate::input::modals::handle_home_dir_guard_key(app, key, now_ms),
             AppModal::NewChat { .. } => {
                 if key_matches(&key, &km.new_session) {
