@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::app::{App, HubCommand};
 use crate::queries::sessions::{
     BoardHierarchy, board_repo_key, board_selection_order, build_board_hierarchy,
+    initial_board_focus_id,
 };
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{BoardViewMode, FocusPane};
@@ -60,23 +61,10 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         app.view.fullscreen_board = true;
         app.view.fullscreen_btw = false;
         app.view.board_scroll_follow_cursor = true;
+        app.view.board_scroll_y = 0;
         app.view.frozen_slots.freeze(now_ms);
         let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
-        let visible_viewed = app
-            .view
-            .viewed_session_id()
-            .cloned()
-            .filter(|id| hier.visible_ids.contains(id));
-        if let Some(vid) = visible_viewed {
-            app.view.board_cursor_id = Some(vid);
-        } else if app
-            .view
-            .board_cursor_id
-            .as_ref()
-            .is_none_or(|id| !hier.visible_ids.contains(id))
-        {
-            app.view.board_cursor_id = hier.visible_ids.first().cloned();
-        }
+        app.view.board_cursor_id = initial_board_focus_id(&app.replica, &app.view, &hier);
         maybe_load_cursor_margin(app).into_iter().collect()
     } else if !app.view.board_only {
         close_fullscreen_board(app);

@@ -588,7 +588,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if app.view.board_cursor_id.is_none() {
-            app.view.board_cursor_id = app.view.viewed_session_id().cloned().or_else(|| {
+            let hier = agy_tui::queries::sessions::build_board_hierarchy(
+                &app.replica,
+                &app.view,
+                now_ms(),
+            );
+            app.view.board_cursor_id = agy_tui::queries::sessions::initial_board_focus_id(
+                &app.replica,
+                &app.view,
+                &hier,
+            )
+            .or_else(|| app.view.viewed_session_id().cloned())
+            .or_else(|| {
                 app.replica
                     .active_sessions_sorted()
                     .first()

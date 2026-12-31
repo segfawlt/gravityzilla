@@ -4795,6 +4795,264 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
 }
 
 #[test]
+fn board_alt_a_prioritizes_actionable_1st_and_needs_decision_over_open_chat() {
+    use agy_protocol::triage::BoardDisposition;
+
+    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+
+    // 1. NeedsDecision (WaitingInput) beats open chat in Running.
+    let mut running = sample_session("run-1", 1, "Running chat");
+    running.phase = SessionPhase::Working;
+    let mut needs_wait = sample_session("nd-wait", 2, "Needs input");
+    needs_wait.phase = SessionPhase::WaitingInput;
+    let mut app = seed_app(vec![running.clone(), needs_wait.clone()]);
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(running.id.clone());
+    let _ = app.handle_key(alt_a(), 1_000);
+    assert!(app.view.fullscreen_board);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&needs_wait.id));
+
+    // Close and verify unread_done NeedsDecision also beats open chat in Running.
+    let _ = app.handle_key(alt_a(), 1_010);
+    let mut needs_unread = sample_session("nd-unread", 3, "Unread done");
+    needs_unread.unread_done = true;
+    app.replica.sessions.remove(&needs_wait.id);
+    app.replica
+        .sessions
+        .insert(needs_unread.id.clone(), needs_unread.clone());
+    let _ = app.handle_key(alt_a(), 1_020);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&needs_unread.id));
+
+    // 2. Option A: [1ST] in Later beats non-[1ST] in NeedsDecision.
+    let _ = app.handle_key(alt_a(), 1_030);
+    let mut later_heavy = sample_session("later-1st", 4, "Long running later");
+    later_heavy.triage.disposition = Some(BoardDisposition::Later);
+    later_heavy.triage.heavy_next = true;
+    app.replica
+        .sessions
+        .insert(later_heavy.id.clone(), later_heavy.clone());
+    let _ = app.handle_key(alt_a(), 1_040);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&later_heavy.id));
+
+    // 3. [1ST] in NeedsDecision beats [1ST] in Later.
+    let _ = app.handle_key(alt_a(), 1_050);
+    let mut needs_heavy = sample_session("nd-1st", 5, "Heavy needs decision");
+    needs_heavy.phase = SessionPhase::WaitingInput;
+    needs_heavy.triage.heavy_next = true;
+    app.replica
+        .sessions
+        .insert(needs_heavy.id.clone(), needs_heavy.clone());
+    let _ = app.handle_key(alt_a(), 1_060);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&needs_heavy.id));
+
+    // 4. Unactionable [1ST] in Running, Waiting, and Done never steal focus.
+    let mut run_heavy = sample_session("run-1st", 1, "Running heavy");
+    run_heavy.phase = SessionPhase::Working;
+    run_heavy.triage.heavy_next = true;
+    let mut wait_heavy = sample_session("wait-1st", 2, "Waiting heavy");
+    wait_heavy.triage.waiting_on.insert(run_heavy.id.clone());
+    wait_heavy.triage.heavy_next = true;
+    let mut done_heavy = sample_session("done-1st", 3, "Done heavy");
+    done_heavy.triage.disposition = Some(BoardDisposition::Done);
+    done_heavy.triage.heavy_next = true;
+    let mut plain_open = sample_session("later-open", 4, "Open later");
+    plain_open.triage.disposition = Some(BoardDisposition::Later);
+    let mut plain_nd = sample_session("nd-plain", 5, "Plain needs decision");
+    plain_nd.phase = SessionPhase::WaitingInput;
+
+    let mut unact_app = seed_app(vec![
+        run_heavy,
+        wait_heavy,
+        done_heavy,
+        plain_open.clone(),
+        plain_nd.clone(),
+    ]);
+    unact_app.view.viewed_chat = crate::state::view::ViewedChat::Session(plain_open.id.clone());
+    let _ = unact_app.handle_key(alt_a(), 2_000);
+    assert_eq!(unact_app.view.board_cursor_id.as_ref(), Some(&plain_nd.id));
+
+    let _ = unact_app.handle_key(alt_a(), 2_010);
+    unact_app.replica.sessions.remove(&plain_nd.id);
+    let _ = unact_app.handle_key(alt_a(), 2_020);
+    assert_eq!(
+        unact_app.view.board_cursor_id.as_ref(),
+        Some(&plain_open.id)
+    );
+
+    // 5. Folded repo hides its [1ST] Later card so visible NeedsDecision wins.
+    let mut folded_heavy = sample_session("folded-1st", 1, "Folded heavy");
+    folded_heavy.repo_group = "zz-folded".into();
+    folded_heavy.triage.disposition = Some(BoardDisposition::Later);
+    folded_heavy.triage.heavy_next = true;
+    let mut visible_nd = sample_session("vis-nd", 2, "Visible needs");
+    visible_nd.repo_group = "aa-open".into();
+    visible_nd.phase = SessionPhase::WaitingInput;
+    let mut fold_app = seed_app(vec![folded_heavy, visible_nd.clone()]);
+    fold_app
+        .view
+        .board_folded_repos
+        .insert("zz-folded".to_string());
+    let _ = fold_app.handle_key(alt_a(), 3_000);
+    assert_eq!(fold_app.view.board_cursor_id.as_ref(), Some(&visible_nd.id));
+}
+
+#[test]
+fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
+    use agy_protocol::triage::BoardDisposition;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+
+    // 1. Empty NeedsDecision and no [1ST]: open visible chat wins.
+    let mut alpha_done = sample_session("a-done", 1, "Alpha done");
+    alpha_done.repo_group = "alpha".into();
+    alpha_done.triage.disposition = Some(BoardDisposition::Done);
+    let mut beta_run = sample_session("b-run", 2, "Beta running");
+    beta_run.repo_group = "beta".into();
+    beta_run.phase = SessionPhase::Working;
+    let mut app = seed_app(vec![alpha_done.clone(), beta_run.clone()]);
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(alpha_done.id.clone());
+    let _ = app.handle_key(alt_a(), 1_000);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&alpha_done.id));
+
+    // 2. Viewed chat is a Draft: leftmost non-empty column (Running in beta) beats Done in alpha.
+    let _ = app.handle_key(alt_a(), 1_010);
+    let _ = app.open_draft_session_in_cwd("/tmp/repo".into(), None, false);
+    assert!(matches!(
+        app.view.viewed_chat,
+        crate::state::view::ViewedChat::Draft(_)
+    ));
+    let _ = app.handle_key(alt_a(), 1_020);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&beta_run.id));
+
+    // 3. Only parked cards visible -> focuses first parked; folding all repos -> None.
+    let mut parked = sample_session("p-1", 1, "Parked one");
+    parked.repo_group = "park-repo".into();
+    parked.lifecycle = LifecycleState::Active {
+        slot_number: Some(1),
+        parked: true,
+    };
+    let mut parked_app = seed_app(vec![parked.clone()]);
+    parked_app.view.viewed_chat = crate::state::view::ViewedChat::None;
+    parked_app.view.board_show_parked = true;
+    let _ = parked_app.handle_key(alt_a(), 2_000);
+    assert_eq!(parked_app.view.board_cursor_id.as_ref(), Some(&parked.id));
+    let _ = parked_app.handle_key(alt_a(), 2_010);
+    parked_app
+        .view
+        .board_folded_repos
+        .insert("park-repo".to_string());
+    let _ = parked_app.handle_key(alt_a(), 2_020);
+    assert_eq!(parked_app.view.board_cursor_id, None);
+
+    // 4. L-Tree mode helper parity (--board / Tab view): [1ST] ND > [1ST] Later > ND.
+    let mut nd_plain = sample_session("lt-nd", 1, "ND plain");
+    nd_plain.phase = SessionPhase::WaitingInput;
+    let mut later_heavy = sample_session("lt-later-1st", 2, "Later heavy");
+    later_heavy.triage.disposition = Some(BoardDisposition::Later);
+    later_heavy.triage.heavy_next = true;
+    let mut nd_heavy = sample_session("lt-nd-1st", 3, "ND heavy");
+    nd_heavy.phase = SessionPhase::WaitingInput;
+    nd_heavy.triage.heavy_next = true;
+    let mut ltree_app = seed_app(vec![nd_plain.clone(), later_heavy.clone(), nd_heavy.clone()]);
+    ltree_app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;
+    let hier = crate::queries::sessions::build_board_hierarchy(
+        &ltree_app.replica,
+        &ltree_app.view,
+        3_000,
+    );
+    assert_eq!(
+        crate::queries::sessions::initial_board_focus_id(
+            &ltree_app.replica,
+            &ltree_app.view,
+            &hier
+        ),
+        Some(nd_heavy.id.clone())
+    );
+    ltree_app.replica.sessions.remove(&nd_heavy.id);
+    let hier = crate::queries::sessions::build_board_hierarchy(
+        &ltree_app.replica,
+        &ltree_app.view,
+        3_010,
+    );
+    assert_eq!(
+        crate::queries::sessions::initial_board_focus_id(
+            &ltree_app.replica,
+            &ltree_app.view,
+            &hier
+        ),
+        Some(later_heavy.id.clone())
+    );
+    ltree_app.replica.sessions.remove(&later_heavy.id);
+    let hier = crate::queries::sessions::build_board_hierarchy(
+        &ltree_app.replica,
+        &ltree_app.view,
+        3_020,
+    );
+    assert_eq!(
+        crate::queries::sessions::initial_board_focus_id(
+            &ltree_app.replica,
+            &ltree_app.view,
+            &hier
+        ),
+        Some(nd_plain.id.clone())
+    );
+
+    // 5. Stale board_scroll_y resets to 0 on Alt+A so top repo header stays visible.
+    let mut scroll_sessions = Vec::new();
+    for i in 1..=8u16 {
+        let mut s = sample_session(&format!("sc-{i}"), i, &format!("Task {i}"));
+        s.repo_group = "top-repo".into();
+        if i == 1 {
+            s.phase = SessionPhase::WaitingInput;
+        } else {
+            s.triage.disposition = Some(BoardDisposition::Later);
+        }
+        scroll_sessions.push(s);
+    }
+    let nd_top_id = scroll_sessions[0].id.clone();
+    let mut scroll_app = seed_app(scroll_sessions);
+    scroll_app.view.board_scroll_y = 6;
+    let _ = scroll_app.handle_key(alt_a(), 4_000);
+    assert_eq!(scroll_app.view.board_scroll_y, 0);
+    assert_eq!(scroll_app.view.board_cursor_id.as_ref(), Some(&nd_top_id));
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &scroll_app.replica,
+            &scroll_app.view,
+            &scroll_app.modal,
+            &th,
+            4_000,
+        ));
+    })
+    .unwrap();
+    scroll_app.apply_frame_output(out.unwrap());
+    let buf = term.backend().buffer();
+    let header_row: String = (0..buf.area.width)
+        .map(|x| buf[(x, 3)].symbol())
+        .collect();
+    assert!(
+        header_row.contains("▾ top-repo/"),
+        "expected top repo header at y=3, got: {header_row:?}"
+    );
+    let card_rect = scroll_app
+        .view
+        .hit_map
+        .board_cards
+        .iter()
+        .find(|(_, _, id)| id == &nd_top_id)
+        .map(|(r, _, _)| *r)
+        .expect("focused NeedsDecision card rendered");
+    assert_eq!(Some(buf[(card_rect.x + 2, card_rect.y)].bg), th.selected_style().bg);
+}
+
+#[test]
 fn alt_u_undo_redo_leader_and_reverted_chip_behave_like_opencode() {
     use agy_protocol::session::AttachmentPayload;
     use agy_protocol::wire::{AgyCommandRequest, SavedAcpSessionEntry, TurnRevertResponse};
