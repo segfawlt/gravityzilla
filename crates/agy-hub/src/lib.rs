@@ -540,6 +540,8 @@ impl AppContext {
                     reset_seq = reset_seq.saturating_add(1);
                     entry.phase = SessionPhase::Failed;
                     entry.started_work_at_ms = None;
+                    entry.accumulated_work_ms = 0;
+                    entry.live_turn_output_tokens = None;
                     entry.busy_step = None;
                     entry.external_run_anchor = None;
                     entry.last_read_seq = 0;

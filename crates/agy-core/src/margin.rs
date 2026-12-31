@@ -1472,21 +1472,47 @@ fn scan_transcript_used(
     bg.truncated = truncated;
     let mut latest_user_step: Option<u64> = None;
     let mut planners: BTreeMap<u64, Vec<PlannerToolKind>> = BTreeMap::new();
+    let mut recent_user_steps: Vec<u64> = Vec::new();
+    let mut turn_output_tokens = 0u64;
+    let mut saw_turn_tokens = false;
     for line in raw.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let row_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if row_type == "USER_EXPLICIT"
-            && let Some(step) = v.get("step_index").and_then(Value::as_u64)
-        {
-            latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+        let row_type = v.get("type").and_then(Value::as_str);
+        let row_source = v.get("source").and_then(Value::as_str);
+        let is_user_turn = row_type == Some("USER_EXPLICIT")
+            || (row_type == Some("USER_INPUT") && row_source == Some("USER_EXPLICIT"));
+        if is_user_turn {
+            if let Some(step) = v.get("step_index").and_then(Value::as_u64) {
+                latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+                if recent_user_steps.last() != Some(&step) {
+                    recent_user_steps.push(step);
+                    if recent_user_steps.len() > 16 {
+                        recent_user_steps.remove(0);
+                    }
+                }
+            }
+            turn_output_tokens = 0;
+            saw_turn_tokens = false;
         }
-        if row_type == "PLANNER_RESPONSE" {
+        if row_type == Some("PLANNER_RESPONSE") {
+            let is_subagent = v.get("subagent_id").is_some_and(|x| !x.is_null())
+                || v.get("parent_conversation_id")
+                    .is_some_and(|x| !x.is_null());
+            let is_model_source = row_source.is_none() || row_source == Some("MODEL");
+            if !is_subagent
+                && is_model_source
+                && let Some(out_tok) = v.get("output_tokens").and_then(Value::as_u64)
+                && out_tok > 0
+            {
+                turn_output_tokens = turn_output_tokens.saturating_add(out_tok);
+                saw_turn_tokens = true;
+            }
             record_planner_calls(&v, &mut planners);
-        } else if row_type == "GENERIC" {
+        } else if row_type == Some("GENERIC") {
             update_bg_tasks_from_generic(&v, &planners, &mut bg);
-        } else if row_type == "SYSTEM_MESSAGE" {
+        } else if row_type == Some("SYSTEM_MESSAGE") {
             update_bg_tasks_from_system_message(&v, &mut bg);
         }
         if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
@@ -1512,6 +1538,11 @@ fn scan_transcript_used(
                 push_used_item(m, cat, name.into());
             }
         }
+    }
+    m.turn_user_step = latest_user_step;
+    m.recent_user_steps = recent_user_steps;
+    if saw_turn_tokens {
+        m.turn_output_tokens = Some(turn_output_tokens);
     }
     (latest_user_step, bg)
 }
@@ -2591,6 +2622,44 @@ mod tests {
         );
         assert_eq!(m_sess.pstack_mode.as_deref(), Some("session"));
         assert_eq!(m_sess.pstack_playbook.as_deref(), Some("refactoring"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sums_turn_output_tokens_after_latest_user_turn_and_excludes_subagents() {
+        let root = tmp_dir("turn_tok");
+        let cid = "cid-turn-tok-1";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        fs::create_dir_all(brain.join(".system_generated/logs")).unwrap();
+        let tp = brain.join(".system_generated/logs/transcript.jsonl");
+        let lines = [
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"content":"turn1"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"output_tokens":999}"#,
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":4,"content":"turn2"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","step_index":5,"output_tokens":120}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","step_index":6,"subagent_id":"sub-1","output_tokens":500}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","step_index":7,"parent_conversation_id":"parent-1","output_tokens":300}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","step_index":8,"output_tokens":280}"#,
+        ];
+        fs::write(&tp, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let (m, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 1_000);
+        assert_eq!(m.turn_user_step, Some(4));
+        assert_eq!(m.turn_output_tokens, Some(400));
+
+        // After a new user turn with no model output yet, tokens stay None instead of stale 400.
+        let mut appended = fs::read_to_string(&tp).unwrap();
+        appended.push_str(
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":9,"content":"turn3"}"#,
+        );
+        appended.push('\n');
+        fs::write(&tp, appended).unwrap();
+        let (m3, _, _) =
+            read_full_margin_and_tasks_with_homes(&brain, Some(&root), None, None, Some(cid), 2_000);
+        assert_eq!(m3.turn_user_step, Some(9));
+        assert_eq!(m3.turn_output_tokens, None);
 
         let _ = fs::remove_dir_all(&root);
     }

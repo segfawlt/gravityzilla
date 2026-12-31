@@ -9,7 +9,7 @@ use agy_protocol::session::{
     AttachmentPayload, BgTaskInfo, BtwTab, ChatMessage, EffortLevel, GeminiWebStatus, GitSummary,
     LifecycleState, MarginSummary, MessageRole, PermissionMode, ProviderKind, QueuedModelSwitch,
     RevertedPromptSummary, SessionId, SessionPhase, SessionSummaryLite, ToolCallView,
-    is_compact_prompt_text,
+    TurnTelemetry, is_compact_prompt_text,
 };
 use agy_protocol::triage::TriageMeta;
 use serde::{Deserialize, Serialize};
@@ -343,15 +343,43 @@ impl SessionTranscript {
         self.compacted_through_msg_id = state.compacted_through_msg_id;
     }
 
-    /// Last-write-wins by `ChatMessage.id` preserving first-seen insertion order.
-    pub fn fold_message(&mut self, msg: ChatMessage) {
+    /// Last-write-wins by `ChatMessage.id` preserving first-seen insertion order
+    /// and merging `TurnTelemetry` so partial upserts never drop recorded stats.
+    pub fn fold_message(&mut self, mut msg: ChatMessage) {
         if let Some(&idx) = self.id_index.get(&msg.id) {
+            if let Some(mut prev_tel) = self.messages[idx].telemetry.clone() {
+                if let Some(inc) = msg.telemetry {
+                    prev_tel.merge_from(inc);
+                }
+                msg.telemetry = Some(prev_tel);
+            }
             self.messages[idx] = msg;
         } else {
             let idx = self.messages.len();
             self.id_index.insert(msg.id.clone(), idx);
             self.messages.push(msg);
         }
+    }
+
+    pub fn merge_turn_telemetry(
+        &mut self,
+        message_id: &str,
+        patch: TurnTelemetry,
+    ) -> Option<ChatMessage> {
+        if patch.is_empty() {
+            return None;
+        }
+        let &idx = self.id_index.get(message_id)?;
+        let msg = &mut self.messages[idx];
+        if msg.role != MessageRole::Assistant {
+            return None;
+        }
+        let before = msg.telemetry.clone();
+        match msg.telemetry.as_mut() {
+            Some(cur) => cur.merge_from(patch),
+            None => msg.telemetry = Some(patch),
+        }
+        (msg.telemetry != before).then(|| msg.clone())
     }
 
     pub fn apply_delta(
@@ -392,6 +420,7 @@ impl SessionTranscript {
             created_at_ms: now_ms,
             tool_calls: vec![tool_call.with_fallbacks()],
             is_recovered: false,
+            telemetry: None,
         };
         self.fold_message(msg.clone());
         msg
@@ -661,6 +690,8 @@ impl TranscriptStore {
                 bucket: None,
                 organizer_triage: false,
                 started_work_at_ms,
+                accumulated_work_ms: 0,
+                live_turn_output_tokens: None,
                 updated_at_ms: s.updated_at_ms,
                 message_count,
                 touched: s.touched,
@@ -1021,6 +1052,7 @@ mod tests {
             created_at_ms: 1_000,
             tool_calls: tools,
             is_recovered: false,
+            telemetry: None,
         }
     }
 

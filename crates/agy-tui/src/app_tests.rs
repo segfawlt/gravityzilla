@@ -329,6 +329,7 @@ fn unread_session_emits_mark_read_when_hydrated() {
                 created_at_ms: 100,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
             btw_tabs: Vec::new(),
             active_btw_tab: None,
@@ -2798,6 +2799,7 @@ fn center_pane_drops_top_bar_and_shifts_copy_hitboxes_to_row_zero() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     let th = crate::theme::ThemeStyles::from_palette(
@@ -3221,6 +3223,7 @@ fn local_copy_toast_coalesces_survives_bootstrap_and_expires() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     occluded.view.push_copy_toast("fn main() {}", 5_000);
@@ -6424,6 +6427,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 180_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "a1".into(),
@@ -6433,6 +6437,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 170_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "u-cmp".into(),
@@ -6442,6 +6447,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 120_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "a-cmp".into(),
@@ -6451,6 +6457,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 110_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "u2".into(),
@@ -6460,6 +6467,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 60_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "a2".into(),
@@ -6469,6 +6477,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
             created_at_ms: now_ms - 50_000,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
     ];
     let mut s_upd = s1.clone();
@@ -6762,6 +6771,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
                     created_at_ms: now_ms + (i as u64) * 1_000,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 },
                 ChatMessage {
                     id: format!("ma-{i}"),
@@ -6771,6 +6781,7 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
                     created_at_ms: now_ms + (i as u64) * 1_000 + 500,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 },
             ]
         })
@@ -6830,6 +6841,7 @@ fn pane_click_and_drag_copy_only_after_moving() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     app.set_focus(FocusPane::LeftSessions);
@@ -7203,6 +7215,7 @@ fn btw_fullscreen_composer_expands_and_keeps_70_line_messages() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         });
     }
     app.view.fullscreen_btw = true;
@@ -7538,6 +7551,7 @@ fn inside_details() {}
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
 
@@ -7620,6 +7634,7 @@ fn btw_dock_and_fullscreen_render_markdown_beyond_64_lines_with_hitboxes() {
                     created_at_ms: 100,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 },
                 ChatMessage {
                     id: "a1".into(),
@@ -7629,6 +7644,7 @@ fn btw_dock_and_fullscreen_render_markdown_beyond_64_lines_with_hitboxes() {
                     created_at_ms: 110,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 },
             ],
             working: false,
@@ -7775,6 +7791,7 @@ fn explore_group_dims_and_expands_without_dumping_raw_read_body() {
             created_at_ms: 100,
             tool_calls: vec![r1, r2, r3, g1, g2],
             is_recovered: false,
+            telemetry: None,
         }],
         btw_tabs: Vec::new(),
         active_btw_tab: None,
@@ -7787,20 +7804,46 @@ fn explore_group_dims_and_expands_without_dumping_raw_read_body() {
 
     let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
     let screen = lines.join("\n");
-    let row_y = lines
+    let rollup_y = lines
+        .iter()
+        .position(|l| l.contains("· 5 tools ▸"))
+        .unwrap_or_else(|| panic!("missing compact rollup row:\n{screen}")) as u16;
+    assert!(!screen.contains("Read 3 files"), "tool groups must start folded under turn rollup:\n{screen}");
+    assert!(!screen.contains("RAW_SECRET_FILE_BODY"), "read body leaked:\n{screen}");
+    let dot_x = find_cell_x(&buf, rollup_y, "·").unwrap();
+    assert!(buf[(dot_x, rollup_y)].modifier.contains(ratatui::style::Modifier::DIM));
+
+    // Click the compact turn rollup row to reveal grouped tools.
+    let (turn_rect, _, _) = app
+        .view
+        .hit_map
+        .details_hitboxes
+        .iter()
+        .find(|(_, key, _)| key.starts_with("turn:"))
+        .cloned()
+        .expect("missing turn rollup hitbox");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: turn_rect.x + 2,
+        row: turn_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let (mid_lines, mid_buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_050);
+    let mid_screen = mid_lines.join("\n");
+    let row_y = mid_lines
         .iter()
         .position(|l| l.contains("Read 3 files, searched 2 patterns"))
-        .unwrap_or_else(|| panic!("missing grouped explore row:\n{screen}")) as u16;
-    assert!(lines[row_y as usize].contains("▸"), "expected collapsed arrow: {}", lines[row_y as usize]);
-    assert!(!screen.contains("[RS]"), "badge should be removed:\n{screen}");
-    assert!(!screen.contains("##L"), "double hash must not appear:\n{screen}");
-    assert!(!screen.contains("RAW_SECRET_FILE_BODY"), "read body leaked:\n{screen}");
+        .unwrap_or_else(|| panic!("missing grouped explore row:\n{mid_screen}")) as u16;
+    assert!(mid_lines[row_y as usize].contains("▸"), "expected collapsed arrow: {}", mid_lines[row_y as usize]);
+    assert!(!mid_screen.contains("[RS]"), "badge should be removed:\n{mid_screen}");
+    assert!(!mid_screen.contains("##L"), "double hash must not appear:\n{mid_screen}");
+    assert!(!mid_screen.contains("RAW_SECRET_FILE_BODY"), "read body leaked:\n{mid_screen}");
 
     let theme = crate::theme::ThemeStyles::from_palette(
         crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
     );
-    let text_x = find_cell_x(&buf, row_y, "Read 3 files").unwrap();
-    let cell = &buf[(text_x, row_y)];
+    let text_x = find_cell_x(&mid_buf, row_y, "Read 3 files").unwrap();
+    let cell = &mid_buf[(text_x, row_y)];
     assert!(cell.modifier.contains(ratatui::style::Modifier::DIM), "group row must be dimmed");
     assert_ne!(
         cell.fg,
@@ -7859,6 +7902,7 @@ fn edit_group_summarizes_counts_and_expands_compact_diff() {
             created_at_ms: 100,
             tool_calls: vec![e1, e2],
             is_recovered: false,
+            telemetry: None,
         }],
         btw_tabs: Vec::new(),
         active_btw_tab: None,
@@ -7871,10 +7915,10 @@ fn edit_group_summarizes_counts_and_expands_compact_diff() {
 
     let (collapsed, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
     let col_screen = collapsed.join("\n");
-    assert!(col_screen.contains("Edited 2 files (a.rs, b.rs) +5 -5 ▸"), "unexpected edit summary:\n{col_screen}");
+    assert!(col_screen.contains("· 2 tools · 2 files +5 -5 ▸"), "unexpected compact edit rollup:\n{col_screen}");
     assert!(!col_screen.contains("- old_line"), "diff should start collapsed:\n{col_screen}");
 
-    // Ctrl+O toggles all details open.
+    // Ctrl+O toggles verbose mode open.
     app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), 1_050);
     let (expanded, _) = render_chat_lines_with_buf(&mut app, 120, 24, 1_100);
     let exp_screen = expanded.join("\n");
@@ -7909,6 +7953,7 @@ fn failed_tool_splits_group_and_renders_expanded_in_red() {
             created_at_ms: 100,
             tool_calls: vec![r1, r2, fail, r4],
             is_recovered: false,
+            telemetry: None,
         }],
         btw_tabs: Vec::new(),
         active_btw_tab: None,
@@ -7921,24 +7966,50 @@ fn failed_tool_splits_group_and_renders_expanded_in_red() {
 
     let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_000);
     let screen = lines.join("\n");
-    assert!(screen.contains("Read 2 files (a.rs, b.rs) ▸"), "expected leading read group:\n{screen}");
-    let fail_y = lines
+    let rollup_y = lines
         .iter()
-        .position(|l| l.contains("✗ Read missing.rs ▾"))
-        .unwrap_or_else(|| panic!("expected hoisted failed read:\n{screen}")) as u16;
-    assert!(screen.contains("⎿  file does not exist"), "error preview must render expanded:\n{screen}");
-    assert!(screen.contains("· Read c.rs"), "expected trailing single read:\n{screen}");
-
+        .position(|l| l.contains("· 4 tools · ✗ 1 failed ▸"))
+        .unwrap_or_else(|| panic!("expected compact failed rollup:\n{screen}")) as u16;
+    assert!(!screen.contains("file does not exist"), "error preview must fold under compact rollup:\n{screen}");
     let theme = crate::theme::ThemeStyles::from_palette(
         crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
     );
-    let x_col = find_cell_x(&buf, fail_y, "✗").unwrap();
-    assert_eq!(buf[(x_col, fail_y)].fg, crate::theme::to_ratatui_color(theme.palette.alert_red));
+    let fail_x = find_cell_x(&buf, rollup_y, "✗").unwrap();
+    assert_eq!(buf[(fail_x, rollup_y)].fg, crate::theme::to_ratatui_color(theme.palette.alert_red));
+
+    // Clicking the compact rollup expands the grouped tools and hoisted red failure.
+    let (turn_rect, _, _) = app
+        .view
+        .hit_map
+        .details_hitboxes
+        .iter()
+        .find(|(_, key, _)| key.starts_with("turn:"))
+        .cloned()
+        .expect("missing turn rollup hitbox");
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: turn_rect.x + 2,
+        row: turn_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let (exp_lines, exp_buf) = render_chat_lines_with_buf(&mut app, 120, 24, 1_050);
+    let exp_screen = exp_lines.join("\n");
+    assert!(exp_screen.contains("Read 2 files (a.rs, b.rs) ▸"), "expected leading read group:\n{exp_screen}");
+    let fail_y = exp_lines
+        .iter()
+        .position(|l| l.contains("✗ Read missing.rs ▾"))
+        .unwrap_or_else(|| panic!("expected hoisted failed read:\n{exp_screen}")) as u16;
+    assert!(exp_screen.contains("⎿  file does not exist"), "error preview must render expanded:\n{exp_screen}");
+    assert!(exp_screen.contains("· Read c.rs"), "expected trailing single read:\n{exp_screen}");
+    let x_col = find_cell_x(&exp_buf, fail_y, "✗").unwrap();
+    assert_eq!(exp_buf[(x_col, fail_y)].fg, crate::theme::to_ratatui_color(theme.palette.alert_red));
 }
 
 #[test]
 fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
-    let s1 = sample_session("s1", 1, "Live stream");
+    let mut s1 = sample_session("s1", 1, "Live stream");
+    s1.phase = SessionPhase::Working;
+    s1.started_work_at_ms = Some(200);
     let mut app = App::new("/tmp/repo".into());
     app.replica.sessions.insert(s1.id.clone(), s1.clone());
     app.view.switch_session_draft(Some(&s1.id));
@@ -7958,6 +8029,7 @@ fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
             created_at_ms: 100,
             tool_calls: vec![r1, r2],
             is_recovered: false,
+            telemetry: None,
         }],
         btw_tabs: Vec::new(),
         active_btw_tab: None,
@@ -7968,25 +8040,49 @@ fn streaming_tool_group_shows_spinner_then_settles_dimmed() {
         reverted_prompts: Vec::new(),
     });
 
-    let now_ms = 1_000;
+    let now_ms = 2_200;
     let spinner = crate::app::spinner_frame(now_ms);
-    let (live_lines, _) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms);
+    let (live_lines, live_buf) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms);
     let live_screen = live_lines.join("\n");
     assert!(
-        live_screen.contains(&format!("{spinner} Reading 2 files (b.rs) ▸")),
-        "expected live spinner + active target:\n{live_screen}"
+        live_screen.contains(&format!("{spinner} Reading b.rs · 2 tools ▸")),
+        "expected 2-line live rollup header:\n{live_screen}"
     );
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let time_y = live_lines
+        .iter()
+        .position(|l| l.contains("     2s"))
+        .unwrap_or_else(|| panic!("expected white live elapsed row:\n{live_screen}")) as u16;
+    let time_x = find_cell_x(&live_buf, time_y, "2s").unwrap();
+    assert_eq!(live_buf[(time_x, time_y)].fg, crate::theme::to_ratatui_color(theme.palette.text_primary));
+    assert!(!live_buf[(time_x, time_y)].modifier.contains(ratatui::style::Modifier::DIM));
 
-    // Complete second read and confirm dimmed settled line.
-    app.replica.active_detail.as_mut().unwrap().messages[0].tool_calls[1].status = "completed".into();
+    // Complete second read and settle session Idle.
+    let det = app.replica.active_detail.as_mut().unwrap();
+    det.messages[0].tool_calls[1].status = "completed".into();
+    det.summary.phase = SessionPhase::Idle;
+    det.summary.started_work_at_ms = None;
     let (done_lines, done_buf) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms + 500);
     let done_screen = done_lines.join("\n");
     let done_y = done_lines
         .iter()
-        .position(|l| l.contains("· Read 2 files (a.rs, b.rs) ▸"))
-        .unwrap_or_else(|| panic!("expected settled group row:\n{done_screen}")) as u16;
+        .position(|l| l.contains("· 2 tools ▸"))
+        .unwrap_or_else(|| panic!("expected settled compact rollup:\n{done_screen}")) as u16;
     let dot_x = find_cell_x(&done_buf, done_y, "·").unwrap();
     assert!(done_buf[(dot_x, done_y)].modifier.contains(ratatui::style::Modifier::DIM));
+
+    // Ctrl+O expands the underlying settled read group.
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), now_ms + 520);
+    let (verb_lines, verb_buf) = render_chat_lines_with_buf(&mut app, 120, 24, now_ms + 550);
+    let verb_screen = verb_lines.join("\n");
+    let grp_y = verb_lines
+        .iter()
+        .position(|l| l.contains("· Read 2 files (a.rs, b.rs) ▾"))
+        .unwrap_or_else(|| panic!("expected settled group row in verbose mode:\n{verb_screen}")) as u16;
+    let grp_dot_x = find_cell_x(&verb_buf, grp_y, "·").unwrap();
+    assert!(verb_buf[(grp_dot_x, grp_y)].modifier.contains(ratatui::style::Modifier::DIM));
 }
 
 #[test]
@@ -8030,6 +8126,7 @@ fn question_dock_collapse_expand_preserves_draft_and_ignores_sse_churn() {
         tool_calls: Vec::new(),
         created_at_ms: 10,
         is_recovered: false,
+        telemetry: None,
     });
 
     let req = ElicitationRequest {
@@ -8377,6 +8474,7 @@ fn question_dock_wheel_scrolls_dock_inside_and_chat_outside() {
             tool_calls: Vec::new(),
             created_at_ms: i as u64,
             is_recovered: false,
+            telemetry: None,
         });
     }
     let req = ElicitationRequest {
@@ -8835,6 +8933,7 @@ fn fenced_code_blocks_border_chat_and_btw_without_polluting_copy_payload() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
         det.active_btw_tab = Some("tab-1".into());
         det.btw_tabs = vec![BtwTab {
@@ -8850,6 +8949,7 @@ fn fenced_code_blocks_border_chat_and_btw_without_polluting_copy_payload() {
                 created_at_ms: 110,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
             working: false,
             queued_prompts: Vec::new(),
@@ -8953,6 +9053,7 @@ fn selection_copy_tooltip_anchors_near_drag_coalesces_occludes_and_expires() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     let th = crate::theme::ThemeStyles::from_palette(
@@ -9287,6 +9388,7 @@ fn clicking_bash_code_copy_swaps_only_that_button_to_copied_until_expiry() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
         det.active_btw_tab = Some("tab-1".into());
         det.btw_tabs = vec![BtwTab {
@@ -9302,6 +9404,7 @@ fn clicking_bash_code_copy_swaps_only_that_button_to_copied_until_expiry() {
                 created_at_ms: 110,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
             working: false,
             queued_prompts: Vec::new(),
@@ -11858,4 +11961,150 @@ fn web_mode_fetches_sorts_renders_pin_and_forwards_account() {
         open_cmds.as_slice(),
         [HubCommand::OpenWebChat(r)] if r.cid == "c_pin" && r.account == Some(1)
     ));
+}
+
+#[test]
+fn compact_turn_rollup_opencode_spacing_white_metrics_housekeeping_and_model_pin() {
+    let mut s1 = sample_session("s1", 1, "Rollup");
+    s1.mode = agy_protocol::session::PermissionMode::Auto;
+    s1.model_name = "Model B".into();
+    let mut app = App::new("/tmp/repo".into());
+    app.replica.sessions.insert(s1.id.clone(), s1.clone());
+    app.view.switch_session_draft(Some(&s1.id));
+
+    let hk1 = make_tool("h1", "mcp", "Used", "Using", "MCP Tool margin_intent", "completed");
+    let hk2 = make_tool("h2", "other", "Updated", "Updating", "update_steps", "completed");
+    let mut e1 = make_tool("e1", "edit", "Edited", "Editing", "/tmp/repo/src/lib.rs", "completed");
+    e1.added = 12;
+    e1.removed = 3;
+
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1.clone(),
+        messages: vec![
+            ChatMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                text: "Ship rollup".into(),
+                thought: None,
+                created_at_ms: 100,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                text: "All set.".into(),
+                thought: Some("Check pacing".into()),
+                created_at_ms: 200,
+                tool_calls: vec![hk1, hk2, e1],
+                is_recovered: false,
+                telemetry: Some(agy_protocol::session::TurnTelemetry {
+                    duration_ms: Some(18_400),
+                    output_tokens: Some(2_100),
+                    model_name: Some("Model A".into()),
+                }),
+            },
+        ],
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary::default(),
+        has_older: false,
+        total_messages: 2,
+        compacted_through_msg_id: None,
+        reverted_prompts: Vec::new(),
+    });
+
+    let (lines, buf) = render_chat_lines_with_buf(&mut app, 120, 28, 1_000);
+    let screen = lines.join("\n");
+    assert!(
+        screen.contains("· 1 tool · 1 file +12 -3 ▸"),
+        "housekeeping calls must be excluded:\n{screen}"
+    );
+    let reply_y = lines.iter().position(|l| l.contains("All set.")).unwrap();
+    let footer_y = lines
+        .iter()
+        .position(|l| l.contains("▣ Model A · 18s · ↓ 2.1k tok"))
+        .unwrap_or_else(|| panic!("expected pinned Model A footer with stats:\n{screen}"));
+    assert_eq!(footer_y, reply_y + 2, "expected OpenCode blank line above footer:\n{screen}");
+    let sep_center = lines[reply_y + 1].split('│').nth(1).unwrap_or("");
+    assert!(
+        sep_center.trim().is_empty(),
+        "separator row in chat pane must be blank: {sep_center:?}\n{screen}"
+    );
+    assert!(!lines[footer_y].contains("Auto ·"), "mode prefix must be omitted");
+    assert!(!lines[footer_y].contains("Model B"), "must keep historical turn model_name");
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let fy = footer_y as u16;
+    let time_x = find_cell_x(&buf, fy, "18s").unwrap();
+    let tok_x = find_cell_x(&buf, fy, "↓ 2.1k tok").unwrap();
+    let white = crate::theme::to_ratatui_color(theme.palette.text_primary);
+    assert_eq!(buf[(time_x, fy)].fg, white);
+    assert!(!buf[(time_x, fy)].modifier.contains(ratatui::style::Modifier::DIM));
+    assert_eq!(buf[(tok_x, fy)].fg, white);
+    assert!(!buf[(tok_x, fy)].modifier.contains(ratatui::style::Modifier::DIM));
+
+    // Paused WaitingInput timer stays frozen at accumulated_work_ms.
+    let s1_ref = app.replica.sessions.get_mut(&s1.id).unwrap();
+    s1_ref.phase = SessionPhase::WaitingInput;
+    s1_ref.accumulated_work_ms = 7_000;
+    s1_ref.started_work_at_ms = None;
+    let det = app.replica.active_detail.as_mut().unwrap();
+    det.summary.phase = SessionPhase::WaitingInput;
+    det.summary.accumulated_work_ms = 7_000;
+    det.summary.started_work_at_ms = None;
+    det.messages.push(ChatMessage {
+        id: "u2".into(),
+        role: MessageRole::User,
+        text: "Wait check".into(),
+        thought: None,
+        created_at_ms: 2_000,
+        tool_calls: Vec::new(),
+        is_recovered: false,
+        telemetry: None,
+    });
+    det.messages.push(ChatMessage {
+        id: "a2".into(),
+        role: MessageRole::Assistant,
+        text: String::new(),
+        thought: None,
+        created_at_ms: 2_100,
+        tool_calls: vec![make_tool(
+            "h3",
+            "mcp",
+            "Used",
+            "Using",
+            "MCP Tool margin_intent",
+            "running",
+        )],
+        is_recovered: false,
+        telemetry: None,
+    });
+    let (wait_lines, _) = render_chat_lines_with_buf(&mut app, 120, 28, 99_000);
+    let wait_screen = wait_lines.join("\n");
+    assert!(wait_screen.contains("     7s"), "paused timer must hold at 7s:\n{wait_screen}");
+    assert!(!wait_screen.contains("margin_intent"), "housekeeping running call must not show as activity:\n{wait_screen}");
+
+    // Pressing Ctrl+O twice (expand -> compact) must not hide hoisted failed-tool stderr
+    // when the user subsequently opens a turn rollup.
+    let mut f1 = make_tool("f1", "run", "Ran", "Running", "cargo test", "failed");
+    f1.error_preview = Some("boom stderr".into());
+    let det = app.replica.active_detail.as_mut().unwrap();
+    det.messages[1].tool_calls.push(f1);
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), 99_100);
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), 99_150);
+    assert!(!app.view.details_expanded);
+    assert!(!app.view.details_force_collapsed);
+    app.view.details_overrides.insert("turn:1:a1".into(), true);
+    let (reopen_lines, _) = render_chat_lines_with_buf(&mut app, 120, 32, 99_200);
+    let reopen_screen = reopen_lines.join("\n");
+    assert!(
+        reopen_screen.contains("boom stderr"),
+        "failed tool stderr must stay expanded inside clicked turn rollup:\n{reopen_screen}"
+    );
 }

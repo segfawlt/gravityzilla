@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agy_core::model_catalog::is_non_reasoning_orchestrator_id;
 use agy_protocol::session::{
     AttachmentPayload, BgTaskInfo, CasOutcome, ChatMessage, ElicitationReplyAction,
     ElicitationReplyRequest, MarginSummary, MessageRole, ProviderKind, QueuedModelSwitch,
-    SessionId, SessionPhase, ToastRecord, ToastSeverity,
+    SessionId, SessionPhase, ToastRecord, ToastSeverity, TurnTelemetry,
 };
 use agy_protocol::wire::{ExternalRunAnchor, HubPayload};
 use http::StatusCode;
@@ -77,6 +77,101 @@ pub(crate) struct SessionRuntime {
     pub(crate) btw_tasks: BTreeMap<String, ActiveBtwTask>,
     pub(crate) last_margin_emitted: Option<MarginSummary>,
     pub(crate) last_margin_sync_ms: u64,
+    pub(crate) turn_active_since: Option<Instant>,
+    pub(crate) turn_accumulated_ms: u64,
+    pub(crate) turn_model_name: Option<String>,
+    pub(crate) active_turn_prev_user_step: Option<u64>,
+    pub(crate) last_seen_turn_user_step: Option<u64>,
+    pub(crate) watermark_seeded_cid: Option<String>,
+    pub(crate) watermark_floor: Option<u64>,
+    pub(crate) unflushed_completed_turns: usize,
+    pub(crate) active_turn_need_steps: usize,
+    pub(crate) last_turn_assistant_msg_id: Option<String>,
+}
+
+pub(super) fn count_steps_after(margin: &MarginSummary, floor: Option<u64>) -> usize {
+    if !margin.recent_user_steps.is_empty() {
+        margin
+            .recent_user_steps
+            .iter()
+            .filter(|&&s| floor.is_none_or(|f| s > f))
+            .count()
+    } else {
+        usize::from(margin.turn_user_step.is_some_and(|s| floor.is_none_or(|f| s > f)))
+    }
+}
+
+pub(super) fn start_turn_timer(
+    rt: &mut SessionRuntime,
+    model_name: String,
+    reset_watermark: bool,
+) {
+    if reset_watermark {
+        rt.watermark_seeded_cid = None;
+        rt.last_seen_turn_user_step = None;
+        rt.watermark_floor = None;
+        rt.unflushed_completed_turns = 0;
+    }
+    if rt.unflushed_completed_turns == 0 {
+        rt.watermark_floor = rt.last_seen_turn_user_step;
+    }
+    rt.turn_active_since = Some(Instant::now());
+    rt.turn_accumulated_ms = 0;
+    rt.turn_model_name = (!model_name.trim().is_empty()).then_some(model_name);
+    rt.active_turn_prev_user_step = rt.watermark_floor;
+    rt.active_turn_need_steps = rt.unflushed_completed_turns.saturating_add(1);
+    rt.last_turn_assistant_msg_id = None;
+}
+
+pub(super) fn pause_turn_timer(rt: &mut SessionRuntime) -> u64 {
+    if let Some(since) = rt.turn_active_since.take() {
+        rt.turn_accumulated_ms = rt
+            .turn_accumulated_ms
+            .saturating_add(since.elapsed().as_millis() as u64);
+    }
+    rt.turn_accumulated_ms
+}
+
+pub(super) fn resume_turn_timer(rt: &mut SessionRuntime) -> u64 {
+    if rt.turn_active_since.is_none() {
+        rt.turn_active_since = Some(Instant::now());
+    }
+    rt.turn_accumulated_ms
+}
+
+pub(super) fn clear_turn_timer(rt: &mut SessionRuntime) {
+    rt.turn_active_since = None;
+    rt.turn_accumulated_ms = 0;
+    rt.turn_model_name = None;
+    rt.active_turn_prev_user_step = None;
+    rt.active_turn_need_steps = 0;
+}
+
+pub(super) fn finish_turn_timer(
+    rt: &mut SessionRuntime,
+    fallback_accum_ms: u64,
+    fallback_started_ms: Option<u64>,
+    now_ms: u64,
+    finished_msg_id: Option<&str>,
+) -> (u64, Option<String>, Option<u64>, usize) {
+    let had_monotonic = rt.turn_active_since.is_some() || rt.turn_accumulated_ms > 0;
+    let duration_ms = if had_monotonic {
+        rt.turn_accumulated_ms.saturating_add(
+            rt.turn_active_since
+                .take()
+                .map_or(0, |s| s.elapsed().as_millis() as u64),
+        )
+    } else {
+        fallback_accum_ms
+            .saturating_add(fallback_started_ms.map_or(0, |st| now_ms.saturating_sub(st)))
+    };
+    let model_name = rt.turn_model_name.take();
+    let prev_user_step = rt.active_turn_prev_user_step.take();
+    let need_steps = rt.active_turn_need_steps.max(1);
+    rt.active_turn_need_steps = 0;
+    rt.turn_accumulated_ms = 0;
+    rt.last_turn_assistant_msg_id = finished_msg_id.filter(|s| !s.is_empty()).map(str::to_string);
+    (duration_ms, model_name, prev_user_step, need_steps)
 }
 
 /// Encapsulates mutable per-session runtime state, interactive waiters, worker
@@ -540,6 +635,7 @@ pub(crate) fn abort_session_runtime(
             None
         };
         rt.active_prompt_msg_id = None;
+        clear_turn_timer(rt);
         let gw_cancel_tx = rt.gw_cancel_tx.take();
         rt.queued_prompts.clear();
         rt.compact_gate.deferred_post_compact = None;
@@ -575,14 +671,25 @@ pub(crate) fn cleanup_session_dialogs_and_elicitations(
     }
 }
 
-pub(crate) fn maybe_resume_working(meta: &mut MetaState, session_id: &str) {
+pub(crate) fn maybe_resume_working(
+    coordinator: &SessionCoordinator,
+    meta: &mut MetaState,
+    session_id: &str,
+) {
     let sid = SessionId::from(session_id);
     if !meta.toast_engine.has_pending_prompt(session_id)
         && let Some(entry) = meta.sessions.get_mut(&sid)
         && entry.phase == SessionPhase::WaitingInput
     {
+        let accum_ms = coordinator.with_runtime_mut(|rt_map| {
+            let rt = rt_map.entry(sid.clone()).or_default();
+            resume_turn_timer(rt)
+        });
+        let now = now_ms();
         entry.phase = SessionPhase::Working;
-        entry.updated_at_ms = now_ms();
+        entry.accumulated_work_ms = accum_ms;
+        entry.started_work_at_ms = Some(now);
+        entry.updated_at_ms = now;
         entry.rev = entry.rev.saturating_add(1);
         let summary = entry.to_summary_lite(&meta.toast_engine);
         meta.emit(HubPayload::SessionUpsert { session: summary });
@@ -659,6 +766,7 @@ pub(crate) async fn complete_mock_turn_with_compact(
             if let Some(rt) = rt_map.get_mut(&sid) {
                 rt.active_turn = None;
                 rt.active_prompt_msg_id = None;
+                clear_turn_timer(rt);
             }
         });
         let sealed_state = if let Some(t_guard) = t_guard_opt.as_mut()
@@ -690,6 +798,8 @@ pub(crate) async fn complete_mock_turn_with_compact(
             }
             entry.phase = SessionPhase::Idle;
             entry.started_work_at_ms = None;
+            entry.accumulated_work_ms = 0;
+            entry.live_turn_output_tokens = None;
             entry.updated_at_ms = now;
             entry.last_completed_turn_seq = next_seq;
             entry.rev = entry.rev.saturating_add(1);
@@ -802,6 +912,7 @@ pub(crate) fn append_assistant_text_to_transcript(
             created_at_ms: now,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         };
         t_guard.fold_message(msg.clone());
         let ev = Some(HubPayload::MessageAppended {
@@ -911,6 +1022,7 @@ pub(crate) fn apply_quota_wait_park_in_meta(
             rt.active_turn = None;
             rt.active_prompt_msg_id = None;
             rt.gw_cancel_tx = None;
+            clear_turn_timer(rt);
         }
     });
     if let Some(entry) = meta.sessions.get_mut(sid) {
@@ -919,6 +1031,8 @@ pub(crate) fn apply_quota_wait_park_in_meta(
         entry.busy_step = None;
         entry.bg_tasks.clear();
         entry.started_work_at_ms = None;
+        entry.accumulated_work_ms = 0;
+        entry.live_turn_output_tokens = None;
         entry.external_run_anchor = None;
         entry.updated_at_ms = now;
         entry.message_count = msg_count;
@@ -1058,16 +1172,41 @@ pub(crate) async fn handle_acp_send_prompt_error(
                 now,
             );
             let msg_count = t_guard.messages.len();
-            ctx.coordinator.with_runtime_mut(|rt_map| {
-                if let Some(rt) = rt_map.get_mut(&sid) {
-                    rt.active_turn = None;
-                    rt.active_prompt_msg_id = None;
-                }
+            let (duration_ms, rt_model, _, _) = ctx.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.entry(sid.clone()).or_default();
+                let res = finish_turn_timer(
+                    rt,
+                    meta.sessions.get(&sid).map_or(0, |e| e.accumulated_work_ms),
+                    meta.sessions.get(&sid).and_then(|e| e.started_work_at_ms),
+                    now,
+                    Some(&assistant_msg_id),
+                );
+                rt.active_turn = None;
+                rt.active_prompt_msg_id = None;
+                res
             });
+            let (live_tok, turn_model) = match meta.sessions.get(&sid) {
+                Some(e) => (
+                    e.live_turn_output_tokens,
+                    rt_model.or_else(|| Some(e.model_name.clone())),
+                ),
+                None => (None, rt_model),
+            };
+            let tel_msg = t_guard.merge_turn_telemetry(
+                &assistant_msg_id,
+                TurnTelemetry {
+                    duration_ms: Some(duration_ms),
+                    output_tokens: live_tok,
+                    model_name: turn_model,
+                },
+            );
+            let msg_to_persist = tel_msg.or(msg_to_persist);
             let next_seq = meta.seq.saturating_add(1);
             if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.phase = SessionPhase::Failed;
                 entry.started_work_at_ms = None;
+                entry.accumulated_work_ms = 0;
+                entry.live_turn_output_tokens = None;
                 entry.busy_step = None;
                 entry.bg_tasks.clear();
                 entry.updated_at_ms = now;
@@ -1079,6 +1218,12 @@ pub(crate) async fn handle_acp_send_prompt_error(
             cleanup_session_dialogs_and_elicitations(&ctx, &mut meta, sid.as_str(), now);
             if let Some(ev) = ev {
                 meta.emit(ev);
+            }
+            if let Some(ref updated) = msg_to_persist {
+                meta.emit(HubPayload::MessageAppended {
+                    session_id: sid.0.clone(),
+                    message: updated.clone(),
+                });
             }
             let tid = meta.alloc_id("tst");
             let tev = meta.toast_engine.upsert(ToastRecord {
@@ -1560,14 +1705,19 @@ impl AppContext {
             {
                 return None;
             }
-            let margin_changed = self.coordinator.with_runtime_mut(|rt_map| {
+            let (margin_changed, prev_user_step, need_steps) = self.coordinator.with_runtime_mut(|rt_map| {
                 let rt = rt_map.entry(sid.clone()).or_default();
                 rt.last_margin_sync_ms = now;
+                rt.watermark_seeded_cid = Some(acp_cid.clone());
+                if let Some(step) = full_margin.turn_user_step {
+                    rt.last_seen_turn_user_step =
+                        Some(rt.last_seen_turn_user_step.map_or(step, |cur| cur.max(step)));
+                }
                 let ch = rt.last_margin_emitted.as_ref() != Some(&full_margin);
                 if ch {
                     rt.last_margin_emitted = Some(full_margin.clone());
                 }
-                ch
+                (ch, rt.active_turn_prev_user_step, rt.active_turn_need_steps.max(1))
             });
             let mut changed = false;
             if let Some(entry) = meta.sessions.get_mut(sid) {
@@ -1582,6 +1732,16 @@ impl AppContext {
                     if preview.steps_total == 0 && entry.margin_preview.steps_total > 0 {
                         preview.steps_done = entry.margin_preview.steps_done;
                         preview.steps_total = entry.margin_preview.steps_total;
+                    }
+                    let token_from_this_turn =
+                        count_steps_after(&full_margin, prev_user_step) >= need_steps;
+                    if token_from_this_turn
+                        && let Some(tok) = full_margin.turn_output_tokens.filter(|&t| t > 0)
+                        && entry.live_turn_output_tokens != Some(tok)
+                    {
+                        entry.live_turn_output_tokens = Some(tok);
+                        entry.rev = entry.rev.saturating_add(1);
+                        changed = true;
                     }
                 }
                 let bg_changed = if entry.rev == snap_rev {
@@ -1643,6 +1803,96 @@ impl AppContext {
         }
         let _ = summary_changed;
         Some(full_margin)
+    }
+
+    pub(crate) fn ensure_turn_watermark_seeded(&self, sid: &SessionId) {
+        let acp_cid = self
+            .meta_store
+            .read()
+            .sessions
+            .get(sid)
+            .and_then(|e| e.acp_session_id.clone());
+        let Some(cid) = acp_cid else {
+            return;
+        };
+        let already_seeded = self.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(sid)
+                .is_some_and(|rt| rt.watermark_seeded_cid.as_deref() == Some(cid.as_str()))
+        });
+        if !already_seeded {
+            let _ = self.sync_session_margin_from_disk(sid, true);
+            self.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.entry(sid.clone()).or_default();
+                if rt.watermark_seeded_cid.is_none() {
+                    rt.watermark_seeded_cid = Some(cid);
+                }
+            });
+        }
+    }
+
+    pub(crate) async fn settle_turn_tokens_in_transcript(
+        &self,
+        sid: &SessionId,
+        msg_id: &str,
+        prev_user_step: Option<u64>,
+        need_steps: usize,
+        margin: &MarginSummary,
+    ) {
+        if msg_id.is_empty() {
+            return;
+        }
+        let step_flushed = count_steps_after(margin, prev_user_step) >= need_steps.max(1);
+        if !step_flushed {
+            return;
+        }
+        self.coordinator.with_runtime_mut(|rt_map| {
+            if let Some(rt) = rt_map.get_mut(sid)
+                && rt.last_turn_assistant_msg_id.as_deref() == Some(msg_id)
+            {
+                rt.unflushed_completed_turns = 0;
+                rt.watermark_floor = rt.last_seen_turn_user_step;
+            }
+        });
+        let Some(tok) = margin.turn_output_tokens.filter(|&t| t > 0) else {
+            return;
+        };
+        let Ok(t_arc) = self.transcript_store.get_or_load(sid).await else {
+            return;
+        };
+        let mut t_guard = t_arc.lock().await;
+        let still_target = self.coordinator.with_runtime(|rt_map| {
+            rt_map
+                .get(sid)
+                .and_then(|rt| rt.last_turn_assistant_msg_id.as_deref())
+                == Some(msg_id)
+        });
+        if !still_target {
+            return;
+        }
+        let Some(updated_msg) = t_guard.merge_turn_telemetry(
+            msg_id,
+            TurnTelemetry {
+                duration_ms: None,
+                output_tokens: Some(tok),
+                model_name: None,
+            },
+        ) else {
+            return;
+        };
+        {
+            let mut meta = self.meta_store.write();
+            if !meta.sessions.contains_key(sid) {
+                return;
+            }
+            meta.emit(HubPayload::MessageAppended {
+                session_id: sid.0.clone(),
+                message: updated_msg.clone(),
+            });
+        }
+        let _ = self
+            .transcript_store
+            .append_messages_locked(sid, &mut t_guard, &[updated_msg]);
     }
 
     pub fn spawn_acp_turn(&self, init: AcpSessionInit, job: AcpPromptJob) {
@@ -1799,7 +2049,7 @@ impl AppContext {
                         choice: choice.clone(),
                     });
                     if let Some(sid) = dlg_sid {
-                        maybe_resume_working(&mut meta, &sid);
+                        maybe_resume_working(&self.coordinator, &mut meta, &sid);
                     }
                     meta.idle_notify.notify_waiters();
                     (outcome, waiter, Some(meta.toast_engine.inbox()))
@@ -1851,7 +2101,7 @@ impl AppContext {
                         action: req.action,
                     });
                     if let Some(sid) = elic_sid {
-                        maybe_resume_working(&mut meta, &sid);
+                        maybe_resume_working(&self.coordinator, &mut meta, &sid);
                     }
                     meta.idle_notify.notify_waiters();
                     (outcome, waiter, Some(meta.toast_engine.inbox()))
@@ -1935,7 +2185,7 @@ impl AppContext {
                                 choice: choice.clone(),
                             });
                             if let Some(s) = sid {
-                                maybe_resume_working(&mut meta, &s);
+                                maybe_resume_working(&self.coordinator, &mut meta, &s);
                             }
                             SidePost::Dialog { tx, choice }
                         }
@@ -1949,7 +2199,7 @@ impl AppContext {
                             let tx = self.coordinator.take_elicitation_waiter(&request_id);
                             meta.emit(HubPayload::ElicitationResolved { request_id, action });
                             if let Some(s) = sid {
-                                maybe_resume_working(&mut meta, &s);
+                                maybe_resume_working(&self.coordinator, &mut meta, &s);
                             }
                             SidePost::Elicit { tx, action }
                         }

@@ -1401,6 +1401,7 @@ fn parse_web_chat_messages_json(
                     .unwrap_or_else(now_ms),
                 tool_calls: Vec::new(),
                 is_recovered,
+                telemetry: None,
             }
         })
         .collect();
@@ -1578,6 +1579,7 @@ pub async fn reconcile_external_run_anchor(
                             created_at_ms: now_ms_val,
                             tool_calls: Vec::new(),
                             is_recovered: true,
+                            telemetry: None,
                         }]);
                     }
                 }
@@ -1783,6 +1785,7 @@ mod tests {
             created_at_ms: 1,
             tool_calls: vec![],
             is_recovered: false,
+            telemetry: None,
         }];
         let binding = GwChatBinding {
             session_id: "s1".into(),
@@ -1888,6 +1891,7 @@ mod tests {
             created_at_ms: 100,
             tool_calls: vec![],
             is_recovered: false,
+            telemetry: None,
         }];
 
         // 1. Expired (> 30 min) anchor fails immediately without network recovery.
@@ -2006,6 +2010,7 @@ mod tests {
             created_at_ms: 1,
             tool_calls: vec![],
             is_recovered: false,
+            telemetry: None,
         }];
 
         engine

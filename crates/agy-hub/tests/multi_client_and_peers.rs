@@ -2146,6 +2146,7 @@ async fn session_detail_pagination_walks_backward_and_rejects_invalid_params() {
             created_at_ms: i as u64 * 10,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         })
         .collect();
     hub.ctx

@@ -372,6 +372,8 @@ impl AppContext {
                     },
                     organizer_triage: req.organizer_triage,
                     started_work_at_ms: None,
+                    accumulated_work_ms: 0,
+                    live_turn_output_tokens: None,
                     updated_at_ms: now,
                     message_count: 0,
                     touched: false,
@@ -538,6 +540,8 @@ impl AppContext {
                 },
                 organizer_triage: req.organizer_triage,
                 started_work_at_ms: None,
+                accumulated_work_ms: 0,
+                live_turn_output_tokens: None,
                 updated_at_ms: now,
                 message_count,
                 touched,
@@ -927,6 +931,8 @@ impl AppContext {
                 if was_working {
                     entry.phase = SessionPhase::Aborted;
                     entry.started_work_at_ms = None;
+                    entry.accumulated_work_ms = 0;
+                    entry.live_turn_output_tokens = None;
                     entry.busy_step = None;
                 }
             }
@@ -1640,6 +1646,8 @@ impl AppContext {
                         ..Default::default()
                     },
                     started_work_at_ms: None,
+                    accumulated_work_ms: 0,
+                    live_turn_output_tokens: None,
                     updated_at_ms: now,
                     message_count: msgs.len(),
                     touched: true,

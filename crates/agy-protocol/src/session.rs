@@ -450,6 +450,12 @@ pub struct MarginSummary {
     pub pstack_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pstack_playbook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_user_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_user_steps: Vec<u64>,
 }
 
 impl Default for MarginSummary {
@@ -482,6 +488,9 @@ impl Default for MarginSummary {
             used_new_items: BTreeMap::new(),
             pstack_mode: None,
             pstack_playbook: None,
+            turn_output_tokens: None,
+            turn_user_step: None,
+            recent_user_steps: Vec::new(),
         }
     }
 }
@@ -688,6 +697,65 @@ impl ToolCallView {
         }
         self.expanded |= patch.expanded;
     }
+
+    pub fn is_housekeeping(&self) -> bool {
+        let target_lc = self.target.trim().to_ascii_lowercase();
+        let stripped_target = target_lc
+            .strip_prefix("mcp tool ")
+            .unwrap_or(target_lc.as_str())
+            .trim();
+        let kind_lc = self.kind.trim().to_ascii_lowercase();
+        let is_file_mutation = matches!(kind_lc.as_str(), "read" | "edit" | "delete" | "move");
+        let is_margin_name = |name: &str| {
+            name.starts_with("margin")
+                || name.contains("margin_intent")
+                || name.contains("margin_overview")
+        };
+        let is_exact_coord_tool = |name: &str| {
+            matches!(
+                name,
+                "update_steps" | "update_focus" | "swarm_wait" | "read_board" | "post_message"
+            )
+        };
+        is_margin_name(stripped_target)
+            || is_margin_name(&kind_lc)
+            || (!is_file_mutation
+                && (is_exact_coord_tool(stripped_target) || is_exact_coord_tool(&kind_lc)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TurnTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+}
+
+impl TurnTelemetry {
+    pub fn is_empty(&self) -> bool {
+        self.duration_ms.is_none() && self.output_tokens.is_none() && self.model_name.is_none()
+    }
+
+    pub fn merge_from(&mut self, incoming: TurnTelemetry) {
+        if incoming.duration_ms.is_some() {
+            self.duration_ms = incoming.duration_ms;
+        }
+        match (self.output_tokens, incoming.output_tokens) {
+            (Some(cur), Some(inc)) => self.output_tokens = Some(cur.max(inc)),
+            (None, Some(inc)) => self.output_tokens = Some(inc),
+            _ => {}
+        }
+        if incoming
+            .model_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            self.model_name = incoming.model_name;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,6 +769,8 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCallView>,
     #[serde(default)]
     pub is_recovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TurnTelemetry>,
 }
 
 pub fn is_compact_prompt_text(raw: &str) -> bool {
@@ -789,6 +859,10 @@ pub struct SessionSummaryLite {
     pub organizer_triage: bool,
     #[serde(default)]
     pub started_work_at_ms: Option<u64>,
+    #[serde(default)]
+    pub accumulated_work_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_output_tokens: Option<u64>,
     #[serde(default)]
     pub updated_at_ms: u64,
     #[serde(default)]
@@ -1202,5 +1276,56 @@ mod tests {
         assert!(archived.is_archived());
         assert_eq!(archived.slot_number(), None);
         assert!(!archived.is_parked());
+    }
+
+    #[test]
+    fn turn_telemetry_serde_compat_merge_and_housekeeping() {
+        let legacy_json = r#"{"id":"m1","role":"assistant","text":"ok","thought":null,"created_at_ms":42}"#;
+        let legacy: ChatMessage = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.telemetry, None);
+        let re_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!re_json.contains("telemetry"));
+
+        let mut base = TurnTelemetry {
+            duration_ms: Some(1_200),
+            output_tokens: Some(400),
+            model_name: Some("Model A".into()),
+        };
+        base.merge_from(TurnTelemetry {
+            duration_ms: None,
+            output_tokens: Some(250),
+            model_name: Some("  ".into()),
+        });
+        assert_eq!(base.duration_ms, Some(1_200));
+        assert_eq!(base.output_tokens, Some(400));
+        assert_eq!(base.model_name.as_deref(), Some("Model A"));
+
+        base.merge_from(TurnTelemetry {
+            duration_ms: Some(1_800),
+            output_tokens: Some(650),
+            model_name: Some("Model B".into()),
+        });
+        assert_eq!(base.duration_ms, Some(1_800));
+        assert_eq!(base.output_tokens, Some(650));
+        assert_eq!(base.model_name.as_deref(), Some("Model B"));
+
+        let hk_mcp = ToolCallView {
+            kind: "mcp".into(),
+            target: "MCP Tool margin_intent".into(),
+            ..Default::default()
+        };
+        assert!(hk_mcp.is_housekeeping());
+        let hk_steps = ToolCallView {
+            kind: "other".into(),
+            target: "update_steps".into(),
+            ..Default::default()
+        };
+        assert!(hk_steps.is_housekeeping());
+        let real_tool = ToolCallView {
+            kind: "read".into(),
+            target: "crates/agy-tui/src/ui/chat_pane.rs".into(),
+            ..Default::default()
+        };
+        assert!(!real_tool.is_housekeeping());
     }
 }

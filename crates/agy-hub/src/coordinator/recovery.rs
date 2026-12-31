@@ -68,6 +68,8 @@ impl AppContext {
                                         .map(|m| m.text.clone());
                                     entry.phase = SessionPhase::Idle;
                                     entry.started_work_at_ms = None;
+                                    entry.accumulated_work_ms = 0;
+                                    entry.live_turn_output_tokens = None;
                                     entry.busy_step = None;
                                     entry.external_run_anchor = None;
                                     entry.message_count = new_count;
@@ -149,6 +151,8 @@ impl AppContext {
                                     let now = now_ms();
                                     entry.phase = SessionPhase::Failed;
                                     entry.started_work_at_ms = None;
+                                    entry.accumulated_work_ms = 0;
+                                    entry.live_turn_output_tokens = None;
                                     entry.busy_step = None;
                                     entry.external_run_anchor = None;
                                     entry.updated_at_ms = now;

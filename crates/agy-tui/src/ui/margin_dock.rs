@@ -22,7 +22,7 @@ use crate::queries::telemetry::{
 };
 use crate::queries::used::{canonical_used_row_summary, unique_used_files_by_basename};
 use crate::ui::{
-    LABEL_COL, format_elapsed, inner_h_margin, line_plain_text,
+    LABEL_COL, active_work_elapsed_ms, format_duration_ms, inner_h_margin, line_plain_text,
     render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width, wrap_display_width,
 };
 use crate::widgets::details_parser::{
@@ -1842,7 +1842,7 @@ pub(crate) fn render_pinned_quota_hud(
             .unwrap_or_default();
         match active.phase {
             SessionPhase::Working => {
-                let elapsed = format_elapsed(active.started_work_at_ms, now_ms);
+                let elapsed = format_duration_ms(active_work_elapsed_ms(active, now_ms));
                 status_spans.push(Span::styled(
                     format!("{slot}working · {elapsed}"),
                     th.tone_style(SemanticTone::AccentPrimary, true),
@@ -1861,8 +1861,17 @@ pub(crate) fn render_pinned_quota_hud(
                 ));
             }
             SessionPhase::WaitingInput => {
+                let label = if active.accumulated_work_ms > 0 || active.started_work_at_ms.is_some()
+                {
+                    format!(
+                        "{slot}waiting · {}",
+                        format_duration_ms(active_work_elapsed_ms(active, now_ms))
+                    )
+                } else {
+                    format!("{slot}waiting")
+                };
                 status_spans.push(Span::styled(
-                    format!("{slot}waiting"),
+                    label,
                     th.tone_style(SemanticTone::WarningAmber, true),
                 ));
             }

@@ -1292,6 +1292,7 @@ async fn persistence_reloads_sessions_catalog_pins_resets_working_acp_to_failed_
         created_at_ms: 1,
         tool_calls: Vec::new(),
         is_recovered: false,
+        telemetry: None,
     };
     ctx1.transcript_store
         .append_messages(&s1.id, &[msg])
@@ -1437,6 +1438,7 @@ async fn acp_send_prompt_error_transitions_to_failed_and_aborts_pending_inputs()
                 created_at_ms: now_ms(),
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
         )
         .await
@@ -1602,6 +1604,7 @@ async fn create_session_fork_validates_parent_and_clones_state_with_fresh_btw() 
                 created_at_ms: 10,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
         )
         .await
@@ -4408,6 +4411,7 @@ for raw in sys.stdin:
                 created_at_ms: 1,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
             ChatMessage {
                 id: "a1".into(),
@@ -4417,6 +4421,7 @@ for raw in sys.stdin:
                 created_at_ms: 2,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
             ChatMessage {
                 id: "uc".into(),
@@ -4426,6 +4431,7 @@ for raw in sys.stdin:
                 created_at_ms: 3,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
             ChatMessage {
                 id: "ac".into(),
@@ -4435,6 +4441,7 @@ for raw in sys.stdin:
                 created_at_ms: 4,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
             ChatMessage {
                 id: "u2".into(),
@@ -4444,6 +4451,7 @@ for raw in sys.stdin:
                 created_at_ms: 5,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
             ChatMessage {
                 id: "a2".into(),
@@ -4453,6 +4461,7 @@ for raw in sys.stdin:
                 created_at_ms: 6,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
         ],
     );
@@ -4468,6 +4477,7 @@ for raw in sys.stdin:
             created_at_ms: 3,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "ac".into(),
@@ -4477,6 +4487,7 @@ for raw in sys.stdin:
             created_at_ms: 4,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
     ]);
     assert_eq!(legacy_cancel.effective_compacted_through_msg_id(), None);
@@ -5065,6 +5076,7 @@ async fn quota_wait_cancel_workspace_drift_and_boot_recovery() {
             created_at_ms: 1,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "u2".into(),
@@ -5077,6 +5089,7 @@ async fn quota_wait_cancel_workspace_drift_and_boot_recovery() {
             created_at_ms: 2,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "u3".into(),
@@ -5090,6 +5103,7 @@ async fn quota_wait_cancel_workspace_drift_and_boot_recovery() {
             created_at_ms: 3,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         },
     ];
     let unwrapped = crate::coordinator::extract_original_user_prompt(&nested_msgs);
@@ -6176,6 +6190,230 @@ for raw in sys.stdin:
         Some(second_user_id.as_str()),
         "cancelled bind must anchor to originating user message, not sentinel"
     );
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn acp_turn_telemetry_excludes_permission_wait_persists_tokens_and_pins_model() {
+    let paths = temp_paths("turn-telemetry");
+    let script = write_exec_script(
+        &paths.state_dir,
+        "mock-acp-telemetry.py",
+        r#"#!/usr/bin/env python3
+import json, sys, time
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId":"acp-tel-1",
+            "configOptions":[
+                {"id":"model","category":"model","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}
+            ]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        time.sleep(0.08)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"toolCall":{"title":"Approve run","kind":"execute"},"options":[{"optionId":"allow","name":"Allow"}]}}) + "\n")
+        sys.stdout.flush()
+        for rline in sys.stdin:
+            rmsg = json.loads(rline)
+            if rmsg.get("id") == 901:
+                break
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+"#,
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(300),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let addr = spawn_operator_tcp(ctx.clone()).await;
+
+    let (code, created) = http_req_tcp(
+        addr,
+        "POST",
+        "/v1/sessions",
+        Some(&serde_json::json!({ "cwd": paths.state_dir.to_string_lossy() }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 201);
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+    let initial_model = {
+        let mut meta = ctx.meta_store.write();
+        meta.models = vec![
+            ModelEntry {
+                id: "model-a".into(),
+                name: "Model A".into(),
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "model-b".into(),
+                name: "Model B".into(),
+                ..Default::default()
+            },
+        ];
+        let e = meta.sessions.get_mut(&sess.id).unwrap();
+        e.model_id = "model-a".into();
+        e.model_name = "Model A".into();
+        e.model_name.clone()
+    };
+
+    let (p_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{}/prompt", sess.id),
+        Some(r#"{"text":"run check"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(p_code, 202);
+
+    // Wait for permission dialog to pause active work timer.
+    let mut dlg_id = None;
+    for _ in 0..80 {
+        if let Some(d) = ctx.meta_store.read().toast_engine.pending_dialogs().first() {
+            dlg_id = Some(d.request_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let dlg_id = dlg_id.expect("expected permission dialog");
+    {
+        let meta = ctx.meta_store.read();
+        let e = &meta.sessions[&sess.id];
+        assert_eq!(e.phase, SessionPhase::WaitingInput);
+        assert!(e.started_work_at_ms.is_none());
+    }
+
+    // Queue a model switch while waiting so it promotes when this turn finishes.
+    let (sw_code, _) = http_req_tcp(
+        addr,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(r#"{"model_id":"antigravity/model-b"}"#),
+        &[],
+    )
+    .await;
+    assert!(sw_code == 200 || sw_code == 202, "unexpected switch status {sw_code}");
+
+    // Sleep 400ms while waiting on permission; this must be excluded from duration_ms.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (rep_code, _) = http_req_tcp(
+        addr,
+        "POST",
+        &format!("/v1/dialogs/{dlg_id}/reply"),
+        Some(r#"{"choice":"allow"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(rep_code, 200);
+    wait_session_idle(&ctx, &sess.id, Duration::from_secs(5)).await;
+
+    let msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let asst = msgs.iter().find(|m| m.role == MessageRole::Assistant).unwrap();
+    let tel = asst.telemetry.as_ref().expect("missing persisted telemetry");
+    let dur = tel.duration_ms.expect("missing duration_ms");
+    assert!(dur < 350, "permission wait must be excluded from duration_ms, got {dur}ms");
+    assert_eq!(tel.model_name.as_deref(), Some(initial_model.as_str()));
+    assert_eq!(ctx.meta_store.read().sessions[&sess.id].model_name, "Model B");
+
+    // Settle post-turn tokens from margin summary and verify disk reload persistence.
+    let margin = agy_protocol::session::MarginSummary {
+        turn_user_step: Some(1),
+        recent_user_steps: vec![1],
+        turn_output_tokens: Some(1_450),
+        ..Default::default()
+    };
+    ctx.settle_turn_tokens_in_transcript(&sess.id, &asst.id, None, 1, &margin)
+        .await;
+
+    // Simulate hub restart with an unseeded runtime: stale Turn 1 step must not bleed onto Turn 2.
+    ctx.coordinator.with_runtime_mut(|rt_map| {
+        rt_map.remove(&sess.id);
+    });
+    let stale_prev = Some(1u64);
+    ctx.coordinator.with_runtime_mut(|rt_map| {
+        let rt = rt_map.entry(sess.id.clone()).or_default();
+        rt.last_seen_turn_user_step = stale_prev;
+        crate::coordinator::start_turn_timer(rt, "Model B".into(), false);
+        rt.last_turn_assistant_msg_id = Some("asst-turn-2".into());
+    });
+    ctx.settle_turn_tokens_in_transcript(&sess.id, "asst-turn-2", stale_prev, 1, &margin)
+        .await;
+    assert!(
+        ctx.coordinator
+            .with_runtime(|rt_map| rt_map[&sess.id].last_seen_turn_user_step)
+            == stale_prev
+    );
+    // Delayed Turn 1 step 2 arriving when need_steps == 2 must not satisfy Turn 2 either.
+    let mut delayed_margin = margin.clone();
+    delayed_margin.turn_user_step = Some(2);
+    delayed_margin.recent_user_steps = vec![1, 2];
+    delayed_margin.turn_output_tokens = Some(9_999);
+    let mut t_guard = ctx
+        .transcript_store
+        .get_or_load(&sess.id)
+        .await
+        .unwrap()
+        .lock_owned()
+        .await;
+    t_guard.fold_message(ChatMessage {
+        id: "asst-turn-2".into(),
+        role: MessageRole::Assistant,
+        text: "Turn 2".into(),
+        thought: None,
+        created_at_ms: 2_000,
+        tool_calls: Vec::new(),
+        is_recovered: false,
+        telemetry: None,
+    });
+    drop(t_guard);
+    ctx.settle_turn_tokens_in_transcript(&sess.id, "asst-turn-2", Some(1), 2, &delayed_margin)
+        .await;
+    let t2_msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let t2 = t2_msgs.iter().find(|m| m.id == "asst-turn-2").unwrap();
+    assert_eq!(t2.telemetry.as_ref().and_then(|t| t.output_tokens), None);
+
+    // Once Turn 2's own step 4 arrives alongside step 2, need_steps == 2 passes cleanly.
+    let mut t2_margin = delayed_margin;
+    t2_margin.turn_user_step = Some(4);
+    t2_margin.recent_user_steps = vec![1, 2, 4];
+    t2_margin.turn_output_tokens = Some(320);
+    ctx.settle_turn_tokens_in_transcript(&sess.id, "asst-turn-2", Some(1), 2, &t2_margin)
+        .await;
+    let t2_msgs = ctx.transcript_store.snapshot_messages(&sess.id).await.unwrap();
+    let t2 = t2_msgs.iter().find(|m| m.id == "asst-turn-2").unwrap();
+    assert_eq!(t2.telemetry.as_ref().and_then(|t| t.output_tokens), Some(320));
+
+    let fresh_store = crate::store::transcript_store::TranscriptStore::new(paths.state_dir.clone());
+    fresh_store.init().unwrap();
+    let reloaded = fresh_store.snapshot_messages(&sess.id).await.unwrap();
+    let reloaded_asst = reloaded.iter().find(|m| m.id == asst.id).unwrap();
+    let reloaded_tel = reloaded_asst.telemetry.as_ref().expect("telemetry lost on reload");
+    assert_eq!(reloaded_tel.duration_ms, Some(dur));
+    assert_eq!(reloaded_tel.output_tokens, Some(1_450));
+    assert_eq!(reloaded_tel.model_name.as_deref(), Some("Model A"));
 
     let _ = ctx.shutdown_tx.send(true);
     ctx.acp_manager().close_all().await;

@@ -661,16 +661,40 @@ pub(crate) fn centered_rect(area: Rect, pct_w: u16, pct_h: u16, min_w: u16, min_
     }
 }
 
+pub(crate) fn active_work_elapsed_ms(
+    s: &agy_protocol::session::SessionSummaryLite,
+    now_ms: u64,
+) -> u64 {
+    s.accumulated_work_ms
+        .saturating_add(s.started_work_at_ms.map_or(0, |st| now_ms.saturating_sub(st)))
+}
+
+pub(crate) fn format_duration_ms(ms: u64) -> String {
+    let secs = ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+pub(crate) fn format_token_count(tok: u64) -> String {
+    if tok < 1_000 {
+        format!("{tok}")
+    } else if tok < 100_000 {
+        format!("{:.1}k", tok as f64 / 1_000.0)
+    } else {
+        format!("{}k", (tok + 500) / 1_000)
+    }
+}
+
 pub(crate) fn format_elapsed(started_ms: Option<u64>, now_ms: u64) -> String {
     let Some(st) = started_ms else {
         return "0s".to_string();
     };
-    let secs = now_ms.saturating_sub(st) / 1_000;
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
+    format_duration_ms(now_ms.saturating_sub(st))
 }
 
 pub(crate) fn format_quota_clock(replica: &ReplicaStore, now_ms: u64) -> String {
