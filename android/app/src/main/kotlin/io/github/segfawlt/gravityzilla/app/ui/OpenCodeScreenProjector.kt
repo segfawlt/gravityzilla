@@ -18,6 +18,7 @@ import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
 import io.github.segfawlt.gravityzilla.wire.SubagentStatus
 import io.github.segfawlt.gravityzilla.wire.ToastRecord
 import io.github.segfawlt.gravityzilla.wire.ToolCallView
+import io.github.segfawlt.gravityzilla.wire.TriageAlert
 import io.github.segfawlt.gravityzilla.wire.TriageBucket
 import java.util.Locale
 
@@ -60,6 +61,14 @@ data class DrawerQuotaGroupItem(
     val buckets: List<DrawerQuotaBucketItem>,
 )
 
+enum class SessionRowTone {
+    Neutral,
+    Working,
+    UnreadDone,
+    Warning,
+    Destructive,
+}
+
 @Immutable
 data class DrawerSessionRow(
     val id: SessionId,
@@ -72,14 +81,8 @@ data class DrawerSessionRow(
     val parked: Boolean,
     val hasPendingPrompt: Boolean,
     val summary: SessionSummaryLite,
-)
-
-@Immutable
-data class CatchUpItem(
-    val sessionId: SessionId,
-    val title: String,
-    val projectLabel: String,
-    val reason: String,
+    val tone: SessionRowTone = SessionRowTone.Neutral,
+    val statusLabel: String? = null,
 )
 
 @Immutable
@@ -89,7 +92,6 @@ data class OpenCodeDrawerSlice(
     val idle: List<DrawerSessionRow>,
     val parked: List<DrawerSessionRow>,
     val archived: List<SessionSummaryLite>,
-    val catchUpItems: List<CatchUpItem>,
     val needsDecisionBadgeCount: Int,
     val quotaGroups: List<DrawerQuotaGroupItem> = emptyList(),
 )
@@ -231,43 +233,48 @@ object OpenCodeScreenProjector {
                 (s.triage.cluster?.lowercase(Locale.ROOT)?.contains(filter) == true)
         }
 
-        fun toRow(s: SessionSummaryLite, bucket: TriageBucket) = DrawerSessionRow(
-            id = s.id,
-            title = s.title.ifBlank { "Untitled session" },
-            projectLabel = s.repoGroup.ifBlank { s.cwd.substringAfterLast('/').ifBlank { "Workspace" } },
-            cluster = s.triage.cluster?.takeIf { it.isNotBlank() },
-            bucket = bucket,
-            phase = s.phase,
-            unreadDone = s.unreadDone,
-            parked = s.lifecycle.isParked,
-            hasPendingPrompt = s.hasPendingPrompt,
-            summary = s,
-        )
+        fun toRow(s: SessionSummaryLite, bucket: TriageBucket): DrawerSessionRow {
+            val hasDialog = snap.pendingDialogs.any { it.sessionId == s.id.value }
+            val hasElicit = snap.pendingElicitations.any { it.sessionId == s.id.value }
+            val outcomeKind = s.marginPreview.outcomeKind?.trim()?.lowercase(Locale.ROOT)
+            val isRunning = s.phase == SessionPhase.WORKING || s.bgTasks.any { it.running }
+            val (tone, statusLabel) = when {
+                hasDialog -> SessionRowTone.Warning to "Approval"
+                hasElicit -> SessionRowTone.Warning to "Question"
+                s.hasPendingPrompt || s.phase == SessionPhase.WAITING_INPUT -> SessionRowTone.Warning to "Waiting"
+                s.phase == SessionPhase.FAILED -> SessionRowTone.Destructive to "Failed"
+                s.triage.alert is TriageAlert.BlockerFailed -> SessionRowTone.Destructive to "Blocker failed"
+                isRunning -> SessionRowTone.Working to null
+                !s.lifecycle.isParked && s.phase == SessionPhase.IDLE && outcomeKind == "blocked" ->
+                    SessionRowTone.Destructive to "Blocked"
+                !s.lifecycle.isParked && s.phase == SessionPhase.IDLE && outcomeKind == "needs_input" ->
+                    SessionRowTone.Warning to "Needs input"
+                !s.lifecycle.isParked && s.triage.alert is TriageAlert.UnblockedBy ->
+                    SessionRowTone.UnreadDone to "Unblocked"
+                s.unreadDone -> SessionRowTone.UnreadDone to "New"
+                else -> SessionRowTone.Neutral to null
+            }
+            return DrawerSessionRow(
+                id = s.id,
+                title = s.title.ifBlank { "Untitled session" },
+                projectLabel = s.repoGroup.ifBlank { s.cwd.substringAfterLast('/').ifBlank { "Workspace" } },
+                cluster = s.triage.cluster?.takeIf { it.isNotBlank() },
+                bucket = bucket,
+                phase = s.phase,
+                unreadDone = s.unreadDone,
+                parked = s.lifecycle.isParked,
+                hasPendingPrompt = s.hasPendingPrompt || hasDialog || hasElicit,
+                summary = s,
+                tone = tone,
+                statusLabel = statusLabel,
+            )
+        }
 
         val needsDecisionRows = buckets[TriageBucket.NEEDS_DECISION].orEmpty().filter(::matches).map { toRow(it, TriageBucket.NEEDS_DECISION) }
         val runningRows = buckets[TriageBucket.RUNNING].orEmpty().filter(::matches).map { toRow(it, TriageBucket.RUNNING) }
         val idleRows = buckets[TriageBucket.IDLE].orEmpty().filter(::matches).map { toRow(it, TriageBucket.IDLE) }
         val parkedRows = buckets[TriageBucket.PARKED].orEmpty().filter(::matches).map { toRow(it, TriageBucket.PARKED) }
         val archivedRows = snap.archivedSessionsSorted().filter(::matches)
-
-        val catchUp = buckets[TriageBucket.NEEDS_DECISION].orEmpty().map { s ->
-            val dialog = snap.pendingDialogs.firstOrNull { it.sessionId == s.id.value }
-            val elicit = snap.pendingElicitations.firstOrNull { it.sessionId == s.id.value }
-            val reason = when {
-                dialog != null -> "Permission: ${dialog.title}"
-                elicit != null -> "Input: ${elicit.title}"
-                s.phase == SessionPhase.FAILED -> "Run failed"
-                s.phase == SessionPhase.WAITING_INPUT -> "Waiting for your reply"
-                s.unreadDone -> "Turn completed"
-                else -> "Needs review"
-            }
-            CatchUpItem(
-                sessionId = s.id,
-                title = s.title.ifBlank { "Untitled session" },
-                projectLabel = s.repoGroup.ifBlank { s.cwd.substringAfterLast('/') },
-                reason = reason,
-            )
-        }
 
         val quotaGroups = snap.quota.groups.mapNotNull { group ->
             val buckets = group.buckets.map { bucket ->
@@ -314,7 +321,6 @@ object OpenCodeScreenProjector {
             idle = idleRows,
             parked = parkedRows,
             archived = archivedRows,
-            catchUpItems = catchUp,
             needsDecisionBadgeCount = snap.needsDecisionCountExcluding(state.viewedSessionId),
             quotaGroups = quotaGroups,
         )
@@ -413,20 +419,34 @@ object OpenCodeScreenProjector {
             verbosity = state.transcriptVerbosity,
         )
 
+        val viewedId = viewed?.id?.value
+        val scopedDialogs = if (viewedId != null) {
+            snap.pendingDialogs.filter { it.sessionId == viewedId }
+        } else {
+            emptyList()
+        }
+        val scopedElicitations = if (viewedId != null) {
+            snap.pendingElicitations.filter { it.sessionId == viewedId }
+        } else {
+            emptyList()
+        }
         val coveredToastIds = buildSet {
             snap.pendingDialogs.forEach { if (it.toastId.isNotBlank()) add(it.toastId) }
             snap.pendingElicitations.forEach { if (it.toastId.isNotBlank()) add(it.toastId) }
         }
         val visibleToasts = snap.activeToasts.filterNot { toast ->
+            val isUndoToast = toast.dedupeKey?.startsWith("undo:") == true ||
+                toast.actions.any { it.undoToken != null }
             toast.resolved ||
                 toast.id in coveredToastIds ||
                 toast.actions.any { it.dialogRequestId != null } ||
                 toast.dedupeKey?.startsWith("dialog:") == true ||
-                toast.dedupeKey?.startsWith("elicit:") == true
+                toast.dedupeKey?.startsWith("elicit:") == true ||
+                (!isUndoToast && !toast.sessionId.isNullOrBlank() && toast.sessionId != viewedId)
         }
         val dock = OpenCodeRequestDockSlice(
-            pendingDialogs = snap.pendingDialogs,
-            pendingElicitations = snap.pendingElicitations,
+            pendingDialogs = scopedDialogs,
+            pendingElicitations = scopedElicitations,
             activeToasts = visibleToasts,
         )
 

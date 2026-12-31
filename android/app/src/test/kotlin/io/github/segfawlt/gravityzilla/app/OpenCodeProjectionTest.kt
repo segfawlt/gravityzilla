@@ -3,6 +3,7 @@ package io.github.segfawlt.gravityzilla.app
 import io.github.segfawlt.gravityzilla.app.ui.ContextRingTint
 import io.github.segfawlt.gravityzilla.app.ui.OpenCodeScreenProjector
 import io.github.segfawlt.gravityzilla.app.ui.QuotaBarTint
+import io.github.segfawlt.gravityzilla.app.ui.SessionRowTone
 import io.github.segfawlt.gravityzilla.app.ui.TranscriptEntry
 import io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot
 import io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity
@@ -12,6 +13,7 @@ import io.github.segfawlt.gravityzilla.wire.DialogRequest
 import io.github.segfawlt.gravityzilla.wire.ElicitField
 import io.github.segfawlt.gravityzilla.wire.ElicitFieldKind
 import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
+import io.github.segfawlt.gravityzilla.wire.MarginOutcome
 import io.github.segfawlt.gravityzilla.wire.MarginSummary
 import io.github.segfawlt.gravityzilla.wire.MessageRole
 import io.github.segfawlt.gravityzilla.wire.QuotaBucket
@@ -24,6 +26,7 @@ import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
 import io.github.segfawlt.gravityzilla.wire.ToastRecord
 import io.github.segfawlt.gravityzilla.wire.ToastSeverity
 import io.github.segfawlt.gravityzilla.wire.ToolCallView
+import io.github.segfawlt.gravityzilla.wire.TriageBucket
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,8 +35,8 @@ import org.junit.Test
 class OpenCodeProjectionTest {
 
     @Test
-    fun needsDecisionMapsToCatchUpStackWithReason() {
-        val s1 = SessionSummaryLite(
+    fun needsDecisionReservesBucketForActionableStatesAndAssignsRowTones() {
+        val sPerm = SessionSummaryLite(
             id = SessionId("s-perm"),
             rev = 1L,
             title = "Deploy check",
@@ -42,13 +45,50 @@ class OpenCodeProjectionTest {
             phase = SessionPhase.WAITING_INPUT,
             hasPendingPrompt = true,
         )
-        val s2 = SessionSummaryLite(
+        val sFail = SessionSummaryLite(
             id = SessionId("s-fail"),
             rev = 1L,
             title = "Broken build",
             repoGroup = "gz",
             cwd = "/tmp/gz",
             phase = SessionPhase.FAILED,
+        )
+        val sNeedsInput = SessionSummaryLite(
+            id = SessionId("s-ni"),
+            rev = 1L,
+            title = "Ask user",
+            repoGroup = "gz",
+            cwd = "/tmp/gz",
+            phase = SessionPhase.IDLE,
+            marginPreview = MarginSummary(outcome = MarginOutcome(kind = "needs_input")).toPreview(),
+        )
+        val sBlocked = SessionSummaryLite(
+            id = SessionId("s-blk"),
+            rev = 1L,
+            title = "Blocked run",
+            repoGroup = "gz",
+            cwd = "/tmp/gz",
+            phase = SessionPhase.IDLE,
+            marginPreview = MarginSummary(outcome = MarginOutcome(kind = "blocked")).toPreview(),
+        )
+        val sElicit = SessionSummaryLite(
+            id = SessionId("s-elicit"),
+            rev = 1L,
+            title = "Question",
+            repoGroup = "gz",
+            cwd = "/tmp/gz",
+            phase = SessionPhase.IDLE,
+        )
+        val sUnreadDone = SessionSummaryLite(
+            id = SessionId("s-done"),
+            rev = 1L,
+            title = "Finished",
+            repoGroup = "gz",
+            cwd = "/tmp/gz",
+            phase = SessionPhase.IDLE,
+            unreadDone = true,
+            bucket = TriageBucket.NEEDS_DECISION,
+            marginPreview = MarginSummary(outcome = MarginOutcome(kind = "done")).toPreview(),
         )
         val dialog = DialogRequest(
             requestId = "d-1",
@@ -59,18 +99,74 @@ class OpenCodeProjectionTest {
             options = listOf("Allow", "Deny"),
             createdAtMs = 1L,
         )
+        val elicit = ElicitationRequest(
+            requestId = "e-1",
+            sessionId = "s-elicit",
+            toastId = "t-2",
+            title = "Pick env",
+            message = "",
+            fields = emptyList(),
+            createdAtMs = 2L,
+        )
         val state = AppUiState(
             replica = ReplicaSnapshot(
-                sessions = mapOf(s1.id to s1, s2.id to s2),
+                sessions = listOf(sPerm, sFail, sNeedsInput, sBlocked, sElicit, sUnreadDone).associateBy { it.id },
                 pendingDialogs = listOf(dialog),
+                pendingElicitations = listOf(elicit),
             ),
         )
 
         val proj = OpenCodeScreenProjector.project(state)
-        assertEquals(2, proj.drawer.needsDecision.size)
-        assertEquals(2, proj.drawer.catchUpItems.size)
-        assertTrue(proj.drawer.catchUpItems.any { it.reason == "Permission: Run shell?" })
-        assertTrue(proj.drawer.catchUpItems.any { it.reason == "Run failed" })
+        val drawerFields = proj.drawer::class.java.declaredFields.map { it.name.lowercase() }
+        assertFalse("Drawer must not expose catchUpItems", drawerFields.any { it.contains("catchup") })
+
+        assertEquals(5, proj.drawer.needsDecision.size)
+        val byId = proj.drawer.needsDecision.associateBy { it.id.value }
+        assertEquals(SessionRowTone.Warning, byId.getValue("s-perm").tone)
+        assertEquals("Approval", byId.getValue("s-perm").statusLabel)
+        assertEquals(SessionRowTone.Destructive, byId.getValue("s-fail").tone)
+        assertEquals("Failed", byId.getValue("s-fail").statusLabel)
+        assertEquals(SessionRowTone.Warning, byId.getValue("s-ni").tone)
+        assertEquals("Needs input", byId.getValue("s-ni").statusLabel)
+        assertEquals(SessionRowTone.Destructive, byId.getValue("s-blk").tone)
+        assertEquals("Blocked", byId.getValue("s-blk").statusLabel)
+        assertEquals(SessionRowTone.Warning, byId.getValue("s-elicit").tone)
+        assertEquals("Question", byId.getValue("s-elicit").statusLabel)
+
+        assertEquals(1, proj.drawer.idle.size)
+        assertEquals(SessionId("s-done"), proj.drawer.idle.single().id)
+        assertEquals(SessionRowTone.UnreadDone, proj.drawer.idle.single().tone)
+        assertEquals("New", proj.drawer.idle.single().statusLabel)
+    }
+
+    @Test
+    fun requestDockScopesPromptsAndSessionToastsToViewedSession() {
+        val s1 = SessionSummaryLite(id = SessionId("s1"), rev = 1L, title = "One")
+        val s2 = SessionSummaryLite(id = SessionId("s2"), rev = 1L, title = "Two")
+        val d1 = DialogRequest("d1", "s1", "td1", "Approve s1", "", listOf("Allow"), 1L)
+        val d2 = DialogRequest("d2", "s2", "td2", "Approve s2", "", listOf("Allow"), 2L)
+        val e1 = ElicitationRequest("e1", "s1", "te1", false, "Ask s1", "", null, emptyList(), 3L)
+        val e2 = ElicitationRequest("e2", "s2", "te2", false, "Ask s2", "", null, emptyList(), 4L)
+        val toastGlobal = ToastRecord("t-global", sessionId = null, severity = ToastSeverity.INFO, title = "Global", body = "", createdAtMs = 1L, updatedAtMs = 1L)
+        val toastS1 = ToastRecord("t-s1", sessionId = "s1", severity = ToastSeverity.WARNING, title = "For s1", body = "", createdAtMs = 2L, updatedAtMs = 2L)
+        val toastS2 = ToastRecord("t-s2", sessionId = "s2", severity = ToastSeverity.WARNING, title = "For s2", body = "", createdAtMs = 3L, updatedAtMs = 3L)
+        val toastUndoS2 = ToastRecord("undo:tok1", dedupeKey = "undo:tok1", sessionId = "s2", severity = ToastSeverity.INFO, title = "Session archived", body = "Two", createdAtMs = 4L, updatedAtMs = 4L)
+
+        val proj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s1.id,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s1.id to s1, s2.id to s2),
+                    pendingDialogs = listOf(d1, d2),
+                    pendingElicitations = listOf(e1, e2),
+                    activeToasts = listOf(toastGlobal, toastS1, toastS2, toastUndoS2),
+                ),
+            ),
+        )
+        assertEquals(listOf("d1"), proj.requestDock.pendingDialogs.map { it.requestId })
+        assertEquals(listOf("e1"), proj.requestDock.pendingElicitations.map { it.requestId })
+        assertEquals(listOf("t-global", "t-s1", "undo:tok1"), proj.requestDock.activeToasts.map { it.id })
+        assertEquals(1, proj.drawer.needsDecisionBadgeCount)
     }
 
     @Test
@@ -567,5 +663,72 @@ class OpenCodeProjectionTest {
         }
         assertTrue("Expected nested subSequence reads to share step budget and throw", exceeded)
         assertFalse(io.github.segfawlt.gravityzilla.app.ui.matchesElicitPatternSafely("a".repeat(1_025), "a"))
+
+        // Companion "Other" text field satisfies required enum and is required when "Other" chip is selected
+        val choiceWithOther = listOf(
+            ElicitField(
+                name = "approach",
+                label = "Approach",
+                required = true,
+                kind = ElicitFieldKind.EnumKind(options = listOf("Fast", "Other"), multi = false),
+            ),
+            ElicitField(
+                name = "approach_other",
+                label = "Other",
+                required = false,
+                kind = ElicitFieldKind.Text(maxLen = 64),
+            ),
+        )
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = choiceWithOther,
+                textValues = emptyMap(),
+                enumValues = emptyMap(),
+            ),
+        )
+        assertTrue(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = choiceWithOther,
+                textValues = mapOf("approach_other" to "Custom plan"),
+                enumValues = emptyMap(),
+            ),
+        )
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = choiceWithOther,
+                textValues = mapOf("approach_other" to "   "),
+                enumValues = mapOf("approach" to setOf("Other")),
+            ),
+        )
+        assertTrue(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = choiceWithOther,
+                textValues = mapOf("approach_other" to "Custom plan"),
+                enumValues = mapOf("approach" to setOf("Other")),
+            ),
+        )
+        // Payload auto-includes the matching "Other" option when only companion text is filled
+        val autoPayload = io.github.segfawlt.gravityzilla.app.ui.buildElicitationPayload(
+            fields = choiceWithOther,
+            textValues = mapOf("approach_other" to "Custom plan"),
+            boolValues = emptyMap(),
+            enumValues = emptyMap(),
+        )
+        assertEquals(kotlinx.serialization.json.JsonPrimitive("Other"), autoPayload["approach"])
+        assertEquals(kotlinx.serialization.json.JsonPrimitive("Custom plan"), autoPayload["approach_other"])
+
+        // Generic "other" must NOT cross-bind across two enums that both offer "Other"
+        val twoEnumsGenericOther = listOf(
+            ElicitField("lang", "Language", required = true, kind = ElicitFieldKind.EnumKind(listOf("Kotlin", "Other"))),
+            ElicitField("env", "Env", required = true, kind = ElicitFieldKind.EnumKind(listOf("Dev", "Other"))),
+            ElicitField("other", "Other", required = false, kind = ElicitFieldKind.Text(maxLen = 64)),
+        )
+        assertFalse(
+            io.github.segfawlt.gravityzilla.app.ui.isElicitationFormValid(
+                fields = twoEnumsGenericOther,
+                textValues = mapOf("other" to "Rust"),
+                enumValues = mapOf("lang" to setOf("Other")),
+            ),
+        )
     }
 }

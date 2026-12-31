@@ -1252,5 +1252,189 @@ class ViewModelLifecycleTest {
             runCatching { raceServer.shutdown() }
         }
     }
+
+    @Test
+    fun launchOrCreateSessionWithBlankTitleCreatesNewSessionInsteadOfResolvingExisting() {
+        val createBodies = CopyOnWriteArrayList<String>()
+        val resolveLaunchCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val createdSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        val nextRev = AtomicLong(20L)
+        val localServer = MockWebServer()
+        localServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/v1/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ok","hub_epoch":9,"seq":22}""")
+                    path == "/v1/bootstrap" -> {
+                        val rawBoot = AgyWireJson.decodeFromString(
+                            BootstrapResponse.serializer(),
+                            readFixture("bootstrap.json"),
+                        )
+                        val seeded = rawBoot.sessions.map {
+                            if (it.id.value == "sess-1") it.copy(cwd = "/tmp/proj", rev = 8L, mode = PermissionMode.AUTO) else it
+                        }
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody(AgyWireJson.encodeToString(BootstrapResponse.serializer(), rawBoot.copy(sessions = seeded)))
+                    }
+                    path.startsWith("/v1/folders/resolve-launch") -> {
+                        resolveLaunchCalls.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"kind":"activate_existing","session_id":"sess-1"}""")
+                    }
+                    path.startsWith("/v1/folders") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""[{"cwd":"/tmp/proj","display_path":"~/proj","name":"proj","source":"project_root","session_count":1,"last_modified_ms":10}]""")
+                    path == "/v1/sessions" && request.method == "POST" -> {
+                        val body = request.body.readUtf8()
+                        createBodies.add(body)
+                        val idx = createdSeq.incrementAndGet()
+                        val rev = nextRev.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(201)
+                            .setBody(
+                                """{"id":"sess-new-$idx","rev":$rev,"title":"Untitled session","repo_group":"proj","cwd":"/tmp/proj","mode":"auto"}""",
+                            )
+                    }
+                    path.startsWith("/v1/sessions/sess-new-") -> {
+                        val sid = path.removePrefix("/v1/sessions/").substringBefore("?")
+                        val rawDet = AgyWireJson.decodeFromString(
+                            SessionDetailEnvelope.serializer(),
+                            readFixture("session_detail.json"),
+                        )
+                        val rev = nextRev.get()
+                        val det = rawDet.copy(
+                            hubEpoch = 9L,
+                            snapshotSeq = 23L,
+                            summary = rawDet.summary.copy(
+                                id = SessionId(sid),
+                                rev = rev,
+                                cwd = "/tmp/proj",
+                                mode = PermissionMode.AUTO,
+                            ),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("x-agy-snapshot-seq", "9:23")
+                            .setBody(AgyWireJson.encodeToString(SessionDetailEnvelope.serializer(), det))
+                    }
+                    path.startsWith("/v1/sessions/sess-1") -> {
+                        val rawDet = AgyWireJson.decodeFromString(
+                            SessionDetailEnvelope.serializer(),
+                            readFixture("session_detail.json"),
+                        )
+                        val det = rawDet.copy(
+                            hubEpoch = 9L,
+                            snapshotSeq = 22L,
+                            summary = rawDet.summary.copy(cwd = "/tmp/proj", rev = 8L, mode = PermissionMode.AUTO),
+                        )
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("x-agy-snapshot-seq", "9:22")
+                            .setBody(AgyWireJson.encodeToString(SessionDetailEnvelope.serializer(), det))
+                    }
+                    path.startsWith("/v1/events") -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(": keepalive\n\n")
+                        .setBodyDelay(5, TimeUnit.SECONDS)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        localServer.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val coordinator = AgySessionCoordinator(
+                scope = scope,
+                prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+            )
+            coordinator.connect("http://127.0.0.1:${localServer.port}")
+            waitUntil {
+                coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                    coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1")
+            }
+
+            // 1. Exact path with blank title creates a brand-new session instead of calling resolve-launch
+            coordinator.launchOrCreateSession(rawFolderInput = "/tmp/proj", title = null)
+            waitUntil {
+                createBodies.size == 1 &&
+                    coordinator.uiState.value.viewedSessionId == SessionId("sess-new-1")
+            }
+
+            // 2. Bare repo name with blank title resolves via /v1/folders and creates another new session
+            coordinator.launchOrCreateSession(rawFolderInput = "proj", title = "   ")
+            waitUntil {
+                createBodies.size == 2 &&
+                    coordinator.uiState.value.viewedSessionId == SessionId("sess-new-2")
+            }
+
+            assertEquals(0, resolveLaunchCalls.get())
+            assertTrue(createBodies.all { it.contains(""""cwd":"/tmp/proj"""") })
+
+            val staleCandidate = listOf(
+                io.github.segfawlt.gravityzilla.wire.FolderCandidateDto(
+                    cwd = "/home/user/Projects/foo-bar",
+                    displayPath = "~/Projects/foo-bar",
+                    name = "foo-bar",
+                    source = io.github.segfawlt.gravityzilla.wire.FolderSourceDto.PROJECT_ROOT,
+                    sessionCount = 0,
+                    lastModifiedMs = 0L,
+                ),
+            )
+            assertEquals("foo", resolveNewSessionCwd("foo", null, staleCandidate, allowPartialMatch = false))
+            assertEquals("/home/user/Projects/foo-bar", resolveNewSessionCwd("foo", null, staleCandidate, allowPartialMatch = true))
+            assertEquals("/home/user", resolveNewSessionCwd("~", null, staleCandidate, allowPartialMatch = true))
+            assertEquals("/home/user/other", resolveNewSessionCwd("~/other", null, staleCandidate, allowPartialMatch = true))
+            coordinator.close()
+        } finally {
+            runCatching { localServer.shutdown() }
+        }
+    }
+
+    @Test
+    fun markReadDefersWhileTranscriptHiddenByDrawerOrSettingsAndFlushesOnReveal() {
+        val coordinator = AgySessionCoordinator(
+            scope = scope,
+            prefs = InMemoryPrefsRepository(SavedClientPrefs(viewedSessionId = "sess-1")),
+        )
+        coordinator.connect("http://127.0.0.1:${server.port}")
+        waitUntil {
+            coordinator.uiState.value.connectionStatus == ConnectionStatus.LIVE &&
+                coordinator.uiState.value.replica.activeDetail?.summary?.id == SessionId("sess-1")
+        }
+        waitUntil { readCalls.size >= 1 }
+        val initialReads = readCalls.size
+
+        // Cover transcript (e.g. drawer or Settings open) and deliver a newly completed unread turn
+        coordinator.setTranscriptVisible(false)
+        val existing = coordinator.uiState.value.replica.sessions[SessionId("sess-1")]!!
+        val unreadRev = mockSessionRev.incrementAndGet()
+        coordinator.replicaStore.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = activeEpoch,
+                seq = activeSnapshotSeq + 5L,
+                payload = HubPayload.SessionUpsert(
+                    existing.copy(
+                        rev = unreadRev,
+                        lastCompletedTurnSeq = activeSnapshotSeq + 5L,
+                        lastReadSeq = activeSnapshotSeq,
+                        unreadDone = true,
+                    ),
+                ),
+            ),
+        )
+        Thread.sleep(250L)
+        assertEquals(initialReads, readCalls.size)
+
+        // Uncover transcript: deferred markRead must flush once and clear unreadDone
+        coordinator.setTranscriptVisible(true)
+        waitUntil { readCalls.size == initialReads + 1 }
+        assertEquals(activeSnapshotSeq + 5L, readCalls.last().upToSeq)
+        waitUntil { coordinator.uiState.value.replica.sessions[SessionId("sess-1")]?.unreadDone == false }
+        coordinator.close()
+    }
 }
 

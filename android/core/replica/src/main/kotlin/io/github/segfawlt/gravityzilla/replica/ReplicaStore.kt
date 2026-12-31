@@ -8,6 +8,8 @@ import io.github.segfawlt.gravityzilla.wire.EffortLevel
 import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
+import io.github.segfawlt.gravityzilla.wire.LifecycleStateDto
+import io.github.segfawlt.gravityzilla.wire.MarginPreview
 import io.github.segfawlt.gravityzilla.wire.MarginSummary
 import io.github.segfawlt.gravityzilla.wire.MessageRole
 import io.github.segfawlt.gravityzilla.wire.ModelEntry
@@ -20,6 +22,7 @@ import io.github.segfawlt.gravityzilla.wire.SessionPhase
 import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
 import io.github.segfawlt.gravityzilla.wire.ToastEvent
 import io.github.segfawlt.gravityzilla.wire.ToastRecord
+import io.github.segfawlt.gravityzilla.wire.TriageAlert
 import io.github.segfawlt.gravityzilla.wire.TriageBucket
 import io.github.segfawlt.gravityzilla.wire.deriveTriageBucketWithOutcome
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,26 +112,48 @@ data class ReplicaSnapshot(
             .filter { it.lifecycle.isArchived }
             .sortedByDescending { it.updatedAtMs }
 
+    fun deriveDrawerBucket(s: SessionSummaryLite): TriageBucket? {
+        if (s.lifecycle !is LifecycleStateDto.Active) return null
+        val hasLivePrompt = s.hasPendingPrompt ||
+            pendingDialogs.any { it.sessionId == s.id.value } ||
+            pendingElicitations.any { it.sessionId == s.id.value }
+        val outcomeKind = s.marginPreview.outcomeKind?.trim()?.lowercase(java.util.Locale.ROOT)
+        return when {
+            hasLivePrompt ||
+                s.phase == SessionPhase.WAITING_INPUT ||
+                s.phase == SessionPhase.FAILED ||
+                s.triage.alert is TriageAlert.BlockerFailed -> TriageBucket.NEEDS_DECISION
+            s.phase == SessionPhase.WORKING || s.bgTasks.any { it.running } -> TriageBucket.RUNNING
+            s.lifecycle.isParked -> TriageBucket.PARKED
+            s.triage.alert is TriageAlert.UnblockedBy ||
+                (s.phase == SessionPhase.IDLE && (outcomeKind == "needs_input" || outcomeKind == "blocked")) ->
+                TriageBucket.NEEDS_DECISION
+            else -> TriageBucket.IDLE
+        }
+    }
+
     fun sessionsByTriageBucket(): Map<TriageBucket, List<SessionSummaryLite>> =
         activeSessionsSorted()
-            .mapNotNull { s ->
-                val bucket = s.bucket ?: deriveTriageBucketWithOutcome(
-                    lifecycle = s.lifecycle,
-                    phase = s.phase,
-                    hasPendingPrompt = s.hasPendingPrompt,
-                    unreadDone = s.unreadDone,
-                    hasBgTasks = s.bgTasks.any { it.running },
-                    alert = s.triage.alert,
-                    outcomeKind = s.marginPreview.outcomeKind,
-                )
-                bucket?.let { it to s }
-            }
+            .mapNotNull { s -> deriveDrawerBucket(s)?.let { it to s } }
             .groupBy({ it.first }, { it.second })
 
     fun needsDecisionCountExcluding(viewedSessionId: SessionId?): Int =
         sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION]
             .orEmpty()
             .count { it.id != viewedSessionId }
+}
+
+private fun SessionSummaryLite.withMarginPreview(preview: MarginPreview): SessionSummaryLite {
+    val nextBucket = deriveTriageBucketWithOutcome(
+        lifecycle = lifecycle,
+        phase = phase,
+        hasPendingPrompt = hasPendingPrompt,
+        unreadDone = unreadDone,
+        hasBgTasks = bgTasks.any { it.running },
+        alert = triage.alert,
+        outcomeKind = preview.outcomeKind,
+    )
+    return copy(marginPreview = preview, bucket = nextBucket)
 }
 
 class ReplicaStore(
@@ -312,7 +337,7 @@ class ReplicaStore(
                         if (existing != null) {
                             _snapshot.value = _snapshot.value.copy(
                                 sessions = _snapshot.value.sessions +
-                                    (p.sessionId to existing.copy(marginPreview = p.margin.toPreview())),
+                                    (p.sessionId to existing.withMarginPreview(p.margin.toPreview())),
                             )
                         }
                         hydrating.second.add(env)
@@ -388,12 +413,12 @@ class ReplicaStore(
             val cur = _snapshot.value
             val preview = margin.toPreview()
             val updatedSessions = cur.sessions[sessionId]?.let { s ->
-                cur.sessions + (sessionId to s.copy(marginPreview = preview))
+                cur.sessions + (sessionId to s.withMarginPreview(preview))
             } ?: cur.sessions
             val nextDetail = cur.activeDetail?.let { det ->
                 if (det.summary.id == sessionId) {
                     det.copy(
-                        summary = det.summary.copy(marginPreview = preview),
+                        summary = det.summary.withMarginPreview(preview),
                         fullMargin = margin,
                     )
                 } else {
@@ -423,6 +448,52 @@ class ReplicaStore(
             _snapshot.value = cur.copy(activeToasts = nextActive, toastInbox = nextInbox)
             coalescer?.recordStructureDirty(_snapshot.value)
         }
+    }
+
+    fun resolveDialogLocal(requestId: String) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val removed = cur.pendingDialogs.firstOrNull { it.requestId == requestId } ?: return
+            val nextDialogs = cur.pendingDialogs.filterNot { it.requestId == requestId }
+            val updated = clearResolvedPromptIfNoneRemain(
+                cur.copy(pendingDialogs = nextDialogs),
+                removed.sessionId,
+            )
+            _snapshot.value = updated
+            coalescer?.recordStructureDirty(updated)
+        }
+    }
+
+    fun resolveElicitationLocal(requestId: String) {
+        synchronized(lock) {
+            val cur = _snapshot.value
+            val removed = cur.pendingElicitations.firstOrNull { it.requestId == requestId } ?: return
+            val nextElicitations = cur.pendingElicitations.filterNot { it.requestId == requestId }
+            val updated = clearResolvedPromptIfNoneRemain(
+                cur.copy(pendingElicitations = nextElicitations),
+                removed.sessionId,
+            )
+            _snapshot.value = updated
+            coalescer?.recordStructureDirty(updated)
+        }
+    }
+
+    private fun clearResolvedPromptIfNoneRemain(snap: ReplicaSnapshot, rawSessionId: String): ReplicaSnapshot {
+        val stillPending = snap.pendingDialogs.any { it.sessionId == rawSessionId } ||
+            snap.pendingElicitations.any { it.sessionId == rawSessionId }
+        if (stillPending) return snap
+        val sid = SessionId(rawSessionId)
+        val existing = snap.sessions[sid] ?: return snap
+        val nextPhase = if (existing.phase == SessionPhase.WAITING_INPUT) SessionPhase.WORKING else existing.phase
+        if (!existing.hasPendingPrompt && nextPhase == existing.phase) return snap
+        val updatedSummary = existing.copy(hasPendingPrompt = false, phase = nextPhase)
+        val nextDetail = snap.activeDetail?.let { det ->
+            if (det.summary.id == sid) det.copy(summary = updatedSummary) else det
+        }
+        return snap.copy(
+            sessions = snap.sessions + (sid to updatedSummary),
+            activeDetail = nextDetail,
+        )
     }
 
     fun updateBtwTabs(sessionId: SessionId, tabs: List<BtwTab>, activeTab: String?) {
@@ -461,9 +532,10 @@ class ReplicaStore(
     fun computeMarkReadIfForeground(
         isAppForeground: Boolean,
         viewedSessionId: SessionId?,
+        isTranscriptVisible: Boolean = true,
         minSeqFloor: Long = 0L,
     ): MarkReadCommand? {
-        if (!isAppForeground || viewedSessionId == null) return null
+        if (!isAppForeground || !isTranscriptVisible || viewedSessionId == null) return null
         synchronized(lock) {
             if (hydratingSession?.first == viewedSessionId) return null
             val cur = _snapshot.value
@@ -527,12 +599,12 @@ class ReplicaStore(
                 val sid = payload.sessionId
                 val preview = payload.margin.toPreview()
                 val updatedSessions = cur.sessions[sid]?.let { s ->
-                    cur.sessions + (sid to s.copy(marginPreview = preview))
+                    cur.sessions + (sid to s.withMarginPreview(preview))
                 } ?: cur.sessions
                 val det = cur.activeDetail
                 val nextDetail = if (det != null && det.summary.id == sid && !isStaleForDetail(det, hubEpoch, seq)) {
                     det.copy(
-                        summary = det.summary.copy(marginPreview = preview),
+                        summary = det.summary.withMarginPreview(preview),
                         fullMargin = payload.margin,
                     )
                 } else {

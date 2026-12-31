@@ -5,9 +5,13 @@ import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.BootstrapResponse
 import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.ChatMessage
+import io.github.segfawlt.gravityzilla.wire.DialogRequest
+import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
 import io.github.segfawlt.gravityzilla.wire.HubPayload
 import io.github.segfawlt.gravityzilla.wire.LifecycleStateDto
+import io.github.segfawlt.gravityzilla.wire.MarginOutcome
+import io.github.segfawlt.gravityzilla.wire.MarginSummary
 import io.github.segfawlt.gravityzilla.wire.MessageRole
 import io.github.segfawlt.gravityzilla.wire.SendPromptRequest
 import io.github.segfawlt.gravityzilla.wire.SessionDetailEnvelope
@@ -17,6 +21,9 @@ import io.github.segfawlt.gravityzilla.wire.SessionSummaryLite
 import io.github.segfawlt.gravityzilla.wire.ToastRecord
 import io.github.segfawlt.gravityzilla.wire.ToastSeverity
 import io.github.segfawlt.gravityzilla.wire.ToolCallView
+import io.github.segfawlt.gravityzilla.wire.TriageAlert
+import io.github.segfawlt.gravityzilla.wire.TriageBucket
+import io.github.segfawlt.gravityzilla.wire.TriageMeta
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -630,6 +637,189 @@ class ReplicaStoreTest {
         assertEquals(4L, store.current().sessions[SessionId("s1")]?.rev)
         assertEquals("Already rev 4", store.current().sessions[SessionId("s1")]?.title)
         assertEquals(4L, store.current().activeDetail?.summary?.rev)
+    }
+
+    @Test
+    fun marginUpdatedMovesIdleSessionBetweenIdleAndNeedsDecision() {
+        val initialSummary = sampleSummary(
+            id = "s-margin",
+            phase = SessionPhase.IDLE,
+            unreadDone = false,
+            lastCompletedSeq = 5L,
+            lastReadSeq = 5L,
+        ).copy(bucket = TriageBucket.IDLE)
+        val store = ReplicaStore()
+        store.beginHydration(initialSummary.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 7L,
+                snapshotSeq = 10L,
+                summary = initialSummary,
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "7:10",
+        )
+        assertEquals(listOf(initialSummary.id), store.current().sessionsByTriageBucket()[TriageBucket.IDLE]?.map { it.id })
+
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 7L,
+                seq = 11L,
+                payload = HubPayload.MarginUpdated(
+                    sessionId = initialSummary.id,
+                    margin = MarginSummary(outcome = MarginOutcome(kind = "needs_input", label = "Needs input")),
+                ),
+            ),
+        )
+        assertEquals(TriageBucket.NEEDS_DECISION, store.current().sessions[initialSummary.id]?.bucket)
+        assertEquals(listOf(initialSummary.id), store.current().sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION]?.map { it.id })
+
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 7L,
+                seq = 12L,
+                payload = HubPayload.MarginUpdated(
+                    sessionId = initialSummary.id,
+                    margin = MarginSummary(outcome = MarginOutcome(kind = "blocked", label = "Blocked")),
+                ),
+            ),
+        )
+        assertEquals(TriageBucket.NEEDS_DECISION, store.current().sessions[initialSummary.id]?.bucket)
+        assertEquals(listOf(initialSummary.id), store.current().sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION]?.map { it.id })
+
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 7L,
+                seq = 13L,
+                payload = HubPayload.MarginUpdated(
+                    sessionId = initialSummary.id,
+                    margin = MarginSummary(outcome = MarginOutcome(kind = "done", label = "Done")),
+                ),
+            ),
+        )
+        assertEquals(TriageBucket.IDLE, store.current().sessions[initialSummary.id]?.bucket)
+        assertEquals(listOf(initialSummary.id), store.current().sessionsByTriageBucket()[TriageBucket.IDLE]?.map { it.id })
+        assertTrue(store.current().sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION].isNullOrEmpty())
+
+        // Hydrating MarginUpdated path also refreshes stale bucket
+        store.beginHydration(initialSummary.id)
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = 7L,
+                seq = 14L,
+                payload = HubPayload.MarginUpdated(
+                    sessionId = initialSummary.id,
+                    margin = MarginSummary(outcome = MarginOutcome(kind = "needs_input", label = "Needs input")),
+                ),
+            ),
+        )
+        assertEquals(TriageBucket.NEEDS_DECISION, store.current().sessions[initialSummary.id]?.bucket)
+    }
+
+    @Test
+    fun optionADrawerBucketKeepsUnreadDoneInIdleAndReservesNeedsDecision() {
+        val unreadDone = sampleSummary(id = "unread", slot = 1, phase = SessionPhase.IDLE, unreadDone = true)
+            .copy(bucket = TriageBucket.NEEDS_DECISION)
+        val waiting = sampleSummary(id = "wait", slot = 2, phase = SessionPhase.WAITING_INPUT)
+        val failed = sampleSummary(id = "fail", slot = 3, phase = SessionPhase.FAILED)
+        val withDialog = sampleSummary(id = "dlg", slot = 4, phase = SessionPhase.WAITING_INPUT).copy(
+            hasPendingPrompt = true,
+        )
+        val withElicit = sampleSummary(id = "elicit", slot = 5, phase = SessionPhase.WAITING_INPUT).copy(
+            hasPendingPrompt = true,
+        )
+        val unblocked = sampleSummary(id = "unblk", slot = 6, phase = SessionPhase.IDLE).copy(
+            triage = TriageMeta(alert = TriageAlert.UnblockedBy(SessionId("dep-1"))),
+        )
+        val blockerFailed = sampleSummary(id = "blkfail", slot = 7, phase = SessionPhase.IDLE).copy(
+            lifecycle = LifecycleStateDto.Active(slotNumber = 7, parked = true),
+            triage = TriageMeta(alert = TriageAlert.BlockerFailed(SessionId("dep-2"))),
+        )
+        val needsInput = sampleSummary(id = "ni", slot = 8, phase = SessionPhase.IDLE).copy(
+            marginPreview = MarginSummary(outcome = MarginOutcome(kind = "needs_input")).toPreview(),
+        )
+        val blocked = sampleSummary(id = "blk", slot = 9, phase = SessionPhase.IDLE).copy(
+            marginPreview = MarginSummary(outcome = MarginOutcome(kind = "blocked")).toPreview(),
+        )
+        val parked = sampleSummary(id = "park", slot = 10, phase = SessionPhase.IDLE).copy(
+            lifecycle = LifecycleStateDto.Active(slotNumber = 10, parked = true),
+        )
+
+        val snap = ReplicaSnapshot(
+            sessions = listOf(unreadDone, waiting, failed, withDialog, withElicit, unblocked, blockerFailed, needsInput, blocked, parked)
+                .associateBy { it.id },
+            pendingDialogs = listOf(
+                DialogRequest("d-1", "dlg", "t-1", "Allow?", "", listOf("Yes"), 1L),
+                DialogRequest("d-1b", "dlg", "t-1b", "Allow second?", "", listOf("Yes"), 1L),
+            ),
+            pendingElicitations = listOf(
+                ElicitationRequest("e-1", "elicit", "t-2", false, "Pick?", "", null, emptyList(), 2L),
+            ),
+        )
+        val grouped = snap.sessionsByTriageBucket()
+        assertEquals(listOf(SessionId("unread")), grouped[TriageBucket.IDLE]?.map { it.id })
+        assertEquals(listOf(SessionId("park")), grouped[TriageBucket.PARKED]?.map { it.id })
+        assertEquals(
+            setOf("wait", "fail", "dlg", "elicit", "unblk", "blkfail", "ni", "blk"),
+            grouped[TriageBucket.NEEDS_DECISION]?.map { it.id.value }?.toSet(),
+        )
+
+        val store = ReplicaStore(initial = snap)
+        // Resolving 1 of 2 prompts on "dlg" must keep hasPendingPrompt and WAITING_INPUT
+        store.resolveDialogLocal("d-1")
+        assertEquals(true, store.current().sessions[SessionId("dlg")]?.hasPendingPrompt)
+        assertEquals(SessionPhase.WAITING_INPUT, store.current().sessions[SessionId("dlg")]?.phase)
+        assertTrue(store.current().sessionsByTriageBucket()[TriageBucket.NEEDS_DECISION]?.any { it.id == SessionId("dlg") } == true)
+
+        // Resolving the final prompt clears hasPendingPrompt and resumes WORKING
+        store.resolveDialogLocal("d-1b")
+        store.resolveElicitationLocal("e-1")
+        assertTrue(store.current().pendingDialogs.isEmpty())
+        assertTrue(store.current().pendingElicitations.isEmpty())
+        assertEquals(false, store.current().sessions[SessionId("dlg")]?.hasPendingPrompt)
+        assertEquals(SessionPhase.WORKING, store.current().sessions[SessionId("dlg")]?.phase)
+        assertEquals(false, store.current().sessions[SessionId("elicit")]?.hasPendingPrompt)
+        assertEquals(SessionPhase.WORKING, store.current().sessions[SessionId("elicit")]?.phase)
+        assertTrue(store.current().sessionsByTriageBucket()[TriageBucket.RUNNING]?.any { it.id == SessionId("dlg") } == true)
+        assertTrue(store.current().sessionsByTriageBucket()[TriageBucket.RUNNING]?.any { it.id == SessionId("elicit") } == true)
+    }
+
+    @Test
+    fun markReadReturnsNullWhenTranscriptNotVisible() {
+        val store = ReplicaStore()
+        val s1 = sampleSummary(
+            id = "s1",
+            phase = SessionPhase.IDLE,
+            unreadDone = true,
+            lastCompletedSeq = 30L,
+            lastReadSeq = 20L,
+        )
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = 2L,
+                snapshotSeq = 32L,
+                summary = s1,
+                messages = emptyList(),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "2:32",
+        )
+        assertNull(
+            store.computeMarkReadIfForeground(
+                isAppForeground = true,
+                viewedSessionId = SessionId("s1"),
+                isTranscriptVisible = false,
+            ),
+        )
+        val cmd = store.computeMarkReadIfForeground(
+            isAppForeground = true,
+            viewedSessionId = SessionId("s1"),
+            isTranscriptVisible = true,
+        )
+        assertNotNull(cmd)
+        assertEquals(32L, cmd!!.upToSeq)
     }
 }
 

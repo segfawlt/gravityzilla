@@ -74,12 +74,18 @@ fun MainScaffold(
     var btwDrawerOpen by remember { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var bgExpanded by rememberSaveable { mutableStateOf(false) }
+    var usesSidebarLayout by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
 
     val projection = remember(state, searchQuery) {
         OpenCodeScreenProjector.project(state = state, searchQuery = searchQuery)
+    }
+
+    val transcriptVisible = !showSettings && !btwDrawerOpen && (usesSidebarLayout || !drawerOpen)
+    LaunchedEffect(transcriptVisible) {
+        coordinator.setTranscriptVisible(transcriptVisible)
     }
 
     LaunchedEffect(state.viewedSessionId) {
@@ -154,6 +160,7 @@ fun MainScaffold(
                 searchQuery = searchQuery,
                 folderCandidates = state.folderCandidates,
                 loadingFolders = state.loadingFolders,
+                defaultCwd = viewed?.cwd,
                 onSearchQueryChange = { searchQuery = it },
                 onSelectSession = { coordinator.selectSession(it) },
                 onOpenSettings = { showSettings = true },
@@ -191,6 +198,9 @@ fun MainScaffold(
                     )
                 },
             ) { usesSidebar ->
+                LaunchedEffect(usesSidebar) {
+                    usesSidebarLayout = usesSidebar
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxSize()

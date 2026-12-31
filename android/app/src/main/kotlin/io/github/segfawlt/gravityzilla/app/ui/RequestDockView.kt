@@ -94,6 +94,37 @@ internal fun matchesElicitPatternSafely(
     }
 }
 
+private fun isOtherOptionLabel(option: String): Boolean {
+    val lower = option.trim().lowercase(java.util.Locale.ROOT)
+    return lower == "other" ||
+        lower.startsWith("other ") ||
+        lower.startsWith("other:") ||
+        lower.startsWith("other(")
+}
+
+private fun findOtherCompanion(enumField: ElicitField, fields: List<ElicitField>): ElicitField? {
+    val enumKind = enumField.kind as? ElicitFieldKind.EnumKind ?: return null
+    if (enumKind.options.none(::isOtherOptionLabel)) return null
+    val snake = "${enumField.name}_other"
+    val camel = "${enumField.name}Other"
+    val named = fields.firstOrNull { candidate ->
+        !candidate.required &&
+            candidate.kind is ElicitFieldKind.Text &&
+            (candidate.name == snake || candidate.name == camel)
+    }
+    if (named != null) return named
+
+    val otherEnumCount = fields.count { candidate ->
+        (candidate.kind as? ElicitFieldKind.EnumKind)?.options?.any(::isOtherOptionLabel) == true
+    }
+    if (otherEnumCount != 1) return null
+    return fields.firstOrNull { candidate ->
+        !candidate.required &&
+            candidate.kind is ElicitFieldKind.Text &&
+            candidate.name.equals("other", ignoreCase = true)
+    }
+}
+
 internal fun isElicitationFormValid(
     fields: List<ElicitField>,
     textValues: Map<String, String>,
@@ -114,9 +145,55 @@ internal fun isElicitationFormValid(
             else value.isBlank() || value.toDoubleOrNull() != null
         }
         is ElicitFieldKind.EnumKind -> {
-            !field.required || enumValues[field.name].orEmpty().isNotEmpty()
+            val chosen = enumValues[field.name].orEmpty()
+            val companion = findOtherCompanion(field, fields)
+            val companionText = companion?.let { textValues[it.name].orEmpty() }.orEmpty()
+            val otherChipChosen = chosen.any(::isOtherOptionLabel)
+            if (otherChipChosen && companion != null && companionText.isBlank()) {
+                false
+            } else if (!field.required) {
+                true
+            } else {
+                chosen.isNotEmpty() || (companion != null && companionText.isNotBlank())
+            }
         }
         ElicitFieldKind.BooleanKind -> true
+    }
+}
+
+internal fun buildElicitationPayload(
+    fields: List<ElicitField>,
+    textValues: Map<String, String>,
+    boolValues: Map<String, Boolean>,
+    enumValues: Map<String, Set<String>>,
+): Map<String, JsonElement> = buildMap {
+    fields.forEach { field ->
+        when (val kind = field.kind) {
+            is ElicitFieldKind.Text -> {
+                textValues[field.name]?.let { put(field.name, JsonPrimitive(it)) }
+            }
+            ElicitFieldKind.Number -> {
+                textValues[field.name]?.toDoubleOrNull()?.let { put(field.name, JsonPrimitive(it)) }
+            }
+            ElicitFieldKind.BooleanKind -> {
+                put(field.name, JsonPrimitive(boolValues[field.name] ?: false))
+            }
+            is ElicitFieldKind.EnumKind -> {
+                val chosen = enumValues[field.name].orEmpty()
+                val companion = findOtherCompanion(field, fields)
+                val companionText = companion?.let { textValues[it.name].orEmpty() }.orEmpty()
+                val effectiveChosen = if (chosen.isEmpty() && companion != null && companionText.isNotBlank()) {
+                    setOfNotNull(kind.options.firstOrNull(::isOtherOptionLabel))
+                } else {
+                    chosen
+                }
+                if (kind.multi) {
+                    put(field.name, JsonArray(effectiveChosen.map(::JsonPrimitive)))
+                } else {
+                    effectiveChosen.firstOrNull()?.let { put(field.name, JsonPrimitive(it)) }
+                }
+            }
+        }
     }
 }
 
@@ -264,29 +341,12 @@ private fun ElicitationDockCard(
             OpenCodePrimaryButton(
                 enabled = canSubmit,
                 onClick = {
-                    val payload = buildMap<String, JsonElement> {
-                        elicitation.fields.forEach { field ->
-                            when (val kind = field.kind) {
-                                is ElicitFieldKind.Text -> {
-                                    textValues[field.name]?.let { put(field.name, JsonPrimitive(it)) }
-                                }
-                                ElicitFieldKind.Number -> {
-                                    textValues[field.name]?.toDoubleOrNull()?.let { put(field.name, JsonPrimitive(it)) }
-                                }
-                                ElicitFieldKind.BooleanKind -> {
-                                    put(field.name, JsonPrimitive(boolValues[field.name] ?: false))
-                                }
-                                is ElicitFieldKind.EnumKind -> {
-                                    val chosen = enumValues[field.name].orEmpty()
-                                    if (kind.multi) {
-                                        put(field.name, JsonArray(chosen.map(::JsonPrimitive)))
-                                    } else {
-                                        chosen.firstOrNull()?.let { put(field.name, JsonPrimitive(it)) }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    val payload = buildElicitationPayload(
+                        fields = elicitation.fields,
+                        textValues = textValues,
+                        boolValues = boolValues,
+                        enumValues = enumValues,
+                    )
                     onReply(ElicitationReplyAction.ACCEPT, payload)
                 },
             ) { Text("Submit") }

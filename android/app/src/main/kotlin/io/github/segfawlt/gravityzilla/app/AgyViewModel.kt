@@ -25,7 +25,6 @@ import io.github.segfawlt.gravityzilla.wire.ElicitationReplyAction
 import io.github.segfawlt.gravityzilla.wire.ElicitationReplyRequest
 import io.github.segfawlt.gravityzilla.wire.FolderCandidateDto
 import io.github.segfawlt.gravityzilla.wire.HubEnvelope
-import io.github.segfawlt.gravityzilla.wire.LaunchCwdAction
 import io.github.segfawlt.gravityzilla.wire.PatchSessionModelRequest
 import io.github.segfawlt.gravityzilla.wire.PatchTriageRequest
 import io.github.segfawlt.gravityzilla.wire.PermissionMode
@@ -79,6 +78,7 @@ data class AppUiState(
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val connectionMessage: String? = null,
     val isAppForeground: Boolean = true,
+    val isTranscriptVisible: Boolean = true,
     val preferDarkTheme: Boolean = true,
     val appTheme: AppTheme = AppTheme.OpenCode,
     val appearanceColorScheme: AppearanceColorScheme = AppearanceColorScheme.System,
@@ -1020,6 +1020,22 @@ class AgySessionCoordinator(
         }
     }
 
+    fun setTranscriptVisible(visible: Boolean) {
+        var becameVisible = false
+        _uiState.update { cur ->
+            becameVisible = false
+            if (cur.isTranscriptVisible == visible) {
+                cur
+            } else {
+                becameVisible = visible
+                cur.copy(isTranscriptVisible = visible)
+            }
+        }
+        if (becameVisible) {
+            maybeSendForegroundMarkRead()
+        }
+    }
+
     fun launchOrCreateSession(
         rawFolderInput: String,
         title: String? = null,
@@ -1031,44 +1047,48 @@ class AgySessionCoordinator(
             Triple(connectionGen, active, replicaStore.current().hubEpoch)
         }
         val parsed = parseFolderInput(rawFolderInput)
-        if (parsed.pathQuery.isBlank()) {
-            _uiState.update { it.copy(snackbarMessage = "Project path is required") }
-            return
-        }
+        val currentCwd = _uiState.value.viewedSessionId
+            ?.let { replicaStore.current().sessions[it]?.cwd }
         scope.launch {
-            if (parsed.worktreeSlug == null && parentId == null && title.isNullOrBlank()) {
-                val action = runCatching { remote.resolveLaunchCwd(parsed.pathQuery) }
-                    .onFailure { err -> if (err is CancellationException) throw err }
-                    .getOrNull()
-                if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
-                when (action) {
-                    is LaunchCwdAction.ActivateExisting -> {
-                        selectSession(SessionId(action.sessionId))
-                        return@launch
-                    }
-                    is LaunchCwdAction.CreateIn -> {
-                        action.archiveIdleHomeId?.let { idleId ->
-                            runCatching { remote.archiveSession(idleId) }
-                                .onFailure { err -> if (err is CancellationException) throw err }
+            val initialCandidates = _uiState.value.folderCandidates
+            var resolvedCwd = resolveNewSessionCwd(
+                rawPathQuery = parsed.pathQuery,
+                currentCwd = currentCwd,
+                candidates = initialCandidates,
+                allowPartialMatch = false,
+            )
+            val trimmedQuery = parsed.pathQuery.trim()
+            val needsFolderLookup = (trimmedQuery.isEmpty() && resolvedCwd == null) ||
+                (trimmedQuery.isNotEmpty() && !trimmedQuery.startsWith("/") && resolvedCwd?.startsWith("/") != true)
+            if (needsFolderLookup) {
+                val fetchResult = runCatching { remote.getFolders(query = trimmedQuery, cwd = currentCwd) }
+                val fetchErr = fetchResult.exceptionOrNull()
+                if (fetchErr is CancellationException) throw fetchErr
+                val fresh = fetchResult.getOrNull().orEmpty()
+                resolvedCwd = resolveNewSessionCwd(
+                    rawPathQuery = parsed.pathQuery,
+                    currentCwd = currentCwd,
+                    candidates = if (fetchErr == null) fresh else initialCandidates,
+                    allowPartialMatch = fetchErr == null,
+                )
+                if (fetchErr != null && resolvedCwd?.startsWith("/") != true) {
+                    if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        _uiState.update {
+                            it.copy(snackbarMessage = fetchErr.message ?: "Failed to resolve project folder")
                         }
-                        if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
-                        createSessionDirect(
-                            remote = remote,
-                            cwd = action.cwd,
-                            worktreeSlug = null,
-                            title = null,
-                            modelId = modelId,
-                            parentId = null,
-                        )
-                        return@launch
                     }
-                    else -> Unit
+                    return@launch
                 }
             }
             if (!synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) return@launch
+            val finalCwd = resolvedCwd?.trim()?.takeIf { it.isNotEmpty() }
+            if (finalCwd == null) {
+                _uiState.update { it.copy(snackbarMessage = "Project path is required") }
+                return@launch
+            }
             createSessionDirect(
                 remote = remote,
-                cwd = parsed.pathQuery,
+                cwd = finalCwd,
                 worktreeSlug = parsed.worktreeSlug,
                 title = title?.trim()?.takeIf { it.isNotEmpty() },
                 modelId = modelId,
@@ -1293,6 +1313,8 @@ class AgySessionCoordinator(
             runCatching { remote.replyDialog(requestId, choice) }
                 .onSuccess { outcome ->
                     if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                        replicaStore.resolveDialogLocal(requestId)
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
                         handleCasFeedback("Approval", outcome)
                     }
                 }
@@ -1322,6 +1344,8 @@ class AgySessionCoordinator(
                 )
             }.onSuccess { outcome ->
                 if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
+                    replicaStore.resolveElicitationLocal(requestId)
+                    _uiState.update { it.copy(replica = replicaStore.current()) }
                     handleCasFeedback("Form response", outcome)
                 }
             }.onFailure { err ->
@@ -1504,6 +1528,7 @@ class AgySessionCoordinator(
         val cmd = replicaStore.computeMarkReadIfForeground(
             isAppForeground = state.isAppForeground,
             viewedSessionId = state.viewedSessionId,
+            isTranscriptVisible = state.isTranscriptVisible,
         ) ?: return
 
         val key = epoch to cmd.sessionId
@@ -1516,6 +1541,7 @@ class AgySessionCoordinator(
                 .onSuccess { summary ->
                     if (synchronized(connectionLock) { isCurrentLocked(gen, remote, epoch) }) {
                         replicaStore.updateSummary(summary)
+                        _uiState.update { it.copy(replica = replicaStore.current()) }
                     }
                 }
                 .onFailure { err ->
@@ -1812,6 +1838,54 @@ class AgySessionCoordinator(
             prefs.saveDrafts(s.promptDrafts, s.btwDrafts)
         }
     }
+}
+
+internal fun resolveNewSessionCwd(
+    rawPathQuery: String,
+    currentCwd: String?,
+    candidates: List<FolderCandidateDto>,
+    allowPartialMatch: Boolean = true,
+): String? {
+    val trimmed = rawPathQuery.trim()
+    if (trimmed.isEmpty()) {
+        return currentCwd?.takeIf { it.isNotBlank() }
+            ?: candidates.firstOrNull()?.cwd?.takeIf { it.isNotBlank() }
+    }
+    candidates.firstOrNull {
+        it.cwd == trimmed ||
+            it.displayPath.equals(trimmed, ignoreCase = true) ||
+            it.name.equals(trimmed, ignoreCase = true)
+    }?.let { return it.cwd }
+
+    val homePrefix = candidates.firstNotNullOfOrNull { c ->
+        if (c.displayPath.startsWith("~/")) {
+            val rel = c.displayPath.removePrefix("~")
+            if (c.cwd.endsWith(rel)) c.cwd.removeSuffix(rel) else null
+        } else {
+            null
+        }
+    }
+    if (trimmed == "~") {
+        return homePrefix?.trimEnd('/')?.ifEmpty { "/" } ?: "~"
+    }
+    if (trimmed.startsWith("~/")) {
+        val suffix = trimmed.removePrefix("~/")
+        if (!homePrefix.isNullOrBlank()) {
+            return "${homePrefix.trimEnd('/')}/$suffix"
+        }
+        return trimmed
+    }
+
+    if (allowPartialMatch && !trimmed.startsWith("/")) {
+        val partial = candidates.filter {
+            it.name.contains(trimmed, ignoreCase = true) ||
+                it.displayPath.contains(trimmed, ignoreCase = true)
+        }
+        if (partial.size == 1) {
+            return partial.single().cwd
+        }
+    }
+    return trimmed
 }
 
 class AgyViewModel(application: Application) : AndroidViewModel(application) {
