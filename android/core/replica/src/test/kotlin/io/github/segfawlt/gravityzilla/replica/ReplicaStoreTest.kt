@@ -950,5 +950,225 @@ class ReplicaStoreTest {
         assertEquals("missing file", failedRead.errorPreview)
         assertEquals("ENOENT details", failedRead.rawOutput)
     }
+
+    @Test
+    fun turnDurationLatchesOnHostSettlementRespectsWaitingInputAndPrunes() {
+        val boot = AgyWireJson.decodeFromString(BootstrapResponse.serializer(), readFixture("bootstrap.json"))
+        val store = ReplicaStore()
+        store.applyBootstrap(boot)
+
+        val s1Working = sampleSummary("s1", phase = SessionPhase.WORKING).copy(
+            rev = 1L,
+            startedWorkAtMs = 10_000L,
+            updatedAtMs = 10_000L,
+        )
+        val m1 = ChatMessage(
+            id = "m-1",
+            role = MessageRole.ASSISTANT,
+            text = "",
+            createdAtMs = 10_000L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 1L, HubPayload.SessionUpsert(s1Working)),
+        )
+        store.beginHydration(s1Working.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = boot.hubEpoch,
+                snapshotSeq = boot.snapshotSeq + 1L,
+                summary = s1Working,
+                messages = listOf(m1),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "${boot.hubEpoch}:${boot.snapshotSeq + 1L}",
+        )
+
+        // WAITING_INPUT must not finalize turn duration prematurely.
+        val s1Waiting = s1Working.copy(
+            rev = 2L,
+            phase = SessionPhase.WAITING_INPUT,
+            updatedAtMs = 15_000L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 2L, HubPayload.SessionUpsert(s1Waiting)),
+        )
+        assertNull(store.current().turnDurationMsFor(s1Working.id, m1))
+
+        // Restore WORKING then settle to IDLE; duration must latch on host timestamps.
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 3L, HubPayload.SessionUpsert(s1Working.copy(rev = 3L, updatedAtMs = 16_000L))),
+        )
+        val s1Idle = s1Working.copy(
+            rev = 4L,
+            phase = SessionPhase.IDLE,
+            startedWorkAtMs = null,
+            updatedAtMs = 24_500L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 4L, HubPayload.SessionUpsert(s1Idle)),
+        )
+        assertEquals(14_500L, store.current().turnDurationMsFor(s1Working.id, m1))
+
+        // Background session settling before hydration resolves duration during finishHydration.
+        val s2Working = sampleSummary("s2", slot = 2, phase = SessionPhase.WORKING).copy(
+            rev = 1L,
+            startedWorkAtMs = 50_000L,
+            updatedAtMs = 50_000L,
+        )
+        val s2Idle = s2Working.copy(
+            rev = 2L,
+            phase = SessionPhase.IDLE,
+            startedWorkAtMs = null,
+            updatedAtMs = 62_300L,
+        )
+        val m2 = ChatMessage(
+            id = "m-2",
+            role = MessageRole.ASSISTANT,
+            text = "Done.",
+            createdAtMs = 50_500L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 5L, HubPayload.SessionUpsert(s2Working)),
+        )
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 6L, HubPayload.SessionUpsert(s2Idle)),
+        )
+        store.beginHydration(s2Idle.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = boot.hubEpoch,
+                snapshotSeq = boot.snapshotSeq + 6L,
+                summary = s2Idle,
+                messages = listOf(m2),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "${boot.hubEpoch}:${boot.snapshotSeq + 6L}",
+        )
+        assertEquals(12_300L, store.current().turnDurationMsFor(s2Idle.id, m2))
+        assertTrue("${s2Idle.id.value}:m-2" in store.current().turnDurationsMs)
+
+        // SessionRemoved prunes both exact and recent duration maps for removed session only.
+        store.applyEnvelope(
+            HubEnvelope(boot.hubEpoch, boot.snapshotSeq + 7L, HubPayload.SessionRemoved(s2Idle.id.value)),
+        )
+        assertFalse("${s2Idle.id.value}:m-2" in store.current().turnDurationsMs)
+        assertFalse(s2Idle.id in store.current().recentSessionTurnDurationsMs)
+        assertEquals(14_500L, store.current().turnDurationMsFor(s1Working.id, m1))
+
+        // Same-epoch bootstrap preserves live sessions' durations; epoch bump clears all.
+        store.applyBootstrap(boot.copy(sessions = listOf(s1Idle)))
+        assertEquals(14_500L, store.current().turnDurationMsFor(s1Working.id, m1))
+
+        store.applyBootstrap(boot.copy(hubEpoch = boot.hubEpoch + 1L, sessions = listOf(s1Idle)))
+        assertNull(store.current().turnDurationMsFor(s1Working.id, m1))
+        assertTrue(store.current().turnDurationsMs.isEmpty())
+        assertTrue(store.current().recentSessionTurnDurationsMs.isEmpty())
+
+        // WAITING_INPUT -> IDLE direct settlement records duration; Turn 2 start clears stale recent duration.
+        val nextEpoch = boot.hubEpoch + 1L
+        val baseSeq = boot.snapshotSeq
+        val s3Working = sampleSummary("s3", slot = 3, phase = SessionPhase.WORKING).copy(
+            rev = 1L,
+            startedWorkAtMs = 100_000L,
+            updatedAtMs = 100_000L,
+        )
+        store.applyEnvelope(HubEnvelope(nextEpoch, baseSeq + 1L, HubPayload.SessionUpsert(s3Working)))
+        store.applyEnvelope(
+            HubEnvelope(
+                nextEpoch,
+                baseSeq + 2L,
+                HubPayload.SessionUpsert(s3Working.copy(rev = 2L, phase = SessionPhase.WAITING_INPUT, updatedAtMs = 103_000L)),
+            ),
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                nextEpoch,
+                baseSeq + 3L,
+                HubPayload.SessionUpsert(s3Working.copy(rev = 3L, phase = SessionPhase.ABORTED, startedWorkAtMs = null, updatedAtMs = 109_500L)),
+            ),
+        )
+        val m3 = ChatMessage(id = "m-3", role = MessageRole.ASSISTANT, text = "", createdAtMs = 100_000L)
+        assertEquals(9_500L, store.current().turnDurationMsFor(s3Working.id, m3))
+
+        // Starting Turn 2 clears Turn 1's recent duration so it cannot leak onto Turn 2 within 2s.
+        val s3Turn2Working = s3Working.copy(rev = 4L, phase = SessionPhase.WORKING, startedWorkAtMs = 101_000L, updatedAtMs = 101_000L)
+        store.applyEnvelope(HubEnvelope(nextEpoch, baseSeq + 4L, HubPayload.SessionUpsert(s3Turn2Working)))
+        assertNull(store.current().turnDurationMsFor(s3Working.id, m3))
+
+        // Same-epoch applyBootstrap latches duration for sessions settling offline and prunes missing sessions.
+        val sOffline = sampleSummary("s-off", slot = 4, phase = SessionPhase.WORKING).copy(
+            rev = 1L,
+            startedWorkAtMs = 200_000L,
+            updatedAtMs = 200_000L,
+        )
+        store.updateSummary(sOffline)
+        val sOfflineIdle = sOffline.copy(rev = 2L, phase = SessionPhase.IDLE, startedWorkAtMs = null, updatedAtMs = 211_000L)
+        store.applyBootstrap(boot.copy(hubEpoch = nextEpoch, snapshotSeq = baseSeq + 10L, sessions = listOf(sOfflineIdle)))
+        val mOffline = ChatMessage(id = "m-off", role = MessageRole.ASSISTANT, text = "ok", createdAtMs = 200_000L)
+        assertEquals(11_000L, store.current().turnDurationMsFor(sOffline.id, mOffline))
+        assertFalse(s3Working.id in store.current().recentSessionTurnDurationsMs)
+
+        // finishHydration replays queued SessionUpsert transitions against envelope.summary (even after >2s cold-start).
+        val s4Working = sampleSummary("s4", slot = 5, phase = SessionPhase.WORKING).copy(
+            rev = 2L,
+            startedWorkAtMs = 300_000L,
+            updatedAtMs = 300_000L,
+        )
+        val m4 = ChatMessage(id = "m-4", role = MessageRole.ASSISTANT, text = "hi", createdAtMs = 297_000L)
+        store.applyEnvelope(HubEnvelope(nextEpoch, baseSeq + 11L, HubPayload.SessionUpsert(s4Working)))
+        store.beginHydration(s4Working.id)
+        store.applyEnvelope(
+            HubEnvelope(
+                nextEpoch,
+                baseSeq + 12L,
+                HubPayload.SessionUpsert(s4Working.copy(rev = 3L, phase = SessionPhase.IDLE, startedWorkAtMs = null, updatedAtMs = 312_000L)),
+            ),
+        )
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = nextEpoch,
+                snapshotSeq = baseSeq + 11L,
+                summary = s4Working,
+                messages = listOf(m4),
+                btwTabs = emptyList(),
+            ),
+            headerCursor = "$nextEpoch:${baseSeq + 11L}",
+        )
+        assertEquals(12_000L, store.current().turnDurationsMs["${s4Working.id.value}:m-4"])
+        assertFalse(s4Working.id in store.current().recentSessionTurnDurationsMs)
+
+        // MessageAppended overwrites TurnDelta's phone-clock createdAtMs with host timestamp.
+        store.applyEnvelope(
+            HubEnvelope(
+                nextEpoch,
+                baseSeq + 13L,
+                HubPayload.TurnDelta(sessionId = s4Working.id.value, messageId = "m-host", textDelta = "hel"),
+            ),
+            nowMs = 999_999L,
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                nextEpoch,
+                baseSeq + 14L,
+                HubPayload.MessageAppended(
+                    sessionId = s4Working.id.value,
+                    message = ChatMessage(id = "m-host", role = MessageRole.ASSISTANT, text = "hello", createdAtMs = 400_000L),
+                ),
+            ),
+        )
+        assertEquals(400_000L, store.current().activeDetail!!.messages.last().createdAtMs)
+
+        // LRU cap evicts oldest entries past 256.
+        for (i in 0 until 260) {
+            val sid = "cap-$i"
+            val w = sampleSummary(sid, slot = 10, phase = SessionPhase.WORKING).copy(rev = 1L, startedWorkAtMs = 1_000L, updatedAtMs = 1_000L)
+            val d = w.copy(rev = 2L, phase = SessionPhase.IDLE, startedWorkAtMs = null, updatedAtMs = 2_000L + i)
+            store.updateSummary(w)
+            store.updateSummary(d)
+        }
+        assertEquals(256, store.current().recentSessionTurnDurationsMs.size)
+        assertFalse(SessionId("cap-0") in store.current().recentSessionTurnDurationsMs)
+        assertTrue(SessionId("cap-259") in store.current().recentSessionTurnDurationsMs)
+    }
 }
 

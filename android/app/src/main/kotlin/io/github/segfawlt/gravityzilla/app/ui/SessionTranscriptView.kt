@@ -1,6 +1,7 @@
 // Portions Copyright (c) 2026 Anomaly (anomalyco/opencode-mobile), MIT License.
 package io.github.segfawlt.gravityzilla.app.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -38,6 +39,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,8 +71,8 @@ import io.github.segfawlt.gravityzilla.ui.markdown.DiffPreview
 import io.github.segfawlt.gravityzilla.ui.markdown.MarkdownBlocksView
 import io.github.segfawlt.gravityzilla.ui.motion.motionPressable
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.ui.readableColumn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -85,7 +87,26 @@ fun SessionTranscriptView(
 ) {
     val colors = OpenCodeTheme.colors
     val scope = rememberCoroutineScope()
-    val entries = remember(transcript.entries) { transcript.entries.distinctBy { it.stableKey } }
+    val entries = remember(transcript.entries) {
+        transcript.entries
+            .filterNot { entry ->
+                entry is TranscriptEntry.AssistantMessage &&
+                    entry.turnActivity == null &&
+                    entry.message.thought.isNullOrBlank() &&
+                    entry.toolItems.isEmpty() &&
+                    entry.message.text.isBlank()
+            }
+            .distinctBy { it.stableKey }
+    }
+    val activeLiveElapsedMs = if (transcript.isWorking) {
+        rememberLiveElapsedMs(
+            isWorking = true,
+            anchorKey = transcript.activeTurnAnchorKey.ifEmpty { "working-${sessionId.orEmpty()}" },
+            serverElapsedMs = transcript.activeTurnInitialElapsedMs,
+        )
+    } else {
+        0L
+    }
 
     val isNearBottom by remember(listState) {
         derivedStateOf {
@@ -183,7 +204,10 @@ fun SessionTranscriptView(
                     }
                     when (entry) {
                         is TranscriptEntry.UserMessage -> UserMessageRow(entry)
-                        is TranscriptEntry.AssistantMessage -> AssistantMessageRow(entry)
+                        is TranscriptEntry.AssistantMessage -> AssistantMessageRow(
+                            entry = entry,
+                            activeLiveElapsedMs = activeLiveElapsedMs,
+                        )
                         is TranscriptEntry.SystemMessage -> SystemMessageRow(entry)
                     }
                 }
@@ -197,24 +221,26 @@ fun SessionTranscriptView(
                 }
             }
 
-            if (transcript.isWorking) {
+            val lastShowsInlineWorking = (entries.lastOrNull() as? TranscriptEntry.AssistantMessage)
+                ?.turnActivity?.isWorking == true
+            if (transcript.isWorking && !lastShowsInlineWorking) {
                 item(key = "working-indicator") {
                     Row(
                         modifier = Modifier
                             .readableColumn()
-                            .padding(vertical = 4.dp),
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 1.75.dp,
+                            modifier = Modifier.size(11.dp),
+                            strokeWidth = 1.5.dp,
                             color = colors.accent,
                         )
                         Text(
-                            text = "Working...",
+                            text = "Working ${OpenCodeScreenProjector.formatTurnDuration(activeLiveElapsedMs)}",
                             style = OpenCodeTextStyles.footnote,
-                            color = colors.secondaryText,
+                            color = colors.text,
                         )
                     }
                 }
@@ -232,7 +258,6 @@ fun SessionTranscriptView(
             val shape = CircleShape
             Row(
                 modifier = Modifier
-                    .openCodeTapTarget()
                     .motionPressable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() })
                     .clip(shape)
                     .background(colors.groupedCard)
@@ -311,28 +336,77 @@ private fun UserMessageRow(entry: TranscriptEntry.UserMessage) {
 }
 
 @Composable
-private fun AssistantMessageRow(entry: TranscriptEntry.AssistantMessage) {
+private fun rememberLiveElapsedMs(
+    isWorking: Boolean,
+    anchorKey: String,
+    serverElapsedMs: Long,
+): Long {
+    val safeServerMs = serverElapsedMs.coerceAtLeast(0L)
+    var baseElapsedMs by remember(anchorKey) { mutableLongStateOf(safeServerMs) }
+    var baseMonoMs by remember(anchorKey) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var nowMonoMs by remember(anchorKey) { mutableLongStateOf(baseMonoMs) }
+
+    LaunchedEffect(anchorKey, safeServerMs) {
+        val currentNow = SystemClock.elapsedRealtime()
+        val currentDisplayed = baseElapsedMs + (currentNow - baseMonoMs).coerceAtLeast(0L)
+        if (safeServerMs > currentDisplayed) {
+            baseElapsedMs = safeServerMs
+            baseMonoMs = currentNow
+            nowMonoMs = currentNow
+        }
+    }
+
+    LaunchedEffect(anchorKey, isWorking) {
+        if (!isWorking) return@LaunchedEffect
+        nowMonoMs = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(1_000L)
+            nowMonoMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    return if (isWorking) {
+        baseElapsedMs + (nowMonoMs - baseMonoMs).coerceAtLeast(0L)
+    } else {
+        safeServerMs
+    }
+}
+
+@Composable
+private fun AssistantMessageRow(
+    entry: TranscriptEntry.AssistantMessage,
+    activeLiveElapsedMs: Long,
+) {
     val msg = entry.message
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        val thought = msg.thought
-        if (!thought.isNullOrBlank()) {
-            ThinkingDisclosureRow(
-                thought = thought,
-                summary = entry.thoughtSummary,
-                isStreaming = entry.isStreamingThought,
+        val turnActivity = entry.turnActivity
+        if (turnActivity != null) {
+            TurnActivityDisclosureRow(
+                entry = entry,
+                activity = turnActivity,
+                activeLiveElapsedMs = activeLiveElapsedMs,
             )
-        }
+        } else {
+            val thought = msg.thought
+            if (!thought.isNullOrBlank()) {
+                ThinkingDisclosureRow(
+                    thought = thought,
+                    summary = entry.thoughtSummary,
+                    isStreaming = entry.isStreamingThought,
+                )
+            }
 
-        if (entry.toolItems.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                entry.toolItems.forEach { item ->
-                    key(item.stableKey) {
-                        when (item) {
-                            is TranscriptToolItem.Group -> ToolGroupDisclosureRow(item)
-                            is TranscriptToolItem.Single -> SingleToolCallRow(item)
+            if (entry.toolItems.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    entry.toolItems.forEach { item ->
+                        key(item.stableKey) {
+                            when (item) {
+                                is TranscriptToolItem.Group -> ToolGroupDisclosureRow(item)
+                                is TranscriptToolItem.Single -> SingleToolCallRow(item)
+                            }
                         }
                     }
                 }
@@ -345,6 +419,126 @@ private fun AssistantMessageRow(entry: TranscriptEntry.AssistantMessage) {
                 isStreaming = entry.isStreamingText,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+}
+
+@Composable
+private fun TurnActivityDisclosureRow(
+    entry: TranscriptEntry.AssistantMessage,
+    activity: TurnActivitySummary,
+    activeLiveElapsedMs: Long,
+) {
+    val colors = OpenCodeTheme.colors
+    var expanded by remember(entry.stableKey) { mutableStateOf(false) }
+    val liveElapsedMs = if (activity.isWorking) activeLiveElapsedMs else activity.initialElapsedMs
+    val headerModifier = if (activity.hasExpandableDetails) {
+        Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
+            }
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = headerModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            when {
+                activity.isWorking -> CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.5.dp,
+                    color = colors.accent,
+                )
+                activity.failedToolCount > 0 -> Text(
+                    text = "✗",
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.destructive,
+                )
+                activity.hasExpandableDetails -> OpenCodeIcon(
+                    symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
+                    contentDescription = null,
+                    size = 12.dp,
+                    tint = colors.tertiaryText,
+                )
+                else -> Text(
+                    text = "·",
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.tertiaryText,
+                )
+            }
+            val labelText = buildAnnotatedString {
+                withStyle(SpanStyle(color = if (activity.isWorking) colors.text else colors.secondaryText)) {
+                    append(activity.formatHeaderLabel(liveElapsedMs))
+                }
+                activity.failureSuffix?.let { suffix ->
+                    withStyle(SpanStyle(color = colors.destructive)) {
+                        append(suffix)
+                    }
+                }
+            }
+            Text(
+                text = labelText,
+                style = OpenCodeTextStyles.footnote,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if ((activity.isWorking || activity.failedToolCount > 0) && activity.hasExpandableDetails) {
+                OpenCodeIcon(
+                    symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
+                    contentDescription = null,
+                    size = 12.dp,
+                    tint = if (activity.failedToolCount > 0) colors.destructive else colors.tertiaryText,
+                )
+            }
+        }
+        AnimatedVisibility(visible = expanded && activity.hasExpandableDetails) {
+            val msg = entry.message
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, top = 4.dp, bottom = 4.dp)
+                    .height(IntrinsicSize.Min),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .fillMaxHeight()
+                        .background(colors.border),
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val thought = msg.thought
+                    if (!thought.isNullOrBlank()) {
+                        ThinkingDisclosureRow(
+                            thought = thought,
+                            summary = entry.thoughtSummary,
+                            isStreaming = entry.isStreamingThought,
+                        )
+                    }
+                    entry.toolItems.forEach { item ->
+                        key(item.stableKey) {
+                            when (item) {
+                                is TranscriptToolItem.Group -> ToolGroupDisclosureRow(item)
+                                is TranscriptToolItem.Single -> SingleToolCallRow(item)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -369,7 +563,6 @@ private fun ThinkingDisclosureRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .openCodeTapTarget()
                 .semantics(mergeDescendants = true) {
                     role = Role.Button
                     stateDescription = if (expanded) "Expanded" else "Collapsed"
@@ -426,7 +619,6 @@ private fun ToolGroupDisclosureRow(group: TranscriptToolItem.Group) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .openCodeTapTarget()
                 .semantics(mergeDescendants = true) {
                     role = Role.Button
                     stateDescription = if (expanded) "Expanded" else "Collapsed"
@@ -548,7 +740,6 @@ private fun SingleToolCallRow(item: TranscriptToolItem.Single) {
     val rowModifier = if (tool.hasPayload) {
         Modifier
             .fillMaxWidth()
-            .openCodeTapTarget()
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 stateDescription = if (expanded) "Expanded" else "Collapsed"

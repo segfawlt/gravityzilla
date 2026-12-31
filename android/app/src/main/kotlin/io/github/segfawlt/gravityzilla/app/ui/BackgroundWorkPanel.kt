@@ -32,7 +32,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 
 @Composable
 fun BackgroundWorkPanel(
@@ -56,7 +55,6 @@ fun BackgroundWorkPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .openCodeTapTarget()
                 .semantics(mergeDescendants = true) {
                     role = Role.Button
                     stateDescription = if (expanded) "Expanded" else "Collapsed"

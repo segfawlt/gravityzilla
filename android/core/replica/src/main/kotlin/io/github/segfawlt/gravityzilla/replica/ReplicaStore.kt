@@ -80,6 +80,13 @@ fun parseSnapshotCursorHeader(header: String?): Pair<Long, Long>? {
     return if (epoch >= 0L && seq >= 0L) epoch to seq else null
 }
 
+private const val RECENT_DURATION_WINDOW_MS = 2_000L
+
+private fun matchesRecentTurn(message: ChatMessage, startedAtMs: Long): Boolean =
+    message.role == MessageRole.ASSISTANT &&
+        message.createdAtMs > 0L &&
+        kotlin.math.abs(message.createdAtMs - startedAtMs) <= RECENT_DURATION_WINDOW_MS
+
 data class ReplicaSnapshot(
     val hubEpoch: Long = 0L,
     val lastSeq: Long = 0L,
@@ -97,7 +104,22 @@ data class ReplicaSnapshot(
     val savedModelEfforts: Map<String, EffortLevel> = emptyMap(),
     val runtimeConfig: PublicRuntimeConfig = PublicRuntimeConfig(),
     val hostHomeDir: String? = null,
+    val turnDurationsMs: Map<String, Long> = emptyMap(),
+    val recentSessionTurnDurationsMs: Map<SessionId, Pair<Long, Long>> = emptyMap(),
 ) {
+    fun turnDurationMsFor(sessionId: SessionId, message: ChatMessage): Long? {
+        turnDurationsMs["${sessionId.value}:${message.id}"]?.let { return it }
+        val recent = recentSessionTurnDurationsMs[sessionId]
+        if (recent != null &&
+            sessions[sessionId]?.phase != SessionPhase.WORKING &&
+            sessions[sessionId]?.phase != SessionPhase.WAITING_INPUT &&
+            matchesRecentTurn(message, recent.first)
+        ) {
+            return recent.second
+        }
+        return null
+    }
+
     fun sseCursor(): String? = if (hubEpoch > 0L) "$hubEpoch:$lastSeq" else null
 
     fun activeSessionsSorted(): List<SessionSummaryLite> =
@@ -174,12 +196,26 @@ class ReplicaStore(
 
     fun applyBootstrap(boot: BootstrapResponse) {
         synchronized(lock) {
+            val cur = _snapshot.value
             val sessionMap = boot.sessions.associateBy { it.id }
             hydratingSession = null
 
-            val prevDetail = _snapshot.value.activeDetail
+            val prevDetail = cur.activeDetail
+            val sameEpoch = (cur.hubEpoch != 0L && cur.hubEpoch == boot.hubEpoch) ||
+                (prevDetail != null && prevDetail.hubEpoch == boot.hubEpoch)
+            val liveSessionRawIds = if (sameEpoch) sessionMap.keys.mapTo(HashSet()) { it.value } else emptySet()
+            val preservedTurnDurations = if (sameEpoch) {
+                cur.turnDurationsMs.filterKeys { it.substringBefore(':') in liveSessionRawIds }
+            } else {
+                emptyMap()
+            }
+            val preservedRecentDurations = if (sameEpoch) {
+                cur.recentSessionTurnDurationsMs.filterKeys { it in sessionMap }
+            } else {
+                emptyMap()
+            }
             var nextDetail: SessionDetailEnvelope? = null
-            var nextThinking = _snapshot.value.liveThinkingMsgId
+            var nextThinking = cur.liveThinkingMsgId
             if (prevDetail != null && prevDetail.hubEpoch == boot.hubEpoch) {
                 val freshSummary = sessionMap[prevDetail.summary.id]
                 if (freshSummary != null) {
@@ -194,7 +230,7 @@ class ReplicaStore(
                 nextThinking = null
             }
 
-            _snapshot.value = ReplicaSnapshot(
+            var nextSnapshot = ReplicaSnapshot(
                 hubEpoch = boot.hubEpoch,
                 lastSeq = boot.snapshotSeq,
                 sessions = sessionMap,
@@ -211,7 +247,21 @@ class ReplicaStore(
                 savedModelEfforts = boot.savedModelEfforts,
                 runtimeConfig = boot.runtimeConfig,
                 hostHomeDir = boot.hostHomeDir,
+                turnDurationsMs = preservedTurnDurations,
+                recentSessionTurnDurationsMs = preservedRecentDurations,
             )
+            if (sameEpoch) {
+                for (freshSummary in boot.sessions) {
+                    val prevMsgs = if (prevDetail?.summary?.id == freshSummary.id) prevDetail.messages else null
+                    nextSnapshot = updateTurnDurations(
+                        snap = nextSnapshot,
+                        prevSummary = cur.sessions[freshSummary.id],
+                        nextSummary = freshSummary,
+                        detailMessages = prevMsgs,
+                    )
+                }
+            }
+            _snapshot.value = nextSnapshot
             btwStateVersion++
             coalescer?.recordStructureDirty(_snapshot.value)
         }
@@ -260,10 +310,9 @@ class ReplicaStore(
                 ?: envelope.snapshotSeq
 
             val nextEpoch = if (cur.hubEpoch == 0L) envelope.hubEpoch else cur.hubEpoch
-            val baseSummary = cur.sessions[envelope.summary.id]
-                ?.takeIf { it.rev > envelope.summary.rev }
-                ?: envelope.summary
-            val nextThinking = if (baseSummary.phase != SessionPhase.WORKING) {
+            val priorSummary = cur.sessions[envelope.summary.id]
+            val seedSummary = envelope.summary
+            val nextThinking = if (seedSummary.phase != SessionPhase.WORKING) {
                 null
             } else {
                 cur.liveThinkingMsgId
@@ -272,8 +321,8 @@ class ReplicaStore(
             _snapshot.value = cur.copy(
                 hubEpoch = nextEpoch,
                 lastSeq = maxOf(cur.lastSeq, effectiveSeq),
-                sessions = cur.sessions + (envelope.summary.id to baseSummary),
-                activeDetail = envelope.copy(summary = baseSummary, snapshotSeq = effectiveSeq),
+                sessions = cur.sessions + (envelope.summary.id to seedSummary),
+                activeDetail = envelope.copy(summary = seedSummary, snapshotSeq = effectiveSeq),
                 liveThinkingMsgId = nextThinking,
             )
 
@@ -287,16 +336,47 @@ class ReplicaStore(
 
             _snapshot.value.activeDetail?.let { latestDetail ->
                 val sid = latestDetail.summary.id
-                val existingSummary = _snapshot.value.sessions[sid]
-                val unifiedSummary = if (existingSummary != null && existingSummary.rev > latestDetail.summary.rev) {
-                    existingSummary
+                val replayedSummary = _snapshot.value.sessions[sid] ?: latestDetail.summary
+                val unifiedSummary = if (priorSummary != null && priorSummary.rev > replayedSummary.rev) {
+                    priorSummary
                 } else {
-                    latestDetail.summary
+                    replayedSummary
                 }
-                _snapshot.value = _snapshot.value.copy(
-                    sessions = _snapshot.value.sessions + (sid to unifiedSummary),
-                    activeDetail = latestDetail.copy(summary = unifiedSummary),
+                var reconciled = updateTurnDurations(
+                    snap = _snapshot.value,
+                    prevSummary = replayedSummary,
+                    nextSummary = unifiedSummary,
+                    detailMessages = latestDetail.messages,
                 )
+                var nextTurnDurations = reconciled.turnDurationsMs
+                var nextRecentDurations = reconciled.recentSessionTurnDurationsMs
+                val recent = nextRecentDurations[sid]
+                if (recent != null &&
+                    unifiedSummary.phase != SessionPhase.WORKING &&
+                    unifiedSummary.phase != SessionPhase.WAITING_INPUT
+                ) {
+                    val matchedMsg = latestDetail.messages.lastOrNull { matchesRecentTurn(it, recent.first) }
+                    if (matchedMsg != null) {
+                        val key = "${sid.value}:${matchedMsg.id}"
+                        if (key !in nextTurnDurations) {
+                            nextTurnDurations = putCapped(nextTurnDurations, key, recent.second)
+                        }
+                        nextRecentDurations = nextRecentDurations - sid
+                    }
+                }
+                val finalThinking = if (unifiedSummary.phase != SessionPhase.WORKING) {
+                    null
+                } else {
+                    reconciled.liveThinkingMsgId
+                }
+                reconciled = reconciled.copy(
+                    sessions = reconciled.sessions + (sid to unifiedSummary),
+                    activeDetail = latestDetail.copy(summary = unifiedSummary),
+                    liveThinkingMsgId = finalThinking,
+                    turnDurationsMs = nextTurnDurations,
+                    recentSessionTurnDurationsMs = nextRecentDurations,
+                )
+                _snapshot.value = reconciled
             }
             btwStateVersion++
             coalescer?.recordDirty(_snapshot.value, sessionId = envelope.summary.id, structureDirty = true)
@@ -327,9 +407,16 @@ class ReplicaStore(
             if (targetSid != null && hydrating != null && hydrating.first.value == targetSid) {
                 when (val p = env.payload) {
                     is HubPayload.SessionUpsert -> {
-                        _snapshot.value = _snapshot.value.copy(
-                            sessions = _snapshot.value.sessions + (p.session.id to p.session),
+                        val snapNow = _snapshot.value
+                        val prev = snapNow.sessions[p.session.id]
+                            ?: snapNow.activeDetail?.takeIf { it.summary.id == p.session.id }?.summary
+                        val updatedSnap = updateTurnDurations(
+                            snap = snapNow.copy(sessions = snapNow.sessions + (p.session.id to p.session)),
+                            prevSummary = prev,
+                            nextSummary = p.session,
+                            detailMessages = null,
                         )
+                        _snapshot.value = updatedSnap
                         hydrating.second.add(env)
                         coalescer?.recordDirty(_snapshot.value, sessionId = p.session.id)
                         return ReplicaEffect.None
@@ -401,11 +488,22 @@ class ReplicaStore(
             } else {
                 cur.liveThinkingMsgId
             }
-            _snapshot.value = cur.copy(
-                sessions = cur.sessions + (summary.id to summary),
-                activeDetail = nextDetail,
-                liveThinkingMsgId = nextThinking,
+            val detailMessages = if (cur.activeDetail?.summary?.id == summary.id) {
+                cur.activeDetail.messages
+            } else {
+                null
+            }
+            val updatedSnap = updateTurnDurations(
+                snap = cur.copy(
+                    sessions = cur.sessions + (summary.id to summary),
+                    activeDetail = nextDetail,
+                    liveThinkingMsgId = nextThinking,
+                ),
+                prevSummary = existing,
+                nextSummary = summary,
+                detailMessages = detailMessages,
             )
+            _snapshot.value = updatedSnap
             coalescer?.recordDirty(_snapshot.value, sessionId = summary.id)
         }
     }
@@ -567,16 +665,23 @@ class ReplicaStore(
             is HubPayload.SessionUpsert -> {
                 val sid = payload.session.id
                 val det = cur.activeDetail
+                val prev = cur.sessions[sid] ?: det?.takeIf { it.summary.id == sid }?.summary
                 val updateDet = det != null && det.summary.id == sid && !isStaleForDetail(det, hubEpoch, seq)
                 val nextThinking = if (updateDet && payload.session.phase != SessionPhase.WORKING) {
                     null
                 } else {
                     cur.liveThinkingMsgId
                 }
-                _snapshot.value = cur.copy(
-                    sessions = cur.sessions + (sid to payload.session),
-                    activeDetail = if (updateDet) det!!.copy(summary = payload.session) else det,
-                    liveThinkingMsgId = nextThinking,
+                val detailMessages = if (det != null && det.summary.id == sid) det.messages else null
+                _snapshot.value = updateTurnDurations(
+                    snap = cur.copy(
+                        sessions = cur.sessions + (sid to payload.session),
+                        activeDetail = if (updateDet) det!!.copy(summary = payload.session) else det,
+                        liveThinkingMsgId = nextThinking,
+                    ),
+                    prevSummary = prev,
+                    nextSummary = payload.session,
+                    detailMessages = detailMessages,
                 )
                 coalescer?.recordDirty(_snapshot.value, sessionId = sid)
                 ReplicaEffect.None
@@ -588,10 +693,13 @@ class ReplicaStore(
                     hydratingSession = null
                 }
                 val clearDetail = cur.activeDetail?.summary?.id == sid
+                val removedPrefix = "${sid.value}:"
                 _snapshot.value = cur.copy(
                     sessions = cur.sessions - sid,
                     activeDetail = if (clearDetail) null else cur.activeDetail,
                     liveThinkingMsgId = if (clearDetail) null else cur.liveThinkingMsgId,
+                    turnDurationsMs = cur.turnDurationsMs.filterKeys { !it.startsWith(removedPrefix) },
+                    recentSessionTurnDurationsMs = cur.recentSessionTurnDurationsMs - sid,
                 )
                 coalescer?.recordDirty(_snapshot.value, sessionId = sid, structureDirty = true)
                 ReplicaEffect.SessionRemoved(sid)
@@ -635,9 +743,15 @@ class ReplicaStore(
                                 payload.message.thought
                             else -> existing.thought
                         }
+                        val nextCreatedAtMs = if (payload.message.createdAtMs > 0L) {
+                            payload.message.createdAtMs
+                        } else {
+                            existing.createdAtMs
+                        }
                         val merged = existing.copy(
                             text = nextText,
                             thought = nextThought,
+                            createdAtMs = nextCreatedAtMs,
                             toolCalls = payload.message.toolCalls,
                             isRecovered = payload.message.isRecovered,
                         )
@@ -888,8 +1002,71 @@ class ReplicaStore(
         }
     }
 
+    private fun updateTurnDurations(
+        snap: ReplicaSnapshot,
+        prevSummary: SessionSummaryLite?,
+        nextSummary: SessionSummaryLite,
+        detailMessages: List<ChatMessage>?,
+    ): ReplicaSnapshot {
+        if (prevSummary == null || nextSummary.rev < prevSummary.rev) return snap
+        val prevActive = prevSummary.phase == SessionPhase.WORKING || prevSummary.phase == SessionPhase.WAITING_INPUT
+        val nextActive = nextSummary.phase == SessionPhase.WORKING || nextSummary.phase == SessionPhase.WAITING_INPUT
+        if (!prevActive && nextSummary.phase == SessionPhase.WORKING) {
+            return if (nextSummary.id in snap.recentSessionTurnDurationsMs) {
+                snap.copy(recentSessionTurnDurationsMs = snap.recentSessionTurnDurationsMs - nextSummary.id)
+            } else {
+                snap
+            }
+        }
+        val settled = prevActive && !nextActive && nextSummary.startedWorkAtMs == null
+        if (!settled) return snap
+        val startHostMs = prevSummary.startedWorkAtMs
+            ?: detailMessages?.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.createdAtMs?.takeIf { it > 0L }
+        val endHostMs = nextSummary.updatedAtMs
+        if (startHostMs == null || startHostMs <= 0L || endHostMs < startHostMs) {
+            return if (nextSummary.id in snap.recentSessionTurnDurationsMs) {
+                snap.copy(recentSessionTurnDurationsMs = snap.recentSessionTurnDurationsMs - nextSummary.id)
+            } else {
+                snap
+            }
+        }
+        val durationMs = endHostMs - startHostMs
+        val lastAsst = detailMessages?.lastOrNull { it.role == MessageRole.ASSISTANT }
+        return if (lastAsst != null) {
+            snap.copy(
+                turnDurationsMs = putCapped(snap.turnDurationsMs, "${nextSummary.id.value}:${lastAsst.id}", durationMs),
+                recentSessionTurnDurationsMs = snap.recentSessionTurnDurationsMs - nextSummary.id,
+            )
+        } else {
+            snap.copy(
+                recentSessionTurnDurationsMs = putCapped(
+                    snap.recentSessionTurnDurationsMs,
+                    nextSummary.id,
+                    startHostMs to durationMs,
+                ),
+            )
+        }
+    }
+
+    private fun <K, V> putCapped(map: Map<K, V>, key: K, value: V, maxSize: Int = MAX_TRACKED_DURATIONS): Map<K, V> {
+        val next = LinkedHashMap<K, V>(map.size + 1)
+        next.putAll(map)
+        next.remove(key)
+        next[key] = value
+        val iter = next.entries.iterator()
+        while (next.size > maxSize && iter.hasNext()) {
+            iter.next()
+            iter.remove()
+        }
+        return next
+    }
+
     private fun isStaleForDetail(det: SessionDetailEnvelope, hubEpoch: Long, seq: Long): Boolean =
         det.hubEpoch != hubEpoch || seq <= det.snapshotSeq
+
+    private companion object {
+        const val MAX_TRACKED_DURATIONS = 256
+    }
 
     private fun payloadSessionId(payload: HubPayload): String? = when (payload) {
         is HubPayload.SessionUpsert -> payload.session.id.value

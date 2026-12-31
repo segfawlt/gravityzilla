@@ -49,7 +49,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.markdown.MarkdownBlocksView
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.wire.BtwActionRequest
 import io.github.segfawlt.gravityzilla.wire.MessageRole
 
@@ -127,7 +126,7 @@ fun SideQuestionDrawerContent(
             }
             Box(
                 modifier = Modifier
-                    .openCodeTapTarget()
+                    .size(28.dp)
                     .clip(CircleShape)
                     .semantics { role = Role.Button }
                     .clickable { onClose() },
@@ -162,7 +161,6 @@ fun SideQuestionDrawerContent(
                 val chipShape = RoundedCornerShape(OpenCodeRadius.control)
                 Row(
                     modifier = Modifier
-                        .openCodeTapTarget()
                         .clip(chipShape)
                         .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.groupedCard)
                         .openCodeHairline(chipShape)
@@ -185,7 +183,7 @@ fun SideQuestionDrawerContent(
                     if (isSelected && caps.canCloseTab) {
                         Box(
                             modifier = Modifier
-                                .openCodeTapTarget()
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .semantics { role = Role.Button }
                                 .clickable { onAction(BtwActionRequest.CloseTab(tab.id)) },
@@ -205,7 +203,6 @@ fun SideQuestionDrawerContent(
                 val chipShape = RoundedCornerShape(OpenCodeRadius.control)
                 Row(
                     modifier = Modifier
-                        .openCodeTapTarget()
                         .clip(chipShape)
                         .background(colors.groupedCard)
                         .openCodeHairline(chipShape)
@@ -250,7 +247,7 @@ fun SideQuestionDrawerContent(
                 )
                 Box(
                     modifier = Modifier
-                        .openCodeTapTarget()
+                        .size(28.dp)
                         .clip(CircleShape)
                         .semantics { role = Role.Button }
                         .clickable { onDismissSummaryNotice() },

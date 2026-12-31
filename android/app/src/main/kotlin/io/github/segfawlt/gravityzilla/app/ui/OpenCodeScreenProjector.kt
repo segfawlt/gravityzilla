@@ -12,6 +12,7 @@ import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.ChatMessage
 import io.github.segfawlt.gravityzilla.wire.DialogRequest
 import io.github.segfawlt.gravityzilla.wire.ElicitationRequest
+import io.github.segfawlt.gravityzilla.wire.MarginSummary
 import io.github.segfawlt.gravityzilla.wire.MessageRole
 import io.github.segfawlt.gravityzilla.wire.SessionId
 import io.github.segfawlt.gravityzilla.wire.SessionPhase
@@ -164,6 +165,31 @@ sealed interface TranscriptToolItem {
 }
 
 @Immutable
+data class TurnActivitySummary(
+    val isWorking: Boolean,
+    val initialElapsedMs: Long,
+    val turnAnchorKey: String,
+    val durationMs: Long?,
+    val totalToolCount: Int,
+    val failedToolCount: Int,
+    val hasThought: Boolean,
+    val hasExpandableDetails: Boolean,
+) {
+    fun formatHeaderLabel(liveElapsedMs: Long = initialElapsedMs): String = when {
+        isWorking -> "Working ${OpenCodeScreenProjector.formatTurnDuration(liveElapsedMs)}"
+        durationMs != null -> "Worked ${OpenCodeScreenProjector.formatTurnDuration(durationMs)}"
+        totalToolCount > 0 -> {
+            val noun = if (totalToolCount == 1) "tool" else "tools"
+            "Worked · $totalToolCount $noun"
+        }
+        else -> "Thought"
+    }
+
+    val failureSuffix: String?
+        get() = if (failedToolCount > 0) " · $failedToolCount failed" else null
+}
+
+@Immutable
 sealed interface TranscriptEntry {
     val stableKey: String
 
@@ -179,6 +205,7 @@ sealed interface TranscriptEntry {
         val isStreamingThought: Boolean,
         val isStreamingText: Boolean,
         val toolItems: List<TranscriptToolItem>,
+        val turnActivity: TurnActivitySummary? = null,
     ) : TranscriptEntry
 
     data class SystemMessage(
@@ -193,6 +220,8 @@ data class OpenCodeTranscriptSlice(
     val hasOlder: Boolean,
     val loadingOlder: Boolean,
     val isWorking: Boolean,
+    val activeTurnInitialElapsedMs: Long = 0L,
+    val activeTurnAnchorKey: String = "",
 )
 
 @Immutable
@@ -453,6 +482,9 @@ object OpenCodeScreenProjector {
             verbosity = state.transcriptVerbosity,
             sessionCwd = viewed?.cwd,
             hostHomeDir = snap.hostHomeDir,
+            viewed = viewed,
+            fullMargin = detail?.fullMargin,
+            snap = snap,
         )
 
         val viewedId = viewed?.id?.value
@@ -505,9 +537,29 @@ object OpenCodeScreenProjector {
         verbosity: TranscriptVerbosity,
         sessionCwd: String?,
         hostHomeDir: String?,
+        viewed: SessionSummaryLite?,
+        fullMargin: MarginSummary?,
+        snap: io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot,
     ): OpenCodeTranscriptSlice {
         val entries = ArrayList<TranscriptEntry>(messages.size)
         val lastIdx = messages.lastIndex
+        val activeInitialElapsedMs: Long
+        val activeAnchorKey: String
+        if (isWorking) {
+            val startHostMs = viewed?.startedWorkAtMs
+                ?: messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.createdAtMs?.takeIf { it > 0L }
+            val latestHostMs = maxOf(viewed?.updatedAtMs ?: 0L, fullMargin?.lastStepAtMs ?: 0L)
+            activeInitialElapsedMs = if (startHostMs != null && startHostMs > 0L && latestHostMs >= startHostMs) {
+                latestHostMs - startHostMs
+            } else {
+                0L
+            }
+            val lastUserId = messages.lastOrNull { it.role == MessageRole.USER }?.id
+            activeAnchorKey = "${viewed?.id?.value.orEmpty()}:${lastUserId ?: viewed?.startedWorkAtMs ?: ""}"
+        } else {
+            activeInitialElapsedMs = 0L
+            activeAnchorKey = ""
+        }
 
         messages.forEachIndexed { idx, msg ->
             when (msg.role) {
@@ -537,9 +589,35 @@ object OpenCodeScreenProjector {
                         }
                     }
                     val thought = msg.thought
+                    val hasThought = !thought.isNullOrBlank()
                     val isLast = idx == lastIdx
+                    val isLastAssistantActive = isWorking && isLast
                     val isStreamingThought = isWorking && msg.id == liveThinkingMsgId
-                    val isStreamingText = isWorking && isLast && msg.role == MessageRole.ASSISTANT
+                    val isStreamingText = isLastAssistantActive && msg.role == MessageRole.ASSISTANT
+                    val totalTools = projectedTools.size
+                    val failedTools = projectedTools.count { it.isFailed }
+                    val turnActivity = if (
+                        verbosity == TranscriptVerbosity.Compact &&
+                        (isLastAssistantActive || hasThought || totalTools > 0)
+                    ) {
+                        val resolvedDurationMs = if (!isLastAssistantActive) {
+                            viewed?.id?.let { snap.turnDurationMsFor(it, msg) }
+                        } else {
+                            null
+                        }
+                        TurnActivitySummary(
+                            isWorking = isLastAssistantActive,
+                            initialElapsedMs = if (isLastAssistantActive) activeInitialElapsedMs else 0L,
+                            turnAnchorKey = if (isLastAssistantActive) activeAnchorKey else "done-${msg.id}",
+                            durationMs = resolvedDurationMs,
+                            totalToolCount = totalTools,
+                            failedToolCount = failedTools,
+                            hasThought = hasThought,
+                            hasExpandableDetails = hasThought || toolItems.isNotEmpty(),
+                        )
+                    } else {
+                        null
+                    }
 
                     entries += TranscriptEntry.AssistantMessage(
                         stableKey = "a-${msg.id}",
@@ -548,6 +626,7 @@ object OpenCodeScreenProjector {
                         isStreamingThought = isStreamingThought,
                         isStreamingText = isStreamingText,
                         toolItems = toolItems,
+                        turnActivity = turnActivity,
                     )
                 }
             }
@@ -557,6 +636,8 @@ object OpenCodeScreenProjector {
             hasOlder = hasOlder,
             loadingOlder = loadingOlder,
             isWorking = isWorking,
+            activeTurnInitialElapsedMs = activeInitialElapsedMs,
+            activeTurnAnchorKey = activeAnchorKey,
         )
     }
 
@@ -985,6 +1066,23 @@ object OpenCodeScreenProjector {
             lower.contains("5h") -> "5h"
             lower.contains("week") || lower == "wk" -> "wk"
             else -> trimmed
+        }
+    }
+
+    fun formatTurnDuration(durationMs: Long): String {
+        val totalSec = durationMs.coerceAtLeast(0L) / 1_000L
+        return when {
+            totalSec < 60L -> "${totalSec}s"
+            totalSec < 3_600L -> {
+                val m = totalSec / 60L
+                val s = totalSec % 60L
+                if (s == 0L) "${m}m" else "${m}m ${s}s"
+            }
+            else -> {
+                val h = totalSec / 3_600L
+                val m = (totalSec % 3_600L) / 60L
+                if (m == 0L) "${h}h" else "${h}h ${m}m"
+            }
         }
     }
 

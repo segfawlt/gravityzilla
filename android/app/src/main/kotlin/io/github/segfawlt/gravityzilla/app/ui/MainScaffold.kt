@@ -57,7 +57,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.motion.rememberReduceMotion
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.ui.readableColumn
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -346,7 +345,6 @@ private fun SessionHeaderBar(
         val titleModifier = if (!usesSidebar) {
             Modifier
                 .weight(1f)
-                .openCodeTapTarget()
                 .clip(titleShape)
                 .semantics(mergeDescendants = true) {
                     contentDescription = buildString {
@@ -497,7 +495,6 @@ private fun ServerConnectionPill(
     val pillShape = RoundedCornerShape(OpenCodeRadius.control)
     Row(
         modifier = Modifier
-            .openCodeTapTarget()
             .clip(pillShape)
             .background(colors.codeBand)
             .openCodeHairline(pillShape)

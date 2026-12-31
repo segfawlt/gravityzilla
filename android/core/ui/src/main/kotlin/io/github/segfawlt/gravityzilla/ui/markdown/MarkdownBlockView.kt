@@ -50,7 +50,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 
 private fun isSafeLinkScheme(url: String): Boolean {
     val lower = url.trim().lowercase()
@@ -314,7 +313,6 @@ fun MarkdownBlockView(
                 val headerModifier = if (hasBody) {
                     Modifier
                         .fillMaxWidth()
-                        .openCodeTapTarget()
                         .semantics(mergeDescendants = true) {
                             role = Role.Button
                             stateDescription = if (expanded) "Expanded" else "Collapsed"

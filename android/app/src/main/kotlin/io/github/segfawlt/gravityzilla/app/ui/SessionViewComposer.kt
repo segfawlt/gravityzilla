@@ -71,7 +71,6 @@ import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.fileIconByName
 import io.github.segfawlt.gravityzilla.ui.motion.motionPressable
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.wire.AttachmentPayload
 import io.github.segfawlt.gravityzilla.wire.EffortLevel
 import io.github.segfawlt.gravityzilla.wire.ModelEntry
@@ -510,7 +509,6 @@ private fun OnePickerChip(
     val shape = RoundedCornerShape(OpenCodeRadius.control)
     Row(
         modifier = Modifier
-            .openCodeTapTarget()
             .clip(shape)
             .background(colors.codeBand)
             .openCodeHairline(shape)
@@ -604,7 +602,6 @@ private fun OnePickerSheet(
                         style = OpenCodeTextStyles.caption2,
                         color = if (isSelected) colors.accent else colors.secondaryText,
                         modifier = Modifier
-                            .openCodeTapTarget()
                             .clip(shape)
                             .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
                             .openCodeHairline(shape)

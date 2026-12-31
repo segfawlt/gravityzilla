@@ -42,7 +42,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.wire.DialogRequest
 import io.github.segfawlt.gravityzilla.wire.ElicitField
 import io.github.segfawlt.gravityzilla.wire.ElicitFieldKind
@@ -428,7 +427,6 @@ private fun ElicitFieldInput(
                         style = OpenCodeTextStyles.caption2,
                         color = if (isSelected) colors.accent else colors.text,
                         modifier = Modifier
-                            .openCodeTapTarget()
                             .clip(chipShape)
                             .background(if (isSelected) colors.accent.copy(alpha = 0.16f) else colors.codeBand)
                             .openCodeHairline(chipShape)
@@ -489,7 +487,7 @@ private fun ToastDockCard(
             )
             Box(
                 modifier = Modifier
-                    .openCodeTapTarget()
+                    .size(28.dp)
                     .clip(CircleShape)
                     .semantics { role = Role.Button }
                     .clickable { onAction(toast.id, "dismiss", null) },

@@ -26,7 +26,6 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeShape
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import kotlinx.coroutines.delay
 
 @Composable
@@ -47,7 +46,6 @@ fun CodeCopyButton(
 
     Row(
         modifier = modifier
-            .openCodeTapTarget()
             .clip(OpenCodeShape.control)
             .semantics(mergeDescendants = true) { role = Role.Button }
             .clickable {

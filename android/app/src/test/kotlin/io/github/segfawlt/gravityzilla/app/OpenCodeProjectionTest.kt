@@ -442,6 +442,264 @@ class OpenCodeProjectionTest {
     }
 
     @Test
+    fun singleLineTurnActivityCollapsesAlternatingToolsAndFormatsDurations() {
+        assertEquals("0s", OpenCodeScreenProjector.formatTurnDuration(0L))
+        assertEquals("9s", OpenCodeScreenProjector.formatTurnDuration(9_900L))
+        assertEquals("1m", OpenCodeScreenProjector.formatTurnDuration(60_000L))
+        assertEquals("1m 15s", OpenCodeScreenProjector.formatTurnDuration(75_000L))
+        assertEquals("1h", OpenCodeScreenProjector.formatTurnDuration(3_600_000L))
+        assertEquals("1h 1m", OpenCodeScreenProjector.formatTurnDuration(3_660_000L))
+
+        val s = SessionSummaryLite(
+            id = SessionId("t1"),
+            rev = 1L,
+            title = "Single line",
+            cwd = "/tmp/repo",
+            phase = SessionPhase.IDLE,
+        )
+        val alternatingTools = listOf(
+            ToolCallView(id = "r1", kind = "read", verbDone = "Read", target = "/tmp/repo/1.kt", status = "completed"),
+            ToolCallView(id = "c1", kind = "execute", verbDone = "Ran", target = "ls", status = "completed"),
+            ToolCallView(id = "e1", kind = "edit", verbDone = "Edited", target = "/tmp/repo/1.kt", status = "completed"),
+            ToolCallView(id = "r2", kind = "read", verbDone = "Read", target = "/tmp/repo/missing.kt", status = "failed", errorPreview = "ENOENT"),
+            ToolCallView(id = "c2", kind = "execute", verbDone = "Ran", target = "pwd", status = "completed"),
+            ToolCallView(id = "e2", kind = "edit", verbDone = "Edited", target = "/tmp/repo/2.kt", status = "completed"),
+            ToolCallView(id = "r3", kind = "read", verbDone = "Read", target = "/tmp/repo/3.kt", status = "completed"),
+            ToolCallView(id = "c3", kind = "execute", verbDone = "Ran", target = "whoami", status = "completed"),
+            ToolCallView(id = "e3", kind = "edit", verbDone = "Edited", target = "/tmp/repo/3.kt", status = "completed"),
+            ToolCallView(id = "r4", kind = "read", verbDone = "Read", target = "/tmp/repo/4.kt", status = "completed"),
+        )
+        val msg = ChatMessage(
+            id = "m1",
+            role = MessageRole.ASSISTANT,
+            text = "All set.",
+            thought = "Inspecting workspace",
+            createdAtMs = 1_000L,
+            toolCalls = alternatingTools,
+        )
+
+        val timedProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(msg), emptyList()),
+                    turnDurationsMs = mapOf("t1:m1" to 14_200L),
+                ),
+            ),
+        )
+        val timedAssistant = timedProj.transcript.entries.single() as TranscriptEntry.AssistantMessage
+        val timedActivity = timedAssistant.turnActivity!!
+        assertFalse(timedActivity.isWorking)
+        assertEquals(14_200L, timedActivity.durationMs)
+        assertEquals("Worked 14s", timedActivity.formatHeaderLabel())
+        assertEquals(10, timedActivity.totalToolCount)
+        assertEquals(1, timedActivity.failedToolCount)
+        assertEquals(" · 1 failed", timedActivity.failureSuffix)
+        assertTrue(timedActivity.hasExpandableDetails)
+        assertEquals(10, timedAssistant.toolItems.size)
+
+        val coldProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(msg), emptyList()),
+                ),
+            ),
+        )
+        val coldActivity = (coldProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity!!
+        assertEquals(null, coldActivity.durationMs)
+        assertEquals("Worked · 10 tools", coldActivity.formatHeaderLabel())
+
+        val workingSummary = s.copy(
+            phase = SessionPhase.WORKING,
+            startedWorkAtMs = 1_000L,
+            updatedAtMs = 10_000L,
+        )
+        val workingProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to workingSummary),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, workingSummary, listOf(msg), emptyList()),
+                ),
+            ),
+        )
+        val workingActivity = (workingProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity!!
+        assertTrue(workingActivity.isWorking)
+        assertEquals(9_000L, workingActivity.initialElapsedMs)
+        assertEquals("Working 9s", workingActivity.formatHeaderLabel())
+        assertEquals(9_000L, workingProj.transcript.activeTurnInitialElapsedMs)
+
+        val emptyPlaceholderMsg = ChatMessage(
+            id = "m-empty",
+            role = MessageRole.ASSISTANT,
+            text = "",
+            thought = null,
+            createdAtMs = 5_000L,
+            toolCalls = emptyList(),
+        )
+        val noStartWorking = s.copy(phase = SessionPhase.WORKING, startedWorkAtMs = null, updatedAtMs = 0L)
+        val emptyProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to noStartWorking),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, noStartWorking, listOf(emptyPlaceholderMsg), emptyList()),
+                ),
+            ),
+        )
+        val emptyActivity = (emptyProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity!!
+        assertTrue(emptyActivity.isWorking)
+        assertEquals("Working 0s", emptyActivity.formatHeaderLabel())
+        assertFalse(emptyActivity.hasExpandableDetails)
+
+        val plainMsg = ChatMessage(id = "m-plain", role = MessageRole.ASSISTANT, text = "Done.", createdAtMs = 2_000L)
+        val plainProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(plainMsg), emptyList()),
+                ),
+            ),
+        )
+        assertEquals(null, (plainProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity)
+
+        val expandedProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Expanded,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(msg), emptyList()),
+                ),
+            ),
+        )
+        assertEquals(null, (expandedProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity)
+
+        // Stale prior-turn fullMargin.elapsedMs must NOT poison a newly started turn.
+        val staleMarginWorking = s.copy(phase = SessionPhase.WORKING, startedWorkAtMs = 201_500L, updatedAtMs = 200_000L)
+        val staleMarginProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to staleMarginWorking),
+                    activeDetail = SessionDetailEnvelope(
+                        hubEpoch = 1L,
+                        snapshotSeq = 1L,
+                        summary = staleMarginWorking,
+                        messages = listOf(
+                            ChatMessage(id = "u-1", role = MessageRole.USER, text = "first", createdAtMs = 100_000L),
+                            ChatMessage(id = "a-1", role = MessageRole.ASSISTANT, text = "done", createdAtMs = 100_000L),
+                            ChatMessage(id = "u-2", role = MessageRole.USER, text = "second", createdAtMs = 200_000L),
+                        ),
+                        btwTabs = emptyList(),
+                        fullMargin = MarginSummary(elapsedMs = 45_000L, lastStepAtMs = 100_000L),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(0L, staleMarginProj.transcript.activeTurnInitialElapsedMs)
+        assertEquals("t1:u-2", staleMarginProj.transcript.activeTurnAnchorKey)
+
+        // startedWorkAtMs == null with trailing UserMessage must not borrow older AssistantMessage createdAtMs.
+        val nullStartWorking = s.copy(phase = SessionPhase.WORKING, startedWorkAtMs = null, updatedAtMs = 10_810_000L)
+        val nullStartProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to nullStartWorking),
+                    activeDetail = SessionDetailEnvelope(
+                        hubEpoch = 1L,
+                        snapshotSeq = 1L,
+                        summary = nullStartWorking,
+                        messages = listOf(
+                            ChatMessage(id = "u-1", role = MessageRole.USER, text = "first", createdAtMs = 10_000L),
+                            ChatMessage(id = "a-1", role = MessageRole.ASSISTANT, text = "old", createdAtMs = 10_000L),
+                            ChatMessage(id = "u-2", role = MessageRole.USER, text = "second", createdAtMs = 10_810_000L),
+                        ),
+                        btwTabs = emptyList(),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(0L, nullStartProj.transcript.activeTurnInitialElapsedMs)
+
+        // activeAnchorKey stays anchored to trailing UserMessage across TurnDelta assistant append.
+        val afterDeltaProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to staleMarginWorking),
+                    activeDetail = SessionDetailEnvelope(
+                        hubEpoch = 1L,
+                        snapshotSeq = 1L,
+                        summary = staleMarginWorking,
+                        messages = listOf(
+                            ChatMessage(id = "u-2", role = MessageRole.USER, text = "second", createdAtMs = 200_000L),
+                            ChatMessage(id = "a-2", role = MessageRole.ASSISTANT, text = "working", createdAtMs = 200_500L),
+                        ),
+                        btwTabs = emptyList(),
+                    ),
+                ),
+            ),
+        )
+        assertEquals("t1:u-2", afterDeltaProj.transcript.activeTurnAnchorKey)
+
+        // Singular tool label, thought-only label, and ignoring 24h margin lastStepAtMs cold fallback.
+        val oneToolMsg = ChatMessage(
+            id = "m-one",
+            role = MessageRole.ASSISTANT,
+            text = "done",
+            createdAtMs = 10_000L,
+            toolCalls = listOf(ToolCallView(id = "r1", kind = "read", verbDone = "Read", target = "A.kt", status = "completed")),
+        )
+        val oneToolProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(
+                        hubEpoch = 1L,
+                        snapshotSeq = 1L,
+                        summary = s,
+                        messages = listOf(oneToolMsg),
+                        btwTabs = emptyList(),
+                        fullMargin = MarginSummary(lastStepAtMs = 7_210_000L),
+                    ),
+                ),
+            ),
+        )
+        val oneToolActivity = (oneToolProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity!!
+        assertEquals("Worked · 1 tool", oneToolActivity.formatHeaderLabel())
+
+        val thoughtOnlyMsg = ChatMessage(id = "m-th", role = MessageRole.ASSISTANT, text = "done", thought = "hmm", createdAtMs = 10_000L)
+        val thoughtOnlyProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(thoughtOnlyMsg), emptyList()),
+                ),
+            ),
+        )
+        val thoughtActivity = (thoughtOnlyProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).turnActivity!!
+        assertEquals("Thought", thoughtActivity.formatHeaderLabel())
+    }
+
+    @Test
     fun sideQuestionMultiTabAndRequestDockProjectCorrectlyWithoutMargin() {
         val s = SessionSummaryLite(id = SessionId("s1"), rev = 1L, title = "Main")
         val tab1 = BtwTab(id = "b1", index = 0, modelName = "claude", messages = emptyList(), working = false)

@@ -63,7 +63,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 import io.github.segfawlt.gravityzilla.app.ConnectionStatus
 import io.github.segfawlt.gravityzilla.ui.OpenCodeAlertDialog
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
@@ -818,7 +817,6 @@ private fun DrawerPanelContent(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .openCodeTapTarget()
                     .clip(pillShape)
                     .background(colors.groupedCard)
                     .openCodeHairline(pillShape)
@@ -853,7 +851,6 @@ private fun DrawerPanelContent(
             }
             Box(
                 modifier = Modifier
-                    .openCodeTapTarget()
                     .size(34.dp)
                     .clip(CircleShape)
                     .background(colors.groupedCard)
@@ -1207,7 +1204,7 @@ private fun SessionDrawerRowItem(
             }
             Box(
                 modifier = Modifier
-                    .openCodeTapTarget()
+                    .size(32.dp)
                     .clip(CircleShape)
                     .semantics {
                         role = Role.Button
