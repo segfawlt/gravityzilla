@@ -18,7 +18,7 @@ use crate::theme::ThemeStyles;
 
 use dialogs::{
     render_attachment_preview_modal, render_confirm_delete_modal, render_home_dir_guard_modal,
-    render_inbox_overlay, render_keymap_help_modal, render_rename_modal,
+    render_inbox_overlay, render_keymap_help_modal, render_new_chat_modal, render_rename_modal,
     render_saved_acp_sessions_modal, render_topics_modal, render_used_modal,
 };
 use folder_picker::render_folder_picker_modal;
@@ -116,6 +116,9 @@ pub fn render_modal(
         } => render_saved_acp_sessions_modal(frame, area, entries, *cursor_idx, th),
         AppModal::HomeDirGuard { selected_idx } => {
             render_home_dir_guard_modal(frame, area, *selected_idx, th, hit_map)
+        }
+        AppModal::NewChat { selected_idx } => {
+            render_new_chat_modal(frame, area, replica, view, *selected_idx, th, hit_map)
         }
         AppModal::Usage(us) => {
             render_usage_modal(frame, area, replica, view, us, th, now_ms, hit_map)

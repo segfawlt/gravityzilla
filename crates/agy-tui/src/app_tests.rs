@@ -2717,6 +2717,7 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
         selected_idx: 0,
         started_in_folder_mode: true,
         return_to_web_chat: false,
+        preserve_draft: true,
         last_click: None,
     });
     let fp_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
@@ -5995,9 +5996,13 @@ fn draft_chat_stays_local_across_sse_and_bootstrap_and_supports_pre_send_control
         },
     ];
 
-    // Alt+N opens local draft with zero hub commands.
-    let new_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), 1_000);
+    // Alt+N opens the compact New Chat popup; Enter confirms into a local draft with zero hub commands.
+    let popup_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), 1_000);
+    assert!(popup_cmds.is_empty());
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 0 });
+    let new_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_001);
     assert!(new_cmds.is_empty());
+    assert_eq!(app.modal, AppModal::None);
     assert!(app.view.is_draft());
     assert_eq!(app.view.viewed_session_id(), None);
 
@@ -10054,4 +10059,398 @@ fn global_alt_shift_conflict_chords_and_delete_bypass() {
         app.modal,
         AppModal::ModelPicker(ref mp) if mp.show_hidden_providers == initial_show_hidden
     ));
+}
+
+#[test]
+fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("agy-new-chat-modal-{}-{uniq}", std::process::id()));
+    let home = base.join("home");
+    let repo_a = base.join("repo-a");
+    let repo_b = base.join("repo-b");
+    let unrelated = base.join("unrelated-default");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::create_dir_all(&unrelated).unwrap();
+
+    let mut s1 = sample_session("s1", 1, "Alpha");
+    s1.cwd = repo_a.display().to_string();
+    let mut app = App::with_home_dir(unrelated.display().to_string(), Some(home.clone()));
+    let _ = app.apply_bootstrap(BootstrapResponse {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        sessions: vec![s1.clone()],
+        models: Vec::new(),
+        pinned_model_ids: Vec::new(),
+        quota: QuotaSnapshot::default(),
+        active_toasts: Vec::new(),
+        toast_inbox: Vec::new(),
+        pending_dialogs: Vec::new(),
+        pending_elicitations: Vec::new(),
+        web_chats: Vec::new(),
+        available_commands: Vec::new(),
+        saved_model_efforts: Default::default(),
+        runtime_config: PublicRuntimeConfig::default(),
+        host_home_dir: None,
+        host_name: None,
+    });
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let modal_bg = crate::theme::to_ratatui_color(th.palette.modal_bg);
+    let selected_bg = crate::theme::to_ratatui_color(th.palette.selected_bg);
+    let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+    let plain = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let render_at = |app: &mut App, w: u16, h: u16| -> (String, ratatui::buffer::Buffer) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut txt = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                txt.push_str(buf[(x, y)].symbol());
+            }
+            txt.push('\n');
+        }
+        (txt, buf)
+    };
+
+    // 1. Alt+N opens popup defaulted to New chat here; render checks bg integrity, left-truncation, and hitboxes.
+    assert!(app.handle_key(alt('n'), 1_000).is_empty());
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 0 });
+    let (screen, buf) = render_at(&mut app, 100, 28);
+    assert!(screen.contains("New Chat"));
+    assert!(
+        screen.contains("repo-a"),
+        "expected leaf folder name to stay visible:\n{screen}"
+    );
+    assert!(screen.contains("[1] New chat here"));
+    assert!(screen.contains("[2] Choose folder"));
+    let modal_rect = app.view.hit_map.new_chat_modal_rect.expect("new_chat_modal_rect");
+    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 2);
+    for y in modal_rect.y..modal_rect.y + modal_rect.height {
+        for x in modal_rect.x..modal_rect.x + modal_rect.width {
+            let bg = buf[(x, y)].bg;
+            assert!(
+                bg == modal_bg || bg == selected_bg,
+                "modal cell ({x},{y}) leaked bg {bg:?}"
+            );
+        }
+    }
+
+    // Narrow render (30x6), mouse wheel navigation, and no_bg render stay safe.
+    let (narrow_screen, _) = render_at(&mut app, 30, 6);
+    assert!(narrow_screen.contains("[1] New chat here"));
+    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 2);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_002,
+    );
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 1 });
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_004,
+    );
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 0 });
+    let mut no_bg_pal = th.palette.clone();
+    no_bg_pal.no_bg = true;
+    let no_bg_th = crate::theme::ThemeStyles::from_palette(no_bg_pal);
+    let mut no_bg_term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    no_bg_term
+        .draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &no_bg_th, 1_005);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+    let r0_nobg = app.view.hit_map.new_chat_hitboxes[0].0;
+    assert!(
+        no_bg_term.backend().buffer()[(r0_nobg.x, r0_nobg.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+
+    // Dismissals: Esc, q, repeat Alt+N, and outside click.
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_010).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.handle_key(alt('n'), 1_020).is_empty());
+    assert!(app.handle_key(plain('q'), 1_025).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.handle_key(alt('n'), 1_030).is_empty());
+    assert!(app.handle_key(alt('n'), 1_035).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.handle_key(alt('n'), 1_040).is_empty());
+    let _ = render_at(&mut app, 100, 28);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_045,
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    // Home-formatted folder display and immediate shortcuts: Enter, 1, n.
+    let _ = app.open_draft_session_in_cwd(home.display().to_string(), None, false);
+    assert!(app.handle_key(alt('n'), 1_050).is_empty());
+    let (home_screen, _) = render_at(&mut app, 100, 28);
+    assert!(home_screen.contains("Folder  ~"));
+    for confirm_key in [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        plain('1'),
+        plain('n'),
+    ] {
+        assert!(app.handle_key(alt('n'), 1_060).is_empty());
+        assert!(app.handle_key(confirm_key, 1_065).is_empty());
+        assert_eq!(app.modal, AppModal::None);
+        assert!(app.view.is_draft());
+        assert_eq!(app.view.draft().unwrap().cwd, home.display().to_string());
+    }
+
+    // 2. Choice 2 shortcuts (2, o, Alt+O) open FolderPicker with preserve_draft == false.
+    for key in [plain('2'), plain('o'), alt('o')] {
+        assert!(app.handle_key(alt('n'), 1_070).is_empty());
+        let cmds = app.handle_key(key, 1_075);
+        assert!(matches!(cmds.as_slice(), [HubCommand::FetchFolders { .. }]));
+        assert!(matches!(
+            &app.modal,
+            AppModal::FolderPicker(fp) if !fp.preserve_draft && fp.started_in_folder_mode
+        ));
+        app.modal = AppModal::None;
+    }
+
+    // Worktree creation via FolderPicker -w <slug> opens blank draft.
+    assert!(app.handle_key(alt('n'), 1_080).is_empty());
+    let _ = app.handle_key(plain('2'), 1_082);
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.query = format!("{} -w my-wt", repo_b.display());
+        fp.filtered.clear();
+    }
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_084).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(app.view.draft().unwrap().cwd, repo_b.display().to_string());
+    assert_eq!(
+        app.view.draft().unwrap().auto_worktree_slug.as_deref(),
+        Some("my-wt")
+    );
+
+    // 3. Draft isolation catch: Alt+N -> Choose folder starts blank (even from ~),
+    // cancelling preserves old text, and direct Alt+O preserves old draft text.
+    for start_dir in [&repo_a, &home] {
+        let _ = app.open_draft_session_in_cwd(start_dir.display().to_string(), None, false);
+        app.view.composer_editor.set_text("old unsent text");
+        app.view.queued_attachments.push(AttachmentPayload {
+            mime_type: "text/plain".into(),
+            filename: "note.txt".into(),
+            base64_data: "aGk=".into(),
+        });
+
+        // Cancel Alt+N keeps draft intact.
+        assert!(app.handle_key(alt('n'), 1_100).is_empty());
+        assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_102).is_empty());
+        assert_eq!(app.view.composer_editor.text, "old unsent text");
+        assert_eq!(app.view.queued_attachments.len(), 1);
+
+        // Cancel FolderPicker opened from Alt+N keeps draft intact.
+        assert!(app.handle_key(alt('n'), 1_104).is_empty());
+        let _ = app.handle_key(plain('2'), 1_106);
+        assert!(app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_108).is_empty());
+        assert_eq!(app.view.composer_editor.text, "old unsent text");
+        assert_eq!(app.view.queued_attachments.len(), 1);
+
+        // Confirming FolderPicker opened from Alt+N starts blank.
+        assert!(app.handle_key(alt('n'), 1_110).is_empty());
+        let _ = app.handle_key(plain('2'), 1_112);
+        if let AppModal::FolderPicker(ref mut fp) = app.modal {
+            fp.query = repo_b.display().to_string();
+            fp.filtered.clear();
+        }
+        assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_114).is_empty());
+        assert_eq!(app.view.draft().unwrap().cwd, repo_b.display().to_string());
+        assert_eq!(app.view.composer_editor.text, "");
+        assert!(app.view.queued_attachments.is_empty());
+    }
+
+    // Direct Alt+O on draft still preserves unsent text + attachment.
+    let _ = app.open_draft_session_in_cwd(repo_a.display().to_string(), None, false);
+    app.view.composer_editor.set_text("keep me");
+    app.view.queued_attachments.push(AttachmentPayload {
+        mime_type: "text/plain".into(),
+        filename: "keep.txt".into(),
+        base64_data: "aGk=".into(),
+    });
+    let alt_o_cmds = app.handle_key(alt('o'), 1_120);
+    assert!(matches!(
+        alt_o_cmds.as_slice(),
+        [HubCommand::FetchFolders { cwd: Some(c), .. }] if c == &repo_a.display().to_string()
+    ));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.preserve_draft
+    ));
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.query = "../repo-b".into();
+        fp.filtered.clear();
+    }
+    // 4. Draft path catch: typing, Tab completion, and confirming relative path resolve against active draft cwd (repo-a), not default_cwd.
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.filtered = vec![agy_protocol::wire::FolderCandidateDto {
+            cwd: repo_a.display().to_string(),
+            display_path: repo_a.display().to_string(),
+            name: "repo-a".into(),
+            source: agy_protocol::wire::FolderSourceDto::Current,
+            session_count: 1,
+            last_modified_ms: 0,
+            recent_titles: Vec::new(),
+            markers: Vec::new(),
+        }];
+        fp.selected_idx = 0;
+    }
+    let tab_cmds = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 1_120);
+    assert!(matches!(
+        tab_cmds.as_slice(),
+        [HubCommand::FetchFolders { cwd: Some(c), .. }] if c == &repo_a.display().to_string()
+    ));
+    let type_cmds = app.handle_key(plain('/'), 1_121);
+    assert!(matches!(
+        type_cmds.as_slice(),
+        [HubCommand::FetchFolders { cwd: Some(c), .. }] if c == &repo_a.display().to_string()
+    ));
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.query = "../repo-b".into();
+        fp.filtered.clear();
+    }
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_122).is_empty());
+    assert_eq!(
+        app.view.draft().unwrap().cwd,
+        repo_a.join("../repo-b").display().to_string()
+    );
+    assert_eq!(app.view.composer_editor.text, "keep me");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+
+    // 5. Single-click rows confirm immediately.
+    let _ = app.open_draft_session_in_cwd(repo_a.display().to_string(), None, false);
+    app.view.composer_editor.set_text("click test");
+    assert!(app.handle_key(alt('n'), 1_130).is_empty());
+    let _ = render_at(&mut app, 100, 28);
+    let r0 = app.view.hit_map.new_chat_hitboxes[0].0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r0.x,
+            row: r0.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_132,
+    );
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.is_draft());
+    assert_eq!(app.view.composer_editor.text, "");
+
+    assert!(app.handle_key(alt('n'), 1_134).is_empty());
+    let _ = render_at(&mut app, 100, 28);
+    let r1 = app.view.hit_map.new_chat_hitboxes[1].0;
+    let click1_cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r1.x,
+            row: r1.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_136,
+    );
+    assert!(matches!(click1_cmds.as_slice(), [HubCommand::FetchFolders { .. }]));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if !fp.preserve_draft
+    ));
+    app.modal = AppModal::None;
+
+    // Leader n (chat and non-board_only Board) opens NewChat modal.
+    app.modal = AppModal::Leader { group_filter: None };
+    assert!(app.handle_key(plain('n'), 1_140).is_empty());
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 0 });
+    app.modal = AppModal::None;
+
+    app.view.fullscreen_board = true;
+    app.modal = AppModal::Leader { group_filter: None };
+    assert!(app.handle_key(plain('n'), 1_142).is_empty());
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 0 });
+    app.modal = AppModal::None;
+    app.view.fullscreen_board = false;
+
+    // Direct shortcuts stay direct: /new, LeftSessions n, SessionSwitcher n.
+    assert!(
+        app.dispatch_slash_command(
+            SlashCommand::NewSession {
+                path: None,
+                worktree_slug: None,
+            },
+            1_150,
+        )
+        .is_empty()
+    );
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.is_draft());
+
+    app.set_focus(FocusPane::LeftSessions);
+    assert!(app.handle_key(plain('n'), 1_152).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.is_draft());
+
+    app.open_switcher("", 1_154);
+    assert!(app.handle_key(plain('n'), 1_156).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.is_draft());
+
+    app.open_switcher(">new", 1_157);
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_158).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert!(app.view.is_draft());
+
+    // board_only mode blocks Alt+N and Board Leader n with existing status notice.
+    app.view.fullscreen_board = true;
+    app.view.board_only = true;
+    app.view.status_banner = None;
+    assert!(app.handle_key(alt('n'), 1_160).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Cannot open a draft chat in board-only mode.")
+    );
+    app.view.status_banner = None;
+    app.modal = AppModal::Leader { group_filter: None };
+    assert!(app.handle_key(plain('n'), 1_162).is_empty());
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(
+        app.view.status_banner.as_deref(),
+        Some("Cannot open a draft chat in board-only mode.")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -14,6 +14,7 @@ pub struct FolderPickerState {
     pub selected_idx: usize,
     pub started_in_folder_mode: bool,
     pub return_to_web_chat: bool,
+    pub preserve_draft: bool,
     pub last_click: Option<(usize, u64)>,
 }
 
@@ -151,6 +152,9 @@ pub enum AppModal {
         cursor_idx: usize,
     },
     HomeDirGuard {
+        selected_idx: usize,
+    },
+    NewChat {
         selected_idx: usize,
     },
     Usage(UsageModalState),

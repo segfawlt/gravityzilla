@@ -76,6 +76,28 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                             return crate::input::modals::confirm_home_dir_guard_choice(app, idx, now_ms);
                         }
                     }
+                    AppModal::NewChat { selected_idx } => {
+                        if app
+                            .view
+                            .hit_map
+                            .new_chat_modal_rect
+                            .is_some_and(|r| !rect_contains(r, col, row))
+                        {
+                            app.modal = AppModal::None;
+                            return Vec::new();
+                        }
+                        let hit = app
+                            .view
+                            .hit_map
+                            .new_chat_hitboxes
+                            .iter()
+                            .find(|(r, _)| rect_contains(*r, col, row))
+                            .map(|(_, idx)| *idx);
+                        if let Some(idx) = hit {
+                            *selected_idx = idx;
+                            return crate::input::modals::confirm_new_chat_choice(app, idx, now_ms);
+                        }
+                    }
                     AppModal::FolderPicker(fp) => {
                         let hit = app
                             .view

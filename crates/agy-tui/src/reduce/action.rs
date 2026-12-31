@@ -416,9 +416,39 @@ pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
     };
 }
 
-pub(crate) fn open_folder_picker(app: &mut App,
+pub(crate) fn open_new_chat_modal(app: &mut App) -> Vec<HubCommand> {
+    if app.view.board_only {
+        app.view.status_banner = Some("Cannot open a draft chat in board-only mode.".to_string());
+        return Vec::new();
+    }
+    app.view.cancel_divider_drag();
+    app.view.drag_selection.active = false;
+    app.view.visual_select.clear();
+    collapse_elicitation_modal(app);
+    app.modal = AppModal::NewChat { selected_idx: 0 };
+    Vec::new()
+}
+
+pub(crate) fn open_folder_picker(
+    app: &mut App,
     started_in_folder_mode: bool,
     return_to_web_chat: bool,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    open_folder_picker_with_draft_mode(
+        app,
+        started_in_folder_mode,
+        return_to_web_chat,
+        true,
+        now_ms,
+    )
+}
+
+pub(crate) fn open_folder_picker_with_draft_mode(
+    app: &mut App,
+    started_in_folder_mode: bool,
+    return_to_web_chat: bool,
+    preserve_draft: bool,
     _now_ms: u64,
 ) -> Vec<HubCommand> {
     app.view.cancel_divider_drag();
@@ -437,6 +467,7 @@ pub(crate) fn open_folder_picker(app: &mut App,
         selected_idx: 0,
         started_in_folder_mode,
         return_to_web_chat,
+        preserve_draft,
         last_click: None,
     });
     vec![HubCommand::FetchFolders {
@@ -1015,6 +1046,10 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
     }
 
     match &mut app.modal {
+        AppModal::NewChat { selected_idx } => {
+            let step = delta.signum();
+            *selected_idx = (*selected_idx as isize + step).clamp(0, 1) as usize;
+        }
         AppModal::FolderPicker(fp) => {
             let len = fp.filtered.len();
             if len > 0 {
