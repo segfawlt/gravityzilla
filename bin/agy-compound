@@ -968,7 +968,14 @@ def _is_worker_session(cid: str, payload: dict[str, Any] | None, first_prompt: s
     if isinstance(payload, dict) and (payload.get("parentConversationId") or payload.get("isSubagent")):
         return True
     fp = (first_prompt or "").lstrip()
+    fp_body = re.sub(r"^<USER_REQUEST>\s*", "", fp)
     if any(tok in fp[:300] for tok in ("[AGY_INTERNAL_WORKER]", "<SWARM", "You are the Persistent Advisor")):
+        return True
+    if fp_body.startswith("You are answering a read-only /btw side question"):
+        return True
+    last_in = (str(payload.get("lastUserInput") or "") if isinstance(payload, dict) else "").lstrip()
+    last_body = re.sub(r"^<USER_REQUEST>\s*", "", last_in)
+    if last_body.startswith("You are answering a read-only /btw side question"):
         return True
     if first_system and "# Repository Memory" not in first_system and re.search(r"sender=[0-9a-fA-F-]{8,}", first_system):
         return True
@@ -2337,7 +2344,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             text=True,
             timeout=60,
             cwd=str(repo_root),
-            env={**os.environ, "AGY_HOOK_INTERNAL": "1", "WSL_INTEROP": "1"},
+            env={**os.environ, "AGY_HOOK_INTERNAL": "1"},
         )
         raw = (proc.stdout or "").strip()
         display_out = raw
@@ -2392,14 +2399,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  state: enabled={st.get('enabled')} mode={st.get('mode')} model={st.get('model')}")
 
     # 1. Hook registration check
-    mem_hooks = HOME / ".gemini" / "config" / "plugins" / "memory" / "hooks.json"
+    compound_hooks = HOME / ".gemini" / "config" / "plugins" / "compound" / "hooks.json"
     hook_ok = False
-    if mem_hooks.is_file():
+    if compound_hooks.is_file():
         with contextlib.suppress(Exception):
-            hj = json.loads(mem_hooks.read_text(encoding="utf-8"))
-            stop_list = (hj.get("repo-memory") or {}).get("Stop") or []
+            hj = json.loads(compound_hooks.read_text(encoding="utf-8"))
+            stop_list = (hj.get("compound") or {}).get("Stop") or []
             hook_ok = any("agy-compound stop-hook" in str(h.get("command") or "") for h in stop_list if isinstance(h, dict))
-    print(f"  hook wiring ({mem_hooks}): {'OK' if hook_ok else 'MISSING agy-compound stop-hook'}")
+    print(f"  hook wiring ({compound_hooks}): {'OK' if hook_ok else 'MISSING agy-compound stop-hook'}")
     if not hook_ok:
         problems += 1
 

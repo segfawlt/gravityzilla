@@ -1,0 +1,7 @@
+{
+  "name": "compound",
+  "displayName": "Compound Learnings & Postmortem Gate",
+  "version": "1.0.0",
+  "description": "Stop-hook gate and archiver for verified repo postmortems under docs/learnings/.",
+  "suggestedPrompts": []
+}

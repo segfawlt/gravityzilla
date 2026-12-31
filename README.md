@@ -43,8 +43,8 @@ gravityzilla/
 │   ├── mcp_config.json          # Base MCP config
 │   ├── skills/                  # 30 portable cross-agent skills (29 core + ship; linked into ~/.agents/skills/ and agy)
 │   ├── agy-skills/              # 5 Antigravity-only skills (linked into ~/.gemini/{config,antigravity-cli}/skills/)
-│   └── plugins/                 # Headless agy plugins: pstack, margin, diagnostics, rtk, watchdog, stats, playwright
-├── bin/                         # agy-pstack, agy-compound, agy-diagnostics, agy-watch, agy-stats, git-wt-sync
+│   └── plugins/                 # Headless agy plugins: pstack, margin, diagnostics, compound, rtk, stats, playwright
+├── bin/                         # agy-pstack, agy-compound, agy-diagnostics, agy-stats, git-wt-sync
 ├── config-extra/                # agy-pstack, rtk, and agy-stats config templates
 └── templates/                   # agy CLI settings.json template
 ```
@@ -57,11 +57,10 @@ gravityzilla/
 | :--- | :--- | :--- |
 | **Rules & Settings** | `config/GEMINI.md` | Pair-programming contract, `caveman lite` style, Git hygiene, safe `settings.json` template |
 | **pstack Router** | `agy-pstack`, `config/plugins/pstack/` | `<15 ms` opt-in `/poteto-mode` & `/pstack` router (`off` by default; per-chat lock, lenses) + `poteto-agent` / `comment-sicko` subagents |
-| **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + detached Flash topic/outcome workers writing `.system_generated/margin/*.json` |
+| **Margin Producer** | `config/plugins/margin/` | Headless `margin_intent` MCP tool + standalone `Stop` hook & topic/outcome workers writing `.system_generated/margin/*.json` |
 | **Diagnostics** | `agy-diagnostics` | `<50 ms` post-edit syntax checks (`PreInvocation` ephemeral inject + `Stop` safety net) |
-| **Compound** | `agy-compound` | Captures durable verified bug fixes and postmortems in repo `docs/learnings/` |
-| **RTK** | `rtk-safe-hook.py` | Reuses or downloads latest `rtk-ai/rtk` + Git/Shell safety gate (blocks `.env`, bad worktrees) |
-| **Watchdog** *(opt-in)* | `agy-watch` | Loop circuit-breaker (`>=3` identical calls), `ABAB` oscillation, error thrash, hang cleanup (disabled by default) |
+| **Compound** | `agy-compound`, `config/plugins/compound/` | `Stop` hook plugin (`~/.gemini/config/plugins/compound`) and archiver for verified bug fixes in repo `docs/learnings/` |
+| **RTK** | `rtk-safe-hook.py` | Reuses or downloads latest `rtk-ai/rtk` + Git/Shell safety gate (blocks `.env`, credentials, bad worktrees) |
 | **Stats** *(opt-in)* | `agy-stats` | Zero-LLM `/stats` slash commands (`5h`, `today`, `days`, `quota`) + web dashboard (`:3872`) |
 | **Playwright** *(opt-in)* | `config/plugins/playwright/` | On-demand browser audit MCP (disabled by default) |
 
@@ -146,7 +145,6 @@ bash -n install.sh
 node --test config/plugins/margin/tests/*.test.mjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/pstack/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/diagnostics/tests -v
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/watchdog/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/rtk/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s config/plugins/stats/tests -v
 ```

@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 try:
     import tomllib
@@ -36,7 +39,7 @@ except ImportError:  # Python < 3.11
     tomllib = None  # type: ignore[assignment]
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DIAG_HOME = Path(
     os.environ.get("AGY_DIAGNOSTICS_HOME") or (Path.home() / ".agents" / "diagnostics")
@@ -206,11 +209,45 @@ def load_state() -> dict[str, Any]:
     return state
 
 
+@contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def save_state(state: dict[str, Any]) -> None:
     ensure_dirs()
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    _atomic_write_text(STATE_FILE, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def update_state(mutator: Any) -> dict[str, Any]:
+    with file_lock(STATE_FILE.with_suffix(".lock")):
+        fresh = load_state()
+        mutator(fresh)
+        save_state(fresh)
+        return fresh
 
 
 def sanitize_cid(cid: str) -> str:
@@ -222,10 +259,16 @@ def pending_path(cid: str) -> Path:
     return PENDING_DIR / f"{sanitize_cid(cid)}.json"
 
 
+def pending_lock_path(cid: str) -> Path:
+    ensure_dirs()
+    return PENDING_DIR / f"{sanitize_cid(cid)}.lock"
+
+
 def load_pending(cid: str) -> dict[str, Any]:
     fp = pending_path(cid)
     base: dict[str, Any] = {
         "last_user_input": "",
+        "last_initial_steps": None,
         "stop_continuations": 0,
         "pending_inject": {},
         "active_unfixed": {},
@@ -252,9 +295,7 @@ def save_pending(cid: str, data: dict[str, Any]) -> None:
         except Exception:
             pass
         return
-    tmp = fp.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(fp)
+    _atomic_write_text(fp, json.dumps(data, indent=2) + "\n")
 
 
 def log_event(message: str) -> None:
@@ -944,6 +985,14 @@ def cmd_post_tool_hook(_args: argparse.Namespace) -> int:
         return 0
 
     target = Path(raw_path).expanduser()
+    if not target.is_absolute():
+        raw_cwd = str(payload.get("cwd") or payload.get("workspacePath") or "").strip()
+        if not raw_cwd:
+            wpaths = payload.get("workspacePaths")
+            if isinstance(wpaths, list) and wpaths:
+                raw_cwd = str(wpaths[0] or "").strip()
+        if raw_cwd:
+            target = Path(raw_cwd).expanduser() / target
     try:
         abs_str = str(target.resolve())
     except Exception:
@@ -954,35 +1003,40 @@ def cmd_post_tool_hook(_args: argparse.Namespace) -> int:
     checked, issue = check_file(Path(abs_str), disabled)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-    pend = load_pending(cid)
-    if checked:
-        state["checks_run"] = int(state.get("checks_run", 0)) + 1
+    with file_lock(pending_lock_path(cid)):
+        pend = load_pending(cid)
+        if issue:
+            entry = {
+                "checker": issue["checker"],
+                "summary": issue["summary"],
+                "detail": issue["detail"],
+                "elapsed_ms": elapsed_ms,
+                "ts": time.time_ns(),
+            }
+            pend["pending_inject"][abs_str] = entry
+            pend["active_unfixed"][abs_str] = entry
+            save_pending(cid, pend)
+            was_broken = False
+        else:
+            was_broken = abs_str in pend["pending_inject"] or abs_str in pend["active_unfixed"]
+            pend["pending_inject"].pop(abs_str, None)
+            pend["active_unfixed"].pop(abs_str, None)
+            save_pending(cid, pend)
+
+    if checked or issue:
+        def _bump(st: dict[str, Any]) -> None:
+            if checked:
+                st["checks_run"] = int(st.get("checks_run", 0)) + 1
+            if issue:
+                st["issues_caught"] = int(st.get("issues_caught", 0)) + 1
+        update_state(_bump)
 
     if issue:
-        entry = {
-            "checker": issue["checker"],
-            "summary": issue["summary"],
-            "detail": issue["detail"],
-            "elapsed_ms": elapsed_ms,
-            "ts": round(time.time(), 2),
-        }
-        pend["pending_inject"][abs_str] = entry
-        pend["active_unfixed"][abs_str] = entry
-        state["issues_caught"] = int(state.get("issues_caught", 0)) + 1
-        save_pending(cid, pend)
-        save_state(state)
         log_event(
             f"[CAUGHT] cid={cid[:8]} checker={issue['checker']} ({elapsed_ms}ms) file={abs_str} -> {issue['summary']}"
         )
-    else:
-        was_broken = abs_str in pend["pending_inject"] or abs_str in pend["active_unfixed"]
-        pend["pending_inject"].pop(abs_str, None)
-        pend["active_unfixed"].pop(abs_str, None)
-        save_pending(cid, pend)
-        if checked:
-            save_state(state)
-        if was_broken:
-            log_event(f"[CLEARED] cid={cid[:8]} ({elapsed_ms}ms) file={abs_str}")
+    elif was_broken:
+        log_event(f"[CLEARED] cid={cid[:8]} ({elapsed_ms}ms) file={abs_str}")
 
     print("{}")
     return 0
@@ -1031,45 +1085,76 @@ def cmd_pre_invocation_hook(_args: argparse.Namespace) -> int:
         print("{}")
         return 0
 
-    pend = load_pending(cid)
-    user_in = str(payload.get("lastUserInput") or "").strip()
-    prev_user_in = str(pend.get("last_user_input") or "").strip()
-    if user_in and user_in != prev_user_in:
-        prev_stops = int(pend.get("stop_continuations", 0))
-        pend["last_user_input"] = user_in
-        pend["stop_continuations"] = 0
-        if prev_user_in and prev_stops > 0:
-            pend["active_unfixed"] = {}
-            pend["pending_inject"] = {}
-
-    to_inject = pend.get("pending_inject") or {}
-    if not to_inject:
-        save_pending(cid, pend)
-        print("{}")
-        return 0
-
+    raw_init_steps = payload.get("initialNumSteps")
+    init_steps = int(raw_init_steps) if isinstance(raw_init_steps, int) and not isinstance(raw_init_steps, bool) else None
+    inv_num = int(payload.get("invocationNum") or 0) if isinstance(payload.get("invocationNum"), int) and not isinstance(payload.get("invocationNum"), bool) else 0
     disabled = set(state.get("disabled_checkers") or [])
-    verified = revalidate_map(to_inject, disabled)
 
-    # Clear pending_inject so we only emit once per edit; sync active_unfixed with reality on disk
-    pend["pending_inject"] = {}
-    for old_path in list(to_inject.keys()):
-        if old_path in verified:
-            pend["active_unfixed"][old_path] = verified[old_path]
-        else:
-            pend["active_unfixed"].pop(old_path, None)
-    save_pending(cid, pend)
+    with file_lock(pending_lock_path(cid)):
+        pend = load_pending(cid)
+        user_in = str(payload.get("lastUserInput") or "").strip()
+        prev_user_in = str(pend.get("last_user_input") or "").strip()
+        prev_init_steps = pend.get("last_initial_steps")
+        if not isinstance(prev_init_steps, int) or isinstance(prev_init_steps, bool):
+            prev_init_steps = None
+        prompt_changed = bool(user_in and user_in != prev_user_in)
+        same_prompt_new_turn = bool(
+            user_in
+            and user_in == prev_user_in
+            and inv_num == 0
+            and init_steps is not None
+            and prev_init_steps is not None
+            and init_steps > prev_init_steps
+            and int(pend.get("stop_continuations", 0)) > 0
+        )
+        if prompt_changed or same_prompt_new_turn:
+            prev_stops = int(pend.get("stop_continuations", 0))
+            pend["last_user_input"] = user_in
+            pend["stop_continuations"] = 0
+            if (prev_user_in and prev_stops > 0) or same_prompt_new_turn:
+                pend["active_unfixed"] = {}
+                pend["pending_inject"] = {}
+        if init_steps is not None and (inv_num == 0 or prev_init_steps is None):
+            pend["last_initial_steps"] = init_steps
 
-    if not verified:
+        to_inject_snapshot = dict(pend.get("pending_inject") or {})
+        save_pending(cid, pend)
+        if not to_inject_snapshot:
+            print("{}")
+            return 0
+
+    verified = revalidate_map(to_inject_snapshot, disabled)
+
+    # Reconcile outside subprocess lock so parallel post-tool edits never block or lose newer entries.
+    reconciled_verified: dict[str, dict[str, Any]] = {}
+    with file_lock(pending_lock_path(cid)):
+        pend = load_pending(cid)
+        for old_path, snap_entry in to_inject_snapshot.items():
+            cur_pend = pend["pending_inject"].get(old_path)
+            if cur_pend is None or cur_pend.get("ts") != snap_entry.get("ts"):
+                continue
+            pend["pending_inject"].pop(old_path, None)
+            if old_path in verified:
+                verified_entry = dict(verified[old_path])
+                if isinstance(snap_entry, dict) and snap_entry.get("ts") is not None:
+                    verified_entry["ts"] = snap_entry["ts"]
+                pend["active_unfixed"][old_path] = verified_entry
+                reconciled_verified[old_path] = verified_entry
+            else:
+                cur_active = pend["active_unfixed"].get(old_path)
+                if cur_active is None or cur_active.get("ts") == snap_entry.get("ts"):
+                    pend["active_unfixed"].pop(old_path, None)
+        save_pending(cid, pend)
+
+    if not reconciled_verified:
         print("{}")
         return 0
 
-    state["injections_sent"] = int(state.get("injections_sent", 0)) + 1
-    save_state(state)
+    update_state(lambda st: st.__setitem__("injections_sent", int(st.get("injections_sent", 0)) + 1))
 
-    ephemeral = format_diagnostics_block(verified)
-    badge = format_badge_markdown(verified)
-    log_event(f"[INJECT] cid={cid[:8]} count={len(verified)} -> {badge}")
+    ephemeral = format_diagnostics_block(reconciled_verified)
+    badge = format_badge_markdown(reconciled_verified)
+    log_event(f"[INJECT] cid={cid[:8]} count={len(reconciled_verified)} -> {badge}")
 
     out = {
         "injectSteps": [
@@ -1104,40 +1189,60 @@ def cmd_stop_hook(_args: argparse.Namespace) -> int:
         print(json.dumps({"decision": "stop"}))
         return 0
 
-    pend = load_pending(cid)
-    user_in = str(payload.get("lastUserInput") or "").strip()
-    prev_user_in = str(pend.get("last_user_input") or "").strip()
-    if user_in and user_in != prev_user_in:
-        pend["last_user_input"] = user_in
-        pend["stop_continuations"] = 0
-        if prev_user_in:
-            pend["active_unfixed"] = {}
-            pend["pending_inject"] = {}
-
-    active = pend.get("active_unfixed") or {}
-    if not active:
-        save_pending(cid, pend)
-        print(json.dumps({"decision": "stop"}))
-        return 0
-
     disabled = set(state.get("disabled_checkers") or [])
-    still_broken = revalidate_map(active, disabled)
-    pend["active_unfixed"] = still_broken
-    pend["pending_inject"] = {}
 
-    if not still_broken or int(pend.get("stop_continuations", 0)) >= 1:
+    with file_lock(pending_lock_path(cid)):
+        pend = load_pending(cid)
+        user_in = str(payload.get("lastUserInput") or "").strip()
+        prev_user_in = str(pend.get("last_user_input") or "").strip()
+        if user_in and user_in != prev_user_in:
+            pend["last_user_input"] = user_in
+            pend["stop_continuations"] = 0
+            if prev_user_in:
+                pend["active_unfixed"] = {}
+                pend["pending_inject"] = {}
+
+        active_snapshot = dict(pend.get("active_unfixed") or {})
         save_pending(cid, pend)
+        if not active_snapshot:
+            print(json.dumps({"decision": "stop"}))
+            return 0
+
+    still_broken = revalidate_map(active_snapshot, disabled)
+
+    should_block = False
+    block_targets: dict[str, dict[str, Any]] = {}
+    with file_lock(pending_lock_path(cid)):
+        pend = load_pending(cid)
+        for old_path, snap_entry in active_snapshot.items():
+            cur_active = pend["active_unfixed"].get(old_path)
+            if cur_active is None or cur_active.get("ts") != snap_entry.get("ts"):
+                continue
+            if old_path in still_broken:
+                broken_entry = dict(still_broken[old_path])
+                if isinstance(snap_entry, dict) and snap_entry.get("ts") is not None:
+                    broken_entry["ts"] = snap_entry["ts"]
+                pend["active_unfixed"][old_path] = broken_entry
+            else:
+                pend["active_unfixed"].pop(old_path, None)
+            cur_pend = pend["pending_inject"].get(old_path)
+            if cur_pend is None or cur_pend.get("ts") == snap_entry.get("ts"):
+                pend["pending_inject"].pop(old_path, None)
+
+        if pend["active_unfixed"] and int(pend.get("stop_continuations", 0)) < 1:
+            pend["stop_continuations"] = int(pend.get("stop_continuations", 0)) + 1
+            block_targets = dict(pend["active_unfixed"])
+            should_block = True
+        save_pending(cid, pend)
+
+    if not should_block:
         print(json.dumps({"decision": "stop"}))
         return 0
 
-    pend["stop_continuations"] = int(pend.get("stop_continuations", 0)) + 1
-    save_pending(cid, pend)
+    update_state(lambda st: st.__setitem__("stop_blocks", int(st.get("stop_blocks", 0)) + 1))
 
-    state["stop_blocks"] = int(state.get("stop_blocks", 0)) + 1
-    save_state(state)
-
-    reason = format_diagnostics_block(still_broken)
-    log_event(f"[STOP-BLOCK] cid={cid[:8]} unfixed={len(still_broken)}")
+    reason = format_diagnostics_block(block_targets)
+    log_event(f"[STOP-BLOCK] cid={cid[:8]} unfixed={len(block_targets)}")
     print(json.dumps({"decision": "continue", "reason": reason}))
     return 0
 
@@ -1208,9 +1313,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_toggle(enable: bool) -> int:
-    state = load_state()
-    state["enabled"] = enable
-    save_state(state)
+    update_state(lambda st: st.__setitem__("enabled", enable))
     print(f"Diagnostics {'enabled' if enable else 'disabled'}.")
     return 0
 
@@ -1221,17 +1324,19 @@ def cmd_checker(args: argparse.Namespace) -> int:
         print(f"Unknown checker '{name}'. Valid checkers: {', '.join(ALL_CHECKER_NAMES)}", file=sys.stderr)
         return 2
     mode = args.mode.lower().strip()
-    state = load_state()
-    disabled = set(state.get("disabled_checkers") or [])
-    if mode == "on":
-        disabled.discard(name)
-    elif mode == "off":
-        disabled.add(name)
-    else:
+    if mode not in ("on", "off"):
         print("Mode must be 'on' or 'off'.", file=sys.stderr)
         return 2
-    state["disabled_checkers"] = sorted(disabled)
-    save_state(state)
+
+    def _toggle_checker(st: dict[str, Any]) -> None:
+        disabled = set(st.get("disabled_checkers") or [])
+        if mode == "on":
+            disabled.discard(name)
+        else:
+            disabled.add(name)
+        st["disabled_checkers"] = sorted(disabled)
+
+    update_state(_toggle_checker)
     print(f"Checker '{name}' set to {mode.upper()}.")
     return 0
 
@@ -1292,12 +1397,14 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_reset(_args: argparse.Namespace) -> int:
     ensure_dirs()
-    state = load_state()
-    state["checks_run"] = 0
-    state["issues_caught"] = 0
-    state["injections_sent"] = 0
-    state["stop_blocks"] = 0
-    save_state(state)
+
+    def _zero(st: dict[str, Any]) -> None:
+        st["checks_run"] = 0
+        st["issues_caught"] = 0
+        st["injections_sent"] = 0
+        st["stop_blocks"] = 0
+
+    update_state(_zero)
     if PENDING_DIR.is_dir():
         for fp in PENDING_DIR.glob("*.json"):
             fp.unlink(missing_ok=True)

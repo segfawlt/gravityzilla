@@ -1,0 +1,12 @@
+{
+  "compound": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/agy-compound stop-hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

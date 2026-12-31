@@ -98,14 +98,41 @@ def is_secret_env_path(rel_or_abs: str) -> bool:
     return low in {".env", ".envrc"} or low.startswith((".env.", ".env-", ".env_"))
 
 
+SECRET_DATA_EXTS = frozenset({
+    ".env",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".txt",
+    ".xml",
+    ".csv",
+    ".bak",
+    ".secret",
+    ".cred",
+    ".pem",
+    ".key",
+})
+
+
 def is_secret_staged_path(rel_or_abs: str) -> bool:
     raw = rel_or_abs.strip()
     if not raw or raw.startswith((":!", ":(exclude")):
         return False
     if is_secret_env_path(raw):
         return True
-    low = Path(raw).name.lower()
-    return low in SECRET_EXTS or Path(low).suffix in SECRET_EXTS
+    p = Path(raw)
+    low = p.name.lower()
+    if low in SAFE_ENV_EXACT or low.endswith(SAFE_ENV_SUFFIXES):
+        return False
+    if low in {".git-credentials", "credentials", ".credentials"}:
+        return True
+    if "credentials" in low and (not p.suffix or p.suffix.lower() in SECRET_DATA_EXTS):
+        return True
+    return low in SECRET_EXTS or p.suffix.lower() in SECRET_EXTS
 
 
 def strip_and_collect_heredocs(cmd: str) -> tuple[str, list[tuple[str, str]]]:
@@ -1138,11 +1165,34 @@ def check_non_git_segment(argv: list[str], cwd: Path) -> tuple[str, str] | None:
         if SQL_DROP_RE.search(joined):
             return ("ask", f"Safety gate ({prog} SQL drop/truncate): confirm before destructive SQL statement.")
 
-    # Inline subshell execution: `bash -c "..."`, `sh -c "..."`
+    # Inline subshell execution: `bash -c "..."`, `bash -lc "..."`, `bash -cl "..."`, `bash -c -l "..."`
     if prog in SHELL_INTERPRETERS:
-        for idx, tok in enumerate(argv[1:], start=1):
-            if tok == "-c" and idx + 1 < len(argv):
-                return evaluate_command(argv[idx + 1], cwd)
+        idx = 1
+        saw_c = False
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in {"-o", "-O", "+o", "+O", "--rcfile", "--init-file"}:
+                idx += 2
+                continue
+            if tok.startswith("+") and len(tok) >= 2 and tok[1:].isalpha():
+                idx += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2 and tok[1:].isalpha():
+                if "c" in tok[1:]:
+                    saw_c = True
+                idx += 1
+                continue
+            if tok.startswith("--"):
+                idx += 1
+                continue
+            if saw_c:
+                return evaluate_command(tok, cwd)
+            break
+        if saw_c and idx < len(argv):
+            return evaluate_command(argv[idx], cwd)
 
     return None
 
@@ -1153,15 +1203,18 @@ def evaluate_command(cmd: str, initial_cwd: Path) -> tuple[str, str] | None:
 
     stripped_cmd, heredocs = strip_and_collect_heredocs(cmd)
     segments = split_shell_segments(stripped_cmd)
+    severity_hit: tuple[str, str] | None = None
 
     # Also inspect `$(...)` and backtick command substitutions
     for sub_cmd in extract_subshells(stripped_cmd):
         res = evaluate_command(sub_cmd, initial_cwd)
         if res is not None:
-            return res
+            if res[0] == "deny":
+                return res
+            if severity_hit is None:
+                severity_hit = res
 
     cwd = initial_cwd
-    severity_hit: tuple[str, str] | None = None
 
     for raw_tokens in segments:
         argv = unwrap_command_prefix(raw_tokens)
