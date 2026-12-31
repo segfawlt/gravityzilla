@@ -1154,73 +1154,207 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub async fn list_web_chats(cfg: &GeminiWebConfig) -> Result<Vec<WebChatImportEntry>, String> {
-    let ep = parse_and_validate_endpoint(&cfg.effective_server_url())?;
-    let (status, _, body) = read_body_bytes(
-        send_request(
-            &ep,
-            Method::GET,
-            "/v1/chats?limit=50&all_accounts=true",
-            &[],
-            None,
-        )
-        .await?,
-    )
-    .await?;
-    if !status.is_success() {
-        return Err(format!("GET /v1/chats returned HTTP {status}"));
+const WEB_CHATS_FETCH_LIMIT: usize = 1000;
+
+fn parse_timestamp_ms(item: &Value) -> u64 {
+    if let Some(v) = item.get("updated_at_ms").or_else(|| item.get("updatedAtMs")) {
+        if let Some(u) = v.as_u64()
+            && u > 0
+        {
+            return u;
+        }
+        if let Some(f) = v.as_f64()
+            && f.is_finite()
+            && f > 0.0
+        {
+            return f.round() as u64;
+        }
     }
-    let val: Value =
-        serde_json::from_slice(&body).map_err(|e| format!("invalid /v1/chats JSON: {e}"))?;
+    if let Some(f) = item
+        .get("timestamp")
+        .or_else(|| item.get("synced_at"))
+        .and_then(Value::as_f64)
+        && f.is_finite()
+        && f > 0.0
+    {
+        return if f < 10_000_000_000.0 {
+            (f * 1000.0).round() as u64
+        } else {
+            f.round() as u64
+        };
+    }
+    0
+}
+
+fn parse_web_chats_json(val: &Value) -> Vec<WebChatImportEntry> {
+    let envelope_account = val
+        .get("account")
+        .and_then(Value::as_u64)
+        .and_then(|a| u32::try_from(a).ok());
     let arr = val
         .get("chats")
         .or_else(|| val.get("data"))
         .and_then(Value::as_array)
         .or_else(|| val.as_array());
-    Ok(arr
-        .into_iter()
+    arr.into_iter()
         .flatten()
         .filter_map(|item| {
             let id = item
                 .get("id")
                 .or_else(|| item.get("cid"))
-                .and_then(Value::as_str)?;
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            let model_hint = item
+                .get("model_hint")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let is_pinned = item
+                .get("is_pinned")
+                .or_else(|| item.get("isPinned"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let account = item
+                .get("account")
+                .and_then(Value::as_u64)
+                .and_then(|a| u32::try_from(a).ok())
+                .or(envelope_account);
             Some(WebChatImportEntry {
                 id: id.into(),
-                title: item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .into(),
-                model_hint: item
-                    .get("model_hint")
-                    .or_else(|| item.get("model"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                updated_at_ms: item
-                    .get("updated_at_ms")
-                    .or_else(|| item.get("updatedAtMs"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(now_ms),
+                title: title.into(),
+                model_hint,
+                updated_at_ms: parse_timestamp_ms(item),
+                is_pinned,
+                account,
             })
         })
-        .collect())
+        .collect()
 }
 
-pub async fn fetch_web_chat_messages(
-    cfg: &GeminiWebConfig,
-    cid: &str,
-) -> Result<(String, Vec<ChatMessage>), String> {
-    let ep = parse_and_validate_endpoint(&cfg.effective_server_url())?;
-    let path = format!("/v1/chats/{}", encode_url_component(cid));
+fn sort_and_dedup_web_chats(
+    primary: Vec<WebChatImportEntry>,
+    secondary: Vec<WebChatImportEntry>,
+) -> Vec<WebChatImportEntry> {
+    use std::collections::HashSet;
+    let mut seen_exact: HashSet<(Option<u32>, String)> = HashSet::new();
+    let mut seen_with_acct: HashSet<String> = HashSet::new();
+    let mut seen_without_acct: HashSet<String> = HashSet::new();
+    let mut merged: Vec<WebChatImportEntry> = Vec::with_capacity(primary.len() + secondary.len());
+
+    for entry in primary {
+        let key = (entry.account, entry.id.clone());
+        if seen_exact.insert(key) {
+            if entry.account.is_some() {
+                seen_with_acct.insert(entry.id.clone());
+            } else {
+                seen_without_acct.insert(entry.id.clone());
+            }
+            merged.push(entry);
+        }
+    }
+    for entry in secondary {
+        let key = (entry.account, entry.id.clone());
+        if seen_exact.contains(&key) {
+            continue;
+        }
+        if entry.account.is_none() && seen_with_acct.contains(&entry.id) {
+            continue;
+        }
+        if entry.account.is_some() && seen_without_acct.contains(&entry.id) {
+            continue;
+        }
+        seen_exact.insert(key);
+        if entry.account.is_some() {
+            seen_with_acct.insert(entry.id.clone());
+        } else {
+            seen_without_acct.insert(entry.id.clone());
+        }
+        merged.push(entry);
+    }
+
+    merged.sort_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
+}
+
+async fn fetch_chats_endpoint(
+    ep: &GwEndpoint,
+    cached: bool,
+) -> Result<Vec<WebChatImportEntry>, String> {
+    let path = if cached {
+        format!("/v1/chats?limit={WEB_CHATS_FETCH_LIMIT}&all_accounts=true&cached=true")
+    } else {
+        format!("/v1/chats?limit={WEB_CHATS_FETCH_LIMIT}&all_accounts=true")
+    };
     let (status, _, body) =
-        read_body_bytes(send_request(&ep, Method::GET, &path, &[], None).await?).await?;
+        read_body_bytes(send_request(ep, Method::GET, &path, &[], None).await?).await?;
     if !status.is_success() {
         return Err(format!("GET {path} returned HTTP {status}"));
     }
     let val: Value =
         serde_json::from_slice(&body).map_err(|e| format!("invalid {path} JSON: {e}"))?;
+    Ok(parse_web_chats_json(&val))
+}
+
+pub async fn list_web_chats_with_refresh(
+    cfg: &GeminiWebConfig,
+    refresh: bool,
+) -> Result<Vec<WebChatImportEntry>, String> {
+    let ep = parse_and_validate_endpoint(&cfg.effective_server_url())?;
+    if !refresh {
+        match fetch_chats_endpoint(&ep, true).await {
+            Ok(cached) if !cached.is_empty() => {
+                return Ok(sort_and_dedup_web_chats(cached, Vec::new()));
+            }
+            Err(err) if err.contains("exceeded") => return Err(err),
+            _ => {}
+        }
+        let live = fetch_chats_endpoint(&ep, false).await?;
+        return Ok(sort_and_dedup_web_chats(live, Vec::new()));
+    }
+
+    match fetch_chats_endpoint(&ep, false).await {
+        Ok(live) => {
+            let cached = fetch_chats_endpoint(&ep, true).await.unwrap_or_default();
+            Ok(sort_and_dedup_web_chats(live, cached))
+        }
+        Err(live_err) if live_err.contains("exceeded") => Err(live_err),
+        Err(live_err) => match fetch_chats_endpoint(&ep, true).await {
+            Ok(cached) => Ok(sort_and_dedup_web_chats(cached, Vec::new())),
+            Err(cache_err) if cache_err.contains("exceeded") => Err(cache_err),
+            Err(_) => Err(live_err),
+        },
+    }
+}
+
+pub async fn list_web_chats(cfg: &GeminiWebConfig) -> Result<Vec<WebChatImportEntry>, String> {
+    list_web_chats_with_refresh(cfg, false).await
+}
+
+fn parse_web_chat_messages_json(
+    val: &Value,
+    cid: &str,
+    fallback_account: Option<u32>,
+) -> (String, Vec<ChatMessage>, Option<u32>) {
     let title = val.get("title").and_then(Value::as_str).unwrap_or("").into();
+    let resolved_account = val
+        .get("account")
+        .and_then(Value::as_u64)
+        .and_then(|a| u32::try_from(a).ok())
+        .or(fallback_account);
     let is_recovered = val
         .get("is_recovered")
         .or_else(|| val.get("recovered"))
@@ -1228,6 +1362,7 @@ pub async fn fetch_web_chat_messages(
         .unwrap_or(true);
     let msgs = val
         .get("messages")
+        .or_else(|| val.get("turns"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -1254,8 +1389,10 @@ pub async fn fetch_web_chat_messages(
                     .into(),
                 thought: m
                     .get("thought")
+                    .or_else(|| m.get("thoughts"))
                     .or_else(|| m.get("reasoning_content"))
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned),
                 created_at_ms: m
                     .get("created_at_ms")
@@ -1267,6 +1404,53 @@ pub async fn fetch_web_chat_messages(
             }
         })
         .collect();
+    (title, msgs, resolved_account)
+}
+
+pub async fn fetch_web_chat_messages_for_account(
+    cfg: &GeminiWebConfig,
+    cid: &str,
+    account: Option<u32>,
+) -> Result<(String, Vec<ChatMessage>, Option<u32>), String> {
+    let ep = parse_and_validate_endpoint(&cfg.effective_server_url())?;
+    let encoded_cid = encode_url_component(cid);
+    let mut base_path = format!("/v1/chats/{encoded_cid}?limit=500");
+    if let Some(acct) = account {
+        base_path.push_str(&format!("&account={acct}"));
+    }
+    let live_res = match send_request(&ep, Method::GET, &base_path, &[], None).await {
+        Ok(resp) => match read_body_bytes(resp).await {
+            Ok((status, _, body)) if status.is_success() => Ok(body),
+            Ok((status, _, _)) => Err(format!("GET {base_path} returned HTTP {status}")),
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    let body = match live_res {
+        Ok(b) => b,
+        Err(err) if err.contains("exceeded") => return Err(err),
+        Err(live_err) => {
+            let cached_path = format!("{base_path}&cached=true");
+            let (status, _, cached_body) =
+                read_body_bytes(send_request(&ep, Method::GET, &cached_path, &[], None).await?)
+                    .await
+                    .map_err(|e| if e.contains("exceeded") { e } else { live_err.clone() })?;
+            if !status.is_success() {
+                return Err(live_err);
+            }
+            cached_body
+        }
+    };
+    let val: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("invalid {base_path} JSON: {e}"))?;
+    Ok(parse_web_chat_messages_json(&val, cid, account))
+}
+
+pub async fn fetch_web_chat_messages(
+    cfg: &GeminiWebConfig,
+    cid: &str,
+) -> Result<(String, Vec<ChatMessage>), String> {
+    let (title, msgs, _) = fetch_web_chat_messages_for_account(cfg, cid, None).await?;
     Ok((title, msgs))
 }
 
@@ -1867,5 +2051,145 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_chats_parse_pins_timestamps_merge_and_turns_fallback() {
+        let app = Router::new()
+            .route(
+                "/v1/chats",
+                get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let is_cached = params.get("cached").map(String::as_str) == Some("true");
+                    assert_eq!(params.get("all_accounts").map(String::as_str), Some("true"));
+                    assert_eq!(params.get("limit").map(String::as_str), Some("1000"));
+                    if is_cached {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "account": null,
+                                "cached": true,
+                                "chats": [
+                                    {"cid": "c_pin", "title": "Pinned Old", "is_pinned": true, "timestamp": 1700000100.5, "account": 1},
+                                    {"cid": "c_hist", "title": "Cached History", "is_pinned": false, "timestamp": 1700000200.0, "account": 0},
+                                    {"cid": "c_new", "title": "Stale Title", "is_pinned": false, "timestamp": 1700000300.0, "account": 1}
+                                ]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "account": null,
+                                "cached": false,
+                                "chats": [
+                                    {"cid": "c_new", "title": "Fresh Title", "is_pinned": false, "timestamp": 1700000400.0, "account": 1}
+                                ]
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/chats/{cid}",
+                get(|AxumPath(cid): AxumPath<String>, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    assert_eq!(cid, "c_pin");
+                    assert_eq!(params.get("limit").map(String::as_str), Some("500"));
+                    assert_eq!(params.get("account").map(String::as_str), Some("1"));
+                    if params.get("cached").map(String::as_str) == Some("true") {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "cid": "c_pin",
+                                "title": "Pinned Old",
+                                "account": 1,
+                                "cached": true,
+                                "turns": [
+                                    {"role": "user", "text": "Question"},
+                                    {"role": "assistant", "text": "Answer", "thoughts": "Thinking"}
+                                ]
+                            })),
+                        )
+                    } else {
+                        (StatusCode::BAD_GATEWAY, Json(json!({"detail": "bridge offline"})))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+
+        // Fast load uses cached=true and sorts pinned first, then newest timestamp.
+        let cached = list_web_chats_with_refresh(&cfg, false).await.unwrap();
+        assert_eq!(cached.len(), 3);
+        assert_eq!(cached[0].id, "c_pin");
+        assert!(cached[0].is_pinned);
+        assert_eq!(cached[0].account, Some(1));
+        assert_eq!(cached[0].updated_at_ms, 1_700_000_100_500);
+        assert_eq!(cached[1].id, "c_new");
+        assert_eq!(cached[2].id, "c_hist");
+
+        // Refresh merges live results (winner) with historical cached entries.
+        let refreshed = list_web_chats_with_refresh(&cfg, true).await.unwrap();
+        assert_eq!(refreshed.len(), 3);
+        assert_eq!(refreshed[0].id, "c_pin");
+        assert_eq!(refreshed[1].id, "c_new");
+        assert_eq!(refreshed[1].title, "Fresh Title");
+        assert_eq!(refreshed[1].updated_at_ms, 1_700_000_400_000);
+        assert_eq!(refreshed[2].id, "c_hist");
+
+        // Transcript fetch falls back to cached=true and parses turns + thoughts.
+        let (title, msgs, acct) = fetch_web_chat_messages_for_account(&cfg, "c_pin", Some(1))
+            .await
+            .unwrap();
+        assert_eq!(title, "Pinned Old");
+        assert_eq!(acct, Some(1));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, MessageRole::User);
+        assert_eq!(msgs[0].text, "Question");
+        assert_eq!(msgs[1].role, MessageRole::Assistant);
+        assert_eq!(msgs[1].text, "Answer");
+        assert_eq!(msgs[1].thought.as_deref(), Some("Thinking"));
+
+        srv.abort();
+
+        // Offline refresh falls back to cached=true when live returns 502.
+        let app_offline = Router::new().route(
+            "/v1/chats",
+            get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                if params.get("cached").map(String::as_str) == Some("true") {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "chats": [
+                                {"cid": "c_only_cached", "title": "Offline Ok", "is_pinned": false, "timestamp": 1700000500.0, "account": 0}
+                            ]
+                        })),
+                    )
+                } else {
+                    (StatusCode::BAD_GATEWAY, Json(json!({"detail": "offline"})))
+                }
+            }),
+        );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app_offline).await;
+        });
+        let cfg2 = GeminiWebConfig {
+            server_url: format!("http://{addr2}"),
+            ..Default::default()
+        };
+        let fallback = list_web_chats_with_refresh(&cfg2, true).await.unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "c_only_cached");
+        srv2.abort();
     }
 }

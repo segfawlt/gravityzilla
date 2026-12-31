@@ -21,7 +21,7 @@ use crate::AppContext;
 use crate::domain::folders::{
     discover_project_folders, filter_and_augment_folders, resolve_launch_cwd,
 };
-use crate::providers::gemini_web::{list_web_chats, validate_server_url};
+use crate::providers::gemini_web::{list_web_chats_with_refresh, validate_server_url};
 use crate::routers::{coordinator_err_response, decode_percent, err_json};
 use crate::store::atomic_write_0600;
 
@@ -304,7 +304,7 @@ pub(crate) async fn agy_command(
     match req {
         AgyCommandRequest::GwReload => {
             let cfg = ctx.meta_store.read().runtime_config.gemini_web.clone();
-            let message = match list_web_chats(&cfg).await {
+            let message = match list_web_chats_with_refresh(&cfg, true).await {
                 Ok(list) => {
                     let count = list.len();
                     let mut meta = ctx.meta_store.write();
@@ -468,7 +468,7 @@ pub(crate) async fn agy_command_remote(
 
 pub(crate) async fn get_web_chats(State(ctx): State<AppContext>) -> Response {
     let cfg = ctx.meta_store.read().runtime_config.gemini_web.clone();
-    match list_web_chats(&cfg).await {
+    match list_web_chats_with_refresh(&cfg, false).await {
         Ok(list) => {
             let mut meta = ctx.meta_store.write();
             meta.web_chats = list.clone();

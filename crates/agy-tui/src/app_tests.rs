@@ -11721,3 +11721,141 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
     let _ = draw_app(&mut term, &mut app, 5_075);
     assert!(app.view.hovered_link.is_none());
 }
+
+#[test]
+fn web_mode_fetches_sorts_renders_pin_and_forwards_account() {
+    use agy_protocol::session::WebChatImportEntry;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+
+    // Alt+W enters web mode in navigation mode and emits FetchWebChats on local operator client.
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 100);
+    assert_eq!(cmds, vec![HubCommand::FetchWebChats]);
+    assert_eq!(app.view.switcher.query, "@");
+    assert!(matches!(
+        app.modal,
+        AppModal::SessionSwitcher {
+            search_mode: false,
+            ..
+        }
+    ));
+
+    // /gw chats also emits FetchWebChats.
+    app.modal = AppModal::None;
+    let slash_cmds = app.dispatch_slash_command(
+        SlashCommand::Gw(crate::commands::GwCmdAction::Chats),
+        120,
+    );
+    assert_eq!(slash_cmds, vec![HubCommand::FetchWebChats]);
+
+    // Remote clients never emit FetchWebChats.
+    app.view.is_remote = true;
+    app.modal = AppModal::None;
+    let remote_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 140);
+    assert!(remote_cmds.is_empty());
+    app.view.is_remote = false;
+
+    // Older pinned chat sorts first; remaining rows sort newest updated_at_ms first.
+    let now_ms = 1_700_010_000_000u64;
+    app.replica.web_chats = vec![
+        WebChatImportEntry {
+            id: "c_old".into(),
+            title: "Older Chat".into(),
+            model_hint: None,
+            updated_at_ms: now_ms - 86_400_000,
+            is_pinned: false,
+            account: Some(0),
+        },
+        WebChatImportEntry {
+            id: "c_new".into(),
+            title: "Newest Chat".into(),
+            model_hint: None,
+            updated_at_ms: now_ms - 3_600_000,
+            is_pinned: false,
+            account: Some(1),
+        },
+        WebChatImportEntry {
+            id: "c_pin".into(),
+            title: "Pinned Thread".into(),
+            model_hint: None,
+            updated_at_ms: now_ms - 172_800_000,
+            is_pinned: true,
+            account: Some(1),
+        },
+    ];
+    app.open_switcher("@", now_ms);
+    let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
+    let ids: Vec<&str> = items
+        .iter()
+        .filter_map(|it| match it {
+            crate::state::view::DisplaySwitcherItem::WebChat(w) => Some(w.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec!["c_pin", "c_new", "c_old"]);
+
+    // Rendered modal shows pin badge, account tag, clean search prompt, and relative age.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, now_ms);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let rendered: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("★"), "expected pin star in:\n{rendered}");
+    assert!(rendered.contains("/u/1"), "expected /u/1 badge in:\n{rendered}");
+    assert!(rendered.contains("3 chats"), "expected 3 chats count in:\n{rendered}");
+    assert!(
+        rendered.contains("Search: press / to filter"),
+        "expected clean search prompt in:\n{rendered}"
+    );
+
+    // Navigation shortcuts work directly in web mode without leaving search_mode first.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), now_ms);
+    assert_eq!(app.view.switcher.selected_idx, 1);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), now_ms);
+    assert_eq!(app.view.switcher.selected_idx, 0);
+    let reload_cmds =
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), now_ms);
+    assert_eq!(
+        reload_cmds,
+        vec![HubCommand::AgyCommand(AgyCommandRequest::GwReload)]
+    );
+
+    // '/' enters search mode, Esc clears filter back to "@" without leaving web mode, second Esc closes.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), now_ms);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), now_ms);
+    assert_eq!(app.view.switcher.query, "@z");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now_ms);
+    assert_eq!(app.view.switcher.query, "@");
+    assert!(matches!(
+        app.modal,
+        AppModal::SessionSwitcher {
+            search_mode: false,
+            ..
+        }
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now_ms);
+    assert_eq!(app.modal, AppModal::None);
+
+    // Re-open and press Enter to emit OpenWebChatRequest with account: Some(1).
+    app.open_switcher("@", now_ms);
+    let open_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now_ms);
+    assert!(matches!(
+        open_cmds.as_slice(),
+        [HubCommand::OpenWebChat(r)] if r.cid == "c_pin" && r.account == Some(1)
+    ));
+}

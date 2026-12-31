@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use agy_protocol::config_dto::PiAgyConfig;
 use agy_protocol::session::{
     AttachmentPayload, EffortLevel, ElicitationReplyRequest, ModelEntry, SessionDetailEnvelope,
-    SessionId, SessionSummaryLite,
+    SessionId, SessionSummaryLite, WebChatImportEntry,
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
@@ -92,6 +92,7 @@ pub enum HubCommand {
         query: Option<String>,
         cwd: Option<String>,
     },
+    FetchWebChats,
     ReplyDialog {
         request_id: String,
         choice: String,
@@ -533,6 +534,18 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
         crate::input::keymap::handle_key(self, key, now_ms)
+    }
+
+    pub fn apply_web_chats_result(&mut self, res: Result<Vec<WebChatImportEntry>, String>) {
+        self.view.web_chats_loading = false;
+        match res {
+            Ok(list) => {
+                self.replica.web_chats = list;
+            }
+            Err(err) => {
+                self.view.status_banner = Some(format!("Error: {err}"));
+            }
+        }
     }
 
     pub fn preview_effort_opt(

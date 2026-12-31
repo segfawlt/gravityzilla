@@ -392,6 +392,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     let prev_seq = app.replica.last_seq;
     let is_quota_updated = matches!(&env.payload, HubPayload::QuotaUpdated { .. });
     let is_config_updated = matches!(&env.payload, HubPayload::ConfigUpdated { .. });
+    let is_web_chats_updated = matches!(&env.payload, HubPayload::WebChatsUpdated { .. });
     let envelope_accepted = prev_epoch == 0 || (env_epoch == prev_epoch && env_seq > prev_seq);
     let upsert_prev = match &env.payload {
         HubPayload::SessionUpsert { session } => {
@@ -421,6 +422,9 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
         us.refresh_started_at_ms = None;
         let len = crate::reduce::action::usage_navigable_row_count(&app.replica, &app.view);
         us.cursor_idx = us.cursor_idx.min(len.saturating_sub(1));
+    }
+    if envelope_accepted && is_web_chats_updated {
+        app.view.web_chats_loading = false;
     }
     if envelope_accepted && is_config_updated {
         app.view.ui_config.auto_compact.enabled = app.replica.runtime_config.auto_compact_enabled;

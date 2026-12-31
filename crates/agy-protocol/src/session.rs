@@ -983,6 +983,10 @@ pub struct WebChatImportEntry {
     pub title: String,
     pub model_hint: Option<String>,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

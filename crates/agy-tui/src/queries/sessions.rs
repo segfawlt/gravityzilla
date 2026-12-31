@@ -499,11 +499,26 @@ pub fn build_switcher_items(
         }
         SwitcherMode::WebChats { query } => {
             let needle = query.trim().to_ascii_lowercase();
-            replica
+            let mut filtered: Vec<_> = replica
                 .web_chats
                 .iter()
-                .filter(|w| needle.is_empty() || w.title.to_ascii_lowercase().contains(&needle))
+                .filter(|w| {
+                    needle.is_empty()
+                        || w.title.to_ascii_lowercase().contains(&needle)
+                        || w.id.to_ascii_lowercase().contains(&needle)
+                        || w.account
+                            .is_some_and(|a| format!("/u/{a}").contains(&needle))
+                })
                 .cloned()
+                .collect();
+            filtered.sort_by(|a, b| {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            filtered
+                .into_iter()
                 .map(DisplaySwitcherItem::WebChat)
                 .collect()
         }
