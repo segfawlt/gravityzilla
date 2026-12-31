@@ -10454,3 +10454,634 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn drag_selection_scroll_mid_drag_extends_across_offscreen_lines_up_and_down() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let s1 = sample_session("s1", 1, "ScrollSel");
+    let mut app = seed_app(vec![s1]);
+    let body = (1..=40)
+        .map(|i| format!("Line {i:02}: item {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: body,
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let reversed_rows = |term: &Terminal<TestBackend>, rect: ratatui::layout::Rect| -> Vec<u16> {
+        let buf = term.backend().buffer();
+        (rect.y..rect.y + rect.height)
+            .filter(|&y| {
+                (rect.x..rect.x + rect.width)
+                    .any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            })
+            .collect()
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    assert!(center.height >= 10, "unexpected center height: {center:?}");
+
+    // 1. Scroll up so early lines are visible, drag down across a wheel ScrollDown that pushes the anchor off-screen.
+    for t in 0..10u64 {
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollUp, center.x + 4, center.y + 2),
+            1_000 + t,
+        );
+    }
+    render_once(&mut term, &mut app);
+    let anchor_row = center.y + 2;
+    let anchor_line = app.view.hit_map.pane_lines[1][2].clone();
+    let start_col = center.x + anchor_line.find("Line").expect("Line marker") as u16;
+    let release_row = center.y + center.height - 2;
+    let end_col = center.x + 25;
+
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), start_col, anchor_row),
+        1_100,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), end_col, release_row),
+        1_110,
+    );
+    for t in 0..5u64 {
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollDown, end_col, release_row),
+            1_120 + t,
+        );
+    }
+    render_once(&mut term, &mut app);
+    let rev_rows = reversed_rows(&term, center);
+    assert!(
+        rev_rows.contains(&center.y) && rev_rows.contains(&release_row),
+        "expected highlight pinned from top edge {} through release row {}, got {rev_rows:?}",
+        center.y,
+        release_row
+    );
+    let down_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), end_col, release_row),
+        1_140,
+    );
+    let down_copied = match down_cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => txt.clone(),
+        other => panic!("expected CopyOsc52 after scroll-down drag, got {other:?}"),
+    };
+    let expected_end_line = app.view.hit_map.pane_lines[1][(release_row - center.y) as usize].clone();
+    let anchor_tag: String = anchor_line.trim().chars().take(7).collect();
+    let end_tag: String = expected_end_line.trim().chars().take(7).collect();
+    assert!(
+        down_copied.contains(&anchor_tag) && down_copied.contains(&end_tag),
+        "expected copied text to span off-screen anchor {anchor_tag:?} through {end_tag:?}, got {down_copied:?}"
+    );
+    assert!(
+        down_copied.lines().count() > usize::from(center.height),
+        "expected copied lines ({}) to exceed viewport height ({}): {down_copied:?}",
+        down_copied.lines().count(),
+        center.height
+    );
+
+    // 2. Reverse drag (bottom-to-top) with wheel ScrollUp pushes bottom anchor off-screen.
+    render_once(&mut term, &mut app);
+    let rev_anchor_row = center.y + center.height - 2;
+    let rev_anchor_line =
+        app.view.hit_map.pane_lines[1][(rev_anchor_row - center.y) as usize].clone();
+    let rev_end_row = center.y + 1;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), end_col, rev_anchor_row),
+        1_200,
+    );
+    for t in 0..5u64 {
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollUp, start_col, rev_end_row),
+            1_210 + t,
+        );
+    }
+    render_once(&mut term, &mut app);
+    let up_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), start_col, rev_end_row),
+        1_230,
+    );
+    let up_copied = match up_cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => txt.clone(),
+        other => panic!("expected CopyOsc52 after scroll-up drag, got {other:?}"),
+    };
+    let rev_anchor_tag: String = rev_anchor_line.trim().chars().take(7).collect();
+    let rev_end_line = app.view.hit_map.pane_lines[1][(rev_end_row - center.y) as usize].clone();
+    let rev_end_tag: String = rev_end_line.trim().chars().take(7).collect();
+    assert!(
+        up_copied.contains(&rev_anchor_tag) && up_copied.contains(&rev_end_tag),
+        "expected reverse drag to span {rev_end_tag:?}..={rev_anchor_tag:?}, got {up_copied:?}"
+    );
+    assert!(
+        up_copied.lines().count() > usize::from(center.height),
+        "expected reverse copied lines ({}) > viewport ({}): {up_copied:?}",
+        up_copied.lines().count(),
+        center.height
+    );
+
+    // 3. Out-of-bounds vertical Drag below pane_rects[1] auto-scrolls by 1 line per event.
+    let before_offset = app.view.scroll_offset_from_bottom;
+    assert!(before_offset >= 2, "expected scrolled-up offset before edge drag");
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), start_col, center.y + 3),
+        1_300,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            start_col + 5,
+            center.y + center.height,
+        ),
+        1_310,
+    );
+    assert_eq!(
+        app.view.scroll_offset_from_bottom,
+        before_offset - 1,
+        "dragging strictly below pane should auto-scroll down 1 line"
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), start_col + 5, center.y + center.height),
+        1_320,
+    );
+}
+
+#[test]
+fn drag_selection_scroll_mid_drag_works_in_btw_and_margin_docks() {
+    use agy_protocol::session::BtwTab;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "BtwScroll");
+    let mut app = seed_app(vec![s1]);
+    let btw_body = (1..=35)
+        .map(|i| format!("Btw {i:02}: note {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.active_btw_tab = Some("btw-1".into());
+        det.btw_tabs = vec![BtwTab {
+            id: "btw-1".into(),
+            index: 1,
+            model_name: "test-model".into(),
+            messages: vec![ChatMessage {
+                id: "bm1".into(),
+                role: MessageRole::Assistant,
+                text: btw_body,
+                thought: None,
+                created_at_ms: 100,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+            }],
+            working: false,
+            queued_prompts: Vec::new(),
+            conversation_id: None,
+        }];
+    }
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let right = app.view.hit_map.pane_rects[2];
+    assert!(right.height >= 6, "unexpected /btw rect: {right:?}");
+
+    // Wheel ScrollUp in bottom-anchored /btw must increase btw_scroll toward older lines.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollUp, right.x + 2, right.y + 2),
+        1_010,
+    );
+    assert!(
+        app.view.btw_scroll > 0,
+        "ScrollUp in /btw should increase btw_scroll, got {}",
+        app.view.btw_scroll
+    );
+    let after_up = app.view.btw_scroll;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollDown, right.x + 2, right.y + 2),
+        1_020,
+    );
+    assert!(
+        app.view.btw_scroll < after_up,
+        "ScrollDown in /btw should decrease btw_scroll from {after_up}, got {}",
+        app.view.btw_scroll
+    );
+
+    // Mid-selection scroll up in /btw copies across off-screen anchor + newly visible line.
+    render_once(&mut term, &mut app);
+    let anchor_row = right.y + right.height - 2;
+    let anchor_line = app.view.hit_map.pane_lines[2][(anchor_row - right.y) as usize].clone();
+    let end_row = right.y + 1;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), right.x + 12, anchor_row),
+        1_030,
+    );
+    for t in 0..5u64 {
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollUp, right.x + 1, end_row),
+            1_040 + t,
+        );
+    }
+    render_once(&mut term, &mut app);
+    let cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), right.x, end_row),
+        1_060,
+    );
+    let copied = match cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => txt.clone(),
+        other => panic!("expected CopyOsc52 from /btw scroll-drag, got {other:?}"),
+    };
+    let anchor_tag: String = anchor_line.trim().chars().take(6).collect();
+    let end_line = app.view.hit_map.pane_lines[2][(end_row - right.y) as usize].clone();
+    let end_tag: String = end_line.trim().chars().take(6).collect();
+    assert!(
+        copied.contains(&anchor_tag) && copied.contains(&end_tag),
+        "expected /btw drag to span {end_tag:?}..={anchor_tag:?}, got {copied:?}"
+    );
+    assert!(copied.lines().count() > usize::from(right.height));
+
+    // Margin dock mid-drag wheel scroll down copies off-screen top anchor through newly visible row.
+    app.view.right_dock_mode = RightDockMode::Margin;
+    app.view.margin_scroll = 0;
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.full_margin.sess_summary = Some("Long margin overview".into());
+        det.full_margin.diag_ok = false;
+        det.full_margin.diag_errors = 4;
+        det.full_margin.diag_items = (1..=4)
+            .map(|i| agy_protocol::session::DiagAlert {
+                file: format!("src/m{i:02}.rs"),
+                summary: format!(
+                    "Margin item {i:02} {}",
+                    "overflow detail wrapping line ".repeat(6)
+                ),
+            })
+            .collect();
+    }
+    render_once(&mut term, &mut app);
+    let m_rect = app.view.hit_map.pane_rects[2];
+    let m_anchor_line = app.view.hit_map.pane_lines[2][1].clone();
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), m_rect.x, m_rect.y + 1),
+        1_100,
+    );
+    for t in 0..4u64 {
+        let _ = app.handle_mouse_at(
+            mouse(
+                MouseEventKind::ScrollDown,
+                m_rect.x + 1,
+                m_rect.y + m_rect.height - 1,
+            ),
+            1_110 + t,
+        );
+    }
+    render_once(&mut term, &mut app);
+    let m_end_line =
+        app.view.hit_map.pane_lines[2][usize::from(m_rect.height.saturating_sub(1))].clone();
+    let m_cmds = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            m_rect.x + 10,
+            m_rect.y + m_rect.height - 1,
+        ),
+        1_130,
+    );
+    let m_copied = match m_cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => txt.clone(),
+        other => panic!("expected CopyOsc52 from Margin scroll-drag, got {other:?}"),
+    };
+    let m_anchor_tag: String = m_anchor_line.trim().chars().take(6).collect();
+    let m_end_tag: String = m_end_line.trim().chars().take(6).collect();
+    assert!(
+        m_copied.contains(&m_anchor_tag) && m_copied.contains(&m_end_tag),
+        "expected Margin drag to span {m_anchor_tag:?}..={m_end_tag:?}, got {m_copied:?}"
+    );
+    assert!(m_copied.lines().count() > usize::from(m_rect.height));
+
+    // Wheel scroll while dragging History or LeftSessions cancels drag instead of drifting.
+    app.view.right_dock_mode = RightDockMode::History;
+    render_once(&mut term, &mut app);
+    let h_rect = app.view.hit_map.pane_rects[2];
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), h_rect.x, h_rect.y),
+        1_140,
+    );
+    assert!(app.view.drag_selection.active);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollDown, h_rect.x, h_rect.y),
+        1_145,
+    );
+    assert!(!app.view.drag_selection.active);
+
+    let l_rect = app.view.hit_map.pane_rects[0];
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), l_rect.x, l_rect.y + l_rect.height - 1),
+        1_150,
+    );
+    if app.view.drag_selection.active {
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollDown, l_rect.x, l_rect.y),
+            1_155,
+        );
+        assert!(!app.view.drag_selection.active);
+    }
+}
+
+#[test]
+fn copy_tooltip_dismisses_on_scroll_and_pointer_drags_clear_on_cancel_or_esc() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "CancelCopy");
+    let mut app = seed_app(vec![s1]);
+    let body = (1..=30)
+        .map(|i| format!("Row {i:02}: alpha beta gamma"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: body,
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    let mut out = None;
+    term.draw(|f| {
+        out = Some(crate::ui::render(
+            f,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+        ));
+    })
+    .unwrap();
+    app.apply_frame_output(out.unwrap());
+    let center = app.view.hit_map.pane_rects[1];
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Copy tooltip is dismissed when scrolling.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_000,
+    );
+    let cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), center.x + 12, center.y + 2),
+        1_010,
+    );
+    if let [HubCommand::CopyOsc52(txt)] = cmds.as_slice() {
+        app.view.record_clipboard_copy(txt, 1_010);
+    } else {
+        panic!("expected CopyOsc52, got {cmds:?}");
+    }
+    assert!(app.view.copy_tooltip.is_some());
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollUp, center.x + 2, center.y + 2),
+        1_020,
+    );
+    assert!(
+        app.view.copy_tooltip.is_none(),
+        "copy_tooltip should clear on scroll"
+    );
+
+    // 2. Esc cancels a visible drag and preserves composer vim_mode without falling through.
+    assert_eq!(
+        app.view.composer_editor.vim_mode(),
+        crate::widgets::word_edit::VimMode::Insert
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_030,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), center.x + 10, center.y + 2),
+        1_032,
+    );
+    assert!(app.view.drag_selection.is_dragged());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_035);
+    assert!(
+        !app.view.drag_selection.active,
+        "Esc should clear active drag_selection"
+    );
+    assert_eq!(
+        app.view.composer_editor.vim_mode(),
+        crate::widgets::word_edit::VimMode::Insert,
+        "Esc cancelling a visible drag must not fall through to Vim Normal mode"
+    );
+    let up_after_esc = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), center.x + 12, center.y + 2),
+        1_040,
+    );
+    assert!(up_after_esc.is_empty());
+
+    // 3. Right and Middle clicks clear active drag selection.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_050,
+    );
+    assert!(app.view.drag_selection.active);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Right), center.x + 2, center.y + 2),
+        1_055,
+    );
+    assert!(
+        !app.view.drag_selection.active,
+        "Right click should clear active drag_selection"
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_056,
+    );
+    assert!(app.view.drag_selection.active);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Middle), center.x + 2, center.y + 2),
+        1_057,
+    );
+    assert!(
+        !app.view.drag_selection.active,
+        "Middle click should clear active drag_selection"
+    );
+
+    // 4. Layout/session switches clear active drag selection.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_060,
+    );
+    assert!(app.view.drag_selection.active);
+    crate::reduce::action::toggle_btw_dock(&mut app);
+    assert!(
+        !app.view.drag_selection.active,
+        "toggle_btw_dock should clear active drag_selection"
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_062,
+    );
+    assert!(app.view.drag_selection.active);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT), 1_063);
+    assert!(
+        !app.view.drag_selection.active,
+        "toggle_margin_sidebar should clear active drag_selection"
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT), 1_064);
+
+    // 5. cancel_pointer_drags clears active drag selection (used by FocusLost/Resize).
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
+        1_070,
+    );
+    assert!(app.view.drag_selection.active);
+    app.cancel_pointer_drags();
+    assert!(
+        !app.view.drag_selection.active,
+        "cancel_pointer_drags should clear active drag_selection"
+    );
+
+    // 6. Modal wheel scroll preserves copy_tooltip; mid-drag vertical shrink syncs bounds without bleeding highlight.
+    app.view.push_selection_copy_tooltip(center.x + 4, center.y + 4, center, "hi", 1_080);
+    app.modal = AppModal::Topics { cursor_idx: 0 };
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::ScrollDown, center.x + 4, center.y + 4),
+        1_085,
+    );
+    assert!(
+        app.view.copy_tooltip.is_some(),
+        "modal wheel scroll should not wipe hidden copy_tooltip"
+    );
+    app.modal = AppModal::None;
+
+    let mut out_full = None;
+    term.draw(|f| {
+        out_full = Some(crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_090));
+    })
+    .unwrap();
+    app.apply_frame_output(out_full.unwrap());
+    let full_center = app.view.hit_map.pane_rects[1];
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), full_center.x + 1, full_center.y + 1),
+        1_092,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            full_center.x + 8,
+            full_center.y + full_center.height - 1,
+        ),
+        1_094,
+    );
+    // Banner appears mid-drag, shrinking transcript_rect by 1 row.
+    app.view.set_status_banner("Notice", 1_095);
+    let mut out_shrunk = None;
+    term.draw(|f| {
+        out_shrunk = Some(crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_095));
+    })
+    .unwrap();
+    let shrunk_rect = out_shrunk.as_ref().unwrap().hit_map.pane_rects[1];
+    assert!(shrunk_rect.height < full_center.height);
+    let bleed_row = shrunk_rect.y + shrunk_rect.height;
+    let buf = term.backend().buffer();
+    assert!(
+        !(shrunk_rect.x..shrunk_rect.x + shrunk_rect.width)
+            .any(|x| buf[(x, bleed_row)].modifier.contains(ratatui::style::Modifier::REVERSED)),
+        "drag highlight must not bleed onto row {bleed_row} after transcript shrunk"
+    );
+    app.apply_frame_output(out_shrunk.unwrap());
+    assert_eq!(app.view.drag_selection.bounds, shrunk_rect);
+    let _ = crate::reduce::server::select_viewed_session(&mut app, &SessionId::from("s1"), 1_099);
+    assert!(
+        !app.view.drag_selection.active,
+        "select_viewed_session should clear active drag_selection"
+    );
+
+    // Leader H and open_draft_chat also clear drag and copy_tooltip.
+    app.view.drag_selection.active = true;
+    app.view.push_selection_copy_tooltip(shrunk_rect.x + 2, shrunk_rect.y + 2, shrunk_rect, "ok", 1_100);
+    let _ = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+        1_101,
+    );
+    assert!(!app.view.drag_selection.active);
+    assert!(app.view.copy_tooltip.is_none());
+
+    app.view.drag_selection.active = true;
+    app.view.push_selection_copy_tooltip(shrunk_rect.x + 2, shrunk_rect.y + 2, shrunk_rect, "ok", 1_102);
+    let _ = crate::reduce::action::open_draft_session_in_cwd(&mut app, "/tmp/demo".into(), None, false);
+    assert!(!app.view.drag_selection.active);
+    assert!(app.view.copy_tooltip.is_none());
+}

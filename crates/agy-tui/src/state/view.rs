@@ -67,8 +67,9 @@ pub enum PaneId {
 pub struct PaneDragSelection {
     pub pane: PaneId,
     pub bounds: Rect,
+    pub anchor_doc_row: usize,
     pub anchor_col: u16,
-    pub anchor_row: u16,
+    pub head_doc_row: usize,
     pub head_col: u16,
     pub head_row: u16,
     pub active: bool,
@@ -79,8 +80,9 @@ impl Default for PaneDragSelection {
         Self {
             pane: PaneId::CenterChat,
             bounds: Rect::default(),
+            anchor_doc_row: 0,
             anchor_col: 0,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 0,
             head_row: 0,
             active: false,
@@ -90,6 +92,16 @@ impl Default for PaneDragSelection {
 
 impl PaneDragSelection {
     pub fn begin(pane: PaneId, bounds: Rect, col: u16, row: u16) -> Option<Self> {
+        Self::begin_at(pane, bounds, col, row, 0)
+    }
+
+    pub fn begin_at(
+        pane: PaneId,
+        bounds: Rect,
+        col: u16,
+        row: u16,
+        visible_start: usize,
+    ) -> Option<Self> {
         if bounds.width == 0 || bounds.height == 0 {
             return None;
         }
@@ -98,11 +110,13 @@ impl PaneDragSelection {
         if col < bounds.x || col > max_col || row < bounds.y || row > max_row {
             return None;
         }
+        let doc_row = visible_start.saturating_add(usize::from(row.saturating_sub(bounds.y)));
         Some(Self {
             pane,
             bounds,
+            anchor_doc_row: doc_row,
             anchor_col: col,
-            anchor_row: row,
+            head_doc_row: doc_row,
             head_col: col,
             head_row: row,
             active: true,
@@ -110,6 +124,16 @@ impl PaneDragSelection {
     }
 
     pub fn update_drag(&mut self, col: u16, row: u16) -> i16 {
+        self.update_drag_at(col, row, 0, 0)
+    }
+
+    pub fn update_drag_at(
+        &mut self,
+        col: u16,
+        row: u16,
+        visible_start: usize,
+        doc_len: usize,
+    ) -> i16 {
         let max_col = self
             .bounds
             .x
@@ -120,9 +144,16 @@ impl PaneDragSelection {
             .saturating_add(self.bounds.height.saturating_sub(1));
         self.head_col = col.clamp(self.bounds.x, max_col);
         self.head_row = row.clamp(self.bounds.y, max_row);
-        if row <= self.bounds.y {
+        let raw_doc =
+            visible_start.saturating_add(usize::from(self.head_row.saturating_sub(self.bounds.y)));
+        self.head_doc_row = if doc_len > 0 {
+            raw_doc.min(doc_len - 1)
+        } else {
+            raw_doc
+        };
+        if row < self.bounds.y {
             -1
-        } else if row >= max_row {
+        } else if row > max_row {
             1
         } else {
             0
@@ -130,61 +161,75 @@ impl PaneDragSelection {
     }
 
     pub fn is_dragged(&self) -> bool {
-        self.active && (self.head_col != self.anchor_col || self.head_row != self.anchor_row)
+        self.active && (self.head_col != self.anchor_col || self.head_doc_row != self.anchor_doc_row)
     }
 
-    fn normalized(&self) -> ((u16, u16), (u16, u16)) {
-        let a = (self.anchor_row, self.anchor_col);
-        let b = (self.head_row, self.head_col);
+    fn normalized_doc(&self) -> ((usize, u16), (usize, u16)) {
+        let a = (self.anchor_doc_row, self.anchor_col);
+        let b = (self.head_doc_row, self.head_col);
         if a <= b { (a, b) } else { (b, a) }
     }
 
     pub fn contains_cell(&self, col: u16, row: u16) -> bool {
-        if self.bounds.width == 0 || self.bounds.height == 0 {
+        self.contains_cell_at(col, row, 0)
+    }
+
+    pub fn contains_cell_at(&self, col: u16, row: u16, visible_start: usize) -> bool {
+        self.contains_cell_at_in(self.bounds, col, row, visible_start)
+    }
+
+    pub fn contains_cell_at_in(
+        &self,
+        bounds: Rect,
+        col: u16,
+        row: u16,
+        visible_start: usize,
+    ) -> bool {
+        if bounds.width == 0 || bounds.height == 0 {
             return false;
         }
-        let max_col = self.bounds.x.saturating_add(self.bounds.width - 1);
-        let max_row = self.bounds.y.saturating_add(self.bounds.height - 1);
-        if col < self.bounds.x || col > max_col || row < self.bounds.y || row > max_row {
+        let max_col = bounds.x.saturating_add(bounds.width - 1);
+        let max_row = bounds.y.saturating_add(bounds.height - 1);
+        if col < bounds.x || col > max_col || row < bounds.y || row > max_row {
             return false;
         }
-        let ((sr, sc), (er, ec)) = self.normalized();
-        if row < sr || row > er {
+        let doc_row = visible_start.saturating_add(usize::from(row.saturating_sub(bounds.y)));
+        let ((sr, sc), (er, ec)) = self.normalized_doc();
+        if doc_row < sr || doc_row > er {
             return false;
         }
         if sr == er {
             col >= sc && col <= ec
-        } else if row == sr {
+        } else if doc_row == sr {
             col >= sc
-        } else if row == er {
+        } else if doc_row == er {
             col <= ec
         } else {
             true
         }
     }
 
-    pub fn extract_text(&self, rendered_pane_lines: &[String]) -> String {
+    pub fn extract_text(&self, doc_lines: &[String]) -> String {
         use unicode_width::UnicodeWidthChar;
 
-        if self.bounds.width == 0 || self.bounds.height == 0 {
+        if self.bounds.width == 0 || self.bounds.height == 0 || doc_lines.is_empty() {
             return String::new();
         }
-        let ((sr, sc), (er, ec)) = self.normalized();
+        let ((sr, sc), (er, ec)) = self.normalized_doc();
+        if sr >= doc_lines.len() {
+            return String::new();
+        }
         let pane_w = usize::from(self.bounds.width);
         let mut out = Vec::new();
-        for abs_row in sr..=er {
-            let rel_row = usize::from(abs_row.saturating_sub(self.bounds.y));
-            let line = rendered_pane_lines
-                .get(rel_row)
-                .map(String::as_str)
-                .unwrap_or("");
-            let start_c = if abs_row == sr {
+        for doc_row in sr..=er.min(doc_lines.len() - 1) {
+            let line = doc_lines.get(doc_row).map(String::as_str).unwrap_or("");
+            let start_c = if doc_row == sr {
                 usize::from(sc.saturating_sub(self.bounds.x))
             } else {
                 0
             }
             .min(pane_w);
-            let end_c = if abs_row == er {
+            let end_c = if doc_row == er {
                 usize::from(ec.saturating_sub(self.bounds.x)).saturating_add(1)
             } else {
                 pane_w
@@ -369,6 +414,8 @@ pub struct UiHitMap {
     pub slot_center: Rect,
     pub slot_right: Option<Rect>,
     pub pane_lines: [Vec<String>; 3],
+    pub pane_doc_lines: [Vec<String>; 3],
+    pub pane_visible_start: [usize; 3],
     pub code_copy_hitboxes: Vec<(Rect, String)>,
     pub code_copy_block_ids: Vec<String>,
     pub scroll_pill_rect: Option<Rect>,
@@ -420,6 +467,7 @@ impl UiHitMap {
 #[derive(Debug, Clone, Default)]
 pub struct FrameOutput {
     pub hit_map: UiHitMap,
+    pub chat_max_scroll: Option<usize>,
     pub margin_max_scroll: Option<usize>,
     pub history_max_scroll: Option<usize>,
     pub history_prompt_count: Option<usize>,
@@ -953,6 +1001,43 @@ impl ClientViewState {
         }
     }
 
+    pub const fn pane_index(pane: PaneId) -> usize {
+        match pane {
+            PaneId::LeftSessions => 0,
+            PaneId::CenterChat | PaneId::ModalPreview => 1,
+            PaneId::RightMargin | PaneId::BtwPane => 2,
+        }
+    }
+
+    pub fn clear_drag_and_tooltip(&mut self) {
+        self.drag_selection.active = false;
+        self.copy_tooltip = None;
+    }
+
+    pub fn projected_pane_visible_start(&self, pane: PaneId) -> usize {
+        let idx = Self::pane_index(pane);
+        let doc_len = self.hit_map.pane_doc_lines[idx].len();
+        let view_h = usize::from(self.hit_map.pane_rects[idx].height);
+        let max_off = doc_len.saturating_sub(view_h);
+        match pane {
+            PaneId::LeftSessions => self.hit_map.pane_visible_start[idx],
+            PaneId::CenterChat | PaneId::ModalPreview => doc_len
+                .saturating_sub(view_h)
+                .saturating_sub(self.scroll_offset_from_bottom.min(max_off)),
+            PaneId::RightMargin | PaneId::BtwPane => {
+                if self.fullscreen_btw || self.right_dock_mode == RightDockMode::Btw {
+                    doc_len
+                        .saturating_sub(view_h)
+                        .saturating_sub(self.btw_scroll.min(max_off))
+                } else if self.right_dock_mode == RightDockMode::History {
+                    0
+                } else {
+                    self.margin_scroll.min(max_off)
+                }
+            }
+        }
+    }
+
     pub fn cancel_divider_drag(&mut self) {
         self.divider_drag = None;
         self.divider_drag_origin = None;
@@ -1035,6 +1120,7 @@ impl ClientViewState {
     }
 
     pub fn open_draft_chat(&mut self, draft: DraftSession, preserve_composer: bool) {
+        self.clear_drag_and_tooltip();
         self.save_active_session_drafts();
         self.composer_editor.reset_transient_vim_state();
         self.btw_editor.reset_transient_vim_state();
@@ -1320,8 +1406,9 @@ mod tests {
         let sel_mid = PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds,
+            anchor_doc_row: 0,
             anchor_col: 2,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 5,
             head_row: 0,
             active: true,
@@ -1331,8 +1418,9 @@ mod tests {
         let sel_tail = PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds,
+            anchor_doc_row: 0,
             anchor_col: 8,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 10,
             head_row: 0,
             active: true,
@@ -1342,8 +1430,9 @@ mod tests {
         let sel_overlap = PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds,
+            anchor_doc_row: 0,
             anchor_col: 1,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 9,
             head_row: 0,
             active: true,
@@ -1359,8 +1448,9 @@ mod tests {
         let sel_first = PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds,
+            anchor_doc_row: 0,
             anchor_col: 0,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 0,
             head_row: 0,
             active: true,
@@ -1370,8 +1460,9 @@ mod tests {
         let sel_second = PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds,
+            anchor_doc_row: 0,
             anchor_col: 1,
-            anchor_row: 0,
+            head_doc_row: 0,
             head_col: 1,
             head_row: 0,
             active: true,

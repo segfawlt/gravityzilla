@@ -358,11 +358,13 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
         if ctrl {
             return match key.code {
                 KeyCode::Char('d' | 'D') => {
+                    app.view.copy_tooltip = None;
                     let next = app.view.history_cursor_idx.saturating_add(6);
                     crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                     Vec::new()
                 }
                 KeyCode::Char('u' | 'U') => {
+                    app.view.copy_tooltip = None;
                     let next = app.view.history_cursor_idx.saturating_sub(6);
                     crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                     Vec::new()
@@ -372,30 +374,36 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
         }
         return match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
+                app.view.copy_tooltip = None;
                 let next = app.view.history_cursor_idx.saturating_add(1);
                 crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                 Vec::new()
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                app.view.copy_tooltip = None;
                 let next = app.view.history_cursor_idx.saturating_sub(1);
                 crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                 Vec::new()
             }
             KeyCode::PageDown => {
+                app.view.copy_tooltip = None;
                 let next = app.view.history_cursor_idx.saturating_add(6);
                 crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                 Vec::new()
             }
             KeyCode::PageUp => {
+                app.view.copy_tooltip = None;
                 let next = app.view.history_cursor_idx.saturating_sub(6);
                 crate::ui::history_dock::history_move_cursor(app, next, now_ms);
                 Vec::new()
             }
             KeyCode::Char('g') | KeyCode::Home => {
+                app.view.copy_tooltip = None;
                 crate::ui::history_dock::history_move_cursor(app, 0, now_ms);
                 Vec::new()
             }
             KeyCode::Char('G') | KeyCode::End => {
+                app.view.copy_tooltip = None;
                 crate::ui::history_dock::history_move_cursor(app, usize::MAX, now_ms);
                 Vec::new()
             }
@@ -424,10 +432,12 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
                 Vec::new()
             }
             KeyCode::Tab | KeyCode::Char(']') => {
+                app.view.clear_drag_and_tooltip();
                 app.view.right_dock_mode = RightDockMode::Btw;
                 Vec::new()
             }
             KeyCode::BackTab | KeyCode::Char('[') => {
+                app.view.clear_drag_and_tooltip();
                 app.view.right_dock_mode = RightDockMode::Margin;
                 Vec::new()
             }
@@ -440,14 +450,17 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
     }
     match key.code {
         KeyCode::Tab | KeyCode::Char(']') => {
+            app.view.clear_drag_and_tooltip();
             app.view.right_dock_mode = RightDockMode::History;
             Vec::new()
         }
         KeyCode::BackTab | KeyCode::Char('[') => {
+            app.view.clear_drag_and_tooltip();
             app.view.right_dock_mode = RightDockMode::Btw;
             Vec::new()
         }
         KeyCode::Char('j') | KeyCode::Down => {
+            app.view.copy_tooltip = None;
             let next = app.view.margin_scroll.saturating_add(1);
             app.view.margin_scroll = match app.view.last_margin_max_scroll {
                 Some(max) => next.min(max),
@@ -456,14 +469,17 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
             Vec::new()
         }
         KeyCode::Char('k') | KeyCode::Up => {
+            app.view.copy_tooltip = None;
             app.view.margin_scroll = app.view.margin_scroll.saturating_sub(1);
             Vec::new()
         }
         KeyCode::PageUp => {
+            app.view.copy_tooltip = None;
             app.view.margin_scroll = app.view.margin_scroll.saturating_sub(8);
             Vec::new()
         }
         KeyCode::PageDown => {
+            app.view.copy_tooltip = None;
             let next = app.view.margin_scroll.saturating_add(8);
             app.view.margin_scroll = match app.view.last_margin_max_scroll {
                 Some(max) => next.min(max),
@@ -472,10 +488,12 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
             Vec::new()
         }
         KeyCode::Char('g') => {
+            app.view.copy_tooltip = None;
             app.view.margin_scroll = 0;
             Vec::new()
         }
         KeyCode::Char('G') => {
+            app.view.copy_tooltip = None;
             app.view.margin_scroll = app
                 .view
                 .last_margin_max_scroll
@@ -545,6 +563,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 tabs.len() - 1
             };
             let next_id = tabs[(cur + delta) % tabs.len()].id.clone();
+            app.view.clear_drag_and_tooltip();
             return vec![HubCommand::BtwAction {
                 session_id: sid,
                 req: BtwActionRequest::SelectTab { tab_id: next_id },
@@ -617,6 +636,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         tabs.len() - 1
                     };
                     let next_id = tabs[(cur + delta) % tabs.len()].id.clone();
+                    app.view.clear_drag_and_tooltip();
                     return vec![HubCommand::BtwAction {
                         session_id: sid,
                         req: BtwActionRequest::SelectTab { tab_id: next_id },
@@ -685,6 +705,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         Vec::new()
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') => {
+                        app.view.copy_tooltip = None;
                         let next = app.view.btw_scroll.saturating_add(8);
                         app.view.btw_scroll = match app.view.last_btw_max_scroll {
                             Some(max) => next.min(max),
@@ -693,6 +714,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         Vec::new()
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
+                        app.view.copy_tooltip = None;
                         app.view.btw_scroll = app.view.btw_scroll.saturating_sub(8);
                         Vec::new()
                     }
@@ -929,17 +951,20 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
     match key.code {
         KeyCode::BackTab => return crate::reduce::action::cycle_active_mode(app),
         KeyCode::End if ctrl => {
+            app.view.copy_tooltip = None;
             app.view.scroll_offset_from_bottom = 0;
             app.view.history_pinned_msg_id = None;
             return Vec::new();
         }
         KeyCode::PageUp => {
+            app.view.copy_tooltip = None;
             app.view.history_pinned_msg_id = None;
             app.view.scroll_offset_from_bottom =
                 app.view.scroll_offset_from_bottom.saturating_add(5);
             return Vec::new();
         }
         KeyCode::PageDown => {
+            app.view.copy_tooltip = None;
             app.view.history_pinned_msg_id = None;
             app.view.scroll_offset_from_bottom =
                 app.view.scroll_offset_from_bottom.saturating_sub(5);
@@ -1016,24 +1041,28 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                         Vec::new()
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') => {
+                        app.view.copy_tooltip = None;
                         app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_add(10);
                         Vec::new()
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') => {
+                        app.view.copy_tooltip = None;
                         app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_sub(10);
                         Vec::new()
                     }
                     KeyCode::Char('b') | KeyCode::Char('B') => {
+                        app.view.copy_tooltip = None;
                         app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_add(20);
                         Vec::new()
                     }
                     KeyCode::Char('f') | KeyCode::Char('F') => {
+                        app.view.copy_tooltip = None;
                         app.view.history_pinned_msg_id = None;
                         app.view.scroll_offset_from_bottom =
                             app.view.scroll_offset_from_bottom.saturating_sub(20);
@@ -1076,6 +1105,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                 KeyCode::Char(ch) => {
                     let out = app.view.composer_editor.handle_vim_key(ch);
                     if out.center_transcript_bottom {
+                        app.view.copy_tooltip = None;
                         app.view.scroll_offset_from_bottom = 0;
                         app.view.history_pinned_msg_id = None;
                     }

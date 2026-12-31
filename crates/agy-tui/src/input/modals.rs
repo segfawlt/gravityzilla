@@ -1752,6 +1752,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         KeyCode::Char('[') => crate::reduce::action::cycle_model(app, -1),
         KeyCode::Char('m') => crate::reduce::action::cycle_active_effort(app),
         KeyCode::Char(',') => {
+            app.view.clear_drag_and_tooltip();
             app.view.show_left_sidebar = !app.view.show_left_sidebar;
             if !app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
                 app.set_focus(FocusPane::CenterComposer);
@@ -1760,6 +1761,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('.') => {
+            app.view.clear_drag_and_tooltip();
             app.view.show_right_dock = !app.view.show_right_dock;
             if !app.view.show_right_dock
                 && (app.view.focus == FocusPane::RightDock || app.view.fullscreen_btw)
@@ -1774,6 +1776,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('l') => {
+            app.view.clear_drag_and_tooltip();
             app.view.fullscreen_btw = false;
             app.view.show_right_dock = true;
             app.view.right_dock_mode = RightDockMode::Margin;

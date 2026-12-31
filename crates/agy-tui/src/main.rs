@@ -735,6 +735,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    Event::FocusLost | Event::Resize(_, _) => {
+                        app.cancel_pointer_drags();
+                    }
                     _ => {}
                 }
             }
