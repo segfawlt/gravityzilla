@@ -23,6 +23,7 @@ Explain how a subsystem works today so an unfamiliar senior engineer walks away 
 ## 2. `why` — Git & PR Archaeology
 
 Answer **from the historical record**, never by guessing from current code alone:
+- Check `git rev-parse --is-shallow-repository`, `git config --get remote.origin.promisor`, remotes (`upstream` vs `origin`), and `git worktree list` first. Local `git log -S` / `-L` stops silently at a shallow graft boundary (query `upstream` via `gh api` or fuller local refs, else tag pre-graft claims `unverified`), and blobless partial clones (`promisor=true`) require path-scoped `-- <path>` queries run outside read-only/networkless `research` sandboxes.
 - Trace `git --no-optional-locks log -S <symbol>`, `git --no-optional-locks log -L <start>,<end>:<file>`, commit bodies (`Why:` / `Refs:`), `docs/learnings/`, and `gh pr view` / `gh issue view` discussions when available (delegate deep multi-commit archaeology to `1` `research` `flash` scout).
 - Separate what authors explicitly wrote (`Observed`) from your own deductions (`Inferred`), and state plainly what the record leaves unanswered.
 

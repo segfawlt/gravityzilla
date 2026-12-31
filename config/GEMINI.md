@@ -49,6 +49,7 @@ System-level contract and `agy` harness conventions. Repo-specific rules belong 
 
 ## Global Git Hygiene, Commits & PRs
 
+- **Cloning:** Never shallow-clone (`--depth`) a repo you will edit, debug, or review — use a full `git clone` by default so `git log -S`/`blame` work offline and inside read-only/networkless `research` sandboxes (`--filter=blob:none` only on huge `>500MB`/asset-heavy repos; `--depth=1` strictly for throwaway temp builds, installs, or one-off `HEAD` checks).
 - **Commits:** Auto-commit locally when verification passes inside isolated `.worktrees/<slug>` or feature branches (attach `git checkout -b wt/<topic>` if detached `HEAD`; never blind `git add -A`). Hold main-checkout edits uncommitted unless solo-main or asked. Never commit broken/WIP work.
 - **Local Plan Dirs:** Auto-add untracked local `docs/plans/` or `docs/superpowers/` dirs to `.git/info/exclude` unless asked to commit them.
 - **Format & PRs:** Conventional Commits (`<= 50` ch subject; plain-text `Why:/Impact:/Verify:/Refs:` body). Invoke `pr` before `gh pr create`/`edit`, `review` for branch reviews/feedback.
