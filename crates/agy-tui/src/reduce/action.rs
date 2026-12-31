@@ -139,6 +139,38 @@ pub(crate) fn apply_frame_output(app: &mut App, output: FrameOutput) {
     if let Some(rows) = output.left_row_count {
         clamp_left_cursor_len(app, rows);
     }
+    if app.modal.is_open()
+        || app.view.fullscreen_board
+        || app.view.drag_selection.active
+        || app.view.divider_drag.is_some()
+    {
+        app.view.hovered_link = None;
+    } else if let Some((col, row)) = app.view.last_mouse_pos {
+        let over_toast = app
+            .view
+            .hit_map
+            .toast_rects
+            .iter()
+            .any(|r| crate::input::mouse::rect_contains(*r, col, row));
+        app.view.hovered_link = if over_toast {
+            None
+        } else {
+            app.view
+                .hit_map
+                .link_hitboxes
+                .iter()
+                .find(|h| crate::input::mouse::rect_contains(h.rect, col, row))
+                .map(|h| crate::state::view::HoveredLink {
+                    rect: h.rect,
+                    pane: h.pane,
+                    bounds: h.bounds,
+                    target: h.target.clone(),
+                    can_open: h.can_open,
+                })
+        };
+    } else {
+        app.view.hovered_link = None;
+    }
 }
 
 pub(crate) fn clamp_left_cursor_len(app: &mut App, len: usize) {
@@ -1019,6 +1051,8 @@ pub(crate) fn apply_draft_model_selection(
 }
 
 pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
+    app.view.pending_link_click = None;
+    app.view.hovered_link = None;
     if let AppModal::ModelPicker(ref mp) = app.modal {
         let on_provs = mp.config_mode && mp.config_tab == PickerConfigTab::Providers;
         let len = if on_provs {

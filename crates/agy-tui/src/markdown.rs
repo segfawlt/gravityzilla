@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use agy_protocol::session::ToolCallView;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -18,6 +20,29 @@ const NO_STRIKE: u16 = 1 << 6;
 const NO_CLOSE_BRACKET: u16 = 1 << 7;
 const NO_LINK_JOIN: u16 = 1 << 8;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    File {
+        raw_path: String,
+        line_start: Option<u32>,
+        line_end: Option<u32>,
+    },
+    Url(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLinkSpan {
+    pub col_start: u16,
+    pub col_width: u16,
+    pub target: LinkTarget,
+    pub can_open: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct MarkdownLinkCtx<'a> {
+    pub unique_used_by_basename: Option<&'a HashMap<String, String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeHeaderSpec {
     pub prefix_spans: Vec<Span<'static>>,
@@ -27,7 +52,11 @@ pub struct CodeHeaderSpec {
 
 #[derive(Debug, Clone)]
 pub enum FormattedBlock {
-    Line(Line<'static>, String),
+    Line {
+        line: Line<'static>,
+        plain: String,
+        links: Vec<LineLinkSpan>,
+    },
     CodeHeader {
         line: Line<'static>,
         plain: String,
@@ -38,9 +67,17 @@ pub enum FormattedBlock {
     },
 }
 
+fn simple_line(line: Line<'static>, plain: String) -> FormattedBlock {
+    FormattedBlock::Line {
+        line,
+        plain,
+        links: Vec::new(),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum InlineToken {
-    Span(Span<'static>),
+    Span(Span<'static>, Option<LinkTarget>),
     HardBreak,
 }
 
@@ -525,26 +562,235 @@ fn unescape_link_dest(dest: &str) -> String {
     out
 }
 
-fn extract_line_fragment(dest: &str) -> Option<String> {
-    let (_, frag) = dest.rsplit_once('#')?;
-    let rest = frag.strip_prefix('L')?;
-    let start_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if start_end == 0 {
-        return None;
-    }
-    let start = &rest[..start_end];
-    let tail = &rest[start_end..];
-    if tail.is_empty() {
-        return Some(format!(":{start}"));
-    }
-    if let Some(after_dash) = tail.strip_prefix('-') {
-        let after_l = after_dash.strip_prefix('L').unwrap_or(after_dash);
-        let end_len = after_l.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if end_len > 0 && end_len == after_l.len() {
-            return Some(format!(":{start}-{}", &after_l[..end_len]));
+fn percent_decode_link_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
         }
     }
+    String::from_utf8(out).ok()
+}
+
+fn parse_line_numbers(spec: &str) -> Option<(u32, Option<u32>)> {
+    if let Some((a, b)) = spec.split_once('-') {
+        let b_num = b.strip_prefix('L').or_else(|| b.strip_prefix('l')).unwrap_or(b);
+        if a.is_empty()
+            || b_num.is_empty()
+            || !a.bytes().all(|c| c.is_ascii_digit())
+            || !b_num.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let start: u32 = a.parse().ok()?;
+        let end: u32 = b_num.parse().ok()?;
+        if start == 0 || end == 0 {
+            return None;
+        }
+        Some((start, Some(end)))
+    } else if !spec.is_empty() && spec.bytes().all(|c| c.is_ascii_digit()) {
+        let start: u32 = spec.parse().ok()?;
+        if start == 0 {
+            return None;
+        }
+        Some((start, None))
+    } else {
+        None
+    }
+}
+
+/// Splits an optional `#L10[-L20]`, `:10[-20]`, or `:line:col` line range suffix.
+/// Rejects line `0` and ignores `::` sequences (such as Rust module paths).
+pub fn parse_line_range_suffix(s: &str) -> (&str, Option<u32>, Option<u32>) {
+    if let Some((base, frag)) = s.rsplit_once('#')
+        && !base.is_empty()
+        && let Some(after_l) = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))
+        && let Some((start, end)) = parse_line_numbers(after_l)
+    {
+        return (base, Some(start), end);
+    }
+    if let Some((base, tail)) = s.rsplit_once(':')
+        && !base.is_empty()
+        && !base.ends_with(':')
+        && let Some((start, end)) = parse_line_numbers(tail)
+    {
+        if end.is_none()
+            && let Some((line_base, line_str)) = base.rsplit_once(':')
+            && !line_base.is_empty()
+            && !line_base.ends_with(':')
+            && let Some((line_num, None)) = parse_line_numbers(line_str)
+        {
+            return (line_base, Some(line_num), None);
+        }
+        return (base, Some(start), end);
+    }
+    (s, None, None)
+}
+
+fn has_file_extension_token(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if let Some((stem, ext)) = base.rsplit_once('.') {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 16
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
+fn is_disallowed_link_scheme(dest: &str) -> bool {
+    let lower = dest.to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("conversation://")
+}
+
+pub fn parse_markdown_link_target(dest: &str) -> Option<LinkTarget> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if is_disallowed_link_scheme(trimmed) {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let min_len = if trimmed.starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        if trimmed.len() > min_len && !trimmed.chars().any(char::is_whitespace) {
+            return Some(LinkTarget::Url(trimmed.to_string()));
+        }
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        let (without_frag, frag) = match trimmed.rsplit_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (trimmed, None),
+        };
+        let rest = without_frag
+            .strip_prefix("file://localhost/")
+            .or_else(|| without_frag.strip_prefix("file:///"))
+            .map(|r| format!("/{r}"))?;
+        let decoded = percent_decode_link_utf8(&rest)?;
+        if decoded.is_empty() || decoded.chars().any(char::is_control) {
+            return None;
+        }
+        let (line_start, line_end) = frag
+            .and_then(|f| f.strip_prefix('L').or_else(|| f.strip_prefix('l')))
+            .and_then(parse_line_numbers)
+            .map(|(s, e)| (Some(s), e))
+            .unwrap_or((None, None));
+        return Some(LinkTarget::File {
+            raw_path: decoded,
+            line_start,
+            line_end,
+        });
+    }
+    if trimmed.contains("://") || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (path_part, line_start, line_end) = parse_line_range_suffix(trimmed);
+    if path_part.is_empty() || path_part.chars().any(char::is_control) {
+        return None;
+    }
+    let looks_local = path_part.starts_with('/')
+        || path_part.starts_with("~/")
+        || path_part.starts_with("./")
+        || path_part.starts_with("../")
+        || path_part.contains('/')
+        || has_file_extension_token(path_part);
+    if !looks_local {
+        return None;
+    }
+    Some(LinkTarget::File {
+        raw_path: path_part.to_string(),
+        line_start,
+        line_end,
+    })
+}
+
+fn parse_backtick_file_target(inner: &str, link_ctx: &MarkdownLinkCtx<'_>) -> Option<LinkTarget> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '|' | '&' | ';' | '$' | '<' | '>' | '{' | '}' | '*' | '?'
+                )
+        })
+    {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        return parse_markdown_link_target(trimmed);
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    let (path_part, line_start, line_end) = parse_line_range_suffix(trimmed);
+    if path_part.is_empty() || path_part.contains("::") {
+        return None;
+    }
+    let explicit_path = path_part.starts_with('/')
+        || path_part.starts_with("~/")
+        || path_part.starts_with("./")
+        || path_part.starts_with("../")
+        || path_part.contains('/');
+    if explicit_path {
+        if path_part.ends_with('/') {
+            return None;
+        }
+        return Some(LinkTarget::File {
+            raw_path: path_part.to_string(),
+            line_start,
+            line_end,
+        });
+    }
+    if let Some(map) = link_ctx.unique_used_by_basename
+        && let Some(full_path) = map.get(path_part)
+    {
+        return Some(LinkTarget::File {
+            raw_path: full_path.clone(),
+            line_start,
+            line_end,
+        });
+    }
     None
+}
+
+fn extract_line_fragment(dest: &str) -> Option<String> {
+    let (_, frag) = dest.rsplit_once('#')?;
+    let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+    let (start, end) = parse_line_numbers(rest)?;
+    match end {
+        Some(e) => Some(format!(":{start}-{e}")),
+        None => Some(format!(":{start}")),
+    }
 }
 
 fn label_has_line_ref(label_plain: &str, line_ref: &str) -> bool {
@@ -659,24 +905,30 @@ fn find_delim_close(
     None
 }
 
-fn push_inline_span(tokens: &mut Vec<InlineToken>, text: String, style: Style) {
+fn push_inline_span(
+    tokens: &mut Vec<InlineToken>,
+    text: String,
+    style: Style,
+    link: Option<LinkTarget>,
+) {
     if text.is_empty() {
         return;
     }
-    if let Some(InlineToken::Span(prev)) = tokens.last_mut()
+    if let Some(InlineToken::Span(prev, prev_link)) = tokens.last_mut()
         && prev.style == style
+        && *prev_link == link
     {
         let mut merged = prev.content.to_string();
         merged.push_str(&text);
         prev.content = merged.into();
         return;
     }
-    tokens.push(InlineToken::Span(Span::styled(text, style)));
+    tokens.push(InlineToken::Span(Span::styled(text, style), link));
 }
 
 fn flush_buf(buf: &mut String, tokens: &mut Vec<InlineToken>, style: Style) {
     if !buf.is_empty() {
-        push_inline_span(tokens, std::mem::take(buf), style);
+        push_inline_span(tokens, std::mem::take(buf), style, None);
     }
 }
 
@@ -684,7 +936,7 @@ fn tokens_plain_text(tokens: &[InlineToken]) -> String {
     let mut out = String::new();
     for tok in tokens {
         match tok {
-            InlineToken::Span(sp) => out.push_str(sp.content.as_ref()),
+            InlineToken::Span(sp, _) => out.push_str(sp.content.as_ref()),
             InlineToken::HardBreak => out.push(' '),
         }
     }
@@ -695,13 +947,14 @@ fn parse_inline_tokens(
     text: &str,
     base: Style,
     th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
     depth: usize,
 ) -> Vec<InlineToken> {
     if depth >= MAX_INLINE_DEPTH || text.is_empty() {
         return if text.is_empty() {
             Vec::new()
         } else {
-            vec![InlineToken::Span(Span::styled(text.to_string(), base))]
+            vec![InlineToken::Span(Span::styled(text.to_string(), base), None)]
         };
     }
 
@@ -734,11 +987,13 @@ fn parse_inline_tokens(
                 let url = &rest[1..gt];
                 if !url.chars().any(char::is_whitespace) && url.len() > "http://".len() {
                     flush_buf(&mut buf, &mut tokens, base);
+                    let target = parse_markdown_link_target(url);
                     push_inline_span(
                         &mut tokens,
                         url.to_string(),
                         base.fg(to_ratatui_color(th.palette.accent_primary))
                             .add_modifier(Modifier::UNDERLINED),
+                        target,
                     );
                     i += gt + 1;
                     continue;
@@ -754,7 +1009,13 @@ fn parse_inline_tokens(
             {
                 flush_buf(&mut buf, &mut tokens, base);
                 let inner = trim_code_span_padding(&text[i + run..close]);
-                push_inline_span(&mut tokens, inner.to_string(), style_for_inline_code(base, th));
+                let target = parse_backtick_file_target(inner, link_ctx);
+                push_inline_span(
+                    &mut tokens,
+                    inner.to_string(),
+                    style_for_inline_code(base, th),
+                    target,
+                );
                 i = close + run;
                 continue;
             }
@@ -769,9 +1030,11 @@ fn parse_inline_tokens(
         if b == b'!'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'['
-            && let Some((alt, _dest, end_pos)) = scan_link_at(text, i + 1, &mut ctx)
+            && let Some((alt, raw_dest, end_pos)) = scan_link_at(text, i + 1, &mut ctx)
         {
             flush_buf(&mut buf, &mut tokens, base);
+            let dest = unescape_link_dest(raw_dest);
+            let target = parse_markdown_link_target(&dest);
             let label = if alt.trim().is_empty() {
                 "[image]".to_string()
             } else {
@@ -781,6 +1044,7 @@ fn parse_inline_tokens(
                 &mut tokens,
                 label,
                 base.fg(to_ratatui_color(th.palette.accent_secondary)),
+                target,
             );
             i = end_pos;
             continue;
@@ -791,19 +1055,25 @@ fn parse_inline_tokens(
         {
             flush_buf(&mut buf, &mut tokens, base);
             let dest = unescape_link_dest(raw_dest);
+            let target = parse_markdown_link_target(&dest);
             let link_style = base
                 .fg(to_ratatui_color(th.palette.accent_primary))
                 .add_modifier(Modifier::UNDERLINED);
-            let label_tokens = parse_inline_tokens(label, link_style, th, depth + 1);
+            let label_tokens = parse_inline_tokens(label, link_style, th, link_ctx, depth + 1);
             let label_plain = tokens_plain_text(&label_tokens);
             let label_trim = label_plain.trim();
 
             if label_tokens.is_empty() {
-                push_inline_span(&mut tokens, dest, link_style);
+                push_inline_span(&mut tokens, dest, link_style, target);
             } else {
                 for tok in label_tokens {
                     match tok {
-                        InlineToken::Span(sp) => push_inline_span(&mut tokens, sp.content.into_owned(), sp.style),
+                        InlineToken::Span(sp, _) => push_inline_span(
+                            &mut tokens,
+                            sp.content.into_owned(),
+                            sp.style,
+                            target.clone(),
+                        ),
                         InlineToken::HardBreak => tokens.push(InlineToken::HardBreak),
                     }
                 }
@@ -821,7 +1091,7 @@ fn parse_inline_tokens(
                     if let Some(line_ref) = extract_line_fragment(&dest)
                         && !label_has_line_ref(label_trim, &line_ref)
                     {
-                        push_inline_span(&mut tokens, line_ref, muted_suffix_style);
+                        push_inline_span(&mut tokens, line_ref, muted_suffix_style, target);
                     }
                 } else if dest.starts_with("http://")
                     || dest.starts_with("https://")
@@ -829,10 +1099,20 @@ fn parse_inline_tokens(
                 {
                     let cmp = dest.strip_prefix("mailto:").unwrap_or(&dest);
                     if label_trim != dest && label_trim != cmp {
-                        push_inline_span(&mut tokens, format!(" ({dest})"), muted_suffix_style);
+                        push_inline_span(
+                            &mut tokens,
+                            format!(" ({dest})"),
+                            muted_suffix_style,
+                            target,
+                        );
                     }
                 } else if !dest.is_empty() && label_trim != dest && !label_trim.contains(&dest) {
-                    push_inline_span(&mut tokens, format!(" ({dest})"), muted_suffix_style);
+                    push_inline_span(
+                        &mut tokens,
+                        format!(" ({dest})"),
+                        muted_suffix_style,
+                        target,
+                    );
                 }
             }
             i = end_pos;
@@ -847,11 +1127,14 @@ fn parse_inline_tokens(
                     &after[..rel_end],
                     base.add_modifier(Modifier::CROSSED_OUT),
                     th,
+                    link_ctx,
                     depth + 1,
                 );
                 for tok in inner_tokens {
                     match tok {
-                        InlineToken::Span(sp) => push_inline_span(&mut tokens, sp.content.into_owned(), sp.style),
+                        InlineToken::Span(sp, lk) => {
+                            push_inline_span(&mut tokens, sp.content.into_owned(), sp.style, lk)
+                        }
                         InlineToken::HardBreak => tokens.push(InlineToken::HardBreak),
                     }
                 }
@@ -889,10 +1172,10 @@ fn parse_inline_tokens(
                     if let Some(rel_end) = find_delim_close(after, m_ch, 3, is_under) {
                         flush_buf(&mut buf, &mut tokens, base);
                         let style = base.add_modifier(Modifier::BOLD | Modifier::ITALIC);
-                        for tok in parse_inline_tokens(&after[..rel_end], style, th, depth + 1) {
+                        for tok in parse_inline_tokens(&after[..rel_end], style, th, link_ctx, depth + 1) {
                             match tok {
-                                InlineToken::Span(sp) => {
-                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style)
+                                InlineToken::Span(sp, lk) => {
+                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style, lk)
                                 }
                                 InlineToken::HardBreak => tokens.push(InlineToken::HardBreak),
                             }
@@ -908,10 +1191,10 @@ fn parse_inline_tokens(
                     if let Some(rel_end) = find_delim_close(after, m_ch, 2, is_under) {
                         flush_buf(&mut buf, &mut tokens, base);
                         let style = base.add_modifier(Modifier::BOLD);
-                        for tok in parse_inline_tokens(&after[..rel_end], style, th, depth + 1) {
+                        for tok in parse_inline_tokens(&after[..rel_end], style, th, link_ctx, depth + 1) {
                             match tok {
-                                InlineToken::Span(sp) => {
-                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style)
+                                InlineToken::Span(sp, lk) => {
+                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style, lk)
                                 }
                                 InlineToken::HardBreak => tokens.push(InlineToken::HardBreak),
                             }
@@ -927,10 +1210,10 @@ fn parse_inline_tokens(
                     if let Some(rel_end) = find_delim_close(after, m_ch, 1, is_under) {
                         flush_buf(&mut buf, &mut tokens, base);
                         let style = base.add_modifier(Modifier::ITALIC);
-                        for tok in parse_inline_tokens(&after[..rel_end], style, th, depth + 1) {
+                        for tok in parse_inline_tokens(&after[..rel_end], style, th, link_ctx, depth + 1) {
                             match tok {
-                                InlineToken::Span(sp) => {
-                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style)
+                                InlineToken::Span(sp, lk) => {
+                                    push_inline_span(&mut tokens, sp.content.into_owned(), sp.style, lk)
                                 }
                                 InlineToken::HardBreak => tokens.push(InlineToken::HardBreak),
                             }
@@ -958,11 +1241,14 @@ fn parse_inline_tokens(
             };
             if end > min_len {
                 flush_buf(&mut buf, &mut tokens, base);
+                let url = &rest[..end];
+                let target = parse_markdown_link_target(url);
                 push_inline_span(
                     &mut tokens,
-                    rest[..end].to_string(),
+                    url.to_string(),
                     base.fg(to_ratatui_color(th.palette.accent_primary))
                         .add_modifier(Modifier::UNDERLINED),
+                    target,
                 );
                 i += end;
                 continue;
@@ -985,9 +1271,10 @@ fn parse_inline_tokens(
 /// Leaves unmatched delimiters literal and never panics on multi-byte UTF-8.
 pub fn parse_inline_md_v2(text: &str, base: Style, th: &ThemeStyles) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    for tok in parse_inline_tokens(text, base, th, 0) {
+    let link_ctx = MarkdownLinkCtx::default();
+    for tok in parse_inline_tokens(text, base, th, &link_ctx, 0) {
         match tok {
-            InlineToken::Span(sp) => push_span_merged(&mut out, sp.content.into_owned(), sp.style),
+            InlineToken::Span(sp, _) => push_span_merged(&mut out, sp.content.into_owned(), sp.style),
             InlineToken::HardBreak => push_span_merged(&mut out, " ".to_string(), base),
         }
     }
@@ -1009,18 +1296,43 @@ fn push_span_merged(out: &mut Vec<Span<'static>>, text: String, style: Style) {
     out.push(Span::styled(text, style));
 }
 
-fn split_styled_chars_width(chars: &[(char, Style)], max_w: usize) -> Vec<Vec<Span<'static>>> {
+type LinkedSpan = (Span<'static>, Option<LinkTarget>);
+
+fn push_linked_span_merged(
+    out: &mut Vec<LinkedSpan>,
+    text: String,
+    style: Style,
+    link: Option<LinkTarget>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((prev, prev_link)) = out.last_mut()
+        && prev.style == style
+        && *prev_link == link
+    {
+        let mut merged = prev.content.to_string();
+        merged.push_str(&text);
+        prev.content = merged.into();
+        return;
+    }
+    out.push((Span::styled(text, style), link));
+}
+
+type StyledChar = (char, Style, Option<LinkTarget>);
+
+fn split_styled_chars_width(chars: &[StyledChar], max_w: usize) -> Vec<Vec<LinkedSpan>> {
     let mut lines = Vec::new();
-    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur: Vec<LinkedSpan> = Vec::new();
     let mut used = 0usize;
 
-    for &(ch, st) in chars {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (ch, st, lk) in chars {
+        let cw = UnicodeWidthChar::width(*ch).unwrap_or(0);
         if used + cw > max_w && !cur.is_empty() {
             lines.push(std::mem::take(&mut cur));
             used = 0;
         }
-        push_span_merged(&mut cur, ch.to_string(), st);
+        push_linked_span_merged(&mut cur, ch.to_string(), *st, lk.clone());
         used += cw;
     }
     if !cur.is_empty() {
@@ -1029,27 +1341,27 @@ fn split_styled_chars_width(chars: &[(char, Style)], max_w: usize) -> Vec<Vec<Sp
     lines
 }
 
-type StyledAtom = (bool, Vec<(char, Style)>, usize);
+type StyledAtom = (bool, Vec<StyledChar>, usize);
 
 fn wrap_single_logical_line(
-    spans: &[Span<'static>],
+    spans: &[LinkedSpan],
     max_w: usize,
     base: Style,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<Vec<LinkedSpan>> {
     let w = max_w.max(1);
     let mut atoms: Vec<StyledAtom> = Vec::new();
 
-    for sp in spans {
+    for (sp, lk) in spans {
         for ch in sp.content.chars() {
             let is_ws = ch.is_whitespace();
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
             if let Some((prev_ws, chars, width)) = atoms.last_mut()
                 && *prev_ws == is_ws
             {
-                chars.push((ch, sp.style));
+                chars.push((ch, sp.style, lk.clone()));
                 *width += cw;
             } else {
-                atoms.push((is_ws, vec![(ch, sp.style)], cw));
+                atoms.push((is_ws, vec![(ch, sp.style, lk.clone())], cw));
             }
         }
     }
@@ -1059,8 +1371,8 @@ fn wrap_single_logical_line(
     }
 
     // Preserve capped intentional leading spaces.
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut lines: Vec<Vec<LinkedSpan>> = Vec::new();
+    let mut cur: Vec<LinkedSpan> = Vec::new();
     let mut used = 0usize;
     let mut idx = 0usize;
 
@@ -1068,13 +1380,13 @@ fn wrap_single_logical_line(
         let cap = w.saturating_sub(4);
         let keep = ws_chars.len().min(cap);
         if keep > 0 {
-            push_span_merged(&mut cur, " ".repeat(keep), base);
+            push_linked_span_merged(&mut cur, " ".repeat(keep), base, None);
             used = keep;
         }
         idx = 1;
     }
 
-    let mut pending_ws: Option<(Vec<(char, Style)>, usize)> = None;
+    let mut pending_ws: Option<(Vec<StyledChar>, usize)> = None;
 
     while idx < atoms.len() {
         let (is_ws, ref chars, aw) = atoms[idx];
@@ -1088,8 +1400,8 @@ fn wrap_single_logical_line(
 
         if let Some((ws_chars, ws_w)) = pending_ws.take() {
             if used + ws_w + aw <= w {
-                for (ch, st) in ws_chars {
-                    push_span_merged(&mut cur, ch.to_string(), st);
+                for (ch, st, lk) in ws_chars {
+                    push_linked_span_merged(&mut cur, ch.to_string(), st, lk);
                 }
                 used += ws_w;
             } else {
@@ -1099,8 +1411,8 @@ fn wrap_single_logical_line(
         }
 
         if used + aw <= w {
-            for &(ch, st) in chars {
-                push_span_merged(&mut cur, ch.to_string(), st);
+            for (ch, st, lk) in chars {
+                push_linked_span_merged(&mut cur, ch.to_string(), *st, lk.clone());
             }
             used += aw;
         } else if used == 0 {
@@ -1109,15 +1421,15 @@ fn wrap_single_logical_line(
                 lines.extend(chunks);
                 used = last
                     .iter()
-                    .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
+                    .map(|(sp, _)| UnicodeWidthStr::width(sp.content.as_ref()))
                     .sum();
                 cur = last;
             }
         } else {
             lines.push(std::mem::take(&mut cur));
             if aw <= w {
-                for &(ch, st) in chars {
-                    push_span_merged(&mut cur, ch.to_string(), st);
+                for (ch, st, lk) in chars {
+                    push_linked_span_merged(&mut cur, ch.to_string(), *st, lk.clone());
                 }
                 used = aw;
             } else {
@@ -1126,7 +1438,7 @@ fn wrap_single_logical_line(
                     lines.extend(chunks);
                     used = last
                         .iter()
-                        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
+                        .map(|(sp, _)| UnicodeWidthStr::width(sp.content.as_ref()))
                         .sum();
                     cur = last;
                 }
@@ -1144,13 +1456,13 @@ fn wrap_inline_tokens(
     tokens: &[InlineToken],
     max_w: usize,
     base: Style,
-) -> Vec<Vec<Span<'static>>> {
-    let mut logical_lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+) -> Vec<Vec<LinkedSpan>> {
+    let mut logical_lines: Vec<Vec<LinkedSpan>> = vec![Vec::new()];
     for tok in tokens {
         match tok {
-            InlineToken::Span(sp) => {
+            InlineToken::Span(sp, lk) => {
                 if let Some(cur) = logical_lines.last_mut() {
-                    push_span_merged(cur, sp.content.to_string(), sp.style);
+                    push_linked_span_merged(cur, sp.content.to_string(), sp.style, lk.clone());
                 }
             }
             InlineToken::HardBreak => logical_lines.push(Vec::new()),
@@ -1167,14 +1479,70 @@ fn wrap_inline_tokens(
     out
 }
 
+pub fn wrap_inline_markdown_with_links(
+    text: &str,
+    max_w: usize,
+    base: Style,
+    th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
+) -> Vec<(Vec<Span<'static>>, Vec<LineLinkSpan>)> {
+    let tokens = parse_inline_tokens(text, base, th, link_ctx, 0);
+    wrap_inline_tokens(&tokens, max_w, base)
+        .into_iter()
+        .map(linked_spans_to_line_parts)
+        .collect()
+}
+
 pub fn wrap_inline_markdown(
     text: &str,
     max_w: usize,
     base: Style,
     th: &ThemeStyles,
 ) -> Vec<Vec<Span<'static>>> {
-    let tokens = parse_inline_tokens(text, base, th, 0);
+    let tokens = parse_inline_tokens(text, base, th, &MarkdownLinkCtx::default(), 0);
     wrap_inline_tokens(&tokens, max_w, base)
+        .into_iter()
+        .map(|row| {
+            let mut spans = Vec::new();
+            for (sp, _) in row {
+                push_span_merged(&mut spans, sp.content.into_owned(), sp.style);
+            }
+            spans
+        })
+        .collect()
+}
+
+fn linked_spans_to_line_parts(items: Vec<LinkedSpan>) -> (Vec<Span<'static>>, Vec<LineLinkSpan>) {
+    let mut spans = Vec::new();
+    let mut links: Vec<LineLinkSpan> = Vec::new();
+    let mut col = 0usize;
+
+    for (sp, lk) in items {
+        let w = UnicodeWidthStr::width(sp.content.as_ref());
+        if let Some(target) = lk
+            && w > 0
+        {
+            let col_u16 = col.min(u16::MAX as usize) as u16;
+            let w_u16 = w.min(u16::MAX as usize) as u16;
+            if let Some(prev) = links.last_mut()
+                && prev.target == target
+                && prev.col_start.saturating_add(prev.col_width) == col_u16
+            {
+                prev.col_width = prev.col_width.saturating_add(w_u16);
+            } else {
+                links.push(LineLinkSpan {
+                    col_start: col_u16,
+                    col_width: w_u16,
+                    target,
+                    can_open: true,
+                });
+            }
+        }
+        col = col.saturating_add(w);
+        push_span_merged(&mut spans, sp.content.into_owned(), sp.style);
+    }
+
+    (spans, links)
 }
 
 fn spans_plain(spans: &[Span<'static>]) -> String {
@@ -1191,14 +1559,17 @@ fn spans_width(spans: &[Span<'static>]) -> usize {
 fn emit_prefixed_line(
     out: &mut Vec<FormattedBlock>,
     prefix_spans: &[Span<'static>],
-    body_spans: Vec<Span<'static>>,
+    body_spans: Vec<LinkedSpan>,
 ) {
-    let mut spans = prefix_spans.to_vec();
-    for sp in body_spans {
-        push_span_merged(&mut spans, sp.content.into_owned(), sp.style);
-    }
+    let mut items: Vec<LinkedSpan> = prefix_spans.iter().cloned().map(|s| (s, None)).collect();
+    items.extend(body_spans);
+    let (spans, links) = linked_spans_to_line_parts(items);
     let plain = spans_plain(&spans).trim_end().to_string();
-    out.push(FormattedBlock::Line(Line::from(spans), plain));
+    out.push(FormattedBlock::Line {
+        line: Line::from(spans),
+        plain,
+        links,
+    });
 }
 
 fn emit_wrapped_tokens(
@@ -1214,19 +1585,22 @@ fn emit_wrapped_tokens(
     let avail = body_w.saturating_sub(first_w).max(1);
     let wrapped = wrap_inline_tokens(tokens, avail, base);
     for (idx, body_line) in wrapped.into_iter().enumerate() {
-        let mut line_spans = prefix_spans.to_vec();
+        let mut items: Vec<LinkedSpan> = prefix_spans.iter().cloned().map(|s| (s, None)).collect();
         if idx == 0 {
             for sp in first_spans {
-                push_span_merged(&mut line_spans, sp.content.to_string(), sp.style);
+                push_linked_span_merged(&mut items, sp.content.to_string(), sp.style, None);
             }
         } else if !cont_str.is_empty() {
-            push_span_merged(&mut line_spans, cont_str.to_string(), base);
+            push_linked_span_merged(&mut items, cont_str.to_string(), base, None);
         }
-        for sp in body_line {
-            push_span_merged(&mut line_spans, sp.content.into_owned(), sp.style);
-        }
+        items.extend(body_line);
+        let (line_spans, links) = linked_spans_to_line_parts(items);
         let plain = spans_plain(&line_spans).trim_end().to_string();
-        out.push(FormattedBlock::Line(Line::from(line_spans), plain));
+        out.push(FormattedBlock::Line {
+            line: Line::from(line_spans),
+            plain,
+            links,
+        });
     }
 }
 
@@ -1403,7 +1777,7 @@ fn emit_fence_block(
                 let mut spans = prefix_spans.to_vec();
                 spans.push(Span::styled(chunk.clone(), code_style));
                 let plain = format!("{prefix_plain}{chunk}").trim_end().to_string();
-                out.push(FormattedBlock::Line(Line::from(spans), plain));
+                out.push(simple_line(Line::from(spans), plain));
             }
         }
         return;
@@ -1423,7 +1797,7 @@ fn emit_fence_block(
                 ));
                 spans.push(Span::styled("│".to_string(), border_st));
                 let plain = spans_plain(&spans).trim_end().to_string();
-                out.push(FormattedBlock::Line(Line::from(spans), plain));
+                out.push(simple_line(Line::from(spans), plain));
             }
         }
     } else {
@@ -1440,7 +1814,7 @@ fn emit_fence_block(
                 ));
                 spans.push(Span::styled("│".to_string(), border_st));
                 let plain = spans_plain(&spans).trim_end().to_string();
-                out.push(FormattedBlock::Line(Line::from(spans), plain));
+                out.push(simple_line(Line::from(spans), plain));
             }
         }
     }
@@ -1451,7 +1825,7 @@ fn emit_fence_block(
         border_st,
     ));
     let bottom_plain = spans_plain(&bottom_spans).trim_end().to_string();
-    out.push(FormattedBlock::Line(Line::from(bottom_spans), bottom_plain));
+    out.push(simple_line(Line::from(bottom_spans), bottom_plain));
 }
 
 fn split_table_row(line: &str) -> (Vec<String>, bool) {
@@ -1551,7 +1925,7 @@ fn natural_cell_width(tokens: &[InlineToken]) -> usize {
     let mut cur_w = 0usize;
     for tok in tokens {
         match tok {
-            InlineToken::Span(sp) => cur_w += UnicodeWidthStr::width(sp.content.as_ref()),
+            InlineToken::Span(sp, _) => cur_w += UnicodeWidthStr::width(sp.content.as_ref()),
             InlineToken::HardBreak => {
                 max_w = max_w.max(cur_w);
                 cur_w = 0;
@@ -1581,12 +1955,15 @@ fn fit_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
 }
 
 fn align_cell_spans(
-    cell_spans: Vec<Span<'static>>,
+    cell_spans: Vec<LinkedSpan>,
     col_w: usize,
     align: ColAlign,
     pad_style: Style,
-) -> Vec<Span<'static>> {
-    let used = spans_width(&cell_spans);
+) -> Vec<LinkedSpan> {
+    let used: usize = cell_spans
+        .iter()
+        .map(|(s, _)| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
     let slack = col_w.saturating_sub(used);
     let (pad_l, pad_r) = match align {
         ColAlign::Left => (0, slack),
@@ -1595,13 +1972,13 @@ fn align_cell_spans(
     };
     let mut out = Vec::new();
     if pad_l > 0 {
-        push_span_merged(&mut out, " ".repeat(pad_l), pad_style);
+        push_linked_span_merged(&mut out, " ".repeat(pad_l), pad_style, None);
     }
-    for sp in cell_spans {
-        push_span_merged(&mut out, sp.content.into_owned(), sp.style);
+    for (sp, lk) in cell_spans {
+        push_linked_span_merged(&mut out, sp.content.into_owned(), sp.style, lk);
     }
     if pad_r > 0 {
-        push_span_merged(&mut out, " ".repeat(pad_r), pad_style);
+        push_linked_span_merged(&mut out, " ".repeat(pad_r), pad_style, None);
     }
     out
 }
@@ -1623,7 +2000,7 @@ fn emit_table_border(
         s.push_str(&"─".repeat(w + 2));
     }
     s.push_str(right);
-    emit_prefixed_line(out, prefix_spans, vec![Span::styled(s, rule_st)]);
+    emit_prefixed_line(out, prefix_spans, vec![(Span::styled(s, rule_st), None)]);
 }
 
 fn emit_table_row_lines(
@@ -1635,7 +2012,7 @@ fn emit_table_row_lines(
     cell_base: Style,
     rule_st: Style,
 ) {
-    let wrapped_cells: Vec<Vec<Vec<Span<'static>>>> = row_tokens
+    let wrapped_cells: Vec<Vec<Vec<LinkedSpan>>> = row_tokens
         .iter()
         .zip(widths.iter())
         .map(|(toks, &w)| wrap_inline_tokens(toks, w, cell_base))
@@ -1643,21 +2020,26 @@ fn emit_table_row_lines(
     let row_h = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
 
     for ln_idx in 0..row_h {
-        let mut line_spans = prefix_spans.to_vec();
-        push_span_merged(&mut line_spans, "│ ".to_string(), rule_st);
+        let mut items: Vec<LinkedSpan> = prefix_spans.iter().cloned().map(|s| (s, None)).collect();
+        push_linked_span_merged(&mut items, "│ ".to_string(), rule_st, None);
         for (col_idx, cell_lines) in wrapped_cells.iter().enumerate() {
             if col_idx > 0 {
-                push_span_merged(&mut line_spans, " │ ".to_string(), rule_st);
+                push_linked_span_merged(&mut items, " │ ".to_string(), rule_st, None);
             }
             let raw = cell_lines.get(ln_idx).cloned().unwrap_or_default();
             let aligned = align_cell_spans(raw, widths[col_idx], aligns[col_idx], cell_base);
-            for sp in aligned {
-                push_span_merged(&mut line_spans, sp.content.into_owned(), sp.style);
+            for (sp, lk) in aligned {
+                push_linked_span_merged(&mut items, sp.content.into_owned(), sp.style, lk);
             }
         }
-        push_span_merged(&mut line_spans, " │".to_string(), rule_st);
+        push_linked_span_merged(&mut items, " │".to_string(), rule_st, None);
+        let (line_spans, links) = linked_spans_to_line_parts(items);
         let plain = spans_plain(&line_spans).trim_end().to_string();
-        out.push(FormattedBlock::Line(Line::from(line_spans), plain));
+        out.push(FormattedBlock::Line {
+            line: Line::from(line_spans),
+            plain,
+            links,
+        });
     }
 }
 
@@ -1674,6 +2056,7 @@ fn emit_table_block(
     body_w: usize,
     base: Style,
     th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
 ) {
     let header_cells = table.header_cells;
     let aligns = table.aligns;
@@ -1685,7 +2068,7 @@ fn emit_table_block(
     let header_tokens: Vec<Vec<InlineToken>> = (0..n_cols)
         .map(|c| {
             let txt = header_cells.get(c).map(String::as_str).unwrap_or("");
-            parse_inline_tokens(txt, header_base, th, 0)
+            parse_inline_tokens(txt, header_base, th, link_ctx, 0)
         })
         .collect();
     let body_tokens: Vec<Vec<Vec<InlineToken>>> = body_rows
@@ -1694,7 +2077,7 @@ fn emit_table_block(
             (0..n_cols)
                 .map(|c| {
                     let txt = row.get(c).map(String::as_str).unwrap_or("");
-                    parse_inline_tokens(txt, base, th, 0)
+                    parse_inline_tokens(txt, base, th, link_ctx, 0)
                 })
                 .collect()
         })
@@ -1707,7 +2090,7 @@ fn emit_table_block(
                 emit_prefixed_line(
                     out,
                     prefix_spans,
-                    vec![Span::styled("─".repeat(body_w), rule_st)],
+                    vec![(Span::styled("─".repeat(body_w), rule_st), None)],
                 );
             }
             for col in 0..n_cols {
@@ -1715,7 +2098,7 @@ fn emit_table_block(
                 for tok in &header_tokens[col] {
                     combined.push(tok.clone());
                 }
-                combined.push(InlineToken::Span(Span::styled(": ".to_string(), rule_st)));
+                combined.push(InlineToken::Span(Span::styled(": ".to_string(), rule_st), None));
                 for tok in &row_toks[col] {
                     combined.push(tok.clone());
                 }
@@ -1879,6 +2262,7 @@ fn format_blocks_inner(
     total_w: usize,
     base_override: Option<Style>,
     th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
     depth: usize,
 ) -> Vec<FormattedBlock> {
     let prefix_w = spans_width(prefix_spans);
@@ -1959,7 +2343,7 @@ fn format_blocks_inner(
                     aligns: &aligns,
                     body_rows: &body_rows,
                 };
-                emit_table_block(&mut out, prefix_spans, &table, body_w, base, th);
+                emit_table_block(&mut out, prefix_spans, &table, body_w, base, th, link_ctx);
                 i = j;
                 continue;
             }
@@ -1968,7 +2352,7 @@ fn format_blocks_inner(
         if is_horizontal_rule(trimmed) {
             active_list = None;
             let rule = "─".repeat(body_w);
-            emit_prefixed_line(&mut out, prefix_spans, vec![Span::styled(rule, th.rule_style(false))]);
+            emit_prefixed_line(&mut out, prefix_spans, vec![(Span::styled(rule, th.rule_style(false)), None)]);
             i += 1;
             continue;
         }
@@ -1976,7 +2360,7 @@ fn format_blocks_inner(
         if let Some((level, heading_text)) = parse_heading(trimmed) {
             active_list = None;
             let h_style = heading_style_for_level(level, th);
-            let tokens = parse_inline_tokens(heading_text, h_style, th, 0);
+            let tokens = parse_inline_tokens(heading_text, h_style, th, link_ctx, 0);
             emit_wrapped_tokens(&mut out, prefix_spans, &[], "", &tokens, body_w, h_style);
             i += 1;
             continue;
@@ -2002,7 +2386,7 @@ fn format_blocks_inner(
                 hdr.push(Span::styled("┃ ", bar_st));
                 hdr.push(Span::styled(label.to_string(), bar_st));
                 let plain = spans_plain(&hdr).trim_end().to_string();
-                out.push(FormattedBlock::Line(Line::from(hdr), plain));
+                out.push(simple_line(Line::from(hdr), plain));
                 (Style::default().fg(color), 1usize)
             } else {
                 (th.quote_bar_style(), 0usize)
@@ -2022,6 +2406,7 @@ fn format_blocks_inner(
                 total_w,
                 inner_override,
                 th,
+                link_ctx,
                 depth + 1,
             );
             out.extend(nested);
@@ -2055,7 +2440,7 @@ fn format_blocks_inner(
                     fs.push(Span::styled("[ ] ".to_string(), th.muted_style()));
                 }
                 let w = spans_width(&fs);
-                let tokens = parse_inline_tokens(task_text, base, th, 0);
+                let tokens = parse_inline_tokens(task_text, base, th, link_ctx, 0);
                 let cont_str = " ".repeat(w);
                 emit_wrapped_tokens(&mut out, prefix_spans, &fs, &cont_str, &tokens, body_w, base);
                 active_list = Some(ListItemCtx {
@@ -2074,7 +2459,7 @@ fn format_blocks_inner(
                 (fs, w)
             };
             let cont_str = " ".repeat(cont_w);
-            let tokens = parse_inline_tokens(item, base, th, 0);
+            let tokens = parse_inline_tokens(item, base, th, link_ctx, 0);
             emit_wrapped_tokens(&mut out, prefix_spans, &first_spans, &cont_str, &tokens, body_w, base);
             active_list = Some(ListItemCtx {
                 marker_indent: lead_spaces,
@@ -2095,7 +2480,7 @@ fn format_blocks_inner(
             first_spans.push(Span::styled(num_prefix.to_string(), marker_style));
             let cont_w = spans_width(&first_spans);
             let cont_str = " ".repeat(cont_w);
-            let tokens = parse_inline_tokens(item, base, th, 0);
+            let tokens = parse_inline_tokens(item, base, th, link_ctx, 0);
             emit_wrapped_tokens(&mut out, prefix_spans, &first_spans, &cont_str, &tokens, body_w, base);
             active_list = Some(ListItemCtx {
                 marker_indent: lead_spaces,
@@ -2109,7 +2494,7 @@ fn format_blocks_inner(
             && lead_spaces >= 2.max(list_ctx.marker_indent + 1)
         {
             let cont_str = " ".repeat(list_ctx.cont_width.min(body_w.saturating_sub(4)));
-            let tokens = parse_inline_tokens(after_indent, base, th, 0);
+            let tokens = parse_inline_tokens(after_indent, base, th, link_ctx, 0);
             let first = vec![Span::styled(cont_str.clone(), base)];
             emit_wrapped_tokens(&mut out, prefix_spans, &first, &cont_str, &tokens, body_w, base);
             i += 1;
@@ -2117,12 +2502,25 @@ fn format_blocks_inner(
         }
 
         active_list = None;
-        let tokens = parse_inline_tokens(raw_line, base, th, 0);
+        let tokens = parse_inline_tokens(raw_line, base, th, link_ctx, 0);
         emit_wrapped_tokens(&mut out, prefix_spans, &[], "", &tokens, body_w, base);
         i += 1;
     }
 
     out
+}
+
+pub fn format_markdown_blocks_with_prefix_and_ctx(
+    text: &str,
+    prefix_spans: &[Span<'static>],
+    total_w: usize,
+    base_override: Option<Style>,
+    th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
+) -> Vec<FormattedBlock> {
+    let cleaned = strip_ansi_clean(text);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    format_blocks_inner(&lines, prefix_spans, total_w, base_override, th, link_ctx, 0)
 }
 
 pub fn format_markdown_blocks_with_prefix(
@@ -2132,9 +2530,25 @@ pub fn format_markdown_blocks_with_prefix(
     base_override: Option<Style>,
     th: &ThemeStyles,
 ) -> Vec<FormattedBlock> {
-    let cleaned = strip_ansi_clean(text);
-    let lines: Vec<&str> = cleaned.lines().collect();
-    format_blocks_inner(&lines, prefix_spans, total_w, base_override, th, 0)
+    format_markdown_blocks_with_prefix_and_ctx(
+        text,
+        prefix_spans,
+        total_w,
+        base_override,
+        th,
+        &MarkdownLinkCtx::default(),
+    )
+}
+
+pub fn format_markdown_blocks_with_ctx(
+    text: &str,
+    gutter: &str,
+    total_w: usize,
+    th: &ThemeStyles,
+    link_ctx: &MarkdownLinkCtx<'_>,
+) -> Vec<FormattedBlock> {
+    let prefix = [Span::styled(gutter.to_string(), th.canvas_style())];
+    format_markdown_blocks_with_prefix_and_ctx(text, &prefix, total_w, None, th, link_ctx)
 }
 
 pub fn format_markdown_blocks(
@@ -2143,8 +2557,7 @@ pub fn format_markdown_blocks(
     total_w: usize,
     th: &ThemeStyles,
 ) -> Vec<FormattedBlock> {
-    let prefix = [Span::styled(gutter.to_string(), th.canvas_style())];
-    format_markdown_blocks_with_prefix(text, &prefix, total_w, None, th)
+    format_markdown_blocks_with_ctx(text, gutter, total_w, th, &MarkdownLinkCtx::default())
 }
 
 pub fn truncate_display_width(s: &str, max_w: usize) -> String {
@@ -2367,9 +2780,8 @@ mod tests {
         blocks
             .iter()
             .map(|b| match b {
-                FormattedBlock::Line(_, p) | FormattedBlock::CodeHeader { plain: p, .. } => {
-                    p.clone()
-                }
+                FormattedBlock::Line { plain: p, .. }
+                | FormattedBlock::CodeHeader { plain: p, .. } => p.clone(),
             })
             .collect()
     }
@@ -2377,9 +2789,12 @@ mod tests {
     fn assert_plain_matches_spans(blocks: &[FormattedBlock], max_w: usize) {
         for blk in blocks {
             let (line, plain) = match blk {
-                FormattedBlock::Line(l, p) | FormattedBlock::CodeHeader { line: l, plain: p, .. } => {
-                    (l, p)
+                FormattedBlock::Line {
+                    line: l, plain: p, ..
                 }
+                | FormattedBlock::CodeHeader {
+                    line: l, plain: p, ..
+                } => (l, p),
             };
             let span_txt: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
             assert_eq!(
@@ -2409,7 +2824,7 @@ mod tests {
         let bold_hits: Vec<&str> = blocks
             .iter()
             .filter_map(|b| match b {
-                FormattedBlock::Line(l, _) => Some(l),
+                FormattedBlock::Line { line: l, .. } => Some(l),
                 _ => None,
             })
             .flat_map(|l| l.spans.iter())
@@ -2715,5 +3130,192 @@ let unclosed = 1;
             assert!(!plain_n.contains("[copied]"));
             assert_eq!((col_n, copy_w_n), (0, 0));
         }
+    }
+
+    #[test]
+    fn link_targets_cover_file_uris_images_urls_backticks_and_reject_unsafe() {
+        assert_eq!(
+            parse_markdown_link_target("file:///home/u/repo/main%20file.rs#L10-L20"),
+            Some(LinkTarget::File {
+                raw_path: "/home/u/repo/main file.rs".to_string(),
+                line_start: Some(10),
+                line_end: Some(20),
+            })
+        );
+        assert_eq!(
+            parse_markdown_link_target("file://localhost/tmp/a.rs#L5"),
+            Some(LinkTarget::File {
+                raw_path: "/tmp/a.rs".to_string(),
+                line_start: Some(5),
+                line_end: None,
+            })
+        );
+        assert_eq!(parse_markdown_link_target("file:///tmp/a.rs#L0"), Some(LinkTarget::File {
+            raw_path: "/tmp/a.rs".to_string(),
+            line_start: None,
+            line_end: None,
+        }));
+        assert_eq!(parse_markdown_link_target("file://relative/path"), None);
+        assert_eq!(parse_markdown_link_target("file:///tmp/%00bad.rs"), None);
+        assert_eq!(parse_markdown_link_target("javascript:alert(1)"), None);
+        assert_eq!(parse_markdown_link_target("data:text/html,hi"), None);
+        assert_eq!(parse_markdown_link_target("mailto:a@b.com"), None);
+        assert_eq!(parse_markdown_link_target("conversation://abc-123"), None);
+        assert_eq!(parse_markdown_link_target("ftp://example.com/a"), None);
+        assert_eq!(
+            parse_markdown_link_target("https://example.com/docs"),
+            Some(LinkTarget::Url("https://example.com/docs".to_string()))
+        );
+        assert_eq!(
+            parse_line_range_suffix("std::io"),
+            ("std::io", None, None)
+        );
+        assert_eq!(
+            parse_line_range_suffix("AppModal::Used"),
+            ("AppModal::Used", None, None)
+        );
+        assert_eq!(
+            parse_line_range_suffix("src/lib.rs:0"),
+            ("src/lib.rs:0", None, None)
+        );
+        assert_eq!(
+            parse_line_range_suffix("src/lib.rs:12-18"),
+            ("src/lib.rs", Some(12), Some(18))
+        );
+        assert_eq!(
+            parse_line_range_suffix("src/app.rs:42:15"),
+            ("src/app.rs", Some(42), None)
+        );
+        assert_eq!(
+            parse_line_range_suffix("foo::bar:10"),
+            ("foo::bar", Some(10), None)
+        );
+
+        let th = test_theme(false);
+        let mut unique = HashMap::new();
+        unique.insert("chat_pane.rs".to_string(), "/repo/crates/agy-tui/src/ui/chat_pane.rs".to_string());
+        let link_ctx = MarkdownLinkCtx {
+            unique_used_by_basename: Some(&unique),
+        };
+
+        let blocks = format_markdown_blocks_with_ctx(
+            "See `crates/agy-tui/src/app.rs:15`, `chat_pane.rs:42`, `std::io`, `unknown.rs`, and ![shot](/tmp/s.png).",
+            "  ",
+            120,
+            &th,
+            &link_ctx,
+        );
+        assert_plain_matches_spans(&blocks, 120);
+        let Some(FormattedBlock::Line { plain, links, .. }) = blocks.first() else {
+            panic!("expected FormattedBlock::Line");
+        };
+        assert_eq!(links.len(), 3, "links={links:?} plain={plain:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::File {
+                raw_path: "crates/agy-tui/src/app.rs".to_string(),
+                line_start: Some(15),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            links[1].target,
+            LinkTarget::File {
+                raw_path: "/repo/crates/agy-tui/src/ui/chat_pane.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            links[2].target,
+            LinkTarget::File {
+                raw_path: "/tmp/s.png".to_string(),
+                line_start: None,
+                line_end: None,
+            }
+        );
+        // Verify exact column alignment for each span.
+        let slice_cols = |text: &str, col_start: u16, col_width: u16| -> String {
+            let mut col = 0u16;
+            let end = col_start + col_width;
+            let mut out = String::new();
+            for ch in text.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                if col >= col_start && col + w <= end {
+                    out.push(ch);
+                }
+                col += w;
+            }
+            out
+        };
+        assert_eq!(slice_cols(plain, links[0].col_start, links[0].col_width), "crates/agy-tui/src/app.rs:15");
+        assert_eq!(slice_cols(plain, links[1].col_start, links[1].col_width), "chat_pane.rs:42");
+        assert_eq!(slice_cols(plain, links[2].col_start, links[2].col_width), "[img: shot]");
+
+        // Wrapped multi-line link produces one LineLinkSpan per row with exact bounds.
+        let wrapped = format_markdown_blocks_with_ctx(
+            "[very_long_file_name_token.rs](file:///repo/very_long_file_name_token.rs#L10-L20)",
+            "  ",
+            18,
+            &th,
+            &link_ctx,
+        );
+        assert_plain_matches_spans(&wrapped, 18);
+        assert!(wrapped.len() >= 2, "expected wrap: {wrapped:?}");
+        for blk in &wrapped {
+            let FormattedBlock::Line { plain, links, .. } = blk else {
+                panic!("expected Line");
+            };
+            assert_eq!(links.len(), 1, "expected link span on wrapped row: {plain:?}");
+            assert_eq!(
+                links[0].target,
+                LinkTarget::File {
+                    raw_path: "/repo/very_long_file_name_token.rs".to_string(),
+                    line_start: Some(10),
+                    line_end: Some(20),
+                }
+            );
+            assert_eq!(
+                slice_cols(plain, links[0].col_start, links[0].col_width),
+                plain.trim()
+            );
+        }
+
+        // Backtick nested inside markdown link keeps the outer link target.
+        let nested = format_markdown_blocks_with_ctx(
+            "[`app.rs`](file:///repo/crates/agy-tui/src/app.rs#L7)",
+            "",
+            80,
+            &th,
+            &link_ctx,
+        );
+        let Some(FormattedBlock::Line { plain, links, .. }) = nested.first() else {
+            panic!("expected Line");
+        };
+        assert_eq!(links.len(), 1, "links={links:?}");
+        assert_eq!(slice_cols(plain, links[0].col_start, links[0].col_width), "app.rs:7");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::File {
+                raw_path: "/repo/crates/agy-tui/src/app.rs".to_string(),
+                line_start: Some(7),
+                line_end: None,
+            }
+        );
+
+        // Bare URLs and <https://...> keep Url targets.
+        let urls = format_markdown_blocks_with_ctx(
+            "Check <https://a.dev> and https://b.dev/x.",
+            "",
+            80,
+            &th,
+            &MarkdownLinkCtx::default(),
+        );
+        let Some(FormattedBlock::Line { links, .. }) = urls.first() else {
+            panic!("expected Line");
+        };
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, LinkTarget::Url("https://a.dev".to_string()));
+        assert_eq!(links[1].target, LinkTarget::Url("https://b.dev/x".to_string()));
     }
 }

@@ -1187,6 +1187,62 @@ pub(crate) fn handle_used_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 }
             }
         }
+        KeyCode::Char('o') => {
+            if let AppModal::Used {
+                cursor_idx,
+                item_cursor_idx,
+            } = app.modal
+            {
+                let idx = item_cursor_idx.min(len.saturating_sub(1));
+                if let Some((_, raw_path)) = items.get(idx).cloned() {
+                    let cat = agy_protocol::session::CANONICAL_USED_CATEGORIES
+                        .get(cursor_idx)
+                        .copied()
+                        .unwrap_or("files");
+                    let is_http_url =
+                        raw_path.starts_with("https://") || raw_path.starts_with("http://");
+                    if matches!(cat, "shell" | "agents") && !is_http_url {
+                        return Vec::new();
+                    }
+                    let target = if is_http_url {
+                        let Some(t) = crate::markdown::parse_markdown_link_target(&raw_path) else {
+                            return Vec::new();
+                        };
+                        t
+                    } else {
+                        crate::markdown::LinkTarget::File {
+                            raw_path,
+                            line_start: None,
+                            line_end: None,
+                        }
+                    };
+                    let raw_cwd = app
+                        .active_summary()
+                        .map(|s| s.cwd.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(app.view.default_cwd.as_str());
+                    let cwd = raw_cwd.to_string();
+                    app.modal = AppModal::None;
+                    if app.view.is_remote && matches!(target, crate::markdown::LinkTarget::File { .. }) {
+                        let copy_text = crate::terminal_io::format_link_copy_text(
+                            &target,
+                            &cwd,
+                            app.view.home_dir.as_deref(),
+                        );
+                        app.view.status_banner_timer = None;
+                        app.view.status_banner =
+                            Some("Remote session — copied host path".to_string());
+                        return vec![HubCommand::CopyOsc52(copy_text)];
+                    }
+                    return vec![HubCommand::OpenLink {
+                        target,
+                        cwd: (!cwd.is_empty()).then(|| std::path::PathBuf::from(cwd)),
+                        is_remote: app.view.is_remote,
+                    }];
+                }
+            }
+            app.modal = AppModal::None;
+        }
         KeyCode::Char('@') | KeyCode::Enter => {
             if let AppModal::Used {
                 item_cursor_idx, ..

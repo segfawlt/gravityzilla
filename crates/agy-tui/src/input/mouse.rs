@@ -1,11 +1,14 @@
+use std::path::PathBuf;
+
 use agy_protocol::wire::BtwActionRequest;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::app::{App, HubCommand};
+use crate::markdown::LinkTarget;
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{
-    ClientViewState, FocusPane, HistoryHit, PaneDragSelection, PaneId, RightDockMode,
+    ClientViewState, FocusPane, HistoryHit, HoveredLink, PaneDragSelection, PaneId, RightDockMode,
     RightDockTabHit, TriageEditorHit,
 };
 use crate::widgets::picker_state::PickerConfigTab;
@@ -35,10 +38,77 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
     let col = mouse.column;
     let row = mouse.row;
     match mouse.kind {
+        MouseEventKind::Moved => {
+            app.view.last_mouse_pos = Some((col, row));
+            let over_toast = app
+                .view
+                .hit_map
+                .toast_rects
+                .iter()
+                .any(|r| rect_contains(*r, col, row));
+            if app.modal.is_open()
+                || app.view.fullscreen_board
+                || app.view.drag_selection.active
+                || app.view.divider_drag.is_some()
+                || over_toast
+            {
+                app.view.hovered_link = None;
+            } else {
+                app.view.hovered_link = app
+                    .view
+                    .hit_map
+                    .link_hitboxes
+                    .iter()
+                    .find(|h| rect_contains(h.rect, col, row))
+                    .map(|h| HoveredLink {
+                        rect: h.rect,
+                        pane: h.pane,
+                        bounds: h.bounds,
+                        target: h.target.clone(),
+                        can_open: h.can_open,
+                    });
+            }
+            Vec::new()
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if app.modal.is_open()
+                || app.view.fullscreen_board
+                || app
+                    .view
+                    .hit_map
+                    .toast_rects
+                    .iter()
+                    .any(|r| rect_contains(*r, col, row))
+            {
+                return Vec::new();
+            }
+            if let Some(hit) = app
+                .view
+                .hit_map
+                .link_hitboxes
+                .iter()
+                .find(|h| rect_contains(h.rect, col, row))
+                .cloned()
+            {
+                let active_cwd =
+                    crate::queries::sessions::active_cwd(&app.replica, &app.view);
+                let copy_text = crate::terminal_io::format_link_copy_text(
+                    &hit.target,
+                    active_cwd,
+                    app.view.home_dir.as_deref(),
+                );
+                app.view.pending_copy_anchor = Some((col, row, hit.bounds));
+                app.view.pending_copied_code_block = None;
+                app.view.pending_link_click = None;
+                return vec![HubCommand::CopyOsc52(copy_text)];
+            }
+            Vec::new()
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             app.view.drag_selection.active = false;
             app.view.pending_copy_anchor = None;
             app.view.pending_copied_code_block = None;
+            app.view.pending_link_click = None;
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 match &mut app.modal {
@@ -632,6 +702,13 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 if let Some(sel) = PaneDragSelection::begin_at(pane_id, rect, col, row, vis_start) {
                     app.view.drag_selection = sel;
                 }
+                app.view.pending_link_click = app
+                    .view
+                    .hit_map
+                    .link_hitboxes
+                    .iter()
+                    .find(|h| rect_contains(h.rect, col, row))
+                    .cloned();
             }
             Vec::new()
         }
@@ -737,10 +814,15 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     .view
                     .drag_selection
                     .update_drag_at(col, row, vis_start, doc_len);
+                if app.view.drag_selection.is_dragged() {
+                    app.view.pending_link_click = None;
+                    app.view.hovered_link = None;
+                }
             }
             Vec::new()
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            let pending_link = app.view.pending_link_click.take();
             if app.modal.is_open() {
                 app.view.cancel_divider_drag();
                 app.view.drag_selection.active = false;
@@ -768,6 +850,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 }
                 return Vec::new();
             }
+            let was_dragged = app.view.drag_selection.is_dragged();
             if app.view.drag_selection.active {
                 let pane = app.view.drag_selection.pane;
                 let pane_idx = ClientViewState::pane_index(pane);
@@ -796,9 +879,39 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     return vec![HubCommand::CopyOsc52(selected)];
                 }
             }
+            if !was_dragged
+                && !app.view.fullscreen_board
+                && let Some(hit) = pending_link
+                && rect_contains(hit.rect, col, row)
+            {
+                let raw_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view);
+                let active_cwd = if raw_cwd.is_empty() {
+                    app.view.default_cwd.clone()
+                } else {
+                    raw_cwd.to_string()
+                };
+                if app.view.is_remote && matches!(hit.target, LinkTarget::File { .. }) {
+                    let copy_text = crate::terminal_io::format_link_copy_text(
+                        &hit.target,
+                        &active_cwd,
+                        app.view.home_dir.as_deref(),
+                    );
+                    app.view.pending_copy_anchor = Some((col, row, hit.bounds));
+                    app.view
+                        .set_status_banner("Remote session — copied host path", now_ms);
+                    return vec![HubCommand::CopyOsc52(copy_text)];
+                }
+                return vec![HubCommand::OpenLink {
+                    target: hit.target,
+                    cwd: (!active_cwd.is_empty()).then(|| PathBuf::from(active_cwd)),
+                    is_remote: app.view.is_remote,
+                }];
+            }
             Vec::new()
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            app.view.pending_link_click = None;
+            app.view.hovered_link = None;
             let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
                 -3isize
             } else {

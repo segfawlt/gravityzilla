@@ -419,6 +419,13 @@ pub fn render(
         apply_drag_highlight(frame, &view.drag_selection, &hit_map);
     }
 
+    if !modal.is_open() && !view.fullscreen_board {
+        if let Some(ref hov) = view.hovered_link {
+            apply_hovered_link_highlight(frame, hov, theme);
+        }
+        render_link_hover_tooltip(frame, area, replica, view, theme, now_ms);
+    }
+
     if !modal.is_open() {
         render_copy_tooltip(frame, area, view, theme, now_ms, &mut hit_map);
     }
@@ -1211,6 +1218,234 @@ pub(crate) fn render_toasts(
         hit_map.toast_rects.push(rect);
         y += 3;
     }
+}
+
+fn truncate_path_left(s: &str, max_w: usize) -> String {
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let limit = max_w - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in s.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        rev_chars.push(ch);
+        used += cw;
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(limit + 3);
+    out.push('…');
+    for ch in rev_chars {
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_link_hover_text(
+    target: &crate::markdown::LinkTarget,
+    cwd: &str,
+    home: Option<&std::path::Path>,
+) -> String {
+    crate::terminal_io::format_link_display_text(target, cwd, home)
+}
+
+fn apply_hovered_link_highlight(
+    frame: &mut Frame,
+    hov: &crate::state::view::HoveredLink,
+    th: &ThemeStyles,
+) {
+    let buf = frame.buffer_mut();
+    let min_x = hov.rect.x.max(hov.bounds.x).max(buf.area.x);
+    let min_y = hov.rect.y.max(hov.bounds.y).max(buf.area.y);
+    let max_x = hov
+        .rect
+        .x
+        .saturating_add(hov.rect.width)
+        .min(hov.bounds.x.saturating_add(hov.bounds.width))
+        .min(buf.area.x.saturating_add(buf.area.width));
+    let max_y = hov
+        .rect
+        .y
+        .saturating_add(hov.rect.height)
+        .min(hov.bounds.y.saturating_add(hov.bounds.height))
+        .min(buf.area.y.saturating_add(buf.area.height));
+    let sel_bg = to_ratatui_color(th.palette.selected_bg);
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let cell = &mut buf[(x, y)];
+            cell.modifier.insert(Modifier::UNDERLINED);
+            if th.palette.no_bg {
+                cell.modifier.insert(Modifier::REVERSED);
+            } else {
+                cell.bg = sel_bg;
+            }
+        }
+    }
+}
+
+fn render_link_hover_tooltip(
+    frame: &mut Frame,
+    area: Rect,
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    th: &ThemeStyles,
+    now_ms: u64,
+) {
+    let Some(ref hov) = view.hovered_link else {
+        return;
+    };
+    if view
+        .copy_tooltip
+        .as_ref()
+        .is_some_and(|t| now_ms < t.expires_at_ms)
+        || view.drag_selection.is_dragged()
+        || area.width < 12
+        || area.height == 0
+    {
+        return;
+    }
+    let cwd = crate::queries::sessions::active_cwd(replica, view);
+    let raw_path = strip_ansi_and_controls(&format_link_hover_text(
+        &hov.target,
+        cwd,
+        view.home_dir.as_deref(),
+    ))
+    .replace(['\n', '\r', '\t'], " ");
+    if raw_path.is_empty() {
+        return;
+    }
+    let bstyle = th.border_style(true, true);
+    let mstyle = th.modal_style();
+    let path_style = mstyle;
+    let hint_style = th.modal_muted_style();
+
+    let (dom_x, dom_w) = if hov.bounds.width >= 12
+        && hov.bounds.x >= area.x
+        && hov.bounds.x.saturating_add(hov.bounds.width) <= area.x.saturating_add(area.width)
+    {
+        (hov.bounds.x, hov.bounds.width)
+    } else {
+        (area.x, area.width)
+    };
+    let (dom_y, dom_h) = if hov.bounds.height >= 1
+        && hov.bounds.y >= area.y
+        && hov.bounds.y.saturating_add(hov.bounds.height) <= area.y.saturating_add(area.height)
+    {
+        (hov.bounds.y, hov.bounds.height)
+    } else {
+        (area.y, area.height)
+    };
+
+    if area.height < 3 {
+        let max_inner = dom_w.saturating_sub(2) as usize;
+        let path_fit = truncate_path_left(&format!(" {raw_path} "), max_inner);
+        let box_w = (path_fit.width() as u16 + 2).min(dom_w);
+        let x = hov
+            .rect
+            .x
+            .clamp(dom_x, dom_x + dom_w.saturating_sub(box_w));
+        let y = hov
+            .rect
+            .y
+            .clamp(dom_y, dom_y + dom_h.saturating_sub(1));
+        let rect = Rect {
+            x,
+            y,
+            width: box_w,
+            height: 1,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("╭", bstyle),
+                Span::styled(path_fit, path_style),
+                Span::styled("╮", bstyle),
+            ]))
+            .style(mstyle),
+            rect,
+        );
+        return;
+    }
+
+    let hint_text = if hov.can_open {
+        " · open · r-click copy"
+    } else {
+        " · toggle · r-click copy"
+    };
+    let max_box_w = dom_w.clamp(12, 96);
+    let max_content_w = max_box_w.saturating_sub(4) as usize;
+    let show_hint = raw_path.width() + hint_text.width() <= max_content_w;
+    let natural_content_w = if show_hint {
+        raw_path.width() + hint_text.width()
+    } else {
+        raw_path.width()
+    };
+    let box_w = ((natural_content_w + 4) as u16).clamp(12.min(dom_w), max_box_w);
+    let inner_w = box_w.saturating_sub(2) as usize;
+    let content_w = inner_w.saturating_sub(2);
+    let path_fit = if show_hint {
+        raw_path
+    } else {
+        truncate_path_left(&raw_path, content_w)
+    };
+    let used_w = path_fit.width() + if show_hint { hint_text.width() } else { 0 };
+    let pad = content_w.saturating_sub(used_w);
+
+    let x = hov
+        .rect
+        .x
+        .clamp(dom_x, dom_x + dom_w.saturating_sub(box_w));
+    let y = if hov.rect.y >= dom_y.saturating_add(3) {
+        hov.rect.y.saturating_sub(3)
+    } else if hov.rect.y.saturating_add(4) <= dom_y.saturating_add(dom_h) {
+        hov.rect.y.saturating_add(1)
+    } else {
+        hov.rect
+            .y
+            .clamp(dom_y, dom_y + dom_h.saturating_sub(3))
+    };
+
+    let mut mid_spans = vec![
+        Span::styled("│", bstyle),
+        Span::styled(" ", mstyle),
+        Span::styled(path_fit, path_style),
+    ];
+    if show_hint {
+        mid_spans.push(Span::styled(hint_text, hint_style));
+    }
+    mid_spans.push(Span::styled(format!("{} ", " ".repeat(pad)), mstyle));
+    mid_spans.push(Span::styled("│", bstyle));
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("╭", bstyle),
+            Span::styled("─".repeat(inner_w), bstyle),
+            Span::styled("╮", bstyle),
+        ]),
+        Line::from(mid_spans),
+        Line::from(vec![
+            Span::styled("╰", bstyle),
+            Span::styled("─".repeat(inner_w), bstyle),
+            Span::styled("╯", bstyle),
+        ]),
+    ];
+    let rect = Rect {
+        x,
+        y,
+        width: box_w,
+        height: 3,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).style(mstyle), rect);
 }
 
 fn render_copy_tooltip(

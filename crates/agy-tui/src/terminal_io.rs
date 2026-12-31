@@ -669,7 +669,14 @@ pub fn is_protected_attachment_path(path: &Path, home: Option<&Path>) -> bool {
     for comp in norm.components() {
         let seg = comp.as_os_str().to_string_lossy();
         let lower = seg.to_ascii_lowercase();
+        let is_env_segment = lower == ".env"
+            || (lower.starts_with(".env")
+                && !matches!(
+                    lower.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template"
+                ));
         if (prev_lower == ".config" && lower == "gcloud")
+            || is_env_segment
             || matches!(
                 lower.as_str(),
                 ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube" | ".docker" | ".git-credentials"
@@ -733,7 +740,7 @@ enum ReadFileErr {
     Other(String),
 }
 
-fn has_protected_canonical_parent(path: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn has_protected_canonical_parent(path: &Path, home: Option<&Path>) -> bool {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return false;
     };
@@ -1264,6 +1271,575 @@ pub fn read_system_clipboard_media(cwd: Option<&Path>) -> Result<Vec<AttachmentP
     }
 }
 
+pub struct OpenEnv<'a> {
+    pub wayland_display: Option<OsString>,
+    pub x11_display: Option<OsString>,
+    pub editor: Option<String>,
+    pub terminal: Option<String>,
+    pub find_bin: &'a dyn Fn(&str) -> Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub wayland_display: Option<OsString>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenPlan {
+    Spawn(SpawnSpec),
+    HeadlessCopyFallback { copy_text: String, notice: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenLinkOutcome {
+    Opened(String),
+    HeadlessCopyFallback { copy_text: String, notice: String },
+}
+
+pub fn resolve_file_link_path(
+    raw_path: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let s = raw_path.trim();
+    if s.is_empty() || s.contains('\0') || s.chars().any(char::is_control) {
+        return None;
+    }
+    let expanded = if s == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        home?.join(rest)
+    } else {
+        PathBuf::from(s)
+    };
+    let joined = if expanded.is_relative() {
+        match cwd {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(expanded),
+            _ => expanded,
+        }
+    } else {
+        expanded
+    };
+    Some(lexical_normalize(&joined))
+}
+
+fn format_line_suffix(line_start: Option<u32>, line_end: Option<u32>) -> String {
+    match (line_start, line_end) {
+        (Some(s), Some(e)) if e != s => format!(":{s}-{e}"),
+        (Some(s), _) => format!(":{s}"),
+        (None, _) => String::new(),
+    }
+}
+
+pub fn format_link_display_text(
+    target: &crate::markdown::LinkTarget,
+    cwd: &str,
+    home: Option<&Path>,
+) -> String {
+    match target {
+        crate::markdown::LinkTarget::Url(u) => u.clone(),
+        crate::markdown::LinkTarget::File {
+            raw_path,
+            line_start,
+            line_end,
+        } => {
+            let cwd_path = (!cwd.is_empty()).then(|| lexical_normalize(Path::new(cwd)));
+            let abs = resolve_file_link_path(raw_path, cwd_path.as_deref(), home)
+                .unwrap_or_else(|| PathBuf::from(raw_path.replace(|c: char| c.is_control(), "")));
+            let base = if let Some(ref c) = cwd_path
+                && let Ok(rel) = abs.strip_prefix(c)
+            {
+                let rel_s = rel.to_string_lossy();
+                if rel_s.is_empty() {
+                    ".".to_string()
+                } else {
+                    rel_s.into_owned()
+                }
+            } else if let Some(h) = home
+                && let Ok(rel) = abs.strip_prefix(lexical_normalize(h))
+            {
+                let rel_s = rel.to_string_lossy();
+                if rel_s.is_empty() {
+                    "~".to_string()
+                } else {
+                    format!("~/{rel_s}")
+                }
+            } else {
+                abs.display().to_string()
+            };
+            format!("{base}{}", format_line_suffix(*line_start, *line_end))
+        }
+    }
+}
+
+pub fn format_link_copy_text(
+    target: &crate::markdown::LinkTarget,
+    cwd: &str,
+    home: Option<&Path>,
+) -> String {
+    match target {
+        crate::markdown::LinkTarget::Url(u) => u.clone(),
+        crate::markdown::LinkTarget::File {
+            raw_path,
+            line_start,
+            line_end,
+        } => {
+            let cwd_path = (!cwd.is_empty()).then(|| lexical_normalize(Path::new(cwd)));
+            let abs = resolve_file_link_path(raw_path, cwd_path.as_deref(), home)
+                .unwrap_or_else(|| PathBuf::from(raw_path.replace(|c: char| c.is_control(), "")));
+            let base = if let Some(ref c) = cwd_path
+                && let Ok(rel) = abs.strip_prefix(c)
+            {
+                let rel_s = rel.to_string_lossy();
+                if rel_s.is_empty() {
+                    ".".to_string()
+                } else {
+                    rel_s.into_owned()
+                }
+            } else {
+                abs.display().to_string()
+            };
+            format!("{base}{}", format_line_suffix(*line_start, *line_end))
+        }
+    }
+}
+
+fn sniff_utf8_text_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(512);
+    if file.take(512).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    if buf.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&buf) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+pub fn is_text_editor_file(path: &Path) -> bool {
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" | "svg" | "tif"
+                | "tiff" | "pdf" | "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "wav"
+                | "ogg" | "flac" | "opus" | "m4a" | "zip" | "tar" | "gz" | "xz" | "zst" | "7z"
+                | "rar" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods"
+                | "odp" | "rtf" | "epub" | "wasm" | "exe" | "dll" | "so" | "dylib" | "bin"
+                | "db" | "sqlite" | "sqlite3"
+        ) {
+            return false;
+        }
+        if matches!(
+            lower.as_str(),
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json"
+                | "jsonc" | "jsonl" | "toml" | "yaml" | "yml" | "md" | "markdown" | "mdx"
+                | "txt" | "log" | "sh" | "bash" | "zsh" | "fish" | "py" | "pyi" | "go" | "c"
+                | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "kt" | "kts" | "swift"
+                | "rb" | "php" | "lua" | "vim" | "nix" | "sql" | "css" | "scss" | "sass"
+                | "less" | "html" | "htm" | "xml" | "ini" | "conf" | "cfg" | "desktop"
+                | "service" | "socket" | "timer" | "target" | "rules" | "gitignore"
+                | "gitattributes" | "dockerignore" | "editorconfig" | "proto" | "graphql"
+                | "gql" | "tf" | "tfvars" | "hcl" | "mk" | "cmake" | "csv" | "tsv" | "diff"
+                | "patch" | "lock" | "zig" | "ex" | "exs" | "erl" | "hs" | "ml" | "mli" | "r"
+                | "jl" | "scala" | "clj" | "cljs" | "dart" | "vue" | "svelte" | "astro"
+                | "prisma"
+        ) {
+            return true;
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "makefile" | "dockerfile" | "containerfile" | "rakefile" | "gemfile" | "procfile"
+                | "justfile" | "brewfile" | "readme" | "license" | "changelog" | "authors"
+                | "notice"
+        ) {
+            return true;
+        }
+    }
+    sniff_utf8_text_file(path)
+}
+
+fn system_opener_program() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
+}
+
+fn has_gui_session(env: &OpenEnv<'_>) -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    env.wayland_display.as_ref().is_some_and(|v| !v.is_empty())
+        || env.x11_display.as_ref().is_some_and(|v| !v.is_empty())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
+fn find_bin_on_path(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    let p = Path::new(bin);
+    if bin.contains('/') {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn build_terminal_spawn_args(
+    term_bin: &str,
+    work_dir: Option<&Path>,
+    editor_argv: &[String],
+) -> Vec<String> {
+    let base = Path::new(term_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(term_bin)
+        .to_ascii_lowercase();
+    let mut args = Vec::new();
+    match base.as_str() {
+        "ghostty" | "foot" => {
+            if let Some(dir) = work_dir {
+                args.push(format!("--working-directory={}", dir.display()));
+            }
+            args.push("-e".to_string());
+        }
+        "kitty" => {
+            if let Some(dir) = work_dir {
+                args.push(format!("--directory={}", dir.display()));
+            }
+        }
+        "alacritty" => {
+            if let Some(dir) = work_dir {
+                args.push("--working-directory".to_string());
+                args.push(dir.display().to_string());
+            }
+            args.push("-e".to_string());
+        }
+        "wezterm" => {
+            args.push("start".to_string());
+            if let Some(dir) = work_dir {
+                args.push("--cwd".to_string());
+                args.push(dir.display().to_string());
+            }
+            args.push("--".to_string());
+        }
+        _ => {
+            args.push("-e".to_string());
+        }
+    }
+    args.extend(editor_argv.iter().cloned());
+    args
+}
+
+pub fn plan_open_link(
+    target: &crate::markdown::LinkTarget,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    env: &OpenEnv<'_>,
+) -> Result<OpenPlan, String> {
+    match target {
+        crate::markdown::LinkTarget::Url(url) => {
+            let min_len = if url.starts_with("https://") {
+                "https://".len()
+            } else if url.starts_with("http://") {
+                "http://".len()
+            } else {
+                return Err("Unsupported or unsafe link scheme.".to_string());
+            };
+            if url.len() <= min_len
+                || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("Unsupported or unsafe link scheme.".to_string());
+            }
+            if !has_gui_session(env) {
+                return Ok(OpenPlan::HeadlessCopyFallback {
+                    copy_text: url.clone(),
+                    notice: format!("Headless session — copied URL: {url}"),
+                });
+            }
+            Ok(OpenPlan::Spawn(SpawnSpec {
+                program: system_opener_program().to_string(),
+                args: vec![url.clone()],
+                cwd: None,
+                wayland_display: env.wayland_display.clone(),
+                label: url.clone(),
+            }))
+        }
+        crate::markdown::LinkTarget::File {
+            raw_path,
+            line_start,
+            ..
+        } => {
+            let abs_path = resolve_file_link_path(raw_path, cwd, home)
+                .ok_or_else(|| "Invalid file path.".to_string())?;
+            let cwd_str = cwd
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let display = format_link_display_text(target, &cwd_str, home);
+            let copy_text = format_link_copy_text(target, &cwd_str, home);
+
+            // Run lexical secret-path guard before any canonicalize/metadata syscall.
+            if is_protected_attachment_path(&abs_path, home) {
+                return Err("Blocked protected path.".to_string());
+            }
+            if has_protected_canonical_parent(&abs_path, home) {
+                return Err("Blocked protected path.".to_string());
+            }
+            if let Ok(canon) = fs::canonicalize(&abs_path)
+                && is_protected_attachment_path(&canon, home)
+            {
+                return Err("Blocked protected path.".to_string());
+            }
+            let meta = fs::metadata(&abs_path).map_err(|_| format!("File not found: {display}"))?;
+            if !meta.is_file() && !meta.is_dir() {
+                return Err("Unsupported file type.".to_string());
+            }
+
+            if !has_gui_session(env) {
+                return Ok(OpenPlan::HeadlessCopyFallback {
+                    copy_text,
+                    notice: format!("Headless session — copied path: {display}"),
+                });
+            }
+
+            let raw_abs_str = abs_path.display().to_string();
+            let abs_str = if abs_path.is_relative() && raw_abs_str.starts_with(['-', '+']) {
+                format!("./{raw_abs_str}")
+            } else {
+                raw_abs_str
+            };
+            if meta.is_dir() || !is_text_editor_file(&abs_path) {
+                return Ok(OpenPlan::Spawn(SpawnSpec {
+                    program: system_opener_program().to_string(),
+                    args: vec![abs_str],
+                    cwd: None,
+                    wayland_display: env.wayland_display.clone(),
+                    label: display,
+                }));
+            }
+
+            let raw_editor = env
+                .editor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("nvim");
+            let mut ed_parts = raw_editor.split_whitespace();
+            let ed_bin = ed_parts.next().unwrap_or("nvim");
+            let ed_extra: Vec<String> = ed_parts.map(str::to_string).collect();
+            let ed_base = Path::new(ed_bin)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(ed_bin)
+                .to_ascii_lowercase();
+            let work_dir = cwd
+                .filter(|p| p.is_dir())
+                .or_else(|| abs_path.parent().filter(|p| p.is_dir()))
+                .map(Path::to_path_buf);
+
+            if ed_base == "zed" {
+                let mut args = ed_extra;
+                args.push("--".to_string());
+                args.push(match line_start {
+                    Some(l) => format!("{abs_str}:{l}"),
+                    None => abs_str,
+                });
+                return Ok(OpenPlan::Spawn(SpawnSpec {
+                    program: ed_bin.to_string(),
+                    args,
+                    cwd: work_dir,
+                    wayland_display: env.wayland_display.clone(),
+                    label: display,
+                }));
+            }
+            if ed_base == "code" || ed_base == "codium" {
+                let mut args = ed_extra;
+                args.push("-g".to_string());
+                args.push("--".to_string());
+                args.push(match line_start {
+                    Some(l) => format!("{abs_str}:{l}"),
+                    None => abs_str,
+                });
+                return Ok(OpenPlan::Spawn(SpawnSpec {
+                    program: ed_bin.to_string(),
+                    args,
+                    cwd: work_dir,
+                    wayland_display: env.wayland_display.clone(),
+                    label: display,
+                }));
+            }
+
+            let mut editor_argv = Vec::with_capacity(ed_extra.len() + 4);
+            editor_argv.push(ed_bin.to_string());
+            editor_argv.extend(ed_extra);
+            match ed_base.as_str() {
+                "hx" | "helix" => {
+                    editor_argv.push("--".to_string());
+                    editor_argv.push(match line_start {
+                        Some(l) => format!("{abs_str}:{l}"),
+                        None => abs_str.clone(),
+                    });
+                }
+                "nvim" | "vim" | "vi" | "nano" | "less" => {
+                    if let Some(l) = line_start {
+                        editor_argv.push(format!("+{l}"));
+                    }
+                    editor_argv.push("--".to_string());
+                    editor_argv.push(abs_str.clone());
+                }
+                _ => {
+                    editor_argv.push("--".to_string());
+                    editor_argv.push(abs_str.clone());
+                }
+            }
+
+            let term_candidates = [
+                env.terminal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                Some("ghostty"),
+                Some("kitty"),
+                Some("foot"),
+                Some("alacritty"),
+                Some("wezterm"),
+                Some("xdg-terminal-exec"),
+            ];
+            let chosen_term = term_candidates
+                .into_iter()
+                .flatten()
+                .find(|cand| (env.find_bin)(cand).is_some());
+            if let Some(term_bin) = chosen_term {
+                let args = build_terminal_spawn_args(term_bin, work_dir.as_deref(), &editor_argv);
+                return Ok(OpenPlan::Spawn(SpawnSpec {
+                    program: term_bin.to_string(),
+                    args,
+                    cwd: work_dir,
+                    wayland_display: env.wayland_display.clone(),
+                    label: display,
+                }));
+            }
+
+            Ok(OpenPlan::Spawn(SpawnSpec {
+                program: system_opener_program().to_string(),
+                args: vec![abs_str],
+                cwd: None,
+                wayland_display: env.wayland_display.clone(),
+                label: display,
+            }))
+        }
+    }
+}
+
+pub fn open_link_detached(
+    target: &crate::markdown::LinkTarget,
+    cwd: Option<&Path>,
+) -> Result<OpenLinkOutcome, String> {
+    let home = env_home_dir();
+    let env = OpenEnv {
+        wayland_display: discover_wayland_display(),
+        x11_display: std::env::var_os("DISPLAY").filter(|v| !v.is_empty()),
+        editor: std::env::var("EDITOR").ok(),
+        terminal: std::env::var("TERMINAL").ok(),
+        find_bin: &find_bin_on_path,
+    };
+    match plan_open_link(target, cwd, home.as_deref(), &env)? {
+        OpenPlan::HeadlessCopyFallback { copy_text, notice } => {
+            Ok(OpenLinkOutcome::HeadlessCopyFallback { copy_text, notice })
+        }
+        OpenPlan::Spawn(spec) => {
+            let mut cmd = Command::new(&spec.program);
+            cmd.args(&spec.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(ref dir) = spec.cwd
+                && dir.is_dir()
+            {
+                cmd.current_dir(dir);
+            }
+            if let Some(ref wd) = spec.wayland_display {
+                cmd.env("WAYLAND_DISPLAY", wd);
+            } else {
+                cmd.env_remove("WAYLAND_DISPLAY");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to launch {}: {e}", spec.program))?;
+            let _ = std::thread::Builder::new()
+                .name("agy-open-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            Ok(OpenLinkOutcome::Opened(format!("Opened {}", spec.label)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1630,5 +2206,414 @@ mod tests {
             libc::close(r);
             libc::close(w);
         }
+    }
+
+    #[test]
+    fn open_link_planner_routes_editor_xdg_security_and_headless() {
+        let dir = unique_tmp("open_link");
+        let fake_home = dir.join("home");
+        let repo = fake_home.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let rs_file = repo.join("app.rs");
+        fs::write(&rs_file, "fn main() {}\n").expect("write rs");
+        let png_file = repo.join("shot.png");
+        fs::write(&png_file, b"\x89PNG\r\n\x1a\n").expect("write png");
+        let extless_txt = repo.join("notes");
+        fs::write(&extless_txt, "hello utf-8\n").expect("write notes");
+        let extless_bin = repo.join("blob");
+        fs::write(&extless_bin, b"\x7fELF\x00\x01").expect("write blob");
+        let ssh_dir = fake_home.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+        let secret = ssh_dir.join("id_ed25519");
+        fs::write(&secret, "SECRET").expect("write secret");
+        let sym_secret = repo.join("innocent.rs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, &sym_secret).expect("symlink secret");
+
+        let target_rs = crate::markdown::LinkTarget::File {
+            raw_path: rs_file.display().to_string(),
+            line_start: Some(42),
+            line_end: Some(50),
+        };
+        assert_eq!(
+            format_link_display_text(&target_rs, repo.to_str().unwrap(), Some(&fake_home)),
+            "app.rs:42-50"
+        );
+        assert_eq!(
+            format_link_copy_text(&target_rs, repo.to_str().unwrap(), Some(&fake_home)),
+            "app.rs:42-50"
+        );
+        let outside_rs = crate::markdown::LinkTarget::File {
+            raw_path: fake_home.join("other.rs").display().to_string(),
+            line_start: None,
+            line_end: None,
+        };
+        assert_eq!(
+            format_link_display_text(&outside_rs, repo.to_str().unwrap(), Some(&fake_home)),
+            "~/other.rs"
+        );
+        assert_eq!(
+            format_link_copy_text(&outside_rs, repo.to_str().unwrap(), Some(&fake_home)),
+            fake_home.join("other.rs").display().to_string()
+        );
+
+        let has_ghostty = |bin: &str| {
+            (bin == "ghostty" || bin == "nvim").then(|| PathBuf::from(format!("/usr/bin/{bin}")))
+        };
+        let env_gui = OpenEnv {
+            wayland_display: Some(OsString::from("wayland-1")),
+            x11_display: None,
+            editor: None,
+            terminal: None,
+            find_bin: &has_ghostty,
+        };
+        match plan_open_link(&target_rs, Some(&repo), Some(&fake_home), &env_gui).expect("plan rs") {
+            OpenPlan::Spawn(spec) => {
+                assert_eq!(spec.program, "ghostty");
+                assert_eq!(
+                    spec.args,
+                    vec![
+                        format!("--working-directory={}", repo.display()),
+                        "-e".to_string(),
+                        "nvim".to_string(),
+                        "+42".to_string(),
+                        "--".to_string(),
+                        rs_file.display().to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected ghostty nvim spawn, got {other:?}"),
+        }
+
+        let env_zed = OpenEnv {
+            wayland_display: Some(OsString::from("wayland-1")),
+            x11_display: None,
+            editor: Some("zed".to_string()),
+            terminal: None,
+            find_bin: &has_ghostty,
+        };
+        match plan_open_link(&target_rs, Some(&repo), Some(&fake_home), &env_zed).expect("plan zed") {
+            OpenPlan::Spawn(spec) => {
+                assert_eq!(spec.program, "zed");
+                assert_eq!(spec.args, vec!["--".to_string(), format!("{}:42", rs_file.display())]);
+            }
+            other => panic!("expected zed spawn, got {other:?}"),
+        }
+
+        let env_hx = OpenEnv {
+            wayland_display: Some(OsString::from("wayland-1")),
+            x11_display: None,
+            editor: Some("hx".to_string()),
+            terminal: None,
+            find_bin: &has_ghostty,
+        };
+        match plan_open_link(&target_rs, Some(&repo), Some(&fake_home), &env_hx).expect("plan hx") {
+            OpenPlan::Spawn(spec) => {
+                assert_eq!(spec.program, "ghostty");
+                assert_eq!(
+                    spec.args,
+                    vec![
+                        format!("--working-directory={}", repo.display()),
+                        "-e".to_string(),
+                        "hx".to_string(),
+                        "--".to_string(),
+                        format!("{}:42", rs_file.display()),
+                    ]
+                );
+            }
+            other => panic!("expected hx spawn, got {other:?}"),
+        }
+
+        let target_png = crate::markdown::LinkTarget::File {
+            raw_path: "shot.png".to_string(),
+            line_start: None,
+            line_end: None,
+        };
+        match plan_open_link(&target_png, Some(&repo), Some(&fake_home), &env_gui).expect("plan png") {
+            OpenPlan::Spawn(spec) => {
+                assert_eq!(spec.program, system_opener_program());
+                assert_eq!(spec.args, vec![png_file.display().to_string()]);
+            }
+            other => panic!("expected xdg-open for png, got {other:?}"),
+        }
+
+        assert!(is_text_editor_file(&extless_txt));
+        assert!(!is_text_editor_file(&extless_bin));
+        assert!(!is_text_editor_file(&repo));
+
+        let target_url = crate::markdown::LinkTarget::Url("https://example.com".to_string());
+        match plan_open_link(&target_url, Some(&repo), Some(&fake_home), &env_gui).expect("plan url") {
+            OpenPlan::Spawn(spec) => {
+                assert_eq!(spec.program, system_opener_program());
+                assert_eq!(spec.args, vec!["https://example.com".to_string()]);
+            }
+            other => panic!("expected xdg-open for url, got {other:?}"),
+        }
+
+        assert!(plan_open_link(
+            &crate::markdown::LinkTarget::Url("javascript:alert(1)".to_string()),
+            Some(&repo),
+            Some(&fake_home),
+            &env_gui
+        )
+        .is_err());
+
+        // Missing file error.
+        assert!(plan_open_link(
+            &crate::markdown::LinkTarget::File {
+                raw_path: "missing.rs".to_string(),
+                line_start: None,
+                line_end: None,
+            },
+            Some(&repo),
+            Some(&fake_home),
+            &env_gui
+        )
+        .is_err());
+
+        // Protected lexical path & symlink-to-secret blocked before spawn.
+        assert!(plan_open_link(
+            &crate::markdown::LinkTarget::File {
+                raw_path: "~/.ssh/id_ed25519".to_string(),
+                line_start: None,
+                line_end: None,
+            },
+            Some(&repo),
+            Some(&fake_home),
+            &env_gui
+        )
+        .is_err());
+        #[cfg(unix)]
+        assert!(plan_open_link(
+            &crate::markdown::LinkTarget::File {
+                raw_path: sym_secret.display().to_string(),
+                line_start: None,
+                line_end: None,
+            },
+            Some(&repo),
+            Some(&fake_home),
+            &env_gui
+        )
+        .is_err());
+
+        // .env/ intermediate directory segments (direct and symlinked) blocked.
+        let env_dir = repo.join(".env");
+        fs::create_dir_all(&env_dir).expect("mkdir .env");
+        let env_cfg = env_dir.join("config.toml");
+        fs::write(&env_cfg, "TOKEN=1\n").expect("write env cfg");
+        assert!(is_protected_attachment_path(&env_cfg, Some(&fake_home)));
+        assert!(plan_open_link(
+            &crate::markdown::LinkTarget::File {
+                raw_path: env_cfg.display().to_string(),
+                line_start: None,
+                line_end: None,
+            },
+            Some(&repo),
+            Some(&fake_home),
+            &env_gui
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            let sym_env_dir = repo.join("cfg_link");
+            std::os::unix::fs::symlink(&env_dir, &sym_env_dir).expect("symlink .env dir");
+            assert!(plan_open_link(
+                &crate::markdown::LinkTarget::File {
+                    raw_path: sym_env_dir.join("config.toml").display().to_string(),
+                    line_start: None,
+                    line_end: None,
+                },
+                Some(&repo),
+                Some(&fake_home),
+                &env_gui
+            )
+            .is_err());
+
+            // FIFOs must be rejected before spawning editor or xdg-open.
+            let fifo_rs = repo.join("pipe.rs");
+            let c_fifo = std::ffi::CString::new(fifo_rs.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(plan_open_link(
+                &crate::markdown::LinkTarget::File {
+                    raw_path: fifo_rs.display().to_string(),
+                    line_start: None,
+                    line_end: None,
+                },
+                Some(&repo),
+                Some(&fake_home),
+                &env_gui
+            )
+            .is_err());
+        }
+
+        // Headless fallback copies path instead of failing GUI spawn.
+        let env_headless = OpenEnv {
+            wayland_display: None,
+            x11_display: None,
+            editor: None,
+            terminal: None,
+            find_bin: &has_ghostty,
+        };
+        match plan_open_link(&target_rs, Some(&repo), Some(&fake_home), &env_headless)
+            .expect("headless plan")
+        {
+            OpenPlan::HeadlessCopyFallback { copy_text, notice } => {
+                assert_eq!(copy_text, "app.rs:42-50");
+                assert!(notice.contains("Headless session"));
+            }
+            other => panic!("expected HeadlessCopyFallback, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_link_detached_spawns_ghostty_and_xdg_open_shims_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(log_dir_str) = std::env::var("AGY_TEST_OPEN_SHIM_DIR") {
+            let log_dir = PathBuf::from(log_dir_str);
+            let repo = log_dir.join("repo");
+            let rs_file = repo.join("sample.rs");
+            let png_file = repo.join("sample.png");
+            let rs_out = open_link_detached(
+                &crate::markdown::LinkTarget::File {
+                    raw_path: rs_file.display().to_string(),
+                    line_start: Some(42),
+                    line_end: None,
+                },
+                Some(&repo),
+            )
+            .expect("open rs via shim");
+            assert!(matches!(rs_out, OpenLinkOutcome::Opened(ref m) if m.contains("sample.rs:42")));
+
+            let png_out = open_link_detached(
+                &crate::markdown::LinkTarget::File {
+                    raw_path: png_file.display().to_string(),
+                    line_start: None,
+                    line_end: None,
+                },
+                Some(&repo),
+            )
+            .expect("open png via shim");
+            assert!(matches!(png_out, OpenLinkOutcome::Opened(ref m) if m.contains("sample.png")));
+
+            let g_log = log_dir.join("ghostty.log");
+            let x_log = log_dir.join("xdg.log");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && (!g_log.exists() || !x_log.exists()) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Wait briefly for detached reaper threads to finish.
+            std::thread::sleep(Duration::from_millis(120));
+            let g_txt = fs::read_to_string(&g_log).expect("ghostty log");
+            let x_txt = fs::read_to_string(&x_log).expect("xdg log");
+            let expected_g = format!(
+                "--working-directory={}\n-e\nnvim\n+42\n--\n{}\n",
+                repo.display(),
+                rs_file.display()
+            );
+            assert_eq!(g_txt, expected_g);
+            assert_eq!(x_txt, format!("{}\n", png_file.display()));
+
+            // Verify relative leading '-' path gets './' prefix and '--' separator in isolated child cwd.
+            let dash_dir = log_dir.join("dash");
+            fs::create_dir_all(&dash_dir).expect("mkdir dash");
+            fs::write(dash_dir.join("-weird.rs"), "fn x() {}\n").expect("write dash");
+            std::env::set_current_dir(&dash_dir).expect("chdir dash");
+            let has_g = |bin: &str| {
+                (bin == "ghostty" || bin == "nvim").then(|| PathBuf::from(format!("/usr/bin/{bin}")))
+            };
+            let env_dash = OpenEnv {
+                wayland_display: None,
+                x11_display: Some(OsString::from(":99")),
+                editor: None,
+                terminal: None,
+                find_bin: &has_g,
+            };
+            match plan_open_link(
+                &crate::markdown::LinkTarget::File {
+                    raw_path: "-weird.rs".to_string(),
+                    line_start: None,
+                    line_end: None,
+                },
+                None,
+                None,
+                &env_dash,
+            )
+            .expect("dash plan")
+            {
+                OpenPlan::Spawn(spec) => {
+                    assert_eq!(spec.program, "ghostty");
+                    assert!(
+                        spec.args.ends_with(&[
+                            "nvim".to_string(),
+                            "--".to_string(),
+                            "./-weird.rs".to_string(),
+                        ]),
+                        "args={:?}",
+                        spec.args
+                    );
+                }
+                other => panic!("expected Spawn for -weird.rs, got {other:?}"),
+            }
+            return;
+        }
+
+        let dir = unique_tmp("open_shim");
+        let bin = dir.join("bin");
+        let repo = dir.join("repo");
+        let fake_home = dir.join("home");
+        fs::create_dir_all(&bin).expect("mkdir bin");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&fake_home).expect("mkdir home");
+        fs::write(repo.join("sample.rs"), "fn main() {}\n").expect("write rs");
+        fs::write(repo.join("sample.png"), b"\x89PNG\r\n\x1a\n").expect("write png");
+
+        let ghostty_shim = bin.join("ghostty");
+        let xdg_shim = bin.join("xdg-open");
+        let nvim_shim = bin.join("nvim");
+        fs::write(
+            &ghostty_shim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                dir.join("ghostty.log").display()
+            ),
+        )
+        .expect("write ghostty shim");
+        fs::write(
+            &xdg_shim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                dir.join("xdg.log").display()
+            ),
+        )
+        .expect("write xdg shim");
+        fs::write(&nvim_shim, "#!/bin/sh\nexit 0\n").expect("write nvim shim");
+        for p in [&ghostty_shim, &xdg_shim, &nvim_shim] {
+            let mut perms = fs::metadata(p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).expect("chmod");
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "terminal_io::tests::open_link_detached_spawns_ghostty_and_xdg_open_shims_cleanly",
+            ])
+            .env("AGY_TEST_OPEN_SHIM_DIR", &dir)
+            .env("PATH", &bin)
+            .env("HOME", &fake_home)
+            .env("DISPLAY", ":99")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("EDITOR")
+            .env_remove("TERMINAL")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success(), "child shim test failed: {status}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
