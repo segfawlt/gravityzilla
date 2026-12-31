@@ -91,7 +91,7 @@ pub(crate) fn handle_left_sidebar_key(app: &mut App, key: KeyEvent, now_ms: u64)
             }
             Vec::new()
         }
-        KeyCode::Char(ch @ '1'..='9') => {
+        KeyCode::Char(ch @ '1'..='9') if !key.modifiers.contains(KeyModifiers::ALT) => {
             let slot = (ch as u8 - b'0') as u16;
             app.view.visual_select.clear();
             let target_id = if !app.view.frozen_slots.slot_map().is_empty() {
@@ -486,7 +486,7 @@ pub(crate) fn handle_right_dock_key(app: &mut App, key: KeyEvent, now_ms: u64) -
             app.modal = AppModal::Topics { cursor_idx: 0 };
             Vec::new()
         }
-        KeyCode::Char(ch @ '1'..='7') => {
+        KeyCode::Char(ch @ '1'..='7') if !key.modifiers.contains(KeyModifiers::ALT) => {
             let target = (ch as u8 - b'1') as usize;
             if crate::queries::used::canonical_used_row_summary(&app.replica, &app.view, target).1 > 0 {
                 app.modal = AppModal::Used {
@@ -669,6 +669,7 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 if !crate::input::keymap::apply_readline_key(&mut app.view.btw_editor, key, app.view.kitty_enhanced)
                     && let KeyCode::Char(ch) = key.code
                     && !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
                     && !ch.is_control()
                 {
                     app.view.btw_editor.insert_char(ch);
@@ -999,6 +1000,7 @@ pub(crate) fn handle_workspace_key(app: &mut App, key: KeyEvent, now_ms: u64) ->
                     app.view.kitty_enhanced,
                 ) && let KeyCode::Char(ch) = key.code
                     && !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
                     && !ch.is_control()
                 {
                     app.view.composer_editor.insert_char(ch);

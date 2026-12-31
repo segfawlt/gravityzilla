@@ -8773,3 +8773,154 @@ fn quota_wait_cancel_and_board_column() {
     let cancel_cmds = crate::reduce::action::cancel_active_session_turn(&mut app);
     assert_eq!(cancel_cmds, vec![HubCommand::CancelTurn(s1_waiting.id)]);
 }
+
+#[test]
+fn alt_digits_switch_btw_tabs_by_position_and_guard_stray_chars() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+    let det = app.replica.active_detail.as_mut().unwrap();
+    det.btw_tabs.push(BtwTab {
+        id: "btw-3".into(),
+        index: 3,
+        model_name: "M1".into(),
+        messages: Vec::new(),
+        working: false,
+        queued_prompts: Vec::new(),
+        conversation_id: None,
+    });
+    det.active_btw_tab = Some("btw-1".into());
+
+    // Closed /btw (Margin mode): Alt+2 does not open /btw, emit SelectTab, or insert "2".
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Margin;
+    app.set_focus(FocusPane::CenterComposer);
+    let closed_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT), 100);
+    assert!(closed_cmds.is_empty());
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Open /btw split while center composer is focused: Alt+2 selects 2nd tab (btw-3) and focuses RightDock.
+    app.view.right_dock_mode = RightDockMode::Btw;
+    let jump_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT), 110);
+    assert!(matches!(
+        jump_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::SelectTab { tab_id },
+        }] if session_id == &SessionId::from("s1") && tab_id == "btw-3"
+    ));
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Alt+1 on already-active btw-1 focuses RightDock without a redundant SelectTab.
+    app.set_focus(FocusPane::CenterComposer);
+    let same_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), 120);
+    assert!(same_cmds.is_empty());
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    assert_eq!(app.view.btw_editor.text, "");
+
+    // Out-of-range Alt+5 while /btw is open emits nothing and inserts no digit into either editor.
+    let oor_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT), 130);
+    assert!(oor_cmds.is_empty());
+    assert_eq!(app.view.btw_editor.text, "");
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Fullscreen /btw with show_right_dock=false: Alt+2 selects btw-3 without clobbering show_right_dock.
+    app.view.show_right_dock = false;
+    app.view.fullscreen_btw = true;
+    app.set_focus(FocusPane::CenterComposer);
+    let fs_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT), 140);
+    assert!(matches!(
+        fs_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::SelectTab { tab_id },
+        }] if session_id == &SessionId::from("s1") && tab_id == "btw-3"
+    ));
+    assert!(app.view.fullscreen_btw);
+    assert!(!app.view.show_right_dock);
+    assert_eq!(app.view.btw_editor.text, "");
+
+    // Resized below 80 cols with split /btw hidden: Alt+2 must NOT pop /btw into fullscreen.
+    app.view.fullscreen_btw = false;
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.view.hit_map.frame_width = 70;
+    app.set_focus(FocusPane::CenterComposer);
+    let narrow_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT), 145);
+    assert!(narrow_cmds.is_empty());
+    assert!(!app.view.fullscreen_btw);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert_eq!(app.view.composer_editor.text, "");
+    app.view.hit_map.frame_width = 0;
+
+    // Bare digits in left sidebar and Margin dock stay ignored when ALT is held.
+    app.view.fullscreen_btw = false;
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Margin;
+    app.view.show_left_sidebar = true;
+    app.set_focus(FocusPane::LeftSessions);
+    let left_alt = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), 150);
+    assert!(left_alt.is_empty());
+    assert_eq!(app.view.focus, FocusPane::LeftSessions);
+    app.set_focus(FocusPane::RightDock);
+    let margin_alt = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), 160);
+    assert!(margin_alt.is_empty());
+    assert!(!app.modal.is_open());
+}
+
+#[test]
+fn alt_shift_h_and_l_toggle_side_panels_including_legacy_and_fullscreen_btw() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1]);
+
+    // Left panel: CSI-u Alt+Shift+h hides focused left panel and clears visual selection.
+    app.view.show_left_sidebar = true;
+    app.set_focus(FocusPane::LeftSessions);
+    app.view.visual_select.toggle("s1");
+    let hide_l = app.handle_key(
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        100,
+    );
+    assert!(hide_l.is_empty());
+    assert!(!app.view.show_left_sidebar);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert!(!app.view.visual_select.is_active());
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Legacy Alt+H re-opens left panel without inserting 'H'.
+    let show_l = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::ALT), 110);
+    assert!(show_l.is_empty());
+    assert!(app.view.show_left_sidebar);
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Right panel: CSI-u Alt+Shift+l hides focused right panel.
+    app.view.show_right_dock = true;
+    app.set_focus(FocusPane::RightDock);
+    let hide_r = app.handle_key(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        120,
+    );
+    assert!(hide_r.is_empty());
+    assert!(!app.view.show_right_dock);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Legacy Alt+L re-opens right panel without inserting 'L'.
+    let show_r = app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::ALT), 130);
+    assert!(show_r.is_empty());
+    assert!(app.view.show_right_dock);
+    assert_eq!(app.view.composer_editor.text, "");
+
+    // Fullscreen /btw with show_right_dock=false: single Alt+Shift+L exits fullscreen AND hides dock.
+    app.view.show_right_dock = false;
+    app.view.fullscreen_btw = true;
+    app.set_focus(FocusPane::RightDock);
+    let hide_fs = app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::ALT), 140);
+    assert!(hide_fs.is_empty());
+    assert!(!app.view.fullscreen_btw);
+    assert!(!app.view.show_right_dock);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+    assert_eq!(app.view.btw_editor.text, "");
+}

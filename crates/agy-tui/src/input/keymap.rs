@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use agy_protocol::session::{
     ElicitationReplyAction, ElicitationReplyRequest, PromptDelivery, SessionPhase,
 };
+use agy_protocol::wire::BtwActionRequest;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::{App, HubCommand};
@@ -426,7 +427,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         app.modal = AppModal::KeymapHelp;
         return Vec::new();
     }
-    if key_matches(&key, &km.toggle_sessions_sidebar) {
+    if key_matches(&key, &km.toggle_sessions_sidebar) || key_matches(&key, "alt+shift+h") {
         app.view.show_left_sidebar = !app.view.show_left_sidebar;
         if !app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
             app.set_focus(FocusPane::CenterComposer);
@@ -434,13 +435,16 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         }
         return Vec::new();
     }
-    if key_matches(&key, &km.toggle_margin_sidebar) {
-        app.view.show_right_dock = !app.view.show_right_dock;
-        if !app.view.show_right_dock
-            && (app.view.focus == FocusPane::RightDock || app.view.fullscreen_btw)
-        {
-            app.set_focus(FocusPane::CenterComposer);
+    if key_matches(&key, &km.toggle_margin_sidebar) || key_matches(&key, "alt+shift+l") {
+        if app.view.fullscreen_btw {
             app.view.fullscreen_btw = false;
+            app.view.show_right_dock = false;
+            app.set_focus(FocusPane::CenterComposer);
+            return Vec::new();
+        }
+        app.view.show_right_dock = !app.view.show_right_dock;
+        if !app.view.show_right_dock && app.view.focus == FocusPane::RightDock {
+            app.set_focus(FocusPane::CenterComposer);
         }
         return Vec::new();
     }
@@ -458,6 +462,49 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     }
     if key_matches(&key, &km.fullscreen_btw) {
         crate::input::board::toggle_fullscreen_btw(app);
+        return Vec::new();
+    }
+    let right_dock_visible = app.view.show_right_dock
+        && (app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80);
+    let btw_open = app.view.fullscreen_btw
+        || (right_dock_visible && app.view.right_dock_mode == RightDockMode::Btw);
+    if !app.view.fullscreen_board
+        && btw_open
+        && alt
+        && !ctrl
+        && !shift
+        && let KeyCode::Char(ch @ '1'..='9') = key.code
+    {
+        let target_idx = (ch as u8 - b'1') as usize;
+        if let Some(sid) = app.view.viewed_session_id().cloned()
+            && let Some(tab_id) = app
+                .replica
+                .active_detail
+                .as_ref()
+                .filter(|d| d.summary.id == sid)
+                .and_then(|d| d.btw_tabs.get(target_idx))
+                .map(|t| t.id.clone())
+        {
+            if app.view.fullscreen_btw {
+                app.set_focus(FocusPane::RightDock);
+                app.view.btw_editor.enter_insert_mode();
+            } else {
+                crate::reduce::action::focus_btw_dock(app);
+            }
+            let already_active = app
+                .replica
+                .active_detail
+                .as_ref()
+                .and_then(|d| d.active_btw_tab.as_deref())
+                == Some(tab_id.as_str());
+            if already_active {
+                return Vec::new();
+            }
+            return vec![HubCommand::BtwAction {
+                session_id: sid,
+                req: BtwActionRequest::SelectTab { tab_id },
+            }];
+        }
         return Vec::new();
     }
     if alt && shift && matches!(key.code, KeyCode::Char('k' | 'K')) {
