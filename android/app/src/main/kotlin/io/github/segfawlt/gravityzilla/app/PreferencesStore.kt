@@ -29,7 +29,7 @@ data class SavedClientPrefs(
     val preferDarkTheme: Boolean = true,
     val appTheme: AppTheme = AppTheme.OpenCode,
     val appearanceColorScheme: AppearanceColorScheme = AppearanceColorScheme.System,
-    val transcriptVerbosity: TranscriptVerbosity = TranscriptVerbosity.Expanded,
+    val transcriptVerbosity: TranscriptVerbosity = TranscriptVerbosity.Compact,
     val promptDrafts: Map<String, String> = emptyMap(),
     val btwDrafts: Map<String, String> = emptyMap(),
 )
@@ -81,7 +81,7 @@ class DataStorePrefsRepository(context: Context) : ClientPrefsRepository {
             appearanceColorScheme = scheme,
             transcriptVerbosity = prefs[Keys.TRANSCRIPT_VERBOSITY]
                 ?.let(TranscriptVerbosity::fromRawValue)
-                ?: TranscriptVerbosity.Expanded,
+                ?: TranscriptVerbosity.Compact,
             promptDrafts = decodeMap(prefs[Keys.PROMPT_DRAFTS_JSON]),
             btwDrafts = decodeMap(prefs[Keys.BTW_DRAFTS_JSON]),
         )

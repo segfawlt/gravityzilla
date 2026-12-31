@@ -821,5 +821,134 @@ class ReplicaStoreTest {
         assertNotNull(cmd)
         assertEquals(32L, cmd!!.upToSeq)
     }
+
+    @Test
+    fun btwDeltaMergesPartialToolUpdatesSuppressesReadBodyAndCapturesHostHomeDir() {
+        val boot = AgyWireJson.decodeFromString(BootstrapResponse.serializer(), readFixture("bootstrap.json"))
+            .copy(hostHomeDir = "/home/tester")
+        val s1 = sampleSummary("s1", phase = SessionPhase.IDLE)
+        val tab = BtwTab(id = "tab-1", index = 1, modelName = "gemini", messages = emptyList(), working = true)
+        val store = ReplicaStore()
+        store.applyBootstrap(boot)
+        assertEquals("/home/tester", store.current().hostHomeDir)
+
+        store.beginHydration(s1.id)
+        store.finishHydration(
+            SessionDetailEnvelope(
+                hubEpoch = boot.hubEpoch,
+                snapshotSeq = boot.snapshotSeq + 1L,
+                summary = s1,
+                messages = emptyList(),
+                btwTabs = listOf(tab),
+                activeBtwTab = "tab-1",
+            ),
+            headerCursor = "${boot.hubEpoch}:${boot.snapshotSeq + 1L}",
+        )
+
+        // Fresh empty tool call receives fallback labels.
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = boot.hubEpoch,
+                seq = boot.snapshotSeq + 2L,
+                payload = HubPayload.BtwDelta(
+                    sessionId = "s1",
+                    tabId = "tab-1",
+                    messageId = "b-1",
+                    toolCall = ToolCallView(id = "tc-empty", status = "running"),
+                ),
+            ),
+        )
+        val emptyTc = store.current().activeDetail!!.btwTabs.single().messages.single().toolCalls.single()
+        assertEquals("run", emptyTc.kind)
+        assertEquals("Ran", emptyTc.verbDone)
+        assertEquals("Running", emptyTc.verbActive)
+        assertEquals("·", emptyTc.badgeGlyph)
+        assertEquals("cmd", emptyTc.badgeRole)
+
+        // Initial read metadata followed by status-only completion patch with leaked rawOutput.
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = boot.hubEpoch,
+                seq = boot.snapshotSeq + 3L,
+                payload = HubPayload.BtwDelta(
+                    sessionId = "s1",
+                    tabId = "tab-1",
+                    messageId = "b-1",
+                    toolCall = ToolCallView(
+                        id = "tc-read",
+                        kind = "read",
+                        verbDone = "Read",
+                        verbActive = "Reading",
+                        badgeGlyph = "KT",
+                        badgeRole = "kotlin",
+                        target = "/repo/Main.kt",
+                        lineRange = "L10-50",
+                        status = "running",
+                    ),
+                ),
+            ),
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = boot.hubEpoch,
+                seq = boot.snapshotSeq + 4L,
+                payload = HubPayload.BtwDelta(
+                    sessionId = "s1",
+                    tabId = "tab-1",
+                    messageId = "b-1",
+                    toolCall = ToolCallView(
+                        id = "tc-read",
+                        status = "completed",
+                        rawOutput = "SECRET_BODY",
+                    ),
+                ),
+            ),
+        )
+        store.applyEnvelope(
+            HubEnvelope(
+                hubEpoch = boot.hubEpoch,
+                seq = boot.snapshotSeq + 5L,
+                payload = HubPayload.BtwDelta(
+                    sessionId = "s1",
+                    tabId = "tab-1",
+                    messageId = "b-1",
+                    toolCall = ToolCallView(
+                        id = "tc-read",
+                        kind = "execute",
+                        verbDone = "Ran",
+                        verbActive = "Running",
+                        badgeGlyph = "·",
+                        badgeRole = "cmd",
+                        status = "completed",
+                    ),
+                ),
+            ),
+        )
+        val mergedRead = store.current().activeDetail!!.btwTabs.single().messages.single().toolCalls[1]
+        assertEquals("read", mergedRead.kind)
+        assertEquals("Read", mergedRead.verbDone)
+        assertEquals("KT", mergedRead.badgeGlyph)
+        assertEquals("/repo/Main.kt", mergedRead.target)
+        assertEquals("L10-50", mergedRead.lineRange)
+        assertEquals("completed", mergedRead.status)
+        assertNull(mergedRead.rawOutput)
+
+        // Failed read patch preserves errorPreview and rawOutput.
+        val failedRead = mergedRead.mergeUpdate(
+            ToolCallView(
+                id = "tc-read",
+                kind = "run",
+                status = "failed",
+                errorPreview = "missing file",
+                rawOutput = "ENOENT details",
+            ),
+        )
+        assertEquals("read", failedRead.kind)
+        assertEquals("/repo/Main.kt", failedRead.target)
+        assertEquals("L10-50", failedRead.lineRange)
+        assertEquals("failed", failedRead.status)
+        assertEquals("missing file", failedRead.errorPreview)
+        assertEquals("ENOENT details", failedRead.rawOutput)
+    }
 }
 

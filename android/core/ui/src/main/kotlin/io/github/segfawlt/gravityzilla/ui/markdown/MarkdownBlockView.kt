@@ -1,7 +1,9 @@
 // Portions Copyright (c) 2026 Anomaly (anomalyco/opencode-mobile), MIT License.
 package io.github.segfawlt.gravityzilla.ui.markdown
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,14 +16,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -39,13 +50,17 @@ import io.github.segfawlt.gravityzilla.ui.OpenCodeTextStyles
 import io.github.segfawlt.gravityzilla.ui.OpenCodeTheme
 import io.github.segfawlt.gravityzilla.ui.SFSymbol
 import io.github.segfawlt.gravityzilla.ui.openCodeHairline
+import io.github.segfawlt.gravityzilla.ui.openCodeTapTarget
 
 private fun isSafeLinkScheme(url: String): Boolean {
     val lower = url.trim().lowercase()
     return lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("mailto:")
 }
 
-internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedString =
+internal fun InlineText.toAnnotatedString(
+    colors: OpenCodeColors,
+    allowLinks: Boolean = true,
+): AnnotatedString =
     buildAnnotatedString {
         for (run in runs) {
             val start = length
@@ -77,7 +92,7 @@ internal fun InlineText.toAnnotatedString(colors: OpenCodeColors): AnnotatedStri
                 )
                 addStyle(style, start, end)
                 val href = run.link
-                if (href != null && isSafeLinkScheme(href)) {
+                if (allowLinks && href != null && isSafeLinkScheme(href)) {
                     addLink(LinkAnnotation.Url(href), start, end)
                 }
             }
@@ -97,8 +112,14 @@ fun MarkdownBlocksView(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val classCounts = HashMap<Class<out OpenCodeMarkdownBlock>, Int>()
             for (block in blocks) {
-                MarkdownBlockView(block = block, bodyStyle = bodyStyle)
+                val cls = block::class.java
+                val occ = classCounts.getOrDefault(cls, 0)
+                classCounts[cls] = occ + 1
+                key(cls, occ) {
+                    MarkdownBlockView(block = block, bodyStyle = bodyStyle)
+                }
             }
         }
     }
@@ -282,6 +303,83 @@ fun MarkdownBlockView(
 
         is OpenCodeMarkdownBlock.Table -> {
             MarkdownTable(table = block, modifier = modifier)
+        }
+
+        is OpenCodeMarkdownBlock.DetailsBlock -> {
+            val hasBody = block.blocks.isNotEmpty()
+            var expanded by remember(block.defaultOpen) {
+                mutableStateOf(block.defaultOpen)
+            }
+            Column(modifier = modifier.fillMaxWidth()) {
+                val headerModifier = if (hasBody) {
+                    Modifier
+                        .fillMaxWidth()
+                        .openCodeTapTarget()
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            stateDescription = if (expanded) "Expanded" else "Collapsed"
+                        }
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 4.dp)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                }
+                DisableSelection {
+                    Row(
+                        modifier = headerModifier,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (hasBody) {
+                            OpenCodeIcon(
+                                symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
+                                contentDescription = null,
+                                size = 12.dp,
+                                tint = colors.secondaryText,
+                            )
+                        }
+                        Text(
+                            text = block.summary.toAnnotatedString(colors, allowLinks = false),
+                            style = OpenCodeTextStyles.subheadline.copy(fontWeight = FontWeight.Medium),
+                            color = colors.secondaryText,
+                        )
+                    }
+                }
+                if (hasBody) {
+                    AnimatedVisibility(visible = expanded) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp)
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.dp)
+                                    .fillMaxHeight()
+                                    .background(colors.border),
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                val innerCounts = HashMap<Class<out OpenCodeMarkdownBlock>, Int>()
+                                for (inner in block.blocks) {
+                                    val cls = inner::class.java
+                                    val occ = innerCounts.getOrDefault(cls, 0)
+                                    innerCounts[cls] = occ + 1
+                                    key(cls, occ) {
+                                        MarkdownBlockView(block = inner, bodyStyle = bodyStyle)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         OpenCodeMarkdownBlock.ThematicBreak -> {

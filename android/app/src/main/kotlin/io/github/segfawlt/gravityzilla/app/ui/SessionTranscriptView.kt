@@ -11,9 +11,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,9 +50,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import io.github.segfawlt.gravityzilla.ui.OpenCodeFonts
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIcon
 import io.github.segfawlt.gravityzilla.ui.OpenCodeIconSize
 import io.github.segfawlt.gravityzilla.ui.OpenCodeRadius
@@ -177,7 +184,6 @@ fun SessionTranscriptView(
                     when (entry) {
                         is TranscriptEntry.UserMessage -> UserMessageRow(entry)
                         is TranscriptEntry.AssistantMessage -> AssistantMessageRow(entry)
-                        is TranscriptEntry.ToolGroup -> ToolGroupRow(entry)
                         is TranscriptEntry.SystemMessage -> SystemMessageRow(entry)
                     }
                 }
@@ -315,14 +321,20 @@ private fun AssistantMessageRow(entry: TranscriptEntry.AssistantMessage) {
         if (!thought.isNullOrBlank()) {
             ThinkingDisclosureRow(
                 thought = thought,
+                summary = entry.thoughtSummary,
                 isStreaming = entry.isStreamingThought,
             )
         }
 
-        if (entry.tools.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                entry.tools.forEach { tool ->
-                    ProjectedToolCallRow(tool)
+        if (entry.toolItems.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                entry.toolItems.forEach { item ->
+                    key(item.stableKey) {
+                        when (item) {
+                            is TranscriptToolItem.Group -> ToolGroupDisclosureRow(item)
+                            is TranscriptToolItem.Single -> SingleToolCallRow(item)
+                        }
+                    }
                 }
             }
         }
@@ -340,18 +352,20 @@ private fun AssistantMessageRow(entry: TranscriptEntry.AssistantMessage) {
 @Composable
 private fun ThinkingDisclosureRow(
     thought: String,
+    summary: String?,
     isStreaming: Boolean,
 ) {
     val colors = OpenCodeTheme.colors
     var expanded by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(OpenCodeRadius.control)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.codeBand)
-            .openCodeHairline(shape),
-    ) {
+    val label = when {
+        expanded && isStreaming -> "Thinking…"
+        expanded -> "Thought"
+        isStreaming && !summary.isNullOrBlank() -> "Thinking · $summary"
+        isStreaming -> "Thinking…"
+        !summary.isNullOrBlank() -> "Thought · $summary"
+        else -> "Thought"
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -361,100 +375,54 @@ private fun ThinkingDisclosureRow(
                     stateDescription = if (expanded) "Expanded" else "Collapsed"
                 }
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             OpenCodeIcon(
                 symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
                 contentDescription = null,
-                size = OpenCodeIconSize.Small.dp,
-                tint = colors.secondaryText,
+                size = 12.dp,
+                tint = colors.tertiaryText,
             )
             Text(
-                text = if (isStreaming) "Thinking..." else "Thinking",
+                text = label,
                 style = OpenCodeTextStyles.caption1,
                 color = colors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         AnimatedVisibility(visible = expanded) {
-            Text(
-                text = thought,
-                style = OpenCodeTextStyles.footnote.copy(fontFamily = io.github.segfawlt.gravityzilla.ui.OpenCodeFonts.monospace),
-                color = colors.secondaryText,
-                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ToolGroupRow(entry: TranscriptEntry.ToolGroup) {
-    val colors = OpenCodeTheme.colors
-    var expanded by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(OpenCodeRadius.control)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.codeBand)
-            .openCodeHairline(shape),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .openCodeTapTarget()
-                .semantics(mergeDescendants = true) {
-                    role = Role.Button
-                    stateDescription = if (expanded) "Expanded" else "Collapsed"
-                }
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OpenCodeIcon(
-                symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
-                contentDescription = null,
-                size = OpenCodeIconSize.Small.dp,
-                tint = colors.secondaryText,
-            )
-            Text(
-                text = entry.summary,
-                style = OpenCodeTextStyles.caption1,
-                color = colors.secondaryText,
-            )
-        }
-        AnimatedVisibility(visible = expanded) {
-            Column(
-                modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, top = 2.dp, bottom = 4.dp)
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                entry.tools.forEach { tool ->
-                    ProjectedToolCallRow(tool)
-                }
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .fillMaxHeight()
+                        .background(colors.border),
+                )
+                MarkdownBlocksView(
+                    text = thought,
+                    isStreaming = isStreaming,
+                    bodyStyle = OpenCodeTextStyles.footnote,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ProjectedToolCallRow(tool: ProjectedToolRow) {
+private fun ToolGroupDisclosureRow(group: TranscriptToolItem.Group) {
     val colors = OpenCodeTheme.colors
-    var expanded by remember { mutableStateOf(tool.isDiff || tool.isFailed) }
-    val shape = RoundedCornerShape(OpenCodeRadius.control)
-    val statusTint = when {
-        tool.isFailed -> colors.destructive
-        tool.isRunning -> colors.accent
-        else -> colors.diffAddedText
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.codeBand)
-            .openCodeHairline(shape),
-    ) {
+    var expanded by remember(group.stableKey) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -464,71 +432,288 @@ private fun ProjectedToolCallRow(tool: ProjectedToolRow) {
                     stateDescription = if (expanded) "Expanded" else "Collapsed"
                 }
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (tool.isRunning) {
+            if (group.isRunning) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
+                    modifier = Modifier.size(11.dp),
                     strokeWidth = 1.5.dp,
                     color = colors.accent,
                 )
             } else {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(statusTint),
+                Text(
+                    text = "·",
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.tertiaryText,
                 )
             }
+            val headerText = buildAnnotatedString {
+                withStyle(SpanStyle(color = if (group.isRunning) colors.text else colors.secondaryText)) {
+                    append(group.summary)
+                }
+                if (group.preview.isNotEmpty()) {
+                    append(' ')
+                    withStyle(SpanStyle(color = colors.tertiaryText)) {
+                        append(group.preview)
+                    }
+                }
+            }
             Text(
-                text = tool.displayTitle,
-                style = OpenCodeTextStyles.footnote.copy(fontFamily = io.github.segfawlt.gravityzilla.ui.OpenCodeFonts.monospace),
-                color = colors.text,
+                text = headerText,
+                style = OpenCodeTextStyles.footnote,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (tool.call.added > 0 || tool.call.removed > 0) {
-                Text(
-                    text = "+${tool.call.added} -${tool.call.removed}",
-                    style = OpenCodeTextStyles.caption2,
-                    color = colors.secondaryText,
-                )
-            }
+            DiffCountsLabel(added = group.totalAdded, removed = group.totalRemoved)
             OpenCodeIcon(
                 symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
                 contentDescription = null,
-                size = OpenCodeIconSize.Small.dp,
-                tint = colors.secondaryText,
+                size = 12.dp,
+                tint = colors.tertiaryText,
             )
         }
         AnimatedVisibility(visible = expanded) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(start = 10.dp, top = 2.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (tool.isDiff && !tool.call.rawOutput.isNullOrBlank()) {
-                    DiffPreview(
-                        lines = tool.diffLines,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    val output = tool.call.errorPreview?.takeIf { it.isNotBlank() }
-                        ?: tool.call.rawOutput?.takeIf { it.isNotBlank() }
-                    if (output != null) {
-                        Text(
-                            text = output.take(4_000),
-                            style = OpenCodeTextStyles.footnote.copy(fontFamily = io.github.segfawlt.gravityzilla.ui.OpenCodeFonts.monospace),
-                            color = if (tool.isFailed) colors.destructive else colors.secondaryText,
-                        )
+                group.tools.forEach { child ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "⎿",
+                                style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                                color = colors.tertiaryText,
+                            )
+                            Text(
+                                text = child.displayTitle,
+                                style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                                color = if (child.isRunning) colors.text else colors.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            DiffCountsLabel(added = child.call.added, removed = child.call.removed)
+                        }
+                        when {
+                            group.bucket == ToolGroupBucket.Edit && child.isDiff && child.diffLines.isNotEmpty() -> {
+                                val shown = child.diffLines.take(8)
+                                val extra = (child.diffLines.size - shown.size).coerceAtLeast(0) + child.diffOverflowCount
+                                ToolPayloadBox(modifier = Modifier.padding(start = 18.dp)) {
+                                    DiffPreview(lines = shown, modifier = Modifier.fillMaxWidth())
+                                    if (extra > 0) OverflowLinesCaption(extra)
+                                }
+                            }
+                            (group.bucket == ToolGroupBucket.Edit || group.bucket == ToolGroupBucket.Command) &&
+                                !child.outputPreview.isNullOrBlank() -> {
+                                val maxChildLines = if (group.bucket == ToolGroupBucket.Edit) 6 else 4
+                                val lines = child.outputPreview.split('\n')
+                                val shown = lines.take(maxChildLines)
+                                val extra = (lines.size - shown.size).coerceAtLeast(0) + child.outputOverflowCount
+                                ToolPayloadBox(modifier = Modifier.padding(start = 18.dp)) {
+                                    Text(
+                                        text = shown.joinToString("\n"),
+                                        style = OpenCodeTextStyles.caption2.copy(fontFamily = OpenCodeFonts.monospace),
+                                        color = colors.secondaryText,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                    )
+                                    if (extra > 0) OverflowLinesCaption(extra)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SingleToolCallRow(item: TranscriptToolItem.Single) {
+    val tool = item.tool
+    val colors = OpenCodeTheme.colors
+    var expanded by remember(item.stableKey, tool.isFailed, tool.defaultExpanded) {
+        mutableStateOf(tool.defaultExpanded)
+    }
+    val shape = RoundedCornerShape(OpenCodeRadius.control)
+    val rowModifier = if (tool.hasPayload) {
+        Modifier
+            .fillMaxWidth()
+            .openCodeTapTarget()
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
+            }
+            .clickable { expanded = !expanded }
+            .padding(horizontal = if (tool.isFailed) 8.dp else 4.dp, vertical = if (tool.isFailed) 6.dp else 3.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (tool.isFailed) 8.dp else 4.dp, vertical = if (tool.isFailed) 6.dp else 3.dp)
+    }
+
+    val containerModifier = if (tool.isFailed) {
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.destructive.copy(alpha = 0.08f))
+            .openCodeHairline(shape)
+    } else {
+        Modifier.fillMaxWidth()
+    }
+
+    Column(modifier = containerModifier) {
+        Row(
+            modifier = rowModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            when {
+                tool.isFailed -> Text(
+                    text = "✗",
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.destructive,
+                )
+                tool.isRunning -> CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.5.dp,
+                    color = colors.accent,
+                )
+                else -> Text(
+                    text = "·",
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.tertiaryText,
+                )
+            }
+            if (tool.isFailed) {
+                Text(
+                    text = tool.displayTitle,
+                    style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                    color = colors.destructive,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                val targetPart = if (tool.compactTarget.isNotEmpty()) {
+                    "${tool.compactTarget}${tool.lineRangeSuffix}"
+                } else {
+                    tool.lineRangeSuffix
+                }
+                Text(
+                    text = tool.verb,
+                    style = OpenCodeTextStyles.footnote,
+                    color = if (tool.isRunning) colors.text else colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (targetPart.isNotEmpty()) {
+                    Text(
+                        text = targetPart,
+                        style = OpenCodeTextStyles.footnote.copy(fontFamily = OpenCodeFonts.monospace),
+                        color = if (tool.isRunning) colors.secondaryText else colors.tertiaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+            DiffCountsLabel(added = tool.call.added, removed = tool.call.removed)
+            if (tool.hasPayload) {
+                OpenCodeIcon(
+                    symbol = if (expanded) SFSymbol.ChevronDown else SFSymbol.ChevronRight,
+                    contentDescription = null,
+                    size = 12.dp,
+                    tint = if (tool.isFailed) colors.destructive else colors.tertiaryText,
+                )
+            }
+        }
+        if (tool.hasPayload) {
+            AnimatedVisibility(visible = expanded) {
+                val payloadPadding = if (tool.isFailed) {
+                    Modifier.padding(start = 10.dp, end = 8.dp, bottom = 8.dp)
+                } else {
+                    Modifier.padding(start = 14.dp, top = 2.dp, bottom = 4.dp)
+                }
+                ToolPayloadBox(modifier = payloadPadding) {
+                    if (tool.isDiff && tool.diffLines.isNotEmpty()) {
+                        DiffPreview(
+                            lines = tool.diffLines,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (tool.diffOverflowCount > 0) OverflowLinesCaption(tool.diffOverflowCount)
+                    } else if (!tool.outputPreview.isNullOrBlank()) {
+                        Text(
+                            text = tool.outputPreview,
+                            style = OpenCodeTextStyles.caption2.copy(fontFamily = OpenCodeFonts.monospace),
+                            color = if (tool.isFailed) colors.destructive else colors.secondaryText,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                        if (tool.outputOverflowCount > 0) OverflowLinesCaption(tool.outputOverflowCount)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverflowLinesCaption(extra: Int) {
+    val colors = OpenCodeTheme.colors
+    Text(
+        text = "… ($extra more lines)",
+        style = OpenCodeTextStyles.caption2,
+        color = colors.tertiaryText,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+private fun DiffCountsLabel(added: Int, removed: Int) {
+    val colors = OpenCodeTheme.colors
+    if (added > 0) {
+        Text(
+            text = "+$added",
+            style = OpenCodeTextStyles.caption2.copy(fontFamily = OpenCodeFonts.monospace),
+            color = colors.diffAddedText,
+        )
+    }
+    if (removed > 0) {
+        Text(
+            text = "-$removed",
+            style = OpenCodeTextStyles.caption2.copy(fontFamily = OpenCodeFonts.monospace),
+            color = colors.diffRemovedText,
+        )
+    }
+}
+
+@Composable
+private fun ToolPayloadBox(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val colors = OpenCodeTheme.colors
+    val shape = RoundedCornerShape(OpenCodeRadius.control)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.codeBand)
+            .openCodeHairline(shape)
+            .padding(vertical = 2.dp),
+    ) {
+        content()
     }
 }
 

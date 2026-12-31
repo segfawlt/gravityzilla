@@ -47,6 +47,11 @@ sealed interface OpenCodeMarkdownBlock {
         val alignments: List<TableAlignment>,
         val rows: List<List<InlineText>>,
     ) : OpenCodeMarkdownBlock
+    data class DetailsBlock(
+        val summary: InlineText,
+        val blocks: List<OpenCodeMarkdownBlock>,
+        val defaultOpen: Boolean = false,
+    ) : OpenCodeMarkdownBlock
     data object ThematicBreak : OpenCodeMarkdownBlock
 
     companion object {

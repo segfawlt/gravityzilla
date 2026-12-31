@@ -158,4 +158,109 @@ class OpenCodeMarkdownTest {
         assertEquals("A", edges[2].from)
         assertEquals("A", edges[2].to)
     }
+
+    @Test
+    fun detailsBlocksParseCollapsedOpenIgnoreCodeAndHealStreamingUnclosed() {
+        val md = """
+            Intro paragraph.
+
+            <details>
+            <summary>Tech proof</summary>
+
+            - bullet one
+            - bullet two
+
+            ```kotlin
+            val ok = true
+            ```
+            </details>
+
+            <details open>
+            <summary>Open notes</summary>
+            Visible body
+            </details>
+
+            Inline `<details><summary>Literal</summary></details>` stays text.
+
+            ```html
+            <details>
+            <summary>Code fence</summary>
+            inside fence
+            </details>
+            ```
+
+            After fence.
+        """.trimIndent()
+
+        val blocks = OpenCodeMarkdownBlock.parse(md)
+        val details = blocks.filterIsInstance<OpenCodeMarkdownBlock.DetailsBlock>()
+        assertEquals(2, details.size)
+        assertEquals("Tech proof", details[0].summary.plainText)
+        assertFalse(details[0].defaultOpen)
+        assertTrue(details[0].blocks.any { it is OpenCodeMarkdownBlock.BulletList })
+        assertTrue(details[0].blocks.any { it is OpenCodeMarkdownBlock.CodeBlock })
+
+        assertEquals("Open notes", details[1].summary.plainText)
+        assertTrue(details[1].defaultOpen)
+        assertTrue(details[1].blocks.any { it is OpenCodeMarkdownBlock.Paragraph })
+
+        assertTrue(
+            blocks.any {
+                it is OpenCodeMarkdownBlock.Paragraph &&
+                    it.content.plainText.contains("<details>")
+            },
+        )
+        assertTrue(
+            blocks.any {
+                it is OpenCodeMarkdownBlock.CodeBlock &&
+                    it.language == "html" &&
+                    it.code.contains("Code fence")
+            },
+        )
+        assertTrue(
+            blocks.last() is OpenCodeMarkdownBlock.Paragraph &&
+                (blocks.last() as OpenCodeMarkdownBlock.Paragraph).content.plainText == "After fence.",
+        )
+
+        val streaming = OpenCodeMarkdownBlock.parse("<details>\n<summary>Tech proof</summary>\n- item")
+        val streamingBlock = streaming.single() as OpenCodeMarkdownBlock.DetailsBlock
+        assertEquals("Tech proof", streamingBlock.summary.plainText)
+        assertFalse(streamingBlock.defaultOpen)
+        assertTrue(streamingBlock.blocks.single() is OpenCodeMarkdownBlock.BulletList)
+
+        val streamingPartialSummary = OpenCodeMarkdownBlock.parse("<details>\n<summary>Tech pr")
+        val partialBlock = streamingPartialSummary.single() as OpenCodeMarkdownBlock.DetailsBlock
+        assertEquals("Tech pr", partialBlock.summary.plainText)
+        assertTrue(partialBlock.blocks.isEmpty())
+
+        // Streaming tail-heal never leaks markers across </details> or </summary> boundaries.
+        val healedClosed = OpenCodeMarkdownParser.parseStreaming("<details>\n<summary>S</summary>\n*unclosed\n</details>\nDone")
+        val closedPara = healedClosed.last() as OpenCodeMarkdownBlock.Paragraph
+        assertEquals("Done", closedPara.content.plainText)
+        val healedSummaryCode = OpenCodeMarkdownParser.parseStreaming("<details>\n<summary>A `code</summary>")
+        val sumCodeBlock = healedSummaryCode.single() as OpenCodeMarkdownBlock.DetailsBlock
+        assertTrue(sumCodeBlock.blocks.isEmpty())
+        val healedSummaryBold = OpenCodeMarkdownParser.parseStreaming("<details>\n<summary>Tech **bold</summary>\nbody")
+        val sumBoldBody = (healedSummaryBold.single() as OpenCodeMarkdownBlock.DetailsBlock).blocks.single() as OpenCodeMarkdownBlock.Paragraph
+        assertEquals("body", sumBoldBody.content.plainText)
+
+        // Multi-tag same-line, nested close, and whitespace-padded closing tags.
+        val multiLine = OpenCodeMarkdownBlock.parse("<details><summary>A</summary>x</details><details><summary>B</summary>y</details >")
+            .filterIsInstance<OpenCodeMarkdownBlock.DetailsBlock>()
+        assertEquals(listOf("A", "B"), multiLine.map { it.summary.plainText })
+
+        val nested = OpenCodeMarkdownBlock.parse("<details><summary>O</summary><details><summary>I</summary>in</details></details>")
+        val outer = nested.single() as OpenCodeMarkdownBlock.DetailsBlock
+        assertEquals("O", outer.summary.plainText)
+        val inner = outer.blocks.single() as OpenCodeMarkdownBlock.DetailsBlock
+        assertEquals("I", inner.summary.plainText)
+
+        // 4-space-indented fence closer does not desync splitDetailsSegments from parseLines.
+        val indentedClose = OpenCodeMarkdownBlock.parse("```text\nhello\n    ```\n<details>\n<summary>S</summary>\nB\n</details>")
+        assertTrue(indentedClose.none { it is OpenCodeMarkdownBlock.DetailsBlock })
+        assertTrue((indentedClose.single() as OpenCodeMarkdownBlock.CodeBlock).code.contains("<details>"))
+
+        // ANSI/DCS/C1 sequences are stripped.
+        assertEquals("ok", stripAnsiAndControls("\u001B[31m\u001BP1\$r0m\u001B\\ok\u009B0m"))
+    }
 }

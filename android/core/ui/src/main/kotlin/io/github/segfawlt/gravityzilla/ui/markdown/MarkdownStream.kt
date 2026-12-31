@@ -9,6 +9,9 @@ fun rememberMarkdownBlocks(
     text: String,
     isStreaming: Boolean = false,
 ): List<OpenCodeMarkdownBlock> = remember(text, isStreaming) {
-    val prepared = if (isStreaming) MarkdownTailHeal.healLastBlock(text) else text
-    OpenCodeMarkdownBlock.parse(prepared)
+    if (isStreaming) {
+        OpenCodeMarkdownParser.parseStreaming(text)
+    } else {
+        OpenCodeMarkdownBlock.parse(text)
+    }
 }

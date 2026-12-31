@@ -96,6 +96,7 @@ data class ReplicaSnapshot(
     val availableCommands: List<String> = emptyList(),
     val savedModelEfforts: Map<String, EffortLevel> = emptyMap(),
     val runtimeConfig: PublicRuntimeConfig = PublicRuntimeConfig(),
+    val hostHomeDir: String? = null,
 ) {
     fun sseCursor(): String? = if (hubEpoch > 0L) "$hubEpoch:$lastSeq" else null
 
@@ -209,6 +210,7 @@ class ReplicaStore(
                 availableCommands = boot.availableCommands,
                 savedModelEfforts = boot.savedModelEfforts,
                 runtimeConfig = boot.runtimeConfig,
+                hostHomeDir = boot.hostHomeDir,
             )
             btwStateVersion++
             coalescer?.recordStructureDirty(_snapshot.value)
@@ -734,9 +736,9 @@ class ReplicaStore(
                                 val nextTools = payload.toolCall?.let { tc ->
                                     val tcIdx = ex.toolCalls.indexOfFirst { it.id == tc.id }
                                     if (tcIdx >= 0) {
-                                        ex.toolCalls.toMutableList().apply { set(tcIdx, tc) }
+                                        ex.toolCalls.toMutableList().apply { set(tcIdx, ex.toolCalls[tcIdx].mergeUpdate(tc)) }
                                     } else {
-                                        ex.toolCalls + tc
+                                        ex.toolCalls + tc.withFallbacks()
                                     }
                                 } ?: ex.toolCalls
                                 tab.messages.toMutableList().apply {
@@ -756,7 +758,7 @@ class ReplicaStore(
                                 text = payload.textDelta,
                                 thought = payload.thoughtDelta,
                                 createdAtMs = nowMs,
-                                toolCalls = listOfNotNull(payload.toolCall),
+                                toolCalls = listOfNotNull(payload.toolCall?.withFallbacks()),
                             )
                             else -> tab.messages
                         }

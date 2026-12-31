@@ -505,4 +505,5 @@ data class BootstrapResponse(
     @SerialName("available_commands") val availableCommands: List<String> = emptyList(),
     @SerialName("saved_model_efforts") val savedModelEfforts: Map<String, EffortLevel> = emptyMap(),
     @SerialName("runtime_config") val runtimeConfig: PublicRuntimeConfig = PublicRuntimeConfig(),
+    @SerialName("host_home_dir") val hostHomeDir: String? = null,
 )

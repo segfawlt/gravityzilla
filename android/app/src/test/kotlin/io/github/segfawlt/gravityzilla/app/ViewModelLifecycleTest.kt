@@ -511,14 +511,15 @@ class ViewModelLifecycleTest {
     fun appearanceAndVerbosityPreferencesPersistAcrossCoordinatorRestart() {
         val prefs = InMemoryPrefsRepository()
         val first = AgySessionCoordinator(scope = scope, prefs = prefs)
+        assertEquals(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact, first.uiState.value.transcriptVerbosity)
         first.setAppTheme(io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight)
         first.setAppearanceColorScheme(io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light)
-        first.setTranscriptVerbosity(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact)
+        first.setTranscriptVerbosity(io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Expanded)
         waitUntil {
             val saved = runBlocking { prefs.loadOnce() }
             saved.appTheme == io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight &&
                 saved.appearanceColorScheme == io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light &&
-                saved.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact
+                saved.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Expanded
         }
         first.close()
 
@@ -526,7 +527,7 @@ class ViewModelLifecycleTest {
         waitUntil {
             second.uiState.value.appTheme == io.github.segfawlt.gravityzilla.ui.AppTheme.TokyoNight &&
                 second.uiState.value.appearanceColorScheme == io.github.segfawlt.gravityzilla.ui.AppearanceColorScheme.Light &&
-                second.uiState.value.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Compact
+                second.uiState.value.transcriptVerbosity == io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity.Expanded
         }
         second.close()
     }

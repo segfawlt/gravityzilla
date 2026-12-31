@@ -340,7 +340,60 @@ data class ToolCallView(
     @SerialName("error_preview") val errorPreview: String? = null,
     @SerialName("raw_output") val rawOutput: String? = null,
     val expanded: Boolean = false,
-)
+) {
+    fun withFallbacks(): ToolCallView = copy(
+        kind = kind.ifEmpty { "run" },
+        verbDone = verbDone.ifEmpty { "Ran" },
+        verbActive = verbActive.ifEmpty { "Running" },
+        badgeGlyph = badgeGlyph.ifEmpty { "·" },
+        badgeRole = badgeRole.ifEmpty { "cmd" },
+    )
+
+    fun mergeUpdate(patch: ToolCallView): ToolCallView {
+        val patchLacksIdentity = patch.kind.isEmpty() || (
+            patch.target.isEmpty() &&
+                (patch.kind == "run" || patch.kind == "execute") &&
+                target.isNotEmpty()
+            )
+        val nextKind = if (!patchLacksIdentity) patch.kind else kind
+        val nextVerbDone = if (!patchLacksIdentity && patch.verbDone.isNotEmpty()) patch.verbDone else verbDone
+        val nextVerbActive = if (!patchLacksIdentity && patch.verbActive.isNotEmpty()) patch.verbActive else verbActive
+        val updateBadge = patch.badgeGlyph.isNotEmpty() &&
+            (badgeGlyph.isEmpty() || badgeGlyph == "·" || patch.badgeGlyph != "·")
+        val nextBadgeGlyph = if (updateBadge) patch.badgeGlyph else badgeGlyph
+        val nextBadgeRole = if (updateBadge) patch.badgeRole else badgeRole
+        val nextTarget = patch.target.ifEmpty { target }
+        val nextLineRange = patch.lineRange ?: lineRange
+        val hasDiffCounts = patch.added > 0 || patch.removed > 0
+        val nextAdded = if (hasDiffCounts) patch.added else added
+        val nextRemoved = if (hasDiffCounts) patch.removed else removed
+        val nextStatus = patch.status.ifEmpty { status }
+        val nextErrorPreview = patch.errorPreview ?: errorPreview
+        val isErr = nextStatus.equals("failed", ignoreCase = true) ||
+            nextStatus.equals("error", ignoreCase = true)
+        val isRead = nextKind.equals("read", ignoreCase = true)
+        val nextRawOutput = when {
+            patch.rawOutput != null && (!isRead || isErr) -> patch.rawOutput
+            isRead && !isErr -> null
+            else -> rawOutput
+        }
+        return copy(
+            kind = nextKind,
+            verbDone = nextVerbDone,
+            verbActive = nextVerbActive,
+            badgeGlyph = nextBadgeGlyph,
+            badgeRole = nextBadgeRole,
+            target = nextTarget,
+            lineRange = nextLineRange,
+            added = nextAdded,
+            removed = nextRemoved,
+            status = nextStatus,
+            errorPreview = nextErrorPreview,
+            rawOutput = nextRawOutput,
+            expanded = expanded || patch.expanded,
+        )
+    }
+}
 
 @Serializable
 enum class MessageRole {

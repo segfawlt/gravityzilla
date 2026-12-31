@@ -82,7 +82,7 @@ data class AppUiState(
     val preferDarkTheme: Boolean = true,
     val appTheme: AppTheme = AppTheme.OpenCode,
     val appearanceColorScheme: AppearanceColorScheme = AppearanceColorScheme.System,
-    val transcriptVerbosity: TranscriptVerbosity = TranscriptVerbosity.Expanded,
+    val transcriptVerbosity: TranscriptVerbosity = TranscriptVerbosity.Compact,
     val viewedSessionId: SessionId? = null,
     val activeTab: ActiveWorkspaceTab = ActiveWorkspaceTab.SESSION,
     val loadingDetail: Boolean = false,

@@ -6,6 +6,7 @@ import io.github.segfawlt.gravityzilla.app.AppUiState
 import io.github.segfawlt.gravityzilla.app.ConnectionStatus
 import io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity
 import io.github.segfawlt.gravityzilla.ui.markdown.DiffPreviewLines
+import io.github.segfawlt.gravityzilla.ui.markdown.stripAnsiAndControls
 import io.github.segfawlt.gravityzilla.wire.BgTaskInfo
 import io.github.segfawlt.gravityzilla.wire.BtwTab
 import io.github.segfawlt.gravityzilla.wire.ChatMessage
@@ -114,15 +115,53 @@ data class OpenCodeHeaderSlice(
     val modelName: String,
 )
 
+enum class ToolGroupBucket {
+    Explore,
+    Edit,
+    Agent,
+    Command,
+}
+
 @Immutable
 data class ProjectedToolRow(
     val call: ToolCallView,
+    val bucket: ToolGroupBucket?,
+    val verb: String,
+    val compactTarget: String,
+    val shortTarget: String,
+    val lineRangeSuffix: String,
     val displayTitle: String,
     val diffLines: List<DiffPreviewLines.Line>,
+    val diffOverflowCount: Int,
+    val outputPreview: String?,
+    val outputOverflowCount: Int,
     val isDiff: Boolean,
     val isFailed: Boolean,
     val isRunning: Boolean,
+    val hasPayload: Boolean,
+    val defaultExpanded: Boolean,
 )
+
+@Immutable
+sealed interface TranscriptToolItem {
+    val stableKey: String
+
+    data class Single(
+        override val stableKey: String,
+        val tool: ProjectedToolRow,
+    ) : TranscriptToolItem
+
+    data class Group(
+        override val stableKey: String,
+        val bucket: ToolGroupBucket,
+        val summary: String,
+        val preview: String,
+        val totalAdded: Int,
+        val totalRemoved: Int,
+        val isRunning: Boolean,
+        val tools: List<ProjectedToolRow>,
+    ) : TranscriptToolItem
+}
 
 @Immutable
 sealed interface TranscriptEntry {
@@ -136,15 +175,10 @@ sealed interface TranscriptEntry {
     data class AssistantMessage(
         override val stableKey: String,
         val message: ChatMessage,
+        val thoughtSummary: String?,
         val isStreamingThought: Boolean,
         val isStreamingText: Boolean,
-        val tools: List<ProjectedToolRow>,
-    ) : TranscriptEntry
-
-    data class ToolGroup(
-        override val stableKey: String,
-        val tools: List<ProjectedToolRow>,
-        val summary: String,
+        val toolItems: List<TranscriptToolItem>,
     ) : TranscriptEntry
 
     data class SystemMessage(
@@ -417,6 +451,8 @@ object OpenCodeScreenProjector {
             hasOlder = detail?.hasOlder == true,
             loadingOlder = state.loadingOlder,
             verbosity = state.transcriptVerbosity,
+            sessionCwd = viewed?.cwd,
+            hostHomeDir = snap.hostHomeDir,
         )
 
         val viewedId = viewed?.id?.value
@@ -467,6 +503,8 @@ object OpenCodeScreenProjector {
         hasOlder: Boolean,
         loadingOlder: Boolean,
         verbosity: TranscriptVerbosity,
+        sessionCwd: String?,
+        hostHomeDir: String?,
     ): OpenCodeTranscriptSlice {
         val entries = ArrayList<TranscriptEntry>(messages.size)
         val lastIdx = messages.lastIndex
@@ -480,31 +518,37 @@ object OpenCodeScreenProjector {
                     entries += TranscriptEntry.SystemMessage(stableKey = "s-${msg.id}", text = msg.text)
                 }
                 MessageRole.ASSISTANT, MessageRole.TOOL -> {
-                    val projectedTools = msg.toolCalls.map(::projectTool)
+                    val projectedTools = msg.toolCalls.map {
+                        projectTool(
+                            call = it,
+                            sessionCwd = sessionCwd,
+                            hostHomeDir = hostHomeDir,
+                            verbosity = verbosity,
+                        )
+                    }
+                    val toolItems = if (verbosity == TranscriptVerbosity.Compact) {
+                        groupToolCalls(msg.id, projectedTools)
+                    } else {
+                        projectedTools.mapIndexed { tcIdx, tool ->
+                            TranscriptToolItem.Single(
+                                stableKey = "tool-${msg.id}-$tcIdx-${tool.call.id}",
+                                tool = tool,
+                            )
+                        }
+                    }
+                    val thought = msg.thought
                     val isLast = idx == lastIdx
                     val isStreamingThought = isWorking && msg.id == liveThinkingMsgId
                     val isStreamingText = isWorking && isLast && msg.role == MessageRole.ASSISTANT
 
-                    if (verbosity == TranscriptVerbosity.Compact &&
-                        msg.text.isBlank() &&
-                        msg.thought.isNullOrBlank() &&
-                        projectedTools.size >= 2 &&
-                        projectedTools.all { !it.isDiff && !it.isFailed && !it.isRunning }
-                    ) {
-                        entries += TranscriptEntry.ToolGroup(
-                            stableKey = "tg-${msg.id}",
-                            tools = projectedTools,
-                            summary = "${projectedTools.size} completed tool calls",
-                        )
-                    } else {
-                        entries += TranscriptEntry.AssistantMessage(
-                            stableKey = "a-${msg.id}",
-                            message = msg,
-                            isStreamingThought = isStreamingThought,
-                            isStreamingText = isStreamingText,
-                            tools = projectedTools,
-                        )
-                    }
+                    entries += TranscriptEntry.AssistantMessage(
+                        stableKey = "a-${msg.id}",
+                        message = msg,
+                        thoughtSummary = thought?.takeIf { it.isNotBlank() }?.let(::extractThoughtSummary),
+                        isStreamingThought = isStreamingThought,
+                        isStreamingText = isStreamingText,
+                        toolItems = toolItems,
+                    )
                 }
             }
         }
@@ -516,31 +560,418 @@ object OpenCodeScreenProjector {
         )
     }
 
-    fun projectTool(call: ToolCallView): ProjectedToolRow {
-        val raw = call.rawOutput.orEmpty()
-        val looksLikeDiff = raw.contains("@@ ") ||
-            (raw.contains("\n+") && raw.contains("\n-")) ||
-            raw.startsWith("--- ") ||
-            raw.startsWith("+++ ")
-        val diffLines = if (looksLikeDiff) DiffPreviewLines.parse(raw, limit = 80) else emptyList()
+    fun projectTool(
+        call: ToolCallView,
+        sessionCwd: String? = null,
+        hostHomeDir: String? = null,
+        verbosity: TranscriptVerbosity = TranscriptVerbosity.Compact,
+    ): ProjectedToolRow {
+        val rawOut = call.rawOutput
+        val errOut = call.errorPreview
+        val lr = call.lineRange
         val isRunning = isRunningTool(call.status)
         val isFailed = call.status.equals("error", ignoreCase = true) ||
             call.status.equals("failed", ignoreCase = true) ||
-            !call.errorPreview.isNullOrBlank()
-        val verb = if (isRunning) call.verbActive.ifBlank { call.verbDone } else call.verbDone.ifBlank { call.verbActive }
-        val title = listOf(verb, call.target)
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
-            .ifBlank { call.kind.ifBlank { "Tool call" } }
+            !errOut.isNullOrBlank()
+        val kindLower = call.kind.lowercase(Locale.ROOT)
+        val isReadLike = kindLower.contains("read") ||
+            kindLower.contains("view") ||
+            call.verbDone == "Read" ||
+            call.verbDone == "Analyzed"
+        val bucket = toolGroupBucket(call)
+        val verb = normalizeToolVerb(call, isRunning)
+        val compactTarget = compactToolTarget(call.target, sessionCwd, hostHomeDir)
+        val shortTarget = shortTargetBasename(compactTarget, maxChars = 24)
+        val lineRangeSuffix = formatLineRangeSuffix(lr)
+        val displayTitle = if (compactTarget.isNotEmpty()) {
+            "$verb $compactTarget$lineRangeSuffix"
+        } else {
+            "$verb$lineRangeSuffix".ifBlank { call.kind.ifBlank { "Tool call" } }
+        }
+
+        var diffLines: List<DiffPreviewLines.Line> = emptyList()
+        var diffOverflowCount = 0
+        var outputPreview: String? = null
+        var outputOverflowCount = 0
+        var isDiff = false
+
+        when {
+            isFailed -> {
+                val chosen = errOut?.takeIf { it.isNotBlank() } ?: rawOut?.takeIf { it.isNotBlank() }
+                if (chosen != null) {
+                    val maxLines = if (verbosity == TranscriptVerbosity.Compact) 20 else 80
+                    val capped = capOutputLines(chosen, maxLines, maxChars = 4_000)
+                    outputPreview = capped.first
+                    outputOverflowCount = capped.second
+                }
+            }
+            !isReadLike -> {
+                val cleanedRaw = rawOut
+                    ?.let(::stripAnsiAndControls)
+                    ?.replace("\r\n", "\n")
+                    ?.replace('\r', '\n')
+                    ?.takeIf { it.isNotBlank() }
+                if (cleanedRaw != null) {
+                    if (bucket == ToolGroupBucket.Edit) {
+                        val limit = if (verbosity == TranscriptVerbosity.Compact) 24 else 80
+                        val parsed = DiffPreviewLines.parse(cleanedRaw, limit = limit)
+                        if (parsed.any { it.kind == DiffPreviewLines.Kind.Added || it.kind == DiffPreviewLines.Kind.Removed }) {
+                            val totalLines = DiffPreviewLines.count(cleanedRaw)
+                            diffLines = parsed
+                            diffOverflowCount = (totalLines - parsed.size).coerceAtLeast(0)
+                            isDiff = true
+                        }
+                    }
+                    if (!isDiff) {
+                        val maxLines = if (verbosity == TranscriptVerbosity.Compact) 12 else 80
+                        val capped = capOutputLines(cleanedRaw, maxLines, maxChars = 4_000)
+                        outputPreview = capped.first
+                        outputOverflowCount = capped.second
+                    }
+                }
+            }
+        }
+
+        val hasPayload = diffLines.isNotEmpty() || !outputPreview.isNullOrBlank()
+        val defaultExpanded = isFailed ||
+            call.expanded ||
+            (verbosity == TranscriptVerbosity.Expanded && isDiff && hasPayload)
+
         return ProjectedToolRow(
             call = call,
-            displayTitle = title,
+            bucket = bucket,
+            verb = verb,
+            compactTarget = compactTarget,
+            shortTarget = shortTarget,
+            lineRangeSuffix = lineRangeSuffix,
+            displayTitle = displayTitle,
             diffLines = diffLines,
-            isDiff = diffLines.any { it.kind == DiffPreviewLines.Kind.Added || it.kind == DiffPreviewLines.Kind.Removed },
+            diffOverflowCount = diffOverflowCount,
+            outputPreview = outputPreview,
+            outputOverflowCount = outputOverflowCount,
+            isDiff = isDiff,
             isFailed = isFailed,
             isRunning = isRunning,
+            hasPayload = hasPayload,
+            defaultExpanded = defaultExpanded,
         )
     }
+
+    private fun groupToolCalls(
+        msgId: String,
+        tools: List<ProjectedToolRow>,
+    ): List<TranscriptToolItem> {
+        val out = ArrayList<TranscriptToolItem>(tools.size)
+        var curBucket: ToolGroupBucket? = null
+        val curItems = ArrayList<Pair<Int, ProjectedToolRow>>()
+
+        fun flush() {
+            val bucket = curBucket ?: return
+            curBucket = null
+            if (curItems.size == 1) {
+                val (tcIdx, tool) = curItems[0]
+                out += TranscriptToolItem.Single(
+                    stableKey = "tool-$msgId-$tcIdx-${tool.call.id}",
+                    tool = tool,
+                )
+            } else if (curItems.size >= 2) {
+                val firstIdx = curItems[0].first
+                val firstId = curItems[0].second.call.id
+                val rows = curItems.map { it.second }
+                val anyRunning = rows.any { it.isRunning }
+                val preview = if (anyRunning) {
+                    rows.lastOrNull { it.isRunning }
+                        ?.shortTarget
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { "($it)" }
+                        .orEmpty()
+                } else {
+                    formatPreviewList(rows.map { it.shortTarget }, maxShown = 3)
+                }
+                val (summary, totalAdded, totalRemoved) = when (bucket) {
+                    ToolGroupBucket.Explore -> Triple(exploreSummaryText(rows, anyRunning), 0, 0)
+                    ToolGroupBucket.Edit -> {
+                        val uniq = rows.map { it.compactTarget }.filter { it.isNotEmpty() }.distinct()
+                        val fileCount = if (uniq.isEmpty()) rows.size else uniq.size
+                        val verb = if (anyRunning) "Editing" else "Edited"
+                        val text = if (fileCount == 1) {
+                            "$verb 1 file (${rows.size} edits)"
+                        } else {
+                            "$verb $fileCount files"
+                        }
+                        Triple(
+                            text,
+                            rows.sumOf { it.call.added },
+                            rows.sumOf { it.call.removed },
+                        )
+                    }
+                    ToolGroupBucket.Agent -> {
+                        val verb = if (anyRunning) "Delegating" else "Delegated"
+                        Triple("$verb ${rows.size} subagents", 0, 0)
+                    }
+                    ToolGroupBucket.Command -> {
+                        val allMcp = rows.all {
+                            it.call.kind.equals("mcp", ignoreCase = true) || it.call.verbDone == "Used"
+                        }
+                        val text = if (allMcp) {
+                            "${if (anyRunning) "Using" else "Used"} ${rows.size} tools"
+                        } else {
+                            "${if (anyRunning) "Running" else "Ran"} ${rows.size} commands"
+                        }
+                        Triple(text, 0, 0)
+                    }
+                }
+                out += TranscriptToolItem.Group(
+                    stableKey = "toolgrp-$msgId-$firstIdx-$firstId",
+                    bucket = bucket,
+                    summary = summary,
+                    preview = preview,
+                    totalAdded = totalAdded,
+                    totalRemoved = totalRemoved,
+                    isRunning = anyRunning,
+                    tools = rows,
+                )
+            }
+            curItems.clear()
+        }
+
+        tools.forEachIndexed { idx, tool ->
+            val bucket = tool.bucket
+            if (tool.isFailed || bucket == null) {
+                flush()
+                out += TranscriptToolItem.Single(
+                    stableKey = "tool-$msgId-$idx-${tool.call.id}",
+                    tool = tool,
+                )
+            } else if (curBucket == bucket) {
+                curItems += idx to tool
+            } else {
+                flush()
+                curBucket = bucket
+                curItems += idx to tool
+            }
+        }
+        flush()
+        return out
+    }
+
+    private fun exploreSummaryText(rows: List<ProjectedToolRow>, anyRunning: Boolean): String {
+        var reads = 0
+        var searches = 0
+        var fetches = 0
+        for (row in rows) {
+            val k = row.call.kind.lowercase(Locale.ROOT)
+            val v = row.call.verbDone
+            when {
+                k.contains("search") || k.contains("grep") || k.contains("find") || k.contains("glob") || v == "Searched" -> searches++
+                k.contains("fetch") || k.contains("web") || k.contains("browse") || v == "Fetched" -> fetches++
+                else -> reads++
+            }
+        }
+        val clauses = ArrayList<String>(3)
+        if (reads > 0) {
+            val verb = if (anyRunning) "Reading" else "Read"
+            val noun = if (reads == 1) "file" else "files"
+            clauses += "$verb $reads $noun"
+        }
+        if (searches > 0) {
+            val verb = when {
+                anyRunning && clauses.isEmpty() -> "Searching"
+                anyRunning -> "searching"
+                clauses.isEmpty() -> "Searched"
+                else -> "searched"
+            }
+            val noun = if (searches == 1) "pattern" else "patterns"
+            clauses += "$verb $searches $noun"
+        }
+        if (fetches > 0) {
+            val verb = when {
+                anyRunning && clauses.isEmpty() -> "Fetching"
+                anyRunning -> "fetching"
+                clauses.isEmpty() -> "Fetched"
+                else -> "fetched"
+            }
+            val noun = if (fetches == 1) "source" else "sources"
+            clauses += "$verb $fetches $noun"
+        }
+        return clauses.joinToString(", ")
+    }
+
+    private fun toolGroupBucket(call: ToolCallView): ToolGroupBucket? {
+        val k = call.kind.lowercase(Locale.ROOT)
+        val v = call.verbDone
+        return when {
+            call.added > 0 || call.removed > 0 ||
+                k.contains("edit") || k.contains("write") || k.contains("patch") ||
+                k.contains("delete") || k.contains("remove") || k.contains("move") || k.contains("rename") ||
+                v == "Edited" || v == "Deleted" || v == "Moved" -> ToolGroupBucket.Edit
+            k.contains("read") || k.contains("view") ||
+                k.contains("search") || k.contains("grep") || k.contains("find") || k.contains("glob") ||
+                k.contains("fetch") || k.contains("web") || k.contains("browse") ||
+                v == "Read" || v == "Analyzed" || v == "Searched" || v == "Fetched" -> ToolGroupBucket.Explore
+            k.contains("subagent") || v == "Delegated" -> ToolGroupBucket.Agent
+            k.contains("think") || k.contains("switch") || k.contains("mode") ||
+                v == "Thought" || v == "Switched" -> null
+            else -> ToolGroupBucket.Command
+        }
+    }
+
+    private fun normalizeToolVerb(call: ToolCallView, isRunning: Boolean): String {
+        val raw = if (isRunning) call.verbActive else call.verbDone
+        return when (raw to isRunning) {
+            "Analyzed" to false, "Read" to false -> "Read"
+            "Analyzing" to true, "Reading" to true -> "Reading"
+            "Edited" to false -> "Edited"
+            "Editing" to true -> "Editing"
+            "Deleted" to false -> "Deleted"
+            "Deleting" to true -> "Deleting"
+            "Moved" to false -> "Moved"
+            "Moving" to true -> "Moving"
+            "Searched" to false -> "Searched"
+            "Searching" to true -> "Searching"
+            "Fetched" to false -> "Fetched"
+            "Fetching" to true -> "Fetching"
+            "Delegated" to false -> "Delegated"
+            "Delegating" to true -> "Delegating"
+            "Thought" to false -> "Thought"
+            "Thinking" to true -> "Thinking"
+            "Switched" to false -> "Switched"
+            "Switching" to true -> "Switching"
+            "Used" to false -> "Used"
+            "Using" to true -> "Using"
+            "Ran" to false -> "Ran"
+            "Running" to true -> "Running"
+            else -> {
+                val k = call.kind.lowercase(Locale.ROOT)
+                when {
+                    k.contains("read") || k.contains("view") -> if (isRunning) "Reading" else "Read"
+                    k.contains("edit") || k.contains("write") || k.contains("patch") -> if (isRunning) "Editing" else "Edited"
+                    k.contains("delete") || k.contains("remove") -> if (isRunning) "Deleting" else "Deleted"
+                    k.contains("move") || k.contains("rename") -> if (isRunning) "Moving" else "Moved"
+                    k.contains("search") || k.contains("grep") || k.contains("find") || k.contains("glob") -> if (isRunning) "Searching" else "Searched"
+                    k.contains("fetch") || k.contains("web") || k.contains("browse") -> if (isRunning) "Fetching" else "Fetched"
+                    k.contains("subagent") -> if (isRunning) "Delegating" else "Delegated"
+                    k == "mcp" -> if (isRunning) "Using" else "Used"
+                    else -> if (isRunning) "Running" else "Ran"
+                }
+            }
+        }
+    }
+
+    private fun compactToolTarget(
+        rawTarget: String,
+        sessionCwd: String?,
+        hostHomeDir: String?,
+    ): String {
+        val cleaned = stripAnsiAndControls(rawTarget)
+        val collapsed = cleaned.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }.joinToString(" ")
+        val stripped = collapsed
+            .removePrefix("File ")
+            .removePrefix("MCP Tool ")
+            .trim()
+        if (stripped.isEmpty()) return ""
+        if (stripped.startsWith("/")) {
+            stripBasePathPrefix(stripped, sessionCwd, exactReplacement = ".", childPrefix = "")?.let { return it }
+            stripBasePathPrefix(stripped, hostHomeDir, exactReplacement = "~", childPrefix = "~/")?.let { return it }
+        }
+        return stripped
+    }
+
+    private fun stripBasePathPrefix(
+        path: String,
+        base: String?,
+        exactReplacement: String,
+        childPrefix: String,
+    ): String? {
+        val cleanBase = base?.trim()?.let { if (it.length > 1) it.trimEnd('/') else it }
+        if (cleanBase.isNullOrEmpty()) return null
+        if (path == cleanBase) return exactReplacement
+        val prefix = if (cleanBase == "/") "/" else "$cleanBase/"
+        if (!path.startsWith(prefix)) return null
+        val rel = path.removePrefix(prefix)
+        return if (rel.isEmpty()) exactReplacement else "$childPrefix$rel"
+    }
+
+    private fun shortTargetBasename(compactTarget: String, maxChars: Int): String {
+        if (compactTarget.isEmpty()) return ""
+        val label = if (compactTarget.contains('/') && !compactTarget.contains(' ')) {
+            compactTarget.trimEnd('/').substringAfterLast('/').ifEmpty { compactTarget }
+        } else {
+            compactTarget
+        }
+        return if (label.length > maxChars) {
+            truncateSurrogateSafe(label, (maxChars - 1).coerceAtLeast(1)) + "…"
+        } else {
+            label
+        }
+    }
+
+    private fun formatLineRangeSuffix(lineRange: String?): String {
+        val cleaned = lineRange?.trim()?.trimStart('#')?.takeIf { it.isNotEmpty() } ?: return ""
+        return "#$cleaned"
+    }
+
+    private fun formatPreviewList(labels: List<String>, maxShown: Int): String {
+        val distinct = labels.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return ""
+        val shown = distinct.take(maxShown)
+        val rest = (distinct.size - shown.size).coerceAtLeast(0)
+        return if (rest > 0) {
+            "(${shown.joinToString(", ")}, +$rest)"
+        } else {
+            "(${shown.joinToString(", ")})"
+        }
+    }
+
+    private fun capOutputLines(raw: String, maxLines: Int, maxChars: Int): Pair<String?, Int> {
+        val cleaned = stripAnsiAndControls(raw).replace("\r\n", "\n").replace('\r', '\n').trimEnd('\n')
+        if (cleaned.isBlank()) return null to 0
+        val allLines = cleaned.split('\n')
+        val overflow = (allLines.size - maxLines).coerceAtLeast(0)
+        val joined = allLines.take(maxLines).joinToString("\n")
+        val finalText = if (joined.length > maxChars) {
+            truncateSurrogateSafe(joined, (maxChars - 1).coerceAtLeast(1)) + "…"
+        } else {
+            joined
+        }
+        return finalText to overflow
+    }
+
+    internal fun extractThoughtSummary(thought: String, maxChars: Int = 72): String? {
+        val cleaned = stripAnsiAndControls(thought).replace("\r\n", "\n").replace('\r', '\n')
+        for (line in cleaned.split('\n')) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("```") || trimmed.startsWith("~~~")) continue
+            val stripped = trimmed
+                .trimStart('#', '>', ' ', '\t')
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .replace("*", "")
+                .replace("_", "")
+                .split(WHITESPACE_REGEX)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            if (stripped.isNotEmpty()) {
+                return if (stripped.length > maxChars) {
+                    truncateSurrogateSafe(stripped, (maxChars - 1).coerceAtLeast(1)) + "…"
+                } else {
+                    stripped
+                }
+            }
+        }
+        return null
+    }
+
+    private fun truncateSurrogateSafe(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        var end = maxChars.coerceAtLeast(0)
+        if (end > 0 && end < text.length && Character.isHighSurrogate(text[end - 1])) {
+            end--
+        }
+        return text.substring(0, end)
+    }
+
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private fun isRunningTool(status: String): Boolean =
         status.equals("running", ignoreCase = true) ||

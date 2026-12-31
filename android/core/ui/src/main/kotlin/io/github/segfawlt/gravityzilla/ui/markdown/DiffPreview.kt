@@ -92,6 +92,28 @@ object DiffPreviewLines {
         return result
     }
 
+    fun count(patch: String): Int {
+        var total = 0
+        var leadingEmpty = true
+        var trailingEmpty = 0
+        for (line in patch.split("\n")) {
+            if (line.startsWith("Index:") || line.startsWith("===") || line.startsWith("---") || line.startsWith("+++") || line.startsWith("\\")) {
+                continue
+            }
+            val isHunk = line.startsWith("@@")
+            val isChange = line.startsWith("+") || line.startsWith("-")
+            if (!isHunk && !isChange && line.isEmpty()) {
+                if (leadingEmpty) continue
+                trailingEmpty++
+                continue
+            }
+            leadingEmpty = false
+            total += trailingEmpty + 1
+            trailingEmpty = 0
+        }
+        return total
+    }
+
     fun replacement(old: String, new: String): List<Line> {
         val oldLines = if (old.isEmpty()) emptyList() else old.split("\n")
         val newLines = if (new.isEmpty()) emptyList() else new.split("\n")

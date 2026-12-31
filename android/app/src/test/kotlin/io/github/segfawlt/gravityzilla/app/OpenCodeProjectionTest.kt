@@ -4,7 +4,9 @@ import io.github.segfawlt.gravityzilla.app.ui.ContextRingTint
 import io.github.segfawlt.gravityzilla.app.ui.OpenCodeScreenProjector
 import io.github.segfawlt.gravityzilla.app.ui.QuotaBarTint
 import io.github.segfawlt.gravityzilla.app.ui.SessionRowTone
+import io.github.segfawlt.gravityzilla.app.ui.ToolGroupBucket
 import io.github.segfawlt.gravityzilla.app.ui.TranscriptEntry
+import io.github.segfawlt.gravityzilla.app.ui.TranscriptToolItem
 import io.github.segfawlt.gravityzilla.replica.ReplicaSnapshot
 import io.github.segfawlt.gravityzilla.ui.TranscriptVerbosity
 import io.github.segfawlt.gravityzilla.wire.BtwTab
@@ -202,16 +204,49 @@ class OpenCodeProjectionTest {
         val row = OpenCodeScreenProjector.projectTool(diffTool)
         assertTrue(row.isDiff)
         assertTrue(row.diffLines.isNotEmpty())
+        assertFalse(row.defaultExpanded)
 
-        val s = SessionSummaryLite(id = SessionId("c"), rev = 1L, title = "Compact")
+        val s = SessionSummaryLite(id = SessionId("c"), rev = 1L, title = "Compact", cwd = "/tmp/repo")
         val msg = ChatMessage(
             id = "m1",
             role = MessageRole.ASSISTANT,
-            text = "",
+            text = "All updated.",
+            thought = "## Checking files\nLet me inspect the code.",
             createdAtMs = 1L,
             toolCalls = listOf(
-                ToolCallView(id = "a", verbDone = "Read", target = "A.kt", status = "done"),
-                ToolCallView(id = "b", verbDone = "Read", target = "B.kt", status = "done"),
+                ToolCallView(
+                    id = "r1",
+                    kind = "read",
+                    verbDone = "Analyzed",
+                    target = "/tmp/repo/a.rs",
+                    lineRange = "#L1-40",
+                    status = "completed",
+                    rawOutput = "SECRET_BODY",
+                ),
+                ToolCallView(id = "r2", kind = "read", verbDone = "Read", target = "/tmp/repo/b.rs", status = "completed"),
+                ToolCallView(id = "r3", kind = "read", verbDone = "Read", target = "/home/tester/c.rs", status = "completed"),
+                ToolCallView(id = "g1", kind = "search", verbDone = "Searched", target = "ToolCallView", status = "completed"),
+                ToolCallView(id = "g2", kind = "search", verbDone = "Searched", target = "details_hitboxes", status = "completed"),
+                ToolCallView(
+                    id = "e1",
+                    kind = "edit",
+                    verbDone = "Edited",
+                    target = "/tmp/repo/src/a.rs",
+                    added = 3,
+                    removed = 1,
+                    status = "completed",
+                    rawOutput = "- old_line\n+ new_line",
+                ),
+                ToolCallView(
+                    id = "e2",
+                    kind = "edit",
+                    verbDone = "Edited",
+                    target = "/tmp/repo/src/b.rs",
+                    added = 2,
+                    removed = 4,
+                    status = "completed",
+                    rawOutput = "- bye\n+ hello",
+                ),
             ),
         )
         val proj = OpenCodeScreenProjector.project(
@@ -220,6 +255,7 @@ class OpenCodeProjectionTest {
                 transcriptVerbosity = TranscriptVerbosity.Compact,
                 replica = ReplicaSnapshot(
                     sessions = mapOf(s.id to s),
+                    hostHomeDir = "/home/tester",
                     activeDetail = SessionDetailEnvelope(
                         hubEpoch = 1L,
                         snapshotSeq = 1L,
@@ -230,8 +266,179 @@ class OpenCodeProjectionTest {
                 ),
             ),
         )
-        assertEquals(1, proj.transcript.entries.size)
-        assertTrue(proj.transcript.entries.single() is TranscriptEntry.ToolGroup)
+        val assistant = proj.transcript.entries.single() as TranscriptEntry.AssistantMessage
+        assertEquals("Checking files", assistant.thoughtSummary)
+        assertEquals(2, assistant.toolItems.size)
+
+        val explore = assistant.toolItems[0] as TranscriptToolItem.Group
+        assertEquals(ToolGroupBucket.Explore, explore.bucket)
+        assertEquals("Read 3 files, searched 2 patterns", explore.summary)
+        assertEquals("(a.rs, b.rs, c.rs, +2)", explore.preview)
+        assertEquals("Read a.rs#L1-40", explore.tools[0].displayTitle)
+        assertFalse(explore.tools[0].displayTitle.contains("##L"))
+        assertEquals("~/c.rs", explore.tools[2].compactTarget)
+        assertEquals(null, explore.tools[0].outputPreview)
+        assertFalse(explore.tools[0].hasPayload)
+
+        val edit = assistant.toolItems[1] as TranscriptToolItem.Group
+        assertEquals(ToolGroupBucket.Edit, edit.bucket)
+        assertEquals("Edited 2 files", edit.summary)
+        assertEquals("(a.rs, b.rs)", edit.preview)
+        assertEquals(5, edit.totalAdded)
+        assertEquals(5, edit.totalRemoved)
+        assertTrue(edit.tools[0].isDiff)
+        assertFalse(edit.tools[0].defaultExpanded)
+    }
+
+    @Test
+    fun failedReadSplitsGroupRunningShowsActiveTargetAndExpandedKeepsSingles() {
+        val s = SessionSummaryLite(id = SessionId("f"), rev = 1L, title = "Fail", cwd = "/tmp/repo")
+        val msg = ChatMessage(
+            id = "m-fail",
+            role = MessageRole.ASSISTANT,
+            text = "",
+            createdAtMs = 1L,
+            toolCalls = listOf(
+                ToolCallView(id = "r1", kind = "read", verbDone = "Read", target = "/tmp/repo/a.rs", status = "completed", rawOutput = "SECRET_BODY"),
+                ToolCallView(id = "r2", kind = "read", verbDone = "Read", target = "/tmp/repo/b.rs", status = "completed"),
+                ToolCallView(id = "r3", kind = "read", verbDone = "Read", target = "/tmp/repo/missing.rs", status = "failed", errorPreview = "file does not exist"),
+                ToolCallView(id = "r4", kind = "read", verbDone = "Read", target = "/tmp/repo/c.rs", status = "completed"),
+                ToolCallView(id = "e1", kind = "edit", verbDone = "Edited", target = "/tmp/repo/d.rs", status = "completed", rawOutput = "- a\n+ b"),
+            ),
+        )
+        val compactProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(msg), emptyList()),
+                ),
+            ),
+        )
+        val items = (compactProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).toolItems
+        assertEquals(4, items.size)
+        val leadGroup = items[0] as TranscriptToolItem.Group
+        assertEquals("Read 2 files", leadGroup.summary)
+        assertFalse(leadGroup.tools[0].hasPayload)
+
+        val failedSingle = (items[1] as TranscriptToolItem.Single).tool
+        assertTrue(failedSingle.isFailed)
+        assertTrue(failedSingle.defaultExpanded)
+        assertEquals("file does not exist", failedSingle.outputPreview)
+
+        assertTrue(items[2] is TranscriptToolItem.Single)
+        assertTrue(items[3] is TranscriptToolItem.Single)
+
+        // Live streaming read group shows active tense and currently running target.
+        val liveMsg = ChatMessage(
+            id = "m-live",
+            role = MessageRole.ASSISTANT,
+            text = "",
+            createdAtMs = 2L,
+            toolCalls = listOf(
+                ToolCallView(id = "l1", kind = "read", verbDone = "Read", verbActive = "Reading", target = "/tmp/repo/a.rs", status = "completed"),
+                ToolCallView(id = "l2", kind = "read", verbDone = "Read", verbActive = "Reading", target = "/tmp/repo/b.rs", status = "running"),
+            ),
+        )
+        val liveProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(liveMsg), emptyList()),
+                ),
+            ),
+        )
+        val liveGroup = (liveProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).toolItems.single() as TranscriptToolItem.Group
+        assertTrue(liveGroup.isRunning)
+        assertEquals("Reading 2 files", liveGroup.summary)
+        assertEquals("(b.rs)", liveGroup.preview)
+
+        // Expanded mode keeps tools ungrouped and auto-expands diffs.
+        val expandedProj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Expanded,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(msg), emptyList()),
+                ),
+            ),
+        )
+        val expandedItems = (expandedProj.transcript.entries.single() as TranscriptEntry.AssistantMessage).toolItems
+        assertEquals(5, expandedItems.size)
+        assertTrue(expandedItems.all { it is TranscriptToolItem.Single })
+        assertTrue((expandedItems[4] as TranscriptToolItem.Single).tool.defaultExpanded)
+    }
+
+    @Test
+    fun commandDashOutputStaysTextLongOutputCapsSurrogateSafeAndEditCountsLargeDiffs() {
+        val cmdDash = OpenCodeScreenProjector.projectTool(
+            ToolCallView(
+                id = "c1",
+                kind = "execute",
+                verbDone = "Ran",
+                target = "ls -la",
+                status = "completed",
+                rawOutput = "-rw-r--r-- 1 u u 10 a.kt\n+not-a-diff",
+            ),
+            verbosity = TranscriptVerbosity.Compact,
+        )
+        assertFalse(cmdDash.isDiff)
+        assertTrue(cmdDash.diffLines.isEmpty())
+        assertEquals("-rw-r--r-- 1 u u 10 a.kt\n+not-a-diff", cmdDash.outputPreview)
+
+        val giantEmoji = "a".repeat(3_998) + "🚀" + "b".repeat(200)
+        val capped = OpenCodeScreenProjector.projectTool(
+            ToolCallView(id = "c2", kind = "execute", verbDone = "Ran", target = "dump", status = "completed", rawOutput = giantEmoji),
+            verbosity = TranscriptVerbosity.Compact,
+        )
+        val preview = capped.outputPreview!!
+        assertTrue(preview.length <= 4_000)
+        assertTrue(preview.endsWith("…"))
+        assertFalse(Character.isHighSurrogate(preview[preview.length - 2]))
+
+        val largeDiff = (1..600).joinToString("\n") { "+line $it" }
+        val diffRow = OpenCodeScreenProjector.projectTool(
+            ToolCallView(id = "e-big", kind = "edit", verbDone = "Edited", target = "Big.kt", status = "completed", rawOutput = largeDiff),
+            verbosity = TranscriptVerbosity.Compact,
+        )
+        assertTrue(diffRow.isDiff)
+        assertEquals(24, diffRow.diffLines.size)
+        assertEquals(576, diffRow.diffOverflowCount)
+
+        // Single-file multi-edit and non-diff edit output stay accessible.
+        val s = SessionSummaryLite(id = SessionId("g"), rev = 1L, title = "Edits", cwd = "/tmp/repo")
+        val multiEditMsg = ChatMessage(
+            id = "m-me",
+            role = MessageRole.ASSISTANT,
+            text = "",
+            createdAtMs = 1L,
+            toolCalls = listOf(
+                ToolCallView(id = "e1", kind = "edit", verbDone = "Edited", target = "/tmp/repo/A.kt", status = "completed", rawOutput = "wrote 10 bytes"),
+                ToolCallView(id = "e2", kind = "edit", verbDone = "Edited", target = "/tmp/repo/A.kt", status = "completed", rawOutput = "updated"),
+                ToolCallView(id = "s1", kind = "subagent", verbDone = "Delegated", target = "Scout 1", status = "completed"),
+                ToolCallView(id = "s2", kind = "subagent", verbDone = "Delegated", target = "Scout 2", status = "completed"),
+            ),
+        )
+        val proj = OpenCodeScreenProjector.project(
+            AppUiState(
+                viewedSessionId = s.id,
+                transcriptVerbosity = TranscriptVerbosity.Compact,
+                replica = ReplicaSnapshot(
+                    sessions = mapOf(s.id to s),
+                    activeDetail = SessionDetailEnvelope(1L, 1L, s, listOf(multiEditMsg), emptyList()),
+                ),
+            ),
+        )
+        val items = (proj.transcript.entries.single() as TranscriptEntry.AssistantMessage).toolItems
+        val editGroup = items[0] as TranscriptToolItem.Group
+        assertEquals("Edited 1 file (2 edits)", editGroup.summary)
+        assertEquals("wrote 10 bytes", editGroup.tools[0].outputPreview)
+        val agentGroup = items[1] as TranscriptToolItem.Group
+        assertEquals("Delegated 2 subagents", agentGroup.summary)
     }
 
     @Test
