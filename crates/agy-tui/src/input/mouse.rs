@@ -560,7 +560,9 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 };
             }
             if app.view.fullscreen_board {
-                if app.view.board_margin_peek_open {
+                if app.view.board_margin_peek_open
+                    && app.view.hit_map.board_margin_peek_rect.is_some()
+                {
                     if app
                         .view
                         .hit_map
@@ -573,11 +575,20 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     app.view.board_margin_scroll = 0;
                     return Vec::new();
                 }
+                if app.view.board_margin_peek_open
+                    && app.view.hit_map.board_margin_docked
+                    && app
+                        .view
+                        .hit_map
+                        .board_margin_rect
+                        .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    return Vec::new();
+                }
                 if let Some(toggle_rect) = app.view.hit_map.board_parked_toggle
                     && rect_contains(toggle_rect, col, row)
                 {
-                    app.view.board_show_parked = !app.view.board_show_parked;
-                    return Vec::new();
+                    return crate::input::board::toggle_board_parked_view(app, now_ms);
                 }
                 if let Some(repo_key) = app
                     .view
@@ -944,7 +955,15 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             };
             if app.view.fullscreen_board && !app.modal.is_open() {
                 app.view.copy_tooltip = None;
-                if app.view.board_margin_peek_open {
+                let scroll_margin = app.view.board_margin_peek_open
+                    && (app.view.hit_map.board_margin_peek_rect.is_some()
+                        || (app.view.hit_map.board_margin_docked
+                            && app
+                                .view
+                                .hit_map
+                                .board_margin_rect
+                                .is_some_and(|r| rect_contains(r, col, row))));
+                if scroll_margin {
                     app.view.board_margin_scroll = if delta < 0 {
                         app.view.board_margin_scroll.saturating_sub(3)
                     } else {

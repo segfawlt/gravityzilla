@@ -1954,7 +1954,11 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
     })
     .await;
 
-    // Peek Margin Overview on C from Monitor-2 without clobbering Monitor-1's viewed_session_id (B)
+    // Peek Margin Overview on C from Monitor-2 without clobbering Monitor-1's viewed_session_id (B).
+    // Docked Margin starts ON by default; press 'm' to hide, move to C, then press 'm' to show for C.
+    assert!(mon2.view.board_margin_peek_open);
+    mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_090);
+    assert!(!mon2.view.board_margin_peek_open);
     mon2.view.board_cursor_id = Some(sc.id.clone());
     let m_cmds = mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_100);
     for cmd in m_cmds {
@@ -1968,10 +1972,14 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
 
     term2
         .draw(|f| {
-            let _ = ui::render(f, &mon2.replica, &mon2.view, &mon2.modal, &theme, 2_110);
+            let out = ui::render(f, &mon2.replica, &mon2.view, &mon2.modal, &theme, 2_110);
+            mon2.view.hit_map = out.hit_map;
         })
         .unwrap();
-    assert!(screen_text(&term2).contains("Margin Overview"));
+    assert!(mon2.view.hit_map.board_margin_docked);
+    let m_txt = screen_text(&term2);
+    assert!(m_txt.contains("Margin"));
+    assert!(m_txt.contains("m hide"));
 
     // Close peek with 'm', mark C Done with 'D', close all Done with 'X', undo with 'u'
     mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_120);

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::Path;
 
 use agy_protocol::session::{SessionId, SessionPhase, SessionSummaryLite};
 use agy_protocol::triage::{BoardColumn, BoardDisposition, TriageAlert};
@@ -8,13 +7,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::spinner_frame;
-use crate::markdown::pad_line_full_width;
 use crate::queries::sessions::{
-    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection, build_board_hierarchy,
+    BOARD_MAIN_COLUMNS, BoardConnector, BoardHierarchy, BoardRepoSection,
+    board_folder_and_worktree, board_worktree_tag, build_board_hierarchy,
 };
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{BoardViewMode, ClientViewState, UiHitMap};
@@ -24,16 +23,18 @@ use crate::ui::margin_dock::{
 };
 use crate::ui::{
     active_work_elapsed_ms, format_duration_ms, format_elapsed, line_plain_text,
-    render_modal_divider, render_rounded_modal_frame,
-    trunc_to_width, truncate_chars, wrap_display_width,
+    render_modal_divider, render_rounded_modal_frame, trunc_to_width, truncate_chars,
+    wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::dms_theme::ThemeMode;
 
-const INTER_COL_GAP: u16 = 2;
-const SLIM_COL_WIDTH: u16 = 12;
-const CARD_HEIGHT: u16 = 3;
-const SUBROW_STRIDE: u16 = 4; // 3 card lines + 1 spacer line
+const INTER_COL_GAP: u16 = 3;
+const CARD_HEIGHT: u16 = 2;
+const SUBROW_STRIDE: u16 = 3; // 2 card lines + 1 blank spacer row
+const FOLDER_HDR_STRIDE: u16 = 2; // 1 full-width swimlane row + 1 blank breathing row
+const MARGIN_DOCK_MIN_COLS: u16 = 120;
+const MIN_ACTIVE_COL_WIDTH: u16 = 22;
 
 struct BoardRenderCtx<'a> {
     replica: &'a ReplicaStore,
@@ -43,19 +44,44 @@ struct BoardRenderCtx<'a> {
     now_ms: u64,
 }
 
-fn worktree_slug(s: &SessionSummaryLite) -> String {
-    let base = Path::new(&s.cwd)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| {
-            if !s.repo_group.trim().is_empty() {
-                s.repo_group.trim()
-            } else {
-                s.id.as_str()
+fn pad_board_line(
+    line: Line<'static>,
+    width: usize,
+    row_style: Style,
+    no_bg: bool,
+    propagate_reverse: bool,
+) -> Line<'static> {
+    let mut used_w = 0usize;
+    let mut spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|mut span| {
+            used_w += UnicodeWidthStr::width(span.content.as_ref());
+            if !no_bg
+                && let Some(bg) = row_style.bg
+            {
+                span.style = span.style.bg(bg);
             }
-        });
-    strip_ansi_and_controls(base)
+            if no_bg && propagate_reverse && row_style.add_modifier.contains(Modifier::REVERSED) {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
+            span
+        })
+        .collect();
+    if used_w < width {
+        spans.push(Span::styled(" ".repeat(width - used_w), row_style));
+    }
+    Line::from(spans).style(row_style)
+}
+
+fn display_session_context(s: &SessionSummaryLite) -> String {
+    let (repo_key, wt_opt) = board_folder_and_worktree(s);
+    let folder = strip_ansi_and_controls(&repo_key);
+    if let Some(wt) = wt_opt {
+        format!("{folder}/ · @{}", strip_ansi_and_controls(&wt))
+    } else {
+        format!("{folder}/")
+    }
 }
 
 fn col_full_label(col: BoardColumn) -> &'static str {
@@ -118,17 +144,6 @@ fn restore_heavy_badge_style(line: &mut Line<'static>, base_style: Style, th: &T
     }
 }
 
-fn restore_span_styles(line: &mut Line<'static>, targets: &[(String, Style)]) {
-    for span in &mut line.spans {
-        for (needle, st) in targets {
-            if span.content.as_ref() == needle.as_str() {
-                span.style = *st;
-                break;
-            }
-        }
-    }
-}
-
 fn card_is_urgent(s: &SessionSummaryLite) -> bool {
     s.has_pending_prompt
         || s.phase == SessionPhase::WaitingInput
@@ -147,6 +162,10 @@ fn focus_body_bg(th: &ThemeStyles) -> Color {
 
 fn visual_card_bg(th: &ThemeStyles) -> Color {
     to_ratatui_color(th.palette.modal_bg.mix(th.palette.accent_secondary, 0.12))
+}
+
+fn active_lane_rule_color(th: &ThemeStyles) -> Color {
+    to_ratatui_color(th.palette.rule_fg.mix(th.palette.accent_primary, 0.60))
 }
 
 fn ribbon_contrast_fg(th: &ThemeStyles) -> Color {
@@ -178,19 +197,21 @@ fn ribbon_style(th: &ThemeStyles) -> Style {
     }
 }
 
-fn inset_pill_style(fg: Color, th: &ThemeStyles) -> Style {
-    if th.palette.no_bg {
-        th.selected_style().fg(fg)
-    } else {
-        Style::default()
-            .fg(fg)
-            .bg(to_ratatui_color(th.palette.canvas_bg))
-            .add_modifier(Modifier::BOLD)
+fn heavy_badge_style(base_style: Style, th: &ThemeStyles) -> Style {
+    let mut st = base_style
+        .fg(th.tone_color(SemanticTone::WarningAmber))
+        .add_modifier(Modifier::BOLD);
+    if !th.palette.no_bg {
+        st = st.bg(to_ratatui_color(th.palette.tint_warning_bg));
     }
+    st
 }
 
 fn cursor_board_column(hier: &BoardHierarchy, cursor_id: Option<&SessionId>) -> Option<BoardColumn> {
     let cid = cursor_id?;
+    if hier.effective_show_parked {
+        return Some(BoardColumn::Parked);
+    }
     for repo in &hier.repos {
         if repo.folded {
             continue;
@@ -203,27 +224,26 @@ fn cursor_board_column(hier: &BoardHierarchy, cursor_id: Option<&SessionId>) -> 
             }
         }
     }
-    if hier.effective_show_parked {
-        for repo in &hier.repos {
-            if repo.folded {
-                continue;
-            }
-            if repo.parked_cards.iter().any(|pid| pid == cid) {
-                return Some(BoardColumn::Later);
-            }
-        }
-    }
     None
 }
 
-fn heavy_badge_style(base_style: Style, th: &ThemeStyles) -> Style {
-    let mut st = base_style
-        .fg(th.tone_color(SemanticTone::WarningAmber))
-        .add_modifier(Modifier::BOLD);
-    if !th.palette.no_bg {
-        st = st.bg(to_ratatui_color(th.palette.tint_warning_bg));
+fn cursor_repo_key<'a>(hier: &'a BoardHierarchy, cursor_id: Option<&SessionId>) -> Option<&'a str> {
+    let cid = cursor_id?;
+    for repo in &hier.repos {
+        if hier.effective_show_parked {
+            if repo.parked_cards.iter().any(|pid| pid == cid) {
+                return Some(repo.repo_key.as_str());
+            }
+        } else if repo
+            .subrows
+            .iter()
+            .any(|sr| sr.cells.iter().flatten().any(|id| id == cid))
+            || repo.ltree_nodes.iter().any(|n| &n.session_id == cid)
+        {
+            return Some(repo.repo_key.as_str());
+        }
     }
-    st
+    None
 }
 
 fn format_leader_hint(spec: &str) -> String {
@@ -246,18 +266,14 @@ fn col_accent_color(col: BoardColumn, th: &ThemeStyles) -> Color {
     match col {
         BoardColumn::NeedsDecision => th.tone_color(SemanticTone::WarningAmber),
         BoardColumn::Running => th.tone_color(SemanticTone::AccentPrimary),
-        BoardColumn::Waiting => th.tone_color(SemanticTone::AccentSecondary),
-        BoardColumn::Later => th.tone_color(SemanticTone::NeutralMuted),
+        BoardColumn::Waiting => to_ratatui_color(th.palette.accent_tertiary),
+        BoardColumn::Later => to_ratatui_color(th.palette.text_primary),
         BoardColumn::Done => th.tone_color(SemanticTone::HealthyGreen),
         BoardColumn::Parked => th.tone_color(SemanticTone::NeutralMuted),
     }
 }
 
-fn card_phase_badge(
-    s: &SessionSummaryLite,
-    now_ms: u64,
-    th: &ThemeStyles,
-) -> (String, Style) {
+fn card_phase_badge(s: &SessionSummaryLite, now_ms: u64, th: &ThemeStyles) -> (String, Style) {
     if s.has_pending_prompt || s.phase == SessionPhase::WaitingInput {
         return (
             "◆ input".to_string(),
@@ -298,7 +314,7 @@ fn card_phase_badge(
     if !s.triage.waiting_on.is_empty() {
         return (
             "… wait".to_string(),
-            th.tone_style(SemanticTone::AccentSecondary, false),
+            Style::default().fg(to_ratatui_color(th.palette.accent_tertiary)),
         );
     }
     if s.triage.disposition == Some(BoardDisposition::Done) || s.unread_done {
@@ -329,12 +345,8 @@ fn compute_visual_selected_ids(
     let Some(cursor_id) = view.board_cursor_id.as_ref() else {
         return set;
     };
-    let order = crate::queries::sessions::board_selection_order(
-        replica,
-        hier,
-        is_ltree,
-        Some(cursor_id),
-    );
+    let order =
+        crate::queries::sessions::board_selection_order(replica, hier, is_ltree, Some(cursor_id));
     if order.is_empty() {
         return set;
     }
@@ -358,168 +370,397 @@ fn compute_visual_selected_ids(
     set
 }
 
-fn compute_column_rects(area: Rect, hier: &BoardHierarchy) -> [Rect; 5] {
-    let is_slim_band = area.width < 150;
-    let empties: [bool; 5] = [
-        hier.counts[0] == 0,
-        hier.counts[1] == 0,
-        hier.counts[2] == 0,
-        hier.counts[3] == 0 && (!hier.effective_show_parked || hier.parked_count == 0),
-        hier.counts[4] == 0,
-    ];
-    let all_empty = empties.iter().all(|&e| e);
-    let mut constraints = Vec::with_capacity(9);
-    for (i, &is_empty) in empties.iter().enumerate() {
+fn compute_visible_columns_and_rects(
+    area: Rect,
+    hier: &BoardHierarchy,
+    right_pad: u16,
+) -> (Vec<(usize, BoardColumn)>, Vec<Rect>) {
+    let visible: Vec<(usize, BoardColumn)> = BOARD_MAIN_COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| hier.counts[*i] > 0)
+        .map(|(i, &col)| (i, col))
+        .collect();
+    if visible.is_empty() || area.width == 0 {
+        return (visible, Vec::new());
+    }
+    let usable_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(right_pad).max(1),
+        height: area.height,
+    };
+    let mut constraints = Vec::with_capacity(visible.len().saturating_mul(2));
+    for i in 0..visible.len() {
         if i > 0 {
             constraints.push(Constraint::Length(INTER_COL_GAP));
         }
-        if is_slim_band && !all_empty && is_empty {
-            constraints.push(Constraint::Length(SLIM_COL_WIDTH));
-        } else {
-            constraints.push(Constraint::Fill(1));
-        }
+        constraints.push(Constraint::Fill(1));
     }
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(constraints)
-        .split(area);
-    [chunks[0], chunks[2], chunks[4], chunks[6], chunks[8]]
+        .split(usable_area);
+    let rects = (0..visible.len()).map(|i| chunks[i * 2]).collect();
+    (visible, rects)
+}
+
+fn compute_grid_card_rects(area: Rect, per_row: usize, right_pad: u16) -> Vec<Rect> {
+    if per_row == 0 || area.width == 0 {
+        return Vec::new();
+    }
+    let usable_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(right_pad).max(1),
+        height: area.height,
+    };
+    let mut constraints = Vec::with_capacity(per_row.saturating_mul(2));
+    for i in 0..per_row {
+        if i > 0 {
+            constraints.push(Constraint::Length(INTER_COL_GAP));
+        }
+        constraints.push(Constraint::Fill(1));
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(usable_area);
+    (0..per_row).map(|i| chunks[i * 2]).collect()
 }
 
 fn render_top_chrome(
     frame: &mut Frame,
     area: Rect,
-    replica: &ReplicaStore,
-    view: &ClientViewState,
+    ctx: &BoardRenderCtx<'_>,
     hier: &BoardHierarchy,
     is_ltree: bool,
-    th: &ThemeStyles,
+    hit_map: &mut UiHitMap,
 ) {
-    let total_active: usize = hier.counts.iter().sum::<usize>() + hier.parked_count;
-    let mode_pill = if is_ltree {
-        "[No-Col: L-Tree]"
-    } else {
-        "[Paired Columns]"
-    };
-    let mut left_spans = vec![
-        Span::styled(
-            " SESSION BOARD ",
-            Style::default()
-                .fg(to_ratatui_color(th.palette.accent_primary))
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let BoardRenderCtx {
+        replica, view, th, ..
+    } = *ctx;
+    let active_total: usize = hier.counts.iter().sum();
+    let mut left_spans = vec![Span::styled(
+        " SESSION BOARD ",
+        Style::default()
+            .fg(to_ratatui_color(th.palette.accent_primary))
+            .add_modifier(Modifier::BOLD),
+    )];
     if view.board_only {
         left_spans.push(Span::styled(
             "--board ",
             th.tone_style(SemanticTone::AccentSecondary, true),
         ));
     }
-    left_spans.push(Span::styled(
-        format!("{total_active} active · "),
-        th.muted_style(),
-    ));
-    left_spans.push(Span::styled(mode_pill, th.muted_style()));
+    if hier.effective_show_parked {
+        left_spans.push(Span::styled(
+            format!("[PARKED ONLY · {}]", hier.parked_count),
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_tertiary))
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        let mode_pill = if is_ltree { "[L-Tree]" } else { "[Active]" };
+        left_spans.push(Span::styled(
+            format!("{active_total} active · "),
+            th.muted_style(),
+        ));
+        left_spans.push(Span::styled(mode_pill, th.muted_style()));
+    }
 
     if let Some(open_id) = view.viewed_session_id()
         && let Some(open_s) = replica.sessions.get(open_id)
     {
+        let (repo_key, wt_opt) = board_folder_and_worktree(open_s);
+        let slug = wt_opt.unwrap_or(repo_key);
         left_spans.push(Span::styled(
-            format!(" · @{}", worktree_slug(open_s)),
+            format!(" · @{}", strip_ansi_and_controls(&slug)),
             th.tone_style(SemanticTone::HealthyGreen, false),
         ));
     }
 
-    let right_txt = if view.board_filter_open || !view.board_filter_editor.text().is_empty() {
-        format!("/filter: {}", view.board_filter_editor.text())
-    } else {
-        String::new()
-    };
-    let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
-    let total_w = area.width as usize;
-    let avail_right = total_w.saturating_sub(left_w + 2);
-    if !right_txt.is_empty() && avail_right > 4 {
-        let right_cut = trunc_to_width(&right_txt, avail_right);
-        let pad = total_w.saturating_sub(left_w + right_cut.width());
-        left_spans.push(Span::raw(" ".repeat(pad)));
-        let rstyle = if view.board_filter_open {
+    if view.board_filter_open || !view.board_filter_editor.text().is_empty() {
+        let ftxt = format!("  /filter: {}", view.board_filter_editor.text());
+        let fstyle = if view.board_filter_open {
             th.selected_style()
         } else {
             th.muted_style()
         };
-        left_spans.push(Span::styled(right_cut, rstyle));
+        left_spans.push(Span::styled(ftxt, fstyle));
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(th.canvas_style()),
-        area,
-    );
+
+    let toggle_txt = if hier.effective_show_parked {
+        format!(" Active ({active_total}) [Alt+P] ")
+    } else {
+        format!(" Parked ({}) [Alt+P] ", hier.parked_count)
+    };
+    let toggle_st = if hier.effective_show_parked {
+        if th.palette.no_bg {
+            th.muted_style()
+        } else {
+            Style::default()
+                .fg(to_ratatui_color(th.palette.text_muted))
+                .bg(to_ratatui_color(th.palette.modal_bg))
+        }
+    } else if hier.parked_count > 0 {
+        if th.palette.no_bg {
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_tertiary))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_tertiary))
+                .bg(to_ratatui_color(th.palette.modal_bg))
+                .add_modifier(Modifier::BOLD)
+        }
+    } else {
+        th.faint_style()
+    };
+
+    let m_txt = if view.board_margin_peek_open {
+        " Margin ON [m] "
+    } else {
+        " Margin OFF [m] "
+    };
+    let m_st = if view.board_margin_peek_open {
+        if th.palette.no_bg {
+            th.tone_style(SemanticTone::AccentPrimary, true)
+        } else {
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_primary))
+                .bg(to_ratatui_color(th.palette.modal_bg))
+                .add_modifier(Modifier::BOLD)
+        }
+    } else if th.palette.no_bg {
+        th.faint_style()
+    } else {
+        Style::default()
+            .fg(to_ratatui_color(th.palette.text_faint))
+            .bg(to_ratatui_color(th.palette.modal_bg))
+    };
+
+    let total_w = area.width as usize;
+    let right_w = toggle_txt.width() + 1 + m_txt.width();
+    let buf = frame.buffer_mut();
+    buf.set_style(area, th.canvas_style());
+
+    if total_w > right_w + 16 {
+        let mut final_spans: Vec<Span<'static>> = Vec::new();
+        let left_budget = total_w.saturating_sub(right_w + 1);
+        let mut used_left = 0usize;
+        for sp in left_spans {
+            if used_left >= left_budget {
+                break;
+            }
+            let sw = sp.content.width();
+            if used_left + sw <= left_budget {
+                used_left += sw;
+                final_spans.push(sp);
+            } else {
+                let cut = trunc_to_width(sp.content.as_ref(), left_budget.saturating_sub(used_left));
+                used_left += cut.width();
+                final_spans.push(Span::styled(cut, sp.style));
+                break;
+            }
+        }
+        if used_left > 0 {
+            Line::from(final_spans).render(
+                Rect {
+                    x: area.x,
+                    y: area.y,
+                    width: used_left.min(total_w) as u16,
+                    height: 1,
+                },
+                buf,
+            );
+        }
+        let toggle_x = area.right().saturating_sub(right_w as u16);
+        let toggle_w = toggle_txt.width() as u16;
+        Span::styled(toggle_txt, toggle_st).render(
+            Rect {
+                x: toggle_x,
+                y: area.y,
+                width: toggle_w,
+                height: 1,
+            },
+            buf,
+        );
+        Span::styled(m_txt, m_st).render(
+            Rect {
+                x: toggle_x.saturating_add(toggle_w + 1),
+                y: area.y,
+                width: m_txt.width() as u16,
+                height: 1,
+            },
+            buf,
+        );
+        if hier.parked_count > 0 || hier.effective_show_parked {
+            hit_map.board_parked_toggle = Some(Rect {
+                x: toggle_x,
+                y: area.y,
+                width: toggle_w,
+                height: 1,
+            });
+        }
+    } else {
+        Line::from(left_spans).render(area, buf);
+    }
 }
 
 fn render_winged_column_headers(
     frame: &mut Frame,
     header_y: u16,
-    col_rects: &[Rect; 5],
+    visible_cols: &[(usize, BoardColumn)],
+    col_rects: &[Rect],
     hier: &BoardHierarchy,
     active_col: Option<BoardColumn>,
     th: &ThemeStyles,
 ) {
     let inactive_wing_style = th.rule_style(false);
-    let mut active_style = th.tone_style(SemanticTone::AccentPrimary, true);
-    if !th.palette.no_bg {
-        active_style = active_style.bg(to_ratatui_color(th.palette.canvas_bg));
-    }
-    for (i, &col) in BOARD_MAIN_COLUMNS.iter().enumerate() {
-        let r = col_rects[i];
+    let canvas_st = th.canvas_style();
+    let buf = frame.buffer_mut();
+    for (idx, &(orig_ci, col)) in visible_cols.iter().enumerate() {
+        let r = col_rects[idx];
         if r.width == 0 {
             continue;
         }
         let is_active = active_col == Some(col);
-        let count = hier.counts[i];
+        let count = hier.counts[orig_ci];
         let w = r.width as usize;
+        let col_fg = col_accent_color(col, th);
         let (label, wing_ch, wing_style, title_style) = if is_active {
             let lbl = if w <= 16 {
                 format!(" ❯ {} ({}) ", col_slim_label(col), count)
             } else {
                 format!(" ❯ {} ({}) ", col_full_label(col), count)
             };
-            (lbl, "━", active_style, active_style)
+            let mut st = Style::default().fg(col_fg).add_modifier(Modifier::BOLD);
+            if !th.palette.no_bg {
+                st = st.bg(to_ratatui_color(th.palette.canvas_bg));
+            }
+            (lbl, "━", st, st)
         } else {
             let lbl = if w <= 14 {
                 format!(" {} ({}) ", col_slim_label(col), count)
             } else {
                 format!(" {} ({}) ", col_full_label(col), count)
             };
-            let tst = Style::default()
-                .fg(col_accent_color(col, th))
-                .add_modifier(Modifier::BOLD);
+            let tst = Style::default().fg(col_fg).add_modifier(Modifier::BOLD);
             (lbl, "─", inactive_wing_style, tst)
         };
         let label_cut = trunc_to_width(&label, w);
         let lw = label_cut.width();
         let rem = w.saturating_sub(lw);
         let left_wing = rem / 2;
-        let right_wing = rem.saturating_sub(left_wing);
-        let mut line_spans = Vec::with_capacity(3);
+        let row_rect = Rect {
+            x: r.x,
+            y: header_y,
+            width: r.width,
+            height: 1,
+        };
+        buf.set_style(row_rect, canvas_st);
+        let label_x = r.x.saturating_add(left_wing as u16);
+        let right_x = label_x.saturating_add(lw as u16);
         if left_wing > 0 {
-            line_spans.push(Span::styled(wing_ch.repeat(left_wing), wing_style));
+            stamp_hline(buf, r.x, label_x, header_y, wing_ch, wing_style);
         }
-        line_spans.push(Span::styled(label_cut, title_style));
-        if right_wing > 0 {
-            line_spans.push(Span::styled(wing_ch.repeat(right_wing), wing_style));
+        if lw > 0 {
+            Span::styled(label_cut, title_style).render(
+                Rect {
+                    x: label_x,
+                    y: header_y,
+                    width: lw.min(w) as u16,
+                    height: 1,
+                },
+                buf,
+            );
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(line_spans)).style(th.canvas_style()),
-            Rect {
-                x: r.x,
-                y: header_y,
-                width: r.width,
-                height: 1,
-            },
-        );
+        if right_x < r.right() {
+            stamp_hline(buf, right_x, r.right(), header_y, wing_ch, wing_style);
+        }
     }
 }
 
-fn card_line_3_text(
+struct SwimlaneStyle {
+    folded: bool,
+    folded_count: usize,
+    is_active: bool,
+    pinned: bool,
+    count_suffix: Option<usize>,
+}
+
+fn render_folder_swimlane(
+    frame: &mut Frame,
+    rect: Rect,
+    repo_key: &str,
+    opts: SwimlaneStyle,
+    th: &ThemeStyles,
+) {
+    let SwimlaneStyle {
+        folded,
+        folded_count,
+        is_active,
+        pinned,
+        count_suffix,
+    } = opts;
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let clean_key = strip_ansi_and_controls(repo_key);
+    let label = if folded {
+        format!("▸ {clean_key}/ ({folded_count} folded)")
+    } else if pinned {
+        if let Some(n) = count_suffix {
+            format!("▾ {clean_key}/ ({n}) (pinned)")
+        } else {
+            format!("▾ {clean_key}/ (pinned)")
+        }
+    } else if let Some(n) = count_suffix {
+        format!("▾ {clean_key}/ ({n})")
+    } else {
+        format!("▾ {clean_key}/")
+    };
+    let w = rect.width as usize;
+    let label_cut = trunc_to_width(&label, w);
+    let lw = label_cut.width();
+    let (lbl_st, rule_ch, rule_st) = if is_active {
+        (
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_primary))
+                .add_modifier(Modifier::BOLD),
+            "━",
+            Style::default().fg(active_lane_rule_color(th)),
+        )
+    } else {
+        (
+            Style::default()
+                .fg(to_ratatui_color(th.palette.accent_tertiary))
+                .add_modifier(Modifier::BOLD),
+            "─",
+            th.rule_style(false),
+        )
+    };
+    let buf = frame.buffer_mut();
+    buf.set_style(rect, th.canvas_style());
+    if lw > 0 {
+        Span::styled(label_cut, lbl_st).render(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: lw.min(w) as u16,
+                height: 1,
+            },
+            buf,
+        );
+    }
+    let rule_x = rect.x.saturating_add(lw as u16).saturating_add(1);
+    if rule_x < rect.right() {
+        stamp_hline(buf, rule_x, rect.right(), rect.y, rule_ch, rule_st);
+    }
+}
+
+fn card_line_2_text(
     s: &SessionSummaryLite,
     col: BoardColumn,
     replica: &ReplicaStore,
@@ -536,12 +777,16 @@ fn card_line_3_text(
     };
     let detail = if col == BoardColumn::Waiting {
         if let Some(first_blocker) = s.triage.waiting_on.iter().next() {
-            let bslug = replica
+            let btitle = replica
                 .sessions
                 .get(first_blocker)
-                .map(worktree_slug)
+                .map(|bs| {
+                    board_worktree_tag(bs)
+                        .map(|wt| strip_ansi_and_controls(&wt))
+                        .unwrap_or_else(|| board_card_title(bs))
+                })
                 .unwrap_or_else(|| strip_ansi_and_controls(first_blocker.as_str()));
-            Some(format!("waits on @{bslug}"))
+            Some(format!("waits on {btitle}"))
         } else {
             s.busy_step
                 .as_deref()
@@ -571,6 +816,7 @@ fn render_board_card(
     rect: Rect,
     s: &SessionSummaryLite,
     col: BoardColumn,
+    show_folder_tag: bool,
     ctx: &BoardRenderCtx<'_>,
 ) {
     let BoardRenderCtx {
@@ -580,16 +826,18 @@ fn render_board_card(
         th,
         now_ms,
     } = *ctx;
-    if rect.width < 4 || rect.height < 1 {
+    if rect.width < 6 || rect.height < 1 {
         return;
     }
     let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
     let is_visual = visual_ids.contains(&s.id);
     let urgent = card_is_urgent(s);
     let w = rect.width as usize;
-    let inner_w = if w >= 6 { w - 3 } else { w.saturating_sub(2) };
-    let slug = format!("@{}", worktree_slug(s));
+    let inner_w = w.saturating_sub(3);
+    let title_src = board_card_title(s);
     let (badge_txt, badge_style) = card_phase_badge(s, now_ms, th);
+    let (repo_key, wt_opt) = board_folder_and_worktree(s);
+    let wt_tag = wt_opt.map(|wt| format!("@{}", strip_ansi_and_controls(&wt)));
 
     let (base_style, bar_ch, bar_fg) = if is_cursor {
         let st = if th.palette.no_bg {
@@ -598,7 +846,6 @@ fn render_board_card(
             Style::default()
                 .fg(to_ratatui_color(th.palette.text_primary))
                 .bg(focus_body_bg(th))
-                .add_modifier(Modifier::BOLD)
         };
         (st, "▌", th.tone_color(SemanticTone::AccentPrimary))
     } else if is_visual {
@@ -626,140 +873,153 @@ fn render_board_card(
     };
     let bar = Span::styled(bar_ch, bar_style);
 
-    let l1 = if is_cursor {
+    let buf = frame.buffer_mut();
+    let l1_rect = Rect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: 1,
+    };
+
+    // Line 1: uniform solid ribbon on cursor (no dark inset cutout box), title + badge.
+    if is_cursor {
         let l1_base = ribbon_style(th);
-        let pill_heavy = !th.palette.no_bg && inner_w >= 14;
-        let heavy_txt = if s.triage.heavy_next {
-            if pill_heavy { " [1ST] " } else { "[1ST]" }
-        } else {
-            ""
-        };
-        let heavy_w = if s.triage.heavy_next {
-            heavy_txt.width() + 1
-        } else {
-            0
-        };
-        let badge_pill_txt = format!(" {badge_txt} ");
-        let use_badge_pill = !th.palette.no_bg && inner_w > badge_pill_txt.width() + 6;
-        let badge_draw_txt = if use_badge_pill {
-            badge_pill_txt.as_str()
-        } else {
-            badge_txt.as_str()
-        };
-        let badge_w = badge_draw_txt.width();
-        let slug_budget = inner_w
-            .saturating_sub(heavy_w + if inner_w > badge_w + 5 { badge_w + 1 } else { 0 });
-        let slug_cut = truncate_chars(&slug, slug_budget);
-        let used_left = slug_cut.width() + heavy_w;
-        let mut l1_spans = vec![
-            Span::styled("❯", l1_base),
-            Span::styled(" ", l1_base),
-            Span::styled(slug_cut, l1_base),
-        ];
-        let mut pill_restores: Vec<(String, Style)> = Vec::new();
-        if s.triage.heavy_next {
-            let h_st = inset_pill_style(th.tone_color(SemanticTone::WarningAmber), th);
-            l1_spans.push(Span::styled(" ", l1_base));
-            l1_spans.push(Span::styled(heavy_txt.to_string(), h_st));
-            pill_restores.push((heavy_txt.to_string(), h_st));
-        }
-        if use_badge_pill && inner_w > used_left + badge_pill_txt.width() {
-            let gap = inner_w.saturating_sub(used_left + badge_pill_txt.width());
-            let b_fg = badge_style
-                .fg
-                .unwrap_or_else(|| to_ratatui_color(th.palette.text_primary));
-            let b_st = inset_pill_style(b_fg, th);
-            l1_spans.push(Span::styled(" ".repeat(gap), l1_base));
-            l1_spans.push(Span::styled(badge_pill_txt.clone(), b_st));
-            pill_restores.push((badge_pill_txt, b_st));
-        } else if inner_w > used_left + badge_txt.width() {
-            let gap = inner_w.saturating_sub(used_left + badge_txt.width());
-            l1_spans.push(Span::styled(" ".repeat(gap), l1_base));
-            l1_spans.push(Span::styled(badge_txt, l1_base));
-        }
-        let (mut padded, _) =
-            pad_line_full_width(Line::from(l1_spans), w, l1_base, th.palette.no_bg, true);
-        if !pill_restores.is_empty() {
-            restore_span_styles(&mut padded, &pill_restores);
-        }
-        padded
-    } else {
-        // Line 1: bar @worktree [1ST]   phase_badge
-        let heavy_txt = if s.triage.heavy_next { " [1ST]" } else { "" };
+        buf.set_style(l1_rect, l1_base);
+        let heavy_txt = if s.triage.heavy_next { "[1ST] " } else { "" };
         let heavy_w = heavy_txt.width();
         let badge_w = badge_txt.width();
-        let slug_budget = inner_w
-            .saturating_sub(heavy_w + if inner_w > badge_w + 5 { badge_w + 1 } else { 0 });
-        let slug_cut = truncate_chars(&slug, slug_budget);
-        let used_left = slug_cut.width() + heavy_w;
-        let slug_style = if is_visual || urgent {
+        let show_badge = inner_w > heavy_w + badge_w + 5;
+        let title_budget = inner_w
+            .saturating_sub(heavy_w + if show_badge { badge_w + 1 } else { 0 });
+        let title_cut = truncate_chars(&title_src, title_budget);
+        let mut l1_spans = vec![Span::styled("❯ ", l1_base)];
+        if s.triage.heavy_next {
+            l1_spans.push(Span::styled(heavy_txt, l1_base));
+        }
+        l1_spans.push(Span::styled(title_cut, l1_base));
+        Line::from(l1_spans).render(l1_rect, buf);
+        if show_badge {
+            let bx = rect.x.saturating_add(2 + inner_w.saturating_sub(badge_w) as u16);
+            Span::styled(badge_txt, l1_base).render(
+                Rect {
+                    x: bx,
+                    y: rect.y,
+                    width: (badge_w as u16).min(rect.right().saturating_sub(bx)),
+                    height: 1,
+                },
+                buf,
+            );
+        }
+    } else {
+        buf.set_style(l1_rect, base_style);
+        let heavy_w = if s.triage.heavy_next { 6 } else { 0 };
+        let badge_w = badge_txt.width();
+        let show_badge = inner_w > heavy_w + badge_w + 5;
+        let title_budget = inner_w
+            .saturating_sub(heavy_w + if show_badge { badge_w + 1 } else { 0 });
+        let title_cut = truncate_chars(&title_src, title_budget);
+        let title_style = if is_visual || urgent {
             base_style.add_modifier(Modifier::BOLD)
         } else {
             base_style.fg(to_ratatui_color(th.palette.text_muted))
         };
-        let mut l1_spans = vec![
-            bar.clone(),
-            Span::styled(" ", base_style),
-            Span::styled(slug_cut, slug_style),
-        ];
+        let mut l1_spans = vec![bar.clone(), Span::styled(" ", base_style)];
         if s.triage.heavy_next {
-            l1_spans.push(Span::styled(" ", base_style));
             l1_spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
+            l1_spans.push(Span::styled(" ", base_style));
         }
-        if inner_w > used_left + badge_w {
-            let gap = inner_w.saturating_sub(used_left + badge_w);
-            l1_spans.push(Span::styled(" ".repeat(gap), base_style));
-            let bs = if let Some(bg) = base_style.bg {
+        l1_spans.push(Span::styled(title_cut, title_style));
+        Line::from(l1_spans).render(l1_rect, buf);
+        if show_badge {
+            let mut bs = if let Some(bg) = base_style.bg {
                 badge_style.bg(bg)
             } else {
                 badge_style
             };
-            l1_spans.push(Span::styled(badge_txt, bs));
+            if is_visual && th.palette.no_bg {
+                bs = bs.add_modifier(Modifier::REVERSED);
+            }
+            let bx = rect.x.saturating_add(2 + inner_w.saturating_sub(badge_w) as u16);
+            Span::styled(badge_txt, bs).render(
+                Rect {
+                    x: bx,
+                    y: rect.y,
+                    width: (badge_w as u16).min(rect.right().saturating_sub(bx)),
+                    height: 1,
+                },
+                buf,
+            );
         }
-        let (mut padded, _) =
-            pad_line_full_width(Line::from(l1_spans), w, base_style, th.palette.no_bg, true);
-        if s.triage.heavy_next {
-            restore_heavy_badge_style(&mut padded, base_style, th);
+    }
+
+    if rect.height < 2 {
+        return;
+    }
+
+    // Line 2: optional @worktree + diag:{N} + tasks/detail (+ right-aligned repo/ when room permits).
+    let (l2_main, diag_opt) = card_line_2_text(s, col, replica);
+    let wt_len = wt_tag
+        .as_ref()
+        .map_or(0, |wt| wt.width() + if diag_opt.is_some() || !l2_main.is_empty() { 3 } else { 0 });
+    let diag_len = diag_opt
+        .as_ref()
+        .map_or(0, |d| d.width() + if !l2_main.is_empty() { 3 } else { 0 });
+    let left_natural_w = wt_len + diag_len + l2_main.width();
+    let folder_tag = (is_cursor && show_folder_tag && inner_w >= 26)
+        .then(|| {
+            let rk = strip_ansi_and_controls(&repo_key);
+            let candidate = trunc_to_width(&format!("{rk}/"), (inner_w / 2).max(6));
+            (left_natural_w + candidate.width() + 2 <= inner_w).then_some(candidate)
+        })
+        .flatten();
+    let tag_reserve = folder_tag.as_ref().map_or(0, |t| t.width() + 2);
+    let mut rem = inner_w.saturating_sub(tag_reserve);
+    let mut l2_spans = vec![bar, Span::styled(" ", base_style)];
+
+    if let Some(wt) = wt_tag
+        && rem > 1
+    {
+        let wt_cut = trunc_to_width(&wt, rem);
+        let ww = wt_cut.width();
+        rem = rem.saturating_sub(ww);
+        let wt_st = if is_cursor && th.palette.no_bg {
+            base_style
+        } else {
+            base_style.fg(to_ratatui_color(th.palette.accent_tertiary))
+        };
+        l2_spans.push(Span::styled(wt_cut, wt_st));
+        if (diag_opt.is_some() || !l2_main.is_empty()) && rem > 3 {
+            let sep_st = if is_cursor {
+                base_style.fg(to_ratatui_color(th.palette.text_muted))
+            } else {
+                base_style.fg(to_ratatui_color(th.palette.text_faint))
+            };
+            l2_spans.push(Span::styled(" · ", sep_st));
+            rem = rem.saturating_sub(3);
         }
-        padded
-    };
-
-    let goal_clean = truncate_chars(&board_card_title(s), inner_w);
-    let l2_style = if is_cursor || is_visual {
-        base_style
-    } else {
-        base_style.fg(to_ratatui_color(th.palette.text_muted))
-    };
-    let l2_raw = Line::from(vec![
-        bar.clone(),
-        Span::styled(" ", base_style),
-        Span::styled(goal_clean, l2_style),
-    ]);
-    let (l2, _) = pad_line_full_width(l2_raw, w, base_style, th.palette.no_bg, true);
-
-    // Line 3: "{steps_total} tasks" + optional diag:{N} + live detail
-    let (l3_main, diag_opt) = card_line_3_text(s, col, replica);
-    let mut l3_spans = vec![bar, Span::styled(" ", base_style)];
-    let mut rem = inner_w;
-    if let Some(diag) = diag_opt {
+    }
+    if let Some(diag) = diag_opt
+        && rem > 0
+    {
         let d_cut = trunc_to_width(&diag, rem);
-        rem = rem.saturating_sub(d_cut.width());
+        let dw = d_cut.width();
+        rem = rem.saturating_sub(dw);
         let ds = base_style
             .fg(th.tone_color(SemanticTone::CriticalRed))
             .add_modifier(Modifier::BOLD);
-        l3_spans.push(Span::styled(d_cut, ds));
-        if !l3_main.is_empty() && rem > 3 {
+        l2_spans.push(Span::styled(d_cut, ds));
+        if !l2_main.is_empty() && rem > 3 {
             let sep_st = if is_cursor {
                 base_style
             } else {
                 base_style.fg(to_ratatui_color(th.palette.text_muted))
             };
-            l3_spans.push(Span::styled(" · ", sep_st));
+            l2_spans.push(Span::styled(" · ", sep_st));
             rem = rem.saturating_sub(3);
         }
     }
-    if !l3_main.is_empty() && rem > 0 {
-        let m_cut = truncate_chars(&l3_main, rem);
+    if !l2_main.is_empty() && rem > 0 {
+        let m_cut = truncate_chars(&l2_main, rem);
         let ms = if is_cursor {
             base_style
         } else if is_visual {
@@ -769,19 +1029,35 @@ fn render_board_card(
                 .fg(to_ratatui_color(th.palette.text_faint))
                 .add_modifier(Modifier::DIM)
         };
-        l3_spans.push(Span::styled(m_cut, ms));
+        l2_spans.push(Span::styled(m_cut, ms));
     }
-    let (l3, _) = pad_line_full_width(Line::from(l3_spans), w, base_style, th.palette.no_bg, true);
-
-    let mut lines = Vec::with_capacity(rect.height as usize);
-    lines.push(l1);
-    if rect.height >= 2 {
-        lines.push(l2);
+    let l2_rect = Rect {
+        x: rect.x,
+        y: rect.y + 1,
+        width: rect.width,
+        height: 1,
+    };
+    buf.set_style(l2_rect, base_style);
+    Line::from(l2_spans).render(l2_rect, buf);
+    if let Some(ftag) = folder_tag {
+        let fw = ftag.width();
+        let mut fst = base_style
+            .fg(to_ratatui_color(th.palette.accent_tertiary))
+            .add_modifier(Modifier::BOLD);
+        if is_cursor && th.palette.no_bg {
+            fst = fst.add_modifier(Modifier::REVERSED);
+        }
+        let fx = rect.x.saturating_add(2 + inner_w.saturating_sub(fw) as u16);
+        Span::styled(ftag, fst).render(
+            Rect {
+                x: fx,
+                y: l2_rect.y,
+                width: (fw as u16).min(rect.right().saturating_sub(fx)),
+                height: 1,
+            },
+            buf,
+        );
     }
-    if rect.height >= 3 {
-        lines.push(l3);
-    }
-    frame.render_widget(Paragraph::new(lines).style(base_style), rect);
 }
 
 fn cell_is_free(x: u16, y: u16, bounds: Rect, card_rects: &[Rect]) -> bool {
@@ -792,9 +1068,12 @@ fn cell_is_free(x: u16, y: u16, bounds: Rect, card_rects: &[Rect]) -> bool {
     {
         return false;
     }
-    !card_rects
-        .iter()
-        .any(|r| x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height))
+    !card_rects.iter().any(|r| {
+        x >= r.x
+            && x < r.x.saturating_add(r.width)
+            && y >= r.y
+            && y < r.y.saturating_add(r.height)
+    })
 }
 
 fn stamp_symbol(buf: &mut Buffer, x: u16, y: u16, sym: &str, style: Style) {
@@ -805,16 +1084,46 @@ fn stamp_symbol(buf: &mut Buffer, x: u16, y: u16, sym: &str, style: Style) {
     }
 }
 
+fn stamp_hline(buf: &mut Buffer, x_start: u16, x_end: u16, y: u16, sym: &str, style: Style) {
+    if y >= buf.area.height {
+        return;
+    }
+    let end = x_end.min(buf.area.width);
+    for x in x_start..end {
+        let cell = &mut buf[(x, y)];
+        cell.set_symbol(sym);
+        cell.set_style(style);
+    }
+}
+
+struct ConnectorGrid<'a> {
+    card_bounds: Rect,
+    visible_cols: &'a [(usize, BoardColumn)],
+    col_rects: &'a [Rect],
+    card_rects: &'a [Rect],
+    arrow_fg: Color,
+}
+
 fn stamp_repo_connectors(
     frame: &mut Frame,
-    body_area: Rect,
-    col_rects: &[Rect; 5],
+    grid: &ConnectorGrid<'_>,
     repo: &BoardRepoSection,
     repo_first_subrow_y: i32,
-    card_rects: &[Rect],
-    th: &ThemeStyles,
 ) {
-    let arrow_style = th.tone_style(SemanticTone::AccentSecondary, false);
+    let ConnectorGrid {
+        card_bounds,
+        visible_cols,
+        col_rects,
+        card_rects,
+        arrow_fg,
+    } = *grid;
+    let mut orig_to_vis = [None::<usize>; 5];
+    for (vis_idx, &(orig_ci, _)) in visible_cols.iter().enumerate() {
+        if orig_ci < 5 {
+            orig_to_vis[orig_ci] = Some(vis_idx);
+        }
+    }
+    let arrow_style = Style::default().fg(arrow_fg);
     let buf = frame.buffer_mut();
     for conn in &repo.connectors {
         match *conn {
@@ -826,25 +1135,32 @@ fn stamp_repo_connectors(
                 if from_col >= 5 || to_col >= 5 || from_col >= to_col {
                     continue;
                 }
-                let mid_y_i = repo_first_subrow_y + (subrow as i32) * i32::from(SUBROW_STRIDE) + 1;
-                if mid_y_i < i32::from(body_area.top()) || mid_y_i >= i32::from(body_area.bottom())
+                let (Some(v_from), Some(v_to)) = (orig_to_vis[from_col], orig_to_vis[to_col]) else {
+                    continue;
+                };
+                if v_from >= v_to {
+                    continue;
+                }
+                let arrow_y_i = repo_first_subrow_y + (subrow as i32) * i32::from(SUBROW_STRIDE);
+                if arrow_y_i < i32::from(card_bounds.top())
+                    || arrow_y_i >= i32::from(card_bounds.bottom())
                 {
                     continue;
                 }
-                let mid_y = mid_y_i as u16;
-                let x_start = col_rects[from_col].right();
-                let x_end = col_rects[to_col].left();
+                let ay = arrow_y_i as u16;
+                let x_start = col_rects[v_from].right();
+                let x_end = col_rects[v_to].left();
                 if x_end <= x_start {
                     continue;
                 }
                 let tip_x = x_end.saturating_sub(1);
                 for x in x_start..tip_x {
-                    if cell_is_free(x, mid_y, body_area, card_rects) {
-                        stamp_symbol(buf, x, mid_y, "─", arrow_style);
+                    if cell_is_free(x, ay, card_bounds, card_rects) {
+                        stamp_symbol(buf, x, ay, "─", arrow_style);
                     }
                 }
-                if cell_is_free(tip_x, mid_y, body_area, card_rects) {
-                    stamp_symbol(buf, tip_x, mid_y, "▸", arrow_style);
+                if cell_is_free(tip_x, ay, card_bounds, card_rects) {
+                    stamp_symbol(buf, tip_x, ay, "▸", arrow_style.add_modifier(Modifier::BOLD));
                 }
             }
             BoardConnector::BranchDown {
@@ -855,39 +1171,56 @@ fn stamp_repo_connectors(
                 if to_col >= 5 {
                     continue;
                 }
+                let Some(v_to) = orig_to_vis[to_col] else {
+                    continue;
+                };
                 let from_y_i =
-                    repo_first_subrow_y + (from_subrow as i32) * i32::from(SUBROW_STRIDE) + 1;
-                let to_y_i =
-                    repo_first_subrow_y + (to_subrow as i32) * i32::from(SUBROW_STRIDE) + 1;
-                let tip_x = col_rects[to_col].left().saturating_sub(1);
-                let gutter_x = col_rects[to_col].left().saturating_sub(2);
+                    repo_first_subrow_y + (from_subrow as i32) * i32::from(SUBROW_STRIDE);
+                let to_y_i = repo_first_subrow_y + (to_subrow as i32) * i32::from(SUBROW_STRIDE);
+                let tip_x = col_rects[v_to].left().saturating_sub(1);
+                let gutter_x = col_rects[v_to].left().saturating_sub(2);
                 if to_y_i > from_y_i {
                     for y_i in (from_y_i + 1)..to_y_i {
-                        if y_i >= i32::from(body_area.top()) && y_i < i32::from(body_area.bottom())
+                        if y_i >= i32::from(card_bounds.top())
+                            && y_i < i32::from(card_bounds.bottom())
                         {
                             let y = y_i as u16;
-                            if cell_is_free(gutter_x, y, body_area, card_rects) {
+                            if cell_is_free(gutter_x, y, card_bounds, card_rects) {
                                 stamp_symbol(buf, gutter_x, y, "│", arrow_style);
                             }
                         }
                     }
-                    if to_y_i >= i32::from(body_area.top())
-                        && to_y_i < i32::from(body_area.bottom())
+                    if to_y_i >= i32::from(card_bounds.top())
+                        && to_y_i < i32::from(card_bounds.bottom())
                     {
                         let ty = to_y_i as u16;
-                        if gutter_x < tip_x && cell_is_free(gutter_x, ty, body_area, card_rects) {
+                        if gutter_x < tip_x
+                            && cell_is_free(gutter_x, ty, card_bounds, card_rects)
+                        {
                             stamp_symbol(buf, gutter_x, ty, "╰", arrow_style);
                         }
-                        if cell_is_free(tip_x, ty, body_area, card_rects) {
-                            stamp_symbol(buf, tip_x, ty, "▸", arrow_style);
+                        if cell_is_free(tip_x, ty, card_bounds, card_rects) {
+                            stamp_symbol(
+                                buf,
+                                tip_x,
+                                ty,
+                                "▸",
+                                arrow_style.add_modifier(Modifier::BOLD),
+                            );
                         }
                     }
-                } else if to_y_i >= i32::from(body_area.top())
-                    && to_y_i < i32::from(body_area.bottom())
+                } else if to_y_i >= i32::from(card_bounds.top())
+                    && to_y_i < i32::from(card_bounds.bottom())
                 {
                     let ty = to_y_i as u16;
-                    if cell_is_free(tip_x, ty, body_area, card_rects) {
-                        stamp_symbol(buf, tip_x, ty, "▸", arrow_style);
+                    if cell_is_free(tip_x, ty, card_bounds, card_rects) {
+                        stamp_symbol(
+                            buf,
+                            tip_x,
+                            ty,
+                            "▸",
+                            arrow_style.add_modifier(Modifier::BOLD),
+                        );
                     }
                 }
             }
@@ -895,38 +1228,52 @@ fn stamp_repo_connectors(
     }
 }
 
-fn find_cursor_virtual_y_paired(
+fn find_cursor_virtual_paired(
     hier: &BoardHierarchy,
     cursor_id: Option<&SessionId>,
-) -> Option<(u16, u16)> {
-    let cid = cursor_id?;
+) -> (Option<(u16, u16)>, Option<u16>) {
+    let Some(cid) = cursor_id else {
+        return (None, None);
+    };
     let mut y = 0u16;
     for repo in &hier.repos {
-        y = y.saturating_add(1); // repo header
+        let hdr_y = y;
+        y = y.saturating_add(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
         if !repo.folded {
             for sr in &repo.subrows {
                 if sr.cells.iter().any(|c| c.as_ref() == Some(cid)) {
-                    return Some((y, CARD_HEIGHT));
+                    return (Some((y, CARD_HEIGHT)), Some(hdr_y));
                 }
                 y = y.saturating_add(SUBROW_STRIDE);
             }
         }
     }
-    if hier.parked_count > 0 && hier.effective_show_parked {
-        y = y.saturating_add(1); // parked drawer toggle header
-        for repo in &hier.repos {
-            if repo.folded {
-                continue;
-            }
-            for pid in &repo.parked_cards {
-                if pid == cid {
-                    return Some((y, CARD_HEIGHT));
+    (None, None)
+}
+
+fn find_cursor_virtual_parked(
+    hier: &BoardHierarchy,
+    cursor_id: Option<&SessionId>,
+    per_row: usize,
+) -> (Option<(u16, u16)>, Option<u16>) {
+    let Some(cid) = cursor_id else {
+        return (None, None);
+    };
+    let stride = per_row.max(1);
+    let mut y = 0u16;
+    for repo in &hier.repos {
+        let hdr_y = y;
+        y = y.saturating_add(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
+        if !repo.folded {
+            for chunk in repo.parked_cards.chunks(stride) {
+                if chunk.iter().any(|pid| pid == cid) {
+                    return (Some((y, CARD_HEIGHT)), Some(hdr_y));
                 }
                 y = y.saturating_add(SUBROW_STRIDE);
             }
         }
     }
-    None
+    (None, None)
 }
 
 fn find_cursor_virtual_y_ltree(
@@ -952,15 +1299,20 @@ fn find_cursor_virtual_y_ltree(
 fn effective_scroll_for_cursor(
     requested_scroll: u16,
     cursor_range: Option<(u16, u16)>,
+    hdr_top: Option<u16>,
     viewport_h: u16,
 ) -> u16 {
     let Some((top, h)) = cursor_range else {
         return requested_scroll;
     };
     let bottom = top.saturating_add(h);
+    let want_top = match hdr_top {
+        Some(hy) if bottom.saturating_sub(hy) <= viewport_h => hy,
+        _ => top,
+    };
     let mut scroll = requested_scroll;
-    if top < scroll {
-        scroll = top;
+    if want_top < scroll {
+        scroll = want_top;
     } else if bottom > scroll.saturating_add(viewport_h) {
         scroll = bottom.saturating_sub(viewport_h);
     }
@@ -970,21 +1322,22 @@ fn effective_scroll_for_cursor(
 fn paired_total_virtual_height(hier: &BoardHierarchy) -> u16 {
     let mut y = 0u16;
     for repo in &hier.repos {
-        y = y.saturating_add(1);
+        y = y.saturating_add(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
         if !repo.folded {
             y = y.saturating_add((repo.subrows.len() as u16).saturating_mul(SUBROW_STRIDE));
         }
     }
-    if hier.parked_count > 0 {
-        y = y.saturating_add(1);
-        if hier.effective_show_parked {
-            for repo in &hier.repos {
-                if !repo.folded {
-                    y = y.saturating_add(
-                        (repo.parked_cards.len() as u16).saturating_mul(SUBROW_STRIDE),
-                    );
-                }
-            }
+    y
+}
+
+fn parked_total_virtual_height(hier: &BoardHierarchy, per_row: usize) -> u16 {
+    let stride = per_row.max(1);
+    let mut y = 0u16;
+    for repo in &hier.repos {
+        y = y.saturating_add(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
+        if !repo.folded {
+            let rows = repo.parked_cards.chunks(stride).len() as u16;
+            y = y.saturating_add(rows.saturating_mul(SUBROW_STRIDE));
         }
     }
     y
@@ -1004,7 +1357,8 @@ fn ltree_total_virtual_height(hier: &BoardHierarchy) -> u16 {
 fn render_paired_columns_body(
     frame: &mut Frame,
     body_area: Rect,
-    col_rects: &[Rect; 5],
+    visible_cols: &[(usize, BoardColumn)],
+    col_rects: &[Rect],
     hier: &BoardHierarchy,
     ctx: &BoardRenderCtx<'_>,
     hit_map: &mut UiHitMap,
@@ -1015,88 +1369,175 @@ fn render_paired_columns_body(
         th,
         ..
     } = *ctx;
+    let right_pad = if hit_map.board_margin_docked { 1 } else { 0 };
+    if visible_cols.is_empty() {
+        let msg = if hier.parked_count > 0 {
+            "No active sessions — press Alt+P to view parked"
+        } else {
+            "No active sessions"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                trunc_to_width(msg, body_area.width as usize),
+                th.muted_style(),
+            )))
+            .style(th.canvas_style()),
+            body_area,
+        );
+        return;
+    }
+
+    let lane_w = body_area.width.saturating_sub(right_pad).max(1);
     let total_h = paired_total_virtual_height(hier);
     let max_scroll = total_h.saturating_sub(body_area.height);
-    let scroll_y = if view.board_scroll_follow_cursor {
-        let cursor_range = find_cursor_virtual_y_paired(hier, view.board_cursor_id.as_ref());
-        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height)
-            .min(max_scroll)
+    let (cursor_range, cursor_hdr_vy) =
+        find_cursor_virtual_paired(hier, view.board_cursor_id.as_ref());
+    let mut scroll_y = if view.board_scroll_follow_cursor {
+        effective_scroll_for_cursor(
+            view.board_scroll_y,
+            cursor_range,
+            cursor_hdr_vy,
+            body_area.height,
+        )
+        .min(max_scroll)
     } else {
         view.board_scroll_y.min(max_scroll)
     };
+
+    let active_repo_key = cursor_repo_key(hier, view.board_cursor_id.as_ref());
+    let mut sticky = body_area.height >= 3
+        && active_repo_key.is_some()
+        && cursor_hdr_vy.is_some_and(|hy| hy < scroll_y);
+    if sticky {
+        let eff_h = body_area.height.saturating_sub(1);
+        let eff_max = total_h.saturating_sub(eff_h);
+        if view.board_scroll_follow_cursor {
+            scroll_y = effective_scroll_for_cursor(scroll_y, cursor_range, None, eff_h).min(eff_max);
+        } else {
+            scroll_y = scroll_y.min(eff_max);
+        }
+        sticky = cursor_hdr_vy.is_some_and(|hy| hy < scroll_y);
+        hit_map.board_max_scroll_y = eff_max;
+    } else {
+        hit_map.board_max_scroll_y = max_scroll;
+    }
     hit_map.board_rendered_scroll_y = scroll_y;
-    hit_map.board_max_scroll_y = max_scroll;
+
+    let card_top = if sticky {
+        body_area.top().saturating_add(1)
+    } else {
+        body_area.top()
+    };
+    let card_bounds = Rect {
+        x: body_area.x,
+        y: card_top,
+        width: lane_w,
+        height: body_area.bottom().saturating_sub(card_top),
+    };
+
+    if sticky && let Some(ark) = active_repo_key {
+        let pin_rect = Rect {
+            x: body_area.x,
+            y: body_area.top(),
+            width: lane_w,
+            height: 1,
+        };
+        render_folder_swimlane(
+            frame,
+            pin_rect,
+            ark,
+            SwimlaneStyle {
+                folded: false,
+                folded_count: 0,
+                is_active: true,
+                pinned: true,
+                count_suffix: None,
+            },
+            th,
+        );
+        hit_map.board_repos.push((pin_rect, ark.to_string()));
+    }
+
+    let mut orig_to_vis = [None::<usize>; 5];
+    for (vis_idx, &(orig_ci, _)) in visible_cols.iter().enumerate() {
+        if orig_ci < 5 {
+            orig_to_vis[orig_ci] = Some(vis_idx);
+        }
+    }
 
     let mut pending_connectors: Vec<(&BoardRepoSection, i32)> = Vec::new();
     let mut v_y = 0i32;
-    let body_top = i32::from(body_area.top());
-    let body_bot = i32::from(body_area.bottom());
+    let body_top_i = i32::from(card_top);
+    let body_bot_i = i32::from(body_area.bottom());
 
     for repo in &hier.repos {
-        let header_sy = body_top + v_y - i32::from(scroll_y);
-        if header_sy >= body_top && header_sy < body_bot {
+        let header_sy = body_top_i + v_y - i32::from(scroll_y);
+        if header_sy >= body_top_i && header_sy < body_bot_i {
             let gy = header_sy as u16;
-            let repo_label = strip_ansi_and_controls(&repo.repo_key);
-            let label = if repo.folded {
-                let hidden_n = repo
-                    .subrows
-                    .iter()
-                    .flat_map(|r| r.cells.iter().flatten())
-                    .count()
-                    + repo.parked_cards.len();
-                format!("▸ {repo_label}/  ({hidden_n} folded)")
-            } else {
-                format!("▾ {repo_label}/")
-            };
+            let hidden_n = repo
+                .subrows
+                .iter()
+                .flat_map(|r| r.cells.iter().flatten())
+                .count();
             let hdr_rect = Rect {
                 x: body_area.x,
                 y: gy,
-                width: body_area.width,
+                width: lane_w,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    trunc_to_width(&label, body_area.width as usize),
-                    th.repo_header_style(),
-                )))
-                .style(th.canvas_style()),
+            let is_active_repo = active_repo_key == Some(repo.repo_key.as_str());
+            render_folder_swimlane(
+                frame,
                 hdr_rect,
+                &repo.repo_key,
+                SwimlaneStyle {
+                    folded: repo.folded,
+                    folded_count: hidden_n,
+                    is_active: is_active_repo,
+                    pinned: false,
+                    count_suffix: None,
+                },
+                th,
             );
             hit_map.board_repos.push((hdr_rect, repo.repo_key.clone()));
         }
-        v_y += 1;
+        v_y += i32::from(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
 
         if !repo.folded {
-            let repo_first_subrow_sy = body_top + v_y - i32::from(scroll_y);
+            let repo_first_subrow_sy = body_top_i + v_y - i32::from(scroll_y);
             if !repo.connectors.is_empty() {
                 pending_connectors.push((repo, repo_first_subrow_sy));
             }
             for sr in &repo.subrows {
-                let sy = body_top + v_y - i32::from(scroll_y);
-                for (ci, cell) in sr.cells.iter().enumerate() {
-                    let Some(sid) = cell.as_ref() else {
-                        continue;
-                    };
-                    let Some(s) = replica.sessions.get(sid) else {
-                        continue;
-                    };
-                    if sy >= body_top && sy + i32::from(CARD_HEIGHT) <= body_bot {
+                let sy = body_top_i + v_y - i32::from(scroll_y);
+                if sy >= body_top_i && sy + i32::from(CARD_HEIGHT) <= body_bot_i {
+                    for (orig_ci, cell) in sr.cells.iter().enumerate() {
+                        let Some(sid) = cell.as_ref() else {
+                            continue;
+                        };
+                        let Some(vis_ci) = orig_to_vis[orig_ci] else {
+                            continue;
+                        };
+                        let Some(s) = replica.sessions.get(sid) else {
+                            continue;
+                        };
                         let card_rect = Rect {
-                            x: col_rects[ci].x,
+                            x: col_rects[vis_ci].x,
                             y: sy as u16,
-                            width: col_rects[ci].width,
+                            width: col_rects[vis_ci].width,
                             height: CARD_HEIGHT,
                         };
                         render_board_card(
                             frame,
                             card_rect,
                             s,
-                            BOARD_MAIN_COLUMNS[ci],
+                            BOARD_MAIN_COLUMNS[orig_ci],
+                            true,
                             ctx,
                         );
                         hit_map
                             .board_cards
-                            .push((card_rect, BOARD_MAIN_COLUMNS[ci], sid.clone()));
+                            .push((card_rect, BOARD_MAIN_COLUMNS[orig_ci], sid.clone()));
                     }
                 }
                 v_y += i32::from(SUBROW_STRIDE);
@@ -1104,73 +1545,173 @@ fn render_paired_columns_body(
         }
     }
 
-    // Folded/expanded Parked drawer at the bottom of the Later column (col 3).
-    if hier.parked_count > 0 {
-        let later_rect = col_rects[3];
-        let toggle_sy = body_top + v_y - i32::from(scroll_y);
-        if toggle_sy >= body_top && toggle_sy < body_bot && later_rect.width >= 6 {
-            let glyph = if hier.effective_show_parked {
-                "▾"
-            } else {
-                "▸"
-            };
-            let lbl = trunc_to_width(
-                &format!("{glyph} PARKED ({}) [P]", hier.parked_count),
-                later_rect.width as usize,
-            );
-            let t_rect = Rect {
-                x: later_rect.x,
-                y: toggle_sy as u16,
-                width: later_rect.width,
+    let card_rects: Vec<Rect> = hit_map.board_cards.iter().map(|(r, _, _)| *r).collect();
+    let grid = ConnectorGrid {
+        card_bounds,
+        visible_cols,
+        col_rects,
+        card_rects: &card_rects,
+        arrow_fg: to_ratatui_color(th.palette.accent_tertiary),
+    };
+    for (repo, first_sy) in pending_connectors {
+        stamp_repo_connectors(frame, &grid, repo, first_sy);
+    }
+}
+
+fn render_parked_grid_body(
+    frame: &mut Frame,
+    body_area: Rect,
+    hier: &BoardHierarchy,
+    right_pad: u16,
+    ctx: &BoardRenderCtx<'_>,
+    hit_map: &mut UiHitMap,
+) {
+    let BoardRenderCtx {
+        replica,
+        view,
+        th,
+        ..
+    } = *ctx;
+    let lane_w = body_area.width.saturating_sub(right_pad).max(1);
+    let per_row = ((lane_w as usize) / 34).clamp(1, 3);
+    hit_map.board_parked_per_row = per_row;
+
+    if hier.repos.is_empty() || hier.parked_count == 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                trunc_to_width("No parked sessions", lane_w as usize),
+                th.muted_style(),
+            )))
+            .style(th.canvas_style()),
+            body_area,
+        );
+        return;
+    }
+
+    let card_col_rects = compute_grid_card_rects(body_area, per_row, right_pad);
+    let total_h = parked_total_virtual_height(hier, per_row);
+    let max_scroll = total_h.saturating_sub(body_area.height);
+    let (cursor_range, cursor_hdr_vy) =
+        find_cursor_virtual_parked(hier, view.board_cursor_id.as_ref(), per_row);
+    let mut scroll_y = if view.board_scroll_follow_cursor {
+        effective_scroll_for_cursor(
+            view.board_scroll_y,
+            cursor_range,
+            cursor_hdr_vy,
+            body_area.height,
+        )
+        .min(max_scroll)
+    } else {
+        view.board_scroll_y.min(max_scroll)
+    };
+
+    let active_repo_key = cursor_repo_key(hier, view.board_cursor_id.as_ref());
+    let mut sticky = body_area.height >= 3
+        && active_repo_key.is_some()
+        && cursor_hdr_vy.is_some_and(|hy| hy < scroll_y);
+    if sticky {
+        let eff_h = body_area.height.saturating_sub(1);
+        let eff_max = total_h.saturating_sub(eff_h);
+        if view.board_scroll_follow_cursor {
+            scroll_y = effective_scroll_for_cursor(scroll_y, cursor_range, None, eff_h).min(eff_max);
+        } else {
+            scroll_y = scroll_y.min(eff_max);
+        }
+        sticky = cursor_hdr_vy.is_some_and(|hy| hy < scroll_y);
+        hit_map.board_max_scroll_y = eff_max;
+    } else {
+        hit_map.board_max_scroll_y = max_scroll;
+    }
+    hit_map.board_rendered_scroll_y = scroll_y;
+
+    let card_top = if sticky {
+        body_area.top().saturating_add(1)
+    } else {
+        body_area.top()
+    };
+
+    if sticky && let Some(ark) = active_repo_key {
+        let count = hier
+            .repos
+            .iter()
+            .find(|r| r.repo_key == ark)
+            .map(|r| r.parked_cards.len());
+        let pin_rect = Rect {
+            x: body_area.x,
+            y: body_area.top(),
+            width: lane_w,
+            height: 1,
+        };
+        render_folder_swimlane(
+            frame,
+            pin_rect,
+            ark,
+            SwimlaneStyle {
+                folded: false,
+                folded_count: 0,
+                is_active: true,
+                pinned: true,
+                count_suffix: count,
+            },
+            th,
+        );
+        hit_map.board_repos.push((pin_rect, ark.to_string()));
+    }
+
+    let mut v_y = 0i32;
+    let body_top_i = i32::from(card_top);
+    let body_bot_i = i32::from(body_area.bottom());
+
+    for repo in &hier.repos {
+        let header_sy = body_top_i + v_y - i32::from(scroll_y);
+        if header_sy >= body_top_i && header_sy < body_bot_i {
+            let hdr_rect = Rect {
+                x: body_area.x,
+                y: header_sy as u16,
+                width: lane_w,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(lbl, th.muted_style())))
-                    .style(th.canvas_style()),
-                t_rect,
+            let is_active_repo = active_repo_key == Some(repo.repo_key.as_str());
+            render_folder_swimlane(
+                frame,
+                hdr_rect,
+                &repo.repo_key,
+                SwimlaneStyle {
+                    folded: repo.folded,
+                    folded_count: repo.parked_cards.len(),
+                    is_active: is_active_repo,
+                    pinned: false,
+                    count_suffix: Some(repo.parked_cards.len()),
+                },
+                th,
             );
-            hit_map.board_parked_toggle = Some(t_rect);
+            hit_map.board_repos.push((hdr_rect, repo.repo_key.clone()));
         }
-        v_y += 1;
+        v_y += i32::from(if repo.folded { 1 } else { FOLDER_HDR_STRIDE });
 
-        if hier.effective_show_parked {
-            for repo in &hier.repos {
-                if repo.folded {
-                    continue;
-                }
-                for pid in &repo.parked_cards {
-                    let Some(s) = replica.sessions.get(pid) else {
-                        continue;
-                    };
-                    let sy = body_top + v_y - i32::from(scroll_y);
-                    if sy >= body_top && sy + i32::from(CARD_HEIGHT) <= body_bot {
+        if !repo.folded {
+            for chunk in repo.parked_cards.chunks(per_row) {
+                let sy = body_top_i + v_y - i32::from(scroll_y);
+                if sy >= body_top_i && sy + i32::from(CARD_HEIGHT) <= body_bot_i {
+                    for (ci, pid) in chunk.iter().enumerate() {
+                        let Some(s) = replica.sessions.get(pid) else {
+                            continue;
+                        };
                         let card_rect = Rect {
-                            x: later_rect.x,
+                            x: card_col_rects[ci].x,
                             y: sy as u16,
-                            width: later_rect.width,
+                            width: card_col_rects[ci].width,
                             height: CARD_HEIGHT,
                         };
-                        render_board_card(
-                            frame,
-                            card_rect,
-                            s,
-                            BoardColumn::Parked,
-                            ctx,
-                        );
+                        render_board_card(frame, card_rect, s, BoardColumn::Parked, false, ctx);
                         hit_map
                             .board_cards
                             .push((card_rect, BoardColumn::Parked, pid.clone()));
                     }
-                    v_y += i32::from(SUBROW_STRIDE);
                 }
+                v_y += i32::from(SUBROW_STRIDE);
             }
         }
-    }
-
-    // Second pass: stamp character-cell arrows strictly into non-card body cells.
-    let card_rects: Vec<Rect> = hit_map.board_cards.iter().map(|(r, _, _)| *r).collect();
-    for (repo, first_sy) in pending_connectors {
-        stamp_repo_connectors(frame, body_area, col_rects, repo, first_sy, &card_rects, th);
     }
 }
 
@@ -1178,6 +1719,7 @@ fn render_ltree_body(
     frame: &mut Frame,
     body_area: Rect,
     hier: &BoardHierarchy,
+    right_pad: u16,
     ctx: &BoardRenderCtx<'_>,
     hit_map: &mut UiHitMap,
 ) {
@@ -1188,17 +1730,19 @@ fn render_ltree_body(
         th,
         now_ms,
     } = *ctx;
+    let lane_w = body_area.width.saturating_sub(right_pad).max(1);
     let total_h = ltree_total_virtual_height(hier);
     let max_scroll = total_h.saturating_sub(body_area.height);
     let scroll_y = if view.board_scroll_follow_cursor {
         let cursor_range = find_cursor_virtual_y_ltree(hier, view.board_cursor_id.as_ref());
-        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, body_area.height)
+        effective_scroll_for_cursor(view.board_scroll_y, cursor_range, None, body_area.height)
             .min(max_scroll)
     } else {
         view.board_scroll_y.min(max_scroll)
     };
     hit_map.board_rendered_scroll_y = scroll_y;
     hit_map.board_max_scroll_y = max_scroll;
+    let active_repo_key = cursor_repo_key(hier, view.board_cursor_id.as_ref());
     let body_top = i32::from(body_area.top());
     let body_bot = i32::from(body_area.bottom());
     let mut v_y = 0i32;
@@ -1206,25 +1750,25 @@ fn render_ltree_body(
     for repo in &hier.repos {
         let h_sy = body_top + v_y - i32::from(scroll_y);
         if h_sy >= body_top && h_sy < body_bot {
-            let repo_label = strip_ansi_and_controls(&repo.repo_key);
-            let label = if repo.folded {
-                format!("▸ {repo_label}/  ({} folded)", repo.ltree_nodes.len())
-            } else {
-                format!("▾ {repo_label}/")
-            };
             let hdr_rect = Rect {
                 x: body_area.x,
                 y: h_sy as u16,
-                width: body_area.width,
+                width: lane_w,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    trunc_to_width(&label, body_area.width as usize),
-                    th.repo_header_style(),
-                )))
-                .style(th.canvas_style()),
+            let is_active_repo = active_repo_key == Some(repo.repo_key.as_str());
+            render_folder_swimlane(
+                frame,
                 hdr_rect,
+                &repo.repo_key,
+                SwimlaneStyle {
+                    folded: repo.folded,
+                    folded_count: repo.ltree_nodes.len(),
+                    is_active: is_active_repo,
+                    pinned: false,
+                    count_suffix: None,
+                },
+                th,
             );
             hit_map.board_repos.push((hdr_rect, repo.repo_key.clone()));
         }
@@ -1241,7 +1785,7 @@ fn render_ltree_body(
                 let row_rect = Rect {
                     x: body_area.x,
                     y: r_sy as u16,
-                    width: body_area.width,
+                    width: lane_w,
                     height: 1,
                 };
                 let is_cursor = view.board_cursor_id.as_ref() == Some(&s.id);
@@ -1277,7 +1821,6 @@ fn render_ltree_body(
                     };
                     format!("{}{branch}", "  ".repeat(node.depth.saturating_sub(1)))
                 };
-                let slug = format!("@{}", worktree_slug(s));
                 let tag = col_ltree_tag(node.col);
                 let (badge_txt, badge_style) = card_phase_badge(s, now_ms, th);
                 let tasks_txt = if s.margin_preview.steps_total > 0 {
@@ -1285,6 +1828,8 @@ fn render_ltree_body(
                 } else {
                     String::new()
                 };
+                let wt_suffix =
+                    board_worktree_tag(s).map(|wt| format!(" · @{}", strip_ansi_and_controls(&wt)));
                 let goal_src = board_card_title(s);
                 let w = row_rect.width as usize;
                 let lead_style = match lead_fg {
@@ -1292,53 +1837,35 @@ fn render_ltree_body(
                     Some(fg) => base_style.fg(fg),
                     None => base_style,
                 };
-                let mut pill_restores: Vec<(String, Style)> = Vec::new();
                 let mut spans = if is_cursor {
                     vec![
                         Span::styled(lead_ch, lead_style),
                         Span::styled(indent, base_style),
                         Span::styled(format!("{tag} "), base_style),
-                        Span::styled(slug, base_style),
                     ]
                 } else {
-                    let slug_st = if is_visual || urgent {
-                        base_style.add_modifier(Modifier::BOLD)
-                    } else {
-                        base_style.fg(to_ratatui_color(th.palette.text_muted))
-                    };
                     vec![
                         Span::styled(lead_ch, lead_style),
                         Span::styled(
                             indent,
-                            base_style.fg(th.tone_color(SemanticTone::AccentSecondary)),
+                            base_style.fg(to_ratatui_color(th.palette.accent_tertiary)),
                         ),
                         Span::styled(
                             format!("{tag} "),
                             base_style.fg(col_accent_color(node.col, th)),
                         ),
-                        Span::styled(slug, slug_st),
                     ]
                 };
                 if s.triage.heavy_next {
-                    spans.push(Span::styled(" ", base_style));
                     if is_cursor {
-                        let h_txt = if th.palette.no_bg { "[1ST]" } else { " [1ST] " };
-                        let h_st = inset_pill_style(th.tone_color(SemanticTone::WarningAmber), th);
-                        spans.push(Span::styled(h_txt.to_string(), h_st));
-                        pill_restores.push((h_txt.to_string(), h_st));
+                        spans.push(Span::styled("[1ST] ", base_style));
                     } else {
                         spans.push(Span::styled("[1ST]", heavy_badge_style(base_style, th)));
+                        spans.push(Span::styled(" ", base_style));
                     }
                 }
-                let badge_pill_txt = format!(" {badge_txt} ");
-                let use_badge_pill = is_cursor && !th.palette.no_bg;
-                let badge_reserve = if use_badge_pill {
-                    badge_pill_txt.width()
-                } else {
-                    badge_txt.width()
-                };
                 let used: usize = spans.iter().map(|sp| sp.content.width()).sum();
-                let right_reserve = badge_reserve + tasks_txt.width() + 2;
+                let right_reserve = badge_txt.width() + tasks_txt.width() + 2;
                 let goal_w = w.saturating_sub(used + right_reserve + 1);
                 if goal_w > 3 {
                     let gc = truncate_chars(&goal_src, goal_w);
@@ -1347,7 +1874,18 @@ fn render_ltree_body(
                     } else {
                         base_style.fg(to_ratatui_color(th.palette.text_muted))
                     };
-                    spans.push(Span::styled(format!(" {gc}"), goal_st));
+                    spans.push(Span::styled(gc, goal_st));
+                }
+                if let Some(wt_txt) = wt_suffix {
+                    let used_wt: usize = spans.iter().map(|sp| sp.content.width()).sum();
+                    if used_wt + wt_txt.width() + right_reserve < w {
+                        let wt_st = if is_cursor {
+                            base_style
+                        } else {
+                            base_style.fg(to_ratatui_color(th.palette.accent_tertiary))
+                        };
+                        spans.push(Span::styled(wt_txt, wt_st));
+                    }
                 }
                 if !tasks_txt.is_empty() {
                     let tasks_st = if is_cursor {
@@ -1362,18 +1900,11 @@ fn render_ltree_body(
                     spans.push(Span::styled(tasks_txt, tasks_st));
                 }
                 let used_now: usize = spans.iter().map(|sp| sp.content.width()).sum();
-                if use_badge_pill && w > used_now + badge_pill_txt.width() + 1 {
-                    let pad = w.saturating_sub(used_now + badge_pill_txt.width());
-                    let b_fg = badge_style
-                        .fg
-                        .unwrap_or_else(|| to_ratatui_color(th.palette.text_primary));
-                    let b_st = inset_pill_style(b_fg, th);
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
-                    spans.push(Span::styled(badge_pill_txt.clone(), b_st));
-                    pill_restores.push((badge_pill_txt, b_st));
-                } else if w > used_now + badge_txt.width() + 1 {
-                    let pad = w.saturating_sub(used_now + badge_txt.width());
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
+                if w > used_now + badge_txt.width() + 1 {
+                    let pad = w.saturating_sub(used_now + badge_txt.width() + 1);
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), base_style));
+                    }
                     let bs = if is_cursor {
                         base_style
                     } else if let Some(bg) = base_style.bg {
@@ -1383,13 +1914,9 @@ fn render_ltree_body(
                     };
                     spans.push(Span::styled(badge_txt, bs));
                 }
-                let (mut padded, _) =
-                    pad_line_full_width(Line::from(spans), w, base_style, th.palette.no_bg, true);
-                if is_cursor {
-                    if !pill_restores.is_empty() {
-                        restore_span_styles(&mut padded, &pill_restores);
-                    }
-                } else if s.triage.heavy_next {
+                let mut padded =
+                    pad_board_line(Line::from(spans), w, base_style, th.palette.no_bg, true);
+                if !is_cursor && s.triage.heavy_next {
                     restore_heavy_badge_style(&mut padded, base_style, th);
                 }
                 frame.render_widget(Paragraph::new(padded).style(base_style), row_rect);
@@ -1399,6 +1926,176 @@ fn render_ltree_body(
             }
             v_y += 1;
         }
+    }
+}
+
+fn render_margin_dock_sidebar(
+    frame: &mut Frame,
+    div_rect: Rect,
+    margin_area: Rect,
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    th: &ThemeStyles,
+) {
+    let buf = frame.buffer_mut();
+    let rule_st = th.rule_style(false);
+    for y in div_rect.y..div_rect.bottom() {
+        stamp_symbol(buf, div_rect.x, y, "│", rule_st);
+    }
+    if margin_area.height < 4 || margin_area.width < 12 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(margin_area);
+
+    // Body uses 1-col left pad after divider and 0-col right pad so text uses full space to right edge.
+    let body_rect = Rect {
+        x: chunks[2].x.saturating_add(1),
+        y: chunks[2].y,
+        width: chunks[2].width.saturating_sub(1),
+        height: chunks[2].height,
+    };
+    let inner_w = body_rect.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(cursor_id) = view.board_cursor_id.as_ref() {
+        let session = replica.sessions.get(cursor_id);
+        let session_title = session.map(|s| s.title.as_str());
+        let cursor_poteto_mode = session.is_some_and(|s| s.poteto_mode);
+        if let Some(s) = session {
+            let ctx_txt = display_session_context(s);
+            lines.push(Line::from(Span::styled(
+                trunc_to_width(&ctx_txt, inner_w),
+                Style::default()
+                    .fg(to_ratatui_color(th.palette.accent_tertiary))
+                    .add_modifier(Modifier::BOLD),
+            )));
+            let model_txt = strip_ansi_and_controls(&s.model_name);
+            if !model_txt.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    trunc_to_width(&model_txt, inner_w),
+                    th.faint_style(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner_w),
+                th.rule_style(false),
+            )));
+        }
+        let cached_margin = replica
+            .margin_cache
+            .get(cursor_id)
+            .map(|(_, m)| m)
+            .or_else(|| {
+                replica
+                    .active_detail
+                    .as_ref()
+                    .filter(|d| &d.summary.id == cursor_id)
+                    .map(|d| &d.full_margin)
+            });
+        let workspace = session.map(|s| {
+            crate::queries::sessions::resolve_workspace_display_for_session(
+                s,
+                view.home_dir.as_deref(),
+                view.is_remote,
+            )
+        });
+        lines.extend(build_margin_summary_lines(
+            cached_margin,
+            MarginRenderOpts {
+                inner_width: inner_w.max(8),
+                plan_cap: None,
+                in_modal: false,
+                session_title,
+                poteto_mode: cursor_poteto_mode,
+                workspace: workspace.as_ref(),
+            },
+            Vec::new(),
+            None,
+            th,
+        ));
+    } else {
+        lines.push(Line::from(Span::styled("No selection", th.muted_style())));
+    }
+
+    let wrap_w = inner_w.max(1);
+    let mut needs_wrap = false;
+    let wrapped_rows: usize = lines
+        .iter()
+        .map(|line| {
+            if line.width() <= wrap_w {
+                1
+            } else {
+                needs_wrap = true;
+                wrap_display_width(&line_plain_text(line), wrap_w, usize::MAX)
+                    .len()
+                    .max(1)
+            }
+        })
+        .sum();
+    let max_scroll = wrapped_rows.saturating_sub(body_rect.height as usize);
+    let scroll = (view.board_margin_scroll as usize).min(max_scroll);
+
+    let hint = if max_scroll > 0 {
+        "↕ ^d/^u m hide"
+    } else {
+        "m hide"
+    };
+    let hdr_w = chunks[0].width as usize;
+    let title_txt = " Margin";
+    let buf = frame.buffer_mut();
+    let canvas_st = th.canvas_style();
+    buf.set_style(chunks[0], canvas_st);
+    Span::styled(
+        title_txt,
+        Style::default()
+            .fg(to_ratatui_color(th.palette.accent_primary))
+            .add_modifier(Modifier::BOLD),
+    )
+    .render(
+        Rect {
+            x: chunks[0].x,
+            y: chunks[0].y,
+            width: title_txt.width().min(hdr_w) as u16,
+            height: 1,
+        },
+        buf,
+    );
+    if hdr_w > title_txt.width() + hint.width() {
+        let hw = hint.width() as u16;
+        Span::styled(hint, th.muted_style()).render(
+            Rect {
+                x: chunks[0].right().saturating_sub(hw),
+                y: chunks[0].y,
+                width: hw,
+                height: 1,
+            },
+            buf,
+        );
+    }
+    buf.set_style(chunks[1], canvas_st);
+    stamp_hline(
+        buf,
+        chunks[1].x,
+        chunks[1].right(),
+        chunks[1].y,
+        "─",
+        th.rule_style(false),
+    );
+    let para = Paragraph::new(lines)
+        .scroll((scroll as u16, 0))
+        .style(canvas_st);
+    if needs_wrap {
+        frame.render_widget(para.wrap(Wrap { trim: false }), body_rect);
+    } else {
+        frame.render_widget(para, body_rect);
     }
 }
 
@@ -1415,10 +2112,10 @@ fn render_margin_peek_overlay(
     };
     let session = replica.sessions.get(cursor_id);
     let session_title = session.map(|s| s.title.as_str());
-    let slug = session
-        .map(worktree_slug)
+    let ctx_slug = session
+        .map(display_session_context)
         .unwrap_or_else(|| strip_ansi_and_controls(cursor_id.as_str()));
-    let title = format!("Margin Overview · @{slug}");
+    let title = format!("Margin Overview · {ctx_slug}");
 
     let cached_margin = replica
         .margin_cache
@@ -1432,7 +2129,10 @@ fn render_margin_peek_overlay(
                 .map(|d| &d.full_margin)
         });
 
-    let cursor_poteto_mode = replica.sessions.get(cursor_id).is_some_and(|s| s.poteto_mode);
+    let cursor_poteto_mode = replica
+        .sessions
+        .get(cursor_id)
+        .is_some_and(|s| s.poteto_mode);
     let workspace = session.map(|s| {
         crate::queries::sessions::resolve_workspace_display_for_session(
             s,
@@ -1484,12 +2184,17 @@ fn render_margin_peek_overlay(
         None,
         th,
     );
+    let wrap_w = inner_w.max(1);
     let wrapped_rows: usize = lines
         .iter()
         .map(|line| {
-            wrap_display_width(&line_plain_text(line), inner_w.max(1), usize::MAX)
-                .len()
-                .max(1)
+            if line.width() <= wrap_w {
+                1
+            } else {
+                wrap_display_width(&line_plain_text(line), wrap_w, usize::MAX)
+                    .len()
+                    .max(1)
+            }
         })
         .sum();
     let desired_h = (wrapped_rows as u16).saturating_add(4).max(7);
@@ -1555,45 +2260,53 @@ fn render_footer(
     if !view.board_close_undo.is_empty() {
         parts.push(format!("[u] undo close ({})", view.board_close_undo.len()));
     }
-    if hier.parked_count > 0 {
-        parts.push(format!(
-            "[P] {} parked ({})",
-            if hier.effective_show_parked {
-                "hide"
-            } else {
-                "show"
-            },
-            hier.parked_count
-        ));
+    if hier.effective_show_parked {
+        parts.push("Alt+P/Esc active".to_string());
+    } else if hier.parked_count > 0 {
+        parts.push(format!("Alt+P parked ({})", hier.parked_count));
     }
-    let left_txt = if parts.is_empty() {
-        String::new()
+    parts.push(if view.board_margin_peek_open {
+        "m hide margin".to_string()
     } else {
-        format!(" {}", parts.join(" · "))
-    };
+        "m show margin".to_string()
+    });
+    let left_txt = format!(" {}", parts.join(" · "));
     let hint = format!(
         "{} keys ",
         format_leader_hint(&view.ui_config.keymaps.leader_mode)
     );
     let total_w = area.width as usize;
     let left_cut = trunc_to_width(&left_txt, total_w);
-    let rem = total_w.saturating_sub(left_cut.width());
-    let line = if rem >= hint.width() + 2 {
-        let gap = rem.saturating_sub(hint.width());
-        Line::from(vec![
-            Span::styled(left_cut, th.muted_style()),
-            Span::styled(" ".repeat(gap), th.canvas_style()),
-            Span::styled(hint, th.muted_style()),
-        ])
+    let left_w = left_cut.width();
+    let rem = total_w.saturating_sub(left_w);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, th.canvas_style());
+    if rem >= hint.width() + 2 {
+        if left_w > 0 {
+            Span::styled(left_cut, th.muted_style()).render(
+                Rect {
+                    x: area.x,
+                    y: area.y,
+                    width: left_w.min(total_w) as u16,
+                    height: 1,
+                },
+                buf,
+            );
+        }
+        let hw = hint.width() as u16;
+        Span::styled(hint, th.muted_style()).render(
+            Rect {
+                x: area.right().saturating_sub(hw),
+                y: area.y,
+                width: hw,
+                height: 1,
+            },
+            buf,
+        );
     } else {
-        let joined = if left_txt.is_empty() {
-            format!(" {}", hint.trim())
-        } else {
-            format!("{left_txt} · {}", hint.trim())
-        };
-        Line::from(Span::styled(trunc_to_width(&joined, total_w), th.muted_style()))
-    };
-    frame.render_widget(Paragraph::new(line).style(th.canvas_style()), area);
+        let joined = format!("{left_txt} · {}", hint.trim());
+        Span::styled(trunc_to_width(&joined, total_w), th.muted_style()).render(area, buf);
+    }
 }
 
 pub fn render_session_board(
@@ -1611,7 +2324,48 @@ pub fn render_session_board(
     }
 
     let hier = build_board_hierarchy(replica, view, now_ms);
-    let is_ltree = area.width < 100 || view.board_view_mode == BoardViewMode::LTree;
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // top chrome
+            Constraint::Min(1),    // main body (+ optional docked Margin)
+            Constraint::Length(1), // footer
+        ])
+        .split(area);
+
+    let docked_margin = view.board_margin_peek_open && area.width >= MARGIN_DOCK_MIN_COLS;
+    let modal_margin = view.board_margin_peek_open && !docked_margin;
+
+    let (board_area, div_and_margin, right_pad) = if docked_margin {
+        let margin_w = ((area.width as usize * 24) / 100).clamp(30, 38) as u16;
+        let hchunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(20),
+                Constraint::Length(1),
+                Constraint::Length(margin_w),
+            ])
+            .split(outer[1]);
+        hit_map.board_margin_docked = true;
+        hit_map.board_margin_rect = Some(hchunks[2]);
+        (hchunks[0], Some((hchunks[1], hchunks[2])), 1u16)
+    } else {
+        (outer[1], None, 0u16)
+    };
+
+    let (visible_cols, col_rects) =
+        compute_visible_columns_and_rects(board_area, &hier, right_pad);
+    let min_cols_w = visible_cols.len().saturating_mul(MIN_ACTIVE_COL_WIDTH as usize)
+        + visible_cols
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(INTER_COL_GAP as usize);
+    let is_ltree = !hier.effective_show_parked
+        && (view.board_view_mode == BoardViewMode::LTree
+            || (!visible_cols.is_empty()
+                && (board_area.width.saturating_sub(right_pad) as usize) < min_cols_w));
+    hit_map.board_effective_ltree = is_ltree;
+
     let visual_ids = compute_visual_selected_ids(replica, view, &hier, is_ltree);
     let ctx = BoardRenderCtx {
         replica,
@@ -1621,36 +2375,40 @@ pub fn render_session_board(
         now_ms,
     };
 
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // top chrome
-            Constraint::Min(1),    // headers + body
-            Constraint::Length(1), // footer
-        ])
-        .split(area);
+    render_top_chrome(frame, outer[0], &ctx, &hier, is_ltree, hit_map);
 
-    render_top_chrome(frame, outer[0], replica, view, &hier, is_ltree, th);
-
-    if is_ltree {
-        render_ltree_body(frame, outer[1], &hier, &ctx, hit_map);
-    } else if outer[1].height >= 3 {
+    if hier.effective_show_parked {
+        render_parked_grid_body(frame, board_area, &hier, right_pad, &ctx, hit_map);
+    } else if is_ltree {
+        render_ltree_body(frame, board_area, &hier, right_pad, &ctx, hit_map);
+    } else if board_area.height >= 3 {
         let mid = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(2), // sticky winged headers + 1-row separation
                 Constraint::Min(1),    // scrollable body band
             ])
-            .split(outer[1]);
-        let col_rects = compute_column_rects(mid[0], &hier);
+            .split(board_area);
         let active_col = cursor_board_column(&hier, view.board_cursor_id.as_ref());
-        render_winged_column_headers(frame, mid[0].y, &col_rects, &hier, active_col, th);
-        render_paired_columns_body(frame, mid[1], &col_rects, &hier, &ctx, hit_map);
+        render_winged_column_headers(
+            frame,
+            mid[0].y,
+            &visible_cols,
+            &col_rects,
+            &hier,
+            active_col,
+            th,
+        );
+        render_paired_columns_body(frame, mid[1], &visible_cols, &col_rects, &hier, &ctx, hit_map);
+    }
+
+    if let Some((div_rect, margin_area)) = div_and_margin {
+        render_margin_dock_sidebar(frame, div_rect, margin_area, replica, view, th);
     }
 
     render_footer(frame, outer[2], view, &hier, th);
 
-    if view.board_margin_peek_open {
+    if modal_margin {
         render_margin_peek_overlay(frame, area, replica, view, th, hit_map);
     }
 }
@@ -1766,24 +2524,22 @@ mod tests {
     }
 
     #[test]
-    fn rf5_180x45_five_columns_cards_arrows_and_anti_goals() {
+    fn rf5_180x45_visible_columns_cards_arrows_and_anti_goals() {
         let mut replica = ReplicaStore::default();
         let mut view = ClientViewState::new("/work".into(), None);
         view.fullscreen_board = true;
 
-        // Blocker in NeedsDecision -> waiter in Waiting (pass-through across Running)
         let mut s_blocker = make_session("s1", "alpha", "auth-fix", 1, SessionPhase::WaitingInput);
         s_blocker.has_pending_prompt = true;
         s_blocker.triage.heavy_next = true;
-        s_blocker.margin_preview.goal = Some("Fix OAuth redirect".into());
+        s_blocker.title = "Fix OAuth redirect".into();
         s_blocker.margin_preview.steps_done = 2;
         s_blocker.margin_preview.steps_total = 4;
 
         let mut s_wait1 = make_session("s2", "alpha", "api-client", 2, SessionPhase::Idle);
         s_wait1.triage.waiting_on.insert(SessionId::from("s1"));
-        s_wait1.margin_preview.goal = Some("Wire new OAuth client".into());
+        s_wait1.title = "Wire new OAuth client".into();
 
-        // Branched 2nd waiter
         let mut s_wait2 = make_session("s3", "alpha", "docs-sync", 3, SessionPhase::Idle);
         s_wait2.triage.waiting_on.insert(SessionId::from("s1"));
 
@@ -1805,28 +2561,29 @@ mod tests {
         view.board_cursor_id = Some(SessionId::from("s1"));
 
         let (term, hit_map) = render_board(180, 45, &replica, &view);
-        let text = buffer_text(term.backend().buffer());
+        let buf = term.backend().buffer();
+        let text = buffer_text(buf);
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
 
         for hdr in ["NEEDS DECISION", "RUNNING", "WAITING", "LATER", "DONE"] {
             assert!(text.contains(hdr), "missing column header {hdr}");
         }
+        assert!(hit_map.board_margin_docked, "Margin sidebar should default docked at 180 cols");
         assert!(text.contains("[1ST]"), "missing [1ST] badge");
         assert!(text.contains("4 tasks"), "missing task count '4 tasks'");
         assert!(!text.contains("2/4"), "forbidden fraction '2/4' rendered");
         assert!(!text.contains("[chat]"), "forbidden '[chat]' tag rendered");
         assert!(!text.contains("1-shot"), "forbidden '1-shot' tag rendered");
-        assert!(text.contains("PARKED (1)"), "missing parked drawer");
+        assert!(text.contains("Parked (1) [Alt+P]"), "missing parked counter chip");
         assert!(text.contains('▸'), "missing horizontal arrow tip");
 
-        // Only cursor card (s1) is highlighted; previously opened card (s4, non-urgent) stays calm Spotlight.
         let open_rect = hit_map
             .board_cards
             .iter()
             .find(|(_, _, id)| id == &SessionId::from("s4"))
             .unwrap()
             .0;
-        let open_cell = &term.backend().buffer()[(open_rect.x, open_rect.y)];
+        let open_cell = &buf[(open_rect.x, open_rect.y)];
         assert_eq!(open_cell.symbol(), "│");
         assert_eq!(open_cell.fg, to_ratatui_color(theme.palette.rule_fg));
         assert_eq!(open_cell.bg, theme.canvas_style().bg.unwrap());
@@ -1837,24 +2594,120 @@ mod tests {
             .find(|(_, _, id)| id == &SessionId::from("s1"))
             .unwrap()
             .0;
-        let cur_cell = &term.backend().buffer()[(cur_rect.x, cur_rect.y)];
-        assert_eq!(cur_cell.symbol(), "❯");
-        assert_eq!(cur_cell.fg, ribbon_contrast_fg(&theme));
-        assert_eq!(cur_cell.bg, theme.tone_color(SemanticTone::AccentPrimary));
-        assert_ne!(cur_cell.bg, open_cell.bg);
+        let accent = theme.tone_color(SemanticTone::AccentPrimary);
+        let canvas_bg = to_ratatui_color(theme.palette.canvas_bg);
+        for x in cur_rect.x..(cur_rect.x + cur_rect.width) {
+            let cell = &buf[(x, cur_rect.y)];
+            assert_eq!(cell.bg, accent, "focused Line 1 cutout at col {x}");
+            assert_ne!(cell.bg, canvas_bg);
+        }
+        assert_eq!(buf[(cur_rect.x, cur_rect.y)].symbol(), "❯");
+        assert_eq!(buf[(cur_rect.x, cur_rect.y)].fg, ribbon_contrast_fg(&theme));
 
-        let cur_body_cell = &term.backend().buffer()[(cur_rect.x, cur_rect.y + 1)];
+        let cur_body_cell = &buf[(cur_rect.x, cur_rect.y + 1)];
         assert_eq!(cur_body_cell.symbol(), "▌");
-        assert_eq!(cur_body_cell.fg, theme.tone_color(SemanticTone::AccentPrimary));
+        assert_eq!(cur_body_cell.fg, accent);
         assert_eq!(cur_body_cell.bg, focus_body_bg(&theme));
 
-        // Header row (y = 1) highlights the active column crosshair and contains no arrow tips.
-        let hdr_row: String = (0..180)
-            .map(|x| term.backend().buffer()[(x, 1)].symbol())
+        // O1 Line 2 shows right-aligned repo tag when card width leaves room after detail text.
+        view.board_margin_peek_open = false;
+        let (wide_term, wide_hit) = render_board(180, 45, &replica, &view);
+        let wide_cur = wide_hit
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("s1"))
+            .unwrap()
+            .0;
+        let line2: String = (wide_cur.x..wide_cur.x + wide_cur.width)
+            .map(|x| wide_term.backend().buffer()[(x, wide_cur.y + 1)].symbol())
             .collect();
+        assert!(line2.contains("alpha/"), "missing O1 repo tag on focused Line 2: {line2:?}");
+        view.board_margin_peek_open = true;
+
+        // Header row keeps column's own color (Amber for NeedsDecision) on focus.
+        let hdr_row: String = (0..180).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(hdr_row.contains("❯ NEEDS DECISION"), "missing active column crosshair");
-        assert!(hdr_row.contains('━'), "missing bold active column wings");
+        let nd_x = hdr_row[..hdr_row.find("NEEDS DECISION").unwrap()].width() as u16;
+        assert_eq!(buf[(nd_x, 1)].fg, col_accent_color(BoardColumn::NeedsDecision, &theme));
         assert!(!hdr_row.contains('▸'), "arrow leaked into header row");
+    }
+
+    #[test]
+    fn board_hides_empty_columns_and_preserves_distinct_header_colors() {
+        let mut replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/work".into(), None);
+        view.fullscreen_board = true;
+        view.board_margin_peek_open = false;
+
+        let mut s_blocker = make_session("s1", "alpha", "auth-fix", 1, SessionPhase::WaitingInput);
+        s_blocker.has_pending_prompt = true;
+        let mut s_wait = make_session("s2", "alpha", "wait-wt", 2, SessionPhase::Idle);
+        s_wait.triage.waiting_on.insert(SessionId::from("s1"));
+        let mut s_later = make_session("s3", "alpha", "later-wt", 3, SessionPhase::Idle);
+        s_later.triage.disposition = Some(BoardDisposition::Later);
+
+        replica.sessions.insert(s_blocker.id.clone(), s_blocker);
+        replica.sessions.insert(s_wait.id.clone(), s_wait);
+        replica.sessions.insert(s_later.id.clone(), s_later);
+
+        // Focus WAITING (distinct tertiary lavender color, never overwritten to AccentPrimary).
+        view.board_cursor_id = Some(SessionId::from("s2"));
+        let (term, hit_map) = render_board(140, 32, &replica, &view);
+        let buf = term.backend().buffer();
+        let text = buffer_text(buf);
+        let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+
+        assert!(!text.contains("RUNNING (0)"), "empty RUNNING column must be hidden");
+        assert!(!text.contains("DONE (0)"), "empty DONE column must be hidden");
+        assert!(!text.contains("RUN (0)"), "empty slim RUN stub must be hidden");
+        assert!(text.contains("WAITING (1)"), "WAITING should be visible");
+        assert!(text.contains('▸'), "horizontal arrow must bridge hidden RUNNING column");
+
+        let hdr_row: String = (0..140).map(|x| buf[(x, 1)].symbol()).collect();
+        let wait_x = hdr_row[..hdr_row.find("WAITING").unwrap()].width() as u16;
+        let later_x = hdr_row[..hdr_row.find("LATER").unwrap()].width() as u16;
+        assert_eq!(buf[(wait_x, 1)].fg, to_ratatui_color(theme.palette.accent_tertiary));
+        assert_eq!(buf[(later_x, 1)].fg, to_ratatui_color(theme.palette.text_primary));
+        assert_ne!(
+            col_accent_color(BoardColumn::Running, &theme),
+            col_accent_color(BoardColumn::Waiting, &theme)
+        );
+        assert_ne!(
+            col_accent_color(BoardColumn::Later, &theme),
+            col_accent_color(BoardColumn::Parked, &theme)
+        );
+        assert_eq!(hit_map.board_cards.len(), 3);
+    }
+
+    #[test]
+    fn board_suppresses_duplicate_folder_and_groups_dot_worktrees() {
+        let mut replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/work".into(), None);
+        view.fullscreen_board = true;
+        view.board_margin_peek_open = false;
+
+        let mut s_main = make_session("s1", "dux-shell", "dux-shell", 1, SessionPhase::WaitingInput);
+        s_main.cwd = "/home/u/Projects/dux-shell".into();
+        s_main.repo_group = "dux-shell".into();
+        s_main.title = "Change dux shell niri layout".into();
+        s_main.has_pending_prompt = true;
+
+        let mut s_wt = make_session("s2", "wt-focus", "wt-focus", 2, SessionPhase::Working);
+        s_wt.cwd = "/home/u/Projects/dux-shell/.worktrees/wt-focus".into();
+        s_wt.repo_group = "wt-focus".into();
+        s_wt.title = "Sync focus dot".into();
+
+        replica.sessions.insert(s_main.id.clone(), s_main);
+        replica.sessions.insert(s_wt.id.clone(), s_wt);
+        view.board_cursor_id = Some(SessionId::from("s1"));
+
+        let (term, hit_map) = render_board(140, 30, &replica, &view);
+        let text = buffer_text(term.backend().buffer());
+
+        assert!(text.contains("▾ dux-shell/"), "expected single parent repo swimlane");
+        assert!(!text.contains("@dux-shell"), "duplicate @dux-shell must be omitted");
+        assert!(text.contains("@wt-focus"), "distinct .worktrees slug must render on Line 2");
+        assert_eq!(hit_map.board_repos.len(), 1, "worktree must group under parent repo");
     }
 
     #[test]
@@ -1862,6 +2715,7 @@ mod tests {
         let mut replica = ReplicaStore::default();
         let mut view = ClientViewState::new("/work".into(), None);
         view.fullscreen_board = true;
+        view.board_margin_peek_open = false;
 
         let s1 = make_session("s1", "alpha", "first-wt", 1, SessionPhase::Working);
         let s2 = make_session("s2", "alpha", "second-wt", 2, SessionPhase::Idle);
@@ -1872,7 +2726,6 @@ mod tests {
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
 
-        // 1. Paired columns: cursor == open chat uses ribbon + arrow styling (no underline).
         let (term_same, hit_same) = render_board(140, 36, &replica, &view);
         let same_rect = hit_same
             .board_cards
@@ -1886,7 +2739,8 @@ mod tests {
         assert_eq!(same_cell.bg, theme.tone_color(SemanticTone::AccentPrimary));
         assert!(!same_cell.modifier.contains(Modifier::UNDERLINED));
 
-        // 2. L-Tree mode (84x36): cursor (s2) gets ribbon styling; open chat (s1) stays calm canvas styling.
+        // L-Tree mode: cursor row fills uniformly with ribbon bg (no dark cutout).
+        view.board_view_mode = BoardViewMode::LTree;
         view.board_cursor_id = Some(s2.id.clone());
         let (term_lt, hit_lt) = render_board(84, 36, &replica, &view);
         let lt_s1 = hit_lt
@@ -1903,13 +2757,14 @@ mod tests {
             .0;
         let lt_buf = term_lt.backend().buffer();
         assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].symbol(), "│");
-        assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].fg, to_ratatui_color(theme.palette.rule_fg));
         assert_eq!(lt_buf[(lt_s1.x, lt_s1.y)].bg, theme.canvas_style().bg.unwrap());
-        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].symbol(), "❯");
-        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].fg, ribbon_contrast_fg(&theme));
-        assert_eq!(lt_buf[(lt_s2.x, lt_s2.y)].bg, theme.tone_color(SemanticTone::AccentPrimary));
+        let accent = theme.tone_color(SemanticTone::AccentPrimary);
+        for x in lt_s2.x..(lt_s2.x + lt_s2.width) {
+            assert_eq!(lt_buf[(x, lt_s2.y)].bg, accent, "ltree cursor cutout at col {x}");
+        }
 
-        // 3. no_bg mode: only cursor card (s2) uses "❯" + REVERSED | BOLD + bg None; open chat (s1) stays calm.
+        // no_bg mode: only cursor card uses REVERSED | BOLD + Reset bg.
+        view.board_view_mode = BoardViewMode::PairedColumns;
         let no_bg_theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(true));
         let mut nb_term = Terminal::new(TestBackend::new(140, 36)).unwrap();
         let mut nb_hit = UiHitMap::default();
@@ -1946,7 +2801,8 @@ mod tests {
         assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::REVERSED));
         assert!(nb_buf[(nb_s2.x, nb_s2.y)].modifier.contains(Modifier::BOLD));
 
-        // 4. L-Tree no_bg visual range marks non-cursor visual row (s1) with "▌" + REVERSED.
+        // L-Tree no_bg visual range marks non-cursor row with "▌" + REVERSED.
+        view.board_view_mode = BoardViewMode::LTree;
         view.board_visual.toggle(s1.id.0.clone());
         let mut nb_lt_term = Terminal::new(TestBackend::new(84, 36)).unwrap();
         let mut nb_lt_hit = UiHitMap::default();
@@ -1975,63 +2831,41 @@ mod tests {
     }
 
     #[test]
-    fn rf5_128x40_auto_slim_stubs_and_passthrough_arrow_preserve_headers() {
+    fn rf5_parked_grid_shows_only_parked_grouped_by_folder() {
         let mut replica = ReplicaStore::default();
         let mut view = ClientViewState::new("/work".into(), None);
         view.fullscreen_board = true;
+        view.board_show_parked = true;
+        view.board_margin_peek_open = false;
 
-        let mut s1 = make_session("s1", "alpha", "blocker", 1, SessionPhase::WaitingInput);
-        s1.has_pending_prompt = true;
-        let mut s2 = make_session("s2", "alpha", "waiter", 2, SessionPhase::Idle);
-        s2.triage.waiting_on.insert(SessionId::from("s1"));
-        let mut s3 = make_session("s3", "alpha", "later", 3, SessionPhase::Idle);
-        s3.triage.disposition = Some(BoardDisposition::Later);
-        replica.sessions.insert(s1.id.clone(), s1);
-        replica.sessions.insert(s2.id.clone(), s2);
-        replica.sessions.insert(s3.id.clone(), s3);
+        let s_act = make_session("a1", "alpha", "active-wt", 1, SessionPhase::Working);
+        let mut p1 = make_session("p1", "alpha", "p1", 2, SessionPhase::Idle);
+        p1.lifecycle = LifecycleState::Active { slot_number: Some(2), parked: true };
+        p1.title = "Parked alpha one".into();
+        let mut p2 = make_session("p2", "alpha", "p2", 3, SessionPhase::Idle);
+        p2.lifecycle = LifecycleState::Active { slot_number: Some(3), parked: true };
+        p2.title = "Parked alpha two".into();
+        let mut p3 = make_session("p3", "beta", "p3", 4, SessionPhase::Idle);
+        p3.lifecycle = LifecycleState::Active { slot_number: Some(4), parked: true };
+        p3.title = "Parked beta one".into();
 
-        let hier = build_board_hierarchy(&replica, &view, 5000);
-        let col_rects = compute_column_rects(Rect::new(0, 0, 128, 40), &hier);
-        assert_eq!(col_rects[1].width, SLIM_COL_WIDTH);
-        assert_eq!(col_rects[4].width, SLIM_COL_WIDTH);
-        assert!(col_rects[0].width > SLIM_COL_WIDTH);
-        assert!(col_rects[2].width > SLIM_COL_WIDTH);
+        for s in [s_act, p1, p2, p3] {
+            replica.sessions.insert(s.id.clone(), s);
+        }
+        view.board_cursor_id = Some(SessionId::from("p1"));
 
-        let (term, hit_map) = render_board(128, 40, &replica, &view);
+        let (term, hit_map) = render_board(140, 32, &replica, &view);
         let text = buffer_text(term.backend().buffer());
-        assert!(text.contains("RUN (0)"));
-        assert!(text.contains("DONE (0)"));
-        assert!(text.contains('▸'));
+        assert!(text.contains("PARKED ONLY · 3"));
+        assert!(text.contains("▾ alpha/ (2)"));
+        assert!(text.contains("▾ beta/ (1)"));
+        assert!(!text.contains("Title for active-wt"), "active card leaked into parked grid");
         assert_eq!(hit_map.board_cards.len(), 3);
-        let hdr_row: String = (0..128)
-            .map(|x| term.backend().buffer()[(x, 1)].symbol())
-            .collect();
-        assert!(hdr_row.contains("RUN (0)"));
-        assert!(!hdr_row.contains('▸'));
+        assert!(hit_map.board_parked_per_row >= 2);
     }
 
     #[test]
-    fn rf5_84x36_falls_back_to_ltree_mode() {
-        let mut replica = ReplicaStore::default();
-        let mut view = ClientViewState::new("/work".into(), None);
-        view.fullscreen_board = true;
-
-        let mut s1 = make_session("s1", "alpha", "root-wt", 1, SessionPhase::WaitingInput);
-        s1.has_pending_prompt = true;
-        let mut s2 = make_session("s2", "alpha", "child-wt", 2, SessionPhase::Idle);
-        s2.triage.waiting_on.insert(SessionId::from("s1"));
-        replica.sessions.insert(s1.id.clone(), s1);
-        replica.sessions.insert(s2.id.clone(), s2);
-
-        let (term, hit_map) = render_board(84, 36, &replica, &view);
-        let text = buffer_text(term.backend().buffer());
-        assert!(text.contains("No-Col: L-Tree"));
-        assert!(text.contains("╰─▸"));
-        assert_eq!(hit_map.board_cards.len(), 2);
-    }
-
-    #[test]
-    fn rf5_margin_peek_modal_uses_shared_renderer_without_clobbering_open_session() {
+    fn rf5_docked_margin_at_160_and_modal_fallback_at_108() {
         let mut replica = ReplicaStore::default();
         let mut view = ClientViewState::new("/work".into(), None);
         view.fullscreen_board = true;
@@ -2048,7 +2882,7 @@ mod tests {
                 MarginSummary {
                     topic: Some("Board Renderer Refactor".into()),
                     steps: vec![PlanStep {
-                        text: "Verify margin peek overlay".into(),
+                        text: "Verify margin dock".into(),
                         status: "active".into(),
                     }],
                     ..MarginSummary::default()
@@ -2057,22 +2891,49 @@ mod tests {
         );
         view.viewed_chat = crate::state::view::ViewedChat::Session(SessionId::from("a"));
         view.board_cursor_id = Some(SessionId::from("b"));
-        view.board_margin_peek_open = true;
 
-        let (term, _) = render_board(140, 40, &replica, &view);
+        // Docked at 160x40.
+        let (term, hit_map) = render_board(160, 40, &replica, &view);
         let text = buffer_text(term.backend().buffer());
-        assert!(text.contains("Margin Overview · @peek-wt"));
-        assert!(text.contains("TOPIC"));
+        assert!(hit_map.board_margin_docked);
+        assert!(hit_map.board_margin_rect.is_some());
+        assert!(hit_map.board_margin_peek_rect.is_none());
         assert!(text.contains("Board Renderer Refactor"));
-        assert!(text.contains("PLAN"));
-        assert!(text.contains("Verify margin peek overlay"));
+        assert!(text.contains("Verify margin dock"));
         assert_eq!(view.viewed_session_id(), Some(&SessionId::from("a")));
 
-        // Empty cache renders "No margin telemetry".
-        replica.margin_cache.clear();
-        let (term2, _) = render_board(140, 40, &replica, &view);
-        let text2 = buffer_text(term2.backend().buffer());
-        assert!(text2.contains("No margin telemetry"));
+        // Narrow fallback modal at 108x30.
+        let (term_narrow, hit_narrow) = render_board(108, 30, &replica, &view);
+        let text_narrow = buffer_text(term_narrow.backend().buffer());
+        assert!(!hit_narrow.board_margin_docked);
+        assert!(hit_narrow.board_margin_peek_rect.is_some());
+        assert!(text_narrow.contains("Margin Overview · alpha/"));
+    }
+
+    #[test]
+    fn rf5_sticky_folder_header_pins_when_scrolled_deep_into_folder() {
+        let mut replica = ReplicaStore::default();
+        let mut view = ClientViewState::new("/work".into(), None);
+        view.fullscreen_board = true;
+        view.board_margin_peek_open = false;
+
+        for i in 0..6u16 {
+            let mut s = make_session(&format!("s{i}"), "tall-repo", &format!("wt-{i}"), i + 1, SessionPhase::Working);
+            s.title = format!("Working item {i}");
+            replica.sessions.insert(s.id.clone(), s);
+        }
+        view.board_cursor_id = Some(SessionId::from("s5"));
+
+        let (term, hit_map) = render_board(100, 12, &replica, &view);
+        let text = buffer_text(term.backend().buffer());
+        assert!(text.contains("tall-repo/ (pinned)"), "expected sticky pinned header when scrolled deep:\n{text}");
+        let cur_rect = hit_map
+            .board_cards
+            .iter()
+            .find(|(_, _, id)| id == &SessionId::from("s5"))
+            .expect("focused deep card should stay visible")
+            .0;
+        assert!(cur_rect.y >= 4, "focused card must not collide with pinned header at y=3");
     }
 
     #[test]
@@ -2103,7 +2964,7 @@ mod tests {
             if i % 5 == 4 {
                 s.triage.disposition = Some(BoardDisposition::Done);
             }
-            s.margin_preview.goal = Some(format!("Task objective for session {i}"));
+            s.title = format!("Task objective for session {i}");
             s.margin_preview.steps_total = 4;
             replica.sessions.insert(s.id.clone(), s);
         }
@@ -2141,13 +3002,13 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_ribbon_restores_pills_light_contrast_parked_hdr_urgent_and_narrow() {
+    fn spotlight_ribbon_uniform_light_contrast_and_narrow_pad() {
         use crate::widgets::dms_theme::{DmsPaletteInput, RgbColor, palette_from_dms};
 
         let mut replica = ReplicaStore::default();
         let mut view = ClientViewState::new("/work".into(), None);
         view.fullscreen_board = true;
-        view.board_show_parked = true;
+        view.board_margin_peek_open = false;
 
         let mut s_cur = make_session("cur", "alpha", "auth-fix", 1, SessionPhase::WaitingInput);
         s_cur.has_pending_prompt = true;
@@ -2157,28 +3018,15 @@ mod tests {
             session_id: SessionId::from("cur"),
         });
         let s_calm = make_session("calm", "alpha", "run-wt", 3, SessionPhase::Working);
-        let mut s_wait = make_session("wait", "alpha", "wait-wt", 4, SessionPhase::Idle);
-        s_wait.triage.waiting_on.insert(SessionId::from("cur"));
-        let mut s_later = make_session("later", "alpha", "later-wt", 5, SessionPhase::Idle);
-        s_later.triage.disposition = Some(BoardDisposition::Later);
-        let mut s_done = make_session("done", "alpha", "done-wt", 6, SessionPhase::Idle);
-        s_done.triage.disposition = Some(BoardDisposition::Done);
-        let mut s_park = make_session("park", "alpha", "park-wt", 7, SessionPhase::Idle);
-        s_park.lifecycle = LifecycleState::Active {
-            slot_number: Some(7),
-            parked: true,
-        };
-        for s in [s_cur, s_urg, s_calm, s_wait, s_later, s_done, s_park] {
+        for s in [s_cur, s_urg, s_calm] {
             replica.sessions.insert(s.id.clone(), s);
         }
         view.board_cursor_id = Some(SessionId::from("cur"));
 
         let theme = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
-        let canvas_bg = to_ratatui_color(theme.palette.canvas_bg);
         let accent = theme.tone_color(SemanticTone::AccentPrimary);
 
-        // 1. Inset pills restored after pad_line_full_width (Paired Columns + L-Tree).
-        let (term, hit) = render_board(180, 40, &replica, &view);
+        let (term, hit) = render_board(160, 40, &replica, &view);
         let buf = term.backend().buffer();
         let cur_rect = hit
             .board_cards
@@ -2186,20 +3034,10 @@ mod tests {
             .find(|(_, _, id)| id == &SessionId::from("cur"))
             .unwrap()
             .0;
-        let row0: String = (cur_rect.x..cur_rect.x + cur_rect.width)
-            .map(|x| buf[(x, cur_rect.y)].symbol())
-            .collect();
-        let off_1st = row0[..row0.find("[1ST]").expect("missing [1ST] pill")].width() as u16;
-        let cell_1st = &buf[(cur_rect.x + off_1st, cur_rect.y)];
-        assert_eq!(cell_1st.fg, theme.tone_color(SemanticTone::WarningAmber));
-        assert_eq!(cell_1st.bg, canvas_bg);
-        assert_ne!(cell_1st.bg, accent);
-        let off_badge = row0[..row0.find("◆ input").expect("missing badge pill")].width() as u16;
-        let cell_badge = &buf[(cur_rect.x + off_badge, cur_rect.y)];
-        assert_eq!(cell_badge.fg, theme.tone_color(SemanticTone::WarningAmber));
-        assert_eq!(cell_badge.bg, canvas_bg);
+        for x in cur_rect.x..(cur_rect.x + cur_rect.width) {
+            assert_eq!(buf[(x, cur_rect.y)].bg, accent, "uniform ribbon bg broken at x={x}");
+        }
 
-        // Urgent vs calm unfocused Spotlight bars.
         let urg_rect = hit
             .board_cards
             .iter()
@@ -2212,29 +3050,15 @@ mod tests {
             .find(|(_, _, id)| id == &SessionId::from("calm"))
             .unwrap()
             .0;
-        assert_eq!(buf[(urg_rect.x, urg_rect.y)].symbol(), "│");
-        assert_eq!(buf[(urg_rect.x, urg_rect.y)].fg, col_accent_color(BoardColumn::NeedsDecision, &theme));
-        assert_eq!(buf[(calm_rect.x, calm_rect.y)].symbol(), "│");
-        assert_eq!(buf[(calm_rect.x, calm_rect.y)].fg, to_ratatui_color(theme.palette.rule_fg));
+        assert_eq!(
+            buf[(urg_rect.x, urg_rect.y)].fg,
+            col_accent_color(BoardColumn::NeedsDecision, &theme)
+        );
+        assert_eq!(
+            buf[(calm_rect.x, calm_rect.y)].fg,
+            to_ratatui_color(theme.palette.rule_fg)
+        );
 
-        // L-Tree cursor pill restoration.
-        let (lt_term, lt_hit) = render_board(90, 30, &replica, &view);
-        let lt_buf = lt_term.backend().buffer();
-        let lt_cur = lt_hit
-            .board_cards
-            .iter()
-            .find(|(_, _, id)| id == &SessionId::from("cur"))
-            .unwrap()
-            .0;
-        let lt_row: String = (lt_cur.x..lt_cur.x + lt_cur.width)
-            .map(|x| lt_buf[(x, lt_cur.y)].symbol())
-            .collect();
-        let lt_1st_off = lt_row[..lt_row.find("[1ST]").expect("ltree [1ST]")].width() as u16;
-        assert_eq!(lt_buf[(lt_cur.x + lt_1st_off, lt_cur.y)].bg, canvas_bg);
-        let lt_badge_off = lt_row[..lt_row.find("◆ input").expect("ltree badge")].width() as u16;
-        assert_eq!(lt_buf[(lt_cur.x + lt_badge_off, lt_cur.y)].bg, canvas_bg);
-
-        // 2. Light DMS theme contrast picks light surface text on dark blue accent.
         let light_input = DmsPaletteInput {
             mode: ThemeMode::Light,
             surface: RgbColor::from_hex("#f6f6fb").unwrap(),
@@ -2260,10 +3084,6 @@ mod tests {
             color7: RgbColor::from_hex("#252627").unwrap(),
         };
         let light_th = ThemeStyles::from_palette(palette_from_dms(&light_input, None, false));
-        assert_eq!(ribbon_contrast_fg(&light_th), Color::Rgb(0xf6, 0xf6, 0xfb));
-        assert!(
-            (light_input.surface.luminance() - light_input.primary.luminance()).abs() >= 80.0
-        );
         let mut l_term = Terminal::new(TestBackend::new(160, 40)).unwrap();
         let mut l_hit = UiHitMap::default();
         l_term
@@ -2275,32 +3095,10 @@ mod tests {
             .find(|(_, _, id)| id == &SessionId::from("cur"))
             .unwrap()
             .0;
-        let l_row0: String = (l_cur.x..l_cur.x + l_cur.width)
-            .map(|x| l_term.backend().buffer()[(x, l_cur.y)].symbol())
-            .collect();
-        let l_1st = l_row0[..l_row0.find("[1ST]").unwrap()].width() as u16;
-        assert_eq!(
-            l_term.backend().buffer()[(l_cur.x + l_1st, l_cur.y)].bg,
-            to_ratatui_color(light_th.palette.canvas_bg)
-        );
-
-        // 3. Expanded parked card highlights LATER column header.
-        view.board_cursor_id = Some(SessionId::from("park"));
-        let (p_term, _) = render_board(160, 40, &replica, &view);
-        let p_hdr: String = (0..160)
-            .map(|x| p_term.backend().buffer()[(x, 1)].symbol())
-            .collect();
-        assert!(p_hdr.contains("❯ LATER"), "expected parked cursor to highlight LATER header");
-
-        // 4. Narrow 100x30 with all 5 columns populated preserves 1-col right pad without panicking.
-        view.board_cursor_id = Some(SessionId::from("cur"));
-        let (n_term, n_hit) = render_board(100, 30, &replica, &view);
-        let n_buf = n_term.backend().buffer();
-        for (rect, _, _) in &n_hit.board_cards {
-            let rx = rect.x + rect.width - 1;
-            for y in rect.y..(rect.y + rect.height) {
-                assert_eq!(n_buf[(rx, y)].symbol(), " ", "missing 1-col right pad at narrow width");
-            }
+        let l_accent = light_th.tone_color(SemanticTone::AccentPrimary);
+        for x in l_cur.x..(l_cur.x + l_cur.width) {
+            assert_eq!(l_term.backend().buffer()[(x, l_cur.y)].bg, l_accent);
         }
+        assert_eq!(ribbon_contrast_fg(&light_th), Color::Rgb(0xf6, 0xf6, 0xfb));
     }
 }

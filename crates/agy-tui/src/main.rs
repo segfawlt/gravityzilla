@@ -753,6 +753,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(viewed_id) = app.view.viewed_session_id().cloned() {
         fetch_and_apply_detail(&client, &mut app, &viewed_id, &sse_cursor).await;
     }
+    if app.view.fullscreen_board
+        && app.view.board_margin_peek_open
+        && let Some(cid) = app.view.board_cursor_id.clone()
+        && Some(&cid) != app.view.viewed_session_id()
+        && let Ok(margin) = client.get_session_margin(cid.as_str()).await
+    {
+        app.replica.update_margin(&cid, margin);
+    }
 
     let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<HubEnvelope>();
     let (sse_status_tx, mut sse_status_rx) = mpsc::unbounded_channel::<Option<String>>();

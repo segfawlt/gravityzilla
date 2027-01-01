@@ -76,31 +76,55 @@ pub(crate) fn select_viewed_session(app: &mut App,
 }
 
 pub(crate) fn clamp_board_cursor(app: &mut App, now_ms: u64) {
+    let mut hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, now_ms);
+    if app.view.board_show_parked
+        && hier.parked_count == 0
+        && app.view.board_filter_editor.text.trim().is_empty()
+    {
+        app.view.board_show_parked = false;
+        hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, now_ms);
+        let next = app
+            .view
+            .board_prev_active_cursor_id
+            .take()
+            .filter(|id| hier.visible_ids.contains(id))
+            .or_else(|| {
+                crate::queries::sessions::initial_board_focus_id(&app.replica, &app.view, &hier)
+            });
+        if app.view.board_cursor_id != next {
+            app.view.board_cursor_id = next;
+            app.view.board_margin_scroll = 0;
+        }
+        return;
+    }
     let valid = app
         .view
         .board_cursor_id
         .as_ref()
-        .is_some_and(|id| app.replica.sessions.get(id).is_some_and(|s| s.lifecycle.is_active()));
+        .is_some_and(|id| hier.visible_ids.contains(id));
     if valid {
         return;
     }
-    let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, now_ms);
-    app.view.board_cursor_id = hier
+    let next = hier
         .visible_ids
         .first()
         .cloned()
-        .or_else(|| app.view.viewed_session_id().cloned().filter(|id| {
-            app.replica
-                .sessions
-                .get(id)
-                .is_some_and(|s| s.lifecycle.is_active())
-        }))
         .or_else(|| {
-            app.replica
-                .active_sessions_sorted()
-                .first()
-                .map(|s| s.id.clone())
+            if app.view.board_show_parked {
+                None
+            } else {
+                app.view.viewed_session_id().cloned().filter(|id| {
+                    app.replica
+                        .sessions
+                        .get(id)
+                        .is_some_and(|s| s.lifecycle.is_active())
+                })
+            }
         });
+    if app.view.board_cursor_id != next {
+        app.view.board_cursor_id = next;
+        app.view.board_margin_scroll = 0;
+    }
 }
 
 pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<HubCommand> {
@@ -455,7 +479,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 .values()
                 .any(|s| agy_protocol::triage::derive_board_column(s).is_some())
             {
-                app.view.board_margin_peek_open = false;
+                app.view.board_margin_scroll = 0;
             }
             if let AppModal::ConfirmDelete { ref mut targets } = app.modal {
                 targets.retain(|(id, _, _)| id != &removed_id);
@@ -703,7 +727,14 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     }
 
     crate::reduce::action::sync_frozen_slots(app, now_ms);
+    let prev_board_cursor = app.view.board_cursor_id.clone();
     clamp_board_cursor(app, now_ms);
+    if app.view.fullscreen_board
+        && app.view.board_cursor_id != prev_board_cursor
+        && let Some(mcmd) = crate::input::board::maybe_load_cursor_margin(app)
+    {
+        cmds.push(mcmd);
+    }
     if app.modal.is_switcher() {
         let all = app.replica.all_sessions_sorted();
         app.view.switcher.ingest_live_sessions(all, now_ms);

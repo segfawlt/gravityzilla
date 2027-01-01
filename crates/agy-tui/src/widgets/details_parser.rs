@@ -37,6 +37,12 @@ fn consume_csi_bytes(bytes: &[u8], i: &mut usize) {
 }
 
 pub fn strip_ansi_and_controls(raw: &str) -> String {
+    if raw
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\t')
+    {
+        return raw.to_string();
+    }
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;

@@ -21,8 +21,20 @@ pub(crate) fn maybe_load_cursor_margin(app: &App) -> Option<HubCommand> {
     }
     let cid = app.view.board_cursor_id.as_ref()?;
     let summary = app.replica.sessions.get(cid)?;
-    let cached_rev = app.replica.margin_cache.get(cid).map(|(r, _)| *r);
-    if cached_rev == Some(summary.rev) {
+    if app
+        .replica
+        .margin_cache
+        .get(cid)
+        .is_some_and(|(r, _)| *r == summary.rev)
+    {
+        return None;
+    }
+    if app
+        .replica
+        .active_detail
+        .as_ref()
+        .is_some_and(|d| &d.summary.id == cid && d.summary.rev == summary.rev)
+    {
         return None;
     }
     Some(HubCommand::LoadSessionMargin(cid.clone()))
@@ -33,8 +45,9 @@ pub(crate) fn close_fullscreen_board(app: &mut App) {
     app.view.fullscreen_board = false;
     app.view.board_visual.clear();
     app.view.board_filter_open = false;
-    app.view.board_margin_peek_open = false;
     app.view.board_margin_scroll = 0;
+    app.view.board_show_parked = false;
+    app.view.board_prev_active_cursor_id = None;
 }
 
 fn resume_board_scroll_follow(app: &mut App) {
@@ -63,6 +76,9 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         app.view.fullscreen_btw = false;
         app.view.board_scroll_follow_cursor = true;
         app.view.board_scroll_y = 0;
+        app.view.board_show_parked = false;
+        app.view.board_prev_active_cursor_id = None;
+        app.view.board_margin_scroll = 0;
         app.view.frozen_slots.freeze(now_ms);
         let hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
         app.view.board_cursor_id = initial_board_focus_id(&app.replica, &app.view, &hier);
@@ -73,9 +89,38 @@ pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand
         Vec::new()
     } else {
         app.view.board_visual.clear();
-        app.view.board_margin_peek_open = false;
         app.view.board_filter_open = false;
         Vec::new()
+    }
+}
+
+pub(crate) fn toggle_board_parked_view(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    if !app.view.board_show_parked {
+        let active_hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+        if active_hier.parked_count == 0 {
+            return Vec::new();
+        }
+        app.view.board_prev_active_cursor_id = app.view.board_cursor_id.clone();
+        app.view.board_show_parked = true;
+        app.view.board_visual.clear();
+        app.view.board_scroll_y = 0;
+        app.view.board_scroll_follow_cursor = true;
+        app.view.board_margin_scroll = 0;
+        let parked_hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+        app.view.board_cursor_id = initial_board_focus_id(&app.replica, &app.view, &parked_hier);
+        maybe_load_cursor_margin(app).into_iter().collect()
+    } else {
+        app.view.board_show_parked = false;
+        app.view.board_visual.clear();
+        app.view.board_scroll_y = 0;
+        app.view.board_scroll_follow_cursor = true;
+        app.view.board_margin_scroll = 0;
+        let active_hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+        let prev = app.view.board_prev_active_cursor_id.take();
+        app.view.board_cursor_id = prev
+            .filter(|id| active_hier.visible_ids.contains(id))
+            .or_else(|| initial_board_focus_id(&app.replica, &app.view, &active_hier));
+        maybe_load_cursor_margin(app).into_iter().collect()
     }
 }
 
@@ -116,13 +161,19 @@ fn push_close_undo(app: &mut App, batch: Vec<SessionId>) {
     app.view.board_close_undo.push(batch);
 }
 
+fn effective_ltree(app: &App) -> bool {
+    !app.view.board_show_parked
+        && (app.view.board_view_mode == BoardViewMode::LTree
+            || app.view.hit_map.board_effective_ltree)
+}
+
 fn resolve_cursor_id(app: &mut App, hier: &BoardHierarchy) -> Option<SessionId> {
     if let Some(ref cid) = app.view.board_cursor_id
         && hier.visible_ids.contains(cid)
     {
         return Some(cid.clone());
     }
-    let next = if app.view.board_view_mode == BoardViewMode::LTree {
+    let next = if effective_ltree(app) {
         hier.ltree_order.first().cloned()
     } else {
         hier.visible_ids.first().cloned()
@@ -132,7 +183,7 @@ fn resolve_cursor_id(app: &mut App, hier: &BoardHierarchy) -> Option<SessionId> 
 }
 
 fn current_selection_order(app: &App, hier: &BoardHierarchy, cursor_id: &SessionId) -> Vec<SessionId> {
-    let is_ltree = app.view.board_view_mode == BoardViewMode::LTree;
+    let is_ltree = effective_ltree(app);
     let col_cards = board_selection_order(&app.replica, hier, is_ltree, Some(cursor_id));
     if col_cards.is_empty() && !is_ltree {
         hier.visible_ids.clone()
@@ -189,12 +240,6 @@ fn move_spatial_hierarchy(
             }
             global_row += 1;
         }
-        if hier.effective_show_parked && !repo.parked_cards.is_empty() {
-            for pid in &repo.parked_cards {
-                grid.push((global_row, 3, pid.clone()));
-                global_row += 1;
-            }
-        }
     }
     let &(cur_row, cur_col, _) = grid.iter().find(|(_, _, id)| id == cur_id)?;
     if dy != 0 {
@@ -206,6 +251,76 @@ fn move_spatial_hierarchy(
             .collect();
         cands.sort_by_key(|(r, _, _)| (*r as i32 - cur_row as i32).abs());
         return cands.first().map(|(_, _, id)| id.clone());
+    }
+    if dx != 0 {
+        let target_cols: Vec<usize> = grid
+            .iter()
+            .map(|(_, c, _)| *c)
+            .filter(|c| if dx > 0 { *c > cur_col } else { *c < cur_col })
+            .collect();
+        let best_col = if dx > 0 {
+            target_cols.into_iter().min()?
+        } else {
+            target_cols.into_iter().max()?
+        };
+        let mut best: Option<(i32, SessionId)> = None;
+        for (r, c, id) in &grid {
+            if *c == best_col {
+                let dist = (*r as i32 - cur_row as i32).abs();
+                if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+                    best = Some((dist, id.clone()));
+                }
+            }
+        }
+        return best.map(|(_, id)| id);
+    }
+    None
+}
+
+fn move_spatial_parked_grid(
+    hier: &BoardHierarchy,
+    cur_id: &SessionId,
+    per_row: usize,
+    dx: i32,
+    dy: i32,
+) -> Option<SessionId> {
+    let stride = per_row.max(1);
+    let mut grid: Vec<(usize, usize, SessionId)> = Vec::new();
+    let mut global_row = 0usize;
+    for repo in &hier.repos {
+        if repo.folded {
+            continue;
+        }
+        for chunk in repo.parked_cards.chunks(stride) {
+            for (ci, pid) in chunk.iter().enumerate() {
+                grid.push((global_row, ci, pid.clone()));
+            }
+            global_row += 1;
+        }
+    }
+    let &(cur_row, cur_col, _) = grid.iter().find(|(_, _, id)| id == cur_id)?;
+    if dy != 0 {
+        let mut same_col: Vec<&(usize, usize, SessionId)> = grid
+            .iter()
+            .filter(|(r, c, id)| {
+                *c == cur_col && id != cur_id && if dy > 0 { *r > cur_row } else { *r < cur_row }
+            })
+            .collect();
+        if !same_col.is_empty() {
+            same_col.sort_by_key(|(r, _, _)| (*r as i32 - cur_row as i32).abs());
+            return same_col.first().map(|(_, _, id)| id.clone());
+        }
+        let mut any_col: Vec<&(usize, usize, SessionId)> = grid
+            .iter()
+            .filter(|(r, _, id)| id != cur_id && if dy > 0 { *r > cur_row } else { *r < cur_row })
+            .collect();
+        any_col.sort_by_key(|(r, c, _)| {
+            (
+                (*r as i32 - cur_row as i32).abs(),
+                (*c as i32 - cur_col as i32).abs(),
+            )
+        });
+        return any_col.first().map(|(_, _, id)| id.clone());
     }
     if dx != 0 {
         let target_cols: Vec<usize> = grid
@@ -299,6 +414,7 @@ fn set_cursor_and_maybe_load_margin(app: &mut App, next_id: SessionId) -> Vec<Hu
 }
 
 fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    let prev_cursor = app.view.board_cursor_id.clone();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
@@ -336,7 +452,12 @@ fn handle_filter_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubComman
             }
         }
     }
-    Vec::new()
+    if app.view.board_cursor_id != prev_cursor {
+        app.view.board_margin_scroll = 0;
+        maybe_load_cursor_margin(app).into_iter().collect()
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
@@ -373,7 +494,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
-            let next = if app.view.board_view_mode == BoardViewMode::LTree {
+            let next = if app.view.board_show_parked {
+                let per_row = if app.view.hit_map.board_parked_per_row > 0 {
+                    app.view.hit_map.board_parked_per_row
+                } else {
+                    3
+                };
+                move_spatial_parked_grid(&hier, &cur, per_row, -1, 0)
+            } else if effective_ltree(app) {
                 move_ltree(&hier, &cur, -1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, -1, 0)
@@ -390,7 +518,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
-            let next = if app.view.board_view_mode == BoardViewMode::LTree {
+            let next = if app.view.board_show_parked {
+                let per_row = if app.view.hit_map.board_parked_per_row > 0 {
+                    app.view.hit_map.board_parked_per_row
+                } else {
+                    3
+                };
+                move_spatial_parked_grid(&hier, &cur, per_row, 1, 0)
+            } else if effective_ltree(app) {
                 move_ltree(&hier, &cur, 1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 1, 0)
@@ -407,7 +542,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
-            let next = if app.view.board_view_mode == BoardViewMode::LTree {
+            let next = if app.view.board_show_parked {
+                let per_row = if app.view.hit_map.board_parked_per_row > 0 {
+                    app.view.hit_map.board_parked_per_row
+                } else {
+                    3
+                };
+                move_spatial_parked_grid(&hier, &cur, per_row, 0, 1)
+            } else if effective_ltree(app) {
                 move_ltree(&hier, &cur, 1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 0, 1)
@@ -424,7 +566,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             let Some(cur) = resolve_cursor_id(app, &hier) else {
                 return Vec::new();
             };
-            let next = if app.view.board_view_mode == BoardViewMode::LTree {
+            let next = if app.view.board_show_parked {
+                let per_row = if app.view.hit_map.board_parked_per_row > 0 {
+                    app.view.hit_map.board_parked_per_row
+                } else {
+                    3
+                };
+                move_spatial_parked_grid(&hier, &cur, per_row, 0, -1)
+            } else if effective_ltree(app) {
                 move_ltree(&hier, &cur, -1)
             } else {
                 move_spatial_hierarchy(&hier, &cur, 0, -1)
@@ -592,10 +741,12 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 })
                 .collect()
         }
+        KeyCode::Char('p' | 'P') if alt && !ctrl => toggle_board_parked_view(app, now_ms),
         KeyCode::Char('p') if !ctrl && !alt => {
             let targets = target_summaries(app, &hier);
             app.view.board_visual.clear();
-            targets
+            let target_ids: Vec<SessionId> = targets.iter().map(|s| s.id.clone()).collect();
+            let mut cmds: Vec<HubCommand> = targets
                 .into_iter()
                 .map(|s| {
                     let next_parked = !s.lifecycle.is_parked();
@@ -611,12 +762,35 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                         },
                     }
                 })
-                .collect()
+                .collect();
+            if !target_ids.is_empty() {
+                app.view.board_margin_scroll = 0;
+                if app.view.board_show_parked
+                    && app.view.board_filter_editor.text.trim().is_empty()
+                    && hier.parked_count <= target_ids.len()
+                {
+                    app.view.board_show_parked = false;
+                    let active_hier = build_board_hierarchy(&app.replica, &app.view, now_ms);
+                    app.view.board_cursor_id = app
+                        .view
+                        .board_prev_active_cursor_id
+                        .take()
+                        .filter(|id| active_hier.visible_ids.contains(id))
+                        .or_else(|| initial_board_focus_id(&app.replica, &app.view, &active_hier));
+                } else {
+                    app.view.board_cursor_id = hier
+                        .visible_ids
+                        .iter()
+                        .find(|id| !target_ids.contains(id))
+                        .cloned();
+                }
+                if let Some(mcmd) = maybe_load_cursor_margin(app) {
+                    cmds.push(mcmd);
+                }
+            }
+            cmds
         }
-        KeyCode::Char('P') if !ctrl && !alt => {
-            app.view.board_show_parked = !app.view.board_show_parked;
-            Vec::new()
-        }
+        KeyCode::Char('P') if !ctrl && !alt => toggle_board_parked_view(app, now_ms),
         KeyCode::Char('a') if !ctrl && !alt => {
             let targets = target_summaries(app, &hier);
             app.view.board_visual.clear();
@@ -649,7 +823,13 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 .cloned();
             push_close_undo(app, closed_ids.clone());
             app.view.board_cursor_id = next_cursor;
-            closed_ids.into_iter().map(HubCommand::ArchiveSession).collect()
+            app.view.board_margin_scroll = 0;
+            let mut cmds: Vec<HubCommand> =
+                closed_ids.into_iter().map(HubCommand::ArchiveSession).collect();
+            if let Some(mcmd) = maybe_load_cursor_margin(app) {
+                cmds.push(mcmd);
+            }
+            cmds
         }
         KeyCode::Char('X') if !ctrl && !alt => {
             let done_ids: Vec<SessionId> = app
@@ -675,8 +855,14 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                     .iter()
                     .find(|id| !done_ids.contains(id))
                     .cloned();
+                app.view.board_margin_scroll = 0;
             }
-            done_ids.into_iter().map(HubCommand::ArchiveSession).collect()
+            let mut cmds: Vec<HubCommand> =
+                done_ids.into_iter().map(HubCommand::ArchiveSession).collect();
+            if let Some(mcmd) = maybe_load_cursor_margin(app) {
+                cmds.push(mcmd);
+            }
+            cmds
         }
         KeyCode::Char('u') if !ctrl && !alt => {
             if let Some(batch) = app.view.board_close_undo.pop() {
@@ -712,6 +898,8 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 BoardViewMode::PairedColumns => BoardViewMode::LTree,
                 BoardViewMode::LTree => BoardViewMode::PairedColumns,
             };
+            app.view.hit_map.board_effective_ltree =
+                app.view.board_view_mode == BoardViewMode::LTree;
             resume_board_scroll_follow(app);
             app.view.board_visual.clear();
             Vec::new()
@@ -728,26 +916,55 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
         KeyCode::Esc => {
             if app.view.board_visual.is_active() {
                 app.view.board_visual.clear();
-            } else if app.view.board_margin_peek_open {
+                Vec::new()
+            } else if app.view.board_margin_peek_open
+                && !app.view.hit_map.board_margin_docked
+                && app.view.hit_map.board_margin_peek_rect.is_some()
+            {
                 app.view.board_margin_peek_open = false;
+                app.view.board_margin_scroll = 0;
+                Vec::new()
+            } else if app.view.board_show_parked {
+                toggle_board_parked_view(app, now_ms)
             } else if !app.view.board_filter_editor.text.is_empty() {
+                let prev_cursor = app.view.board_cursor_id.clone();
                 app.view.board_filter_editor.clear();
+                crate::reduce::server::clamp_board_cursor(app, now_ms);
+                if app.view.board_cursor_id != prev_cursor {
+                    maybe_load_cursor_margin(app).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
             } else if !app.view.board_only {
                 close_fullscreen_board(app);
                 app.set_focus(FocusPane::CenterComposer);
+                Vec::new()
+            } else {
+                Vec::new()
             }
-            Vec::new()
         }
         KeyCode::Char('q') if !ctrl && !alt => {
             if app.view.board_visual.is_active() {
                 app.view.board_visual.clear();
                 Vec::new()
-            } else if app.view.board_margin_peek_open {
+            } else if app.view.board_margin_peek_open
+                && !app.view.hit_map.board_margin_docked
+                && app.view.hit_map.board_margin_peek_rect.is_some()
+            {
                 app.view.board_margin_peek_open = false;
+                app.view.board_margin_scroll = 0;
                 Vec::new()
+            } else if app.view.board_show_parked {
+                toggle_board_parked_view(app, now_ms)
             } else if !app.view.board_filter_editor.text.is_empty() {
+                let prev_cursor = app.view.board_cursor_id.clone();
                 app.view.board_filter_editor.clear();
-                Vec::new()
+                crate::reduce::server::clamp_board_cursor(app, now_ms);
+                if app.view.board_cursor_id != prev_cursor {
+                    maybe_load_cursor_margin(app).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
             } else if app.view.board_only {
                 app.should_quit = true;
                 vec![HubCommand::Quit]

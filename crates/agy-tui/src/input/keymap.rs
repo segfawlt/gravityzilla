@@ -441,7 +441,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         crate::reduce::action::open_switcher(app, "@", now_ms);
         return crate::reduce::action::maybe_fetch_web_chats(app);
     }
-    if key_matches(&key, &km.model_picker) {
+    if !app.view.fullscreen_board && key_matches(&key, &km.model_picker) {
         crate::reduce::action::open_model_picker(app);
         return Vec::new();
     }
