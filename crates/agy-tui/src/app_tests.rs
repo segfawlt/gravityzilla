@@ -3445,7 +3445,7 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
         created_at_ms: 1_000,
     });
     let open_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
-    assert!(open_cmds.is_empty());
+    assert_eq!(open_cmds, vec![HubCommand::LoadSessionMargin(s1.id.clone())]);
     assert!(app.view.fullscreen_board);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
     assert!(app.view.composer_editor.text.is_empty());
