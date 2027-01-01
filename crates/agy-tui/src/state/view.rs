@@ -13,7 +13,10 @@ use ratatui::layout::Rect;
 
 use crate::widgets::switcher_state::{SwitcherRow, SwitcherState};
 use crate::widgets::visual_select::VisualRangeSelection;
-use crate::widgets::word_edit::{TextEditor, clamp_char_boundary};
+use crate::widgets::word_edit::{
+    AtomicTokenSpan, TextEditor, VimMode, clamp_char_boundary, format_attachment_token,
+    parse_atomic_tokens,
+};
 
 pub const TYPING_FREEZE_WINDOW_MS: u64 = 1_500;
 pub const BARE_ALT_MAX_MS: u64 = 250;
@@ -29,6 +32,107 @@ pub struct CopyTooltipPopup {
     pub repeat_count: u32,
     pub started_at_ms: u64,
     pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftAttachmentPool {
+    pub entries: Vec<(u32, AttachmentPayload)>,
+    pub next_id: u32,
+}
+
+fn token_matches_payload(tok: &AtomicTokenSpan, att: &AttachmentPayload) -> bool {
+    tok.kind
+        == if att.mime_type.starts_with("image/") {
+            "Image"
+        } else if att.mime_type.eq_ignore_ascii_case("application/pdf") {
+            "PDF"
+        } else {
+            "File"
+        }
+}
+
+fn strip_token_spans_tidy(
+    text: &str,
+    cursor: usize,
+    spans: &[AtomicTokenSpan],
+) -> (String, usize) {
+    let mut out = text.to_string();
+    let mut cur = clamp_char_boundary(&out, cursor);
+    for tok in spans.iter().rev() {
+        let len = out.len();
+        let bytes = out.as_bytes();
+        let start = tok.start.min(len);
+        let end = tok.end.min(len);
+        if start >= end {
+            continue;
+        }
+        let prev_is_space = start > 0 && bytes[start - 1] == b' ';
+        let prev_is_bol = start == 0 || bytes[start - 1] == b'\n';
+        let next_is_space = end < len && bytes[end] == b' ';
+        let next_is_eol = end == len || bytes[end] == b'\n';
+        let (rem_start, rem_end) = if (prev_is_space || prev_is_bol) && next_is_space {
+            (start, end + 1)
+        } else if prev_is_space && next_is_eol {
+            (start - 1, end)
+        } else {
+            (start, end)
+        };
+        out.drain(rem_start..rem_end);
+        if cur >= rem_end {
+            cur -= rem_end - rem_start;
+        } else if cur > rem_start {
+            cur = rem_start;
+        }
+    }
+    cur = clamp_char_boundary(&out, cur);
+    (out, cur)
+}
+
+fn build_restored_text_and_pool(
+    text: String,
+    attachments: Vec<AttachmentPayload>,
+) -> (String, DraftAttachmentPool, Vec<AttachmentPayload>) {
+    if attachments.is_empty() {
+        return (text, DraftAttachmentPool::default(), Vec::new());
+    }
+    let existing = parse_atomic_tokens(&text);
+    let mut unique_existing: Vec<AtomicTokenSpan> = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in &existing {
+        if seen.insert(tok.id) {
+            unique_existing.push(*tok);
+        }
+    }
+    let already_inline = unique_existing.len() == attachments.len()
+        && (1..=attachments.len() as u32).all(|expected_id| {
+            unique_existing
+                .iter()
+                .find(|t| t.id == expected_id)
+                .is_some_and(|t| token_matches_payload(t, &attachments[(expected_id - 1) as usize]))
+        });
+    if already_inline {
+        let entries: Vec<(u32, AttachmentPayload)> = (1u32..)
+            .zip(attachments.iter().cloned())
+            .collect();
+        let next_id = entries.len() as u32;
+        return (text, DraftAttachmentPool { entries, next_id }, attachments);
+    }
+    let max_id = existing.iter().map(|t| t.id).max().unwrap_or(0);
+    let mut entries = Vec::with_capacity(attachments.len());
+    let mut prefix_tokens = Vec::with_capacity(attachments.len());
+    let mut next_id = max_id;
+    for att in &attachments {
+        next_id = next_id.saturating_add(1).max(1);
+        prefix_tokens.push(format_attachment_token(&att.mime_type, next_id));
+        entries.push((next_id, att.clone()));
+    }
+    let prefix = prefix_tokens.join(" ");
+    let combined = if text.trim_start().is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {text}")
+    };
+    (combined, DraftAttachmentPool { entries, next_id }, attachments)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +820,8 @@ pub struct ClientViewState {
     pub btw_drafts: HashMap<SessionId, (String, usize)>,
     pub queued_attachments: Vec<AttachmentPayload>,
     pub attachment_drafts: HashMap<SessionId, Vec<AttachmentPayload>>,
+    pub attachment_pool: DraftAttachmentPool,
+    pub attachment_pool_drafts: HashMap<SessionId, DraftAttachmentPool>,
     pub visual_select: VisualRangeSelection,
     pub frozen_slots: FrozenSlotMap,
     pub switcher: SwitcherState,
@@ -773,6 +879,8 @@ pub struct ClientViewState {
 
 impl ClientViewState {
     pub fn new(default_cwd: String, home_dir: Option<PathBuf>) -> Self {
+        let mut composer_editor = TextEditor::new();
+        composer_editor.set_atomic_tokens_enabled(true);
         Self {
             viewed_chat: ViewedChat::None,
             last_viewed_session_id: None,
@@ -795,12 +903,14 @@ impl ClientViewState {
             last_history_max_scroll: None,
             last_btw_max_scroll: None,
             history_pinned_msg_id: None,
-            composer_editor: TextEditor::new(),
+            composer_editor,
             btw_editor: TextEditor::new(),
             session_drafts: HashMap::new(),
             btw_drafts: HashMap::new(),
             queued_attachments: Vec::new(),
             attachment_drafts: HashMap::new(),
+            attachment_pool: DraftAttachmentPool::default(),
+            attachment_pool_drafts: HashMap::new(),
             visual_select: VisualRangeSelection::new(),
             frozen_slots: FrozenSlotMap::new(),
             switcher: SwitcherState::new(),
@@ -1147,13 +1257,559 @@ impl ClientViewState {
                 (self.btw_editor.text.clone(), self.btw_editor.cursor),
             );
         }
+        self.sync_attachments_from_composer();
         if self.queued_attachments.is_empty() {
             self.attachment_drafts.remove(&prev_id);
+            self.attachment_pool = DraftAttachmentPool::default();
+            self.attachment_pool_drafts.remove(&prev_id);
         } else {
             self.attachment_drafts
                 .insert(prev_id.clone(), std::mem::take(&mut self.queued_attachments));
+            if self.attachment_pool.entries.is_empty() {
+                self.attachment_pool_drafts.remove(&prev_id);
+            } else {
+                self.attachment_pool_drafts
+                    .insert(prev_id.clone(), std::mem::take(&mut self.attachment_pool));
+            }
         }
         self.last_viewed_session_id = Some(prev_id);
+    }
+
+    pub fn active_token_attachments(&self) -> Vec<(u32, &AttachmentPayload)> {
+        if self.attachment_pool.entries.is_empty() {
+            return (1u32..)
+                .zip(self.queued_attachments.iter())
+                .collect();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for tok in parse_atomic_tokens(&self.composer_editor.text) {
+            if let Some((id, att)) = self
+                .attachment_pool
+                .entries
+                .iter()
+                .find(|(id, att)| *id == tok.id && token_matches_payload(&tok, att))
+                && seen.insert(*id)
+            {
+                out.push((*id, att));
+            }
+        }
+        out
+    }
+
+    pub fn sync_attachments_from_composer(&mut self) {
+        if self.attachment_pool.entries.is_empty() {
+            return;
+        }
+        self.queued_attachments = self
+            .active_token_attachments()
+            .into_iter()
+            .map(|(_, att)| att.clone())
+            .collect();
+    }
+
+    fn mint_next_attachment_id(&mut self) -> u32 {
+        let min_existing = parse_atomic_tokens(&self.composer_editor.text)
+            .into_iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0);
+        self.attachment_pool.next_id = self.attachment_pool.next_id.max(min_existing);
+        let next = self.attachment_pool.next_id.saturating_add(1).max(1);
+        self.attachment_pool.next_id = next;
+        next
+    }
+
+    pub fn insert_composer_attachments(&mut self, incoming: Vec<AttachmentPayload>) -> Vec<u32> {
+        if incoming.is_empty() {
+            return Vec::new();
+        }
+        self.composer_editor.push_undo();
+        let mut inserted_ids = Vec::with_capacity(incoming.len());
+        let mut cur = if self.composer_editor.vim_mode() != VimMode::Insert {
+            let mut pos = self
+                .composer_editor
+                .snap_cursor_out_of_token(self.composer_editor.cursor, true);
+            if let Some(tok) = parse_atomic_tokens(&self.composer_editor.text)
+                .into_iter()
+                .find(|t| t.start == pos)
+            {
+                pos = tok.end;
+            } else if pos < self.composer_editor.text.len()
+                && let Some(ch) = self.composer_editor.text[pos..].chars().next()
+                && ch != '\n'
+            {
+                pos += ch.len_utf8();
+            }
+            self.composer_editor.enter_insert_mode();
+            pos
+        } else {
+            self.composer_editor
+                .snap_cursor_out_of_token(self.composer_editor.cursor, false)
+        };
+        for att in incoming {
+            let id = self.mint_next_attachment_id();
+            let tok = format_attachment_token(&att.mime_type, id);
+            if cur > 0
+                && self.composer_editor.text[..cur]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace())
+            {
+                self.composer_editor.text.insert(cur, ' ');
+                cur += 1;
+            }
+            self.composer_editor.text.insert_str(cur, &tok);
+            cur += tok.len();
+            if cur < self.composer_editor.text.len()
+                && self.composer_editor.text[cur..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !ch.is_whitespace())
+            {
+                self.composer_editor.text.insert(cur, ' ');
+            }
+            self.attachment_pool.entries.push((id, att));
+            inserted_ids.push(id);
+        }
+        self.composer_editor.cursor = cur;
+        self.sync_attachments_from_composer();
+        inserted_ids
+    }
+
+    pub fn prepend_composer_attachments(&mut self, incoming: Vec<AttachmentPayload>) -> Vec<u32> {
+        if incoming.is_empty() {
+            return Vec::new();
+        }
+        let orig_cur = self.composer_editor.cursor;
+        let orig_len = self.composer_editor.text.len();
+        self.composer_editor.enter_insert_mode();
+        self.composer_editor.cursor = 0;
+        let ids = self.insert_composer_attachments(incoming);
+        let added = self.composer_editor.text.len().saturating_sub(orig_len);
+        self.composer_editor.cursor = self
+            .composer_editor
+            .snap_cursor_out_of_token(orig_cur.saturating_add(added), false);
+        ids
+    }
+
+    pub fn clear_composer_attachments(&mut self) {
+        if !self.attachment_pool.entries.is_empty() {
+            let spans: Vec<AtomicTokenSpan> = parse_atomic_tokens(&self.composer_editor.text)
+                .into_iter()
+                .filter(|tok| {
+                    self.attachment_pool
+                        .entries
+                        .iter()
+                        .any(|(id, att)| *id == tok.id && token_matches_payload(tok, att))
+                })
+                .collect();
+            if !spans.is_empty() {
+                self.composer_editor.push_undo();
+                let (next_text, next_cur) =
+                    strip_token_spans_tidy(&self.composer_editor.text, self.composer_editor.cursor, &spans);
+                self.composer_editor.text = next_text;
+                self.composer_editor.cursor = next_cur;
+            }
+        }
+        self.queued_attachments.clear();
+    }
+
+    pub fn reset_composer_attachments(&mut self) {
+        self.clear_composer_attachments();
+        self.attachment_pool = DraftAttachmentPool::default();
+    }
+
+    pub fn remove_active_attachment_at(
+        &mut self,
+        active_idx: usize,
+    ) -> Option<(u32, AttachmentPayload)> {
+        if self.attachment_pool.entries.is_empty() {
+            if active_idx >= self.queued_attachments.len() {
+                return None;
+            }
+            let att = self.queued_attachments.remove(active_idx);
+            return Some(((active_idx + 1) as u32, att));
+        }
+        let target_id = self
+            .active_token_attachments()
+            .get(active_idx)
+            .map(|(id, _)| *id)?;
+        let payload = self
+            .attachment_pool
+            .entries
+            .iter()
+            .find(|(id, _)| *id == target_id)
+            .map(|(_, att)| att.clone())?;
+        let spans: Vec<AtomicTokenSpan> = parse_atomic_tokens(&self.composer_editor.text)
+            .into_iter()
+            .filter(|tok| tok.id == target_id && token_matches_payload(tok, &payload))
+            .collect();
+        if !spans.is_empty() {
+            self.composer_editor.push_undo();
+            let (next_text, next_cur) =
+                strip_token_spans_tidy(&self.composer_editor.text, self.composer_editor.cursor, &spans);
+            self.composer_editor.text = next_text;
+            self.composer_editor.cursor = next_cur;
+        }
+        self.sync_attachments_from_composer();
+        Some((target_id, payload))
+    }
+
+    pub fn restore_or_prepend_queued_to_composer(
+        &mut self,
+        text: String,
+        popped_attachments: Vec<AttachmentPayload>,
+    ) {
+        self.sync_attachments_from_composer();
+        if self.composer_editor.text.is_empty() && self.queued_attachments.is_empty() {
+            self.restore_composer_text_and_attachments(text, popped_attachments);
+            return;
+        }
+        self.composer_editor.push_undo();
+        let mut draft_text = self.composer_editor.text.clone();
+        if self.attachment_pool.entries.is_empty() && !self.queued_attachments.is_empty() {
+            let legacy = std::mem::take(&mut self.queued_attachments);
+            let (with_tokens, pool, _) = build_restored_text_and_pool(draft_text, legacy);
+            draft_text = with_tokens;
+            self.attachment_pool = pool;
+        }
+        let popped_block = if popped_attachments.is_empty() {
+            text
+        } else {
+            let max_draft_id = parse_atomic_tokens(&draft_text)
+                .into_iter()
+                .chain(parse_atomic_tokens(&text))
+                .map(|t| t.id)
+                .max()
+                .unwrap_or(0);
+            self.attachment_pool.next_id = self.attachment_pool.next_id.max(max_draft_id);
+            let mut prefix_tokens = Vec::with_capacity(popped_attachments.len());
+            for att in popped_attachments {
+                let id = self.attachment_pool.next_id.saturating_add(1).max(1);
+                self.attachment_pool.next_id = id;
+                prefix_tokens.push(format_attachment_token(&att.mime_type, id));
+                self.attachment_pool.entries.push((id, att));
+            }
+            let prefix = prefix_tokens.join(" ");
+            if text.trim_start().is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {text}")
+            }
+        };
+        if draft_text.is_empty() {
+            self.composer_editor.set_text(popped_block);
+            self.composer_editor.cursor = self.composer_editor.text.len();
+        } else if !popped_block.is_empty() {
+            let cursor_pos = popped_block.len();
+            self.composer_editor
+                .set_text(format!("{popped_block}\n{draft_text}"));
+            self.composer_editor.cursor = cursor_pos;
+        } else {
+            self.composer_editor.set_text(draft_text);
+        }
+        self.composer_editor.history_idx = None;
+        self.composer_editor.enter_insert_mode();
+        if !self.attachment_pool.entries.is_empty() {
+            self.sync_attachments_from_composer();
+        }
+    }
+
+    pub fn prepend_background_queued_draft(
+        &mut self,
+        session_id: &SessionId,
+        text: String,
+        popped_attachments: Vec<AttachmentPayload>,
+    ) {
+        let existing_text = self
+            .session_drafts
+            .get(session_id)
+            .map(|(t, _)| t.clone())
+            .filter(|t| !t.is_empty());
+        let existing_pool = self.attachment_pool_drafts.remove(session_id);
+        let existing_atts = self.attachment_drafts.remove(session_id).unwrap_or_default();
+        if existing_text.is_none() && existing_atts.is_empty() {
+            self.store_background_restored_draft(session_id, text, popped_attachments, false);
+            return;
+        }
+        let mut draft_text = existing_text.unwrap_or_default();
+        let mut pool = match existing_pool {
+            Some(p) => p,
+            None if !existing_atts.is_empty() => {
+                let (with_toks, p, _) = build_restored_text_and_pool(draft_text, existing_atts);
+                draft_text = with_toks;
+                p
+            }
+            None => DraftAttachmentPool::default(),
+        };
+        let popped_block = if popped_attachments.is_empty() {
+            text
+        } else {
+            let max_id = parse_atomic_tokens(&draft_text)
+                .into_iter()
+                .chain(parse_atomic_tokens(&text))
+                .map(|t| t.id)
+                .max()
+                .unwrap_or(0);
+            pool.next_id = pool.next_id.max(max_id);
+            let mut prefix_tokens = Vec::with_capacity(popped_attachments.len());
+            for att in popped_attachments {
+                let id = pool.next_id.saturating_add(1).max(1);
+                pool.next_id = id;
+                prefix_tokens.push(format_attachment_token(&att.mime_type, id));
+                pool.entries.push((id, att));
+            }
+            let prefix = prefix_tokens.join(" ");
+            if text.trim_start().is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {text}")
+            }
+        };
+        let (combined, cursor_pos) = if draft_text.is_empty() {
+            let len = popped_block.len();
+            (popped_block, len)
+        } else if popped_block.is_empty() {
+            let len = draft_text.len();
+            (draft_text, len)
+        } else {
+            let cur = popped_block.len();
+            (format!("{popped_block}\n{draft_text}"), cur)
+        };
+        if combined.is_empty() {
+            self.session_drafts.remove(session_id);
+        } else {
+            self.session_drafts
+                .insert(session_id.clone(), (combined.clone(), cursor_pos));
+        }
+        if pool.entries.is_empty() {
+            self.attachment_drafts.remove(session_id);
+            self.attachment_pool_drafts.remove(session_id);
+        } else {
+            let mut seen = HashSet::new();
+            let mut ordered = Vec::new();
+            for tok in parse_atomic_tokens(&combined) {
+                if let Some((id, att)) = pool
+                    .entries
+                    .iter()
+                    .find(|(id, att)| *id == tok.id && token_matches_payload(&tok, att))
+                    && seen.insert(*id)
+                {
+                    ordered.push(att.clone());
+                }
+            }
+            if ordered.is_empty() {
+                self.attachment_drafts.remove(session_id);
+                self.attachment_pool_drafts.remove(session_id);
+            } else {
+                self.attachment_drafts.insert(session_id.clone(), ordered);
+                self.attachment_pool_drafts.insert(session_id.clone(), pool);
+            }
+        }
+    }
+
+    pub fn restore_composer_text_and_attachments(
+        &mut self,
+        text: String,
+        attachments: Vec<AttachmentPayload>,
+    ) {
+        self.composer_editor.push_undo();
+        let (combined, pool, _) = build_restored_text_and_pool(text, attachments);
+        self.attachment_pool = pool;
+        self.composer_editor.set_text(combined);
+        self.composer_editor.cursor = self.composer_editor.text.len();
+        self.composer_editor.history_idx = None;
+        self.composer_editor.enter_insert_mode();
+        if self.attachment_pool.entries.is_empty() {
+            self.queued_attachments.clear();
+        } else {
+            self.sync_attachments_from_composer();
+        }
+    }
+
+    pub fn store_background_restored_draft(
+        &mut self,
+        session_id: &SessionId,
+        text: String,
+        attachments: Vec<AttachmentPayload>,
+        merge_existing: bool,
+    ) {
+        if !merge_existing {
+            let (combined, pool, atts) = build_restored_text_and_pool(text, attachments);
+            if combined.is_empty() {
+                self.session_drafts.remove(session_id);
+            } else {
+                let len = combined.len();
+                self.session_drafts.insert(session_id.clone(), (combined, len));
+            }
+            if atts.is_empty() {
+                self.attachment_drafts.remove(session_id);
+                self.attachment_pool_drafts.remove(session_id);
+            } else {
+                self.attachment_drafts.insert(session_id.clone(), atts);
+                self.attachment_pool_drafts.insert(session_id.clone(), pool);
+            }
+            return;
+        }
+        let existing_text = self.session_drafts.get(session_id).map(|(t, _)| t.clone());
+        let existing_pool = self.attachment_pool_drafts.remove(session_id);
+        let existing_atts = self.attachment_drafts.remove(session_id).unwrap_or_default();
+        if let Some(prev_text) = existing_text {
+            if attachments.is_empty() {
+                if let Some(pool) = existing_pool {
+                    self.attachment_pool_drafts.insert(session_id.clone(), pool);
+                }
+                if !existing_atts.is_empty() {
+                    self.attachment_drafts.insert(session_id.clone(), existing_atts);
+                }
+                return;
+            }
+            let mut pool = existing_pool.unwrap_or_else(|| {
+                let mut entries = Vec::with_capacity(existing_atts.len());
+                let mut next_id = parse_atomic_tokens(&prev_text)
+                    .into_iter()
+                    .map(|t| t.id)
+                    .max()
+                    .unwrap_or(0);
+                for att in &existing_atts {
+                    next_id = next_id.saturating_add(1).max(1);
+                    entries.push((next_id, att.clone()));
+                }
+                DraftAttachmentPool { entries, next_id }
+            });
+            let min_id = parse_atomic_tokens(&prev_text)
+                .into_iter()
+                .map(|t| t.id)
+                .max()
+                .unwrap_or(0);
+            pool.next_id = pool.next_id.max(min_id);
+            let mut prefix_tokens = Vec::with_capacity(attachments.len());
+            for att in &attachments {
+                let next_id = pool.next_id.saturating_add(1).max(1);
+                pool.next_id = next_id;
+                prefix_tokens.push(format_attachment_token(&att.mime_type, next_id));
+                pool.entries.push((next_id, att.clone()));
+            }
+            let combined = if prev_text.trim_start().is_empty() {
+                prefix_tokens.join(" ")
+            } else {
+                format!("{} {prev_text}", prefix_tokens.join(" "))
+            };
+            let cur = combined.len();
+            self.session_drafts.insert(session_id.clone(), (combined, cur));
+            let mut merged_atts = attachments;
+            merged_atts.extend(existing_atts);
+            self.attachment_drafts.insert(session_id.clone(), merged_atts);
+            self.attachment_pool_drafts.insert(session_id.clone(), pool);
+        } else {
+            let mut merged_atts = attachments;
+            merged_atts.extend(existing_atts);
+            self.store_background_restored_draft(session_id, text, merged_atts, false);
+        }
+    }
+
+    pub fn split_leading_tokens_for_slash(&self) -> Option<(String, String)> {
+        if self.attachment_pool.entries.is_empty() {
+            return None;
+        }
+        let text = &self.composer_editor.text;
+        let tokens = parse_atomic_tokens(text);
+        let mut pos = 0usize;
+        let mut matched_any = false;
+        loop {
+            let ws_len = text[pos..]
+                .char_indices()
+                .find(|(_, ch)| !ch.is_whitespace())
+                .map(|(off, _)| off)
+                .unwrap_or(text.len() - pos);
+            let next = pos + ws_len;
+            if let Some(tok) = tokens.iter().find(|t| {
+                t.start == next
+                    && self
+                        .attachment_pool
+                        .entries
+                        .iter()
+                        .any(|(id, att)| *id == t.id && token_matches_payload(t, att))
+            }) {
+                pos = tok.end;
+                matched_any = true;
+                continue;
+            }
+            if matched_any && text[next..].starts_with('/') {
+                return Some((text[..next].to_string(), text[next..].trim_end().to_string()));
+            }
+            return None;
+        }
+    }
+
+    pub fn preview_prompt_submission(&self) -> (String, Vec<AttachmentPayload>) {
+        if self.attachment_pool.entries.is_empty() {
+            return (
+                self.composer_editor.text.trim().to_string(),
+                self.queued_attachments.clone(),
+            );
+        }
+        let text = &self.composer_editor.text;
+        let valid_tokens: Vec<AtomicTokenSpan> = parse_atomic_tokens(text)
+            .into_iter()
+            .filter(|tok| {
+                self.attachment_pool
+                    .entries
+                    .iter()
+                    .any(|(id, att)| *id == tok.id && token_matches_payload(tok, att))
+            })
+            .collect();
+        if valid_tokens.is_empty() {
+            return (text.trim().to_string(), Vec::new());
+        }
+        let mut id_to_ordinal: HashMap<u32, u32> = HashMap::new();
+        let mut ordered_atts: Vec<AttachmentPayload> = Vec::new();
+        for tok in &valid_tokens {
+            if !id_to_ordinal.contains_key(&tok.id)
+                && let Some((_, att)) = self
+                    .attachment_pool
+                    .entries
+                    .iter()
+                    .find(|(id, att)| *id == tok.id && token_matches_payload(tok, att))
+            {
+                let ord = (ordered_atts.len() + 1) as u32;
+                id_to_ordinal.insert(tok.id, ord);
+                ordered_atts.push(att.clone());
+            }
+        }
+        let mut pos = 0usize;
+        let mut all_leading = true;
+        for tok in &valid_tokens {
+            if !text[pos..tok.start].chars().all(char::is_whitespace) {
+                all_leading = false;
+                break;
+            }
+            pos = tok.end;
+        }
+        let clean_text = if all_leading {
+            let (stripped, _) = strip_token_spans_tidy(text, 0, &valid_tokens);
+            stripped.trim().to_string()
+        } else {
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0usize;
+            for tok in &valid_tokens {
+                out.push_str(&text[last..tok.start]);
+                let ord = id_to_ordinal[&tok.id];
+                out.push_str(&format!("[{} {ord}]", tok.kind));
+                last = tok.end;
+            }
+            out.push_str(&text[last..]);
+            out.trim().to_string()
+        };
+        (clean_text, ordered_atts)
+    }
+
+    pub fn finish_prompt_submission(&mut self) {
+        let _ = self.composer_editor.take_submitted();
+        self.composer_editor.enter_insert_mode();
+        self.queued_attachments.clear();
+        self.attachment_pool = DraftAttachmentPool::default();
     }
 
     pub fn open_draft_chat(&mut self, draft: DraftSession, preserve_composer: bool) {
@@ -1165,6 +1821,7 @@ impl ClientViewState {
             self.composer_editor.clear();
             self.btw_editor.clear();
             self.queued_attachments.clear();
+            self.attachment_pool = DraftAttachmentPool::default();
         }
         self.composer_editor.enter_insert_mode();
         self.btw_editor.enter_insert_mode();
@@ -1211,6 +1868,12 @@ impl ClientViewState {
         self.queued_attachments = next_id
             .and_then(|nid| self.attachment_drafts.remove(nid))
             .unwrap_or_default();
+        self.attachment_pool = next_id
+            .and_then(|nid| self.attachment_pool_drafts.remove(nid))
+            .unwrap_or_default();
+        if !self.attachment_pool.entries.is_empty() {
+            self.sync_attachments_from_composer();
+        }
         self.composer_editor.enter_insert_mode();
         self.btw_editor.enter_insert_mode();
         self.history_scroll = 0;
@@ -1232,6 +1895,7 @@ impl ClientViewState {
         self.session_drafts.remove(session_id);
         self.btw_drafts.remove(session_id);
         self.attachment_drafts.remove(session_id);
+        self.attachment_pool_drafts.remove(session_id);
         self.home_guard_approved_sessions.remove(session_id);
         if self.last_viewed_session_id.as_ref() == Some(session_id) {
             self.last_viewed_session_id = None;

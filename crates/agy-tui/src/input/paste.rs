@@ -259,6 +259,7 @@ pub(crate) fn queue_media_attachments(app: &mut App, incoming: Vec<AttachmentPay
     if incoming.is_empty() {
         return;
     }
+    app.view.sync_attachments_from_composer();
     const MAX_COUNT: usize = 4;
     const MAX_TOTAL_B64: usize = 14_000_000;
     let mut total_b64: usize = app
@@ -267,29 +268,37 @@ pub(crate) fn queue_media_attachments(app: &mut App, incoming: Vec<AttachmentPay
         .iter()
         .map(|a| a.base64_data.len())
         .sum();
-    let mut queued_any = false;
-    let mut last_name = String::new();
+    let active_count = app.view.queued_attachments.len();
+    let mut accepted = Vec::new();
+    let mut hit_err: Option<&'static str> = None;
     for att in incoming {
-        if app.view.queued_attachments.len() >= MAX_COUNT {
-            app.view.status_banner = Some("Error: Maximum 4 attachments queued.".to_string());
-            return;
+        if active_count + accepted.len() >= MAX_COUNT {
+            hit_err = Some("Error: Maximum 4 attachments queued.");
+            break;
         }
         if total_b64.saturating_add(att.base64_data.len()) > MAX_TOTAL_B64 {
-            app.view.status_banner =
-                Some("Error: Attachments exceed 14MB limit.".to_string());
-            return;
+            hit_err = Some("Error: Attachments exceed 14MB limit.");
+            break;
         }
         total_b64 += att.base64_data.len();
-        last_name = att.filename.clone();
-        app.view.queued_attachments.push(att);
-        queued_any = true;
+        accepted.push(att);
     }
-    if queued_any {
-        app.view.status_banner = Some(format!(
-            "Attached {last_name} ({} queued) · Press Enter to send.",
-            app.view.queued_attachments.len()
-        ));
+    if let Some(err) = hit_err {
+        if !accepted.is_empty() {
+            let _ = app.view.insert_composer_attachments(accepted);
+        }
+        app.view.status_banner = Some(err.to_string());
+        return;
     }
+    let last_name = accepted
+        .last()
+        .map(|a| a.filename.clone())
+        .unwrap_or_default();
+    let _ = app.view.insert_composer_attachments(accepted);
+    app.view.status_banner = Some(format!(
+        "Attached {last_name} ({} queued) · Press Enter to send.",
+        app.view.queued_attachments.len()
+    ));
 }
 
 pub fn apply_clipboard_result(app: &mut App,

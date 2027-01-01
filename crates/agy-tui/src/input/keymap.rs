@@ -260,10 +260,11 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             app.view.composer_editor.push_undo();
             app.view.composer_editor.clear();
             app.view.composer_editor.enter_insert_mode();
-            app.view.queued_attachments.clear();
+            app.view.clear_composer_attachments();
             if let Some(sid) = app.view.viewed_session_id().cloned() {
                 app.view.session_drafts.remove(&sid);
                 app.view.attachment_drafts.remove(&sid);
+                app.view.attachment_pool_drafts.remove(&sid);
             }
             return Vec::new();
         }

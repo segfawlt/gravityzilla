@@ -26,7 +26,7 @@ use crate::state::view::{
 use crate::theme::{ThemeStyles, to_ratatui_color};
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::quota_fmt::format_local_hhmm;
-use crate::widgets::word_edit::TextEditor;
+use crate::widgets::word_edit::{TextEditor, parse_atomic_tokens};
 
 pub const LABEL_COL: usize = 6;
 
@@ -799,49 +799,70 @@ pub(crate) fn render_editor_lines_with_visual(
         );
     }
     let vis_range = editor.visual_byte_range();
+    let atomic_tokens = if editor.atomic_tokens_enabled {
+        parse_atomic_tokens(&editor.text)
+    } else {
+        Vec::new()
+    };
     let (chunks, cur_row, cur_col) = editor.wrapped_chunks(wrap_w, max_lines);
+    let token_style = Style::default().fg(to_ratatui_color(th.palette.accent_secondary));
+    let has_vis = vis_range.is_some_and(|(v_lo, v_hi)| v_lo < v_hi);
     let mut out = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
         let lead = if i == 0 { lead_first } else { lead_rest };
         let mut spans = vec![Span::styled(lead, th.active_bar_style())];
-        if let Some((v_lo, v_hi)) = vis_range
-            && v_lo < v_hi
-        {
-            if chunk.text.is_empty() && chunk.byte_start >= v_lo && chunk.byte_start < v_hi {
-                spans.push(Span::styled(" ", th.selected_style()));
-            } else {
-                let mut normal_buf = String::new();
-                let mut sel_buf = String::new();
-                for (off, ch) in chunk.text.char_indices() {
-                    let abs = chunk.byte_start + off;
-                    let in_sel = abs >= v_lo && abs < v_hi;
-                    if in_sel {
-                        if !normal_buf.is_empty() {
-                            spans.push(Span::raw(std::mem::take(&mut normal_buf)));
-                        }
-                        sel_buf.push(ch);
-                    } else {
-                        if !sel_buf.is_empty() {
-                            spans.push(Span::styled(std::mem::take(&mut sel_buf), th.selected_style()));
-                        }
-                        normal_buf.push(ch);
-                    }
-                }
-                if !normal_buf.is_empty() {
-                    spans.push(Span::raw(normal_buf));
-                }
-                if !sel_buf.is_empty() {
-                    spans.push(Span::styled(sel_buf, th.selected_style()));
-                }
-            }
-            if let Some(ws_byte) = chunk.absorbed_break_byte
-                && ws_byte >= v_lo
-                && ws_byte < v_hi
+        if chunk.text.is_empty() {
+            if let Some((v_lo, v_hi)) = vis_range
+                && v_lo < v_hi
+                && chunk.byte_start >= v_lo
+                && chunk.byte_start < v_hi
             {
                 spans.push(Span::styled(" ", th.selected_style()));
             }
+        } else if has_vis || !atomic_tokens.is_empty() {
+            let mut run_kind = 0u8; // 0 = normal, 1 = token, 2 = selected
+            let mut run_buf = String::new();
+            let flush = |spans: &mut Vec<Span<'static>>, kind: u8, buf: &mut String| {
+                if buf.is_empty() {
+                    return;
+                }
+                let s = std::mem::take(buf);
+                match kind {
+                    2 => spans.push(Span::styled(s, th.selected_style())),
+                    1 => spans.push(Span::styled(s, token_style)),
+                    _ => spans.push(Span::raw(s)),
+                }
+            };
+            for (off, ch) in chunk.text.char_indices() {
+                let abs = chunk.byte_start + off;
+                let in_sel =
+                    vis_range.is_some_and(|(v_lo, v_hi)| v_lo < v_hi && abs >= v_lo && abs < v_hi);
+                let in_tok =
+                    !in_sel && atomic_tokens.iter().any(|t| abs >= t.start && abs < t.end);
+                let kind = if in_sel {
+                    2
+                } else if in_tok {
+                    1
+                } else {
+                    0
+                };
+                if kind != run_kind {
+                    flush(&mut spans, run_kind, &mut run_buf);
+                    run_kind = kind;
+                }
+                run_buf.push(ch);
+            }
+            flush(&mut spans, run_kind, &mut run_buf);
         } else {
             spans.push(Span::raw(chunk.text.clone()));
+        }
+        if let Some(ws_byte) = chunk.absorbed_break_byte
+            && let Some((v_lo, v_hi)) = vis_range
+            && v_lo < v_hi
+            && ws_byte >= v_lo
+            && ws_byte < v_hi
+        {
+            spans.push(Span::styled(" ", th.selected_style()));
         }
         out.push(Line::from(spans));
     }

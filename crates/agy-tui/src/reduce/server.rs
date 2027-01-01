@@ -134,6 +134,9 @@ pub(crate) fn apply_bootstrap(app: &mut App, boot: BootstrapResponse) -> Vec<Hub
         .attachment_drafts
         .retain(|id, _| app.replica.sessions.contains_key(id));
     app.view
+        .attachment_pool_drafts
+        .retain(|id, _| app.replica.sessions.contains_key(id));
+    app.view
         .btw_drafts
         .retain(|id, _| app.replica.sessions.contains_key(id));
     app.view
@@ -492,7 +495,7 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
                 app.view.viewed_chat = crate::state::view::ViewedChat::None;
                 app.view.composer_editor.clear();
                 app.view.btw_editor.clear();
-                app.view.queued_attachments.clear();
+                app.view.reset_composer_attachments();
                 app.view.scroll_offset_from_bottom = 0;
                 app.view.margin_scroll = 0;
                 app.view.history_scroll = 0;

@@ -392,16 +392,17 @@ pub(crate) fn take_unsent_home_draft_if_any(app: &mut App) -> Option<(String, Ve
     if !is_home_empty {
         return None;
     }
+    app.view.sync_attachments_from_composer();
     if app.view.composer_editor.text.is_empty() && app.view.queued_attachments.is_empty() {
         return None;
     }
     if let Some(old_id) = app.view.viewed_session_id().cloned() {
         app.view.session_drafts.remove(&old_id);
+        app.view.attachment_drafts.remove(&old_id);
+        app.view.attachment_pool_drafts.remove(&old_id);
     }
-    let text = app.view.composer_editor.text.clone();
-    app.view.composer_editor.clear();
-    app.view.composer_editor.enter_insert_mode();
-    let attachments = std::mem::take(&mut app.view.queued_attachments);
+    let (text, attachments) = app.view.preview_prompt_submission();
+    app.view.finish_prompt_submission();
     Some((text, attachments))
 }
 
@@ -409,13 +410,10 @@ pub(crate) fn restore_carried_draft(app: &mut App, carried: Option<(String, Vec<
     let Some((text, atts)) = carried else {
         return;
     };
-    if app.view.composer_editor.text.is_empty() && !text.is_empty() {
-        app.view.composer_editor.set_text(text);
-        app.view.composer_editor.cursor = app.view.composer_editor.text.len();
-        app.view.composer_editor.enter_insert_mode();
-    }
-    if !atts.is_empty() {
-        app.view.queued_attachments.extend(atts);
+    if app.view.composer_editor.text.is_empty() {
+        app.view.restore_composer_text_and_attachments(text, atts);
+    } else if !atts.is_empty() {
+        let _ = app.view.prepend_composer_attachments(atts);
     }
 }
 
@@ -428,32 +426,15 @@ pub(crate) fn restore_failed_prompt(app: &mut App,
         return;
     }
     if app.view.viewed_session_id() == Some(session_id) {
-        if app.view.composer_editor.text.is_empty() && !text.is_empty() {
-            let len = text.len();
-            app.view.composer_editor.set_text(text);
-            app.view.composer_editor.cursor = len;
-            app.view.composer_editor.enter_insert_mode();
-        }
-        if !attachments.is_empty() {
-            let mut restored = attachments;
-            restored.append(&mut app.view.queued_attachments);
-            app.view.queued_attachments = restored;
+        if app.view.composer_editor.text.is_empty() {
+            app.view
+                .restore_composer_text_and_attachments(text, attachments);
+        } else if !attachments.is_empty() {
+            let _ = app.view.prepend_composer_attachments(attachments);
         }
     } else {
-        if !text.is_empty() {
-            let len = text.len();
-            app.view
-                .session_drafts
-                .entry(session_id.clone())
-                .or_insert((text, len));
-        }
-        if !attachments.is_empty() {
-            app.view
-                .attachment_drafts
-                .entry(session_id.clone())
-                .or_default()
-                .extend(attachments);
-        }
+        app.view
+            .store_background_restored_draft(session_id, text, attachments, true);
     }
 }
 
@@ -927,7 +908,7 @@ pub(crate) fn close_active_draft(app: &mut App, now_ms: u64) -> Vec<HubCommand> 
     app.view.composer_editor.clear();
     app.view.composer_editor.enter_insert_mode();
     app.view.btw_editor.clear();
-    app.view.queued_attachments.clear();
+    app.view.reset_composer_attachments();
     if let Some(d) = app.view.draft_mut() {
         d.home_guard_approved = false;
         d.submission_id = None;
@@ -948,16 +929,11 @@ pub(crate) fn submit_draft_prompt(
     };
     if draft_check.is_submitting() {
         if !clear_composer_on_send {
-            if app.view.composer_editor.text.is_empty() && !text.is_empty() {
-                let len = text.len();
-                app.view.composer_editor.set_text(text);
-                app.view.composer_editor.cursor = len;
-                app.view.composer_editor.enter_insert_mode();
-            }
-            if !attachments.is_empty() {
-                let mut restored = attachments;
-                restored.append(&mut app.view.queued_attachments);
-                app.view.queued_attachments = restored;
+            if app.view.composer_editor.text.is_empty() {
+                app.view
+                    .restore_composer_text_and_attachments(text, attachments);
+            } else if !attachments.is_empty() {
+                let _ = app.view.prepend_composer_attachments(attachments);
             }
         }
         app.view.set_status_banner("Starting chat...", now_ms);
@@ -973,26 +949,21 @@ pub(crate) fn submit_draft_prompt(
         && !draft_check.home_guard_approved
     {
         if !clear_composer_on_send {
-            if app.view.composer_editor.text.is_empty() && !text.is_empty() {
-                let len = text.len();
-                app.view.composer_editor.set_text(text);
-                app.view.composer_editor.cursor = len;
-                app.view.composer_editor.enter_insert_mode();
-            }
-            if !attachments.is_empty() {
-                app.view.queued_attachments = attachments;
+            if app.view.composer_editor.text.is_empty() {
+                app.view
+                    .restore_composer_text_and_attachments(text, attachments);
+            } else if !attachments.is_empty() {
+                let _ = app.view.prepend_composer_attachments(attachments);
             }
         }
         collapse_elicitation_modal(app);
         app.modal = AppModal::HomeDirGuard { selected_idx: 0 };
         return Vec::new();
     }
-    if clear_composer_on_send {
-        let _ = app.view.composer_editor.take_submitted();
-        app.view.composer_editor.enter_insert_mode();
-    }
     let final_attachments = if clear_composer_on_send {
-        std::mem::take(&mut app.view.queued_attachments)
+        let atts = app.view.preview_prompt_submission().1;
+        app.view.finish_prompt_submission();
+        atts
     } else {
         attachments
     };
@@ -1075,16 +1046,11 @@ pub(crate) fn restore_failed_draft_send(
     }
     draft_snapshot.submission_id = None;
     app.view.viewed_chat = ViewedChat::Draft(draft_snapshot);
-    if app.view.composer_editor.text.is_empty() && !text.is_empty() {
-        let len = text.len();
-        app.view.composer_editor.set_text(text);
-        app.view.composer_editor.cursor = len;
-        app.view.composer_editor.enter_insert_mode();
-    }
-    if !attachments.is_empty() {
-        let mut restored = attachments;
-        restored.append(&mut app.view.queued_attachments);
-        app.view.queued_attachments = restored;
+    if app.view.composer_editor.text.is_empty() {
+        app.view
+            .restore_composer_text_and_attachments(text, attachments);
+    } else if !attachments.is_empty() {
+        let _ = app.view.prepend_composer_attachments(attachments);
     }
     app.set_focus(FocusPane::CenterComposer);
 }

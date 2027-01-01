@@ -475,30 +475,19 @@ impl App {
         }
         if self.view.viewed_session_id() == Some(session_id) {
             if let Some(text) = resp.restored_text {
-                self.view.composer_editor.push_undo();
-                self.view.composer_editor.set_text(text);
-                self.view.composer_editor.cursor = self.view.composer_editor.text.len();
-                self.view.composer_editor.history_idx = None;
-                self.view.composer_editor.enter_insert_mode();
-                self.view.queued_attachments = resp.restored_attachments;
+                self.view
+                    .restore_composer_text_and_attachments(text, resp.restored_attachments);
                 self.set_focus(FocusPane::CenterComposer);
                 self.view.scroll_offset_from_bottom = 0;
                 self.view.history_pinned_msg_id = None;
             }
         } else if let Some(text) = resp.restored_text {
-            if text.is_empty() {
-                self.view.session_drafts.remove(session_id);
-            } else {
-                let len = text.len();
-                self.view.session_drafts.insert(session_id.clone(), (text, len));
-            }
-            if resp.restored_attachments.is_empty() {
-                self.view.attachment_drafts.remove(session_id);
-            } else {
-                self.view
-                    .attachment_drafts
-                    .insert(session_id.clone(), resp.restored_attachments);
-            }
+            self.view.store_background_restored_draft(
+                session_id,
+                text,
+                resp.restored_attachments,
+                false,
+            );
         }
         self.view.status_banner = Some(resp.banner);
     }
@@ -515,50 +504,17 @@ impl App {
         self.replica.update_summary(resp.session);
         if let Some(text) = resp.popped_text {
             if self.view.viewed_session_id() == Some(session_id) {
-                self.view.composer_editor.push_undo();
-                if self.view.composer_editor.text.is_empty() {
-                    self.view.composer_editor.set_text(text);
-                    self.view.composer_editor.cursor = self.view.composer_editor.text.len();
-                } else if !text.is_empty() {
-                    let cursor_pos = text.len();
-                    let merged = format!("{text}\n{}", self.view.composer_editor.text);
-                    self.view.composer_editor.set_text(merged);
-                    self.view.composer_editor.cursor = cursor_pos;
-                }
-                self.view.composer_editor.history_idx = None;
-                self.view.composer_editor.enter_insert_mode();
-                if !resp.popped_attachments.is_empty() {
-                    let existing = std::mem::take(&mut self.view.queued_attachments);
-                    self.view.queued_attachments = resp.popped_attachments;
-                    self.view.queued_attachments.extend(existing);
-                }
+                self.view
+                    .restore_or_prepend_queued_to_composer(text, resp.popped_attachments);
                 self.set_focus(FocusPane::CenterComposer);
                 self.view.scroll_offset_from_bottom = 0;
                 self.view.history_pinned_msg_id = None;
             } else {
-                if !text.is_empty() {
-                    let cursor_pos = text.len();
-                    match self.view.session_drafts.get_mut(session_id) {
-                        Some((existing, cursor)) if !existing.is_empty() => {
-                            *existing = format!("{text}\n{existing}");
-                            *cursor = cursor_pos;
-                        }
-                        _ => {
-                            self.view
-                                .session_drafts
-                                .insert(session_id.clone(), (text, cursor_pos));
-                        }
-                    }
-                }
-                if !resp.popped_attachments.is_empty() {
-                    let mut merged = resp.popped_attachments;
-                    if let Some(existing) = self.view.attachment_drafts.remove(session_id) {
-                        merged.extend(existing);
-                    }
-                    self.view
-                        .attachment_drafts
-                        .insert(session_id.clone(), merged);
-                }
+                self.view.prepend_background_queued_draft(
+                    session_id,
+                    text,
+                    resp.popped_attachments,
+                );
             }
         }
         self.view.status_banner = Some(resp.banner);
