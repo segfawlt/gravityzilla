@@ -6667,3 +6667,40 @@ async fn delete_moves_non_empty_to_trash_emits_undo_after_bundle_and_restores() 
 
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn pending_trash_blocks_orphan_transcript_removal_and_append() {
+    let paths = temp_paths("pending-trash-guard");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let sid = SessionId::from("sess-trash-race");
+    let jsonl = paths.state_dir.join("transcripts/sess-trash-race.jsonl");
+    fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+    fs::write(&jsonl, b"{\"id\":\"keep\"}\n").unwrap();
+
+    ctx.meta_store.write().pending_trash.insert(sid.clone());
+    ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+    let extra = ChatMessage {
+        id: "m-late".into(),
+        role: MessageRole::Assistant,
+        text: "late".into(),
+        thought: None,
+        created_at_ms: 20,
+        tool_calls: Vec::new(),
+        is_recovered: false,
+        telemetry: None,
+    };
+    ctx.append_transcript_if_exists(&sid, &[extra]).await;
+    assert_eq!(fs::read(&jsonl).unwrap(), b"{\"id\":\"keep\"}\n");
+
+    ctx.meta_store.write().pending_trash.remove(&sid);
+    ctx.remove_orphan_transcript_if_untrashed(&sid).await;
+    assert!(!jsonl.exists());
+
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

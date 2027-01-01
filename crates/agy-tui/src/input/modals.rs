@@ -1931,12 +1931,15 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         }
         KeyCode::Char('.') => {
             app.view.clear_drag_and_tooltip();
-            app.view.show_right_dock = !app.view.show_right_dock;
-            if !app.view.show_right_dock
-                && (app.view.focus == FocusPane::RightDock || app.view.fullscreen_btw)
-            {
-                app.set_focus(FocusPane::CenterComposer);
+            if app.view.fullscreen_btw {
                 app.view.fullscreen_btw = false;
+                app.view.show_right_dock = false;
+                app.set_focus(FocusPane::CenterComposer);
+                return Vec::new();
+            }
+            app.view.show_right_dock = !app.view.show_right_dock;
+            if !app.view.show_right_dock && app.view.focus == FocusPane::RightDock {
+                app.set_focus(FocusPane::CenterComposer);
             }
             Vec::new()
         }

@@ -465,14 +465,17 @@ impl TrashStore {
         let jsonl_dst = self
             .transcripts_dir
             .join(format!("{}.jsonl", target_sid.as_str()));
-        if !jsonl_dst.exists() {
-            move_path_nofollow(&bundle_dir.join("transcript.jsonl"), &jsonl_dst)?;
-        }
         let turns_dst = self
             .transcripts_dir
             .join(format!("{}.turns.json", target_sid.as_str()));
-        if !turns_dst.exists() {
-            move_path_nofollow(&bundle_dir.join("turns.json"), &turns_dst)?;
+        // Preflight destination paths before moving any file so restore never destroys the bundle.
+        for dst in [&jsonl_dst, &turns_dst] {
+            if fs::symlink_metadata(dst).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("restore destination already exists: {}", dst.display()),
+                ));
+            }
         }
         for artifact in &manifest.trashed_acp_artifacts {
             if !self.agy_product_dirs.contains(&artifact.product_dir) {
@@ -494,9 +497,31 @@ impl TrashStore {
                     continue;
                 }
                 let dst = artifact.product_dir.join(rel);
-                if fs::symlink_metadata(&dst).is_err() {
-                    move_path_nofollow(&acp_root.join(rel), &dst)?;
+                if fs::symlink_metadata(&dst).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("restore destination already exists: {}", dst.display()),
+                    ));
                 }
+            }
+        }
+        move_path_nofollow(&bundle_dir.join("transcript.jsonl"), &jsonl_dst)?;
+        move_path_nofollow(&bundle_dir.join("turns.json"), &turns_dst)?;
+        for artifact in &manifest.trashed_acp_artifacts {
+            if !self.agy_product_dirs.contains(&artifact.product_dir) {
+                continue;
+            }
+            let acp_root = bundle_dir.join("acp").join(artifact.product_idx.to_string());
+            for rel in &artifact.rel_paths {
+                if Path::new(rel).is_absolute()
+                    || rel.contains('\\')
+                    || rel.contains('\0')
+                    || rel.split('/').any(|seg| seg == "..")
+                {
+                    continue;
+                }
+                let dst = artifact.product_dir.join(rel);
+                move_path_nofollow(&acp_root.join(rel), &dst)?;
             }
         }
         fs::remove_dir_all(&bundle_dir)?;
@@ -723,6 +748,31 @@ conn.close()
         let err = store.restore_session(&SessionId::from("sess-a")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(bundle.exists(), "failed restore must preserve trash bundle");
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn restore_fails_with_already_exists_and_preserves_bundle() {
+        let state_dir = unique_dir("exists");
+        let transcripts = state_dir.join("transcripts");
+        fs::create_dir_all(&transcripts).unwrap();
+        let src_jsonl = transcripts.join("sess-c.jsonl");
+        fs::write(&src_jsonl, b"{\"id\":\"orig\"}\n").unwrap();
+
+        let store = TrashStore::with_product_dirs(state_dir.clone(), Vec::new());
+        store
+            .trash_session(make_persisted("sess-c", "C", None), None, None, 100)
+            .await
+            .unwrap();
+        fs::write(&src_jsonl, b"{\"id\":\"stale\"}\n").unwrap();
+
+        let err = store.restore_session(&SessionId::from("sess-c")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let bundle = store.trash_dir().join("sess-c");
+        assert!(bundle.exists(), "failed restore must preserve trash bundle");
+        assert_eq!(fs::read(bundle.join("transcript.jsonl")).unwrap(), b"{\"id\":\"orig\"}\n");
+        assert_eq!(fs::read(&src_jsonl).unwrap(), b"{\"id\":\"stale\"}\n");
 
         let _ = fs::remove_dir_all(&state_dir);
     }

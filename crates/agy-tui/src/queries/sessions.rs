@@ -532,7 +532,6 @@ pub fn build_switcher_items(
                 ("triage", "Open Triage DAG editor"),
                 ("inbox", "Open persistent Toast Inbox"),
                 ("keys", "Open keymap help overlay"),
-                ("lock", "Toggle session model lock"),
                 ("close", "Close active session (8s Undo)"),
                 ("trash", "Browse deleted sessions in trash (7d)"),
                 ("quit", "Quit agy-tui client"),

@@ -113,7 +113,7 @@ systemctl --user daemon-reload && systemctl --user enable --now agy-hub.socket
 | `Alt+I` | Open the toast inbox |
 | `Alt+A` | Accept the active permission toast action |
 | `Alt+D` | Deny the active permission toast action |
-| `Alt+Z` | Undo the active archive toast action |
+| `Alt+Z` | Undo the active close/trash toast action |
 
 ### Verification
 

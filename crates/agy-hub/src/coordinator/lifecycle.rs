@@ -8,7 +8,7 @@ use agy_core::security::validate_worktree_slug;
 use agy_protocol::session::{
     BtwTab, ChatMessage, EffortLevel, GitSummary, LifecycleState, MarginPreview, MarginSummary,
     MessageRole, PermissionMode, ProviderKind, SessionDetailEnvelope, SessionId, SessionPhase,
-    SessionSummaryLite,
+    SessionSummaryLite, ToastRecord, ToastSeverity,
 };
 use agy_protocol::triage::{TriageActor, TriageMeta};
 use agy_protocol::wire::{CreateSessionRequest, HubPayload, OpenWebChatRequest};
@@ -677,7 +677,7 @@ impl AppContext {
             meta_cut
         else {
             drop(t_guard);
-            let _ = self.transcript_store.remove_session_transcript(&sid).await;
+            self.remove_orphan_transcript_if_untrashed(&sid).await;
             return Err(CoordinatorErr::not_found());
         };
         let page = match t_guard.snapshot_page(limit, before_id.filter(|s| !s.is_empty())) {
@@ -801,6 +801,9 @@ impl AppContext {
             let (child_pid, gw_cancel_tx) = abort_session_runtime(self, &sid);
             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
             meta.remove_session(&sid);
+            if should_trash {
+                meta.pending_trash.insert(sid.clone());
+            }
             let _ = TriageDag::prune_on_archive_or_delete(&mut meta, &sid, now);
 
             meta.emit(HubPayload::SessionRemoved {
@@ -869,6 +872,7 @@ impl AppContext {
                     let toast_now = now_ms();
                     let undo_inbox = {
                         let mut meta = self.meta_store.write();
+                        meta.pending_trash.remove(&sid);
                         let undo_token = meta.alloc_id("undo");
                         let ev = meta.toast_engine.register_undo_delete(
                             &id,
@@ -884,6 +888,30 @@ impl AppContext {
                 }
                 Err(err) => {
                     eprintln!("warn: failed to move session {id} to trash: {err}");
+                    let toast_now = now_ms();
+                    let err_inbox = {
+                        let mut meta = self.meta_store.write();
+                        meta.pending_trash.remove(&sid);
+                        let tid = meta.alloc_id("tst");
+                        let ev = meta.toast_engine.upsert(ToastRecord {
+                            id: tid,
+                            dedupe_key: Some(format!("trash-err:{id}")),
+                            session_id: Some(id.clone()),
+                            severity: ToastSeverity::Error,
+                            title: "Failed to move session to trash".into(),
+                            body: format!("Transcript files were left on disk: {err}"),
+                            progress_pct: None,
+                            repeat_count: 1,
+                            actions: Vec::new(),
+                            created_at_ms: toast_now,
+                            updated_at_ms: toast_now,
+                            expires_at_ms: Some(toast_now + 8_000),
+                            resolved: false,
+                        });
+                        meta.emit(HubPayload::Toast { event: ev });
+                        meta.toast_engine.inbox()
+                    };
+                    self.persist_inbox_snapshot(&err_inbox);
                 }
             }
         } else {

@@ -12402,3 +12402,32 @@ fn retire_archive_switcher_sidebar_and_trash_modal_behavior() {
         HubCommand::ReplyToastAction { toast_id, .. } if toast_id == "undo:b"
     ));
 }
+
+#[test]
+fn leader_dot_exits_fullscreen_btw_and_command_palette_omits_lock() {
+    let mut app = seed_app(vec![sample_session("s1", 1, "Main")]);
+    app.view.show_right_dock = false;
+    app.view.fullscreen_btw = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+
+    let _ = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+        1_000,
+    );
+    assert!(!app.view.fullscreen_btw);
+    assert!(!app.view.show_right_dock);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    app.open_switcher(">", 1_010);
+    let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            crate::state::view::DisplaySwitcherItem::ActionCmd { id, label }
+                if *id == "lock" || label.to_ascii_lowercase().contains("lock")
+        )),
+        "command palette must not expose removed model lock"
+    );
+}
