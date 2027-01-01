@@ -958,9 +958,9 @@ pub fn render_center_chat(
     now_ms: u64,
     include_inline_quota_footer: bool,
     hit_map: &mut UiHitMap,
-) {
+) -> Option<usize> {
     if area.height < 6 || area.width < 4 {
-        return;
+        return None;
     }
     let p = &th.palette;
     let show_keys = shortcuts_visible(view, modal);
@@ -1478,7 +1478,9 @@ pub fn render_center_chat(
     }
 
     hit_map.pane_rects[1] = transcript_rect;
+    hit_map.pane_visible_start[1] = start_line;
     hit_map.pane_lines[1] = plain_lines;
+    hit_map.pane_doc_lines[1] = rows.into_iter().map(|r| r.plain).collect();
     hit_map.code_copy_hitboxes.extend(copy_hitboxes);
     hit_map.code_copy_block_ids.extend(copy_block_ids);
     hit_map.details_hitboxes.extend(details_hitboxes);
@@ -1509,7 +1511,7 @@ pub fn render_center_chat(
     render_toasts(frame, chunks[0], replica, view, modal, th, now_ms, hit_map);
 
     let gutter_rect = inner_h_margin(chunks[1]);
-    if view.scroll_offset_from_bottom > 0 && gutter_rect.width > 0 {
+    if clamped_offset > 0 && gutter_rect.width > 0 {
         let label = if show_keys {
             " ↓ Jump to latest message · Ctrl+End "
         } else {
@@ -1747,6 +1749,8 @@ pub fn render_center_chat(
             hit_map,
         );
     }
+
+    (!is_hydrating_active).then_some(max_offset)
 }
 
 fn render_footer_bar(

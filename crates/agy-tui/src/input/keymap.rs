@@ -375,6 +375,14 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         };
     }
 
+    if key.code == KeyCode::Esc && app.view.drag_selection.active {
+        let was_dragged = app.view.drag_selection.is_dragged();
+        app.view.drag_selection.active = false;
+        if was_dragged {
+            return Vec::new();
+        }
+    }
+
     if alt
         && matches!(key.code, KeyCode::Enter)
         && app.view.focus == FocusPane::CenterComposer
@@ -441,6 +449,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.toggle_sessions_sidebar) || key_matches(&key, "alt+shift+h") {
+        app.view.clear_drag_and_tooltip();
         app.view.show_left_sidebar = !app.view.show_left_sidebar;
         if !app.view.show_left_sidebar && app.view.focus == FocusPane::LeftSessions {
             app.set_focus(FocusPane::CenterComposer);
@@ -449,6 +458,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.toggle_margin_sidebar) || key_matches(&key, "alt+shift+l") {
+        app.view.clear_drag_and_tooltip();
         if app.view.fullscreen_btw {
             app.view.fullscreen_btw = false;
             app.view.show_right_dock = false;

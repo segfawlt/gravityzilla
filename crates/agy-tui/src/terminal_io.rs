@@ -3,9 +3,10 @@ use agy_protocol::session::AttachmentPayload;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, ModifierKeyCode,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, ModifierKeyCode, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -299,6 +300,7 @@ pub(crate) fn restore_terminal_from_atomics() -> bool {
     }
     let _ = execute!(
         stdout,
+        DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
@@ -343,7 +345,8 @@ impl TerminalGuard {
                 stdout,
                 EnterAlternateScreen,
                 EnableMouseCapture,
-                EnableBracketedPaste
+                EnableBracketedPaste,
+                EnableFocusChange
             ) {
                 let _ = restore_terminal_from_atomics();
                 return Err(e);
@@ -392,6 +395,7 @@ impl TerminalGuard {
         if self.caps.is_tty {
             let _ = execute!(
                 stdout,
+                DisableFocusChange,
                 DisableBracketedPaste,
                 DisableMouseCapture,
                 LeaveAlternateScreen

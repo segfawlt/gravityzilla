@@ -1256,12 +1256,15 @@ fn render_margin_body(
 
     let max_scroll = lines.len().saturating_sub(avail_h);
     let scroll = view.margin_scroll.min(max_scroll);
-    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
-    hit_map.pane_rects[2] = area;
-    hit_map.pane_lines[2] = visible
+    let doc_plain: Vec<String> = lines
         .iter()
         .map(|l| line_plain_text(l).trim_end().to_string())
         .collect();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
+    hit_map.pane_rects[2] = area;
+    hit_map.pane_visible_start[2] = scroll;
+    hit_map.pane_lines[2] = doc_plain[scroll..].to_vec();
+    hit_map.pane_doc_lines[2] = doc_plain;
     frame.render_widget(Paragraph::new(visible).style(th.canvas_style()), area);
     max_scroll
 }
@@ -1540,7 +1543,9 @@ fn render_btw_body(
         slice_lines.push(row.line.clone());
     }
     hit_map.pane_rects[2] = area;
+    hit_map.pane_visible_start[2] = start;
     hit_map.pane_lines[2] = plain_lines;
+    hit_map.pane_doc_lines[2] = rows.into_iter().map(|r| r.plain).collect();
     frame.render_widget(Paragraph::new(slice_lines).style(th.canvas_style()), area);
     max_off
 }

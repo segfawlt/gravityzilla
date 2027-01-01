@@ -323,6 +323,8 @@ pub fn render_history_body(
 
     if area.width == 0 || area.height == 0 {
         hit_map.pane_lines[2].clear();
+        hit_map.pane_doc_lines[2].clear();
+        hit_map.pane_visible_start[2] = 0;
         return (0, 0);
     }
 
@@ -363,10 +365,12 @@ pub fn render_history_body(
             ]));
             out
         };
+        hit_map.pane_visible_start[2] = 0;
         hit_map.pane_lines[2] = lines
             .iter()
             .map(|l| line_plain_text(l).trim_end().to_string())
             .collect();
+        hit_map.pane_doc_lines[2] = hit_map.pane_lines[2].clone();
         frame.render_widget(Paragraph::new(lines).style(th.canvas_style()), area);
         return (0, 0);
     }
@@ -666,10 +670,12 @@ pub fn render_history_body(
         rendered_lines.push(cue);
     }
 
+    hit_map.pane_visible_start[2] = 0;
     hit_map.pane_lines[2] = rendered_lines
         .iter()
         .map(|l| line_plain_text(l).trim_end().to_string())
         .collect();
+    hit_map.pane_doc_lines[2] = hit_map.pane_lines[2].clone();
     frame.render_widget(Paragraph::new(rendered_lines).style(th.canvas_style()), area);
     (win.max_scroll, model.prompts.len())
 }

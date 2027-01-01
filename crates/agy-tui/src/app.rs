@@ -514,6 +514,10 @@ impl App {
         crate::reduce::action::scroll_by(self, delta, col, row);
     }
 
+    pub fn cancel_pointer_drags(&mut self) {
+        self.view.cancel_divider_drag();
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<HubCommand> {
         crate::input::mouse::handle_mouse(self, mouse)
     }

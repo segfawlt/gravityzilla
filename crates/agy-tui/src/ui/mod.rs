@@ -266,6 +266,7 @@ pub fn render(
     now_ms: u64,
 ) -> FrameOutput {
     let mut hit_map = UiHitMap::default();
+    let mut chat_max_scroll = None;
     let mut margin_max_scroll = None;
     let mut history_max_scroll = None;
     let mut history_prompt_count = None;
@@ -276,6 +277,7 @@ pub fn render(
     if area.width == 0 || area.height == 0 {
         return FrameOutput {
             hit_map,
+            chat_max_scroll,
             margin_max_scroll,
             history_max_scroll,
             history_prompt_count,
@@ -358,7 +360,7 @@ pub fn render(
         }
         if let Some(right) = slots.right {
             // Render center chat before right dock so History reads same-frame turn spans.
-            chat_pane::render_center_chat(
+            chat_max_scroll = chat_pane::render_center_chat(
                 frame,
                 slots.center,
                 replica,
@@ -385,7 +387,7 @@ pub fn render(
             btw_max_scroll = metrics.btw_max_scroll;
         } else {
             let inline_quota = view.show_right_dock && area.height >= 16;
-            chat_pane::render_center_chat(
+            chat_max_scroll = chat_pane::render_center_chat(
                 frame,
                 slots.center,
                 replica,
@@ -414,7 +416,7 @@ pub fn render(
     }
 
     if view.drag_selection.is_dragged() {
-        apply_drag_highlight(frame, &view.drag_selection);
+        apply_drag_highlight(frame, &view.drag_selection, &hit_map);
     }
 
     if !modal.is_open() {
@@ -435,6 +437,7 @@ pub fn render(
 
     FrameOutput {
         hit_map,
+        chat_max_scroll,
         margin_max_scroll,
         history_max_scroll,
         history_prompt_count,
@@ -444,13 +447,23 @@ pub fn render(
     }
 }
 
-fn apply_drag_highlight(frame: &mut Frame, sel: &PaneDragSelection) {
+fn apply_drag_highlight(frame: &mut Frame, sel: &PaneDragSelection, hit_map: &UiHitMap) {
+    let pane_idx = ClientViewState::pane_index(sel.pane);
+    let rect = hit_map.pane_rects[pane_idx];
+    if rect.width == 0
+        || rect.height == 0
+        || rect.x != sel.bounds.x
+        || rect.width != sel.bounds.width
+    {
+        return;
+    }
+    let vis_start = hit_map.pane_visible_start[pane_idx];
     let buf = frame.buffer_mut();
-    let max_x = sel.bounds.x.saturating_add(sel.bounds.width).min(buf.area.width);
-    let max_y = sel.bounds.y.saturating_add(sel.bounds.height).min(buf.area.height);
-    for y in sel.bounds.y..max_y {
-        for x in sel.bounds.x..max_x {
-            if sel.contains_cell(x, y) {
+    let max_x = rect.x.saturating_add(rect.width).min(buf.area.width);
+    let max_y = rect.y.saturating_add(rect.height).min(buf.area.height);
+    for y in rect.y..max_y {
+        for x in rect.x..max_x {
+            if sel.contains_cell_at_in(rect, x, y, vis_start) {
                 buf[(x, y)].modifier.insert(Modifier::REVERSED);
             }
         }

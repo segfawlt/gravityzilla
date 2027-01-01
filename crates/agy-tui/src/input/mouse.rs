@@ -5,8 +5,8 @@ use ratatui::layout::Rect;
 use crate::app::{App, HubCommand};
 use crate::state::modal::{AppModal, TriageEditorField};
 use crate::state::view::{
-    FocusPane, HistoryHit, PaneDragSelection, PaneId, RightDockMode, RightDockTabHit,
-    TriageEditorHit,
+    ClientViewState, FocusPane, HistoryHit, PaneDragSelection, PaneId, RightDockMode,
+    RightDockTabHit, TriageEditorHit,
 };
 use crate::widgets::picker_state::PickerConfigTab;
 
@@ -627,10 +627,17 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 } else {
                     app.set_focus(fp);
                 }
-                if let Some(sel) = PaneDragSelection::begin(pane_id, rect, col, row) {
+                let pane_idx = ClientViewState::pane_index(pane_id);
+                let vis_start = app.view.hit_map.pane_visible_start[pane_idx];
+                if let Some(sel) = PaneDragSelection::begin_at(pane_id, rect, col, row, vis_start) {
                     app.view.drag_selection = sel;
                 }
             }
+            Vec::new()
+        }
+        MouseEventKind::Down(MouseButton::Middle | MouseButton::Right) => {
+            app.view.drag_selection.active = false;
+            app.view.cancel_divider_drag();
             Vec::new()
         }
         MouseEventKind::Drag(MouseButton::Left) => {
@@ -696,7 +703,40 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 return Vec::new();
             }
             if app.view.drag_selection.active {
-                let _ = app.view.drag_selection.update_drag(col, row);
+                let pane = app.view.drag_selection.pane;
+                let pane_idx = ClientViewState::pane_index(pane);
+                let live_bounds = app.view.hit_map.pane_rects[pane_idx];
+                let bounds = if live_bounds.width > 0
+                    && live_bounds.height > 0
+                    && live_bounds.x == app.view.drag_selection.bounds.x
+                    && live_bounds.width == app.view.drag_selection.bounds.width
+                {
+                    app.view.drag_selection.bounds = live_bounds;
+                    live_bounds
+                } else {
+                    app.view.drag_selection.active = false;
+                    return Vec::new();
+                };
+                let max_row = bounds.y.saturating_add(bounds.height.saturating_sub(1));
+                let edge = if row < bounds.y {
+                    -1isize
+                } else if row > max_row {
+                    1isize
+                } else {
+                    0isize
+                };
+                let no_scroll_drag = pane == PaneId::LeftSessions
+                    || (pane == PaneId::RightMargin
+                        && app.view.right_dock_mode == RightDockMode::History);
+                if edge != 0 && !no_scroll_drag {
+                    crate::reduce::action::scroll_by(app, edge, bounds.x, bounds.y);
+                }
+                let vis_start = app.view.projected_pane_visible_start(pane);
+                let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+                let _ = app
+                    .view
+                    .drag_selection
+                    .update_drag_at(col, row, vis_start, doc_len);
             }
             Vec::new()
         }
@@ -729,19 +769,24 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 return Vec::new();
             }
             if app.view.drag_selection.active {
-                let _ = app.view.drag_selection.update_drag(col, row);
+                let pane = app.view.drag_selection.pane;
+                let pane_idx = ClientViewState::pane_index(pane);
+                let vis_start = app.view.projected_pane_visible_start(pane);
+                let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+                let _ = app
+                    .view
+                    .drag_selection
+                    .update_drag_at(col, row, vis_start, doc_len);
                 let release_col = app.view.drag_selection.head_col;
                 let release_row = app.view.drag_selection.head_row;
                 let sel_bounds = app.view.drag_selection.bounds;
                 let selected = if app.view.drag_selection.is_dragged() {
-                    let pane_idx = match app.view.drag_selection.pane {
-                        PaneId::LeftSessions => 0,
-                        PaneId::CenterChat | PaneId::ModalPreview => 1,
-                        PaneId::RightMargin | PaneId::BtwPane => 2,
+                    let source = if app.view.hit_map.pane_doc_lines[pane_idx].is_empty() {
+                        &app.view.hit_map.pane_lines[pane_idx]
+                    } else {
+                        &app.view.hit_map.pane_doc_lines[pane_idx]
                     };
-                    app.view
-                        .drag_selection
-                        .extract_text(&app.view.hit_map.pane_lines[pane_idx])
+                    app.view.drag_selection.extract_text(source)
                 } else {
                     String::new()
                 };
@@ -753,32 +798,59 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             }
             Vec::new()
         }
-        MouseEventKind::ScrollUp => {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                -3isize
+            } else {
+                3isize
+            };
             if app.view.fullscreen_board && !app.modal.is_open() {
+                app.view.copy_tooltip = None;
                 if app.view.board_margin_peek_open {
-                    app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_sub(3);
+                    app.view.board_margin_scroll = if delta < 0 {
+                        app.view.board_margin_scroll.saturating_sub(3)
+                    } else {
+                        app.view.board_margin_scroll.saturating_add(3)
+                    };
                 } else {
                     let base = app.view.hit_map.board_rendered_scroll_y;
                     app.view.board_scroll_follow_cursor = false;
-                    app.view.board_scroll_y = base.saturating_sub(3);
+                    app.view.board_scroll_y = if delta < 0 {
+                        base.saturating_sub(3)
+                    } else {
+                        base.saturating_add(3).min(app.view.hit_map.board_max_scroll_y)
+                    };
                 }
-            } else {
-                crate::reduce::action::scroll_by(app, -3, col, row);
-            }
-            Vec::new()
-        }
-        MouseEventKind::ScrollDown => {
-            if app.view.fullscreen_board && !app.modal.is_open() {
-                if app.view.board_margin_peek_open {
-                    app.view.board_margin_scroll = app.view.board_margin_scroll.saturating_add(3);
+            } else if app.view.drag_selection.active && !app.modal.is_open() {
+                app.view.copy_tooltip = None;
+                let pane = app.view.drag_selection.pane;
+                let pane_idx = ClientViewState::pane_index(pane);
+                let b = app.view.hit_map.pane_rects[pane_idx];
+                if b.width == 0
+                    || b.height == 0
+                    || b.x != app.view.drag_selection.bounds.x
+                    || b.width != app.view.drag_selection.bounds.width
+                {
+                    app.view.drag_selection.active = false;
+                    crate::reduce::action::scroll_by(app, delta, col, row);
+                } else if pane == PaneId::LeftSessions
+                    || (pane == PaneId::RightMargin
+                        && app.view.right_dock_mode == RightDockMode::History)
+                {
+                    app.view.drag_selection.active = false;
+                    crate::reduce::action::scroll_by(app, delta, b.x, b.y);
                 } else {
-                    let base = app.view.hit_map.board_rendered_scroll_y;
-                    let max_s = app.view.hit_map.board_max_scroll_y;
-                    app.view.board_scroll_follow_cursor = false;
-                    app.view.board_scroll_y = base.saturating_add(3).min(max_s);
+                    app.view.drag_selection.bounds = b;
+                    crate::reduce::action::scroll_by(app, delta, b.x, b.y);
+                    let vis_start = app.view.projected_pane_visible_start(pane);
+                    let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+                    let _ = app
+                        .view
+                        .drag_selection
+                        .update_drag_at(col, row, vis_start, doc_len);
                 }
             } else {
-                crate::reduce::action::scroll_by(app, 3, col, row);
+                crate::reduce::action::scroll_by(app, delta, col, row);
             }
             Vec::new()
         }

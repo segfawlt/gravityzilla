@@ -63,6 +63,7 @@ pub(crate) fn select_viewed_session(app: &mut App,
         app.view.left_cursor_idx = pos;
     }
     // R3: Switching viewed session NEVER deletes blank sessions (`!touched && message_count == 0`).
+    app.view.clear_drag_and_tooltip();
     app.view.switch_session_draft(Some(session_id));
     app.view.scroll_offset_from_bottom = 0;
     app.view.margin_scroll = 0;

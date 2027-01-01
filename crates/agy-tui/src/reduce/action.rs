@@ -97,6 +97,22 @@ pub fn coalesce_batch_commands(cmds: Vec<HubCommand>) -> Vec<HubCommand> {
 pub(crate) fn apply_frame_output(app: &mut App, output: FrameOutput) {
     app.view.last_detail_key = output.hit_map.last_detail_key.clone();
     app.view.hit_map = output.hit_map;
+    if let Some(max) = output.chat_max_scroll {
+        app.view.scroll_offset_from_bottom = app.view.scroll_offset_from_bottom.min(max);
+    }
+    if app.view.drag_selection.active {
+        let idx = crate::state::view::ClientViewState::pane_index(app.view.drag_selection.pane);
+        let live = app.view.hit_map.pane_rects[idx];
+        let old = app.view.drag_selection.bounds;
+        if live.width == 0 || live.height == 0 || live.x != old.x || live.width != old.width {
+            app.view.drag_selection.active = false;
+        } else if live != old {
+            app.view.drag_selection.bounds = live;
+            let max_row = live.y.saturating_add(live.height - 1);
+            app.view.drag_selection.head_row =
+                app.view.drag_selection.head_row.clamp(live.y, max_row);
+        }
+    }
     if let Some(max) = output.margin_max_scroll {
         app.view.last_margin_max_scroll = Some(max);
         app.view.margin_scroll = app.view.margin_scroll.min(max);
@@ -227,6 +243,7 @@ pub(crate) fn focus_btw_dock(app: &mut App) {
     if app.view.fullscreen_board || app.view.board_only {
         return;
     }
+    app.view.clear_drag_and_tooltip();
     app.view.show_right_dock = true;
     app.view.right_dock_mode = RightDockMode::Btw;
     if app.view.hit_map.frame_width > 0 && app.view.hit_map.frame_width < 80 {
@@ -248,6 +265,7 @@ pub(crate) fn open_delete_active_or_close_draft(app: &mut App, now_ms: u64) -> V
 }
 
 pub(crate) fn exit_fullscreen_btw(app: &mut App) {
+    app.view.clear_drag_and_tooltip();
     app.view.fullscreen_btw = false;
     if app.view.focus == FocusPane::RightDock && !pane_is_visible(app, FocusPane::RightDock) {
         app.set_focus(FocusPane::CenterComposer);
@@ -258,6 +276,7 @@ pub(crate) fn toggle_btw_dock(app: &mut App) {
     if app.view.fullscreen_board || app.view.board_only {
         return;
     }
+    app.view.clear_drag_and_tooltip();
     if app.view.fullscreen_btw {
         app.view.fullscreen_btw = false;
         app.view.right_dock_mode = RightDockMode::Margin;
@@ -1130,9 +1149,22 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
             }
         }
         _ => {
+            app.view.copy_tooltip = None;
             let over_left = crate::input::mouse::rect_contains(app.view.hit_map.pane_rects[0], col, row);
             let over_right = crate::input::mouse::rect_contains(app.view.hit_map.pane_rects[2], col, row);
-            if over_left {
+            if app.view.fullscreen_btw
+                || (over_right && app.view.right_dock_mode == RightDockMode::Btw)
+            {
+                if delta < 0 {
+                    let next = app.view.btw_scroll.saturating_add(delta.unsigned_abs());
+                    app.view.btw_scroll = match app.view.last_btw_max_scroll {
+                        Some(max) => next.min(max),
+                        None => next,
+                    };
+                } else {
+                    app.view.btw_scroll = app.view.btw_scroll.saturating_sub(delta as usize);
+                }
+            } else if over_left {
                 if delta < 0 {
                     app.view.left_scroll =
                         app.view.left_scroll.saturating_sub(delta.unsigned_abs());
@@ -1145,12 +1177,11 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                 }
             } else if over_right {
                 let (target, max_opt) = match app.view.right_dock_mode {
-                    RightDockMode::Btw => (&mut app.view.btw_scroll, app.view.last_btw_max_scroll),
                     RightDockMode::History => (
                         &mut app.view.history_scroll,
                         app.view.last_history_max_scroll,
                     ),
-                    RightDockMode::Margin => (
+                    RightDockMode::Margin | RightDockMode::Btw => (
                         &mut app.view.margin_scroll,
                         app.view.last_margin_max_scroll,
                     ),

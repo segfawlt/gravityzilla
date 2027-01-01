@@ -932,47 +932,58 @@ pub fn render_triage_sidebar(
     }
     let end = (scroll + view_h).min(rows.len());
 
+    let mut doc_plain = Vec::with_capacity(rows.len());
     let mut out_lines = Vec::with_capacity(end.saturating_sub(scroll));
     let mut plain = Vec::with_capacity(end.saturating_sub(scroll));
     let mut hitboxes = Vec::new();
     let mut close_hitboxes = Vec::new();
-    for (rel_y, row) in rows[scroll..end].iter().enumerate() {
-        if let Some((sid, is_clickable, has_close)) = &row.hit {
-            let (padded, clean) =
-                pad_line_full_width(row.line.clone(), inner_w, row.line.style, p.no_bg, true);
-            plain.push(clean);
-            if *is_clickable {
-                let row_y = body_inner.y + rel_y as u16;
-                hitboxes.push((
-                    Rect {
-                        x: body_inner.x,
-                        y: row_y,
-                        width: body_inner.width,
-                        height: 1,
-                    },
-                    sid.clone(),
-                ));
-                if *has_close && inner_w >= 1 {
-                    close_hitboxes.push((
+    for (abs_y, row) in rows.iter().enumerate() {
+        if abs_y >= scroll && abs_y < end {
+            let rel_y = abs_y - scroll;
+            if let Some((sid, is_clickable, has_close)) = &row.hit {
+                let (padded, clean) =
+                    pad_line_full_width(row.line.clone(), inner_w, row.line.style, p.no_bg, true);
+                doc_plain.push(clean.clone());
+                plain.push(clean);
+                if *is_clickable {
+                    let row_y = body_inner.y + rel_y as u16;
+                    hitboxes.push((
                         Rect {
-                            x: body_inner.x + (inner_w - 1) as u16,
+                            x: body_inner.x,
                             y: row_y,
-                            width: 1,
+                            width: body_inner.width,
                             height: 1,
                         },
                         sid.clone(),
                     ));
+                    if *has_close && inner_w >= 1 {
+                        close_hitboxes.push((
+                            Rect {
+                                x: body_inner.x + (inner_w - 1) as u16,
+                                y: row_y,
+                                width: 1,
+                                height: 1,
+                            },
+                            sid.clone(),
+                        ));
+                    }
                 }
+                out_lines.push(padded);
+            } else {
+                let clean = line_plain_text(&row.line).trim_end().to_string();
+                doc_plain.push(clean.clone());
+                plain.push(clean);
+                out_lines.push(row.line.clone());
             }
-            out_lines.push(padded);
         } else {
-            plain.push(line_plain_text(&row.line).trim_end().to_string());
-            out_lines.push(row.line.clone());
+            doc_plain.push(line_plain_text(&row.line).trim_end().to_string());
         }
     }
 
     hit_map.pane_rects[0] = body_inner;
+    hit_map.pane_visible_start[0] = scroll;
     hit_map.pane_lines[0] = plain;
+    hit_map.pane_doc_lines[0] = doc_plain;
     hit_map.left_card_hitboxes = hitboxes;
     hit_map.left_close_hitboxes = close_hitboxes;
 

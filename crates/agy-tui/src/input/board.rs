@@ -29,6 +29,7 @@ pub(crate) fn maybe_load_cursor_margin(app: &App) -> Option<HubCommand> {
 }
 
 pub(crate) fn close_fullscreen_board(app: &mut App) {
+    app.view.clear_drag_and_tooltip();
     app.view.fullscreen_board = false;
     app.view.board_visual.clear();
     app.view.board_filter_open = false;
@@ -57,6 +58,7 @@ pub(crate) fn toggle_fullscreen_btw(app: &mut App) {
 
 pub(crate) fn toggle_session_board(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
     if !app.view.fullscreen_board {
+        app.view.clear_drag_and_tooltip();
         app.view.fullscreen_board = true;
         app.view.fullscreen_btw = false;
         app.view.board_scroll_follow_cursor = true;
