@@ -14,7 +14,7 @@ use agy_protocol::wire::{
 
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
-use crate::state::view::{ClientViewState, DisplaySwitcherItem};
+use crate::state::view::{BoardViewMode, ClientViewState, DisplaySwitcherItem};
 use crate::widgets::switcher_state::{
     SwitcherMode, parse_switcher_query, should_auto_reap_on_switch_away,
 };
@@ -1130,4 +1130,55 @@ pub fn board_selection_order(
         }
     }
     ids
+}
+
+pub fn initial_board_focus_id(
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    hier: &BoardHierarchy,
+) -> Option<SessionId> {
+    let is_ltree = view.board_view_mode == BoardViewMode::LTree;
+    let first_in_col = |target: BoardColumn, require_heavy: bool| -> Option<SessionId> {
+        let matches = |id: &SessionId| {
+            replica.sessions.get(id).is_some_and(|s| {
+                derive_board_column(s) == Some(target) && (!require_heavy || s.triage.heavy_next)
+            })
+        };
+        if is_ltree {
+            return hier.ltree_order.iter().find(|id| matches(id)).cloned();
+        }
+        let col_idx = board_column_index(target)?;
+        for repo in &hier.repos {
+            if repo.folded {
+                continue;
+            }
+            for sr in &repo.subrows {
+                if let Some(ref id) = sr.cells[col_idx]
+                    && matches(id)
+                {
+                    return Some(id.clone());
+                }
+            }
+        }
+        None
+    };
+
+    first_in_col(BoardColumn::NeedsDecision, true)
+        .or_else(|| first_in_col(BoardColumn::Later, true))
+        .or_else(|| first_in_col(BoardColumn::NeedsDecision, false))
+        .or_else(|| {
+            view.viewed_session_id()
+                .filter(|id| hier.visible_ids.contains(id))
+                .cloned()
+        })
+        .or_else(|| {
+            if is_ltree {
+                hier.ltree_order.first().cloned()
+            } else {
+                BOARD_MAIN_COLUMNS
+                    .iter()
+                    .find_map(|&col| first_in_col(col, false))
+                    .or_else(|| hier.visible_ids.first().cloned())
+            }
+        })
 }
