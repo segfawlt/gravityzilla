@@ -248,6 +248,19 @@ pub struct SidebarFolderMeta {
     pub worktree: Option<String>,
 }
 
+fn split_dot_worktree_ref(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+    let slug = path.file_name().filter(|s| !s.is_empty())?;
+    let wt_dir = path.parent()?;
+    if wt_dir.file_name() != Some(std::ffi::OsStr::new(".worktrees")) {
+        return None;
+    }
+    let repo_root = wt_dir.parent()?;
+    if repo_root.as_os_str().is_empty() || repo_root == Path::new("/") {
+        return None;
+    }
+    Some((repo_root, slug))
+}
+
 fn sidebar_folder_identity(
     s: &SessionSummaryLite,
     view: &ClientViewState,
@@ -790,17 +803,96 @@ pub struct BoardHierarchy {
     pub transitive_dependents: HashMap<SessionId, usize>,
 }
 
-pub fn board_repo_key(s: &SessionSummaryLite) -> String {
-    let trimmed = s.repo_group.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
+pub fn board_folder_and_worktree(s: &SessionSummaryLite) -> (String, Option<String>) {
+    let raw = s.cwd.trim();
+    let rg = s.repo_group.trim();
+    if !raw.is_empty() {
+        let is_clean = !raw.starts_with("./")
+            && !raw.starts_with("../")
+            && !raw.contains("/./")
+            && !raw.contains("/../")
+            && !raw.ends_with("/.")
+            && !raw.ends_with("/..")
+            && !raw.ends_with('/')
+            && !raw.contains("//")
+            && !raw.contains('\\');
+        let norm: std::borrow::Cow<'_, Path> = if is_clean {
+            std::borrow::Cow::Borrowed(Path::new(raw))
+        } else {
+            std::borrow::Cow::Owned(normalize_lexical_path(Path::new(raw)))
+        };
+        if let Some((repo_root, slug)) = split_dot_worktree_ref(&norm) {
+            let folder = repo_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if !rg.is_empty() {
+                        rg.to_string()
+                    } else {
+                        repo_root.to_string_lossy().into_owned()
+                    }
+                });
+            return (folder, Some(slug.to_string_lossy().into_owned()));
+        }
+        if let Some(primary) = s
+            .git
+            .primary_repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let primary_norm = normalize_lexical_path(Path::new(primary));
+            if primary_norm != *norm
+                && let Some(folder) = primary_norm
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+            {
+                let wt = s
+                    .git
+                    .worktree_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        norm.file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                    });
+                return (folder.to_string(), wt);
+            }
+        }
+        let cwd_base = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty());
+        if !rg.is_empty() {
+            if cwd_base.is_some_and(|b| b != rg) {
+                return (rg.to_string(), cwd_base.map(str::to_string));
+            }
+            return (rg.to_string(), None);
+        }
+        if let Some(base) = cwd_base {
+            return (base.to_string(), None);
+        }
+        return (raw.to_string(), None);
     }
-    Path::new(&s.cwd)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(&s.cwd)
-        .to_string()
+    if !rg.is_empty() {
+        return (rg.to_string(), None);
+    }
+    (String::new(), None)
+}
+
+pub fn board_repo_key(s: &SessionSummaryLite) -> String {
+    board_folder_and_worktree(s).0
+}
+
+pub fn board_worktree_tag(s: &SessionSummaryLite) -> Option<String> {
+    board_folder_and_worktree(s).1
 }
 
 fn board_worktree_slug(s: &SessionSummaryLite) -> &str {
@@ -859,6 +951,10 @@ fn compute_transitive_dependents(
     }
     let mut counts = HashMap::with_capacity(active_by_id.len());
     for root in active_by_id.keys() {
+        if !rev_edges.contains_key(root) {
+            counts.insert(root.clone(), 0);
+            continue;
+        }
         let mut visited: HashSet<&SessionId> = HashSet::new();
         visited.insert(root);
         let mut queue = VecDeque::new();
@@ -911,7 +1007,6 @@ pub fn build_board_hierarchy(
 
     let mut counts = [0usize; 5];
     let mut parked_count = 0usize;
-    let mut filter_matches_any_parked = false;
     let mut by_repo: BTreeMap<String, Vec<(&SessionSummaryLite, BoardColumn)>> = BTreeMap::new();
 
     for (id, s) in &active_by_id {
@@ -924,14 +1019,11 @@ pub fn build_board_hierarchy(
             counts[idx] += 1;
         } else {
             parked_count += 1;
-            if !filter_lower.is_empty() {
-                filter_matches_any_parked = true;
-            }
         }
         by_repo.entry(rk.clone()).or_default().push((s, col));
     }
 
-    let effective_show_parked = view.board_show_parked || filter_matches_any_parked;
+    let effective_show_parked = view.board_show_parked;
 
     let sort_key = |s: &SessionSummaryLite| {
         let deps = transitive_dependents.get(&s.id).copied().unwrap_or(0);
@@ -1037,6 +1129,7 @@ pub fn build_board_hierarchy(
         let mut connectors: Vec<BoardConnector> = Vec::new();
         let mut ltree_nodes: Vec<BoardLTreeNode> = Vec::new();
         let mut placed: HashSet<SessionId> = HashSet::new();
+        let mut blocked_lanes: HashSet<(usize, usize)> = HashSet::new();
 
         // First place blocker roots that have paired Waiting children, aligning primary waiter on the same subrow.
         for (s, col) in &items {
@@ -1062,6 +1155,7 @@ pub fn build_board_hierarchy(
                 subrows: &'a mut Vec<BoardSubrow>,
                 connectors: &'a mut Vec<BoardConnector>,
                 placed: &'a mut HashSet<SessionId>,
+                blocked_lanes: &'a mut HashSet<(usize, usize)>,
             }
 
             fn place_waiter_chain(
@@ -1090,6 +1184,9 @@ pub fn build_board_hierarchy(
                                 to_col: kid_col_idx,
                                 subrow: parent_row,
                             });
+                            for mid_col in (parent_col_idx + 1)..kid_col_idx {
+                                ctx.blocked_lanes.insert((parent_row, mid_col));
+                            }
                         } else {
                             ctx.connectors.push(BoardConnector::BranchDown {
                                 from_subrow: parent_row,
@@ -1119,11 +1216,12 @@ pub fn build_board_hierarchy(
                 subrows: &mut subrows,
                 connectors: &mut connectors,
                 placed: &mut placed,
+                blocked_lanes: &mut blocked_lanes,
             };
             place_waiter_chain(&s.id, root_row, root_col_idx, &mut wctx);
         }
 
-        // Pack remaining independent cards per column into free subrow cells to avoid wasted rows.
+        // Pack remaining independent cards per column into free non-connector subrow cells.
         for (s, col) in &items {
             if *col == BoardColumn::Parked || placed.contains(&s.id) {
                 continue;
@@ -1132,7 +1230,12 @@ pub fn build_board_hierarchy(
                 continue;
             };
             placed.insert(s.id.clone());
-            if let Some(existing) = subrows.iter_mut().find(|r| r.cells[col_idx].is_none()) {
+            if let Some(existing) = subrows
+                .iter_mut()
+                .enumerate()
+                .find(|(ri, r)| r.cells[col_idx].is_none() && !blocked_lanes.contains(&(*ri, col_idx)))
+                .map(|(_, r)| r)
+            {
                 existing.cells[col_idx] = Some(s.id.clone());
             } else {
                 let mut new_row = BoardSubrow::default();
@@ -1141,76 +1244,82 @@ pub fn build_board_hierarchy(
             }
         }
 
-        // Build L-Tree DFS order for this repo.
-        let mut ltree_seen = HashSet::new();
-        let root_ids: Vec<(SessionId, BoardColumn)> = items
-            .iter()
-            .filter(|(s, col)| *col != BoardColumn::Parked && is_paired_root(&s.id))
-            .map(|(s, col)| (s.id.clone(), *col))
-            .collect();
-        struct LTreeCtx<'a> {
-            children_by_blocker: &'a HashMap<SessionId, Vec<SessionId>>,
-            in_repo_col: &'a HashMap<SessionId, BoardColumn>,
-            seen: &'a mut HashSet<SessionId>,
-            out: &'a mut Vec<BoardLTreeNode>,
-        }
-        fn push_ltree(
-            id: &SessionId,
-            col: BoardColumn,
-            depth: usize,
-            is_last_sibling: bool,
-            ctx: &mut LTreeCtx<'_>,
-        ) {
-            if !ctx.seen.insert(id.clone()) {
-                return;
-            }
-            ctx.out.push(BoardLTreeNode {
-                session_id: id.clone(),
-                col,
-                depth,
-                is_last_sibling,
-            });
-            if let Some(kids) = ctx.children_by_blocker.get(id) {
-                for (i, kid) in kids.iter().enumerate() {
-                    let kcol = ctx.in_repo_col.get(kid).copied().unwrap_or(BoardColumn::Waiting);
-                    push_ltree(kid, kcol, depth + 1, i + 1 == kids.len(), ctx);
-                }
-            }
-        }
-        let mut lctx = LTreeCtx {
-            children_by_blocker: &children_by_blocker,
-            in_repo_col: &in_repo_col,
-            seen: &mut ltree_seen,
-            out: &mut ltree_nodes,
-        };
-        for (i, (rid, rcol)) in root_ids.iter().enumerate() {
-            push_ltree(rid, *rcol, 0, i + 1 == root_ids.len(), &mut lctx);
-        }
         if effective_show_parked {
+            if parked_cards.is_empty() {
+                continue;
+            }
             for (i, pid) in parked_cards.iter().enumerate() {
-                if ltree_seen.insert(pid.clone()) {
-                    ltree_nodes.push(BoardLTreeNode {
-                        session_id: pid.clone(),
-                        col: BoardColumn::Parked,
-                        depth: 0,
-                        is_last_sibling: i + 1 == parked_cards.len(),
-                    });
-                }
+                ltree_nodes.push(BoardLTreeNode {
+                    session_id: pid.clone(),
+                    col: BoardColumn::Parked,
+                    depth: 0,
+                    is_last_sibling: i + 1 == parked_cards.len(),
+                });
             }
-        }
-
-        if !folded {
-            for node in &ltree_nodes {
-                ltree_order.push(node.session_id.clone());
-            }
-            for row in &subrows {
-                for cid in row.cells.iter().flatten() {
-                    visible_ids.push(cid.clone());
-                }
-            }
-            if effective_show_parked {
+            if !folded {
                 for pid in &parked_cards {
+                    ltree_order.push(pid.clone());
                     visible_ids.push(pid.clone());
+                }
+            }
+        } else {
+            if subrows.is_empty() {
+                continue;
+            }
+            // Build L-Tree DFS order for active non-parked items in this repo.
+            let mut ltree_seen = HashSet::new();
+            let root_ids: Vec<(SessionId, BoardColumn)> = items
+                .iter()
+                .filter(|(s, col)| *col != BoardColumn::Parked && is_paired_root(&s.id))
+                .map(|(s, col)| (s.id.clone(), *col))
+                .collect();
+            struct LTreeCtx<'a> {
+                children_by_blocker: &'a HashMap<SessionId, Vec<SessionId>>,
+                in_repo_col: &'a HashMap<SessionId, BoardColumn>,
+                seen: &'a mut HashSet<SessionId>,
+                out: &'a mut Vec<BoardLTreeNode>,
+            }
+            fn push_ltree(
+                id: &SessionId,
+                col: BoardColumn,
+                depth: usize,
+                is_last_sibling: bool,
+                ctx: &mut LTreeCtx<'_>,
+            ) {
+                if !ctx.seen.insert(id.clone()) {
+                    return;
+                }
+                ctx.out.push(BoardLTreeNode {
+                    session_id: id.clone(),
+                    col,
+                    depth,
+                    is_last_sibling,
+                });
+                if let Some(kids) = ctx.children_by_blocker.get(id) {
+                    for (i, kid) in kids.iter().enumerate() {
+                        let kcol = ctx.in_repo_col.get(kid).copied().unwrap_or(BoardColumn::Waiting);
+                        push_ltree(kid, kcol, depth + 1, i + 1 == kids.len(), ctx);
+                    }
+                }
+            }
+            let mut lctx = LTreeCtx {
+                children_by_blocker: &children_by_blocker,
+                in_repo_col: &in_repo_col,
+                seen: &mut ltree_seen,
+                out: &mut ltree_nodes,
+            };
+            for (i, (rid, rcol)) in root_ids.iter().enumerate() {
+                push_ltree(rid, *rcol, 0, i + 1 == root_ids.len(), &mut lctx);
+            }
+
+            if !folded {
+                for node in &ltree_nodes {
+                    ltree_order.push(node.session_id.clone());
+                }
+                for row in &subrows {
+                    for cid in row.cells.iter().flatten() {
+                        visible_ids.push(cid.clone());
+                    }
                 }
             }
         }
@@ -1245,6 +1354,15 @@ pub fn board_selection_order(
     is_ltree: bool,
     cursor_id: Option<&SessionId>,
 ) -> Vec<SessionId> {
+    if hier.effective_show_parked {
+        let mut ids = Vec::new();
+        for repo in &hier.repos {
+            if !repo.folded {
+                ids.extend(repo.parked_cards.iter().cloned());
+            }
+        }
+        return ids;
+    }
     if is_ltree {
         return hier.ltree_order.clone();
     }
@@ -1265,8 +1383,6 @@ pub fn board_selection_order(
                     ids.push(id.clone());
                 }
             }
-        } else if hier.effective_show_parked {
-            ids.extend(repo.parked_cards.iter().cloned());
         }
     }
     ids
@@ -1277,6 +1393,14 @@ pub fn initial_board_focus_id(
     view: &ClientViewState,
     hier: &BoardHierarchy,
 ) -> Option<SessionId> {
+    if hier.effective_show_parked {
+        return hier
+            .repos
+            .iter()
+            .filter(|r| !r.folded)
+            .find_map(|r| r.parked_cards.first().cloned())
+            .or_else(|| hier.visible_ids.first().cloned());
+    }
     let is_ltree = view.board_view_mode == BoardViewMode::LTree;
     let first_in_col = |target: BoardColumn, require_heavy: bool| -> Option<SessionId> {
         let matches = |id: &SessionId| {

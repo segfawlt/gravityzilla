@@ -3399,6 +3399,7 @@ fn board_rf3_margin_cache_isolation_does_not_mutate_viewed_session() {
     });
 
     app.view.fullscreen_board = true;
+    app.view.board_margin_peek_open = false;
     app.view.board_cursor_id = Some(s_b.id.clone());
     let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_000);
     assert!(app.view.board_margin_peek_open);
@@ -3594,10 +3595,16 @@ fn board_vim_keymap_filter_isolation_retired_keys_and_close_vs_delete() {
     assert!(!app.view.board_filter_open);
     assert!(app.view.board_filter_editor.text.is_empty());
 
-    // x on a blank session MUST emit ArchiveSession (NEVER DeleteSessionCas!).
+    // x on a blank session MUST emit ArchiveSession (NEVER DeleteSessionCas!), plus Margin refresh for next cursor.
     app.view.board_cursor_id = Some(blank.id.clone());
     let close_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_040);
-    assert_eq!(close_cmds, vec![HubCommand::ArchiveSession(blank.id.clone())]);
+    assert_eq!(
+        close_cmds,
+        vec![
+            HubCommand::ArchiveSession(blank.id.clone()),
+            HubCommand::LoadSessionMargin(done_s.id.clone()),
+        ]
+    );
 
     // u pops board_close_undo and emits UnarchiveSession.
     let undo_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 1_050);
@@ -3605,7 +3612,13 @@ fn board_vim_keymap_filter_isolation_retired_keys_and_close_vs_delete() {
 
     // X closes all Done sessions.
     let done_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT), 1_060);
-    assert_eq!(done_cmds, vec![HubCommand::ArchiveSession(done_s.id.clone())]);
+    assert_eq!(
+        done_cmds,
+        vec![
+            HubCommand::ArchiveSession(done_s.id.clone()),
+            HubCommand::LoadSessionMargin(blank.id.clone()),
+        ]
+    );
 
     // d opens AppModal::ConfirmDelete (never deletes directly).
     app.view.board_cursor_id = Some(blank.id.clone());
@@ -3712,10 +3725,9 @@ fn board_margin_peek_blocks_click_through_dismisses_outside_and_click_opens_chat
     let theme = crate::theme::ThemeStyles::from_palette(
         crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
     );
-    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(108, 30)).unwrap();
 
-    // Open Margin Overview peek via `m` and render so hit_map has both card rects and peek rect.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 500);
+    // Default-ON Margin renders as narrow modal overlay at 108x30 with both card rects and peek rect.
     assert!(app.view.board_margin_peek_open);
 
     let mut hit_map = crate::state::view::UiHitMap::default();
@@ -3817,7 +3829,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
 
-    // (a) Alt+A board exit clears margin peek state.
+    // (a) Alt+Shift+B board exit preserves Margin sidebar toggle preference and resets scroll.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
@@ -3827,20 +3839,20 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
         1_000,
     );
     assert!(!app.view.fullscreen_board);
-    assert!(!app.view.board_margin_peek_open);
+    assert!(app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
 
-    // (b) Enter open-in-chat exit clears margin peek state.
+    // (b) Enter open-in-chat exit preserves Margin preference and resets scroll.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s2.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 3;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_200);
     assert!(!app.view.fullscreen_board);
-    assert!(!app.view.board_margin_peek_open);
+    assert!(app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
 
-    // (c) Incoming foreign FocusSession { focus_composer: true } clears margin peek state.
+    // (c) Incoming foreign FocusSession { focus_composer: true } preserves Margin preference and resets scroll.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
@@ -3859,7 +3871,7 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
         1_400,
     );
     assert!(!app.view.fullscreen_board);
-    assert!(!app.view.board_margin_peek_open);
+    assert!(app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
 }
 
@@ -4014,9 +4026,10 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         "hidden board must not mark read on live SSE upsert, got {sse_cmds:?}"
     );
 
-    // Dismissing board margin peek via Esc or q keeps fullscreen_board open and emits zero MarkRead.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), 1_060);
-    assert!(app.view.board_margin_peek_open);
+    // Dismissing narrow board margin modal via Esc or q keeps fullscreen_board open and emits zero MarkRead.
+    app.view.board_margin_peek_open = true;
+    app.view.hit_map.board_margin_docked = false;
+    app.view.hit_map.board_margin_peek_rect = Some(ratatui::layout::Rect::new(10, 4, 60, 14));
     let peek_esc = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_070);
     assert!(app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
@@ -4327,7 +4340,7 @@ fn board_visual_selection_lock_paired_and_ltree() {
         app.replica.sessions.insert(s.id.clone(), s.clone());
     }
     app.view.fullscreen_board = true;
-    app.view.board_show_parked = true;
+    app.view.board_show_parked = false;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_visual.toggle(s1.id.0.clone());
     app.view.board_cursor_id = Some(s3.id.clone());
@@ -4362,7 +4375,7 @@ fn board_visual_selection_lock_paired_and_ltree() {
         term.backend().buffer()[(rect.x, rect.y)].bg
     }
 
-    // PairedColumns: s1..=s3 selected in Later; s2 gets visual accent, r1 and parked cards stay calm Spotlight.
+    // PairedColumns (Active only): s1..=s3 selected in Later; s2 gets visual accent, r1 stays calm Spotlight, parked hidden.
     assert_eq!(
         bar_fg(&term, &app.view.hit_map, &s2.id),
         theme.tone_color(crate::theme::SemanticTone::AccentSecondary)
@@ -4371,12 +4384,16 @@ fn board_visual_selection_lock_paired_and_ltree() {
         bar_fg(&term, &app.view.hit_map, &r1.id),
         crate::theme::to_ratatui_color(theme.palette.rule_fg)
     );
-    assert_eq!(
-        bar_fg(&term, &app.view.hit_map, &p1.id),
-        crate::theme::to_ratatui_color(theme.palette.rule_fg)
+    assert!(
+        !app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, cid)| cid == &p1.id)
     );
 
-    // Parked range selection inside Later column when show_parked is true.
+    // Parked-only Grid range selection when board_show_parked is true.
+    app.view.board_show_parked = true;
     app.view.board_visual.clear();
     app.view.board_cursor_id = Some(p1.id.clone());
     app.view.board_visual.toggle(p1.id.0.clone());
@@ -4394,12 +4411,16 @@ fn board_visual_selection_lock_paired_and_ltree() {
         bar_bg(&term, &app.view.hit_map, &p2.id),
         theme.tone_color(crate::theme::SemanticTone::AccentPrimary)
     );
-    assert_eq!(
-        bar_fg(&term, &app.view.hit_map, &s1.id),
-        crate::theme::to_ratatui_color(theme.palette.rule_fg)
+    assert!(
+        !app.view
+            .hit_map
+            .board_cards
+            .iter()
+            .any(|(_, _, cid)| cid == &s1.id)
     );
 
-    // LTree mode: visual selection walks ltree_order across all visible cards.
+    // LTree mode (Active): visual selection walks ltree_order across all visible cards.
+    app.view.board_show_parked = false;
     app.view.board_view_mode = crate::state::view::BoardViewMode::LTree;
     app.view.board_visual.clear();
     let hier = crate::queries::sessions::build_board_hierarchy(&app.replica, &app.view, 1_000);
@@ -4529,7 +4550,7 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_050);
     assert!(app.view.fullscreen_btw);
     assert!(!app.view.fullscreen_board);
-    assert!(!app.view.board_margin_peek_open);
+    assert!(app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
     assert!(!app.view.board_filter_open);
     assert!(!app.view.board_visual.is_active());
@@ -4760,7 +4781,8 @@ fn board_rf5_session_removed_cleanup_and_ansi_sanitization() {
     );
     assert!(app.view.board_close_undo.is_empty());
     assert!(!app.view.board_visual.is_active());
-    assert!(!app.view.board_margin_peek_open);
+    assert!(app.view.board_margin_peek_open);
+    assert_eq!(app.view.board_margin_scroll, 0);
 
     // ANSI sanitization for repo_group, fallback blocker ID, and fallback cursor ID.
     let mut dirty = sample_session("\x1b[31mid", 2, "Dirty");
@@ -5172,7 +5194,7 @@ fn board_margin_peek_fits_content_uses_modal_rule_bg_and_dedupes_prompt() {
     let th = crate::theme::ThemeStyles::from_palette(
         crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
     );
-    let mut term = Terminal::new(TestBackend::new(160, 44)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(108, 36)).unwrap();
     let mut out = None;
     term.draw(|f| {
         out = Some(crate::ui::render(
@@ -5302,10 +5324,10 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
     let first_cell = &buf[(s2_rect.x + first_off, s2_rect.y)];
     assert_eq!(first_cell.symbol(), "[");
     assert_eq!(
-        first_cell.fg,
-        th.tone_color(crate::theme::SemanticTone::WarningAmber)
+        first_cell.bg,
+        th.tone_color(crate::theme::SemanticTone::AccentPrimary)
     );
-    assert_eq!(
+    assert_ne!(
         first_cell.bg,
         crate::theme::to_ratatui_color(th.palette.canvas_bg)
     );
@@ -5453,7 +5475,7 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
     let _ = app.handle_key(alt_a(), 1_020);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&beta_run.id));
 
-    // 3. Only parked cards visible -> focuses first parked; folding all repos -> None.
+    // 3. Alt+Shift+B always opens on Active view; pressing Alt+P switches to Parked-only grid and focuses first parked card.
     let mut parked = sample_session("p-1", 1, "Parked one");
     parked.repo_group = "park-repo".into();
     parked.lifecycle = LifecycleState::Active {
@@ -5462,8 +5484,10 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
     };
     let mut parked_app = seed_app(vec![parked.clone()]);
     parked_app.view.viewed_chat = crate::state::view::ViewedChat::None;
-    parked_app.view.board_show_parked = true;
     let _ = parked_app.handle_key(alt_a(), 2_000);
+    assert!(!parked_app.view.board_show_parked);
+    let _ = parked_app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 2_005);
+    assert!(parked_app.view.board_show_parked);
     assert_eq!(parked_app.view.board_cursor_id.as_ref(), Some(&parked.id));
     let _ = parked_app.handle_key(alt_a(), 2_010);
     parked_app
@@ -5471,6 +5495,7 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
         .board_folded_repos
         .insert("park-repo".to_string());
     let _ = parked_app.handle_key(alt_a(), 2_020);
+    let _ = parked_app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 2_025);
     assert_eq!(parked_app.view.board_cursor_id, None);
 
     // 4. L-Tree mode helper parity (--board / Tab view): [1ST] ND > [1ST] Later > ND.
@@ -14029,4 +14054,270 @@ fn atomic_attachment_review_regressions_undo_clear_submitting_draft_id_and_mods(
     assert_eq!(app.view.composer_editor.text, "[Image 1] /poteto-mode fix");
     assert_eq!(app.view.queued_attachments.len(), 1);
     assert_eq!(app.view.status_banner.as_deref(), Some("Starting chat..."));
+}
+
+#[test]
+fn board_alt_p_parked_grid_override_and_docked_margin_routing() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let s_act = sample_session("a1", 1, "Active One");
+    let mut p1 = sample_session("p1", 2, "Parked One");
+    p1.repo_group = "alpha".into();
+    p1.lifecycle = LifecycleState::Active {
+        slot_number: Some(2),
+        parked: true,
+    };
+    let mut p2 = sample_session("p2", 3, "Parked Two");
+    p2.repo_group = "alpha".into();
+    p2.lifecycle = LifecycleState::Active {
+        slot_number: Some(3),
+        parked: true,
+    };
+    let mut p3 = sample_session("p3", 4, "Parked Three");
+    p3.repo_group = "alpha".into();
+    p3.lifecycle = LifecycleState::Active {
+        slot_number: Some(4),
+        parked: true,
+    };
+    let mut p4 = sample_session("p4", 5, "Parked Four");
+    p4.repo_group = "alpha".into();
+    p4.lifecycle = LifecycleState::Active {
+        slot_number: Some(5),
+        parked: true,
+    };
+
+    let mut app = seed_app(vec![s_act.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()]);
+    app.view.ui_config.keymaps.model_picker = "alt+p".to_string();
+
+    // Outside Alt+A board, Alt+P still opens Model Picker.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 1_000);
+    assert!(matches!(app.modal, AppModal::ModelPicker(_)));
+    app.modal = AppModal::None;
+
+    // Inside Alt+A board, Alt+P overrides Model Picker and enters Parked-Only Grid saving active cursor.
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s_act.id.clone());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 1_010);
+    assert!(!matches!(app.modal, AppModal::ModelPicker(_)));
+    assert!(app.view.board_show_parked);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&p1.id));
+    assert_eq!(app.view.board_prev_active_cursor_id.as_ref(), Some(&s_act.id));
+
+    // Render at 160x38 so Margin docks on right and board_parked_per_row is populated.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(160, 38)).unwrap();
+    term.draw(|f| {
+        let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_020);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert!(app.view.hit_map.board_margin_docked);
+    let margin_rect = app.view.hit_map.board_margin_rect.expect("docked margin rect");
+    assert_eq!(app.view.hit_map.board_parked_per_row, 3);
+
+    // 2D Parked Grid navigation: l -> p2, j -> p4 (nearest row below in row 1).
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_030);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&p2.id));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_040);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&p4.id));
+
+    // Click inside docked Margin absorbs click without closing sidebar or leaving board.
+    let cmds = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: margin_rect.x + 2,
+            row: margin_rect.y + 4,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_050,
+    );
+    assert!(cmds.is_empty());
+    assert!(app.view.board_margin_peek_open);
+    assert!(app.view.fullscreen_board);
+
+    // Wheel inside docked Margin scrolls board_margin_scroll; outside scrolls board_scroll_y.
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: margin_rect.x + 2,
+            row: margin_rect.y + 4,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_060,
+    );
+    assert_eq!(app.view.board_margin_scroll, 3);
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_070,
+    );
+    assert_eq!(app.view.board_margin_scroll, 3);
+    assert!(!app.view.board_scroll_follow_cursor);
+
+    // Esc leaves Parked-Only Grid first and restores saved active cursor without closing board.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_080);
+    assert!(app.view.fullscreen_board);
+    assert!(!app.view.board_show_parked);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s_act.id));
+
+    // Unparking the sole parked session auto-returns to Active restoring active cursor.
+    app.replica.sessions.remove(&p2.id);
+    app.replica.sessions.remove(&p3.id);
+    app.replica.sessions.remove(&p4.id);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 1_090);
+    assert!(app.view.board_show_parked);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&p1.id));
+    let unpark_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 1_100);
+    assert!(unpark_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::PatchTriage { session_id, req }
+            if session_id == &p1.id && req.parked == Some(false)
+    )));
+    assert!(!app.view.board_show_parked);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s_act.id));
+}
+
+#[test]
+fn board_review_fixes_auto_ltree_filter_margin_and_dot_worktree_parity() {
+    use agy_protocol::triage::BoardDisposition;
+    use agy_protocol::wire::{HubEnvelope, HubPayload};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use crate::theme::ThemeStyles;
+    use crate::ui;
+    use crate::widgets::dms_theme::default_ghostty_fallback_palette;
+
+    let mut app = App::with_home_dir("/work".into(), None);
+    let mut s_needs = sample_session("s-needs", 1, "Needs item");
+    s_needs.repo_group = "alpha".into();
+    s_needs.cwd = "/work/alpha".into();
+    s_needs.phase = SessionPhase::WaitingInput;
+    s_needs.has_pending_prompt = true;
+
+    let mut s_run = sample_session("s-run", 2, "Run item");
+    s_run.repo_group = "alpha".into();
+    s_run.cwd = "/work/alpha".into();
+    s_run.phase = SessionPhase::Working;
+
+    let mut s_wait = sample_session("s-wait", 3, "Wait item");
+    s_wait.repo_group = "alpha".into();
+    s_wait.cwd = "/work/alpha".into();
+    s_wait.triage.waiting_on.insert(s_run.id.clone());
+
+    let mut s_later = sample_session("s-later", 4, "Later item");
+    s_later.repo_group = "alpha".into();
+    s_later.cwd = "/work/alpha".into();
+    s_later.triage.disposition = Some(BoardDisposition::Later);
+
+    let mut s_done = sample_session("s-done", 5, "Done item");
+    s_done.repo_group = "alpha".into();
+    s_done.cwd = "/work/alpha".into();
+    s_done.triage.disposition = Some(BoardDisposition::Done);
+
+    let mut p_alpha = sample_session("p-alpha", 6, "Alpha parked");
+    p_alpha.repo_group = "alpha".into();
+    p_alpha.cwd = "/work/alpha".into();
+    p_alpha.lifecycle = LifecycleState::Active {
+        slot_number: Some(6),
+        parked: true,
+    };
+
+    let mut p_beta = sample_session("p-beta", 7, "Beta parked");
+    p_beta.repo_group = "beta".into();
+    p_beta.cwd = "/work/beta".into();
+    p_beta.lifecycle = LifecycleState::Active {
+        slot_number: Some(7),
+        parked: true,
+    };
+
+    for s in [
+        &s_needs, &s_run, &s_wait, &s_later, &s_done, &p_alpha, &p_beta,
+    ] {
+        app.replica.sessions.insert(s.id.clone(), s.clone());
+    }
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s_needs.id.clone());
+
+    // 1. At 140x40 with 5 active columns + default-ON docked Margin, board auto-falls back to L-Tree.
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let th = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+    term.draw(|f| {
+        let out = ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+        app.view.hit_map = out.hit_map;
+    })
+    .unwrap();
+    assert!(app.view.hit_map.board_effective_ltree);
+
+    // j moves in L-Tree order (s_needs -> s_later, since s_run has 1 dependent ahead of s_needs)
+    // and v -> j -> D targets BOTH [s_needs, s_later].
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 1_010);
+    let mv_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_020);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s_later.id));
+    assert!(mv_cmds.contains(&HubCommand::LoadSessionMargin(s_later.id.clone())));
+    let d_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), 1_030);
+    assert!(d_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::PatchTriage { session_id, req }
+            if session_id == &s_needs.id && req.disposition == Some(Some(BoardDisposition::Done))
+    )));
+    assert!(d_cmds.iter().any(|c| matches!(
+        c,
+        HubCommand::PatchTriage { session_id, req }
+            if session_id == &s_later.id && req.disposition == Some(Some(BoardDisposition::Done))
+    )));
+
+    // 2. Typing a filter that changes cursor emits LoadSessionMargin; SSE SessionRemoved does too.
+    app.view.board_cursor_id = Some(s_needs.id.clone());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1_040);
+    let mut filter_margin_cmds = Vec::new();
+    for ch in ['D', 'o', 'n', 'e'] {
+        filter_margin_cmds.extend(
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_050),
+        );
+    }
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s_done.id));
+    assert!(filter_margin_cmds.contains(&HubCommand::LoadSessionMargin(s_done.id.clone())));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_060);
+
+    app.view.board_cursor_id = Some(s_done.id.clone());
+    let env_cmds = app.apply_envelope(
+        HubEnvelope {
+            hub_epoch: 1,
+            seq: 1,
+            payload: HubPayload::SessionRemoved {
+                session_id: s_done.id.to_string(),
+            },
+        },
+        1_070,
+    );
+    assert_ne!(app.view.board_cursor_id.as_ref(), Some(&s_done.id));
+    assert!(env_cmds.iter().any(|c| matches!(c, HubCommand::LoadSessionMargin(_))));
+
+    // 3. Unparking the sole filtered parked item keeps Parked-Only when hidden parked items exist.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT), 1_080);
+    assert!(app.view.board_show_parked);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1_090);
+    for ch in ['a', 'l', 'p', 'h', 'a'] {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 1_100);
+    }
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_110);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&p_alpha.id));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), 1_120);
+    assert!(app.view.board_show_parked);
+
+    // 4. Relative ./.worktrees/<slug> matches normalized lexical path (no "." repo_root).
+    let mut rel_wt = sample_session("rel-wt", 8, "Relative");
+    rel_wt.repo_group = String::new();
+    rel_wt.cwd = "./.worktrees/auth-fix".into();
+    assert_eq!(
+        crate::queries::sessions::board_folder_and_worktree(&rel_wt),
+        ("auth-fix".to_string(), None)
+    );
 }

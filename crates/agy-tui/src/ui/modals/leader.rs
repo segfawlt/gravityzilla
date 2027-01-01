@@ -544,13 +544,18 @@ fn build_board_leader_lines(
         (plain_key('/'), "/", "Filter"),
         Some((special_key(KeyCode::Tab, KeyModifiers::NONE), "Tab", tab_lbl)),
     );
+    let margin_lbl = if view.board_margin_peek_open {
+        "Hide margin"
+    } else {
+        "Show margin"
+    };
     push_entry_pair(
         &mut lines,
         hitboxes,
         body_area,
         true,
         styles,
-        (plain_key('m'), "m", "Margin peek"),
+        (plain_key('m'), "m", margin_lbl),
         Some((plain_key('z'), "z", "Fold repo")),
     );
     if !view.board_only {
@@ -595,9 +600,9 @@ fn build_board_leader_lines(
         Some((plain_key('W'), "W", "Clear wait")),
     );
     let parked_lbl = if view.board_show_parked {
-        "Hide parked"
+        "Active board"
     } else {
-        "Show parked"
+        "Parked only"
     };
     push_entry_pair(
         &mut lines,
@@ -606,7 +611,7 @@ fn build_board_leader_lines(
         true,
         styles,
         (plain_key('p'), "p", "Park / unpark"),
-        Some((plain_key('P'), "P", parked_lbl)),
+        Some((plain_key('P'), "Alt+P / P", parked_lbl)),
     );
     push_entry_pair(
         &mut lines,

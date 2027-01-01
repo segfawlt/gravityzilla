@@ -580,6 +580,10 @@ pub struct UiHitMap {
     pub board_repos: Vec<(Rect, String)>,
     pub board_parked_toggle: Option<Rect>,
     pub board_margin_peek_rect: Option<Rect>,
+    pub board_margin_rect: Option<Rect>,
+    pub board_margin_docked: bool,
+    pub board_parked_per_row: usize,
+    pub board_effective_ltree: bool,
     pub board_rendered_scroll_y: u16,
     pub board_max_scroll_y: u16,
 }
@@ -590,6 +594,10 @@ impl UiHitMap {
         self.board_repos.clear();
         self.board_parked_toggle = None;
         self.board_margin_peek_rect = None;
+        self.board_margin_rect = None;
+        self.board_margin_docked = false;
+        self.board_parked_per_row = 0;
+        self.board_effective_ltree = false;
     }
 }
 
@@ -862,6 +870,7 @@ pub struct ClientViewState {
     pub fullscreen_board: bool,
     pub board_view_mode: BoardViewMode,
     pub board_cursor_id: Option<SessionId>,
+    pub board_prev_active_cursor_id: Option<SessionId>,
     pub board_visual: VisualRangeSelection,
     pub board_show_parked: bool,
     pub board_folded_repos: HashSet<String>,
@@ -951,12 +960,13 @@ impl ClientViewState {
             fullscreen_board: false,
             board_view_mode: BoardViewMode::PairedColumns,
             board_cursor_id: None,
+            board_prev_active_cursor_id: None,
             board_visual: VisualRangeSelection::new(),
             board_show_parked: false,
             board_folded_repos: HashSet::new(),
             board_filter_open: false,
             board_filter_editor: TextEditor::new(),
-            board_margin_peek_open: false,
+            board_margin_peek_open: true,
             board_margin_scroll: 0,
             board_scroll_y: 0,
             board_scroll_follow_cursor: true,
