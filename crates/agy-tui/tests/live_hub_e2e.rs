@@ -2805,7 +2805,7 @@ async fn btw_close_prompt_then_patch_model_and_client_retry_recovery_e2e() {
     let server_task = tokio::spawn(async move {
         let mut model_hits = 0usize;
         let mut btw_hits = 0usize;
-        for _ in 0..5 {
+        for _ in 0..6 {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
