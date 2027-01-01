@@ -6,12 +6,12 @@ use axum::routing::{get, patch, post, put};
 use crate::AppContext;
 use crate::domain::auth::tailscale_auth_middleware;
 use crate::routers::{
-    PROMPT_BODY_LIMIT_BYTES, agy_command_remote, archive_session, bootstrap_remote, btw_action,
-    cancel_turn, create_session_remote, delete_session, events_sse_remote, get_config_remote,
-    get_folders, get_session, get_session_margin, health, mark_session_read, patch_model,
-    patch_triage_remote, pin_model, queue_action, rename_session, reply_dialog, reply_elicitation,
-    resolve_launch_cwd_handler, send_prompt, toast_action, unarchive_session, unpin_model,
-    update_config_remote, workspaces, revert_turn, redo_turn,
+    PROMPT_BODY_LIMIT_BYTES, agy_command_remote, archive_session, bootstrap_remote, browse_folders,
+    btw_action, cancel_turn, create_session_remote, delete_session, events_sse_remote,
+    get_config_remote, get_folders, get_session, get_session_margin, health, mark_session_read,
+    patch_model, patch_triage_remote, pin_model, queue_action, redo_turn, rename_session,
+    reply_dialog, reply_elicitation, resolve_launch_cwd_handler, revert_turn, send_prompt,
+    toast_action, unarchive_session, unpin_model, update_config_remote, workspaces,
 };
 
 pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
@@ -46,6 +46,7 @@ pub fn build_remote_tcp_router(ctx: AppContext) -> Router {
         .route("/v1/sessions/{id}/triage", patch(patch_triage_remote))
         .route("/v1/catalog/pins/{*model_id}", put(pin_model).delete(unpin_model))
         .route("/v1/folders", get(get_folders))
+        .route("/v1/folders/browse", get(browse_folders))
         .route("/v1/folders/resolve-launch", post(resolve_launch_cwd_handler))
         .route("/v1/dialogs/{request_id}/reply", post(reply_dialog))
         .route("/v1/elicitations/{request_id}/reply", post(reply_elicitation))

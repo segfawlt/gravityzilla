@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agy_protocol::git::{inspect_git_checkout, split_dot_worktree};
+use agy_protocol::git::inspect_git_checkout;
+pub(crate) use agy_protocol::git::split_dot_worktree;
 use agy_protocol::session::{
     ChatMessage, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
 };

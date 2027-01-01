@@ -74,6 +74,66 @@ pub struct FolderCandidateDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseDirEntryDto {
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_symlink: bool,
+    #[serde(default)]
+    pub session_count: usize,
+    #[serde(default)]
+    pub last_modified_ms: u64,
+    #[serde(default)]
+    pub recent_titles: Vec<String>,
+    #[serde(default)]
+    pub markers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseDirPreviewDto {
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub readable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub child_dirs: Vec<String>,
+    #[serde(default)]
+    pub child_total: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub session_count: usize,
+    #[serde(default)]
+    pub last_modified_ms: u64,
+    #[serde(default)]
+    pub recent_titles: Vec<String>,
+    #[serde(default)]
+    pub markers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseFoldersResponse {
+    pub current_dir: String,
+    pub display_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_dir: Option<String>,
+    pub readable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub parent_entries: Vec<BrowseDirEntryDto>,
+    #[serde(default)]
+    pub entries: Vec<BrowseDirEntryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<BrowseDirPreviewDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedFolderInput {
     pub path_query: String,
     pub worktree_slug: Option<String>,
@@ -907,5 +967,61 @@ mod tests {
             serde_json::from_str(r#"{"tabs":[],"active_tab":null,"promoted_session":null,"summary_text":null}"#).unwrap();
         assert_eq!(legacy_btw_resp.popped_text, None);
         assert_eq!(legacy_btw_resp.banner, None);
+    }
+
+    #[test]
+    fn browse_folders_dtos_round_trip_and_omit_empty_options() {
+        let entry = BrowseDirEntryDto {
+            path: "/home/u/Projects/app".into(),
+            display_path: "~/Projects/app".into(),
+            name: "app".into(),
+            is_symlink: true,
+            session_count: 2,
+            last_modified_ms: 1234,
+            recent_titles: vec!["Fix bug".into()],
+            markers: vec!["Cargo.toml".into()],
+        };
+        let preview = BrowseDirPreviewDto {
+            path: "/home/u/Projects/app".into(),
+            display_path: "~/Projects/app".into(),
+            name: "app".into(),
+            readable: true,
+            error: None,
+            child_dirs: vec!["crates".into(), "docs".into()],
+            child_total: 2,
+            truncated: false,
+            session_count: 2,
+            last_modified_ms: 1234,
+            recent_titles: vec!["Fix bug".into()],
+            markers: vec!["Cargo.toml".into()],
+        };
+        let resp = BrowseFoldersResponse {
+            current_dir: "/home/u/Projects".into(),
+            display_path: "~/Projects".into(),
+            parent_dir: Some("/home/u".into()),
+            readable: true,
+            error: None,
+            truncated: false,
+            parent_entries: vec![],
+            entries: vec![entry],
+            preview: Some(preview),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(!json.contains(r#""error""#));
+        assert_eq!(
+            serde_json::from_str::<BrowseFoldersResponse>(&json).unwrap(),
+            resp
+        );
+
+        let minimal: BrowseFoldersResponse = serde_json::from_str(
+            r#"{"current_dir":"/","display_path":"/","readable":true}"#,
+        )
+        .unwrap();
+        assert_eq!(minimal.parent_dir, None);
+        assert_eq!(minimal.error, None);
+        assert!(!minimal.truncated);
+        assert!(minimal.parent_entries.is_empty());
+        assert!(minimal.entries.is_empty());
+        assert_eq!(minimal.preview, None);
     }
 }

@@ -3108,3 +3108,115 @@ for raw in sys.stdin:
     t2.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn yazi_folder_browser_uds_remote_and_new_chat_in_home_e2e() {
+    let base = TempBase::new("yazi-browse-e2e");
+    let projects = base.0.join("Projects");
+    let alpha = projects.join("alpha");
+    let beta = projects.join("beta");
+    let alpha_sub = alpha.join("src");
+    fs::create_dir_all(&alpha_sub).unwrap();
+    fs::create_dir_all(&beta).unwrap();
+    fs::write(alpha.join("Cargo.toml"), "").unwrap();
+
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).expect("HOME");
+    let key = KeyEvent::new;
+
+    // 1. Live UDS browse + remote TCP browse parity.
+    let mut app = App::with_home_dir(alpha.display().to_string(), Some(home.clone()));
+    let boot = client.bootstrap().await.unwrap();
+    let _ = app.apply_bootstrap(boot);
+
+    let open_cmds = app.handle_key(key(KeyCode::Char('o'), KeyModifiers::ALT), 1_000);
+    let open_seq = match &open_cmds[0] {
+        HubCommand::BrowseFolders {
+            seq,
+            path,
+            show_hidden,
+            preview,
+            preview_only,
+        } => {
+            assert_eq!(path.as_deref(), Some(projects.display().to_string().as_str()));
+            let resp = client
+                .browse_folders(path.as_deref(), *show_hidden, preview.as_deref(), *preview_only)
+                .await
+                .unwrap();
+            let follow = app.apply_browse_folders_result(*seq, *preview_only, Ok(resp));
+            assert!(follow.is_empty());
+            *seq
+        }
+        other => panic!("expected BrowseFolders, got {other:?}"),
+    };
+    assert!(open_seq > 0);
+    assert!(matches!(
+        &app.modal,
+        agy_tui::state::modal::AppModal::FolderPicker(fp)
+            if fp.browse_entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>() == vec!["alpha", "beta"]
+                && fp.browse_selected_idx == 0
+    ));
+
+    // Remote TCP route returns the same browse data.
+    let remote_path = format!(
+        "/v1/folders/browse?path={}&hidden=false",
+        projects.display()
+    );
+    let (r_code, r_body) = http_tcp(
+        srv.remote_addr,
+        Method::GET,
+        &remote_path,
+        None,
+        &[("Tailscale-User-Login", "segfawlt@github")],
+    )
+    .await;
+    assert_eq!(r_code, 200);
+    let r_resp: agy_protocol::wire::BrowseFoldersResponse = serde_json::from_str(&r_body).unwrap();
+    assert!(r_resp.readable);
+    assert_eq!(r_resp.entries.len(), 2);
+
+    // Move to beta, fetch live preview, press Enter (Option A) -> beta draft.
+    let j_cmds = app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_010);
+    if let [HubCommand::BrowseFolders { seq, path, show_hidden, preview, preview_only }] =
+        j_cmds.as_slice()
+    {
+        let pv = client
+            .browse_folders(path.as_deref(), *show_hidden, preview.as_deref(), *preview_only)
+            .await
+            .unwrap();
+        let _ = app.apply_browse_folders_result(*seq, *preview_only, Ok(pv));
+    } else {
+        panic!("expected preview_only fetch, got {j_cmds:?}");
+    }
+    let _ = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_020);
+    assert_eq!(app.modal, agy_tui::state::modal::AppModal::None);
+    assert_eq!(app.view.draft().unwrap().cwd, beta.display().to_string());
+
+    // 2. New Chat -> [3] New chat in ~ skips HomeDirGuard and creates session in ~ on live hub.
+    assert!(
+        app.handle_key(key(KeyCode::Char('n'), KeyModifiers::ALT), 1_030)
+            .is_empty()
+    );
+    assert!(
+        app.handle_key(key(KeyCode::Char('3'), KeyModifiers::NONE), 1_035)
+            .is_empty()
+    );
+    assert_eq!(app.modal, agy_tui::state::modal::AppModal::None);
+    assert!(app.view.draft().unwrap().home_guard_approved);
+    assert_eq!(app.view.draft().unwrap().cwd, home.display().to_string());
+
+    app.view.composer_editor.set_text("hello from home quick button");
+    app.view.composer_editor.enter_insert_mode();
+    let send_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_040);
+    let req = match send_cmds.into_iter().next().expect("CreateSessionAndSend") {
+        HubCommand::CreateSessionAndSend { req, .. } => *req,
+        other => panic!("expected CreateSessionAndSend, got {other:?}"),
+    };
+    let created = client.create_session(&req).await.unwrap();
+    let canon_home = fs::canonicalize(&home).unwrap().display().to_string();
+    assert_eq!(created.cwd, canon_home);
+    assert_eq!(created.title, "hello from home quick button");
+
+    srv.shutdown().await;
+}

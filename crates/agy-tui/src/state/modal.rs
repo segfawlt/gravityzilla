@@ -1,21 +1,86 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agy_protocol::session::{EffortLevel, SessionId};
-use agy_protocol::wire::{FolderCandidateDto, SavedAcpSessionEntry, TrashedSessionEntry};
+use agy_protocol::wire::{
+    BrowseDirEntryDto, BrowseDirPreviewDto, BrowseFoldersResponse, FolderCandidateDto,
+    SavedAcpSessionEntry, TrashedSessionEntry,
+};
 
 use crate::widgets::picker_state::PickerConfigTab;
 use crate::widgets::word_edit::TextEditor;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderPickerTab {
+    #[default]
+    Browse,
+    Projects,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderPickerState {
+    pub tab: FolderPickerTab,
+    pub search_mode: bool,
     pub candidates: Vec<FolderCandidateDto>,
     pub filtered: Vec<FolderCandidateDto>,
     pub query: String,
     pub selected_idx: usize,
+    pub browse_dir: String,
+    pub browse_display_path: String,
+    pub parent_dir: Option<String>,
+    pub parent_entries: Vec<BrowseDirEntryDto>,
+    pub browse_entries: Vec<BrowseDirEntryDto>,
+    pub browse_selected_idx: usize,
+    pub browse_readable: bool,
+    pub browse_error: Option<String>,
+    pub browse_truncated: bool,
+    pub browse_loading: bool,
+    pub show_hidden: bool,
+    pub active_preview: Option<BrowseDirPreviewDto>,
+    pub cursor_memory: HashMap<String, String>,
+    pub browse_cache: HashMap<(String, bool), BrowseFoldersResponse>,
+    pub preview_cache: HashMap<(String, bool), BrowseDirPreviewDto>,
+    pub browse_seq: u64,
+    pub preview_seq: u64,
+    pub pending_select_name: Option<String>,
     pub started_in_folder_mode: bool,
     pub return_to_web_chat: bool,
     pub preserve_draft: bool,
     pub last_click: Option<(usize, u64)>,
+}
+
+impl Default for FolderPickerState {
+    fn default() -> Self {
+        Self {
+            tab: FolderPickerTab::Browse,
+            search_mode: false,
+            candidates: Vec::new(),
+            filtered: Vec::new(),
+            query: String::new(),
+            selected_idx: 0,
+            browse_dir: String::new(),
+            browse_display_path: String::new(),
+            parent_dir: None,
+            parent_entries: Vec::new(),
+            browse_entries: Vec::new(),
+            browse_selected_idx: 0,
+            browse_readable: true,
+            browse_error: None,
+            browse_truncated: false,
+            browse_loading: false,
+            show_hidden: false,
+            active_preview: None,
+            cursor_memory: HashMap::new(),
+            browse_cache: HashMap::new(),
+            preview_cache: HashMap::new(),
+            browse_seq: 0,
+            preview_seq: 0,
+            pending_select_name: None,
+            started_in_folder_mode: false,
+            return_to_web_chat: false,
+            preserve_draft: true,
+            last_click: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +180,7 @@ pub enum AppModal {
         web_chat_target_cwd: Option<String>,
         last_click: Option<(usize, u64)>,
     },
-    FolderPicker(FolderPickerState),
+    FolderPicker(Box<FolderPickerState>),
     ModelPicker(ModelPickerState),
     TriageEditor(TriageEditorState),
     ToastInbox {

@@ -17,9 +17,9 @@ use crate::coordinator::CoordinatorErr;
 pub(crate) const PROMPT_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
 
 pub(crate) use operator::{
-    agy_command, agy_command_remote, focus_session_operator, get_config, get_config_remote,
-    get_folders, get_web_chats, open_web_chat, pin_model, resolve_launch_cwd_handler, unpin_model,
-    update_config, update_config_remote, workspaces,
+    agy_command, agy_command_remote, browse_folders, focus_session_operator, get_config,
+    get_config_remote, get_folders, get_web_chats, open_web_chat, pin_model,
+    resolve_launch_cwd_handler, unpin_model, update_config, update_config_remote, workspaces,
 };
 pub(crate) use sessions::{
     archive_session, create_session_operator, create_session_remote, delete_session, get_session,

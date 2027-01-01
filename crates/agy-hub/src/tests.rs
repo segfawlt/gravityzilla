@@ -2261,6 +2261,16 @@ async fn btw_prompt_route_and_folders_and_client_msg_id_dedup() {
     assert_eq!(f_code, 200);
     assert!(f_body.contains("my-proj"));
 
+    let browse_path = format!(
+        "/v1/folders/browse?path={}&hidden=false",
+        proj.parent().unwrap().display()
+    );
+    let (b_code, b_body) = http_req_tcp(addr, "GET", &browse_path, None, &[]).await;
+    assert_eq!(b_code, 200);
+    let b_resp: agy_protocol::wire::BrowseFoldersResponse = serde_json::from_str(&b_body).unwrap();
+    assert!(b_resp.readable);
+    assert!(b_resp.entries.iter().any(|e| e.name == "my-proj"));
+
     let (rl_code, rl_body) = http_req_tcp(
         addr,
         "POST",

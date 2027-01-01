@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use agy_protocol::session::{SessionDetailEnvelope, SessionId, SessionPhase, SessionSummaryLite};
 use agy_protocol::wire::{
-    BootstrapResponse, FolderCandidateDto, HubEnvelope, HubPayload, PatchTriageRequest,
+    BootstrapResponse, BrowseFoldersResponse, FolderCandidateDto, HubEnvelope, HubPayload,
+    PatchTriageRequest,
 };
 
 use crate::app::{App, HubCommand};
@@ -751,15 +752,139 @@ pub(crate) fn apply_envelope(app: &mut App, env: HubEnvelope, now_ms: u64) -> Ve
     cmds
 }
 
-pub(crate) fn apply_folders_result(app: &mut App, candidates: Vec<FolderCandidateDto>) {
+pub(crate) fn apply_folders_result_for_query(
+    app: &mut App,
+    query: Option<&str>,
+    candidates: Vec<FolderCandidateDto>,
+) {
     if let AppModal::FolderPicker(ref mut fp) = app.modal {
-        fp.candidates = candidates;
-        fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
+        let is_empty_query = query.is_none_or(|q| q.trim().is_empty());
+        if is_empty_query || fp.candidates.is_empty() {
+            fp.candidates = candidates;
+            fp.filtered =
+                crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
+        } else {
+            fp.filtered = candidates;
+        }
         if fp.filtered.is_empty() {
             fp.selected_idx = 0;
         } else if fp.selected_idx >= fp.filtered.len() {
             fp.selected_idx = fp.filtered.len() - 1;
         }
+    }
+}
+
+pub(crate) fn apply_browse_folders_result(
+    app: &mut App,
+    seq: u64,
+    preview_only: bool,
+    res: Result<BrowseFoldersResponse, String>,
+) -> Vec<HubCommand> {
+    if preview_only {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        if seq < fp.preview_seq {
+            return Vec::new();
+        }
+        if let Ok(resp) = res
+            && let Some(pv) = resp.preview
+        {
+            let show_hidden = fp.show_hidden;
+            fp.preview_cache
+                .insert((pv.path.clone(), show_hidden), pv.clone());
+            if seq == fp.preview_seq {
+                fp.active_preview = Some(pv);
+            }
+        }
+        return Vec::new();
+    }
+
+    let (need_preview_target, show_hidden) = {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        if seq < fp.browse_seq {
+            return Vec::new();
+        }
+        fp.browse_loading = false;
+        let resp = match res {
+            Ok(r) => r,
+            Err(err) => {
+                fp.browse_readable = false;
+                fp.browse_error = Some(err);
+                return Vec::new();
+            }
+        };
+        let show_hidden = fp.show_hidden;
+        fp.browse_dir = resp.current_dir.clone();
+        fp.browse_display_path = resp.display_path.clone();
+        fp.parent_dir = resp.parent_dir.clone();
+        fp.browse_readable = resp.readable;
+        fp.browse_error = resp.error.clone();
+        fp.browse_truncated = resp.truncated;
+        fp.parent_entries = resp.parent_entries.clone();
+        fp.browse_entries = resp.entries.clone();
+        fp.browse_cache
+            .insert((resp.current_dir.clone(), show_hidden), resp.clone());
+        if let Some(ref pv) = resp.preview {
+            fp.preview_cache
+                .insert((pv.path.clone(), show_hidden), pv.clone());
+        }
+
+        let desired_name = fp
+            .pending_select_name
+            .take()
+            .or_else(|| fp.cursor_memory.get(&fp.browse_dir).cloned());
+        let (next_sel, target_path, cached_pv) = {
+            let visible = crate::input::modals::visible_browse_entries(fp);
+            let next_sel = if visible.is_empty() {
+                0
+            } else if let Some(ref name) = desired_name
+                && let Some(idx) = visible.iter().position(|e| e.name == *name)
+            {
+                idx
+            } else {
+                fp.browse_selected_idx.min(visible.len() - 1)
+            };
+            let target_path = visible
+                .get(next_sel)
+                .map(|e| e.path.clone())
+                .unwrap_or_else(|| fp.browse_dir.clone());
+            let cached_pv = resp
+                .preview
+                .filter(|pv| pv.path == target_path)
+                .or_else(|| {
+                    fp.preview_cache
+                        .get(&(target_path.clone(), show_hidden))
+                        .cloned()
+                });
+            (next_sel, target_path, cached_pv)
+        };
+        fp.browse_selected_idx = next_sel;
+        if let Some(pv) = cached_pv {
+            fp.active_preview = Some(pv);
+            (None, show_hidden)
+        } else {
+            fp.active_preview = None;
+            (Some(target_path), show_hidden)
+        }
+    };
+
+    let pseq = app.next_folder_browse_seq();
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.preview_seq = pseq;
+    }
+    if let Some(target_path) = need_preview_target {
+        vec![HubCommand::BrowseFolders {
+            seq: pseq,
+            path: Some(target_path),
+            show_hidden,
+            preview: None,
+            preview_only: true,
+        }]
+    } else {
+        Vec::new()
     }
 }
 

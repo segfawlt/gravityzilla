@@ -2709,16 +2709,14 @@ fn remote_mode_adopts_host_home_and_skips_local_dir_checks_for_cd_and_folder_pic
     assert!(cd_cmds.is_empty());
     assert_eq!(app.view.draft().map(|d| d.cwd.as_str()), Some(expected));
 
-    app.modal = AppModal::FolderPicker(crate::state::modal::FolderPickerState {
-        candidates: Vec::new(),
-        filtered: Vec::new(),
+    app.modal = AppModal::FolderPicker(Box::new(crate::state::modal::FolderPickerState {
+        tab: crate::state::modal::FolderPickerTab::Projects,
+        search_mode: true,
         query: remote_rel.into(),
-        selected_idx: 0,
         started_in_folder_mode: true,
-        return_to_web_chat: false,
         preserve_draft: true,
-        last_click: None,
-    });
+        ..Default::default()
+    }));
     let fp_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
     assert!(fp_cmds.is_empty());
     assert_eq!(app.view.draft().map(|d| d.cwd.as_str()), Some(expected));
@@ -5885,6 +5883,7 @@ fn ctrl_backspace_encodings_delete_word_across_all_editors() {
         // FolderPicker
         let _ = app.open_folder_picker(true, false, 1_050);
         if let AppModal::FolderPicker(ref mut fp) = app.modal {
+            fp.search_mode = true;
             fp.query = "proj sub".into();
         }
         let _ = app.handle_key(key, 1_060);
@@ -10234,8 +10233,9 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
     );
     assert!(screen.contains("[1] New chat here"));
     assert!(screen.contains("[2] Choose folder"));
+    assert!(screen.contains("[3] New chat in ~"));
     let modal_rect = app.view.hit_map.new_chat_modal_rect.expect("new_chat_modal_rect");
-    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 2);
+    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 3);
     for y in modal_rect.y..modal_rect.y + modal_rect.height {
         for x in modal_rect.x..modal_rect.x + modal_rect.width {
             let bg = buf[(x, y)].bg;
@@ -10246,10 +10246,11 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
         }
     }
 
-    // Narrow render (30x6), mouse wheel navigation, and no_bg render stay safe.
+    // Narrow render (30x6), mouse wheel navigation (0..=2), and no_bg render stay safe.
     let (narrow_screen, _) = render_at(&mut app, 30, 6);
     assert!(narrow_screen.contains("[1] New chat here"));
-    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 2);
+    assert!(narrow_screen.contains("[3] New chat in ~"));
+    assert_eq!(app.view.hit_map.new_chat_hitboxes.len(), 3);
     let _ = app.handle_mouse_at(
         MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -10258,6 +10259,36 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
             modifiers: KeyModifiers::NONE,
         },
         1_002,
+    );
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 1 });
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_003,
+    );
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 2 });
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_003,
+    );
+    assert_eq!(app.modal, AppModal::NewChat { selected_idx: 2 });
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_004,
     );
     assert_eq!(app.modal, AppModal::NewChat { selected_idx: 1 });
     let _ = app.handle_mouse_at(
@@ -10330,18 +10361,46 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
     for key in [plain('2'), plain('o'), alt('o')] {
         assert!(app.handle_key(alt('n'), 1_070).is_empty());
         let cmds = app.handle_key(key, 1_075);
-        assert!(matches!(cmds.as_slice(), [HubCommand::FetchFolders { .. }]));
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [HubCommand::BrowseFolders { .. }, HubCommand::FetchFolders { .. }]
+            ),
+            "expected BrowseFolders + FetchFolders, got {cmds:?}"
+        );
         assert!(matches!(
             &app.modal,
-            AppModal::FolderPicker(fp) if !fp.preserve_draft && fp.started_in_folder_mode
+            AppModal::FolderPicker(fp)
+                if !fp.preserve_draft
+                    && fp.started_in_folder_mode
+                    && fp.tab == crate::state::modal::FolderPickerTab::Browse
+                    && !fp.search_mode
         ));
         app.modal = AppModal::None;
+    }
+
+    // Choice 3 shortcuts (3, ~, and click) open blank draft in ~ with home_guard_approved = true.
+    for confirm_home in [plain('3'), plain('~')] {
+        let _ = app.open_draft_session_in_cwd(repo_a.display().to_string(), None, false);
+        app.view.composer_editor.set_text("drop me");
+        assert!(app.handle_key(alt('n'), 1_076).is_empty());
+        assert!(app.handle_key(confirm_home, 1_077).is_empty());
+        assert_eq!(app.modal, AppModal::None);
+        assert_eq!(app.view.draft().unwrap().cwd, home.display().to_string());
+        assert!(app.view.draft().unwrap().home_guard_approved);
+        assert_eq!(app.view.composer_editor.text, "");
+        // Sending Turn 1 skips HomeDirGuard because user chose New chat in ~ intentionally.
+        app.view.composer_editor.set_text("quick home question");
+        app.view.composer_editor.enter_insert_mode();
+        let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_078);
+        assert!(matches!(send_cmds.as_slice(), [HubCommand::CreateSessionAndSend { .. }]));
     }
 
     // Worktree creation via FolderPicker -w <slug> opens blank draft.
     assert!(app.handle_key(alt('n'), 1_080).is_empty());
     let _ = app.handle_key(plain('2'), 1_082);
     if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.search_mode = true;
         fp.query = format!("{} -w my-wt", repo_b.display());
         fp.filtered.clear();
     }
@@ -10401,18 +10460,16 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
     let alt_o_cmds = app.handle_key(alt('o'), 1_120);
     assert!(matches!(
         alt_o_cmds.as_slice(),
-        [HubCommand::FetchFolders { cwd: Some(c), .. }] if c == &repo_a.display().to_string()
+        [HubCommand::BrowseFolders { .. }, HubCommand::FetchFolders { cwd: Some(c), .. }] if c == &repo_a.display().to_string()
     ));
     assert!(matches!(
         &app.modal,
         AppModal::FolderPicker(fp) if fp.preserve_draft
     ));
+    // 4. Draft path catch: switch to Projects tab, enter search mode, Tab completion, and relative path resolve against repo-a.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 1_120);
     if let AppModal::FolderPicker(ref mut fp) = app.modal {
-        fp.query = "../repo-b".into();
-        fp.filtered.clear();
-    }
-    // 4. Draft path catch: typing, Tab completion, and confirming relative path resolve against active draft cwd (repo-a), not default_cwd.
-    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.search_mode = true;
         fp.filtered = vec![agy_protocol::wire::FolderCandidateDto {
             cwd: repo_a.display().to_string(),
             display_path: repo_a.display().to_string(),
@@ -10447,7 +10504,7 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
     assert_eq!(app.view.composer_editor.text, "keep me");
     assert_eq!(app.view.queued_attachments.len(), 1);
 
-    // 5. Single-click rows confirm immediately.
+    // 5. Single-click rows confirm immediately (including row 2 -> ~ with home_guard_approved).
     let _ = app.open_draft_session_in_cwd(repo_a.display().to_string(), None, false);
     app.view.composer_editor.set_text("click test");
     assert!(app.handle_key(alt('n'), 1_130).is_empty());
@@ -10478,12 +10535,31 @@ fn new_chat_modal_choices_draft_isolation_relative_paths_mouse_and_board_only() 
         },
         1_136,
     );
-    assert!(matches!(click1_cmds.as_slice(), [HubCommand::FetchFolders { .. }]));
+    assert!(matches!(
+        click1_cmds.as_slice(),
+        [HubCommand::BrowseFolders { .. }, HubCommand::FetchFolders { .. }]
+    ));
     assert!(matches!(
         &app.modal,
         AppModal::FolderPicker(fp) if !fp.preserve_draft
     ));
     app.modal = AppModal::None;
+
+    assert!(app.handle_key(alt('n'), 1_137).is_empty());
+    let _ = render_at(&mut app, 100, 28);
+    let r2 = app.view.hit_map.new_chat_hitboxes[2].0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r2.x,
+            row: r2.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_138,
+    );
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(app.view.draft().unwrap().cwd, home.display().to_string());
+    assert!(app.view.draft().unwrap().home_guard_approved);
 
     // Leader n (chat and non-board_only Board) opens NewChat modal.
     app.modal = AppModal::Leader { group_filter: None };
@@ -14320,4 +14396,378 @@ fn board_review_fixes_auto_ltree_filter_margin_and_dot_worktree_parity() {
         crate::queries::sessions::board_folder_and_worktree(&rel_wt),
         ("auth-fix".to_string(), None)
     );
+}
+
+#[test]
+fn yazi_folder_picker_browse_cursor_memory_stale_seq_render_mouse_and_home_guard() {
+    use agy_protocol::wire::{
+        BrowseDirEntryDto, BrowseDirPreviewDto, BrowseFoldersResponse, FolderCandidateDto,
+        FolderSourceDto,
+    };
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("agy-yazi-fp-{}-{uniq}", std::process::id()));
+    let home = base.join("home");
+    let projects = home.join("Projects");
+    let alpha = projects.join("alpha");
+    let alpha_crates = alpha.join("crates");
+    let beta = projects.join("beta");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&alpha_crates).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+
+    let mut app = App::with_home_dir(alpha.display().to_string(), Some(home.clone()));
+    let plain = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+
+    let mk_entry = |p: &std::path::Path, name: &str, disp: &str, markers: Vec<&str>| {
+        BrowseDirEntryDto {
+            path: p.display().to_string(),
+            display_path: disp.to_string(),
+            name: name.to_string(),
+            is_symlink: false,
+            session_count: 0,
+            last_modified_ms: 0,
+            recent_titles: Vec::new(),
+            markers: markers.into_iter().map(String::from).collect(),
+        }
+    };
+    let mk_preview = |p: &std::path::Path, name: &str, disp: &str, kids: Vec<&str>| {
+        BrowseDirPreviewDto {
+            path: p.display().to_string(),
+            display_path: disp.to_string(),
+            name: name.to_string(),
+            readable: true,
+            error: None,
+            child_dirs: kids.into_iter().map(String::from).collect(),
+            child_total: 0,
+            truncated: false,
+            session_count: 0,
+            last_modified_ms: 0,
+            recent_titles: Vec::new(),
+            markers: vec!["Cargo.toml".into()],
+        }
+    };
+
+    // 1. Opening FolderPicker starts in parent (Projects) with active repo (alpha) pending selection.
+    let open_cmds = app.open_folder_picker(true, false, 1_000);
+    let open_seq = match &open_cmds[0] {
+        HubCommand::BrowseFolders { seq, path, .. } => {
+            assert_eq!(path.as_deref(), Some(projects.display().to_string().as_str()));
+            *seq
+        }
+        other => panic!("expected BrowseFolders, got {other:?}"),
+    };
+    assert!(matches!(open_cmds[1], HubCommand::FetchFolders { .. }));
+
+    let projects_resp = BrowseFoldersResponse {
+        current_dir: projects.display().to_string(),
+        display_path: "~/Projects".into(),
+        parent_dir: Some(home.display().to_string()),
+        readable: true,
+        error: None,
+        truncated: false,
+        parent_entries: vec![mk_entry(&projects, "Projects", "~/Projects", vec![])],
+        entries: vec![
+            mk_entry(&alpha, "alpha", "~/Projects/alpha", vec!["Cargo.toml"]),
+            mk_entry(&beta, "beta", "~/Projects/beta", vec![]),
+        ],
+        preview: Some(BrowseDirPreviewDto {
+            child_total: 1,
+            ..mk_preview(&alpha, "alpha", "~/Projects/alpha", vec!["crates"])
+        }),
+    };
+    let follow = app.apply_browse_folders_result(open_seq, false, Ok(projects_resp.clone()));
+    assert!(follow.is_empty());
+
+    // 2. Render 3 widths (110x30, 76x22, 52x16), verify dynamic footer & modal bg integrity + no_bg parity.
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let modal_bg = crate::theme::to_ratatui_color(th.palette.modal_bg);
+    let selected_bg = crate::theme::to_ratatui_color(th.palette.selected_bg);
+    let render_at = |app: &mut App, w: u16, h: u16| -> (String, ratatui::buffer::Buffer) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut txt = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                txt.push_str(buf[(x, y)].symbol());
+            }
+            txt.push('\n');
+        }
+        (txt, buf)
+    };
+    let (wide, wide_buf) = render_at(&mut app, 110, 30);
+    assert!(wide.contains("[Browse]") && wide.contains("Projects"), "{wide}");
+    assert!(wide.contains("Enter open alpha/ · Space open Projects/"), "{wide}");
+    let mrect = app.view.hit_map.folder_modal_rect.expect("folder_modal_rect");
+    for y in mrect.y..mrect.y + mrect.height {
+        for x in mrect.x..mrect.x + mrect.width {
+            let bg = wide_buf[(x, y)].bg;
+            assert!(
+                bg == modal_bg || bg == selected_bg,
+                "folder modal leaked bg {bg:?} at ({x},{y})"
+            );
+        }
+    }
+    let (mid, _) = render_at(&mut app, 76, 22);
+    assert!(mid.contains("Subfolders"), "{mid}");
+    let (narrow, _) = render_at(&mut app, 52, 16);
+    assert!(narrow.contains("alpha/"), "{narrow}");
+
+    let mut no_bg_pal = th.palette.clone();
+    no_bg_pal.no_bg = true;
+    let no_bg_th = crate::theme::ThemeStyles::from_palette(no_bg_pal);
+    let mut no_bg_term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    no_bg_term
+        .draw(|f| {
+            let out = crate::ui::render(f, &app.replica, &app.view, &app.modal, &no_bg_th, 1_000);
+            app.apply_frame_output(out);
+        })
+        .unwrap();
+    let row0 = app.view.hit_map.folder_row_hitboxes[0].0;
+    assert!(
+        no_bg_term.backend().buffer()[(row0.x, row0.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+
+    // 3. Stale browse_seq and preview_seq responses are ignored.
+    let j_cmds = app.handle_key(plain('j'), 1_010);
+    let beta_pseq = match j_cmds.as_slice() {
+        [HubCommand::BrowseFolders { seq, path, preview_only: true, .. }] => {
+            assert_eq!(path.as_deref(), Some(beta.display().to_string().as_str()));
+            *seq
+        }
+        other => panic!("expected preview_only fetch for beta, got {other:?}"),
+    };
+    let stale_browse = BrowseFoldersResponse {
+        current_dir: "/stale".into(),
+        display_path: "/stale".into(),
+        parent_dir: None,
+        readable: true,
+        error: None,
+        truncated: false,
+        parent_entries: Vec::new(),
+        entries: Vec::new(),
+        preview: None,
+    };
+    let _ = app.apply_browse_folders_result(open_seq.saturating_sub(1), false, Ok(stale_browse));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.browse_dir == projects.display().to_string()
+    ));
+    let stale_pv = BrowseFoldersResponse {
+        preview: Some(mk_preview(&alpha, "WRONG", "WRONG", vec![])),
+        current_dir: alpha.display().to_string(),
+        display_path: "~/Projects/alpha".into(),
+        parent_dir: None,
+        readable: true,
+        error: None,
+        truncated: false,
+        parent_entries: Vec::new(),
+        entries: Vec::new(),
+    };
+    let _ = app.apply_browse_folders_result(beta_pseq.saturating_sub(1), true, Ok(stale_pv));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.active_preview.is_none()
+    ));
+    let good_pv = BrowseFoldersResponse {
+        preview: Some(mk_preview(&beta, "beta", "~/Projects/beta", vec![])),
+        current_dir: beta.display().to_string(),
+        display_path: "~/Projects/beta".into(),
+        parent_dir: None,
+        readable: true,
+        error: None,
+        truncated: false,
+        parent_entries: Vec::new(),
+        entries: Vec::new(),
+    };
+    let _ = app.apply_browse_folders_result(beta_pseq, true, Ok(good_pv));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp)
+            if fp.active_preview.as_ref().map(|p| p.name.as_str()) == Some("beta")
+    ));
+
+    // 4. l steps into beta (leaf dir), footer switches to Enter open beta/, h steps back restoring beta cursor!
+    let l_cmds = app.handle_key(plain('l'), 1_020);
+    let beta_bseq = match l_cmds.as_slice() {
+        [HubCommand::BrowseFolders { seq, path, preview_only: false, .. }] => {
+            assert_eq!(path.as_deref(), Some(beta.display().to_string().as_str()));
+            *seq
+        }
+        other => panic!("expected BrowseFolders for beta, got {other:?}"),
+    };
+    let beta_resp = BrowseFoldersResponse {
+        current_dir: beta.display().to_string(),
+        display_path: "~/Projects/beta".into(),
+        parent_dir: Some(projects.display().to_string()),
+        readable: true,
+        error: None,
+        truncated: false,
+        parent_entries: projects_resp.entries.clone(),
+        entries: Vec::new(),
+        preview: Some(mk_preview(&beta, "beta", "~/Projects/beta", vec![])),
+    };
+    let _ = app.apply_browse_folders_result(beta_bseq, false, Ok(beta_resp));
+    let (leaf_screen, _) = render_at(&mut app, 110, 30);
+    assert!(leaf_screen.contains("Enter open beta/ · h parent"), "{leaf_screen}");
+
+    // Dotfile toggle (.) keeps browse_dir and flips show_hidden.
+    let dot_cmds = app.handle_key(plain('.'), 1_025);
+    assert!(matches!(
+        dot_cmds.as_slice(),
+        [HubCommand::BrowseFolders { show_hidden: true, .. }]
+    ));
+
+    // h steps back to Projects with beta remembered.
+    let h_cmds = app.handle_key(plain('h'), 1_030);
+    let back_seq = match h_cmds.as_slice() {
+        [HubCommand::BrowseFolders { seq, path, .. }] => {
+            assert_eq!(path.as_deref(), Some(projects.display().to_string().as_str()));
+            *seq
+        }
+        other => panic!("expected BrowseFolders back to Projects, got {other:?}"),
+    };
+    let _ = app.apply_browse_folders_result(back_seq, false, Ok(projects_resp));
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.browse_selected_idx == 1
+    ));
+
+    // Option A: Space opens current dir (Projects), Enter opens highlighted dir (beta).
+    let _ = app.handle_key(plain(' '), 1_035);
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(app.view.draft().unwrap().cwd, projects.display().to_string());
+
+    let _ = app.open_folder_picker(true, false, 1_040);
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.browse_dir = projects.display().to_string();
+        fp.browse_entries = vec![
+            mk_entry(&alpha, "alpha", "~/Projects/alpha", vec![]),
+            mk_entry(&beta, "beta", "~/Projects/beta", vec![]),
+        ];
+        fp.browse_selected_idx = 1;
+    }
+    let _ = app.handle_key(enter, 1_045);
+    assert_eq!(app.modal, AppModal::None);
+    assert_eq!(app.view.draft().unwrap().cwd, beta.display().to_string());
+
+    // 5. Projects tab: Esc clearing query restores original discovered candidates; l jumps to Browse.
+    let _ = app.open_folder_picker(true, false, 1_050);
+    let orig = vec![
+        FolderCandidateDto {
+            cwd: alpha.display().to_string(),
+            display_path: "~/Projects/alpha".into(),
+            name: "alpha".into(),
+            source: FolderSourceDto::ProjectRoot,
+            session_count: 1,
+            last_modified_ms: 10,
+            recent_titles: Vec::new(),
+            markers: vec!["Cargo.toml".into()],
+        },
+        FolderCandidateDto {
+            cwd: beta.display().to_string(),
+            display_path: "~/Projects/beta".into(),
+            name: "beta".into(),
+            source: FolderSourceDto::ProjectRoot,
+            session_count: 0,
+            last_modified_ms: 0,
+            recent_titles: Vec::new(),
+            markers: Vec::new(),
+        },
+    ];
+    app.apply_folders_result_for_query(None, orig.clone());
+    let _ = app.handle_key(tab, 1_052);
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.tab == crate::state::modal::FolderPickerTab::Projects
+    ));
+    let _ = app.handle_key(plain('/'), 1_054);
+    let _ = app.handle_key(plain('a'), 1_056);
+    app.apply_folders_result_for_query(Some("a"), vec![orig[0].clone()]);
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.filtered.len() == 1 && fp.candidates.len() == 2
+    ));
+    let _ = app.handle_key(esc, 1_058);
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if !fp.search_mode && fp.query.is_empty() && fp.filtered.len() == 2
+    ));
+    let jump_cmds = app.handle_key(plain('l'), 1_060);
+    assert!(matches!(
+        jump_cmds.as_slice(),
+        [HubCommand::BrowseFolders { path: Some(p), .. }] if p == &alpha.display().to_string()
+    ));
+
+    // 6. Mouse click on tab pill, row double-click, and outside click close.
+    let _ = render_at(&mut app, 110, 30);
+    let proj_tab_rect = app.view.hit_map.folder_tab_hitboxes[1].0;
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: proj_tab_rect.x,
+            row: proj_tab_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_062,
+    );
+    assert!(matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.tab == crate::state::modal::FolderPickerTab::Projects
+    ));
+    let _ = app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        1_064,
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    // 7. Explicit ~ pick approves home guard; accidental default ~ still triggers HomeDirGuard; home_dir=None degrades cleanly.
+    let _ = app.open_folder_picker(true, false, 1_070);
+    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+        fp.browse_dir = home.display().to_string();
+        fp.browse_entries.clear();
+    }
+    let _ = app.handle_key(enter, 1_072);
+    assert_eq!(app.view.draft().unwrap().cwd, home.display().to_string());
+    assert!(app.view.draft().unwrap().home_guard_approved);
+
+    let _ = app.open_draft_session_in_cwd(home.display().to_string(), None, false);
+    assert!(!app.view.draft().unwrap().home_guard_approved);
+    app.view.composer_editor.set_text("accidental home");
+    app.view.composer_editor.enter_insert_mode();
+    assert!(app.handle_key(enter, 1_074).is_empty());
+    assert!(matches!(app.modal, AppModal::HomeDirGuard { .. }));
+
+    let mut no_home_app = App::with_home_dir(alpha.display().to_string(), None);
+    no_home_app.modal = AppModal::NewChat { selected_idx: 2 };
+    assert!(no_home_app.handle_key(enter, 1_080).is_empty());
+    assert_eq!(no_home_app.modal, AppModal::None);
+    assert_eq!(
+        no_home_app.view.status_banner.as_deref(),
+        Some("Home directory unavailable.")
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -6,15 +6,17 @@ use agy_protocol::session::{
     PermissionMode, PromptDelivery, SessionId, SessionSummaryLite,
 };
 use agy_protocol::wire::{
-    ActionReplyRequest, AgyCommandRequest, CreateSessionRequest, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, expand_folder_query_path,
-    parse_folder_input,
+    ActionReplyRequest, AgyCommandRequest, BrowseDirEntryDto, CreateSessionRequest,
+    OpenWebChatRequest, PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest,
+    expand_folder_query_path, format_display_path, parse_folder_input,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, HubCommand};
 use crate::commands::{ClipTarget, GwCmdAction, ModeCmdAction, SlashCommand};
-use crate::state::modal::{AppModal, ElicitationUiState, TriageEditorField};
+use crate::state::modal::{
+    AppModal, ElicitationUiState, FolderPickerState, FolderPickerTab, TriageEditorField,
+};
 use crate::state::view::{DisplaySwitcherItem, ElicitationHit, FocusPane, PickerRow, RightDockMode};
 use crate::ui::question_dock::{
     ElicitStep, build_elicit_steps, is_confirm_tab, is_other_option, step_option_count,
@@ -1657,7 +1659,7 @@ pub(crate) fn handle_new_chat_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
             Vec::new()
         }
         KeyCode::Char('j' | 'J') if ctrl => {
-            *selected_idx = (*selected_idx + 1).min(1);
+            *selected_idx = (*selected_idx + 1).min(2);
             Vec::new()
         }
         KeyCode::Char('k' | 'K') if ctrl => {
@@ -1665,15 +1667,19 @@ pub(crate) fn handle_new_chat_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
             Vec::new()
         }
         KeyCode::Char('j') | KeyCode::Down if !ctrl => {
-            *selected_idx = (*selected_idx + 1).min(1);
+            *selected_idx = (*selected_idx + 1).min(2);
             Vec::new()
         }
         KeyCode::Char('k') | KeyCode::Up if !ctrl => {
             *selected_idx = selected_idx.saturating_sub(1);
             Vec::new()
         }
-        KeyCode::Tab | KeyCode::BackTab if !ctrl => {
-            *selected_idx = usize::from(*selected_idx == 0);
+        KeyCode::Tab if !ctrl => {
+            *selected_idx = (*selected_idx + 1) % 3;
+            Vec::new()
+        }
+        KeyCode::BackTab if !ctrl => {
+            *selected_idx = (*selected_idx + 2) % 3;
             Vec::new()
         }
         KeyCode::Char('1' | 'n' | 'N') if !ctrl => {
@@ -1683,6 +1689,10 @@ pub(crate) fn handle_new_chat_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
         KeyCode::Char('2' | 'o' | 'O') if !ctrl => {
             *selected_idx = 1;
             confirm_new_chat_choice(app, 1, now_ms)
+        }
+        KeyCode::Char('3' | '~') if !ctrl => {
+            *selected_idx = 2;
+            confirm_new_chat_choice(app, 2, now_ms)
         }
         KeyCode::Enter if !ctrl => {
             let c = *selected_idx;
@@ -1698,9 +1708,25 @@ pub(crate) fn confirm_new_chat_choice(app: &mut App, choice: usize, now_ms: u64)
             let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
             crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
         }
-        _ => crate::reduce::action::open_folder_picker_with_draft_mode(
+        1 => crate::reduce::action::open_folder_picker_with_draft_mode(
             app, true, false, false, now_ms,
         ),
+        _ => {
+            let Some(home_cwd) = app
+                .view
+                .home_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                app.modal = AppModal::None;
+                app.view.set_status_banner("Home directory unavailable.", now_ms);
+                return Vec::new();
+            };
+            crate::reduce::action::open_draft_session_in_cwd_approved(
+                app, home_cwd, None, false, true,
+            )
+        }
     }
 }
 
@@ -2163,48 +2189,65 @@ pub(crate) fn close_selected_switcher_sessions(app: &mut App) -> Vec<HubCommand>
     crate::reduce::action::explicit_close_targets(app, open)
 }
 
-pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
-    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
-    let AppModal::FolderPicker(ref fp) = app.modal else {
-        return Vec::new();
-    };
-    let query = fp.query.clone();
-    let sel_cand = fp.filtered.get(fp.selected_idx).cloned();
-    let return_to_web = fp.return_to_web_chat;
-    let preserve_draft = fp.preserve_draft;
+fn is_path_like_folder_query(q: &str) -> bool {
+    q == "~"
+        || q.starts_with("~/")
+        || q.starts_with('/')
+        || q.starts_with("./")
+        || q.starts_with("../")
+        || q.contains('/')
+}
 
-    let parsed = parse_folder_input(&query);
-    let raw_trimmed = parsed.path_query.trim();
-    let exact_typed = if raw_trimmed.is_empty() {
-        None
+pub(crate) fn visible_browse_entries(fp: &FolderPickerState) -> Vec<&BrowseDirEntryDto> {
+    let parsed = parse_folder_input(&fp.query);
+    let q = parsed.path_query.trim().to_ascii_lowercase();
+    if q.is_empty() || is_path_like_folder_query(&q) {
+        return fp.browse_entries.iter().collect();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    fp.browse_entries
+        .iter()
+        .filter(|e| {
+            let hay = e.name.to_ascii_lowercase();
+            tokens.iter().all(|t| hay.contains(t))
+        })
+        .collect()
+}
+
+pub(crate) fn close_folder_picker(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    let return_to_web = matches!(
+        &app.modal,
+        AppModal::FolderPicker(fp) if fp.return_to_web_chat
+    );
+    if return_to_web {
+        crate::reduce::action::open_switcher(app, "@", now_ms);
+        crate::reduce::action::maybe_fetch_web_chats(app)
     } else {
-        let exp =
-            expand_folder_query_path(raw_trimmed, &cur_cwd, app.view.home_dir.as_deref());
-        (app.view.is_remote || exp.is_dir()).then(|| exp.display().to_string())
-    };
-    let resolved_cwd = sel_cand
-        .map(|c| c.cwd)
-        .or(exact_typed)
-        .unwrap_or_else(|| {
-            if raw_trimmed.is_empty() {
-                String::new()
-            } else {
-                expand_folder_query_path(raw_trimmed, &cur_cwd, app.view.home_dir.as_deref())
-                    .display()
-                    .to_string()
-            }
-        });
+        app.modal = AppModal::None;
+        Vec::new()
+    }
+}
 
+fn finalize_folder_picker_cwd(
+    app: &mut App,
+    resolved_cwd: String,
+    worktree_slug: Option<String>,
+    raw_display: &str,
+    now_ms: u64,
+) -> Vec<HubCommand> {
+    let (return_to_web, preserve_draft) = match &app.modal {
+        AppModal::FolderPicker(fp) => (fp.return_to_web_chat, fp.preserve_draft),
+        _ => return Vec::new(),
+    };
     if resolved_cwd.is_empty() || (!app.view.is_remote && !Path::new(&resolved_cwd).is_dir()) {
-        let shown = if raw_trimmed.is_empty() {
+        let shown = if raw_display.is_empty() {
             resolved_cwd.as_str()
         } else {
-            raw_trimmed
+            raw_display
         };
         app.view.status_banner = Some(format!("Folder not found: {shown}"));
         return Vec::new();
     }
-
     if return_to_web {
         crate::reduce::action::open_switcher(app, "@", now_ms);
         if let AppModal::SessionSwitcher {
@@ -2216,115 +2259,644 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
         }
         return crate::reduce::action::maybe_fetch_web_chats(app);
     }
-
-    crate::reduce::action::open_draft_session_in_cwd(
+    let approve_home_guard = crate::queries::sessions::is_home_dir_for_mode(
+        Path::new(&resolved_cwd),
+        app.view.home_dir.as_deref(),
+        app.view.is_remote,
+    );
+    crate::reduce::action::open_draft_session_in_cwd_approved(
         app,
         resolved_cwd,
-        parsed.worktree_slug,
+        worktree_slug,
         preserve_draft,
+        approve_home_guard,
     )
+}
+
+pub(crate) fn confirm_browse_current_dir(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    let (browse_dir, query) = match &app.modal {
+        AppModal::FolderPicker(fp) => (fp.browse_dir.clone(), fp.query.clone()),
+        _ => return Vec::new(),
+    };
+    let parsed = parse_folder_input(&query);
+    finalize_folder_picker_cwd(app, browse_dir.clone(), parsed.worktree_slug, &browse_dir, now_ms)
+}
+
+pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
+    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+    let (tab, query, browse_dir, browse_sel_path, proj_sel_cwd) = {
+        let AppModal::FolderPicker(ref fp) = app.modal else {
+            return Vec::new();
+        };
+        let visible = visible_browse_entries(fp);
+        let browse_sel_path = visible.get(fp.browse_selected_idx).map(|e| e.path.clone());
+        let proj_sel_cwd = fp.filtered.get(fp.selected_idx).map(|c| c.cwd.clone());
+        (
+            fp.tab,
+            fp.query.clone(),
+            fp.browse_dir.clone(),
+            browse_sel_path,
+            proj_sel_cwd,
+        )
+    };
+
+    let parsed = parse_folder_input(&query);
+    let raw_trimmed = parsed.path_query.trim();
+    if tab == FolderPickerTab::Browse {
+        let base_cwd = if browse_dir.is_empty() {
+            cur_cwd.as_str()
+        } else {
+            browse_dir.as_str()
+        };
+        let resolved_cwd = if !raw_trimmed.is_empty() && is_path_like_folder_query(raw_trimmed) {
+            expand_folder_query_path(raw_trimmed, base_cwd, app.view.home_dir.as_deref())
+                .display()
+                .to_string()
+        } else if let Some(sel_path) = browse_sel_path {
+            sel_path
+        } else if !raw_trimmed.is_empty() {
+            expand_folder_query_path(raw_trimmed, base_cwd, app.view.home_dir.as_deref())
+                .display()
+                .to_string()
+        } else {
+            browse_dir
+        };
+        return finalize_folder_picker_cwd(
+            app,
+            resolved_cwd,
+            parsed.worktree_slug,
+            raw_trimmed,
+            now_ms,
+        );
+    }
+
+    let exact_typed = if raw_trimmed.is_empty() {
+        None
+    } else {
+        let exp = expand_folder_query_path(raw_trimmed, &cur_cwd, app.view.home_dir.as_deref());
+        (app.view.is_remote || exp.is_dir()).then(|| exp.display().to_string())
+    };
+    let resolved_cwd = proj_sel_cwd.or(exact_typed).unwrap_or_else(|| {
+        if raw_trimmed.is_empty() {
+            String::new()
+        } else {
+            expand_folder_query_path(raw_trimmed, &cur_cwd, app.view.home_dir.as_deref())
+                .display()
+                .to_string()
+        }
+    });
+    finalize_folder_picker_cwd(app, resolved_cwd, parsed.worktree_slug, raw_trimmed, now_ms)
+}
+
+pub(crate) fn navigate_browse_dir(
+    app: &mut App,
+    target_dir: String,
+    pending_select_name: Option<String>,
+    show_hidden_override: Option<bool>,
+) -> Vec<HubCommand> {
+    let seq = app.next_folder_browse_seq();
+    let pseq = app.next_folder_browse_seq();
+    let home = app.view.home_dir.clone();
+    let AppModal::FolderPicker(ref mut fp) = app.modal else {
+        return Vec::new();
+    };
+    if fp.query.is_empty() && !fp.browse_dir.is_empty() {
+        let cur_name = visible_browse_entries(fp)
+            .get(fp.browse_selected_idx)
+            .map(|e| e.name.clone());
+        if let Some(name) = cur_name {
+            fp.cursor_memory.insert(fp.browse_dir.clone(), name);
+        }
+    }
+    fp.tab = FolderPickerTab::Browse;
+    fp.query.clear();
+    if let Some(sh) = show_hidden_override {
+        fp.show_hidden = sh;
+    }
+    let show_hidden = fp.show_hidden;
+    fp.browse_dir = target_dir.clone();
+    fp.browse_display_path = format_display_path(&target_dir, home.as_deref());
+    fp.pending_select_name = pending_select_name.clone();
+    fp.browse_seq = seq;
+    fp.preview_seq = pseq;
+    fp.browse_loading = true;
+    fp.browse_error = None;
+    fp.browse_readable = true;
+
+    if let Some(cached) = fp.browse_cache.get(&(target_dir.clone(), show_hidden)).cloned() {
+        fp.parent_dir = cached.parent_dir;
+        fp.parent_entries = cached.parent_entries;
+        fp.browse_entries = cached.entries;
+        fp.browse_readable = cached.readable;
+        fp.browse_error = cached.error;
+        fp.browse_truncated = cached.truncated;
+        let desired = pending_select_name.or_else(|| fp.cursor_memory.get(&target_dir).cloned());
+        if fp.browse_entries.is_empty() {
+            fp.browse_selected_idx = 0;
+        } else if let Some(ref name) = desired
+            && let Some(idx) = fp.browse_entries.iter().position(|e| e.name == *name)
+        {
+            fp.browse_selected_idx = idx;
+        } else {
+            fp.browse_selected_idx = fp.browse_selected_idx.min(fp.browse_entries.len() - 1);
+        }
+        let target_pv = fp
+            .browse_entries
+            .get(fp.browse_selected_idx)
+            .map(|e| e.path.clone())
+            .unwrap_or_else(|| fp.browse_dir.clone());
+        fp.active_preview = cached
+            .preview
+            .filter(|pv| pv.path == target_pv)
+            .or_else(|| fp.preview_cache.get(&(target_pv, show_hidden)).cloned());
+    } else {
+        fp.active_preview = None;
+    }
+
+    vec![HubCommand::BrowseFolders {
+        seq,
+        path: Some(target_dir),
+        show_hidden,
+        preview: None,
+        preview_only: false,
+    }]
+}
+
+pub(crate) fn sync_or_fetch_browse_preview(app: &mut App) -> Vec<HubCommand> {
+    let pseq = app.next_folder_browse_seq();
+    let (target_path, show_hidden, needs_fetch) = {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        let (hl_name, target_path) = {
+            let visible = visible_browse_entries(fp);
+            if let Some(entry) = visible.get(fp.browse_selected_idx) {
+                (Some(entry.name.clone()), entry.path.clone())
+            } else {
+                (None, fp.browse_dir.clone())
+            }
+        };
+        if fp.query.is_empty()
+            && !fp.browse_dir.is_empty()
+            && let Some(name) = hl_name
+        {
+            fp.cursor_memory.insert(fp.browse_dir.clone(), name);
+        }
+        fp.preview_seq = pseq;
+        let show_hidden = fp.show_hidden;
+        if target_path.is_empty() {
+            fp.active_preview = None;
+            return Vec::new();
+        }
+        if let Some(pv) = fp
+            .preview_cache
+            .get(&(target_path.clone(), show_hidden))
+            .cloned()
+        {
+            fp.active_preview = Some(pv);
+            (target_path, show_hidden, false)
+        } else {
+            fp.active_preview = None;
+            (target_path, show_hidden, true)
+        }
+    };
+    if needs_fetch {
+        vec![HubCommand::BrowseFolders {
+            seq: pseq,
+            path: Some(target_path),
+            show_hidden,
+            preview: None,
+            preview_only: true,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn toggle_folder_picker_tab(app: &mut App, to_browse: Option<bool>) -> Vec<HubCommand> {
+    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+    let (next_tab, need_projects_fetch, browse_target) = {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        let target_tab = match to_browse {
+            Some(true) => FolderPickerTab::Browse,
+            Some(false) => FolderPickerTab::Projects,
+            None => match fp.tab {
+                FolderPickerTab::Browse => FolderPickerTab::Projects,
+                FolderPickerTab::Projects => FolderPickerTab::Browse,
+            },
+        };
+        fp.tab = target_tab;
+        fp.search_mode = false;
+        let need_projects = target_tab == FolderPickerTab::Projects && fp.candidates.is_empty();
+        let need_browse = target_tab == FolderPickerTab::Browse
+            && fp.browse_entries.is_empty()
+            && !fp.browse_loading
+            && fp.browse_error.is_none()
+            && !fp.browse_dir.is_empty();
+        (
+            target_tab,
+            need_projects,
+            need_browse.then(|| fp.browse_dir.clone()),
+        )
+    };
+    match next_tab {
+        FolderPickerTab::Projects if need_projects_fetch => vec![HubCommand::FetchFolders {
+            query: None,
+            cwd: Some(cur_cwd),
+        }],
+        FolderPickerTab::Browse => {
+            if let Some(dir) = browse_target {
+                navigate_browse_dir(app, dir, None, None)
+            } else {
+                Vec::new()
+            }
+        }
+        FolderPickerTab::Projects => Vec::new(),
+    }
+}
+
+fn move_folder_picker_cursor(app: &mut App, delta: isize) -> Vec<HubCommand> {
+    let tab = {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        if fp.tab == FolderPickerTab::Browse {
+            let len = visible_browse_entries(fp).len();
+            if len > 0 {
+                fp.browse_selected_idx = (fp.browse_selected_idx as isize + delta)
+                    .clamp(0, (len - 1) as isize) as usize;
+            }
+        } else {
+            let len = fp.filtered.len();
+            if len > 0 {
+                fp.selected_idx =
+                    (fp.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+            }
+        }
+        fp.tab
+    };
+    if tab == FolderPickerTab::Browse {
+        sync_or_fetch_browse_preview(app)
+    } else {
+        Vec::new()
+    }
+}
+
+fn jump_folder_picker_cursor_edge(app: &mut App, to_end: bool) -> Vec<HubCommand> {
+    let tab = {
+        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+            return Vec::new();
+        };
+        if fp.tab == FolderPickerTab::Browse {
+            fp.browse_selected_idx = if to_end {
+                visible_browse_entries(fp).len().saturating_sub(1)
+            } else {
+                0
+            };
+        } else {
+            fp.selected_idx = if to_end {
+                fp.filtered.len().saturating_sub(1)
+            } else {
+                0
+            };
+        }
+        fp.tab
+    };
+    if tab == FolderPickerTab::Browse {
+        sync_or_fetch_browse_preview(app)
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
-    let AppModal::FolderPicker(ref mut fp) = app.modal else {
-        return Vec::new();
+    let (tab, search_mode) = match &app.modal {
+        AppModal::FolderPicker(fp) => (fp.tab, fp.search_mode),
+        _ => return Vec::new(),
     };
-    let flen = fp.filtered.len();
 
-    match key.code {
-        KeyCode::Up => {
-            fp.selected_idx = fp.selected_idx.saturating_sub(1);
-            Vec::new()
-        }
-        KeyCode::Down if flen > 0 => {
-            fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
-            Vec::new()
-        }
-        KeyCode::Char('k' | 'K') if ctrl => {
-            fp.selected_idx = fp.selected_idx.saturating_sub(1);
-            Vec::new()
-        }
-        KeyCode::Char('j' | 'J') if ctrl && flen > 0 => {
-            fp.selected_idx = (fp.selected_idx + 1).min(flen - 1);
-            Vec::new()
-        }
-        KeyCode::PageUp => {
-            fp.selected_idx = fp.selected_idx.saturating_sub(6);
-            Vec::new()
-        }
-        KeyCode::PageDown if flen > 0 => {
-            fp.selected_idx = (fp.selected_idx + 6).min(flen - 1);
-            Vec::new()
-        }
-        KeyCode::Tab => {
-            if let Some(c) = fp.filtered.get(fp.selected_idx) {
-                let q = format!("{}/", c.display_path.trim_end_matches('/'));
-                fp.query = q.clone();
-                fp.selected_idx = 0;
-                fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
-                return vec![HubCommand::FetchFolders {
-                    query: Some(q),
-                    cwd: Some(cur_cwd),
-                }];
+    if search_mode {
+        match key.code {
+            KeyCode::Esc => {
+                if let AppModal::FolderPicker(ref mut fp) = app.modal {
+                    fp.search_mode = false;
+                    if !fp.query.is_empty() {
+                        fp.query.clear();
+                        fp.selected_idx = 0;
+                        fp.filtered = fp.candidates.clone();
+                        let desired = fp.cursor_memory.get(&fp.browse_dir).cloned();
+                        let vlen = fp.browse_entries.len();
+                        if vlen == 0 {
+                            fp.browse_selected_idx = 0;
+                        } else if let Some(ref name) = desired
+                            && let Some(idx) = fp.browse_entries.iter().position(|e| e.name == *name)
+                        {
+                            fp.browse_selected_idx = idx;
+                        } else {
+                            fp.browse_selected_idx = 0;
+                        }
+                    }
+                }
+                if tab == FolderPickerTab::Browse {
+                    return sync_or_fetch_browse_preview(app);
+                }
+                Vec::new()
             }
-            Vec::new()
-        }
-        KeyCode::Enter => confirm_selected_folder_picker(app, now_ms),
-        KeyCode::Esc => {
-            if !fp.query.is_empty() {
-                fp.query.clear();
-                fp.selected_idx = 0;
-                fp.filtered = fp.candidates.clone();
-                return Vec::new();
+            KeyCode::Enter => confirm_selected_folder_picker(app, now_ms),
+            KeyCode::Up => move_folder_picker_cursor(app, -1),
+            KeyCode::Down => move_folder_picker_cursor(app, 1),
+            KeyCode::Char('k' | 'K') if ctrl => move_folder_picker_cursor(app, -1),
+            KeyCode::Char('j' | 'J') if ctrl => move_folder_picker_cursor(app, 1),
+            KeyCode::PageUp => move_folder_picker_cursor(app, -6),
+            KeyCode::PageDown => move_folder_picker_cursor(app, 6),
+            KeyCode::Tab => {
+                if tab == FolderPickerTab::Browse {
+                    let target = {
+                        let AppModal::FolderPicker(ref mut fp) = app.modal else {
+                            return Vec::new();
+                        };
+                        fp.search_mode = false;
+                        visible_browse_entries(fp)
+                            .get(fp.browse_selected_idx)
+                            .map(|e| e.path.clone())
+                    };
+                    if let Some(dir) = target {
+                        return navigate_browse_dir(app, dir, None, None);
+                    }
+                    return Vec::new();
+                }
+                let AppModal::FolderPicker(ref mut fp) = app.modal else {
+                    return Vec::new();
+                };
+                if let Some(c) = fp.filtered.get(fp.selected_idx) {
+                    let q = format!("{}/", c.display_path.trim_end_matches('/'));
+                    fp.query = q.clone();
+                    fp.selected_idx = 0;
+                    fp.filtered = crate::queries::sessions::filter_folder_candidates_local(
+                        &fp.candidates,
+                        &fp.query,
+                    );
+                    return vec![HubCommand::FetchFolders {
+                        query: Some(q),
+                        cwd: Some(cur_cwd),
+                    }];
+                }
+                Vec::new()
             }
-            let return_to_web = fp.return_to_web_chat;
-            if return_to_web {
-                crate::reduce::action::open_switcher(app, "@", now_ms);
-                return crate::reduce::action::maybe_fetch_web_chats(app);
-            } else {
-                app.modal = AppModal::None;
+            KeyCode::Char('u' | 'U') if ctrl => {
+                if let AppModal::FolderPicker(ref mut fp) = app.modal {
+                    fp.query.clear();
+                    fp.selected_idx = 0;
+                    fp.browse_selected_idx = 0;
+                    fp.filtered = fp.candidates.clone();
+                }
+                if tab == FolderPickerTab::Browse {
+                    sync_or_fetch_browse_preview(app)
+                } else {
+                    Vec::new()
+                }
             }
-            Vec::new()
+            _ if crate::input::keymap::is_word_backspace_key(&key) => {
+                let need_fetch = {
+                    let AppModal::FolderPicker(ref mut fp) = app.modal else {
+                        return Vec::new();
+                    };
+                    let mut ed = TextEditor::with_text(fp.query.clone());
+                    ed.delete_word_back();
+                    fp.query = ed.text;
+                    fp.selected_idx = 0;
+                    fp.browse_selected_idx = 0;
+                    fp.filtered = crate::queries::sessions::filter_folder_candidates_local(
+                        &fp.candidates,
+                        &fp.query,
+                    );
+                    fp.tab == FolderPickerTab::Projects || is_path_like_folder_query(&fp.query)
+                };
+                if need_fetch {
+                    let q = match &app.modal {
+                        AppModal::FolderPicker(fp) if !fp.query.is_empty() => {
+                            Some(fp.query.clone())
+                        }
+                        _ => None,
+                    };
+                    vec![HubCommand::FetchFolders {
+                        query: q,
+                        cwd: Some(cur_cwd),
+                    }]
+                } else {
+                    sync_or_fetch_browse_preview(app)
+                }
+            }
+            _ if crate::input::keymap::is_plain_backspace_key(&key) => {
+                let need_fetch = {
+                    let AppModal::FolderPicker(ref mut fp) = app.modal else {
+                        return Vec::new();
+                    };
+                    fp.query.pop();
+                    fp.selected_idx = 0;
+                    fp.browse_selected_idx = 0;
+                    fp.filtered = crate::queries::sessions::filter_folder_candidates_local(
+                        &fp.candidates,
+                        &fp.query,
+                    );
+                    fp.tab == FolderPickerTab::Projects || is_path_like_folder_query(&fp.query)
+                };
+                if need_fetch {
+                    let q = match &app.modal {
+                        AppModal::FolderPicker(fp) if !fp.query.is_empty() => {
+                            Some(fp.query.clone())
+                        }
+                        _ => None,
+                    };
+                    vec![HubCommand::FetchFolders {
+                        query: q,
+                        cwd: Some(cur_cwd),
+                    }]
+                } else {
+                    sync_or_fetch_browse_preview(app)
+                }
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                let need_fetch = {
+                    let AppModal::FolderPicker(ref mut fp) = app.modal else {
+                        return Vec::new();
+                    };
+                    fp.query.push(ch);
+                    fp.selected_idx = 0;
+                    fp.browse_selected_idx = 0;
+                    fp.filtered = crate::queries::sessions::filter_folder_candidates_local(
+                        &fp.candidates,
+                        &fp.query,
+                    );
+                    fp.tab == FolderPickerTab::Projects || is_path_like_folder_query(&fp.query)
+                };
+                if need_fetch {
+                    let q = match &app.modal {
+                        AppModal::FolderPicker(fp) => Some(fp.query.clone()),
+                        _ => None,
+                    };
+                    vec![HubCommand::FetchFolders {
+                        query: q,
+                        cwd: Some(cur_cwd),
+                    }]
+                } else {
+                    sync_or_fetch_browse_preview(app)
+                }
+            }
+            _ => Vec::new(),
         }
-        KeyCode::Char('u' | 'U') if ctrl => {
-            fp.query.clear();
-            fp.selected_idx = 0;
-            fp.filtered = fp.candidates.clone();
-            Vec::new()
+    } else {
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => toggle_folder_picker_tab(app, None),
+            KeyCode::Char('/') if !ctrl && !alt => {
+                if let AppModal::FolderPicker(ref mut fp) = app.modal {
+                    fp.search_mode = true;
+                }
+                Vec::new()
+            }
+            KeyCode::Esc => {
+                let had_query = matches!(&app.modal, AppModal::FolderPicker(fp) if !fp.query.is_empty());
+                if had_query {
+                    if let AppModal::FolderPicker(ref mut fp) = app.modal {
+                        fp.query.clear();
+                        fp.selected_idx = 0;
+                        fp.filtered = fp.candidates.clone();
+                        let desired = fp.cursor_memory.get(&fp.browse_dir).cloned();
+                        if fp.browse_entries.is_empty() {
+                            fp.browse_selected_idx = 0;
+                        } else if let Some(ref name) = desired
+                            && let Some(idx) = fp.browse_entries.iter().position(|e| e.name == *name)
+                        {
+                            fp.browse_selected_idx = idx;
+                        } else {
+                            fp.browse_selected_idx = 0;
+                        }
+                    }
+                    if tab == FolderPickerTab::Browse {
+                        return sync_or_fetch_browse_preview(app);
+                    }
+                    return Vec::new();
+                }
+                close_folder_picker(app, now_ms)
+            }
+            KeyCode::Char('q') if !ctrl && !alt => close_folder_picker(app, now_ms),
+            KeyCode::Down | KeyCode::Char('j') if !alt => move_folder_picker_cursor(app, 1),
+            KeyCode::Char('J') if ctrl && !alt => move_folder_picker_cursor(app, 1),
+            KeyCode::Up | KeyCode::Char('k') if !alt => move_folder_picker_cursor(app, -1),
+            KeyCode::Char('K') if ctrl && !alt => move_folder_picker_cursor(app, -1),
+            KeyCode::PageDown => move_folder_picker_cursor(app, 6),
+            KeyCode::PageUp => move_folder_picker_cursor(app, -6),
+            KeyCode::Char('d' | 'D') if ctrl => move_folder_picker_cursor(app, 6),
+            KeyCode::Char('u' | 'U') if ctrl => move_folder_picker_cursor(app, -6),
+            KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => {
+                jump_folder_picker_cursor_edge(app, false)
+            }
+            KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => {
+                jump_folder_picker_cursor_edge(app, true)
+            }
+            KeyCode::Right | KeyCode::Char('l') if !ctrl && !alt => {
+                let target = match &app.modal {
+                    AppModal::FolderPicker(fp) if fp.tab == FolderPickerTab::Browse => {
+                        visible_browse_entries(fp)
+                            .get(fp.browse_selected_idx)
+                            .map(|e| e.path.clone())
+                    }
+                    AppModal::FolderPicker(fp) => {
+                        fp.filtered.get(fp.selected_idx).map(|c| c.cwd.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(dir) = target {
+                    navigate_browse_dir(app, dir, None, None)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') if !ctrl && !alt && tab == FolderPickerTab::Browse => {
+                let step = match &app.modal {
+                    AppModal::FolderPicker(fp) => fp.parent_dir.clone().map(|p| {
+                        let sel_name = Path::new(&fp.browse_dir)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        (p, sel_name)
+                    }),
+                    _ => None,
+                };
+                if let Some((parent, sel_name)) = step {
+                    navigate_browse_dir(app, parent, sel_name, None)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ if !ctrl
+                && !alt
+                && tab == FolderPickerTab::Browse
+                && crate::input::keymap::is_plain_backspace_key(&key) =>
+            {
+                let step = match &app.modal {
+                    AppModal::FolderPicker(fp) => fp.parent_dir.clone().map(|p| {
+                        let sel_name = Path::new(&fp.browse_dir)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        (p, sel_name)
+                    }),
+                    _ => None,
+                };
+                if let Some((parent, sel_name)) = step {
+                    navigate_browse_dir(app, parent, sel_name, None)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Char('.') if !ctrl && !alt && tab == FolderPickerTab::Browse => {
+                let info = match &app.modal {
+                    AppModal::FolderPicker(fp) if !fp.browse_dir.is_empty() => {
+                        let keep_name = visible_browse_entries(fp)
+                            .get(fp.browse_selected_idx)
+                            .map(|e| e.name.clone());
+                        Some((fp.browse_dir.clone(), keep_name, !fp.show_hidden))
+                    }
+                    _ => None,
+                };
+                if let Some((dir, keep_name, next_hidden)) = info {
+                    navigate_browse_dir(app, dir, keep_name, Some(next_hidden))
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Char('~') if !ctrl && !alt => {
+                let Some(home_cwd) = app
+                    .view
+                    .home_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    app.view
+                        .set_status_banner("Home directory unavailable.", now_ms);
+                    return Vec::new();
+                };
+                navigate_browse_dir(app, home_cwd, None, None)
+            }
+            KeyCode::Char(' ') if !ctrl && !alt => {
+                if tab == FolderPickerTab::Browse {
+                    confirm_browse_current_dir(app, now_ms)
+                } else {
+                    confirm_selected_folder_picker(app, now_ms)
+                }
+            }
+            KeyCode::Enter if !ctrl && !alt => confirm_selected_folder_picker(app, now_ms),
+            _ => Vec::new(),
         }
-        _ if crate::input::keymap::is_word_backspace_key(&key) => {
-            let mut ed = TextEditor::with_text(fp.query.clone());
-            ed.delete_word_back();
-            fp.query = ed.text;
-            fp.selected_idx = 0;
-            fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
-            vec![HubCommand::FetchFolders {
-                query: (!fp.query.is_empty()).then(|| fp.query.clone()),
-                cwd: Some(cur_cwd),
-            }]
-        }
-        _ if crate::input::keymap::is_plain_backspace_key(&key) => {
-            fp.query.pop();
-            fp.selected_idx = 0;
-            fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
-            vec![HubCommand::FetchFolders {
-                query: (!fp.query.is_empty()).then(|| fp.query.clone()),
-                cwd: Some(cur_cwd),
-            }]
-        }
-        KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
-            fp.query.push(ch);
-            fp.selected_idx = 0;
-            fp.filtered = crate::queries::sessions::filter_folder_candidates_local(&fp.candidates, &fp.query);
-            vec![HubCommand::FetchFolders {
-                query: Some(fp.query.clone()),
-                cwd: Some(cur_cwd),
-            }]
-        }
-        _ => Vec::new(),
     }
 }
 

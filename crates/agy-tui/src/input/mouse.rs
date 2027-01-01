@@ -170,22 +170,82 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                             return crate::input::modals::confirm_new_chat_choice(app, idx, now_ms);
                         }
                     }
-                    AppModal::FolderPicker(fp) => {
+                    AppModal::FolderPicker(_) => {
+                        if app
+                            .view
+                            .hit_map
+                            .folder_modal_rect
+                            .is_some_and(|r| !rect_contains(r, col, row))
+                        {
+                            return crate::input::modals::close_folder_picker(app, now_ms);
+                        }
+                        if let Some(to_browse) = app
+                            .view
+                            .hit_map
+                            .folder_tab_hitboxes
+                            .iter()
+                            .find(|(r, _)| rect_contains(*r, col, row))
+                            .map(|(_, b)| *b)
+                        {
+                            return crate::input::modals::toggle_folder_picker_tab(
+                                app,
+                                Some(to_browse),
+                            );
+                        }
+                        if let Some(pidx) = app
+                            .view
+                            .hit_map
+                            .folder_parent_hitboxes
+                            .iter()
+                            .find(|(r, _)| rect_contains(*r, col, row))
+                            .map(|(_, idx)| *idx)
+                        {
+                            let target = match &app.modal {
+                                AppModal::FolderPicker(fp) => fp
+                                    .parent_entries
+                                    .get(pidx)
+                                    .map(|e| (e.path.clone(), e.name.clone())),
+                                _ => None,
+                            };
+                            if let Some((path, _)) = target {
+                                return crate::input::modals::navigate_browse_dir(
+                                    app, path, None, None,
+                                );
+                            }
+                            return Vec::new();
+                        }
                         let hit = app
                             .view
                             .hit_map
-                            .switcher_row_hitboxes
+                            .folder_row_hitboxes
                             .iter()
                             .find(|(r, _)| rect_contains(*r, col, row))
                             .map(|(_, idx)| *idx);
                         if let Some(idx) = hit {
-                            let is_dbl = fp.last_click.is_some_and(|(pi, pt)| {
-                                pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
-                            });
-                            fp.selected_idx = idx;
-                            fp.last_click = Some((idx, now_ms));
+                            let (is_dbl, is_browse) = match &mut app.modal {
+                                AppModal::FolderPicker(fp) => {
+                                    let is_dbl = fp.last_click.is_some_and(|(pi, pt)| {
+                                        pi == idx && now_ms > 0 && now_ms.saturating_sub(pt) <= 450
+                                    });
+                                    let is_browse =
+                                        fp.tab == crate::state::modal::FolderPickerTab::Browse;
+                                    if is_browse {
+                                        fp.browse_selected_idx = idx;
+                                    } else {
+                                        fp.selected_idx = idx;
+                                    }
+                                    fp.last_click = Some((idx, now_ms));
+                                    (is_dbl, is_browse)
+                                }
+                                _ => return Vec::new(),
+                            };
                             if is_dbl {
-                                return crate::input::modals::confirm_selected_folder_picker(app, now_ms);
+                                return crate::input::modals::confirm_selected_folder_picker(
+                                    app, now_ms,
+                                );
+                            }
+                            if is_browse {
+                                return crate::input::modals::sync_or_fetch_browse_preview(app);
                             }
                         }
                     }
@@ -1012,6 +1072,13 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 }
             } else {
                 crate::reduce::action::scroll_by(app, delta, col, row);
+            }
+            if matches!(
+                &app.modal,
+                AppModal::FolderPicker(fp)
+                    if fp.tab == crate::state::modal::FolderPickerTab::Browse
+            ) {
+                return crate::input::modals::sync_or_fetch_browse_preview(app);
             }
             Vec::new()
         }

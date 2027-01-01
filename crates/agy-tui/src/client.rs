@@ -11,10 +11,11 @@ use agy_protocol::session::{
     WebChatImportEntry,
 };
 use agy_protocol::wire::{
-    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
-    BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest,
-    FolderCandidateDto, HubEnvelope, LaunchCwdAction, MarkReadRequest, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, QueueActionResponse,
+    ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse,
+    BrowseFoldersResponse, BtwActionRequest, BtwActionResponse, CreateSessionRequest,
+    DialogReplyRequest, FocusSessionRequest, FolderCandidateDto, HubEnvelope, LaunchCwdAction,
+    MarkReadRequest, OpenWebChatRequest, PatchSessionModelRequest, PatchTriageRequest,
+    QueueActionRequest, QueueActionResponse,
     RenameSessionRequest, ResolveLaunchCwdRequest, SendPromptRequest, SetCapabilitiesRequest,
     TurnRevertResponse, WorkspaceActionRequest, WorkspaceActionResponse,
 };
@@ -1820,6 +1821,34 @@ impl HubClient {
             format!("/v1/folders?{}", params.join("&"))
         };
         self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn browse_folders(
+        &self,
+        path: Option<&str>,
+        show_hidden: bool,
+        preview: Option<&str>,
+        preview_only: bool,
+    ) -> Result<BrowseFoldersResponse, String> {
+        let mut params = Vec::new();
+        if let Some(p) = path {
+            params.push(format!("path={}", percent_encode_component(p)));
+        }
+        if show_hidden {
+            params.push("hidden=true".to_string());
+        }
+        if let Some(pv) = preview {
+            params.push(format!("preview={}", percent_encode_component(pv)));
+        }
+        if preview_only {
+            params.push("preview_only=true".to_string());
+        }
+        let route = if params.is_empty() {
+            "/v1/folders/browse".to_string()
+        } else {
+            format!("/v1/folders/browse?{}", params.join("&"))
+        };
+        self.request_json(Method::GET, &route, None).await
     }
 
     pub async fn resolve_launch_cwd(&self, cwd: &str) -> Result<LaunchCwdAction, String> {
