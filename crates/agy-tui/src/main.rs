@@ -301,13 +301,24 @@ async fn execute_hub_command(
             Err(err) => set_error(app, err),
         },
         HubCommand::PatchModel { session_id, req } => {
-            match client.patch_model_cas(session_id.as_str(), &req).await {
-                Ok(summary) => app.replica.update_summary(summary),
-                Err(err) => {
-                    if let Some(latest) = err.latest {
-                        app.replica.update_summary(*latest);
+            let (seen_latest, res) = client
+                .patch_model_cas_with_retry(session_id.as_str(), &req)
+                .await;
+            let saw_latest = !seen_latest.is_empty();
+            for latest in seen_latest {
+                app.replica.update_summary(latest);
+            }
+            if saw_latest {
+                app.sync_frozen_slots(now_ms());
+            }
+            match res {
+                Ok(summary) => {
+                    app.replica.update_summary(summary);
+                    if saw_latest {
                         app.sync_frozen_slots(now_ms());
                     }
+                }
+                Err(err) => {
                     set_error(app, err.message);
                 }
             }
@@ -436,23 +447,65 @@ async fn execute_hub_command(
                 }
             }
         },
-        HubCommand::BtwAction { session_id, req } => {
-            match client.btw_action_with_status(session_id.as_str(), &req).await {
-                Ok(_) => {
-                    if matches!(req, BtwActionRequest::AbortTab { .. })
+        HubCommand::BtwAction { session_id, req } => match req {
+            BtwActionRequest::Prompt {
+                tab_id,
+                text,
+                attachments,
+            } => {
+                let outcome = client
+                    .btw_prompt_with_recovery(session_id.as_str(), tab_id, text.clone(), attachments)
+                    .await;
+                if let Some(det) = outcome.refreshed_detail {
+                    if app.view.viewed_session_id() == Some(&session_id) {
+                        app.replica.begin_hydration(session_id.clone());
+                        let follow_ups = app.apply_session_detail(det, now_ms());
+                        if let Ok(mut cur) = sse_cursor.lock()
+                            && app.replica.hub_epoch != 0
+                        {
+                            *cur = Some((app.replica.hub_epoch, app.replica.last_seq));
+                        }
+                        for cmd in follow_ups {
+                            if let HubCommand::MarkRead {
+                                session_id: rsid,
+                                up_to_seq,
+                            } = cmd
+                                && let Ok(summary) =
+                                    client.mark_read(rsid.as_str(), up_to_seq).await
+                            {
+                                app.replica.update_summary(summary);
+                            }
+                        }
+                    } else {
+                        app.replica.update_summary(det.summary);
+                    }
+                }
+                if let Some(created) = outcome.created_tab {
+                    app.apply_btw_action_response(&session_id, created);
+                }
+                match outcome.result {
+                    Ok(resp) => {
+                        app.apply_btw_action_response(&session_id, resp);
+                    }
+                    Err((_, err)) => {
+                        app.restore_failed_btw_prompt(&session_id, text);
+                        set_error(app, err);
+                    }
+                }
+            }
+            other_req => match client.btw_action_with_status(session_id.as_str(), &other_req).await
+            {
+                Ok(resp) => {
+                    if matches!(other_req, BtwActionRequest::AbortTab { .. })
                         && app.view.status_banner.as_deref() == Some("Stopping /btw...")
                     {
                         app.view.status_banner = None;
                         app.view.status_banner_timer = None;
                     }
+                    app.apply_btw_action_response(&session_id, resp);
                 }
                 Err((status, err)) => {
-                    if status.is_some_and(|s| s.as_u16() == 404)
-                        && matches!(
-                            req,
-                            BtwActionRequest::SelectTab { .. } | BtwActionRequest::PromoteTab { .. }
-                        )
-                    {
+                    if status.is_some_and(|s| s.as_u16() == 404) {
                         app.view.status_banner =
                             Some("BTW tab no longer exists; refreshing session.".to_string());
                         if app.view.viewed_session_id() == Some(&session_id) {
@@ -462,8 +515,8 @@ async fn execute_hub_command(
                         set_error(app, err);
                     }
                 }
-            }
-        }
+            },
+        },
         HubCommand::OpenWebChat(req) => match client.open_web_chat(&req).await {
             Ok(summary) => {
                 let sid = summary.id.clone();

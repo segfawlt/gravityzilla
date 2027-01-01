@@ -13194,3 +13194,168 @@ fn drag_crossing_doc_end_highlights_only_content_and_copies_last_line() {
         other => panic!("expected CopyOsc52 on upward drag, got {other:?}"),
     }
 }
+
+#[test]
+fn btw_tab_resolution_scopes_to_viewed_session_falls_back_and_restores_failed_prompt() {
+    let s1 = sample_session("s1", 1, "One");
+    let s2 = sample_session("s2", 2, "Two");
+    let mut app = seed_app(vec![s1.clone(), s2.clone()]);
+
+    // active_detail belongs to s1 with active tab "btw-3".
+    app.replica.begin_hydration(s1.id.clone());
+    let _ = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 2,
+            summary: s1.clone(),
+            messages: Vec::new(),
+            btw_tabs: vec![BtwTab {
+                id: "btw-3".into(),
+                index: 3,
+                model_name: "M1".into(),
+                messages: Vec::new(),
+                working: true,
+                queued_prompts: Vec::new(),
+                conversation_id: None,
+            }],
+            active_btw_tab: Some("btw-3".into()),
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        100,
+    );
+
+    // Switch viewed session to s2 before hydration: must NOT leak s1's "btw-3".
+    assert_eq!(
+        app.replica.active_detail.as_ref().map(|d| d.summary.id.as_str()),
+        Some(s1.id.as_str())
+    );
+    let _ = app.select_viewed_session(&s2.id, 110);
+    assert_eq!(app.resolved_active_btw_tab_id(&s2.id), None);
+
+    app.set_focus(FocusPane::RightDock);
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.view.btw_editor.set_text("hello s2");
+    let pre_hydrate_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 120);
+    assert!(matches!(
+        pre_hydrate_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, text, .. },
+        }] if session_id == &s2.id && tab_id == "btw-1" && text == "hello s2"
+    ));
+
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.composer_editor.set_text("/btw slash s2");
+    let slash_pre = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 125);
+    assert!(matches!(
+        slash_pre.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, text, .. },
+        }] if session_id == &s2.id && tab_id == "btw-1" && text == "slash s2"
+    ));
+
+    // Hydrate s2 with only "btw-2" and stale active_btw_tab "btw-1".
+    let _ = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 3,
+            summary: s2.clone(),
+            messages: Vec::new(),
+            btw_tabs: vec![BtwTab {
+                id: "btw-2".into(),
+                index: 2,
+                model_name: "M1".into(),
+                messages: Vec::new(),
+                working: true,
+                queued_prompts: Vec::new(),
+                conversation_id: None,
+            }],
+            active_btw_tab: Some("btw-1".into()),
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        130,
+    );
+    assert_eq!(app.resolved_active_btw_tab_id(&s2.id).as_deref(), Some("btw-2"));
+
+    // Enter, /btw, and Ctrl+C all resolve to fallback "btw-2".
+    app.set_focus(FocusPane::RightDock);
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.view.btw_editor.set_text("msg");
+    let enter_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 140);
+    assert!(matches!(
+        enter_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, .. },
+        }] if session_id == &s2.id && tab_id == "btw-2"
+    ));
+    let abort_cmds = crate::reduce::action::cancel_active_task(&mut app);
+    assert!(matches!(
+        abort_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::AbortTab { tab_id },
+        }] if session_id == &s2.id && tab_id == "btw-2"
+    ));
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.composer_editor.set_text("/btw q");
+    let slash_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 145);
+    assert!(matches!(
+        slash_cmds.as_slice(),
+        [HubCommand::BtwAction {
+            session_id,
+            req: BtwActionRequest::Prompt { tab_id, .. },
+        }] if session_id == &s2.id && tab_id == "btw-2"
+    ));
+
+    // Hydrate s2 with zero tabs: Ctrl+W exits /btw cleanly, Ctrl+P sets banner without 404 command.
+    app.replica.begin_hydration(s2.id.clone());
+    let _ = app.apply_session_detail(
+        SessionDetailEnvelope {
+            hub_epoch: 1,
+            snapshot_seq: 4,
+            summary: s2.clone(),
+            messages: Vec::new(),
+            btw_tabs: Vec::new(),
+            active_btw_tab: None,
+            full_margin: MarginSummary::default(),
+            has_older: false,
+            total_messages: 0,
+            reverted_prompts: Vec::new(),
+            compacted_through_msg_id: None,
+        },
+        150,
+    );
+    app.set_focus(FocusPane::RightDock);
+    app.view.right_dock_mode = RightDockMode::Btw;
+    let prom_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL), 155);
+    assert!(prom_cmds.is_empty());
+    assert_eq!(app.view.status_banner.as_deref(), Some("No /btw tab to promote."));
+    let close_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), 160);
+    assert!(close_cmds.is_empty());
+    assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
+    assert_eq!(app.view.focus, FocusPane::CenterComposer);
+
+    // restore_failed_btw_prompt prepends above newer typed text (with undo) and restores inactive drafts.
+    app.view.btw_editor.set_text("typed next");
+    app.restore_failed_btw_prompt(&s2.id, "failed first".into());
+    assert_eq!(app.view.btw_editor.text, "failed first\ntyped next");
+    assert_eq!(app.view.btw_editor.cursor, "failed first".len());
+    app.view.btw_editor.undo();
+    assert_eq!(app.view.btw_editor.text, "typed next");
+
+    app.restore_failed_btw_prompt(&s1.id, "other session failed".into());
+    assert_eq!(
+        app.view.btw_drafts.get(&s1.id).map(|(t, _)| t.as_str()),
+        Some("other session failed")
+    );
+}

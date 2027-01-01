@@ -366,12 +366,9 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             if let Some(q) = question
                 && let Some(sid) = app.view.viewed_session_id().cloned()
             {
-                let btw_tab = app
-                    .replica
-                    .active_detail
-                    .as_ref()
-                    .and_then(|d| d.active_btw_tab.clone())
-                    .unwrap_or_else(|| "btw-1".to_string());
+                let btw_tab =
+                    crate::queries::sessions::resolved_active_btw_tab_id(&app.replica, &sid)
+                        .unwrap_or_else(|| "btw-1".to_string());
                 return vec![HubCommand::BtwAction {
                     session_id: sid,
                     req: BtwActionRequest::Prompt {

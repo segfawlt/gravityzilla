@@ -95,6 +95,21 @@ pub fn active_messages<'a>(replica: &'a ReplicaStore, view: &ClientViewState) ->
         .unwrap_or(&[])
 }
 
+pub fn resolved_active_btw_tab_id(
+    replica: &ReplicaStore,
+    session_id: &SessionId,
+) -> Option<String> {
+    let det = replica
+        .active_detail
+        .as_ref()
+        .filter(|d| &d.summary.id == session_id)?;
+    det.active_btw_tab
+        .as_deref()
+        .filter(|id| det.btw_tabs.iter().any(|t| t.id == *id))
+        .map(str::to_string)
+        .or_else(|| det.btw_tabs.first().map(|t| t.id.clone()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDisplayInfo {
     pub project_path: Option<String>,

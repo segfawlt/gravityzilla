@@ -2716,3 +2716,172 @@ async fn linked_worktree_git_summary_and_overview_display_end_to_end() {
     sse_task.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn btw_close_prompt_then_patch_model_and_client_retry_recovery_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Real isolated hub: close btw-1, send Prompt, drain SSE SessionUpsert, PATCH /model -> 200.
+    let base = TempBase::new("btw-rev-sync");
+    let work_dir = base.0.join("repo");
+    fs::create_dir_all(&work_dir).unwrap();
+    let srv = TestHubServer::start(&base, None).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+
+    let mut app = App::new(work_dir.display().to_string());
+    let boot = client.bootstrap().await.unwrap();
+    let since = (boot.hub_epoch, boot.snapshot_seq);
+    let _ = app.apply_bootstrap(boot);
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(Some(since), sse_tx).await;
+    });
+
+    let created = client
+        .create_session(&CreateSessionRequest {
+            cwd: work_dir.display().to_string(),
+            title: Some("Sync".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.contains_key(&created.id)
+    })
+    .await;
+    let det = client.get_session_detail(created.id.as_str()).await.unwrap();
+    let _ = app.apply_session_detail(det, 1_000);
+
+    let closed = client
+        .btw_action(
+            created.id.as_str(),
+            &agy_protocol::wire::BtwActionRequest::CloseTab {
+                tab_id: "btw-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    app.apply_btw_action_response(&created.id, closed);
+
+    let sent = client
+        .btw_action(
+            created.id.as_str(),
+            &agy_protocol::wire::BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "after closing last tab".into(),
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.tabs.len(), 1);
+    app.apply_btw_action_response(&created.id, sent);
+
+    drain_until(&mut app, &mut sse_rx, |a| {
+        a.replica.sessions.get(&created.id).is_some_and(|s| s.rev >= created.rev + 2)
+    })
+    .await;
+    let rev_from_replica = app.replica.sessions[&created.id].rev;
+    let updated = client
+        .patch_model(
+            created.id.as_str(),
+            &agy_protocol::wire::PatchSessionModelRequest {
+                expected_rev: Some(rev_from_replica),
+                mode: Some(agy_protocol::session::PermissionMode::Plan),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.mode, agy_protocol::session::PermissionMode::Plan);
+
+    sse_task.abort();
+    srv.shutdown().await;
+
+    // 2. Legacy-hub recovery checks via local mock HTTP server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let mut model_hits = 0usize;
+        let mut btw_hits = 0usize;
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let (status, body) = if first.starts_with("PATCH /v1/sessions/s1/model") {
+                model_hits += 1;
+                if model_hits == 1 {
+                    (
+                        "409 Conflict",
+                        r#"{"error":"rev_mismatch","latest":{"id":"s1","rev":42,"title":"T","repo_group":"r","cwd":"/tmp"}}"#.to_string(),
+                    )
+                } else {
+                    assert!(req.contains("\"expected_rev\":42"));
+                    (
+                        "200 OK",
+                        r#"{"id":"s1","rev":43,"title":"T","repo_group":"r","cwd":"/tmp"}"#.to_string(),
+                    )
+                }
+            } else if first.starts_with("POST /v1/sessions/s1/btw") {
+                btw_hits += 1;
+                if btw_hits == 1 {
+                    ("404 Not Found", "{}".to_string())
+                } else if btw_hits == 2 {
+                    assert!(req.contains("\"new_tab\""));
+                    (
+                        "200 OK",
+                        r#"{"tabs":[{"id":"btw-2","index":2,"model_name":"M","messages":[],"working":false,"queued_prompts":[]}],"active_tab":"btw-2","promoted_session":null,"summary_text":null}"#.to_string(),
+                    )
+                } else {
+                    assert!(req.contains("\"tab_id\":\"btw-2\""));
+                    (
+                        "200 OK",
+                        r#"{"tabs":[{"id":"btw-2","index":2,"model_name":"M","messages":[],"working":true,"queued_prompts":[]}],"active_tab":"btw-2","promoted_session":null,"summary_text":null}"#.to_string(),
+                    )
+                }
+            } else if first.starts_with("GET /v1/sessions/s1") {
+                (
+                    "200 OK",
+                    r#"{"hub_epoch":1,"snapshot_seq":5,"summary":{"id":"s1","rev":43,"title":"T","repo_group":"r","cwd":"/tmp"},"messages":[],"btw_tabs":[],"active_btw_tab":null,"full_margin":{},"has_older":false,"total_messages":0}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mock_client = HubClient::from_url(&format!("http://{addr}")).unwrap();
+    let (seen, res) = mock_client
+        .patch_model_cas_with_retry(
+            "s1",
+            &agy_protocol::wire::PatchSessionModelRequest {
+                expected_rev: Some(10),
+                mode: Some(agy_protocol::session::PermissionMode::Plan),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].rev, 42);
+    assert_eq!(res.unwrap().rev, 43);
+
+    let outcome = mock_client
+        .btw_prompt_with_recovery("s1", "btw-1".into(), "recover me".into(), Vec::new())
+        .await;
+    assert!(outcome.refreshed_detail.is_some());
+    assert!(outcome.created_tab.is_some());
+    assert_eq!(outcome.result.unwrap().active_tab.as_deref(), Some("btw-2"));
+
+    server_task.await.unwrap();
+}

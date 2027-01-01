@@ -3458,3 +3458,346 @@ async fn rf4b_focus_session_rejects_oversized_or_control_origin_client_id() {
     hub.shutdown().await;
 }
 
+#[tokio::test]
+async fn btw_auto_creates_resolves_stale_syncs_rev_and_clears_poisoned_cid() {
+    let (_guard, paths) = temp_paths("btw-self-heal");
+    let proj = paths.state_dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let log_file = paths.state_dir.join("btw-heal.log");
+    let mock_bin = paths.state_dir.join("mock-agy-heal");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+log_path = {log_path:?}
+args = sys.argv[1:]
+
+def record(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+if args[:3] == ["conversations", "clean", "--yes"]:
+    record({{"cmd": "clean", "cid": args[3] if len(args) > 3 else ""}})
+    sys.exit(0)
+
+prompt = ""
+conv = None
+for i, a in enumerate(args):
+    if a.startswith("-p="):
+        prompt = a[3:]
+    elif a == "--conversation" and i + 1 < len(args):
+        conv = args[i + 1]
+
+record({{"cmd": "prompt", "conv": conv, "prompt": prompt, "pid": os.getpid()}})
+last_line = prompt.splitlines()[-1] if prompt else ""
+
+if "FAIL_AFTER_DELTA" in last_line:
+    emit({{"event": "init", "conversation_id": "cid-poison"}})
+    emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "partial "}}}})
+    sys.stderr.write("mid-stream boom\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+if "SLOW_HOLD" in last_line:
+    emit({{"event": "init", "conversation_id": "cid-aborted"}})
+    emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "wait "}}}})
+    time.sleep(10)
+    sys.exit(0)
+
+emit({{"event": "init", "conversation_id": "cid-ok"}})
+emit({{"event": "step_update", "step_update": {{"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "ok"}}}})
+emit({{"event": "result", "result": {{"conversation_id": "cid-ok", "status": "SUCCESS", "response": "ok"}}}})
+"#,
+        log_path = log_file.display().to_string()
+    );
+    fs::write(&mock_bin, script).unwrap();
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ts = Arc::new(MockTailscale::new(Some("owner@example.com")));
+    let hub = TestHub::start_with_overrides(&paths, ts, Some(PathBuf::new()), Some(mock_bin)).await;
+
+    let (_, created) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "cwd": proj.display().to_string(), "title": "Heal" }).to_string()),
+        &[],
+    )
+    .await;
+    let sess: SessionSummaryLite = serde_json::from_str(&created).unwrap();
+    let mut tracked_rev = sess.rev;
+    let mut sse = connect_uds_sse(&paths.sock_path, None).await;
+
+    let read_logs = || -> Vec<Value> {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    };
+
+    // 1. Close sole btw-1 tab, then send Prompt targeting stale "btw-1".
+    let (c_close, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::CloseTab { tab_id: "btw-1".into() }).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(c_close, 200);
+    let (c_auto, b_auto) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "after close".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c_auto, 200, "Prompt on empty btw_tabs must auto-create tab: {b_auto}");
+    let r_auto: BtwActionResponse = serde_json::from_str(&b_auto).unwrap();
+    assert_eq!(r_auto.tabs.len(), 1);
+    let auto_tid = r_auto.active_tab.clone().unwrap();
+    assert_eq!(r_auto.tabs[0].id, auto_tid);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let idle = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs.iter().all(|t| !t.working));
+            if idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Drain SSE and verify SessionUpsert kept tracked_rev in sync with hub rev.
+    let expected_hub_rev = hub.ctx.meta_store.read().sessions[&sess.id].rev;
+    assert!(expected_hub_rev > tracked_rev);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tracked_rev < expected_hub_rev {
+            let env = read_next_sse_env_generic(&mut sse).await;
+            if let HubPayload::SessionUpsert { session } = env.payload
+                && session.id == sess.id
+                && session.rev > tracked_rev
+            {
+                tracked_rev = session.rev;
+            }
+        }
+    })
+    .await
+    .expect("SSE must emit SessionUpsert on /btw rev bumps");
+    assert_eq!(tracked_rev, expected_hub_rev);
+
+    // Immediate PATCH /model using SSE-tracked expected_rev succeeds with 200 (no 409 rev_mismatch).
+    let (pm_code, pm_body) = http_req_uds(
+        &paths.sock_path,
+        "PATCH",
+        &format!("/v1/sessions/{}/model", sess.id),
+        Some(&json!({ "expected_rev": tracked_rev, "mode": "plan" }).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(pm_code, 200, "PATCH /model after /btw must not hit 409: {pm_body}");
+
+    // 2. With tabs ["btw-3"], stale "btw-1" routes into active tab instead of 404.
+    let (_, nt_body) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::NewTab { model_id: None }).unwrap()),
+        &[],
+    )
+    .await;
+    let nt: BtwActionResponse = serde_json::from_str(&nt_body).unwrap();
+    let tid3 = nt.active_tab.unwrap();
+    let _ = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::CloseTab { tab_id: auto_tid }).unwrap()),
+        &[],
+    )
+    .await;
+    let (c_stale, b_stale) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: "btw-1".into(),
+                text: "FAIL_AFTER_DELTA".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c_stale, 200, "stale tab_id must route to existing active tab: {b_stale}");
+    let r_stale: BtwActionResponse = serde_json::from_str(&b_stale).unwrap();
+    assert_eq!(r_stale.active_tab.as_deref(), Some(tid3.as_str()));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let idle = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs.iter().all(|t| !t.working));
+            if idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Failed turn after partial delta must clear poisoned conversation_id.
+    {
+        let meta = hub.ctx.meta_store.read();
+        let tab = meta.sessions[&sess.id]
+            .btw_tabs
+            .iter()
+            .find(|t| t.id == tid3)
+            .unwrap();
+        assert_eq!(tab.conversation_id, None, "failed turn must clear conversation_id");
+    }
+
+    // Next turn runs fresh without --conversation and includes <side_chat_history>.
+    let before_retry = read_logs().len();
+    let (c_retry, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: tid3.clone(),
+                text: "after fail".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(c_retry, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = read_logs();
+            let idle = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .is_some_and(|e| e.btw_tabs.iter().all(|t| !t.working));
+            if logs.len() > before_retry && idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retry_log = read_logs().into_iter().last().unwrap();
+    assert!(retry_log["conv"].is_null());
+    assert!(retry_log["prompt"].as_str().unwrap().contains("<side_chat_history>"));
+
+    // AbortTab after child PID is recorded clears conversation_id without calling clean.
+    let _ = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(
+            &serde_json::to_string(&BtwActionRequest::Prompt {
+                tab_id: tid3.clone(),
+                text: "SLOW_HOLD".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        &[],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if read_logs().iter().any(|l| l["prompt"].as_str().is_some_and(|p| p.ends_with("SLOW_HOLD"))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let has_pid = hub
+                .ctx
+                .meta_store
+                .read()
+                .sessions
+                .get(&sess.id)
+                .and_then(|e| e.btw_tabs.iter().find(|t| t.id == tid3))
+                .is_some_and(|t| t.conversation_id.as_deref() == Some("cid-aborted"));
+            if has_pid {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let cleans_before_abort = read_logs().iter().filter(|l| l["cmd"] == "clean").count();
+    let (c_abort, _) = http_req_uds(
+        &paths.sock_path,
+        "POST",
+        &format!("/v1/sessions/{}/btw", sess.id),
+        Some(&serde_json::to_string(&BtwActionRequest::AbortTab { tab_id: tid3.clone() }).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(c_abort, 200);
+    {
+        let meta = hub.ctx.meta_store.read();
+        let tab = meta.sessions[&sess.id]
+            .btw_tabs
+            .iter()
+            .find(|t| t.id == tid3)
+            .unwrap();
+        assert_eq!(tab.conversation_id, None, "AbortTab killing live child must clear conversation_id");
+    }
+    assert_eq!(
+        read_logs().iter().filter(|l| l["cmd"] == "clean").count(),
+        cleans_before_abort,
+        "AbortTab must not spawn conversations clean"
+    );
+    assert!(
+        !read_logs().iter().any(|l| l["cmd"] == "clean" && l["cid"] == "cid-aborted"),
+        "AbortTab must not clean cid-aborted"
+    );
+
+    hub.shutdown().await;
+}
+
