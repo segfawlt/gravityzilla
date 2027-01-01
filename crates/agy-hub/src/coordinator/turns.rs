@@ -20,8 +20,8 @@ use agy_protocol::wire::{
 use http::StatusCode;
 
 use crate::coordinator::{
-    CoordinatorErr, abort_session_runtime,
-    cleanup_session_dialogs_and_elicitations,
+    CoordinatorErr, abort_session_runtime, cleanup_session_dialogs_and_elicitations,
+    start_turn_timer,
 };
 use crate::domain::triage::TriageDag;
 use crate::providers::acp::{
@@ -127,6 +127,7 @@ impl AppContext {
         if !has_queued {
             return;
         }
+        self.ensure_turn_watermark_seeded(&session_id);
         let pre_tree = self.snapshot_store.capture_tree(Path::new(&pre_cwd)).await;
         let t_arc = match self.transcript_store.get_or_load(&session_id).await {
             Ok(a) => a,
@@ -185,8 +186,14 @@ impl AppContext {
                         created_at_ms: now,
                         tool_calls: Vec::new(),
                         is_recovered: false,
+                        telemetry: None,
                     };
                     let asst_msg_id = job.message_id.clone();
+                    let model_name_for_turn = meta
+                        .sessions
+                        .get(&session_id)
+                        .map(|e| e.model_name.clone())
+                        .unwrap_or_default();
                     let asst_msg = ChatMessage {
                         id: asst_msg_id.clone(),
                         role: MessageRole::Assistant,
@@ -195,7 +202,14 @@ impl AppContext {
                         created_at_ms: now,
                         tool_calls: Vec::new(),
                         is_recovered: false,
+                        telemetry: Some(agy_protocol::session::TurnTelemetry {
+                            duration_ms: None,
+                            output_tokens: None,
+                            model_name: (!model_name_for_turn.trim().is_empty())
+                                .then_some(model_name_for_turn.clone()),
+                        }),
                     };
+                    start_turn_timer(rt, model_name_for_turn, branching && !job.is_compact);
                     rt.active_prompt_msg_id = Some(asst_msg_id);
                     Some((job, queued_display, user_msg, asst_msg))
                 })
@@ -217,6 +231,8 @@ impl AppContext {
                 entry.message_count = current_len + 2;
                 entry.phase = SessionPhase::Working;
                 entry.started_work_at_ms = Some(now);
+                entry.accumulated_work_ms = 0;
+                entry.live_turn_output_tokens = None;
                 entry.busy_step = None;
                 entry.margin_preview.outcome_label = None;
                 entry.margin_preview.outcome_kind = None;
@@ -679,6 +695,9 @@ impl AppContext {
         let allow_missing_failed_turn = quota_resume_timer_gen.is_some();
         let expected_quota_timer_gen = quota_resume_timer_gen;
         let sid = SessionId::from(id.as_str());
+        if new_session_entry.is_none() {
+            self.ensure_turn_watermark_seeded(&sid);
+        }
         let has_acp = match &self.acp_bin_override {
             Some(p) => !p.as_os_str().is_empty(),
             None => resolve_agy_agent_command().is_some(),
@@ -1000,6 +1019,7 @@ impl AppContext {
                 created_at_ms: now,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             };
 
             if let Some(mut fresh_entry) = new_session_entry {
@@ -1031,6 +1051,8 @@ impl AppContext {
             }
             entry.phase = SessionPhase::Working;
             entry.started_work_at_ms = Some(now);
+            entry.accumulated_work_ms = 0;
+            entry.live_turn_output_tokens = None;
             entry.busy_step = None;
             entry.margin_preview.outcome_label = None;
             entry.margin_preview.outcome_kind = None;
@@ -1048,6 +1070,7 @@ impl AppContext {
 
             let session_cwd = entry.cwd.clone();
             let turn_model_id = entry.model_id.clone();
+            let turn_model_name = entry.model_name.clone();
             let turn_effort = entry.effective_effort;
             let turn_mode = entry.mode;
             let acp_sid = entry.acp_session_id.clone();
@@ -1065,6 +1088,12 @@ impl AppContext {
                     created_at_ms: now,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: Some(agy_protocol::session::TurnTelemetry {
+                        duration_ms: None,
+                        output_tokens: None,
+                        model_name: (!turn_model_name.trim().is_empty())
+                            .then_some(turn_model_name.clone()),
+                    }),
                 };
                 entry.message_count = current_msg_count + 2;
                 if branching {
@@ -1092,6 +1121,7 @@ impl AppContext {
 
                 self.coordinator.with_runtime_mut(|rt_map| {
                     let rt = rt_map.entry(sid.clone()).or_default();
+                    start_turn_timer(rt, turn_model_name.clone(), branching);
                     rt.active_prompt_msg_id = Some(assistant_msg_id.clone());
                 });
                 let (binding, bindings_to_save) = if branching {
@@ -1178,6 +1208,7 @@ impl AppContext {
                         context_tokens,
                         compact_msg_id,
                     );
+                    start_turn_timer(rt, turn_model_name.clone(), branching && !manual_compact);
                     rt.active_prompt_msg_id = Some(job.message_id.clone());
                     (job, intercepted)
                 });
@@ -1199,6 +1230,12 @@ impl AppContext {
                     created_at_ms: now,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: Some(agy_protocol::session::TurnTelemetry {
+                        duration_ms: None,
+                        output_tokens: None,
+                        model_name: (!turn_model_name.trim().is_empty())
+                            .then_some(turn_model_name.clone()),
+                    }),
                 };
                 entry.message_count = current_msg_count + 2;
                 let clear_branch = branching && !intercepted && !manual_compact;
@@ -1284,6 +1321,7 @@ impl AppContext {
                         created_at_ms: now,
                         tool_calls: Vec::new(),
                         is_recovered: false,
+                        telemetry: None,
                     };
                     entry.last_message_preview = Some(text.clone());
                     new_msgs.push(diag_msg.clone());
@@ -1755,6 +1793,8 @@ impl AppContext {
             }
             entry.phase = SessionPhase::Idle;
             entry.started_work_at_ms = None;
+            entry.accumulated_work_ms = 0;
+            entry.live_turn_output_tokens = None;
             entry.busy_step = None;
             entry.last_message_preview = last_preview;
             entry.rev = entry.rev.saturating_add(1);
@@ -2002,6 +2042,8 @@ impl AppContext {
                 entry.phase = SessionPhase::Aborted;
                 entry.quota_wait = None;
                 entry.started_work_at_ms = None;
+                entry.accumulated_work_ms = 0;
+                entry.live_turn_output_tokens = None;
                 entry.busy_step = None;
                 entry.bg_tasks.clear();
                 entry.queued_prompts.clear();
@@ -2223,6 +2265,8 @@ impl AppContext {
                             if let Some(entry) = meta.sessions.get_mut(&sid) {
                                 entry.phase = SessionPhase::Aborted;
                                 entry.started_work_at_ms = None;
+                                entry.accumulated_work_ms = 0;
+                                entry.live_turn_output_tokens = None;
                                 entry.busy_step = None;
                                 entry.bg_tasks.clear();
                                 entry.queued_prompts.clear();
@@ -2519,6 +2563,7 @@ impl AppContext {
                                         created_at_ms: now_ms(),
                                         tool_calls: Vec::new(),
                                         is_recovered: false,
+                                        telemetry: None,
                                     });
                                 }
                                 *step_st = (Some(step_index), false);
@@ -2556,6 +2601,7 @@ impl AppContext {
                                         created_at_ms: now_ms(),
                                         tool_calls: vec![tc.clone()],
                                         is_recovered: false,
+                                        telemetry: None,
                                     });
                                 }
                                 meta.emit(HubPayload::BtwDelta {
@@ -2614,6 +2660,7 @@ impl AppContext {
                                         created_at_ms: now,
                                         tool_calls: Vec::new(),
                                         is_recovered: false,
+                                        telemetry: None,
                                     });
                                 }
                             }
@@ -2637,6 +2684,7 @@ impl AppContext {
                                         created_at_ms: now,
                                         tool_calls: Vec::new(),
                                         is_recovered: false,
+                                        telemetry: None,
                                     });
                                 }
                             }
@@ -2677,6 +2725,7 @@ impl AppContext {
                                 created_at_ms: now,
                                 tool_calls: Vec::new(),
                                 is_recovered: false,
+                                telemetry: None,
                             });
                             tab.messages.push(ChatMessage {
                                 id: reply_id.clone(),
@@ -2686,6 +2735,7 @@ impl AppContext {
                                 created_at_ms: now,
                                 tool_calls: Vec::new(),
                                 is_recovered: false,
+                                telemetry: None,
                             });
                             tab.working = true;
                             prior
@@ -3077,6 +3127,7 @@ impl AppContext {
                                 created_at_ms: now,
                                 tool_calls: Vec::new(),
                                 is_recovered: false,
+                                telemetry: None,
                             });
                             tab.messages.push(ChatMessage {
                                 id: reply_id.clone(),
@@ -3086,6 +3137,7 @@ impl AppContext {
                                 created_at_ms: now,
                                 tool_calls: Vec::new(),
                                 is_recovered: false,
+                                telemetry: None,
                             });
                             tab.working = true;
                             entry.active_btw_tab = Some(tab_id.clone());
@@ -3126,6 +3178,7 @@ impl AppContext {
                             created_at_ms: now,
                             tool_calls: Vec::new(),
                             is_recovered: false,
+                            telemetry: None,
                         });
                         tab.messages.push(ChatMessage {
                             id: reply_id,
@@ -3135,6 +3188,7 @@ impl AppContext {
                             created_at_ms: now,
                             tool_calls: Vec::new(),
                             is_recovered: false,
+                            telemetry: None,
                         });
                         entry.active_btw_tab = Some(tab_id);
                         entry.rev = entry.rev.saturating_add(1);

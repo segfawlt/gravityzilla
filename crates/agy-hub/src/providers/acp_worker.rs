@@ -274,6 +274,7 @@ impl ReplayCapture {
             created_at_ms: self.base_ms,
             tool_calls: Vec::new(),
             is_recovered: true,
+            telemetry: None,
         });
         self.open_asst_idx = Some(idx);
         &mut self.messages[idx]
@@ -1925,6 +1926,7 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                         created_at_ms: cap.base_ms,
                         tool_calls: Vec::new(),
                         is_recovered: true,
+                        telemetry: None,
                     });
                 }
             }
@@ -1956,6 +1958,7 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                             created_at_ms: cap.base_ms,
                             tool_calls: Vec::new(),
                             is_recovered: true,
+                            telemetry: None,
                         });
                     }
                     if !txt.is_empty()

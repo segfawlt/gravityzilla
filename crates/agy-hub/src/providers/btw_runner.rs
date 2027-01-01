@@ -1003,6 +1003,7 @@ mod tests {
             created_at_ms: 0,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }
     }
 

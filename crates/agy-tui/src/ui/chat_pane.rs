@@ -27,8 +27,9 @@ use crate::queries::sessions::{
 };
 use crate::queries::used::unique_used_files_by_basename;
 use crate::ui::{
-    inner_h_margin, line_plain_text, notification_fade_and_ratio,
-    render_editor_lines_with_visual, render_horizontal_rule, render_toasts, trunc_to_width,
+    active_work_elapsed_ms, format_duration_ms, format_token_count, inner_h_margin,
+    line_plain_text, notification_fade_and_ratio, render_editor_lines_with_visual,
+    render_horizontal_rule, render_toasts, trunc_to_width,
 };
 use crate::widgets::details_parser::{MessageSegment, parse_details_blocks, strip_ansi_and_controls};
 use crate::widgets::word_edit::VimMode;
@@ -709,6 +710,22 @@ fn explore_summary_text(items: &[(usize, &ToolCallView)], any_running: bool) -> 
     clauses.join(", ")
 }
 
+fn is_trace_child_open(
+    view: &ClientViewState,
+    key: &str,
+    default_open: bool,
+    force_honor_defaults: bool,
+) -> bool {
+    if force_honor_defaults {
+        view.details_overrides
+            .get(key)
+            .copied()
+            .unwrap_or(view.details_expanded || default_open)
+    } else {
+        is_detail_open(view, key, default_open)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tool_rows(
     rows: &mut Vec<RenderedTranscriptRow>,
@@ -721,7 +738,9 @@ fn render_tool_rows(
     t_w: usize,
     now_ms: u64,
     view: &ClientViewState,
+    force_honor_defaults: bool,
     th: &ThemeStyles,
+    link_ctx: &LinkContext,
 ) {
     let p = &th.palette;
     let faint_st = th.faint_style();
@@ -765,7 +784,7 @@ fn render_tool_rows(
                 if let Some(out_txt) = payload {
                     let default_open = is_err || tc.expanded;
                     let tkey = format!("tool:{msg_idx}:{tc_idx}:{}", tc.id);
-                    let open = is_detail_open(view, &tkey, default_open);
+                    let open = is_trace_child_open(view, &tkey, default_open, force_honor_defaults);
                     *last_detail = Some((tkey.clone(), default_open));
                     let sfx = if open { " ▾" } else { " ▸" };
                     push_tool_header_row(
@@ -917,7 +936,7 @@ fn render_tool_rows(
 
                 let gkey = format!("toolgrp:{msg_idx}:{first_idx}:{}", items[0].1.id);
                 let default_open = false;
-                let open = is_detail_open(view, &gkey, default_open);
+                let open = is_trace_child_open(view, &gkey, default_open, force_honor_defaults);
                 *last_detail = Some((gkey.clone(), default_open));
                 let sfx = if open { " ▾" } else { " ▸" };
                 let (glyph, g_style, v_st) = if any_running {
@@ -1068,6 +1087,312 @@ fn render_tool_rows(
                     }
                 }
             }
+        }
+    }
+}
+
+struct WorkRollupStats {
+    tool_count: usize,
+    edited_files: usize,
+    total_added: u32,
+    total_removed: u32,
+    failed_count: usize,
+}
+
+fn summarize_work_tools(
+    work_tools: &[&ToolCallView],
+    session_cwd: Option<&str>,
+    home_dir: Option<&Path>,
+) -> WorkRollupStats {
+    let mut edited_paths: Vec<String> = Vec::new();
+    let mut edit_calls = 0usize;
+    let mut total_added = 0u32;
+    let mut total_removed = 0u32;
+    let mut failed_count = 0usize;
+    for tc in work_tools {
+        if is_tool_failed(tc) {
+            failed_count += 1;
+        }
+        if tool_group_bucket(tc) == Some(ToolGroupBucket::Edit) {
+            edit_calls += 1;
+            total_added = total_added.saturating_add(tc.added);
+            total_removed = total_removed.saturating_add(tc.removed);
+            let compact = compact_tool_target(&tc.target, session_cwd, home_dir);
+            if !compact.is_empty() && !edited_paths.contains(&compact) {
+                edited_paths.push(compact);
+            }
+        }
+    }
+    let edited_files = if !edited_paths.is_empty() {
+        edited_paths.len()
+    } else {
+        edit_calls
+    };
+    WorkRollupStats {
+        tool_count: work_tools.len(),
+        edited_files,
+        total_added,
+        total_removed,
+        failed_count,
+    }
+}
+
+fn build_work_metric_spans(
+    stats: &WorkRollupStats,
+    has_thought: bool,
+    th: &ThemeStyles,
+) -> Vec<Span<'static>> {
+    let p = &th.palette;
+    let mut spans = Vec::new();
+    if stats.tool_count > 0 {
+        let noun = if stats.tool_count == 1 {
+            "tool"
+        } else {
+            "tools"
+        };
+        spans.push(Span::styled(
+            format!("{} {noun}", stats.tool_count),
+            th.muted_style(),
+        ));
+    } else if has_thought {
+        spans.push(Span::styled("Thought", th.muted_style()));
+    }
+    if stats.edited_files > 0 {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", th.faint_style()));
+        }
+        let noun = if stats.edited_files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        spans.push(Span::styled(
+            format!("{} {noun}", stats.edited_files),
+            th.muted_style(),
+        ));
+        if stats.total_added > 0 {
+            spans.push(Span::styled(
+                format!(" +{}", stats.total_added),
+                Style::default()
+                    .fg(to_ratatui_color(p.alert_green))
+                    .add_modifier(Modifier::DIM),
+            ));
+        }
+        if stats.total_removed > 0 {
+            spans.push(Span::styled(
+                format!(" -{}", stats.total_removed),
+                Style::default()
+                    .fg(to_ratatui_color(p.alert_red))
+                    .add_modifier(Modifier::DIM),
+            ));
+        }
+    }
+    if stats.failed_count > 0 {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", th.faint_style()));
+        }
+        spans.push(Span::styled(
+            format!("✗ {} failed", stats.failed_count),
+            Style::default().fg(to_ratatui_color(p.alert_red)),
+        ));
+    }
+    spans
+}
+
+fn format_live_activity(
+    work_tools: &[&ToolCallView],
+    msg: &agy_protocol::session::ChatMessage,
+    replica: &ReplicaStore,
+    summary: Option<&agy_protocol::session::SessionSummaryLite>,
+    home_dir: Option<&Path>,
+) -> String {
+    let session_cwd = summary.map(|s| s.cwd.as_str());
+    if let Some(tc) = work_tools.iter().rev().find(|tc| is_tool_running(tc)) {
+        let verb = normalize_tool_verb(tc, true);
+        let compact = compact_tool_target(&tc.target, session_cwd, home_dir);
+        let is_file_op = matches!(
+            tool_group_bucket(tc),
+            Some(ToolGroupBucket::Edit)
+        ) || tc.kind.to_ascii_lowercase().contains("read");
+        let label = if is_file_op {
+            short_target_basename(&compact)
+        } else {
+            trunc_to_width(&compact, 28)
+        };
+        return if label.is_empty() {
+            format!("{verb}…")
+        } else {
+            format!("{verb} {label}")
+        };
+    }
+    if !msg.text.trim().is_empty()
+        && replica.live_thinking_msg_id.as_deref() != Some(msg.id.as_str())
+    {
+        return "Writing response…".to_string();
+    }
+    if let Some(ref thought) = msg.thought
+        && !thought.trim().is_empty()
+    {
+        let sum = extract_thought_summary(thought, 36);
+        return if sum.is_empty() {
+            "Thinking…".to_string()
+        } else {
+            format!("Thinking: {sum}")
+        };
+    }
+    if let Some(busy) = summary
+        .and_then(|s| s.busy_step.as_deref())
+        .filter(|b| !b.trim().is_empty())
+    {
+        return trunc_to_width(&strip_ansi_clean(busy), 36);
+    }
+    "Thinking…".to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_live_activity_rows(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    gutter: &str,
+    t_w: usize,
+    spinner: &str,
+    activity: &str,
+    stats: &WorkRollupStats,
+    elapsed_str: &str,
+    live_tok: u64,
+    toggle: Option<(String, bool, bool)>,
+    th: &ThemeStyles,
+) {
+    let p = &th.palette;
+    let mut line1_spans = vec![
+        Span::raw(gutter.to_string()),
+        Span::styled(
+            format!("{spinner} "),
+            Style::default()
+                .fg(to_ratatui_color(p.accent_primary))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            activity.to_string(),
+            Style::default().fg(to_ratatui_color(p.text_primary)),
+        ),
+    ];
+    if stats.tool_count > 0 {
+        line1_spans.push(Span::styled(" · ", th.faint_style()));
+        line1_spans.extend(build_work_metric_spans(stats, false, th));
+    }
+    let details_toggle = if let Some((ref key, open, _)) = toggle {
+        line1_spans.push(Span::styled(
+            if open { " ▾" } else { " ▸" },
+            th.faint_style(),
+        ));
+        Some((key.clone(), false))
+    } else {
+        None
+    };
+    let line1 = Line::from(clip_spans_to_width(line1_spans, t_w));
+    let plain1 = line_plain_text(&line1).trim_end().to_string();
+    rows.push(RenderedTranscriptRow {
+        line: line1,
+        plain: plain1,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        copy_block_id: String::new(),
+        details_toggle,
+        links: Vec::new(),
+    });
+
+    let white_st = Style::default().fg(to_ratatui_color(p.text_primary));
+    let mut line2_spans = vec![
+        Span::raw(format!("{gutter}  ")),
+        Span::styled(elapsed_str.to_string(), white_st),
+    ];
+    if live_tok > 0 {
+        line2_spans.push(Span::styled(" · ", th.faint_style()));
+        line2_spans.push(Span::styled(
+            format!("↓ {} tok", format_token_count(live_tok)),
+            white_st,
+        ));
+    }
+    let line2 = Line::from(clip_spans_to_width(line2_spans, t_w));
+    let plain2 = line_plain_text(&line2).trim_end().to_string();
+    rows.push(RenderedTranscriptRow {
+        line: line2,
+        plain: plain2,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        copy_block_id: String::new(),
+        details_toggle: None,
+        links: Vec::new(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_thought_block(
+    rows: &mut Vec<RenderedTranscriptRow>,
+    last_detail: &mut Option<(String, bool)>,
+    msg_idx: usize,
+    msg_id: &str,
+    msg_text: &str,
+    thought: &str,
+    is_last_msg: bool,
+    active_is_working: bool,
+    replica: &ReplicaStore,
+    gutter: &str,
+    t_w: usize,
+    block_id_prefix: &str,
+    fence_idx: &mut usize,
+    view: &ClientViewState,
+    now_ms: u64,
+    force_honor_defaults: bool,
+    th: &ThemeStyles,
+    link_ctx: &LinkContext,
+) {
+    if thought.trim().is_empty() {
+        return;
+    }
+    let key = format!("thought:{msg_idx}");
+    let is_thinking_live = is_last_msg
+        && active_is_working
+        && (msg_text.trim().is_empty()
+            || replica.live_thinking_msg_id.as_deref() == Some(msg_id));
+    let expanded = is_trace_child_open(view, &key, is_thinking_live, force_honor_defaults);
+    *last_detail = Some((key.clone(), is_thinking_live));
+    let hdr_txt = if expanded {
+        format!("{gutter}- Thought")
+    } else {
+        let sum = extract_thought_summary(thought, t_w.saturating_sub(gutter.len() + 14).max(8));
+        format!("{gutter}+ Thought: {sum}")
+    };
+    rows.push(RenderedTranscriptRow {
+        line: Line::from(Span::styled(
+            hdr_txt.clone(),
+            th.thought_header_style(is_thinking_live),
+        )),
+        plain: hdr_txt,
+        copy_code_payload: None,
+        copy_col_start: 0,
+        copy_width: 0,
+        copy_block_id: String::new(),
+        details_toggle: Some((key, is_thinking_live)),
+        links: Vec::new(),
+    });
+    if expanded {
+        let body_st = th.muted_style().add_modifier(Modifier::ITALIC);
+        let thought_prefix = [
+            Span::styled(gutter.to_string(), th.canvas_style()),
+            Span::styled("┃ ", th.quote_bar_style()),
+        ];
+        for blk in format_markdown_blocks_with_prefix_and_ctx(
+            thought,
+            &thought_prefix,
+            t_w,
+            Some(body_st),
+            th,
+            link_ctx,
+        ) {
+            push_chat_formatted_block(rows, blk, block_id_prefix, fence_idx, view, now_ms, th);
         }
     }
 }
@@ -1355,81 +1680,250 @@ pub fn render_center_chat(
             continue;
         }
 
-        if let Some(ref thought) = m.thought
-            && !thought.trim().is_empty()
-        {
-            let key = format!("thought:{msg_idx}");
-            let is_thinking_live = msg_idx + 1 == msgs.len()
-                && active_is_working
-                && (m.text.trim().is_empty()
-                    || replica.live_thinking_msg_id.as_deref() == Some(m.id.as_str()));
-            let expanded = is_detail_open(view, &key, is_thinking_live);
-            last_detail = Some((key.clone(), is_thinking_live));
-            let hdr_txt = if expanded {
-                format!("{gutter}- Thought")
-            } else {
-                let sum = extract_thought_summary(
-                    thought,
-                    t_w.saturating_sub(gutter.len() + 14).max(8),
-                );
-                format!("{gutter}+ Thought: {sum}")
-            };
-            rows.push(RenderedTranscriptRow {
-                line: Line::from(Span::styled(
-                    hdr_txt.clone(),
-                    th.thought_header_style(is_thinking_live),
-                )),
-                plain: hdr_txt,
-                copy_code_payload: None,
-                copy_col_start: 0,
-                copy_width: 0,
-                copy_block_id: String::new(),
-                details_toggle: Some((key, is_thinking_live)),
-                links: Vec::new(),
-            });
-            if expanded {
-                let body_st = th.muted_style().add_modifier(Modifier::ITALIC);
-                let thought_prefix = [
-                    Span::styled(gutter.to_string(), th.canvas_style()),
-                    Span::styled("┃ ", th.quote_bar_style()),
-                ];
-                for blk in format_markdown_blocks_with_prefix_and_ctx(
-                    thought,
-                    &thought_prefix,
+        let work_tools: Vec<&ToolCallView> = m
+            .tool_calls
+            .iter()
+            .filter(|tc| !tc.is_housekeeping())
+            .collect();
+        let has_thought = m.thought.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_work_trace = !work_tools.is_empty() || has_thought;
+        let is_live_turn = msg_idx + 1 == msgs.len() && active_is_working;
+        let stats = summarize_work_tools(
+            &work_tools,
+            summary.map(|s| s.cwd.as_str()),
+            view.home_dir.as_deref(),
+        );
+        let rollup_key = format!("turn:{msg_idx}:{}", m.id);
+        let turn_trace_open = is_detail_open(view, &rollup_key, false);
+
+        if is_live_turn {
+            let activity =
+                format_live_activity(&work_tools, m, replica, summary, view.home_dir.as_deref());
+            let elapsed_str = format_duration_ms(
+                summary.map_or(0, |s| active_work_elapsed_ms(s, now_ms)),
+            );
+            let reported_tok = m
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.output_tokens)
+                .or_else(|| summary.and_then(|s| s.live_turn_output_tokens))
+                .unwrap_or(0);
+            let streamed_est =
+                ((m.text.len() + m.thought.as_ref().map_or(0, String::len)) as u64).div_ceil(4);
+            let live_tok = reported_tok.max(streamed_est);
+
+            if !view.details_expanded {
+                let toggle = has_work_trace.then(|| {
+                    last_detail = Some((rollup_key.clone(), false));
+                    (rollup_key.clone(), turn_trace_open, false)
+                });
+                push_live_activity_rows(
+                    &mut rows,
+                    gutter,
                     t_w,
-                    Some(body_st),
+                    spinner_frame(now_ms),
+                    &activity,
+                    &stats,
+                    &elapsed_str,
+                    live_tok,
+                    toggle,
                     th,
-                    &link_ctx,
-                ) {
-                    push_chat_formatted_block(
+                );
+                if turn_trace_open && has_work_trace {
+                    if let Some(ref thought) = m.thought {
+                        render_thought_block(
+                            &mut rows,
+                            &mut last_detail,
+                            msg_idx,
+                            &m.id,
+                            &m.text,
+                            thought,
+                            msg_idx + 1 == msgs.len(),
+                            active_is_working,
+                            replica,
+                            gutter,
+                            t_w,
+                            &block_id_prefix,
+                            &mut fence_idx,
+                            view,
+                            now_ms,
+                            true,
+                            th,
+                            &link_ctx,
+                        );
+                    }
+                    if !work_tools.is_empty() {
+                        let work_owned: Vec<ToolCallView> =
+                            work_tools.iter().map(|tc| (*tc).clone()).collect();
+                        render_tool_rows(
+                            &mut rows,
+                            &mut last_detail,
+                            msg_idx,
+                            &work_owned,
+                            summary.map(|s| s.cwd.as_str()),
+                            view.home_dir.as_deref(),
+                            gutter,
+                            t_w,
+                            now_ms,
+                            view,
+                            true,
+                            th,
+                        );
+                    }
+                }
+            } else {
+                if let Some(ref thought) = m.thought {
+                    render_thought_block(
                         &mut rows,
-                        blk,
+                        &mut last_detail,
+                        msg_idx,
+                        &m.id,
+                        &m.text,
+                        thought,
+                        msg_idx + 1 == msgs.len(),
+                        active_is_working,
+                        replica,
+                        gutter,
+                        t_w,
                         &block_id_prefix,
                         &mut fence_idx,
                         view,
                         now_ms,
+                        false,
+                        th,
+                        &link_ctx,
+                    );
+                }
+                if !work_tools.is_empty() {
+                    let work_owned: Vec<ToolCallView> =
+                        work_tools.iter().map(|tc| (*tc).clone()).collect();
+                    render_tool_rows(
+                        &mut rows,
+                        &mut last_detail,
+                        msg_idx,
+                        &work_owned,
+                        summary.map(|s| s.cwd.as_str()),
+                        view.home_dir.as_deref(),
+                        gutter,
+                        t_w,
+                        now_ms,
+                        view,
+                        false,
                         th,
                     );
                 }
             }
+        } else if !view.details_expanded {
+            if has_work_trace {
+                last_detail = Some((rollup_key.clone(), false));
+                let mut rollup_spans = vec![
+                    Span::raw(gutter.to_string()),
+                    Span::styled("· ", th.faint_style()),
+                ];
+                rollup_spans.extend(build_work_metric_spans(&stats, has_thought, th));
+                rollup_spans.push(Span::styled(
+                    if turn_trace_open { " ▾" } else { " ▸" },
+                    th.faint_style(),
+                ));
+                let line = Line::from(clip_spans_to_width(rollup_spans, t_w));
+                let plain = line_plain_text(&line).trim_end().to_string();
+                rows.push(RenderedTranscriptRow {
+                    line,
+                    plain,
+                    copy_code_payload: None,
+                    copy_col_start: 0,
+                    copy_width: 0,
+                    copy_block_id: String::new(),
+                    details_toggle: Some((rollup_key.clone(), false)),
+                    links: Vec::new(),
+                });
+                if turn_trace_open {
+                    if let Some(ref thought) = m.thought {
+                        render_thought_block(
+                            &mut rows,
+                            &mut last_detail,
+                            msg_idx,
+                            &m.id,
+                            &m.text,
+                            thought,
+                            false,
+                            false,
+                            replica,
+                            gutter,
+                            t_w,
+                            &block_id_prefix,
+                            &mut fence_idx,
+                            view,
+                            now_ms,
+                            true,
+                            th,
+                            &link_ctx,
+                        );
+                    }
+                    if !work_tools.is_empty() {
+                        let work_owned: Vec<ToolCallView> =
+                            work_tools.iter().map(|tc| (*tc).clone()).collect();
+                        render_tool_rows(
+                            &mut rows,
+                            &mut last_detail,
+                            msg_idx,
+                            &work_owned,
+                            summary.map(|s| s.cwd.as_str()),
+                            view.home_dir.as_deref(),
+                            gutter,
+                            t_w,
+                            now_ms,
+                            view,
+                            true,
+                            th,
+                        );
+                    }
+                }
+            }
+        } else {
+            if let Some(ref thought) = m.thought {
+                render_thought_block(
+                    &mut rows,
+                    &mut last_detail,
+                    msg_idx,
+                    &m.id,
+                    &m.text,
+                    thought,
+                    false,
+                    false,
+                    replica,
+                    gutter,
+                    t_w,
+                    &block_id_prefix,
+                    &mut fence_idx,
+                    view,
+                    now_ms,
+                    false,
+                    th,
+                );
+            }
+            if !work_tools.is_empty() {
+                let work_owned: Vec<ToolCallView> =
+                    work_tools.iter().map(|tc| (*tc).clone()).collect();
+                render_tool_rows(
+                    &mut rows,
+                    &mut last_detail,
+                    msg_idx,
+                    &work_owned,
+                    summary.map(|s| s.cwd.as_str()),
+                    view.home_dir.as_deref(),
+                    gutter,
+                    t_w,
+                    now_ms,
+                    view,
+                    false,
+                    th,
+                );
+            }
         }
 
-        render_tool_rows(
-            &mut rows,
-            &mut last_detail,
-            msg_idx,
-            &m.tool_calls,
-            summary.map(|s| s.cwd.as_str()),
-            view.home_dir.as_deref(),
-            gutter,
-            t_w,
-            now_ms,
-            view,
-            th,
-        );
-
         let segments = parse_details_blocks(&m.text);
-        if segments.is_empty() && m.thought.is_none() && m.tool_calls.is_empty() {
+        if segments.is_empty() && !has_work_trace && !is_live_turn {
             let pl = format!("{gutter}…");
             rows.push(RenderedTranscriptRow {
                 line: Line::from(Span::styled(pl.clone(), th.muted_style())),
@@ -1513,32 +2007,95 @@ pub fn render_center_chat(
             }
         }
 
+        if is_live_turn && view.details_expanded {
+            let activity =
+                format_live_activity(&work_tools, m, replica, summary, view.home_dir.as_deref());
+            let elapsed_str = format_duration_ms(
+                summary.map_or(0, |s| active_work_elapsed_ms(s, now_ms)),
+            );
+            let reported_tok = m
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.output_tokens)
+                .or_else(|| summary.and_then(|s| s.live_turn_output_tokens))
+                .unwrap_or(0);
+            let streamed_est =
+                ((m.text.len() + m.thought.as_ref().map_or(0, String::len)) as u64).div_ceil(4);
+            let live_tok = reported_tok.max(streamed_est);
+            push_live_activity_rows(
+                &mut rows,
+                gutter,
+                t_w,
+                spinner_frame(now_ms),
+                &activity,
+                &stats,
+                &elapsed_str,
+                live_tok,
+                None,
+                th,
+            );
+        }
+
         if m.role == MessageRole::Assistant && area.height >= 16 {
             let next_is_user_or_end = msgs
                 .get(msg_idx + 1)
                 .is_none_or(|nm| nm.role == MessageRole::User);
-            let is_final_streaming = msg_idx + 1 == msgs.len() && active_is_working;
+            let model_opt = m
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.model_name.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    summary
+                        .map(|s| s.model_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
             if next_is_user_or_end
-                && !is_final_streaming
-                && let Some(s) = summary
+                && !is_live_turn
+                && let Some(raw_model) = model_opt
             {
-                let mode_title = match s.mode {
-                    PermissionMode::Auto => "Auto",
-                    PermissionMode::Plan => "Plan",
-                    PermissionMode::Default => "Default",
-                };
+                if !m.text.trim().is_empty() || has_work_trace {
+                    rows.push(RenderedTranscriptRow {
+                        line: Line::from(""),
+                        plain: String::new(),
+                        copy_code_payload: None,
+                        copy_col_start: 0,
+                        copy_width: 0,
+                        copy_block_id: String::new(),
+                        details_toggle: None,
+                    });
+                }
                 let bar_fg = th
-                    .user_bar_style(Some(s.mode), m.is_recovered)
+                    .user_bar_style(summary.map(|s| s.mode), m.is_recovered)
                     .fg
                     .unwrap_or(Color::Reset);
-                let model_clean = strip_ansi_and_controls(&s.model_name);
-                let pl = format!("{gutter}▣ {mode_title} · {model_clean}");
+                let model_clean = strip_ansi_and_controls(raw_model);
+                let white_st = Style::default().fg(to_ratatui_color(p.text_primary));
+                let mut f_spans = vec![
+                    Span::raw(gutter.to_string()),
+                    Span::styled("▣ ", Style::default().fg(bar_fg)),
+                    Span::styled(model_clean, th.muted_style()),
+                ];
+                if let Some(dur_ms) = m.telemetry.as_ref().and_then(|t| t.duration_ms) {
+                    f_spans.push(Span::styled(" · ", th.faint_style()));
+                    f_spans.push(Span::styled(format_duration_ms(dur_ms), white_st));
+                }
+                if let Some(tok) = m
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.output_tokens)
+                    .filter(|&t| t > 0)
+                {
+                    f_spans.push(Span::styled(" · ", th.faint_style()));
+                    f_spans.push(Span::styled(
+                        format!("↓ {} tok", format_token_count(tok)),
+                        white_st,
+                    ));
+                }
+                let line = Line::from(clip_spans_to_width(f_spans, t_w));
+                let pl = line_plain_text(&line).trim_end().to_string();
                 rows.push(RenderedTranscriptRow {
-                    line: Line::from(vec![
-                        Span::raw(gutter.to_string()),
-                        Span::styled("▣ ", Style::default().fg(bar_fg)),
-                        Span::styled(format!("{mode_title} · {model_clean}"), th.muted_style()),
-                    ]),
+                    line,
                     plain: pl,
                     copy_code_payload: None,
                     copy_col_start: 0,
@@ -1551,29 +2108,31 @@ pub fn render_center_chat(
         }
     }
 
-    if active_is_working {
-        let last_has_live = msgs.last().is_some_and(|m| {
-            m.role == MessageRole::Assistant
-                && (!m.text.trim().is_empty() || !m.tool_calls.is_empty())
-        });
-        if !last_has_live {
-            let pl = format!("{gutter}{} Thinking…", spinner_frame(now_ms));
-            rows.push(RenderedTranscriptRow {
-                line: Line::from(Span::styled(
-                    pl.clone(),
-                    Style::default()
-                        .fg(to_ratatui_color(p.accent_primary))
-                        .add_modifier(Modifier::BOLD),
-                )),
-                plain: pl,
-                copy_code_payload: None,
-                copy_col_start: 0,
-                copy_width: 0,
-                copy_block_id: String::new(),
-                details_toggle: None,
-                links: Vec::new(),
-            });
-        }
+    if active_is_working && msgs.last().is_none_or(|m| m.role != MessageRole::Assistant) {
+        let elapsed_str =
+            format_duration_ms(summary.map_or(0, |s| active_work_elapsed_ms(s, now_ms)));
+        let live_tok = summary
+            .and_then(|s| s.live_turn_output_tokens)
+            .unwrap_or(0);
+        let empty_stats = WorkRollupStats {
+            tool_count: 0,
+            edited_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            failed_count: 0,
+        };
+        push_live_activity_rows(
+            &mut rows,
+            gutter,
+            t_w,
+            spinner_frame(now_ms),
+            "Thinking…",
+            &empty_stats,
+            &elapsed_str,
+            live_tok,
+            None,
+            th,
+        );
     }
     hit_map.last_detail_key = last_detail;
 

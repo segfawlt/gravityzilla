@@ -9,8 +9,9 @@ use tokio::sync::mpsc;
 
 use crate::coordinator::{
     append_assistant_text_to_transcript, apply_promoted_switch, apply_quota_wait_park_in_meta,
-    cleanup_session_dialogs_and_elicitations, extract_original_user_prompt,
-    format_quota_wait_notice, resolve_quota_wait_promoted_switch,
+    cleanup_session_dialogs_and_elicitations, clear_turn_timer, extract_original_user_prompt,
+    count_steps_after, finish_turn_timer, format_quota_wait_notice, pause_turn_timer,
+    resolve_quota_wait_promoted_switch, start_turn_timer,
 };
 use crate::domain::triage::TriageDag;
 use crate::providers::acp_worker::AcpWorkerEvent;
@@ -377,8 +378,17 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     if let Some(entry) = meta.sessions.get_mut(&sid)
                         && entry.lifecycle.is_active()
                     {
+                        let model_name = entry.model_name.clone();
+                        ctx.coordinator.with_runtime_mut(|rt_map| {
+                            let rt = rt_map.entry(sid.clone()).or_default();
+                            if rt.turn_active_since.is_none() && rt.turn_accumulated_ms == 0 {
+                                start_turn_timer(rt, model_name, false);
+                            }
+                        });
                         entry.phase = SessionPhase::Working;
-                        entry.started_work_at_ms = Some(now);
+                        if entry.started_work_at_ms.is_none() {
+                            entry.started_work_at_ms = Some(now);
+                        }
                         entry.busy_step = None;
                         entry.margin_preview.outcome_label = None;
                         entry.margin_preview.outcome_kind = None;
@@ -422,6 +432,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             created_at_ms: now,
                             tool_calls: Vec::new(),
                             is_recovered: false,
+                            telemetry: None,
                         };
                         let mut stored = placeholder.clone();
                         stored.text = text_delta.clone();
@@ -477,8 +488,10 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         tool_call.status.as_str(),
                         "running" | "pending" | "in_progress"
                     );
-                    let busy = format!("{} {}", tool_call.verb_active, tool_call.target);
-                    let busy_opt = (!busy.trim().is_empty()).then_some(busy);
+                    let is_housekeeping = tool_call.is_housekeeping();
+                    let busy_opt = (!is_housekeeping)
+                        .then(|| format!("{} {}", tool_call.verb_active, tool_call.target))
+                        .filter(|b| !b.trim().is_empty());
                     let updated_msg = t_guard.upsert_tool_call(&message_id, tool_call, now);
                     let msg_count = t_guard.messages.len();
                     let (removed, should_sync_margin) = {
@@ -589,6 +602,11 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     let is_failure = phase != SessionPhase::Aborted
                         && (phase == SessionPhase::Failed || error.is_some());
                     if is_failure {
+                        ctx.coordinator.with_runtime_mut(|rt_map| {
+                            if let Some(rt) = rt_map.get_mut(&sid) {
+                                pause_turn_timer(rt);
+                            }
+                        });
                         let last_user_prompt = extract_original_user_prompt(&t_guard.messages);
                         drop(t_guard);
                         let ctx_fail = ctx.clone();
@@ -687,9 +705,43 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 t_guard.seal_compaction_floor(floor_uid);
                             }
 
-                            let (post_stale, queued_list) =
+                            let fallback_accum = meta
+                                .sessions
+                                .get(&sid)
+                                .map_or(0, |e| e.accumulated_work_ms);
+                            let fallback_started = meta
+                                .sessions
+                                .get(&sid)
+                                .and_then(|e| e.started_work_at_ms);
+                            let live_tok = meta
+                                .sessions
+                                .get(&sid)
+                                .and_then(|e| e.live_turn_output_tokens);
+                            let has_acp_cid = meta
+                                .sessions
+                                .get(&sid)
+                                .is_some_and(|e| e.acp_session_id.is_some());
+                            let (
+                                post_stale,
+                                queued_list,
+                                duration_ms,
+                                rt_model,
+                                prev_user_step,
+                                need_steps,
+                            ) =
                                 ctx.coordinator.with_runtime_mut(|rt_map| {
                                     let rt = rt_map.entry(sid.clone()).or_default();
+                                    let (dur, mod_name, prev_step, need) = finish_turn_timer(
+                                        rt,
+                                        fallback_accum,
+                                        fallback_started,
+                                        now,
+                                        Some(&message_id),
+                                    );
+                                    if turn_ok && has_acp_cid {
+                                        rt.unflushed_completed_turns = need;
+                                        rt.watermark_floor = prev_step;
+                                    }
                                     rt.active_prompt_msg_id = None;
                                     if let Ok(Some(job)) = rt
                                         .compact_gate
@@ -704,8 +756,28 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                             format_prompt_display_text(&j.text, &j.attachments).1
                                         })
                                         .collect();
-                                    (rt.compact_gate.post_compact_stale, list)
+                                    (
+                                        rt.compact_gate.post_compact_stale,
+                                        list,
+                                        dur,
+                                        mod_name,
+                                        prev_step,
+                                        need,
+                                    )
                                 });
+                            let turn_model = rt_model.or_else(|| {
+                                meta.sessions.get(&sid).map(|e| e.model_name.clone())
+                            });
+                            let final_msg = t_guard
+                                .merge_turn_telemetry(
+                                    &message_id,
+                                    agy_protocol::session::TurnTelemetry {
+                                        duration_ms: Some(duration_ms),
+                                        output_tokens: live_tok,
+                                        model_name: turn_model,
+                                    },
+                                )
+                                .or(final_msg);
 
                             let next_seq = meta.seq.saturating_add(1);
                             let (promoted, acp_cid) =
@@ -718,6 +790,8 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                         Vec::new()
                                     };
                                     entry.started_work_at_ms = None;
+                                    entry.accumulated_work_ms = 0;
+                                    entry.live_turn_output_tokens = None;
                                     entry.updated_at_ms = now;
                                     entry.message_count = msg_count;
                                     if last_preview.is_some() {
@@ -752,6 +826,12 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             if let Some(ev) = err_appended_ev {
                                 meta.emit(ev);
                             }
+                            if let Some(ref msg) = final_msg {
+                                meta.emit(HubPayload::MessageAppended {
+                                    session_id: session_id.clone(),
+                                    message: msg.clone(),
+                                });
+                            }
                             if let Some(q) = promoted {
                                 apply_promoted_switch(&mut meta, &sid, q, now);
                             }
@@ -772,12 +852,14 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             Some((
                                 final_msg,
                                 acp_cid,
+                                prev_user_step,
+                                need_steps,
                                 meta.to_persisted_meta_file(),
                                 meta.toast_engine.inbox(),
                             ))
                         }
                     };
-                    if let Some((Some(ref msg), _, _, _)) = outcome_opt {
+                    if let Some((Some(ref msg), _, _, _, _, _)) = outcome_opt {
                         let _ = ctx
                             .transcript_store
                             .append_messages_locked(&sid, &mut t_guard, std::slice::from_ref(msg));
@@ -789,7 +871,9 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             .await;
                     }
                     drop(t_guard);
-                    let Some((_, acp_cid, persisted, inbox)) = outcome_opt else {
+                    let Some((_, acp_cid, prev_user_step, need_steps, persisted, inbox)) =
+                        outcome_opt
+                    else {
                         if !ctx.meta_store.read().sessions.contains_key(&sid) {
                             let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
                         }
@@ -800,9 +884,32 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                     ctx.persist_inbox_snapshot(&inbox);
 
                     if acp_cid.is_some() {
-                        ctx.sync_session_margin_from_disk(&sid, true);
+                        let mut step_flushed = false;
+                        if let Some(margin) = ctx.sync_session_margin_from_disk(&sid, true) {
+                            step_flushed = count_steps_after(&margin, prev_user_step) >= need_steps;
+                            ctx.settle_turn_tokens_in_transcript(
+                                &sid,
+                                &message_id,
+                                prev_user_step,
+                                need_steps,
+                                &margin,
+                            )
+                            .await;
+                        }
+                        if step_flushed {
+                            ctx.coordinator.with_runtime_mut(|rt_map| {
+                                if let Some(rt) = rt_map.get_mut(&sid)
+                                    && rt.last_turn_assistant_msg_id.as_deref()
+                                        == Some(message_id.as_str())
+                                {
+                                    rt.unflushed_completed_turns = 0;
+                                    rt.watermark_floor = rt.last_seen_turn_user_step;
+                                }
+                            });
+                        }
                         let settle_ctx = ctx.clone();
                         let settle_sid = sid.clone();
+                        let settle_msg_id = message_id.clone();
                         let mut shutdown_rx = ctx.shutdown_tx.subscribe();
                         tokio::spawn(async move {
                             for delay_ms in [150u64, 450u64, 1_400u64] {
@@ -825,7 +932,19 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 if !still_idle {
                                     break;
                                 }
-                                settle_ctx.sync_session_margin_from_disk(&settle_sid, false);
+                                if let Some(margin) =
+                                    settle_ctx.sync_session_margin_from_disk(&settle_sid, false)
+                                {
+                                    settle_ctx
+                                        .settle_turn_tokens_in_transcript(
+                                            &settle_sid,
+                                            &settle_msg_id,
+                                            prev_user_step,
+                                            need_steps,
+                                            &margin,
+                                        )
+                                        .await;
+                                }
                             }
                         });
                     }
@@ -868,7 +987,13 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             drop(responder);
                             continue;
                         }
+                        let accum_ms = ctx.coordinator.with_runtime_mut(|rt_map| {
+                            let rt = rt_map.entry(sid.clone()).or_default();
+                            pause_turn_timer(rt)
+                        });
                         entry.phase = SessionPhase::WaitingInput;
+                        entry.accumulated_work_ms = accum_ms;
+                        entry.started_work_at_ms = None;
                         entry.rev = entry.rev.saturating_add(1);
                         ctx.coordinator.insert_dialog_waiter(req_id, responder);
                         let ev = meta.toast_engine.register_dialog(dialog.clone(), now);
@@ -918,7 +1043,13 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             drop(responder);
                             continue;
                         }
+                        let accum_ms = ctx.coordinator.with_runtime_mut(|rt_map| {
+                            let rt = rt_map.entry(sid.clone()).or_default();
+                            pause_turn_timer(rt)
+                        });
                         entry.phase = SessionPhase::WaitingInput;
+                        entry.accumulated_work_ms = accum_ms;
+                        entry.started_work_at_ms = None;
                         entry.rev = entry.rev.saturating_add(1);
                         ctx.coordinator.insert_elicitation_waiter(req_id, responder);
                         let ev = meta
@@ -1033,9 +1164,16 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 entry.phase = SessionPhase::Failed;
                                 entry.busy_step = None;
                                 entry.started_work_at_ms = None;
+                                entry.accumulated_work_ms = 0;
+                                entry.live_turn_output_tokens = None;
                                 entry.last_completed_turn_seq = next_seq;
                                 entry.rev = entry.rev.saturating_add(1);
                             }
+                            ctx.coordinator.with_runtime_mut(|rt_map| {
+                                if let Some(rt) = rt_map.get_mut(&sid) {
+                                    clear_turn_timer(rt);
+                                }
+                            });
                             cleanup_session_dialogs_and_elicitations(
                                 &ctx,
                                 &mut meta,
@@ -1262,6 +1400,11 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                     let is_failure = phase != SessionPhase::Aborted
                         && (phase == SessionPhase::Failed || error.is_some());
                     if is_failure {
+                        ctx.coordinator.with_runtime_mut(|rt_map| {
+                            if let Some(rt) = rt_map.get_mut(&sid) {
+                                pause_turn_timer(rt);
+                            }
+                        });
                         let last_user_prompt = extract_original_user_prompt(&t_guard.messages);
                         let expected_active_id = if message_id.is_empty() {
                             ctx.coordinator.with_runtime(|rt_map| {
@@ -1335,16 +1478,52 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                                 .rev()
                                 .find(|m| !m.text.is_empty())
                                 .map(|m| m.text.clone());
-                            ctx.coordinator.with_runtime_mut(|rt_map| {
-                                if let Some(rt) = rt_map.get_mut(&sid) {
-                                    rt.gw_cancel_tx = None;
-                                    rt.active_prompt_msg_id = None;
-                                }
+                            let (duration_ms, rt_model) =
+                                ctx.coordinator.with_runtime_mut(|rt_map| {
+                                    if let Some(rt) = rt_map.get_mut(&sid) {
+                                        let (dur, mod_name, _, _) = finish_turn_timer(
+                                            rt,
+                                            meta.sessions
+                                                .get(&sid)
+                                                .map_or(0, |e| e.accumulated_work_ms),
+                                            meta.sessions
+                                                .get(&sid)
+                                                .and_then(|e| e.started_work_at_ms),
+                                            now,
+                                            (!message_id.is_empty()).then_some(message_id.as_str()),
+                                        );
+                                        rt.gw_cancel_tx = None;
+                                        rt.active_prompt_msg_id = None;
+                                        (dur, mod_name)
+                                    } else {
+                                        let fallback_dur = meta.sessions.get(&sid).map_or(0, |e| {
+                                            e.accumulated_work_ms.saturating_add(
+                                                e.started_work_at_ms
+                                                    .map_or(0, |st| now.saturating_sub(st)),
+                                            )
+                                        });
+                                        (fallback_dur, None)
+                                    }
+                                });
+                            let turn_model = rt_model.or_else(|| {
+                                meta.sessions.get(&sid).map(|e| e.model_name.clone())
                             });
+                            let final_msg = t_guard
+                                .merge_turn_telemetry(
+                                    &message_id,
+                                    agy_protocol::session::TurnTelemetry {
+                                        duration_ms: Some(duration_ms),
+                                        output_tokens: None,
+                                        model_name: turn_model,
+                                    },
+                                )
+                                .or(final_msg);
                             let next_seq = meta.seq.saturating_add(1);
                             let promoted = if let Some(entry) = meta.sessions.get_mut(&sid) {
                                 entry.phase = phase;
                                 entry.started_work_at_ms = None;
+                                entry.accumulated_work_ms = 0;
+                                entry.live_turn_output_tokens = None;
                                 entry.external_run_anchor = None;
                                 entry.updated_at_ms = now;
                                 entry.message_count = msg_count;
@@ -1359,6 +1538,12 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                             } else {
                                 None
                             };
+                            if let Some(ref msg) = final_msg {
+                                meta.emit(HubPayload::MessageAppended {
+                                    session_id: session_id.clone(),
+                                    message: msg.clone(),
+                                });
+                            }
                             if let Some(q) = promoted {
                                 apply_promoted_switch(&mut meta, &sid, q, now);
                             }
@@ -1510,6 +1695,8 @@ async fn finalize_acp_failure_locked(
             Some((
                 final_msg,
                 acp_cid,
+                None,
+                1,
                 meta.to_persisted_meta_file(),
                 meta.toast_engine.inbox(),
                 Some(final_wait),
@@ -1542,25 +1729,67 @@ async fn finalize_acp_failure_locked(
                 .rev()
                 .find(|m| !m.text.is_empty())
                 .map(|m| m.text.clone());
-            let (post_stale, queued_list) = ctx.coordinator.with_runtime_mut(|rt_map| {
-                let rt = rt_map.entry(sid.clone()).or_default();
-                rt.active_prompt_msg_id = None;
-                if let Ok(Some(job)) = rt.compact_gate.on_turn_finished(is_compact, false) {
-                    rt.queued_prompts.push_front(job);
-                }
-                let list: Vec<String> = rt
-                    .queued_prompts
-                    .iter()
-                    .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
-                    .collect();
-                (rt.compact_gate.post_compact_stale, list)
+            let fallback_accum = meta
+                .sessions
+                .get(&sid)
+                .map_or(0, |e| e.accumulated_work_ms);
+            let fallback_started = meta
+                .sessions
+                .get(&sid)
+                .and_then(|e| e.started_work_at_ms);
+            let live_tok = meta
+                .sessions
+                .get(&sid)
+                .and_then(|e| e.live_turn_output_tokens);
+            let (post_stale, queued_list, duration_ms, rt_model, prev_user_step, need_steps) =
+                ctx.coordinator.with_runtime_mut(|rt_map| {
+                    let rt = rt_map.entry(sid.clone()).or_default();
+                    let (dur, mod_name, prev_step, need) = finish_turn_timer(
+                        rt,
+                        fallback_accum,
+                        fallback_started,
+                        now,
+                        Some(&message_id),
+                    );
+                    rt.active_prompt_msg_id = None;
+                    if let Ok(Some(job)) = rt.compact_gate.on_turn_finished(is_compact, false) {
+                        rt.queued_prompts.push_front(job);
+                    }
+                    let list: Vec<String> = rt
+                        .queued_prompts
+                        .iter()
+                        .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                        .collect();
+                    (
+                        rt.compact_gate.post_compact_stale,
+                        list,
+                        dur,
+                        mod_name,
+                        prev_step,
+                        need,
+                    )
+                });
+            let turn_model = rt_model.or_else(|| {
+                meta.sessions.get(&sid).map(|e| e.model_name.clone())
             });
+            let final_msg = t_guard
+                .merge_turn_telemetry(
+                    &message_id,
+                    agy_protocol::session::TurnTelemetry {
+                        duration_ms: Some(duration_ms),
+                        output_tokens: live_tok,
+                        model_name: turn_model,
+                    },
+                )
+                .or(final_msg);
             let next_seq = meta.seq.saturating_add(1);
             let (promoted, acp_cid) = if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.phase = phase;
                 entry.busy_step = None;
                 entry.bg_tasks.clear();
                 entry.started_work_at_ms = None;
+                entry.accumulated_work_ms = 0;
+                entry.live_turn_output_tokens = None;
                 entry.updated_at_ms = now;
                 entry.message_count = msg_count;
                 if last_preview.is_some() {
@@ -1580,6 +1809,12 @@ async fn finalize_acp_failure_locked(
             }
             if let Some(ev) = err_appended_ev {
                 meta.emit(ev);
+            }
+            if let Some(ref msg) = final_msg {
+                meta.emit(HubPayload::MessageAppended {
+                    session_id: session_id.clone(),
+                    message: msg.clone(),
+                });
             }
             if let Some(err_body) = err_toast_text {
                 let tid = meta.alloc_id("tst");
@@ -1612,13 +1847,17 @@ async fn finalize_acp_failure_locked(
             Some((
                 final_msg,
                 acp_cid,
+                prev_user_step,
+                need_steps,
                 meta.to_persisted_meta_file(),
                 meta.toast_engine.inbox(),
                 None,
             ))
         }
     };
-    let Some((final_msg, acp_cid, persisted, inbox, armed_wait)) = outcome_opt else {
+    let Some((final_msg, acp_cid, prev_user_step, need_steps, persisted, inbox, armed_wait)) =
+        outcome_opt
+    else {
         if !ctx.meta_store.read().sessions.contains_key(&sid) {
             let _ = ctx.transcript_store.remove_session_transcript(&sid).await;
         }
@@ -1635,8 +1874,17 @@ async fn finalize_acp_failure_locked(
         ctx.arm_quota_resume_timer_if_current(sid, wait);
         return;
     }
-    if acp_cid.is_some() {
-        ctx.sync_session_margin_from_disk(&sid, true);
+    if acp_cid.is_some()
+        && let Some(margin) = ctx.sync_session_margin_from_disk(&sid, true)
+    {
+        ctx.settle_turn_tokens_in_transcript(
+            &sid,
+            &message_id,
+            prev_user_step,
+            need_steps,
+            &margin,
+        )
+        .await;
     }
 }
 
@@ -1721,16 +1969,47 @@ fn finalize_gw_failure_locked(
                 .rev()
                 .find(|m| !m.text.is_empty())
                 .map(|m| m.text.clone());
-            ctx.coordinator.with_runtime_mut(|rt_map| {
+            let (duration_ms, rt_model) = ctx.coordinator.with_runtime_mut(|rt_map| {
                 if let Some(rt) = rt_map.get_mut(&sid) {
+                    let (dur, mod_name, _, _) = finish_turn_timer(
+                        rt,
+                        meta.sessions.get(&sid).map_or(0, |e| e.accumulated_work_ms),
+                        meta.sessions.get(&sid).and_then(|e| e.started_work_at_ms),
+                        now,
+                        (!message_id.is_empty()).then_some(message_id.as_str()),
+                    );
                     rt.gw_cancel_tx = None;
                     rt.active_prompt_msg_id = None;
+                    (dur, mod_name)
+                } else {
+                    let fallback_dur = meta.sessions.get(&sid).map_or(0, |e| {
+                        e.accumulated_work_ms.saturating_add(
+                            e.started_work_at_ms
+                                .map_or(0, |st| now.saturating_sub(st)),
+                        )
+                    });
+                    (fallback_dur, None)
                 }
             });
+            let turn_model = rt_model.or_else(|| {
+                meta.sessions.get(&sid).map(|e| e.model_name.clone())
+            });
+            let final_msg = t_guard
+                .merge_turn_telemetry(
+                    &message_id,
+                    agy_protocol::session::TurnTelemetry {
+                        duration_ms: Some(duration_ms),
+                        output_tokens: None,
+                        model_name: turn_model,
+                    },
+                )
+                .or(final_msg);
             let next_seq = meta.seq.saturating_add(1);
             let promoted = if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.phase = phase;
                 entry.started_work_at_ms = None;
+                entry.accumulated_work_ms = 0;
+                entry.live_turn_output_tokens = None;
                 entry.external_run_anchor = None;
                 entry.updated_at_ms = now;
                 entry.message_count = msg_count;
@@ -1743,6 +2022,12 @@ fn finalize_gw_failure_locked(
             } else {
                 None
             };
+            if let Some(ref msg) = final_msg {
+                meta.emit(HubPayload::MessageAppended {
+                    session_id: session_id.clone(),
+                    message: msg.clone(),
+                });
+            }
             if let Some(q) = promoted {
                 apply_promoted_switch(&mut meta, &sid, q, now);
             }

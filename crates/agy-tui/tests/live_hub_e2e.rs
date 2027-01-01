@@ -1118,6 +1118,7 @@ async fn sse_burst_over_1000_turn_deltas_delivers_in_order_without_lag() {
                 created_at_ms: 1_000,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
         });
         for i in 0..1_200u32 {
@@ -1210,6 +1211,7 @@ async fn tailscale_remote_tcp_listener_hydrates_detail_and_marks_read_without_un
                 created_at_ms: 1_000,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             },
         });
         if let Some(entry) = meta.sessions.get_mut(&s_active.id) {
@@ -2291,6 +2293,182 @@ async fn draft_chat_stays_local_until_send_then_materializes_atomically_on_live_
         app.active_messages()
             .iter()
             .any(|m| m.text == "hello atomic draft")
+    );
+
+    sse_task.abort();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_hub_sse_turn_renders_compact_rollup_spacing_and_persisted_footer() {
+    let base = TempBase::new("compact-rollup-e2e");
+    let script = base.0.join("mock-acp-rollup.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId":"acp-rollup-1",
+            "configOptions":[
+                {"id":"model","category":"model","currentValue":"m-neon","options":[{"value":"m-neon","name":"Neon Test"}]}
+            ]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","title":"File src/lib.rs","status":"completed"}}}) + "\n")
+        sys.stdout.flush()
+        time.sleep(1.05)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"All done."}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let srv = TestHubServer::start(&base, Some(script)).await;
+    let client = HubClient::from_unix(&srv.paths.sock_path);
+    let boot = client.bootstrap().await.unwrap();
+    let mut app = App::new(base.0.display().to_string());
+    app.apply_bootstrap(boot);
+
+    let (sse_tx, mut sse_rx) = mpsc::unbounded_channel::<HubEnvelope>();
+    let sse_client = client.clone();
+    let sse_task = tokio::spawn(async move {
+        let _ = sse_client.stream_events(None, sse_tx).await;
+    });
+
+    let sess = client
+        .create_session(&CreateSessionRequest {
+            cwd: base.0.display().to_string(),
+            title: Some("Rollup E2E".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let mut meta = srv.ctx.meta_store.write();
+        let e = meta.sessions.get_mut(&sess.id).unwrap();
+        e.model_id = "m-neon".into();
+        e.model_name = "Neon Test".into();
+    }
+    let det = client.get_session_detail(sess.id.as_str()).await.unwrap();
+    app.replica.sessions.insert(sess.id.clone(), det.summary.clone());
+    app.view.switch_session_draft(Some(&sess.id));
+    app.replica.begin_hydration(sess.id.clone());
+    let _ = app.apply_session_detail(det, 1_000);
+
+    client
+        .send_prompt(
+            sess.id.as_str(),
+            &SendPromptRequest {
+                client_msg_id: "c-rollup-1".into(),
+                text: "check rollup".into(),
+                delivery: PromptDelivery::ImmediateOrQueue,
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        while let Ok(env) = sse_rx.try_recv() {
+            let _ = app.apply_envelope(env, 2_000);
+        }
+        let idle_done = app
+            .replica
+            .sessions
+            .get(&sess.id)
+            .is_some_and(|s| s.phase == SessionPhase::Idle && s.last_completed_turn_seq > 0);
+        if idle_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while let Ok(env) = sse_rx.try_recv() {
+        let _ = app.apply_envelope(env, 2_100);
+    }
+
+    let asst_id = app
+        .active_messages()
+        .iter()
+        .find(|m| m.role == MessageRole::Assistant)
+        .map(|m| m.id.clone())
+        .expect("missing assistant message");
+    let margin = agy_protocol::session::MarginSummary {
+        turn_user_step: Some(1),
+        turn_output_tokens: Some(1_400),
+        ..Default::default()
+    };
+    srv.ctx
+        .meta_store
+        .write()
+        .emit(HubPayload::MessageAppended {
+            session_id: sess.id.0.clone(),
+            message: ChatMessage {
+                id: asst_id.clone(),
+                role: MessageRole::Assistant,
+                text: "All done.".into(),
+                thought: None,
+                created_at_ms: 1_000,
+                tool_calls: app
+                    .active_messages()
+                    .iter()
+                    .find(|m| m.id == asst_id)
+                    .unwrap()
+                    .tool_calls
+                    .clone(),
+                is_recovered: false,
+                telemetry: Some(agy_protocol::session::TurnTelemetry {
+                    duration_ms: None,
+                    output_tokens: margin.turn_output_tokens,
+                    model_name: None,
+                }),
+            },
+        });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    while let Ok(env) = sse_rx.try_recv() {
+        let _ = app.apply_envelope(env, 2_200);
+    }
+
+    let th = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+    let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    term.draw(|f| {
+        let _ = ui::render(f, &app.replica, &app.view, &app.modal, &th, 2_200);
+    })
+    .unwrap();
+    let buf = term.backend().buffer().clone();
+    let lines: Vec<String> = (0..28)
+        .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect();
+    let screen = lines.join("\n");
+    assert!(screen.contains("· 1 tool ▸"), "expected compact 1-tool rollup:\n{screen}");
+    let reply_y = lines.iter().position(|l| l.contains("All done.")).unwrap();
+    let footer_y = lines
+        .iter()
+        .position(|l| l.contains("▣ Neon Test · 1s · ↓ 1.4k tok"))
+        .unwrap_or_else(|| panic!("expected persisted live SSE footer:\n{screen}"));
+    assert_eq!(footer_y, reply_y + 2, "expected blank separator row above footer:\n{screen}");
+    let sep_center = lines[reply_y + 1].split('│').nth(1).unwrap_or("");
+    assert!(
+        sep_center.trim().is_empty(),
+        "separator row in chat pane must be blank: {sep_center:?}\n{screen}"
     );
 
     sse_task.abort();

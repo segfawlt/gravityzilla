@@ -489,6 +489,11 @@ impl ReplicaStore {
                     }
                     existing.tool_calls = message.tool_calls;
                     existing.is_recovered = message.is_recovered;
+                    match (existing.telemetry.as_mut(), message.telemetry) {
+                        (Some(cur), Some(inc)) => cur.merge_from(inc),
+                        (None, Some(inc)) => existing.telemetry = Some(inc),
+                        _ => {}
+                    }
                 } else {
                     det.messages.push(message);
                 }
@@ -535,6 +540,7 @@ impl ReplicaStore {
                         created_at_ms: now_ms,
                         tool_calls: Vec::new(),
                         is_recovered: false,
+                        telemetry: None,
                     });
                 }
             }
@@ -580,6 +586,7 @@ impl ReplicaStore {
                             created_at_ms: now_ms,
                             tool_calls: tool_call.map(|tc| tc.with_fallbacks()).into_iter().collect(),
                             is_recovered: false,
+                            telemetry: None,
                         });
                     }
                     if done {
@@ -817,6 +824,7 @@ mod tests {
                     created_at_ms: 900,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 }],
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
@@ -911,6 +919,7 @@ mod tests {
                     created_at_ms: 100,
                     tool_calls: Vec::new(),
                     is_recovered: false,
+                    telemetry: None,
                 }],
                 btw_tabs: Vec::new(),
                 active_btw_tab: None,
@@ -1099,6 +1108,7 @@ mod tests {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         };
         store.hub_epoch = 7;
         store.active_detail = Some(SessionDetailEnvelope {
@@ -1233,6 +1243,7 @@ mod tests {
                         created_at_ms: 190,
                         tool_calls: Vec::new(),
                         is_recovered: false,
+                        telemetry: None,
                     }],
                     working: true,
                     queued_prompts: Vec::new(),

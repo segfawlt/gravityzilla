@@ -520,7 +520,7 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                 DetailsCmdAction::ExpandAll => true,
                 DetailsCmdAction::CollapseAll => false,
             };
-            app.view.details_force_collapsed = !app.view.details_expanded;
+            app.view.details_force_collapsed = matches!(action, DetailsCmdAction::CollapseAll);
             Vec::new()
         }
         SlashCommand::Attach(attach) => match attach {

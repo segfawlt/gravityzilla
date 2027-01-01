@@ -400,7 +400,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     }
     if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
         app.view.details_expanded = !app.view.details_expanded;
-        app.view.details_force_collapsed = !app.view.details_expanded;
+        app.view.details_force_collapsed = false;
         app.view.details_overrides.clear();
         return Vec::new();
     }

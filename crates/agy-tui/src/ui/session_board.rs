@@ -23,7 +23,8 @@ use crate::ui::margin_dock::{
     MarginRenderOpts, build_margin_summary_lines, meaningful_session_title,
 };
 use crate::ui::{
-    format_elapsed, line_plain_text, render_modal_divider, render_rounded_modal_frame,
+    active_work_elapsed_ms, format_duration_ms, format_elapsed, line_plain_text,
+    render_modal_divider, render_rounded_modal_frame,
     trunc_to_width, truncate_chars, wrap_display_width,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
@@ -273,8 +274,8 @@ fn card_phase_badge(
     }
     if s.phase == SessionPhase::Working || s.bg_tasks.iter().any(|t| t.running) {
         let spin = spinner_frame(now_ms);
-        let elapsed = if let Some(started) = s.started_work_at_ms {
-            format_elapsed(Some(started), now_ms)
+        let elapsed = if s.started_work_at_ms.is_some() || s.accumulated_work_ms > 0 {
+            format_duration_ms(active_work_elapsed_ms(s, now_ms))
         } else if s.updated_at_ms > 0 && now_ms >= s.updated_at_ms {
             format_elapsed(Some(s.updated_at_ms), now_ms)
         } else {
@@ -1682,6 +1683,8 @@ mod tests {
             bucket: None,
             organizer_triage: false,
             started_work_at_ms: None,
+            accumulated_work_ms: 0,
+            live_turn_output_tokens: None,
             updated_at_ms: 2000,
             message_count: 2,
             touched: true,
