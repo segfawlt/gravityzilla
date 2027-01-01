@@ -1445,6 +1445,7 @@ mod tests {
             created_at_ms: 1,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         };
         let mk_asst = |id: &str, text: &str, thought: Option<&str>, with_tc: bool| ChatMessage {
             id: id.into(),
@@ -1463,6 +1464,7 @@ mod tests {
                 Vec::new()
             },
             is_recovered: false,
+            telemetry: None,
         };
 
         // 3 completed turns -> (3, 3)

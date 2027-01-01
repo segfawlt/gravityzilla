@@ -10580,6 +10580,7 @@ fn drag_selection_scroll_mid_drag_extends_across_offscreen_lines_up_and_down() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     let th = crate::theme::ThemeStyles::from_palette(
@@ -10771,6 +10772,7 @@ fn drag_selection_scroll_mid_drag_works_in_btw_and_margin_docks() {
                 created_at_ms: 100,
                 tool_calls: Vec::new(),
                 is_recovered: false,
+                telemetry: None,
             }],
             working: false,
             queued_prompts: Vec::new(),
@@ -10971,6 +10973,7 @@ fn copy_tooltip_dismisses_on_scroll_and_pointer_drags_clear_on_cancel_or_esc() {
             created_at_ms: 100,
             tool_calls: Vec::new(),
             is_recovered: false,
+            telemetry: None,
         }];
     }
     let th = crate::theme::ThemeStyles::from_palette(
@@ -11321,6 +11324,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
             tool_calls: Vec::new(),
             created_at_ms: 100,
             is_recovered: false,
+            telemetry: None,
         },
         ChatMessage {
             id: "a1".into(),
@@ -11395,6 +11399,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
             ],
             created_at_ms: 101,
             is_recovered: false,
+            telemetry: None,
         },
     ];
     det.btw_tabs[0].messages = vec![ChatMessage {
@@ -11405,6 +11410,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
         tool_calls: Vec::new(),
         created_at_ms: 102,
         is_recovered: false,
+        telemetry: None,
     }];
     app.view.details_overrides.insert("toolgrp:1:2:tc-r1".into(), true);
 
@@ -11785,6 +11791,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
                 tool_calls: Vec::new(),
                 created_at_ms: 200 + idx,
                 is_recovered: false,
+                telemetry: None,
             });
         }
         det.messages.push(ChatMessage {
@@ -11795,6 +11802,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
             tool_calls: Vec::new(),
             created_at_ms: 300,
             is_recovered: false,
+            telemetry: None,
         });
     }
     let _ = draw_app(&mut term, &mut app, 5_060);

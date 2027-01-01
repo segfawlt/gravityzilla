@@ -740,7 +740,6 @@ fn render_tool_rows(
     view: &ClientViewState,
     force_honor_defaults: bool,
     th: &ThemeStyles,
-    link_ctx: &LinkContext,
 ) {
     let p = &th.palette;
     let faint_st = th.faint_style();
@@ -1347,7 +1346,7 @@ fn render_thought_block(
     now_ms: u64,
     force_honor_defaults: bool,
     th: &ThemeStyles,
-    link_ctx: &LinkContext,
+    link_ctx: &MarkdownLinkCtx<'_>,
 ) {
     if thought.trim().is_empty() {
         return;
@@ -1900,6 +1899,7 @@ pub fn render_center_chat(
                     now_ms,
                     false,
                     th,
+                    &link_ctx,
                 );
             }
             if !work_tools.is_empty() {
@@ -2063,6 +2063,7 @@ pub fn render_center_chat(
                         copy_width: 0,
                         copy_block_id: String::new(),
                         details_toggle: None,
+                        links: Vec::new(),
                     });
                 }
                 let bar_fg = th

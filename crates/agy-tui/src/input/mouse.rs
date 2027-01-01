@@ -71,6 +71,8 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             Vec::new()
         }
         MouseEventKind::Down(MouseButton::Right) => {
+            app.view.drag_selection.active = false;
+            app.view.cancel_divider_drag();
             if app.modal.is_open()
                 || app.view.fullscreen_board
                 || app
@@ -712,7 +714,7 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             }
             Vec::new()
         }
-        MouseEventKind::Down(MouseButton::Middle | MouseButton::Right) => {
+        MouseEventKind::Down(MouseButton::Middle) => {
             app.view.drag_selection.active = false;
             app.view.cancel_divider_drag();
             Vec::new()
