@@ -21,7 +21,7 @@ pub const SLASH_COMMAND_SPECS: [SlashCommandSpec; 29] = [
     SlashCommandSpec { name: "margin", usage: "/margin [toggle|focus|show|hide|refresh]", summary: "Toggle or control margin sidebar" },
     SlashCommandSpec { name: "keys", usage: "/keys [pin|close]", summary: "Open, pin, or close keymap overlay" },
     SlashCommandSpec { name: "btw", usage: "/btw [question]", summary: "Toggle /btw dock or send side question" },
-    SlashCommandSpec { name: "mode", usage: "/mode [auto|plan|default|lock|unlock|status]", summary: "Inspect, set, or lock permission mode" },
+    SlashCommandSpec { name: "mode", usage: "/mode [auto|plan|default|status]", summary: "Inspect or set permission mode" },
     SlashCommandSpec { name: "autocompact", usage: "/autocompact [on|off|status|<tokens>]", summary: "Toggle or tune auto-compaction threshold" },
     SlashCommandSpec { name: "compact", usage: "/compact", summary: "Compact active ACP session context" },
     SlashCommandSpec { name: "stop", usage: "/stop", summary: "Stop or interrupt active running task (Alt+C)" },
@@ -92,8 +92,6 @@ pub enum KeysCmdAction {
 pub enum ModeCmdAction {
     Status,
     Set(PermissionMode),
-    Lock,
-    Unlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,11 +593,9 @@ fn parse_mode(rest: &str) -> Result<SlashCommand, String> {
     let lower = rest.to_ascii_lowercase();
     let action = match lower.as_str() {
         "" | "status" => ModeCmdAction::Status,
-        "lock" => ModeCmdAction::Lock,
-        "unlock" => ModeCmdAction::Unlock,
         _ => {
             let mode = parse_permission_mode(&lower).ok_or_else(|| {
-                "Usage: /mode [auto|plan|default|lock|unlock|status]".to_string()
+                "Usage: /mode [auto|plan|default|status]".to_string()
             })?;
             ModeCmdAction::Set(mode)
         }
@@ -803,11 +799,11 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_all_28_commands_and_autocomplete_includes_dynamic() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 28);
+    fn catalog_has_all_29_commands_and_autocomplete_includes_dynamic() {
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
         let dyn_cmds = vec!["/custom-acp".to_string()];
         let all = autocomplete_slash_commands("/", &dyn_cmds);
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), 30);
         assert!(all.iter().any(|(u, _)| u == "/custom-acp"));
         assert!(all.iter().any(|(u, _)| u == "/trash"));
         assert!(all.iter().any(|(u, _)| u == "/usage"));
@@ -893,7 +889,8 @@ mod tests {
             }
         );
         assert_eq!(p("/mode"), SlashCommand::Mode(ModeCmdAction::Status));
-        assert_eq!(p("/mode lock"), SlashCommand::Mode(ModeCmdAction::Lock));
+        assert!(parse_slash_command("/mode lock", &[]).unwrap().is_err());
+        assert!(parse_slash_command("/mode unlock", &[]).unwrap().is_err());
         assert_eq!(
             p("/mode auto"),
             SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Auto))
@@ -1052,7 +1049,7 @@ mod tests {
 
     #[test]
     fn core_pi_commands_new_validation_aliases_and_composer_autocomplete() {
-        assert_eq!(SLASH_COMMAND_SPECS.len(), 28);
+        assert_eq!(SLASH_COMMAND_SPECS.len(), 29);
         assert_eq!(p("/stop"), SlashCommand::CancelTurn);
         assert_eq!(p("/cancel"), SlashCommand::CancelTurn);
         assert_eq!(p("/STOP"), SlashCommand::CancelTurn);

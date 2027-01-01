@@ -200,6 +200,7 @@ pub struct PiKeymapsConfig {
     pub toast_deny: String,
     pub toast_undo: String,
     pub web_chats: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_lock: String,
     #[serde(
         default = "default_open_folder",
@@ -260,7 +261,7 @@ impl Default for PiKeymapsConfig {
             toast_deny: "alt+d".to_string(),
             toast_undo: "alt+z".to_string(),
             web_chats: "alt+w".to_string(),
-            model_lock: "alt+shift+k".to_string(),
+            model_lock: String::new(),
             open_folder: default_open_folder(),
             gw_action_bar: default_gw_action_bar(),
             toggle_session_board: default_toggle_session_board(),
@@ -395,6 +396,7 @@ impl PiAgyConfig {
         } else {
             revert_turn.to_string()
         };
+        self.keymaps.model_lock.clear();
     }
 
     pub fn normalized(mut self) -> Self {

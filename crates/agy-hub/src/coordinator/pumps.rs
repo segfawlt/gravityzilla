@@ -271,8 +271,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         let resolved_model = model_id.as_deref().and_then(|mid| meta.find_model(mid));
                         let mut updated = false;
                         if let Some(entry) = meta.sessions.get_mut(&sid) {
-                            let guard_active =
-                                entry.model_locked_by.is_some() || entry.queued_switch.is_some();
+                            let guard_active = entry.queued_switch.is_some();
                             if !guard_active {
                                 if let Some(mid) = model_id
                                     && entry.model_id != mid

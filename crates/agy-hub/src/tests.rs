@@ -797,9 +797,9 @@ async fn lock_toggle_200_and_non_utf8_duplicate_tailscale_header_403() {
         &hdrs,
     )
     .await;
-    assert_eq!(l_code, 200, "lock body: {l_body}");
-    let locked_sess: SessionSummaryLite = serde_json::from_str(&l_body).unwrap();
-    assert_eq!(locked_sess.model_locked_by.as_deref(), Some("user"));
+    assert_eq!(l_code, 200, "legacy locked field body: {l_body}");
+    let ignored_lock_sess: SessionSummaryLite = serde_json::from_str(&l_body).unwrap();
+    assert_eq!(ignored_lock_sess.model_locked_by, None);
 
     let (b_code, _) = http_req_tcp(
         addr,
@@ -809,7 +809,7 @@ async fn lock_toggle_200_and_non_utf8_duplicate_tailscale_header_403() {
         &hdrs,
     )
     .await;
-    assert_eq!(b_code, 409);
+    assert_eq!(b_code, 200);
 
     let _dlg = ctx
         .seed_dialog(
@@ -4532,8 +4532,8 @@ async fn poteto_mode_create_and_patch_locked_persists_pstack_config() {
         meta.bind_acp_session_id(&sess.id, Some(cid.clone()));
     }
 
-    // Lock the model, then confirm toggling poteto_mode still succeeds.
-    let locked = ctx
+    // Legacy locked field is ignored and toggling poteto_mode succeeds.
+    let unlocked = ctx
         .patch_model_op(
             sess.id.0.clone(),
             agy_protocol::wire::PatchSessionModelRequest {
@@ -4542,7 +4542,7 @@ async fn poteto_mode_create_and_patch_locked_persists_pstack_config() {
             },
         )
         .unwrap();
-    assert!(locked.model_locked_by.is_some());
+    assert!(unlocked.model_locked_by.is_none());
 
     let off = ctx
         .patch_model_op(
@@ -6475,6 +6475,7 @@ async fn delete_moves_non_empty_to_trash_emits_undo_after_bundle_and_restores() 
         created_at_ms: 10,
         tool_calls: Vec::new(),
         is_recovered: false,
+        telemetry: None,
     };
     ctx.transcript_store
         .append_messages(&s_full.id, &[msg])

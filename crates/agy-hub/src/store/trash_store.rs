@@ -581,6 +581,7 @@ mod tests {
             },
             btw_tabs: Vec::new(),
             active_btw_tab: None,
+            quota_wait: None,
             external_run_anchor: None,
             active_worker_pid: None,
         }

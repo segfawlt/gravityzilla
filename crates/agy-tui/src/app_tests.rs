@@ -4053,8 +4053,8 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     assert!(!app.view.board_margin_peek_open);
     assert!(peek_q.is_empty());
 
-    // Exiting via Alt+A emits MarkRead once for the hydrated unread session.
-    let alt_a_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_100);
+    // Exiting via Alt+Shift+B emits MarkRead once for the hydrated unread session.
+    let alt_a_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_100);
     assert!(!app.view.fullscreen_board);
     assert!(matches!(
         alt_a_cmds.as_slice(),
@@ -4065,7 +4065,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via Esc -> emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_110);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_110);
     assert!(app.view.fullscreen_board);
     let esc_cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_120);
     assert!(!app.view.fullscreen_board);
@@ -4078,7 +4078,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via q -> emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_130);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_130);
     assert!(app.view.fullscreen_board);
     let q_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 1_140);
     assert!(!app.view.fullscreen_board);
@@ -4090,9 +4090,9 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    // Alt+A -> Alt+F (fullscreen_btw covers chat) emits zero MarkRead; exiting fullscreen_btw
+    // Alt+Shift+B -> Alt+F (fullscreen_btw covers chat) emits zero MarkRead; exiting fullscreen_btw
     // via Alt+F, Esc, or Ctrl+C reveals chat and emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_142);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_142);
     let btw_open = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_143);
     assert!(!app.view.fullscreen_board);
     assert!(app.view.fullscreen_btw);
@@ -4107,7 +4107,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_145);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_145);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_146);
     app.set_focus(FocusPane::RightDock);
     app.view.btw_editor.enter_normal_mode();
@@ -4121,7 +4121,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_148);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_148);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_149);
     let btw_close_ctrl_c =
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_149);
@@ -4135,7 +4135,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via foreign FocusSession { focus_composer: true } onto already-hydrated session.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_150);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_150);
     assert!(app.view.fullscreen_board);
     let focus_cmds = app.apply_envelope(
         HubEnvelope {
@@ -4163,13 +4163,13 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    // Once marked read, reopening and exiting Alt+A emits zero MarkRead.
+    // Once marked read, reopening and exiting Alt+Shift+B emits zero MarkRead.
     let s1_mut = app.replica.sessions.get_mut(&s1.id).unwrap();
     s1_mut.unread_done = false;
     s1_mut.last_read_seq = 10;
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_170);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_170);
     let already_read_exit =
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_180);
+        app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_180);
     assert!(!app.view.fullscreen_board);
     assert!(already_read_exit.is_empty());
 }
@@ -5351,7 +5351,7 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
 fn board_alt_a_prioritizes_actionable_1st_and_needs_decision_over_open_chat() {
     use agy_protocol::triage::BoardDisposition;
 
-    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+    let alt_a = || KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT);
 
     // 1. NeedsDecision (WaitingInput) beats open chat in Running.
     let mut running = sample_session("run-1", 1, "Running chat");
@@ -5453,7 +5453,7 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
     use agy_protocol::triage::BoardDisposition;
     use ratatui::{Terminal, backend::TestBackend};
 
-    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+    let alt_a = || KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT);
 
     // 1. Empty NeedsDecision and no [1ST]: open visible chat wins.
     let mut alpha_done = sample_session("a-done", 1, "Alpha done");
@@ -5602,7 +5602,10 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
         .find(|(_, _, id)| id == &nd_top_id)
         .map(|(r, _, _)| *r)
         .expect("focused NeedsDecision card rendered");
-    assert_eq!(Some(buf[(card_rect.x + 2, card_rect.y)].bg), th.selected_style().bg);
+    assert_eq!(
+        buf[(card_rect.x + 2, card_rect.y)].bg,
+        th.tone_color(crate::theme::SemanticTone::AccentPrimary)
+    );
 }
 
 #[test]
@@ -6391,16 +6394,10 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
     // 1. Empty session hides action header, shows empty note, ignores Enter/r/u cleanly.
     let s1 = sample_session("s-hist", 1, "Hist");
     let mut app = seed_app(vec![s1.clone()]);
-    // Leader Alt+Space -> H opens and focuses History tab.
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT),
-        1_000,
-    );
-    assert!(app.modal.is_leader());
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
-        1_010,
-    );
+    // History shortcut was removed; open History dock directly.
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::History;
+    app.set_focus(FocusPane::RightDock);
     assert_eq!(app.view.right_dock_mode, RightDockMode::History);
     assert_eq!(app.view.focus, FocusPane::RightDock);
 
@@ -6746,17 +6743,16 @@ fn history_dock_narrow_widths_empty_dividers_jump_reuse_and_mouse_precedence() {
     assert!(det_boot.reverted_prompts.is_empty());
     assert_eq!(det_boot.compacted_through_msg_id.as_deref(), Some("u-cmp-2"));
 
-    // Leader H / l exit fullscreen_btw cleanly, and toggle_btw maps History -> Btw.
-    app.view.fullscreen_btw = true;
-    app.view.right_dock_mode = RightDockMode::Margin;
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), now_ms + 70);
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), now_ms + 75);
-    assert!(!app.view.fullscreen_btw);
-    assert_eq!(app.view.right_dock_mode, RightDockMode::History);
+    // Leader l exits fullscreen_btw cleanly, and toggle_btw maps History -> Btw.
+    app.view.fullscreen_btw = false;
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::History;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), now_ms + 80);
     assert_eq!(app.view.right_dock_mode, RightDockMode::Btw);
+    app.view.fullscreen_btw = true;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), now_ms + 85);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), now_ms + 90);
+    assert!(!app.view.fullscreen_btw);
     assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
 
     // Shell '!cmd' renders '! cmd', and scroll cues render + CueUp pages upward instead of jumping straight to 0.
@@ -8098,14 +8094,6 @@ fn leader_l_and_h_exit_fullscreen_btw_and_focus_center_when_narrow() {
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_000);
     assert!(!app.view.fullscreen_btw);
     assert_eq!(app.view.right_dock_mode, RightDockMode::Margin);
-    assert_eq!(app.view.focus, FocusPane::CenterComposer);
-
-    app.view.fullscreen_btw = true;
-    app.set_focus(FocusPane::RightDock);
-    app.modal = AppModal::Leader { group_filter: None };
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), 1_010);
-    assert!(!app.view.fullscreen_btw);
-    assert_eq!(app.view.right_dock_mode, RightDockMode::History);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
 }
 
@@ -11174,12 +11162,12 @@ fn copy_tooltip_dismisses_on_scroll_and_pointer_drags_clear_on_cancel_or_esc() {
         "select_viewed_session should clear active drag_selection"
     );
 
-    // Leader H and open_draft_chat also clear drag and copy_tooltip.
+    // Leader l and open_draft_chat also clear drag and copy_tooltip.
     app.view.drag_selection.active = true;
     app.view.push_selection_copy_tooltip(shrunk_rect.x + 2, shrunk_rect.y + 2, shrunk_rect, "ok", 1_100);
     let _ = crate::input::modals::handle_leader_key(
         &mut app,
-        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
         1_101,
     );
     assert!(!app.view.drag_selection.active);
@@ -11412,6 +11400,7 @@ fn file_links_hover_copy_click_drag_remote_tools_btw_and_used_modal() {
         is_recovered: false,
         telemetry: None,
     }];
+    app.view.details_overrides.insert("turn:1:a1".into(), true);
     app.view.details_overrides.insert("toolgrp:1:2:tc-r1".into(), true);
 
     let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();

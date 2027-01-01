@@ -786,7 +786,26 @@ for line in sys.stdin:
         }
     ));
 
+    // Closed s2 stays visible in the unified Alt+S Switcher below Opened; Shift+A does not toggle it.
+    assert!(
+        app.view
+            .switcher
+            .visible_rows()
+            .0
+            .iter()
+            .any(|r| r.session_id == s2.id.as_str()),
+        "closed session must be directly visible in unified switcher"
+    );
     app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_010);
+    assert!(
+        app.view
+            .switcher
+            .visible_rows()
+            .0
+            .iter()
+            .any(|r| r.session_id == s2.id.as_str()),
+        "Shift+A must not hide closed sessions"
+    );
     while let Some(idx) = app
         .view
         .switcher
@@ -798,36 +817,12 @@ for line in sys.stdin:
     {
         app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_020);
     }
-    let cmds = app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE), 1_030);
-    for cmd in cmds {
-        if let HubCommand::UnarchiveSession(id) = cmd {
-            let updated = client.unarchive_session(id.as_str()).await.unwrap();
-            app.replica.update_summary(updated);
-        }
-    }
-    drain_until(&mut app, &mut sse_rx, |a| {
-        a.replica
-            .sessions
-            .get(&s2.id)
-            .is_some_and(|s| s.lifecycle.is_active())
-    })
-    .await;
-
-    // Return to active view in switcher, select s2, and press Enter to view it.
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT), 1_040);
-    while let Some(idx) = app
-        .view
-        .switcher
-        .visible_rows()
-        .0
-        .iter()
-        .position(|r| r.session_id == s2.id.as_str())
-        && app.view.switcher.selected_idx != idx
-    {
-        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), 1_050);
-    }
-    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_060) {
+    for cmd in app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_030) {
         match cmd {
+            HubCommand::UnarchiveSession(id) => {
+                let updated = client.unarchive_session(id.as_str()).await.unwrap();
+                app.replica.update_summary(updated);
+            }
             HubCommand::LoadSessionDetail(id) => {
                 let detail = client.get_session_detail(id.as_str()).await.unwrap();
                 let follow = app.apply_session_detail(detail, 1_070);
@@ -959,24 +954,7 @@ for line in sys.stdin:
     let effort_cmds = app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE), 1_335);
     assert!(effort_cmds.is_empty());
     let lock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1_340);
-    assert!(!lock_cmds.is_empty());
-    for cmd in lock_cmds {
-        if let HubCommand::PatchModel { session_id, req } = cmd {
-            let updated = client.patch_model(session_id.as_str(), &req).await.unwrap();
-            assert!(updated.model_locked_by.is_some());
-            app.replica.update_summary(updated);
-        }
-    }
-    // Unlock before applying a model switch via Enter (or locked returns 409 model_locked).
-    let unlock_cmds = app.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT), 1_345);
-    assert!(!unlock_cmds.is_empty());
-    for cmd in unlock_cmds {
-        if let HubCommand::PatchModel { session_id, req } = cmd {
-            let updated = client.patch_model(session_id.as_str(), &req).await.unwrap();
-            assert!(updated.model_locked_by.is_none());
-            app.replica.update_summary(updated);
-        }
-    }
+    assert!(lock_cmds.is_empty());
     let picker_cmds = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), 1_350);
     assert_eq!(app.modal, AppModal::None);
     for cmd in picker_cmds {

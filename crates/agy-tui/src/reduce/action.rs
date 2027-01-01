@@ -1608,28 +1608,6 @@ pub(crate) fn cycle_active_mode(app: &mut App) -> Vec<HubCommand> {
     Vec::new()
 }
 
-pub(crate) fn toggle_active_lock(app: &mut App) -> Vec<HubCommand> {
-    let Some(active) = crate::queries::sessions::active_summary(&app.replica, &app.view) else {
-        if app.view.is_draft() {
-            app.view.status_banner = Some("Send a message first to lock model.".to_string());
-        }
-        return Vec::new();
-    };
-    let next_locked = active.model_locked_by.is_none();
-    vec![HubCommand::PatchModel {
-        session_id: active.id.clone(),
-        req: PatchSessionModelRequest {
-            expected_rev: Some(active.rev),
-            model_id: None,
-            desired_effort: None,
-            mode: None,
-            locked: Some(next_locked),
-            force_interrupt_expected_seq: None,
-            poteto_mode: None,
-        },
-    }]
-}
-
 pub(crate) fn reply_newest_dialog(app: &App, option_index: usize) -> Vec<HubCommand> {
     let Some(dlg) = app.replica.pending_dialogs.last() else {
         return Vec::new();

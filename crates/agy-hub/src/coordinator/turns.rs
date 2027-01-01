@@ -2115,11 +2115,6 @@ impl AppContext {
             }
 
             let cur_summary = cur_entry.to_summary_lite(&meta.toast_engine);
-            let next_lock = match req.locked {
-                Some(true) => Some("user".to_string()),
-                Some(false) => None,
-                None => cur_summary.model_locked_by.clone(),
-            };
 
             let wants_model_change = req.model_id.as_deref().is_some_and(|mid| {
                 if let Some(target) = meta.find_model(mid) {
@@ -2142,12 +2137,6 @@ impl AppContext {
             let mut gw_tx_to_cancel = None;
 
             if needs_switch_eval {
-                let mut eval_summary = cur_summary.clone();
-                if req.locked == Some(false) {
-                    eval_summary.model_locked_by = None;
-                } else {
-                    eval_summary.model_locked_by = next_lock.clone();
-                }
                 let target_id = req.model_id.clone().unwrap_or_else(|| {
                     format!(
                         "{}/{}",
@@ -2160,7 +2149,7 @@ impl AppContext {
                 let quota_clone = meta.quota.clone();
 
                 let decision = match evaluate_model_switch(
-                    &eval_summary,
+                    &cur_summary,
                     &target_model,
                     desired_effort,
                     &quota_clone,
@@ -2183,32 +2172,6 @@ impl AppContext {
                 };
 
                 match decision {
-                    SwitchDecision::BlockedLocked { locked_by } => {
-                        let tid = meta.alloc_id("tst");
-                        let ev = meta.toast_engine.upsert(ToastRecord {
-                            id: tid,
-                            dedupe_key: Some(format!("lock-warn:{id}")),
-                            session_id: Some(id.clone()),
-                            severity: ToastSeverity::Warning,
-                            title: "Model is locked".into(),
-                            body: format!("Locked by {locked_by} (press Alt+Shift+L to unlock)"),
-                            progress_pct: None,
-                            repeat_count: 1,
-                            actions: Vec::new(),
-                            created_at_ms: now,
-                            updated_at_ms: now,
-                            expires_at_ms: Some(now + 3_000),
-                            resolved: false,
-                        });
-                        let inbox = meta.toast_engine.inbox();
-                        meta.emit(HubPayload::Toast { event: ev });
-                        drop(meta);
-                        self.persist_inbox_snapshot(&inbox);
-                        return Err(CoordinatorErr::Json(
-                            StatusCode::CONFLICT,
-                            serde_json::json!({ "error": "model_locked", "locked_by": locked_by }),
-                        ));
-                    }
                     SwitchDecision::BlockedQuotaZero { model_id } => {
                         let tid = meta.alloc_id("tst");
                         let ev = meta.toast_engine.upsert(ToastRecord {
@@ -2303,7 +2266,7 @@ impl AppContext {
 
             {
                 let entry = meta.sessions.get_mut(&sid).unwrap();
-                entry.model_locked_by = next_lock;
+                entry.model_locked_by = None;
                 if let Some(mode) = req.mode {
                     entry.mode = mode;
                 }

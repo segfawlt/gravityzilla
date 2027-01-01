@@ -304,13 +304,6 @@ fn build_chat_leader_lines(
                 (plain_key('p'), "p", "Model picker"),
                 Some((plain_key('m'), "m", "Cycle effort")),
             );
-            let lock_lbl = if active_summary(replica, view)
-                .is_some_and(|s| s.model_locked_by.is_some())
-            {
-                "Unlock model"
-            } else {
-                "Lock model"
-            };
             push_entry_pair(
                 &mut lines,
                 hitboxes,
@@ -318,7 +311,7 @@ fn build_chat_leader_lines(
                 in_modal,
                 styles,
                 (plain_key('c'), "c", "Stop task"),
-                Some((plain_key('L'), "L", lock_lbl)),
+                None,
             );
             push_entry_pair(
                 &mut lines,

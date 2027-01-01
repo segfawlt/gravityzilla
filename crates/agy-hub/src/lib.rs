@@ -512,6 +512,10 @@ impl AppContext {
         let home_boot = std::env::var_os("HOME").map(PathBuf::from);
         let mut reset_seq = meta_state.seq;
         for entry in meta_state.sessions.values_mut() {
+            if entry.model_locked_by.take().is_some() {
+                entry.rev = entry.rev.saturating_add(1);
+                boot_meta_dirty = true;
+            }
             if entry.provider == ProviderKind::AntigravityAcp {
                 if !entry.bg_tasks.is_empty() {
                     entry.bg_tasks.clear();

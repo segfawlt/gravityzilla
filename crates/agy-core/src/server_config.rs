@@ -655,7 +655,7 @@ mod tests {
         let cfg = PiAgyConfig::default();
         assert_eq!(cfg.keymaps.open_folder, "alt+o");
         assert_eq!(cfg.keymaps.gw_action_bar, "alt+g");
-        assert_eq!(cfg.keymaps.model_lock, "alt+shift+k");
+        assert_eq!(cfg.keymaps.model_lock, "");
 
         let default_json: serde_json::Value =
             serde_json::to_value(&cfg).expect("serialize default PiAgyConfig");

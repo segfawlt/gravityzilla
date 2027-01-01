@@ -388,9 +388,6 @@ pub enum SwitchDecision {
         effective_effort: EffortLevel,
     },
     QueuedNextTurn(QueuedModelSwitch),
-    BlockedLocked {
-        locked_by: String,
-    },
     BlockedQuotaZero {
         model_id: String,
     },
@@ -432,11 +429,6 @@ pub fn evaluate_model_switch(
     current_seq: u64,
     force_interrupt_expected_seq: Option<u64>,
 ) -> Result<SwitchDecision, &'static str> {
-    if let Some(ref locked_by) = session.model_locked_by {
-        return Ok(SwitchDecision::BlockedLocked {
-            locked_by: locked_by.clone(),
-        });
-    }
     if let Some(ref group_key) = target_model.quota_group_key
         && let Some((0, _)) = primary_remaining_pct(quota, group_key)
     {
@@ -581,15 +573,23 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_switch_covers_lock_quota_queue_and_cas_interrupt() {
+    fn evaluate_switch_covers_quota_queue_and_cas_interrupt() {
         let model = make_model("m2", vec![EffortLevel::Low, EffortLevel::Medium], Some("gemini"));
         let ok_quota = quota_with("gemini", 20);
         let zero_quota = quota_with("gemini", 0);
-        let locked = make_session(SessionPhase::Idle, Some("desktop"));
+        let idle_with_legacy_lock = make_session(SessionPhase::Idle, Some("desktop"));
         assert_eq!(
-            evaluate_model_switch(&locked, &model, EffortLevel::High, &ok_quota, 5, None),
-            Ok(SwitchDecision::BlockedLocked {
-                locked_by: "desktop".into()
+            evaluate_model_switch(
+                &idle_with_legacy_lock,
+                &model,
+                EffortLevel::High,
+                &ok_quota,
+                5,
+                None
+            ),
+            Ok(SwitchDecision::AppliedImmediate {
+                model_id: "m2".into(),
+                effective_effort: EffortLevel::Medium,
             })
         );
         let idle = make_session(SessionPhase::Idle, None);

@@ -1847,12 +1847,6 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         app.modal = AppModal::KeymapHelp;
         return Vec::new();
     }
-    if !km.model_lock.trim().eq_ignore_ascii_case(km.prev_session.trim())
-        && !km.model_lock.trim().eq_ignore_ascii_case(km.focus_margin_sidebar.trim())
-        && crate::input::keymap::key_matches(&key, &km.model_lock)
-    {
-        return crate::reduce::action::toggle_active_lock(app);
-    }
     match key.code {
         KeyCode::Char('B') => crate::input::board::toggle_session_board(app, now_ms),
         KeyCode::Char('1') => crate::input::slash::dispatch_slash_command(app, SlashCommand::Mode(ModeCmdAction::Set(PermissionMode::Auto)),
@@ -1923,7 +1917,6 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             app.modal = AppModal::KeymapHelp;
             Vec::new()
         }
-        KeyCode::Char('L') => crate::reduce::action::toggle_active_lock(app),
         KeyCode::Char(']') => crate::reduce::action::cycle_model(app, 1),
         KeyCode::Char('[') => crate::reduce::action::cycle_model(app, -1),
         KeyCode::Char('m') => crate::reduce::action::cycle_active_effort(app),
@@ -2835,7 +2828,6 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
                     app.modal = AppModal::KeymapHelp;
                     Vec::new()
                 }
-                "lock" => crate::reduce::action::toggle_active_lock(app),
                 "close" => {
                     if app.view.is_draft() {
                         crate::reduce::action::close_active_draft(app, now_ms)
@@ -3509,7 +3501,6 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
             }
             Vec::new()
         }
-        KeyCode::Char('L') => crate::reduce::action::toggle_active_lock(app),
         KeyCode::Char('h')
         | KeyCode::Char('l')
         | KeyCode::Char('[')

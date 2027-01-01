@@ -2549,12 +2549,6 @@ fn render_footer_bar(
                 th.tone_style(SemanticTone::AccentPrimary, false),
             ));
         }
-        if s.model_locked_by.is_some() {
-            left_spans.push(Span::styled(
-                " [LOCK]",
-                th.tone_style(SemanticTone::WarningAmber, false),
-            ));
-        }
         if let Some(ref sw) = s.queued_switch {
             left_spans.push(Span::styled(
                 format!(" -> next:{}", strip_ansi_and_controls(&sw.model_id)),

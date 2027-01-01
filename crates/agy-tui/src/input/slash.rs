@@ -416,38 +416,6 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
                     })
                     .unwrap_or_default()
             }
-            ModeCmdAction::Lock => {
-                if app.view.is_draft() {
-                    app.view.status_banner =
-                        Some("Send a message first to lock model.".to_string());
-                    return Vec::new();
-                }
-                if app
-                    .active_summary()
-                    .is_some_and(|s| s.model_locked_by.is_none())
-                {
-                    crate::reduce::action::toggle_active_lock(app)
-                } else {
-                    app.view.status_banner = Some("Model is already locked.".to_string());
-                    Vec::new()
-                }
-            }
-            ModeCmdAction::Unlock => {
-                if app.view.is_draft() {
-                    app.view.status_banner =
-                        Some("Send a message first to lock model.".to_string());
-                    return Vec::new();
-                }
-                if app
-                    .active_summary()
-                    .is_some_and(|s| s.model_locked_by.is_some())
-                {
-                    crate::reduce::action::toggle_active_lock(app)
-                } else {
-                    app.view.status_banner = Some("Model is already unlocked.".to_string());
-                    Vec::new()
-                }
-            }
         },
         SlashCommand::AutoCompact(action) => match action {
             AutoCompactCmdAction::Status => {

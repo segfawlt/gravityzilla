@@ -97,7 +97,7 @@ pub(super) fn render_keymap_help_modal(
         Line::from(format!("Leader:       {}", km.leader_mode)),
         Line::from(format!("Switcher:     {}", km.switch_sessions)),
         Line::from(format!("Open folder:  {}", km.open_folder)),
-        Line::from(format!("Model picker: {}  (lock: {})", km.model_picker, km.model_lock)),
+        Line::from(format!("Model picker: {}", km.model_picker)),
         Line::from(format!("New session:  {}", km.new_session)),
         Line::from(format!("Web chats:    {}", km.web_chats)),
         Line::from(format!("GW action:    {}", km.gw_action_bar)),
