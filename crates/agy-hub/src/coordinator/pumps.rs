@@ -15,7 +15,7 @@ use crate::coordinator::{
 };
 use crate::domain::triage::TriageDag;
 use crate::providers::acp_worker::AcpWorkerEvent;
-use crate::providers::gemini_web::{GwEvent, save_chat_bindings_0600};
+use crate::providers::gemini_web::GwEvent;
 use crate::{AppContext, format_prompt_display_text, now_ms};
 
 impl AppContext {
@@ -1317,11 +1317,21 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                         ctx.transcript_store.evict_cached(&sid);
                     }
                 }
-                GwEvent::StatusUpdated { session_id, status } => {
+                GwEvent::StatusUpdated {
+                    session_id,
+                    message_id,
+                    status,
+                } => {
                     let sid = SessionId::from(session_id.as_str());
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     let mut meta = ctx.meta_store.write();
                     let mut updated = false;
-                    if let Some(entry) = meta.sessions.get_mut(&sid) {
+                    if let Some(entry) = meta.sessions.get_mut(&sid)
+                        && entry.lifecycle.is_active()
+                        && matches!(entry.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+                    {
                         entry.gw_status = Some(status);
                         updated = true;
                     }
@@ -1331,23 +1341,40 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                 }
                 GwEvent::BindingUpdated {
                     session_id,
+                    message_id,
                     binding,
                 } => {
                     let sid = SessionId::from(session_id.as_str());
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     if !ctx.meta_store.read().sessions.contains_key(&sid) {
                         continue;
                     }
-                    let snapshot = ctx.coordinator.with_chat_bindings_mut(|guard| {
+                    ctx.coordinator.with_chat_bindings_mut(|guard| {
                         guard.insert(session_id, binding);
-                        guard.clone()
                     });
-                    let _ = save_chat_bindings_0600(&ctx.state_dir, &snapshot);
+                    let _ = ctx.save_gw_bindings();
                 }
-                GwEvent::AnchorUpdated { session_id, anchor } => {
+                GwEvent::AnchorUpdated {
+                    session_id,
+                    message_id,
+                    anchor,
+                } => {
                     let sid = SessionId::from(session_id.as_str());
+                    if !message_id.is_empty() && !ctx.is_prompt_still_active(&sid, &message_id) {
+                        continue;
+                    }
                     let persisted = {
                         let mut meta = ctx.meta_store.write();
-                        if let Some(entry) = meta.sessions.get_mut(&sid) {
+                        if let Some(entry) = meta.sessions.get_mut(&sid)
+                            && (anchor.is_none()
+                                || (entry.lifecycle.is_active()
+                                    && matches!(
+                                        entry.phase,
+                                        SessionPhase::Working | SessionPhase::WaitingInput
+                                    )))
+                        {
                             entry.external_run_anchor = anchor;
                             meta.mark_dirty(true);
                             Some(meta.to_persisted_meta_file())
@@ -1552,6 +1579,7 @@ fn spawn_gw_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<GwEvent>) {
                                 entry.accumulated_work_ms = 0;
                                 entry.live_turn_output_tokens = None;
                                 entry.external_run_anchor = None;
+                                entry.gw_status = None;
                                 entry.updated_at_ms = now;
                                 entry.message_count = msg_count;
                                 if last_preview.is_some() {
@@ -1969,6 +1997,10 @@ fn finalize_gw_failure_locked(
                 .rev()
                 .find(|m| !m.text.is_empty())
                 .map(|m| m.text.clone());
+            if let Some(entry) = meta.sessions.get_mut(&sid) {
+                entry.gw_status = None;
+                entry.external_run_anchor = None;
+            }
             let final_wait = apply_quota_wait_park_in_meta(
                 ctx,
                 &mut meta,
@@ -1988,6 +2020,25 @@ fn finalize_gw_failure_locked(
                 Some(final_wait),
             ))
         } else {
+            let mut err_delta_ev = None;
+            let mut err_appended_ev = None;
+            let mut err_toast_text = None;
+            if let Some(ref err_raw) = error {
+                let err_text = format!("Gemini Web error: {err_raw}");
+                let (ev, _) = append_assistant_text_to_transcript(
+                    t_guard,
+                    &session_id,
+                    &message_id,
+                    &err_text,
+                    now,
+                );
+                match ev {
+                    Some(HubPayload::TurnDelta { .. }) => err_delta_ev = ev,
+                    Some(HubPayload::MessageAppended { .. }) => err_appended_ev = ev,
+                    _ => {}
+                }
+                err_toast_text = Some(err_text);
+            }
             let final_msg = t_guard.find_message(&message_id).cloned();
             let msg_count = t_guard.messages.len();
             let last_preview = t_guard
@@ -2038,6 +2089,7 @@ fn finalize_gw_failure_locked(
                 entry.accumulated_work_ms = 0;
                 entry.live_turn_output_tokens = None;
                 entry.external_run_anchor = None;
+                entry.gw_status = None;
                 entry.updated_at_ms = now;
                 entry.message_count = msg_count;
                 if last_preview.is_some() {
@@ -2049,12 +2101,38 @@ fn finalize_gw_failure_locked(
             } else {
                 None
             };
+            if let Some(ev) = err_delta_ev {
+                meta.emit(ev);
+            }
+            if let Some(ev) = err_appended_ev {
+                meta.emit(ev);
+            }
             if let Some(ref msg) = final_msg {
                 meta.emit(HubPayload::MessageAppended {
                     session_id: session_id.clone(),
                     message: msg.clone(),
                 });
             }
+            let inbox_opt = err_toast_text.map(|err_body| {
+                let tid = meta.alloc_id("tst");
+                let tev = meta.toast_engine.upsert(ToastRecord {
+                    id: tid,
+                    dedupe_key: Some(format!("gw-send-err:{}", sid.0)),
+                    session_id: Some(sid.0.clone()),
+                    severity: ToastSeverity::Error,
+                    title: "Gemini Web error".into(),
+                    body: err_body,
+                    progress_pct: None,
+                    repeat_count: 1,
+                    actions: Vec::new(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    expires_at_ms: Some(now + 3_000),
+                    resolved: false,
+                });
+                meta.emit(HubPayload::Toast { event: tev });
+                meta.toast_engine.inbox()
+            });
             if let Some(q) = promoted {
                 apply_promoted_switch(&mut meta, &sid, q, now);
             }
@@ -2064,7 +2142,7 @@ fn finalize_gw_failure_locked(
             let _ = TriageDag::settle_on_blocker_failed_or_aborted(&mut meta, &sid, now);
             meta.mark_dirty(true);
             meta.idle_notify.notify_waiters();
-            Some((final_msg, meta.to_persisted_meta_file(), None, None))
+            Some((final_msg, meta.to_persisted_meta_file(), inbox_opt, None))
         }
     };
     let Some((final_msg, persisted, inbox_opt, armed_wait)) = persisted_opt else {

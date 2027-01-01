@@ -2389,6 +2389,376 @@ async fn boot_recovery_reaps_orphan_pid_and_reconciles_gw_anchor() {
 }
 
 #[tokio::test]
+async fn gw_tasks_multi_wave_e2e_harvests_wave2_and_surfaces_failures() {
+    use crate::store::meta_store::SessionMetaEntry;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let status_polls = Arc::new(AtomicUsize::new(0));
+    let status_polls_c = status_polls.clone();
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+                if prompt.contains("fail-me") {
+                    let sse = concat!(
+                        ": status {\"cid\":\"c_e2e_fail\",\"phase\":\"waiting_subagents\",\"subagents_running\":1,\"subagents_total\":1,\"account\":1}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [("content-type", "text/event-stream"), ("x-request-id", "req-fail")],
+                        sse,
+                    )
+                } else {
+                    let sse = concat!(
+                        ": stream-open {\"req_id\":\"req-e2e\",\"account\":1}\n\n",
+                        ": status {\"cid\":\"c_e2e_mw\",\"phase\":\"thinking\",\"request_id\":\"req-e2e\",\"account\":1}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Wave 1 thought\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [("content-type", "text/event-stream"), ("x-request-id", "req-e2e")],
+                        sse,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/chats/status",
+            get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let status_polls_c = status_polls_c.clone();
+                async move {
+                    if params.get("cid").map(String::as_str) == Some("c_e2e_fail") {
+                        return Json(serde_json::json!({
+                            "cid": "c_e2e_fail",
+                            "running": false,
+                            "failed": true,
+                            "phase": "error",
+                            "error": "upstream exploded",
+                            "account": 1
+                        }));
+                    }
+                    let n = status_polls_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Json(serde_json::json!({
+                            "cid": "c_e2e_mw",
+                            "running": true,
+                            "phase": "thinking",
+                            "awaiting_subagents": true,
+                            "subagents_running": 2,
+                            "subagents_total": 2,
+                            "account": 1
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "cid": "c_e2e_mw",
+                            "running": false,
+                            "phase": "idle",
+                            "subagents_running": 0,
+                            "subagents_total": 2,
+                            "latest_text_len": 29,
+                            "account": 1
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chats/{cid}",
+            get(|axum::extract::Path(cid): axum::extract::Path<String>| async move {
+                Json(serde_json::json!({
+                    "cid": cid,
+                    "title": "ValEngine E2E",
+                    "account": 1,
+                    "turns": [
+                        {"role": "user", "text": "audit"},
+                        {"role": "assistant", "text": "", "thoughts": "Wave 1 thought"},
+                        {"role": "assistant", "text": "**TL;DR:** E2E audit verdict.", "thoughts": "Wave 2 thought"}
+                    ]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let paths = temp_paths("gw-mw-e2e");
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let mut cfg = PiAgyConfig::default();
+    cfg.gemini_web.server_url = format!("http://{gw_addr}");
+    ctx.persist_config_snapshot(&cfg);
+    ctx.meta_store.write().runtime_config = cfg;
+
+    let sid_ok = SessionId::from("sess-gw-ok");
+    let sid_fail = SessionId::from("sess-gw-fail");
+    let persisted = {
+        let mut meta = ctx.meta_store.write();
+        for (sid, title) in [(&sid_ok, "GW OK"), (&sid_fail, "GW Fail")] {
+            meta.insert_session(SessionMetaEntry {
+                id: sid.clone(),
+                title: title.into(),
+                cwd: paths.state_dir.display().to_string(),
+                phase: SessionPhase::Idle,
+                provider: ProviderKind::GeminiWebTasks,
+                provider_slug: Some("gemini-web".into()),
+                model_id: "carbon:tasks".into(),
+                model_name: "Gemini 4 Carbon (Tasks)".into(),
+                ..Default::default()
+            });
+        }
+        meta.to_persisted_meta_file()
+    };
+    ctx.persist_meta_snapshot(&persisted);
+
+    ctx.send_prompt_op(
+        sid_ok.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            text: "audit".into(),
+            attachments: vec![],
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            client_msg_id: "c-ok".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let phase = ctx.meta_store.read().sessions[&sid_ok].phase;
+        if phase == SessionPhase::Idle || phase == SessionPhase::Failed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for GW multi-wave turn");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let meta = ctx.meta_store.read();
+        let s = meta.to_summary_lite(&sid_ok).unwrap();
+        assert_eq!(s.phase, SessionPhase::Idle);
+        assert!(s.gw_status.is_none(), "gw_status must clear on completion");
+        assert!(
+            meta.sessions[&sid_ok].external_run_anchor.is_none(),
+            "anchor must clear on completion"
+        );
+        assert_eq!(s.last_message_preview.as_deref(), Some("**TL;DR:** E2E audit verdict."));
+    }
+    let msgs_ok = ctx.transcript_store.snapshot_messages(&sid_ok).await.unwrap();
+    assert_eq!(msgs_ok.len(), 2);
+    assert_eq!(msgs_ok[1].text, "**TL;DR:** E2E audit verdict.");
+    let th = msgs_ok[1].thought.as_deref().unwrap_or("");
+    assert!(th.contains("Wave 1 thought"));
+    assert!(th.contains("Wave 2 thought"));
+    assert_eq!(th.matches("Wave 1 thought").count(), 1);
+    assert!(msgs_ok[1].telemetry.as_ref().and_then(|t| t.duration_ms).is_some());
+
+    // Reopening the multi-wave chat must not duplicate Wave 2 or bump synced_message_count.
+    let reopened = ctx
+        .open_web_chat_op(agy_protocol::wire::OpenWebChatRequest {
+            cid: "c_e2e_mw".into(),
+            cwd: paths.state_dir.display().to_string(),
+            account: Some(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.id, sid_ok);
+    let msgs_after_reopen = ctx.transcript_store.snapshot_messages(&sid_ok).await.unwrap();
+    assert_eq!(msgs_after_reopen.len(), 2);
+    assert_eq!(
+        ctx.coordinator
+            .with_chat_bindings(|b| b.get(&sid_ok.0).map(|x| x.synced_message_count)),
+        Some(2)
+    );
+
+    ctx.send_prompt_op(
+        sid_fail.0.clone(),
+        agy_protocol::wire::SendPromptRequest {
+            text: "fail-me".into(),
+            attachments: vec![],
+            delivery: agy_protocol::session::PromptDelivery::ImmediateOrQueue,
+            client_msg_id: "c-fail".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let phase = ctx.meta_store.read().sessions[&sid_fail].phase;
+        if phase == SessionPhase::Failed || phase == SessionPhase::Idle {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for GW failed turn");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let meta = ctx.meta_store.read();
+        let s = meta.to_summary_lite(&sid_fail).unwrap();
+        assert_eq!(s.phase, SessionPhase::Failed);
+        assert!(s.gw_status.is_none(), "gw_status must clear on failure");
+        assert!(meta.sessions[&sid_fail].external_run_anchor.is_none());
+        assert!(
+            meta.toast_engine
+                .inbox()
+                .iter()
+                .any(|t| t.dedupe_key.as_deref() == Some("gw-send-err:sess-gw-fail")),
+            "expected gw-send-err toast in inbox"
+        );
+    }
+    let msgs_fail = ctx.transcript_store.snapshot_messages(&sid_fail).await.unwrap();
+    assert_eq!(msgs_fail.len(), 2);
+    assert!(
+        msgs_fail[1].text.contains("Gemini Web error: upstream exploded"),
+        "expected failure message in transcript, got {:?}",
+        msgs_fail[1].text
+    );
+
+    let _ = ctx.shutdown_tx.send(true);
+    srv.abort();
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn gw_stale_events_and_boot_reset_clear_status_and_anchor() {
+    use crate::providers::gemini_web::{GwChatBinding, GwEvent};
+    use crate::store::meta_store::SessionMetaEntry;
+    use agy_protocol::session::GeminiWebStatus;
+
+    let paths = temp_paths("gw-stale-clear");
+    {
+        let ctx1 = AppContext::new(
+            &paths,
+            Arc::new(MockTailscale::new(Some("owner@example.com"))),
+            Duration::from_secs(60),
+            false,
+        )
+        .unwrap();
+        let persisted = {
+            let mut meta = ctx1.meta_store.write();
+            meta.insert_session(SessionMetaEntry {
+                id: SessionId::from("sess-no-anchor"),
+                title: "GW Crash Pre-CID".into(),
+                cwd: paths.state_dir.display().to_string(),
+                phase: SessionPhase::Working,
+                provider: ProviderKind::GeminiWebTasks,
+                gw_status: Some(GeminiWebStatus {
+                    phase: "waiting_subagents".into(),
+                    subagents_running: 1,
+                    subagents_total: 1,
+                    ..Default::default()
+                }),
+                external_run_anchor: None,
+                ..Default::default()
+            });
+            meta.insert_session(SessionMetaEntry {
+                id: SessionId::from("sess-stale-ev"),
+                title: "GW Stale Event".into(),
+                cwd: paths.state_dir.display().to_string(),
+                phase: SessionPhase::Working,
+                provider: ProviderKind::GeminiWebTasks,
+                ..Default::default()
+            });
+            meta.to_persisted_meta_file()
+        };
+        ctx1.persist_meta_snapshot(&persisted);
+        let _ = ctx1.shutdown_tx.send(true);
+    }
+
+    let ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(Some("owner@example.com"))),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    // Boot reset without external_run_anchor must clear stale gw_status.
+    {
+        let meta = ctx.meta_store.read();
+        let s = &meta.sessions[&SessionId::from("sess-no-anchor")];
+        assert_eq!(s.phase, SessionPhase::Failed);
+        assert!(s.gw_status.is_none(), "boot reset must clear gw_status");
+    }
+
+    ctx.ensure_pumps_started();
+    let sid = SessionId::from("sess-stale-ev");
+    ctx.coordinator.with_runtime_mut(|rt| {
+        let e = rt.entry(sid.clone()).or_default();
+        e.active_prompt_msg_id = Some("m-turn-1".into());
+    });
+    {
+        let mut meta = ctx.meta_store.write();
+        meta.sessions.get_mut(&sid).unwrap().phase = SessionPhase::Working;
+    }
+    ctx.cancel_turn_op(sid.0.clone()).unwrap();
+
+    let tx = ctx.coordinator.gw_tx_clone();
+    let _ = tx.send(GwEvent::StatusUpdated {
+        session_id: sid.0.clone(),
+        message_id: "m-turn-1".into(),
+        status: GeminiWebStatus {
+            phase: "waiting_subagents".into(),
+            subagents_running: 2,
+            subagents_total: 2,
+            ..Default::default()
+        },
+    });
+    let _ = tx.send(GwEvent::AnchorUpdated {
+        session_id: sid.0.clone(),
+        message_id: "m-turn-1".into(),
+        anchor: Some(ExternalRunAnchor {
+            version: 1,
+            provider_chat_id: "c_stale".into(),
+            request_id: Some("req-stale".into()),
+            turn_index: 1,
+            started_at_ms: now_ms(),
+        }),
+    });
+    let _ = tx.send(GwEvent::BindingUpdated {
+        session_id: sid.0.clone(),
+        message_id: "m-turn-1".into(),
+        binding: GwChatBinding {
+            session_id: sid.0.clone(),
+            gw_session_id: "gw-stale".into(),
+            active_cid: Some("c_stale".into()),
+            last_request_id: Some("req-stale".into()),
+            synced_message_count: 2,
+            account: Some("1".into()),
+        },
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    {
+        let meta = ctx.meta_store.read();
+        let s = &meta.sessions[&sid];
+        assert!(s.gw_status.is_none(), "stale StatusUpdated must be ignored");
+        assert!(
+            s.external_run_anchor.is_none(),
+            "stale AnchorUpdated must be ignored"
+        );
+    }
+    assert!(
+        ctx.coordinator
+            .with_chat_bindings(|b| b.get(&sid.0).is_none()),
+        "stale BindingUpdated must be ignored"
+    );
+
+    let _ = ctx.shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
 async fn idle_reaper_wakes_when_undo_ttl_expires_without_extra_events() {
     let paths = temp_paths("idle-undo-ttl");
     let ctx = AppContext::new(

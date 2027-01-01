@@ -186,6 +186,7 @@ pub(crate) struct SessionCoordinator {
     elicitation_waiters:
         std::sync::Mutex<BTreeMap<String, oneshot::Sender<ElicitationReplyRequest>>>,
     chat_bindings: std::sync::Mutex<BTreeMap<String, GwChatBinding>>,
+    gw_bindings_persist_lock: std::sync::Mutex<()>,
     acp_mgr: std::sync::Mutex<Option<Arc<AcpWorkerManager>>>,
     acp_tx: mpsc::UnboundedSender<AcpWorkerEvent>,
     acp_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<AcpWorkerEvent>>>,
@@ -210,6 +211,7 @@ impl SessionCoordinator {
             dialog_waiters: std::sync::Mutex::new(BTreeMap::new()),
             elicitation_waiters: std::sync::Mutex::new(BTreeMap::new()),
             chat_bindings: std::sync::Mutex::new(chat_bindings),
+            gw_bindings_persist_lock: std::sync::Mutex::new(()),
             acp_mgr: std::sync::Mutex::new(None),
             acp_tx,
             acp_rx: std::sync::Mutex::new(Some(acp_rx)),
@@ -2272,6 +2274,11 @@ impl AppContext {
     }
 
     pub(crate) fn save_gw_bindings(&self) -> Result<usize, std::io::Error> {
+        let _persist_guard = self
+            .coordinator
+            .gw_bindings_persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let bindings = self.coordinator.with_chat_bindings(Clone::clone);
         save_chat_bindings_0600(&self.state_dir, &bindings)?;
         Ok(bindings.len())

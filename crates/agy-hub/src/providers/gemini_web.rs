@@ -3,7 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_core::server_config::GeminiWebConfig;
@@ -434,15 +435,20 @@ pub fn plan_tasks_turn(
         }
         for m in history {
             match m.role {
-                MessageRole::User => messages.push(PlannedTasksMessage {
+                MessageRole::User if !m.text.is_empty() => messages.push(PlannedTasksMessage {
                     role: "user".into(),
                     content: m.text.clone(),
                 }),
-                MessageRole::Assistant => messages.push(PlannedTasksMessage {
-                    role: "assistant".into(),
-                    content: m.text.clone(),
-                }),
-                MessageRole::Tool | MessageRole::System => {}
+                MessageRole::Assistant if !m.text.trim().is_empty() => {
+                    messages.push(PlannedTasksMessage {
+                        role: "assistant".into(),
+                        content: m.text.clone(),
+                    })
+                }
+                MessageRole::User
+                | MessageRole::Assistant
+                | MessageRole::Tool
+                | MessageRole::System => {}
             }
         }
     }
@@ -466,8 +472,16 @@ pub fn plan_tasks_turn(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GwStreamMeta {
+    pub cid: Option<String>,
+    pub request_id: Option<String>,
+    pub account: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GwSseItem {
+    Meta(GwStreamMeta),
     Status(GeminiWebStatus),
     Delta {
         text: String,
@@ -528,6 +542,36 @@ fn find_sse_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+fn parse_json_account_u32(val: &Value) -> Option<u32> {
+    val.get("account").and_then(|v| {
+        v.as_u64()
+            .and_then(|a| u32::try_from(a).ok())
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+    })
+}
+
+fn parse_gw_stream_meta(val: &Value) -> Option<GwStreamMeta> {
+    let cid = val
+        .get("cid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let request_id = val
+        .get("request_id")
+        .or_else(|| val.get("req_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let account = parse_json_account_u32(val).map(|a| a.to_string());
+    (cid.is_some() || request_id.is_some() || account.is_some()).then_some(GwStreamMeta {
+        cid,
+        request_id,
+        account,
+    })
+}
+
 fn parse_sse_frame(raw_frame: &[u8], out: &mut Vec<GwSseItem>) {
     let text = String::from_utf8_lossy(raw_frame);
     let mut data_lines = Vec::new();
@@ -537,9 +581,20 @@ fn parse_sse_frame(raw_frame: &[u8], out: &mut Vec<GwSseItem>) {
             let trimmed = comment.trim();
             if let Some(j) = trimmed.strip_prefix("status")
                 && let Ok(val) = serde_json::from_str::<Value>(j.trim())
-                && let Some(st) = parse_gw_status(&val)
             {
-                out.push(GwSseItem::Status(st));
+                if let Some(meta) = parse_gw_stream_meta(&val) {
+                    out.push(GwSseItem::Meta(meta));
+                }
+                if let Some(st) = parse_gw_status(&val) {
+                    out.push(GwSseItem::Status(st));
+                }
+            } else if let Some(j) = trimmed
+                .strip_prefix("stream-open")
+                .or_else(|| trimmed.strip_prefix("keep-alive"))
+                && let Ok(val) = serde_json::from_str::<Value>(j.trim())
+                && let Some(meta) = parse_gw_stream_meta(&val)
+            {
+                out.push(GwSseItem::Meta(meta));
             } else if let Some(err_rest) = trimmed.strip_prefix("error")
                 && (err_rest.is_empty()
                     || err_rest.starts_with(char::is_whitespace)
@@ -599,13 +654,30 @@ fn value_u32(val: &Value, k1: &str, k2: &str) -> u32 {
 }
 
 pub fn parse_gw_status(val: &Value) -> Option<GeminiWebStatus> {
-    let phase = val
+    const STATUS_KEYS: &[&str] = &[
+        "phase",
+        "status",
+        "subagents",
+        "subagents_running",
+        "subagentsRunning",
+        "subagents_total",
+        "subagentsTotal",
+        "awaiting_subagents",
+        "awaitingSubagents",
+        "steps_count",
+        "stepsCount",
+    ];
+    let obj = val.as_object()?;
+    if !STATUS_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    let mut phase = val
         .get("phase")
         .or_else(|| val.get("status"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let subagents = val
+    let subagents: Vec<SubagentStatus> = val
         .get("subagents")
         .and_then(Value::as_array)
         .into_iter()
@@ -630,9 +702,21 @@ pub fn parse_gw_status(val: &Value) -> Option<GeminiWebStatus> {
             }
         })
         .collect();
+    let awaiting_subagents = val
+        .get("awaiting_subagents")
+        .or_else(|| val.get("awaitingSubagents"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut subagents_running = value_u32(val, "subagents_running", "subagentsRunning");
+    if subagents_running == 0 {
+        subagents_running = subagents.iter().filter(|s| s.running).count() as u32;
+    }
+    if (subagents_running > 0 || awaiting_subagents) && (phase.is_empty() || phase == "thinking") {
+        phase = "waiting_subagents".to_string();
+    }
     Some(GeminiWebStatus {
         phase,
-        subagents_running: value_u32(val, "subagents_running", "subagentsRunning"),
+        subagents_running,
         subagents_total: value_u32(val, "subagents_total", "subagentsTotal"),
         steps_count: value_u32(val, "steps_count", "stepsCount"),
         subagents,
@@ -675,14 +759,17 @@ pub enum GwEvent {
     },
     StatusUpdated {
         session_id: String,
+        message_id: String,
         status: GeminiWebStatus,
     },
     BindingUpdated {
         session_id: String,
+        message_id: String,
         binding: GwChatBinding,
     },
     AnchorUpdated {
         session_id: String,
+        message_id: String,
         anchor: Option<ExternalRunAnchor>,
     },
     MessageAppended {
@@ -744,11 +831,27 @@ impl GeminiWebEngine {
             }
         };
         let plan = plan_tasks_turn(&self.cfg, &binding, history, attachments);
-        let body_bytes = match serde_json::to_vec(&json!({
+        let mut req_json = json!({
             "model": model_id,
             "stream": true,
-            "messages": plan.messages
-        })) {
+            "messages": plan.messages,
+        });
+        if !plan.gw_session_id.trim().is_empty() {
+            req_json["session_id"] = Value::String(plan.gw_session_id.clone());
+        }
+        if let Some(ref cid) = plan.active_cid
+            && !cid.trim().is_empty()
+        {
+            req_json["cid"] = Value::String(cid.clone());
+        }
+        if let Some(acct_num) = binding
+            .account
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            req_json["account"] = json!(acct_num);
+        }
+        let body_bytes = match serde_json::to_vec(&req_json) {
             Ok(b) => Bytes::from(b),
             Err(e) => {
                 emit_done(
@@ -803,6 +906,9 @@ impl GeminiWebEngine {
         let rh = resp.headers().clone();
         let prev_req_id = binding.last_request_id.take();
         let mut changed = prev_req_id.is_some();
+        if !plan.reused_session && binding.active_cid.take().is_some() {
+            changed = true;
+        }
         if let Some(v) = header_str(&rh, "x-request-id") {
             binding.last_request_id = Some(v);
             changed = true;
@@ -819,25 +925,38 @@ impl GeminiWebEngine {
             binding.account = Some(v);
             changed = true;
         }
+        let anchor_started_at_ms = now_ms();
+        let turn_index = u32::try_from(history.len()).unwrap_or(u32::MAX);
+        let expected_user_turns = history
+            .iter()
+            .filter(|m| m.role == MessageRole::User && !m.text.trim().is_empty())
+            .count();
+        let latest_user_text = history
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User)
+            .map(|m| m.text.as_str())
+            .unwrap_or("");
+        let turn_ctx = GwTurnCtx {
+            session_id: &session_id,
+            message_id: &message_id,
+            turn_index,
+            anchor_started_at_ms,
+            reused_session: plan.reused_session,
+            expected_user_turns,
+            latest_user_text,
+            tx: &tx,
+        };
         binding.synced_message_count = plan.outgoing_synced_count;
-        if let Some(ref cid) = binding.active_cid {
-            let _ = tx.send(GwEvent::AnchorUpdated {
-                session_id: session_id.clone(),
-                anchor: Some(ExternalRunAnchor {
-                    version: 1,
-                    provider_chat_id: cid.clone(),
-                    request_id: binding.last_request_id.clone(),
-                    turn_index: u32::try_from(history.len()).unwrap_or(u32::MAX),
-                    started_at_ms: now_ms(),
-                }),
-            });
-        }
-        if changed || plan.reused_session {
-            let _ = tx.send(GwEvent::BindingUpdated {
-                session_id: session_id.clone(),
-                binding: binding.clone(),
-            });
-        }
+        emit_binding_and_anchor(
+            turn_ctx.tx,
+            turn_ctx.session_id,
+            turn_ctx.message_id,
+            &binding,
+            turn_ctx.turn_index,
+            turn_ctx.anchor_started_at_ms,
+            changed || plan.reused_session,
+        );
         let frame_idle_timeout = if self.cfg.timeout_ms > 0 {
             Duration::from_millis(self.cfg.timeout_ms.clamp(1_000, 60_000))
         } else {
@@ -846,7 +965,8 @@ impl GeminiWebEngine {
         let mut body = resp.into_body();
         let mut decoder = GwSseDecoder::new();
         let mut last_status = GeminiWebStatus::default();
-        let mut received_text = false;
+        let mut streamed_text = String::new();
+        let mut streamed_thoughts = String::new();
         let mut total_sse_bytes = 0usize;
         let mut stream_err: Option<String> = None;
         loop {
@@ -886,12 +1006,12 @@ impl GeminiWebEngine {
                             for item in decoder.push(&data) {
                                 handle_sse_item(
                                     item,
-                                    &session_id,
-                                    &message_id,
+                                    &turn_ctx,
+                                    &mut binding,
                                     &mut last_status,
-                                    &mut received_text,
+                                    &mut streamed_text,
+                                    &mut streamed_thoughts,
                                     &mut stream_err,
-                                    &tx,
                                 );
                                 if let Some(err) = stream_err.take() {
                                     emit_done(&tx, session_id, message_id, SessionPhase::Failed, Some(err));
@@ -917,139 +1037,248 @@ impl GeminiWebEngine {
         for item in decoder.finish() {
             handle_sse_item(
                 item,
-                &session_id,
-                &message_id,
+                &turn_ctx,
+                &mut binding,
                 &mut last_status,
-                &mut received_text,
+                &mut streamed_text,
+                &mut streamed_thoughts,
                 &mut stream_err,
-                &tx,
             );
             if let Some(err) = stream_err.take() {
                 emit_done(&tx, session_id, message_id, SessionPhase::Failed, Some(err));
                 return;
             }
         }
-        if status_needs_polling(&last_status) {
-            self.poll_until_settled(
-                &ep,
-                &session_id,
-                &message_id,
-                &binding,
-                received_text,
-                &tx,
-                &mut cancel_rx,
-            )
-            .await;
+        let should_probe = binding.active_cid.is_some()
+            || !binding.gw_session_id.trim().is_empty()
+            || (status_needs_polling(&last_status) && binding.last_request_id.is_some());
+        if should_probe {
+            let stream_state = GwStreamState {
+                last_status: &last_status,
+                streamed_text: &streamed_text,
+                streamed_thoughts: &streamed_thoughts,
+            };
+            self.settle_post_sse(&ep, &turn_ctx, &mut binding, &stream_state, &mut cancel_rx)
+                .await;
         } else {
             emit_done(&tx, session_id, message_id, SessionPhase::Idle, None);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn poll_until_settled(
+    async fn settle_post_sse(
         &self,
         ep: &GwEndpoint,
-        session_id: &str,
-        message_id: &str,
-        binding: &GwChatBinding,
-        received_text: bool,
-        tx: &mpsc::UnboundedSender<GwEvent>,
+        turn_ctx: &GwTurnCtx<'_>,
+        binding: &mut GwChatBinding,
+        stream_state: &GwStreamState<'_>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) {
-        let poll_path = if let Some(ref req_id) = binding.last_request_id {
-            format!("/v1/requests/{}", encode_url_component(req_id))
-        } else if let Some(ref cid) = binding.active_cid {
-            format!("/v1/chats/status?cid={}", encode_url_component(cid))
+        let session_id = turn_ctx.session_id;
+        let message_id = turn_ctx.message_id;
+        let tx = turn_ctx.tx;
+        let last_status = stream_state.last_status;
+        let streamed_text = stream_state.streamed_text;
+        let streamed_thoughts = stream_state.streamed_thoughts;
+        let mut use_requests_fallback =
+            binding.active_cid.is_none() && binding.gw_session_id.trim().is_empty();
+        let mut was_remote_running = status_needs_polling(last_status);
+        let deadline = Duration::from_millis(if self.cfg.timeout_ms > 0 {
+            self.cfg.timeout_ms.max(5_000)
         } else {
-            emit_done(tx, session_id.into(), message_id.into(), SessionPhase::Idle, None);
-            return;
-        };
-        let deadline = Duration::from_millis(self.cfg.timeout_ms.max(5_000));
+            agy_protocol::config_dto::GEMINI_WEB_DEFAULT_TIMEOUT_MS
+        });
         let started = Instant::now();
         let mut backoff_ms = self.base_poll_ms;
         let mut errs = 0u32;
+        let mut initial_probe = true;
+        let mut sleep_before_next = false;
+
         loop {
-            if started.elapsed() >= deadline {
-                let _ = tx.send(GwEvent::Toast {
-                    session_id: Some(session_id.into()),
-                    severity: ToastSeverity::Warning,
-                    title: "Gemini Web background task timed out".into(),
-                    body: format!("Stopped polling after {}ms", deadline.as_millis()),
-                });
-                emit_done(
-                    tx,
-                    session_id.into(),
-                    message_id.into(),
-                    SessionPhase::Failed,
-                    Some("poll timed out".into()),
-                );
-                return;
-            }
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        emit_done(tx, session_id.into(), message_id.into(), SessionPhase::Aborted, None);
-                        return;
-                    }
+            if sleep_before_next {
+                if started.elapsed() >= deadline {
+                    let _ = tx.send(GwEvent::Toast {
+                        session_id: Some(session_id.into()),
+                        severity: ToastSeverity::Warning,
+                        title: "Gemini Web background task timed out".into(),
+                        body: format!("Stopped polling after {}ms", deadline.as_millis()),
+                    });
+                    emit_done(
+                        tx,
+                        session_id.into(),
+                        message_id.into(),
+                        SessionPhase::Failed,
+                        Some("poll timed out".into()),
+                    );
+                    return;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            emit_done(tx, session_id.into(), message_id.into(), SessionPhase::Aborted, None);
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
             }
+            let cur_initial = initial_probe;
+            initial_probe = false;
+            sleep_before_next = true;
+
+            let acct_u32 = binding
+                .account
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let poll_path = if use_requests_fallback {
+                let Some(ref req_id) = binding.last_request_id else {
+                    emit_done(tx, session_id.into(), message_id.into(), SessionPhase::Idle, None);
+                    return;
+                };
+                format!("/v1/requests/{}", encode_url_component(req_id))
+            } else if let Some(ref cid) = binding.active_cid {
+                let mut p = format!("/v1/chats/status?cid={}", encode_url_component(cid));
+                if let Some(a) = acct_u32 {
+                    p.push_str(&format!("&account={a}"));
+                }
+                p
+            } else {
+                let mut p = format!(
+                    "/v1/chats/status?session_id={}",
+                    encode_url_component(binding.gw_session_id.trim())
+                );
+                if let Some(a) = acct_u32 {
+                    p.push_str(&format!("&account={a}"));
+                }
+                p
+            };
+
             let mut poll_headers = Vec::new();
             if let Some(ref acct) = binding.account
                 && !acct.trim().is_empty()
             {
                 poll_headers.push(("x-account", acct.as_str()));
             }
-            let res = match send_request(ep, Method::GET, &poll_path, &poll_headers, None).await {
-                Ok(r) => read_body_bytes(r).await,
-                Err(e) => Err(e),
+            let res = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        emit_done(tx, session_id.into(), message_id.into(), SessionPhase::Aborted, None);
+                        return;
+                    }
+                    continue;
+                }
+                r = async {
+                    match send_request(ep, Method::GET, &poll_path, &poll_headers, None).await {
+                        Ok(resp) => read_body_bytes(resp).await,
+                        Err(e) => Err(e),
+                    }
+                } => r,
             };
-            match res {
+            let err_msg = match res {
                 Ok((status, _, body)) if status.is_success() => {
-                    errs = 0;
-                    backoff_ms = self.base_poll_ms;
-                    if let Ok(val) = serde_json::from_slice::<Value>(&body)
-                        && let Some(st) = parse_gw_status(&val)
-                    {
-                        let _ = tx.send(GwEvent::StatusUpdated {
-                            session_id: session_id.into(),
-                            status: st.clone(),
-                        });
-                        if status_is_settled(&val, &st) {
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(val) if val.is_object() => {
+                            errs = 0;
+                            backoff_ms = self.base_poll_ms;
+                            if let Some(meta) = parse_gw_stream_meta(&val) {
+                                apply_stream_meta_to_binding(meta, turn_ctx, binding);
+                            }
+                            let parsed_st = parse_gw_status(&val);
+                            let st = parsed_st.clone().unwrap_or_default();
+                            let remote_failed = val.get("failed").and_then(Value::as_bool)
+                                == Some(true)
+                                || matches!(st.phase.as_str(), "error" | "failed")
+                                || val.get("state").and_then(Value::as_str) == Some("error");
+                            if remote_failed {
+                                let err = val
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Gemini Web background task failed")
+                                    .to_string();
+                                emit_done(
+                                    tx,
+                                    session_id.into(),
+                                    message_id.into(),
+                                    SessionPhase::Failed,
+                                    Some(err),
+                                );
+                                return;
+                            }
+                            let has_pending_action = val.get("pending_action").is_some_and(|v| {
+                                v.is_object()
+                                    || v.as_bool() == Some(true)
+                                    || v.as_str().is_some_and(|s| !s.trim().is_empty())
+                            });
+                            let still_running = if has_pending_action {
+                                false
+                            } else if let Some(r) = val.get("running").and_then(Value::as_bool) {
+                                r
+                            } else {
+                                !status_is_settled(&val, &st)
+                            };
+                            if still_running {
+                                was_remote_running = true;
+                                if let Some(st_to_emit) = parsed_st {
+                                    let _ = tx.send(GwEvent::StatusUpdated {
+                                        session_id: session_id.into(),
+                                        message_id: message_id.into(),
+                                        status: st_to_emit,
+                                    });
+                                }
+                                continue;
+                            }
+                            if was_remote_running && let Some(st_to_emit) = parsed_st {
+                                let _ = tx.send(GwEvent::StatusUpdated {
+                                    session_id: session_id.into(),
+                                    message_id: message_id.into(),
+                                    status: st_to_emit,
+                                });
+                            }
+                            let remote_latest_len = val
+                                .get("latest_text_len")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            let should_harvest = binding.active_cid.is_some()
+                                && (was_remote_running
+                                    || streamed_text.trim().is_empty()
+                                    || remote_latest_len > streamed_text.chars().count()
+                                    || has_pending_action);
                             let mut body_txt = binding
                                 .active_cid
                                 .clone()
                                 .unwrap_or_else(|| session_id.into());
-                            if !received_text
-                                && let Some(ref cid) = binding.active_cid
-                                && let Ok((title, msgs)) =
-                                    fetch_web_chat_messages(&self.cfg, cid).await
+                            if should_harvest
+                                && let Some(title) = self
+                                    .harvest_post_sse(
+                                        turn_ctx,
+                                        binding,
+                                        streamed_text,
+                                        streamed_thoughts,
+                                        cancel_rx,
+                                    )
+                                    .await
                             {
-                                if !title.is_empty() {
-                                    body_txt = title;
-                                }
-                                let total = msgs.len();
-                                for message in msgs.into_iter().skip(binding.synced_message_count) {
-                                    let _ = tx.send(GwEvent::MessageAppended {
-                                        session_id: session_id.into(),
-                                        message,
-                                    });
-                                }
-                                if total > binding.synced_message_count {
-                                    let mut updated = binding.clone();
-                                    updated.synced_message_count = total;
-                                    let _ = tx.send(GwEvent::BindingUpdated {
-                                        session_id: session_id.into(),
-                                        binding: updated,
-                                    });
-                                }
+                                body_txt = title;
                             }
-                            let _ = tx.send(GwEvent::Toast {
-                                session_id: Some(session_id.into()),
-                                severity: ToastSeverity::Success,
-                                title: "Gemini Web background task finished".into(),
-                                body: body_txt,
-                            });
+                            if *cancel_rx.borrow() {
+                                emit_done(
+                                    tx,
+                                    session_id.into(),
+                                    message_id.into(),
+                                    SessionPhase::Aborted,
+                                    None,
+                                );
+                                return;
+                            }
+                            if was_remote_running {
+                                let _ = tx.send(GwEvent::Toast {
+                                    session_id: Some(session_id.into()),
+                                    severity: ToastSeverity::Success,
+                                    title: "Gemini Web background task finished".into(),
+                                    body: body_txt,
+                                });
+                            }
                             emit_done(
                                 tx,
                                 session_id.into(),
@@ -1059,34 +1288,373 @@ impl GeminiWebEngine {
                             );
                             return;
                         }
+                        Ok(_) => "invalid status JSON: expected object".to_string(),
+                        Err(e) => format!("invalid status JSON: {e}"),
                     }
                 }
-                other => {
-                    errs += 1;
-                    let msg = match other {
-                        Ok((s, _, _)) => format!("HTTP {s}"),
-                        Err(e) => e,
-                    };
-                    if errs >= MAX_CONSECUTIVE_POLL_ERRORS {
-                        let _ = tx.send(GwEvent::Toast {
-                            session_id: Some(session_id.into()),
-                            severity: ToastSeverity::Warning,
-                            title: "Gemini Web status polling stopped".into(),
-                            body: msg.clone(),
-                        });
+                Ok((
+                    StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED,
+                    _,
+                    _,
+                )) if cur_initial || !use_requests_fallback => {
+                    if !use_requests_fallback
+                        && was_remote_running
+                        && binding.last_request_id.is_some()
+                    {
+                        use_requests_fallback = true;
+                        sleep_before_next = false;
+                        continue;
+                    }
+                    if cur_initial && !was_remote_running {
+                        if streamed_text.trim().is_empty() && binding.active_cid.is_some() {
+                            let _ = self
+                                .harvest_post_sse(
+                                    turn_ctx,
+                                    binding,
+                                    streamed_text,
+                                    streamed_thoughts,
+                                    cancel_rx,
+                                )
+                                .await;
+                        }
                         emit_done(
                             tx,
                             session_id.into(),
                             message_id.into(),
-                            SessionPhase::Failed,
-                            Some(msg),
+                            if *cancel_rx.borrow() {
+                                SessionPhase::Aborted
+                            } else {
+                                SessionPhase::Idle
+                            },
+                            None,
                         );
                         return;
                     }
-                    backoff_ms = (backoff_ms * 2).min(MAX_POLL_BACKOFF_MS);
+                    "HTTP 404".to_string()
+                }
+                Ok((s, _, _)) => format!("HTTP {s}"),
+                Err(e) => e,
+            };
+
+            errs += 1;
+            if errs >= MAX_CONSECUTIVE_POLL_ERRORS {
+                let _ = tx.send(GwEvent::Toast {
+                    session_id: Some(session_id.into()),
+                    severity: ToastSeverity::Warning,
+                    title: "Gemini Web status polling stopped".into(),
+                    body: err_msg.clone(),
+                });
+                if !was_remote_running && !streamed_text.trim().is_empty() {
+                    emit_done(
+                        tx,
+                        session_id.into(),
+                        message_id.into(),
+                        SessionPhase::Idle,
+                        None,
+                    );
+                } else {
+                    emit_done(
+                        tx,
+                        session_id.into(),
+                        message_id.into(),
+                        SessionPhase::Failed,
+                        Some(err_msg),
+                    );
+                }
+                return;
+            }
+            backoff_ms = (backoff_ms * 2).min(MAX_POLL_BACKOFF_MS);
+        }
+    }
+
+    async fn harvest_post_sse(
+        &self,
+        turn_ctx: &GwTurnCtx<'_>,
+        binding: &mut GwChatBinding,
+        streamed_text: &str,
+        streamed_thoughts: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Option<String> {
+        let cid = binding.active_cid.clone()?;
+        let acct_u32 = binding
+            .account
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let fetched = tokio::select! {
+            _ = cancel_rx.changed() => return None,
+            res = fetch_web_chat_messages_live_for_account(&self.cfg, &cid, acct_u32) => res,
+        };
+        let Ok((title, msgs, resolved_acct)) = fetched else {
+            return None;
+        };
+        if binding.account.is_none()
+            && let Some(a) = resolved_acct
+        {
+            binding.account = Some(a.to_string());
+            let _ = turn_ctx.tx.send(GwEvent::BindingUpdated {
+                session_id: turn_ctx.session_id.into(),
+                message_id: turn_ctx.message_id.into(),
+                binding: binding.clone(),
+            });
+        }
+        let (text_delta, thought_delta) = compute_post_sse_harvest_delta(
+            streamed_text,
+            streamed_thoughts,
+            &msgs,
+            turn_ctx.reused_session,
+            turn_ctx.expected_user_turns,
+            turn_ctx.latest_user_text,
+        );
+        if !text_delta.is_empty() || thought_delta.is_some() {
+            let _ = turn_ctx.tx.send(GwEvent::TurnDelta {
+                session_id: turn_ctx.session_id.into(),
+                message_id: turn_ctx.message_id.into(),
+                text_delta,
+                thought_delta,
+            });
+        }
+        (!title.trim().is_empty()).then_some(title)
+    }
+}
+
+struct GwStreamState<'a> {
+    last_status: &'a GeminiWebStatus,
+    streamed_text: &'a str,
+    streamed_thoughts: &'a str,
+}
+
+struct GwTurnCtx<'a> {
+    session_id: &'a str,
+    message_id: &'a str,
+    turn_index: u32,
+    anchor_started_at_ms: u64,
+    reused_session: bool,
+    expected_user_turns: usize,
+    latest_user_text: &'a str,
+    tx: &'a mpsc::UnboundedSender<GwEvent>,
+}
+
+fn normalize_ws(s: &str) -> String {
+    let cleaned = s.replace(IMAGE_OMITTED_NOTE.trim(), " ");
+    cleaned
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("[attached:"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compute_single_field_harvest_delta(
+    streamed: &str,
+    combined: &str,
+    later_parts: &[&str],
+) -> String {
+    if combined.trim().is_empty() {
+        return String::new();
+    }
+    if streamed.is_empty() {
+        return combined.to_string();
+    }
+    if let Some(rest) = combined.strip_prefix(streamed) {
+        return rest.to_string();
+    }
+    let trimmed_end = streamed.trim_end();
+    if !trimmed_end.is_empty()
+        && let Some(rest) = combined.strip_prefix(trimmed_end)
+    {
+        return rest.to_string();
+    }
+    if combined.trim() == streamed.trim() {
+        return String::new();
+    }
+    if !later_parts.is_empty() {
+        let extra: Vec<&str> = later_parts
+            .iter()
+            .copied()
+            .filter(|p| !p.trim().is_empty() && !streamed.contains(p.trim()))
+            .collect();
+        if !extra.is_empty() {
+            let sep = if streamed.ends_with('\n') { "\n" } else { "\n\n" };
+            return format!("{sep}{}", extra.join("\n\n"));
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn compute_post_sse_harvest_delta(
+    streamed_text: &str,
+    streamed_thoughts: &str,
+    remote_msgs: &[ChatMessage],
+    reused_session: bool,
+    expected_user_turns: usize,
+    latest_user_text: &str,
+) -> (String, Option<String>) {
+    let remote_users: Vec<&ChatMessage> = remote_msgs
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .collect();
+    if reused_session {
+        let Some(last_remote_user) = remote_users.last() else {
+            return (String::new(), None);
+        };
+        let expected_norm = normalize_ws(latest_user_text);
+        let remote_last_norm = normalize_ws(&last_remote_user.text);
+        let count_ok = remote_users.len() >= expected_user_turns || remote_msgs.len() >= 500;
+        let text_ok = expected_norm.is_empty()
+            || remote_last_norm.contains(&expected_norm)
+            || expected_norm.contains(&remote_last_norm);
+        if !count_ok || !text_ok {
+            return (String::new(), None);
+        }
+    } else if !remote_users.is_empty()
+        && !latest_user_text.trim().is_empty()
+        && expected_user_turns > remote_users.len()
+    {
+        return (String::new(), None);
+    }
+
+    let start_idx = remote_msgs
+        .iter()
+        .rposition(|m| m.role == MessageRole::User)
+        .map_or(0, |i| i + 1);
+    let reply_turns: Vec<&ChatMessage> = remote_msgs[start_idx..]
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .collect();
+    if reply_turns.is_empty() {
+        return (String::new(), None);
+    }
+    let combined_text = reply_turns
+        .iter()
+        .map(|m| m.text.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let combined_thoughts = reply_turns
+        .iter()
+        .filter_map(|m| m.thought.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let later = reply_turns.get(1..).unwrap_or(&[]);
+    let later_texts: Vec<&str> = later.iter().map(|m| m.text.as_str()).collect();
+    let later_thoughts: Vec<&str> = later.iter().filter_map(|m| m.thought.as_deref()).collect();
+    let text_delta = compute_single_field_harvest_delta(streamed_text, &combined_text, &later_texts);
+    let text_delta = if text_delta.trim().is_empty() {
+        String::new()
+    } else {
+        text_delta
+    };
+    let thought_delta = {
+        let d = compute_single_field_harvest_delta(
+            streamed_thoughts,
+            &combined_thoughts,
+            &later_thoughts,
+        );
+        (!d.trim().is_empty()).then_some(d)
+    };
+    (text_delta, thought_delta)
+}
+
+pub fn coalesce_consecutive_assistant_messages(msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        if msg.role == MessageRole::Assistant
+            && let Some(prev) = out.last_mut().filter(|p| p.role == MessageRole::Assistant)
+        {
+            if !msg.text.trim().is_empty() {
+                if prev.text.trim().is_empty() {
+                    prev.text = msg.text;
+                } else {
+                    prev.text.push_str("\n\n");
+                    prev.text.push_str(&msg.text);
                 }
             }
+            if let Some(th) = msg.thought.filter(|s| !s.trim().is_empty()) {
+                match prev.thought {
+                    None => prev.thought = Some(th),
+                    Some(ref mut existing) if existing.trim().is_empty() => *existing = th,
+                    Some(ref mut existing) => {
+                        existing.push_str("\n\n");
+                        existing.push_str(&th);
+                    }
+                }
+            }
+            prev.is_recovered = prev.is_recovered || msg.is_recovered;
+            continue;
         }
+        out.push(msg);
+    }
+    out
+}
+
+fn emit_binding_and_anchor(
+    tx: &mpsc::UnboundedSender<GwEvent>,
+    session_id: &str,
+    message_id: &str,
+    binding: &GwChatBinding,
+    turn_index: u32,
+    anchor_started_at_ms: u64,
+    emit_binding: bool,
+) {
+    if emit_binding {
+        let _ = tx.send(GwEvent::BindingUpdated {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            binding: binding.clone(),
+        });
+    }
+    if let Some(ref cid) = binding.active_cid {
+        let _ = tx.send(GwEvent::AnchorUpdated {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            anchor: Some(ExternalRunAnchor {
+                version: 1,
+                provider_chat_id: cid.clone(),
+                request_id: binding.last_request_id.clone(),
+                turn_index,
+                started_at_ms: anchor_started_at_ms,
+            }),
+        });
+    }
+}
+
+fn apply_stream_meta_to_binding(
+    meta: GwStreamMeta,
+    turn_ctx: &GwTurnCtx<'_>,
+    binding: &mut GwChatBinding,
+) {
+    let mut changed = false;
+    if let Some(cid) = meta.cid
+        && binding.active_cid.as_deref() != Some(cid.as_str())
+    {
+        binding.active_cid = Some(cid);
+        changed = true;
+    }
+    if let Some(req_id) = meta.request_id
+        && binding.last_request_id.as_deref() != Some(req_id.as_str())
+    {
+        binding.last_request_id = Some(req_id);
+        changed = true;
+    }
+    if let Some(acct) = meta.account
+        && binding.account.as_deref() != Some(acct.as_str())
+    {
+        binding.account = Some(acct);
+        changed = true;
+    }
+    if changed {
+        emit_binding_and_anchor(
+            turn_ctx.tx,
+            turn_ctx.session_id,
+            turn_ctx.message_id,
+            binding,
+            turn_ctx.turn_index,
+            turn_ctx.anchor_started_at_ms,
+            true,
+        );
     }
 }
 
@@ -1107,28 +1675,35 @@ fn emit_done(
 
 fn handle_sse_item(
     item: GwSseItem,
-    session_id: &str,
-    message_id: &str,
+    turn_ctx: &GwTurnCtx<'_>,
+    binding: &mut GwChatBinding,
     last_status: &mut GeminiWebStatus,
-    received_text: &mut bool,
+    streamed_text: &mut String,
+    streamed_thoughts: &mut String,
     stream_err: &mut Option<String>,
-    tx: &mpsc::UnboundedSender<GwEvent>,
 ) {
     match item {
+        GwSseItem::Meta(meta) => {
+            apply_stream_meta_to_binding(meta, turn_ctx, binding);
+        }
         GwSseItem::Status(st) => {
             *last_status = st.clone();
-            let _ = tx.send(GwEvent::StatusUpdated {
-                session_id: session_id.into(),
+            let _ = turn_ctx.tx.send(GwEvent::StatusUpdated {
+                session_id: turn_ctx.session_id.into(),
+                message_id: turn_ctx.message_id.into(),
                 status: st,
             });
         }
         GwSseItem::Delta { text, thought } => {
             if !text.is_empty() {
-                *received_text = true;
+                streamed_text.push_str(&text);
             }
-            let _ = tx.send(GwEvent::TurnDelta {
-                session_id: session_id.into(),
-                message_id: message_id.into(),
+            if let Some(ref th) = thought {
+                streamed_thoughts.push_str(th);
+            }
+            let _ = turn_ctx.tx.send(GwEvent::TurnDelta {
+                session_id: turn_ctx.session_id.into(),
+                message_id: turn_ctx.message_id.into(),
                 text_delta: text,
                 thought_delta: thought,
             });
@@ -1187,10 +1762,7 @@ fn parse_timestamp_ms(item: &Value) -> u64 {
 }
 
 fn parse_web_chats_json(val: &Value) -> Vec<WebChatImportEntry> {
-    let envelope_account = val
-        .get("account")
-        .and_then(Value::as_u64)
-        .and_then(|a| u32::try_from(a).ok());
+    let envelope_account = parse_json_account_u32(val);
     let arr = val
         .get("chats")
         .or_else(|| val.get("data"))
@@ -1223,11 +1795,7 @@ fn parse_web_chats_json(val: &Value) -> Vec<WebChatImportEntry> {
                 .or_else(|| item.get("isPinned"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let account = item
-                .get("account")
-                .and_then(Value::as_u64)
-                .and_then(|a| u32::try_from(a).ok())
-                .or(envelope_account);
+            let account = parse_json_account_u32(item).or(envelope_account);
             Some(WebChatImportEntry {
                 id: id.into(),
                 title: title.into(),
@@ -1350,11 +1918,7 @@ fn parse_web_chat_messages_json(
     fallback_account: Option<u32>,
 ) -> (String, Vec<ChatMessage>, Option<u32>) {
     let title = val.get("title").and_then(Value::as_str).unwrap_or("").into();
-    let resolved_account = val
-        .get("account")
-        .and_then(Value::as_u64)
-        .and_then(|a| u32::try_from(a).ok())
-        .or(fallback_account);
+    let resolved_account = parse_json_account_u32(val).or(fallback_account);
     let is_recovered = val
         .get("is_recovered")
         .or_else(|| val.get("recovered"))
@@ -1408,10 +1972,11 @@ fn parse_web_chat_messages_json(
     (title, msgs, resolved_account)
 }
 
-pub async fn fetch_web_chat_messages_for_account(
+async fn fetch_web_chat_messages_inner(
     cfg: &GeminiWebConfig,
     cid: &str,
     account: Option<u32>,
+    allow_cached_fallback: bool,
 ) -> Result<(String, Vec<ChatMessage>, Option<u32>), String> {
     let ep = parse_and_validate_endpoint(&cfg.effective_server_url())?;
     let encoded_cid = encode_url_component(cid);
@@ -1429,7 +1994,7 @@ pub async fn fetch_web_chat_messages_for_account(
     };
     let body = match live_res {
         Ok(b) => b,
-        Err(err) if err.contains("exceeded") => return Err(err),
+        Err(err) if err.contains("exceeded") || !allow_cached_fallback => return Err(err),
         Err(live_err) => {
             let cached_path = format!("{base_path}&cached=true");
             let (status, _, cached_body) =
@@ -1445,6 +2010,22 @@ pub async fn fetch_web_chat_messages_for_account(
     let val: Value =
         serde_json::from_slice(&body).map_err(|e| format!("invalid {base_path} JSON: {e}"))?;
     Ok(parse_web_chat_messages_json(&val, cid, account))
+}
+
+pub async fn fetch_web_chat_messages_live_for_account(
+    cfg: &GeminiWebConfig,
+    cid: &str,
+    account: Option<u32>,
+) -> Result<(String, Vec<ChatMessage>, Option<u32>), String> {
+    fetch_web_chat_messages_inner(cfg, cid, account, false).await
+}
+
+pub async fn fetch_web_chat_messages_for_account(
+    cfg: &GeminiWebConfig,
+    cid: &str,
+    account: Option<u32>,
+) -> Result<(String, Vec<ChatMessage>, Option<u32>), String> {
+    fetch_web_chat_messages_inner(cfg, cid, account, true).await
 }
 
 pub async fn fetch_web_chat_messages(
@@ -1503,6 +2084,16 @@ pub async fn reconcile_external_run_anchor(
     local_messages: &[ChatMessage],
     now_ms_val: u64,
 ) -> AnchorRecoveryOutcome {
+    reconcile_external_run_anchor_for_account(cfg, anchor, None, local_messages, now_ms_val).await
+}
+
+pub async fn reconcile_external_run_anchor_for_account(
+    cfg: &GeminiWebConfig,
+    anchor: &ExternalRunAnchor,
+    account: Option<u32>,
+    local_messages: &[ChatMessage],
+    now_ms_val: u64,
+) -> AnchorRecoveryOutcome {
     if now_ms_val.saturating_sub(anchor.started_at_ms) >= MAX_RECOVERY_ANCHOR_AGE_MS {
         return AnchorRecoveryOutcome::Failed(
             "Gemini Web run anchor expired (>30 min)".to_string(),
@@ -1516,11 +2107,11 @@ pub async fn reconcile_external_run_anchor(
     let fut = async {
         // 1. Check chat transcript first.
         if !anchor.provider_chat_id.trim().is_empty()
-            && let Ok((_, remote_msgs)) =
-                fetch_web_chat_messages(cfg, &anchor.provider_chat_id).await
+            && let Ok((_, remote_msgs, _)) =
+                fetch_web_chat_messages_for_account(cfg, &anchor.provider_chat_id, account).await
         {
             let mut recovered = Vec::new();
-            for mut m in remote_msgs {
+            for mut m in coalesce_consecutive_assistant_messages(remote_msgs) {
                 if m.role != MessageRole::Assistant || m.text.trim().is_empty() {
                     continue;
                 }
@@ -1545,7 +2136,12 @@ pub async fn reconcile_external_run_anchor(
             && !req_id.trim().is_empty()
         {
             let path = format!("/v1/requests/{}", encode_url_component(req_id));
-            if let Ok(resp) = send_request(&ep, Method::GET, &path, &[], None).await
+            let acct_str = account.map(|a| a.to_string());
+            let mut headers = Vec::new();
+            if let Some(ref s) = acct_str {
+                headers.push(("x-account", s.as_str()));
+            }
+            if let Ok(resp) = send_request(&ep, Method::GET, &path, &headers, None).await
                 && let Ok((status, _, body)) = read_body_bytes(resp).await
                 && status.is_success()
                 && let Ok(val) = serde_json::from_slice::<Value>(&body)
@@ -1607,14 +2203,22 @@ pub fn load_chat_bindings(state_dir: &Path) -> BTreeMap<String, GwChatBinding> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+static BINDINGS_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BINDINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn save_chat_bindings_0600(
     state_dir: &Path,
     map: &BTreeMap<String, GwChatBinding>,
 ) -> io::Result<()> {
+    let _guard = BINDINGS_SAVE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(state_dir)?;
     let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
     let path = state_dir.join(BINDINGS_FILENAME);
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = BINDINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let mut payload = serde_json::to_vec_pretty(map).map_err(io::Error::other)?;
     payload.push(b'\n');
     let mut f = OpenOptions::new()
@@ -2196,5 +2800,643 @@ mod tests {
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].id, "c_only_cached");
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_wave_tasks_captures_sse_meta_polls_chat_status_and_harvests_wave2() {
+        let status_polls = Arc::new(AtomicUsize::new(0));
+        let status_polls_c = status_polls.clone();
+        let req_polls = Arc::new(AtomicUsize::new(0));
+        let req_polls_c = req_polls.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body.get("session_id").and_then(Value::as_str), Some("gw-s1"));
+                    let msgs = body.get("messages").and_then(Value::as_array).unwrap();
+                    assert_eq!(msgs.len(), 1, "must omit empty trailing assistant placeholder");
+                    assert_eq!(msgs[0].get("role").and_then(Value::as_str), Some("user"));
+                    let sse = concat!(
+                        ": stream-open {\"req_id\":\"req-1\",\"account\":1}\n\n",
+                        ": status {\"cid\":\"c_6caccfb808013045\",\"phase\":\"thinking\",\"request_id\":\"req-1\",\"account\":1}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Wave 1 \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thoughts...\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [
+                            ("content-type", "text/event-stream"),
+                            ("x-request-id", "req-1"),
+                        ],
+                        sse,
+                    )
+                }),
+            )
+            .route(
+                "/v1/requests/{id}",
+                get(move |AxumPath(id): AxumPath<String>| {
+                    let req_polls_c = req_polls_c.clone();
+                    async move {
+                        req_polls_c.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(id, "req-1");
+                        Json(json!({"state": "done", "phase": "done", "text": ""}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chats/status",
+                get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let status_polls_c = status_polls_c.clone();
+                    async move {
+                        assert_eq!(params.get("cid").map(String::as_str), Some("c_6caccfb808013045"));
+                        assert_eq!(params.get("account").map(String::as_str), Some("1"));
+                        let n = status_polls_c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "cid": "c_6caccfb808013045",
+                                "running": true,
+                                "phase": "thinking",
+                                "awaiting_subagents": true,
+                                "subagents_running": 2,
+                                "subagents_total": 2,
+                                "account": 1
+                            }))
+                        } else {
+                            Json(json!({
+                                "cid": "c_6caccfb808013045",
+                                "running": false,
+                                "phase": "idle",
+                                "subagents_running": 0,
+                                "subagents_total": 2,
+                                "turns_count": 2,
+                                "latest_text_len": 23,
+                                "account": 1
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/chats/{cid}",
+                get(|AxumPath(cid): AxumPath<String>, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    assert_eq!(cid, "c_6caccfb808013045");
+                    assert_eq!(params.get("account").map(String::as_str), Some("1"));
+                    Json(json!({
+                        "cid": cid,
+                        "title": "ValEngine Audit",
+                        "account": 1,
+                        "turns": [
+                            {"role": "user", "text": "audit repo"},
+                            {"role": "assistant", "text": "", "thoughts": "Wave 1 thoughts..."},
+                            {"role": "assistant", "text": "**TL;DR:** Safe to run.", "thoughts": "Wave 2 thoughts."}
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            timeout_ms: 10_000,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("agy-gw-mw-{}", std::process::id()));
+        let engine = GeminiWebEngine::new(cfg.clone(), dir.clone()).with_base_poll_ms(20);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let hist = vec![
+            ChatMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                text: "audit repo".into(),
+                thought: None,
+                created_at_ms: 1,
+                tool_calls: vec![],
+                is_recovered: false,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                text: String::new(),
+                thought: None,
+                created_at_ms: 2,
+                tool_calls: vec![],
+                is_recovered: false,
+                telemetry: None,
+            },
+        ];
+        let binding = GwChatBinding {
+            session_id: "s1".into(),
+            gw_session_id: "gw-s1".into(),
+            ..Default::default()
+        };
+        engine
+            .run_tasks_turn(
+                "s1".into(),
+                "a1".into(),
+                "carbon:tasks".into(),
+                binding,
+                &hist,
+                &[],
+                tx,
+                cancel_rx,
+            )
+            .await;
+
+        assert_eq!(req_polls.load(Ordering::SeqCst), 0, "must poll /v1/chats/status, not /v1/requests");
+        assert_eq!(status_polls.load(Ordering::SeqCst), 2);
+
+        let mut last_binding = None;
+        let mut last_anchor = None;
+        let mut saw_waiting_subagents = false;
+        let mut acc_text = String::new();
+        let mut acc_thoughts = String::new();
+        let mut saw_finish_toast = false;
+        let mut saw_idle = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GwEvent::BindingUpdated { binding, .. } => last_binding = Some(binding),
+                GwEvent::AnchorUpdated { anchor, .. } => last_anchor = anchor,
+                GwEvent::StatusUpdated { status, .. } => {
+                    if status.phase == "waiting_subagents"
+                        && status.subagents_running == 2
+                        && status.subagents_total == 2
+                    {
+                        saw_waiting_subagents = true;
+                    }
+                }
+                GwEvent::TurnDelta {
+                    message_id,
+                    text_delta,
+                    thought_delta,
+                    ..
+                } => {
+                    assert_eq!(message_id, "a1");
+                    acc_text.push_str(&text_delta);
+                    if let Some(th) = thought_delta {
+                        acc_thoughts.push_str(&th);
+                    }
+                }
+                GwEvent::Toast { title, body, .. } if title.contains("finished") => {
+                    assert_eq!(body, "ValEngine Audit");
+                    saw_finish_toast = true;
+                }
+                GwEvent::TurnCompleted {
+                    phase: SessionPhase::Idle,
+                    error: None,
+                    ..
+                } => saw_idle = true,
+                _ => {}
+            }
+        }
+        let b = last_binding.expect("BindingUpdated expected");
+        assert_eq!(b.active_cid.as_deref(), Some("c_6caccfb808013045"));
+        assert_eq!(b.account.as_deref(), Some("1"));
+        assert_eq!(b.synced_message_count, 2, "must stay in local transcript units, not remote 3");
+        assert_eq!(
+            last_anchor.as_ref().map(|a| a.provider_chat_id.as_str()),
+            Some("c_6caccfb808013045")
+        );
+        assert!(saw_waiting_subagents);
+        assert_eq!(acc_text, "**TL;DR:** Safe to run.");
+        assert!(acc_thoughts.contains("Wave 1 thoughts..."));
+        assert!(acc_thoughts.contains("Wave 2 thoughts."));
+        assert_eq!(
+            acc_thoughts.matches("Wave 1 thoughts...").count(),
+            1,
+            "Wave 1 thoughts must not be duplicated"
+        );
+        assert!(saw_finish_toast);
+        assert!(saw_idle);
+
+        let follow_hist = vec![
+            hist[0].clone(),
+            ChatMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                text: acc_text,
+                thought: Some(acc_thoughts),
+                created_at_ms: 2,
+                tool_calls: vec![],
+                is_recovered: false,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "u2".into(),
+                role: MessageRole::User,
+                text: "follow up question".into(),
+                thought: None,
+                created_at_ms: 3,
+                tool_calls: vec![],
+                is_recovered: false,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "a2".into(),
+                role: MessageRole::Assistant,
+                text: String::new(),
+                thought: None,
+                created_at_ms: 4,
+                tool_calls: vec![],
+                is_recovered: false,
+                telemetry: None,
+            },
+        ];
+        let next_plan = plan_tasks_turn(&cfg, &b, &follow_hist, &[]);
+        assert!(next_plan.reused_session);
+        assert_eq!(next_plan.active_cid.as_deref(), Some("c_6caccfb808013045"));
+        assert_eq!(next_plan.messages.len(), 1);
+        assert_eq!(next_plan.messages[0].role, "user");
+        assert_eq!(next_plan.messages[0].content, "follow up question");
+        assert_eq!(next_plan.outgoing_synced_count, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_wave_tasks_settles_without_extra_delay_or_duplicate_delta() {
+        let chat_fetches = Arc::new(AtomicUsize::new(0));
+        let chat_fetches_c = chat_fetches.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async move {
+                    let sse = concat!(
+                        ": keep-alive {\"phase\":\"streaming\",\"cid\":\"c_fast\"}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Fast reply\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], sse)
+                }),
+            )
+            .route(
+                "/v1/chats/status",
+                get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    assert_eq!(params.get("cid").map(String::as_str), Some("c_fast"));
+                    Json(json!({
+                        "cid": "c_fast",
+                        "running": false,
+                        "phase": "idle",
+                        "subagents_running": 0,
+                        "subagents_total": 0,
+                        "latest_text_len": 10
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chats/{cid}",
+                get(move || {
+                    let chat_fetches_c = chat_fetches_c.clone();
+                    async move {
+                        chat_fetches_c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"cid": "c_fast", "turns": []}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            timeout_ms: 10_000,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("agy-gw-fast-{}", std::process::id()));
+        // Intentionally huge base_poll_ms to prove probe #0 executes without pre-sleep.
+        let engine = GeminiWebEngine::new(cfg, dir.clone()).with_base_poll_ms(60_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let hist = vec![ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "hi".into(),
+            thought: None,
+            created_at_ms: 1,
+            tool_calls: vec![],
+            is_recovered: false,
+            telemetry: None,
+        }];
+        let binding = GwChatBinding {
+            session_id: "s1".into(),
+            gw_session_id: "gw-fast".into(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        engine
+            .run_tasks_turn(
+                "s1".into(),
+                "a1".into(),
+                "carbon:tasks".into(),
+                binding,
+                &hist,
+                &[],
+                tx,
+                cancel_rx,
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2), "probe #0 must not sleep");
+        assert_eq!(chat_fetches.load(Ordering::SeqCst), 0);
+
+        let mut acc = String::new();
+        let mut saw_toast = false;
+        let mut saw_idle = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GwEvent::TurnDelta { text_delta, .. } => acc.push_str(&text_delta),
+                GwEvent::Toast { .. } => saw_toast = true,
+                GwEvent::TurnCompleted {
+                    phase: SessionPhase::Idle,
+                    error: None,
+                    ..
+                } => saw_idle = true,
+                _ => {}
+            }
+        }
+        assert_eq!(acc, "Fast reply");
+        assert!(!saw_toast);
+        assert!(saw_idle);
+
+        let _ = fs::remove_dir_all(&dir);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn follow_up_turn2_skips_lagged_remote_and_harvests_when_caught_up() {
+        let lagged = vec![
+            ChatMessage {
+                id: "ru1".into(),
+                role: MessageRole::User,
+                text: "first prompt".into(),
+                thought: None,
+                created_at_ms: 1,
+                tool_calls: vec![],
+                is_recovered: true,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "ra1".into(),
+                role: MessageRole::Assistant,
+                text: "Turn 1 answer".into(),
+                thought: Some("Turn 1 thought".into()),
+                created_at_ms: 2,
+                tool_calls: vec![],
+                is_recovered: true,
+                telemetry: None,
+            },
+        ];
+        let (t_lag, th_lag) =
+            compute_post_sse_harvest_delta("", "", &lagged, true, 2, "second prompt");
+        assert!(t_lag.is_empty(), "must not duplicate Turn 1 answer into Turn 2");
+        assert!(th_lag.is_none(), "must not duplicate Turn 1 thought into Turn 2");
+
+        let mut caught_up = lagged;
+        caught_up.push(ChatMessage {
+            id: "ru2".into(),
+            role: MessageRole::User,
+            text: "User: second prompt".into(),
+            thought: None,
+            created_at_ms: 3,
+            tool_calls: vec![],
+            is_recovered: true,
+            telemetry: None,
+        });
+        caught_up.push(ChatMessage {
+            id: "ra2-w1".into(),
+            role: MessageRole::Assistant,
+            text: String::new(),
+            thought: Some("T2 wave 1".into()),
+            created_at_ms: 4,
+            tool_calls: vec![],
+            is_recovered: true,
+            telemetry: None,
+        });
+        caught_up.push(ChatMessage {
+            id: "ra2-w2".into(),
+            role: MessageRole::Assistant,
+            text: "Turn 2 final".into(),
+            thought: Some("T2 wave 2".into()),
+            created_at_ms: 5,
+            tool_calls: vec![],
+            is_recovered: true,
+            telemetry: None,
+        });
+        let (t_ok, th_ok) =
+            compute_post_sse_harvest_delta("", "T2 wave 1", &caught_up, true, 2, "second prompt");
+        assert_eq!(t_ok, "Turn 2 final");
+        assert_eq!(th_ok.as_deref(), Some("\n\nT2 wave 2"));
+
+        // Ensure live-only fetch never falls back to ?cached=true.
+        let cached_hits = Arc::new(AtomicUsize::new(0));
+        let cached_hits_c = cached_hits.clone();
+        let app = Router::new().route(
+            "/v1/chats/{cid}",
+            get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let cached_hits_c = cached_hits_c.clone();
+                async move {
+                    if params.get("cached").map(String::as_str) == Some("true") {
+                        cached_hits_c.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, Json(json!({"cid": "c_lag", "turns": []})))
+                    } else {
+                        (StatusCode::BAD_GATEWAY, Json(json!({"detail": "live down"})))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        assert!(fetch_web_chat_messages_live_for_account(&cfg, "c_lag", Some(1)).await.is_err());
+        assert_eq!(cached_hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe0_transient_502_retries_and_harvests_wave2() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_c = polls.clone();
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async move {
+                    let sse = concat!(
+                        ": status {\"cid\":\"c_retry\",\"phase\":\"thinking\",\"account\":1}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"W1\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], sse)
+                }),
+            )
+            .route(
+                "/v1/chats/status",
+                get(move || {
+                    let polls_c = polls_c.clone();
+                    async move {
+                        let n = polls_c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (StatusCode::BAD_GATEWAY, Json(json!({"detail": "blip"})))
+                        } else if n == 1 {
+                            (StatusCode::OK, Json(json!("not-an-object-oops")))
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "cid": "c_retry",
+                                    "running": false,
+                                    "phase": "idle",
+                                    "pending_action": false,
+                                    "latest_text_len": 12
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/chats/{cid}",
+                get(|| async move {
+                    Json(json!({
+                        "cid": "c_retry",
+                        "account": 1,
+                        "turns": [
+                            {"role": "user", "text": "go"},
+                            {"role": "assistant", "text": "", "thoughts": "W1"},
+                            {"role": "assistant", "text": "Wave 2 alive", "thoughts": "W2"}
+                        ]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            timeout_ms: 10_000,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("agy-gw-retry-{}", std::process::id()));
+        let engine = GeminiWebEngine::new(cfg, dir.clone()).with_base_poll_ms(20);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let hist = vec![ChatMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            text: "go".into(),
+            thought: None,
+            created_at_ms: 1,
+            tool_calls: vec![],
+            is_recovered: false,
+            telemetry: None,
+        }];
+        let binding = GwChatBinding {
+            session_id: "s1".into(),
+            gw_session_id: "gw-retry".into(),
+            ..Default::default()
+        };
+        engine
+            .run_tasks_turn(
+                "s1".into(),
+                "a1".into(),
+                "carbon:tasks".into(),
+                binding,
+                &hist,
+                &[],
+                tx,
+                cancel_rx,
+            )
+            .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        let mut text = String::new();
+        let mut saw_idle = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GwEvent::TurnDelta { text_delta, .. } => text.push_str(&text_delta),
+                GwEvent::TurnCompleted {
+                    phase: SessionPhase::Idle,
+                    error: None,
+                    ..
+                } => saw_idle = true,
+                _ => {}
+            }
+        }
+        assert_eq!(text, "Wave 2 alive");
+        assert!(saw_idle);
+        let _ = fs::remove_dir_all(&dir);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn metadata_only_status_and_account_aware_anchor_coalescing() {
+        let mut dec = GwSseDecoder::new();
+        let mut items = dec.push(b": status {\"cid\":\"c_meta\",\"account\":1}\n\n");
+        items.extend(dec.finish());
+        assert_eq!(items.len(), 1, "metadata-only : status must not emit empty Status");
+        assert!(matches!(
+            &items[0],
+            GwSseItem::Meta(m) if m.cid.as_deref() == Some("c_meta") && m.account.as_deref() == Some("1")
+        ));
+        assert!(parse_gw_stream_meta(&json!({"account": 999999999999u64})).is_none());
+
+        let app = Router::new().route(
+            "/v1/chats/{cid}",
+            get(|AxumPath(cid): AxumPath<String>, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                assert_eq!(cid, "c_coal");
+                assert_eq!(params.get("account").map(String::as_str), Some("1"));
+                Json(json!({
+                    "cid": cid,
+                    "account": 1,
+                    "turns": [
+                        {"role": "user", "text": "q"},
+                        {"role": "assistant", "text": "", "thoughts": "W1"},
+                        {"role": "assistant", "text": "Final merged", "thoughts": "W2"}
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = GeminiWebConfig {
+            server_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let anchor = ExternalRunAnchor {
+            version: 1,
+            provider_chat_id: "c_coal".into(),
+            request_id: None,
+            turn_index: 1,
+            started_at_ms: 1_000,
+        };
+        match reconcile_external_run_anchor_for_account(&cfg, &anchor, Some(1), &[], 2_000).await {
+            AnchorRecoveryOutcome::Recovered(msgs) => {
+                assert_eq!(msgs.len(), 1);
+                assert_eq!(msgs[0].text, "Final merged");
+                assert_eq!(msgs[0].thought.as_deref(), Some("W1\n\nW2"));
+            }
+            other => panic!("expected Recovered, got {other:?}"),
+        }
+        srv.abort();
     }
 }
