@@ -95,6 +95,11 @@ pub enum AcpWorkerEvent {
         acp_session_id: String,
         reloaded: bool,
         replayed_user_turns: Option<usize>,
+        originating_turn_msg_id: Option<String>,
+        fallback_triggered: bool,
+    },
+    FallbackContextDelivered {
+        session_id: String,
     },
     SessionInfoUpdated {
         session_id: String,
@@ -185,8 +190,12 @@ pub struct AcpSessionInit {
     pub cwd: PathBuf,
     pub existing_acp_session_id: Option<String>,
     pub expected_user_turns: usize,
+    pub min_expected_user_turns: Option<usize>,
     pub allow_missing_failed_turn: bool,
     pub force_fresh_session: bool,
+    pub originating_turn_msg_id: Option<String>,
+    pub needs_fallback_context: bool,
+    pub suppress_fallback_toast: bool,
     pub model_id: String,
     pub effort: EffortLevel,
     pub mode: PermissionMode,
@@ -203,6 +212,7 @@ pub struct AcpPromptJob {
     pub attachments: Vec<AttachmentPayload>,
     pub is_compact: bool,
     pub context_prefix: Option<String>,
+    pub fallback_context_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,6 +311,7 @@ impl AutoCompactGate {
                     attachments: vec![],
                     is_compact: true,
                     context_prefix: None,
+                    fallback_context_prefix: None,
                 },
                 true,
             );
@@ -417,6 +428,9 @@ struct WorkerShared {
     last_text_trailing_nl: AtomicU8,
     replaying: AtomicBool,
     in_replay_user_chunk: AtomicBool,
+    last_replay_user_was_compact: AtomicBool,
+    needs_fallback_context: AtomicBool,
+    fell_back_from_load: AtomicBool,
     replayed_user_turns: AtomicU64,
     replay_capture: Mutex<Option<ReplayCapture>>,
     accepts_embedded_context: AtomicBool,
@@ -799,9 +813,19 @@ impl AcpWorkerManager {
                 h.shared.last_text_trailing_nl.store(0, O::Release);
             }
             let mut prompt = Vec::with_capacity(job.attachments.len() + 2);
-            if let Some(ref ctx_md) = job.context_prefix
-                && !ctx_md.is_empty()
-            {
+            let inject_fallback = !job.is_compact
+                && job.context_prefix.is_none()
+                && h.shared.needs_fallback_context.load(O::Acquire);
+            let effective_ctx = job
+                .context_prefix
+                .as_deref()
+                .or(if inject_fallback {
+                    job.fallback_context_prefix.as_deref()
+                } else {
+                    None
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(ctx_md) = effective_ctx {
                 if h.shared.accepts_embedded_context.load(O::Acquire) {
                     prompt.push(json!({
                         "type": "resource",
@@ -851,6 +875,14 @@ impl AcpWorkerManager {
                     } else {
                         SessionPhase::Idle
                     };
+                    if !job.is_compact
+                        && phase == SessionPhase::Idle
+                        && h.shared.needs_fallback_context.swap(false, O::AcqRel)
+                    {
+                        h.shared.emit(E::FallbackContextDelivered {
+                            session_id: init.session_id.clone(),
+                        });
+                    }
                     h.shared.emit(E::TurnCompleted {
                         session_id: init.session_id,
                         message_id: job.message_id,
@@ -865,6 +897,8 @@ impl AcpWorkerManager {
                         return Ok(());
                     }
                     retried = true;
+                    let retry_needs_fallback = h.shared.needs_fallback_context.load(O::Acquire);
+                    let retry_after_load_fallback = h.shared.fell_back_from_load.load(O::Acquire);
                     {
                         let mut guard = self.workers.lock().unwrap();
                         if guard
@@ -874,7 +908,16 @@ impl AcpWorkerManager {
                             guard.remove(&init.session_id);
                         }
                     }
-                    match self.ensure_worker(&init).await {
+                    let mut retry_init = init.clone();
+                    if retry_needs_fallback {
+                        retry_init.needs_fallback_context = true;
+                    }
+                    if retry_after_load_fallback {
+                        retry_init.existing_acp_session_id = None;
+                        retry_init.force_fresh_session = true;
+                        retry_init.suppress_fallback_toast = true;
+                    }
+                    match self.ensure_worker(&retry_init).await {
                         Ok(next_h) => h = next_h,
                         Err(spawn_err) => {
                             let _ = self.event_tx.send(E::TurnCompleted {
@@ -1264,6 +1307,7 @@ impl AcpWorkerManager {
         *sh.replay_capture.lock().unwrap() = Some(ReplayCapture::new(now_ms()));
         sh.replayed_user_turns.store(0, O::Release);
         sh.in_replay_user_chunk.store(false, O::Release);
+        sh.last_replay_user_was_compact.store(false, O::Release);
         sh.replaying.store(true, O::Release);
         let lr = match tokio::time::timeout(
             Duration::from_secs(15),
@@ -1406,6 +1450,9 @@ fn spawn_child_io(
         last_text_trailing_nl: AtomicU8::new(0),
         replaying: AtomicBool::new(false),
         in_replay_user_chunk: AtomicBool::new(false),
+        last_replay_user_was_compact: AtomicBool::new(false),
+        needs_fallback_context: AtomicBool::new(false),
+        fell_back_from_load: AtomicBool::new(false),
         replayed_user_turns: AtomicU64::new(0),
         replay_capture: Mutex::new(None),
         accepts_embedded_context: AtomicBool::new(false),
@@ -1528,25 +1575,36 @@ async fn spawn_and_handshake(
         .pointer("/agentCapabilities/loadSession")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    sh.needs_fallback_context
+        .store(init.needs_fallback_context, O::Release);
+    sh.fell_back_from_load.store(false, O::Release);
     let cwd_s = init.cwd.to_string_lossy();
-    let (acp_sid, sv, reloaded, replayed_opt) = if let Some(saved) = &init.existing_acp_session_id
+    let (acp_sid, sv, reloaded, replayed_opt, fallback_triggered) = if let Some(saved) =
+        &init.existing_acp_session_id
         && can_load
     {
         sh.replayed_user_turns.store(0, O::Release);
         sh.in_replay_user_chunk.store(false, O::Release);
+        sh.last_replay_user_was_compact.store(false, O::Release);
         sh.replaying.store(true, O::Release);
         let lr = sh
             .call("session/load", json!({"sessionId": saved, "cwd": cwd_s}))
             .await;
         sh.replaying.store(false, O::Release);
         let rep = sh.replayed_user_turns.load(O::Acquire) as usize;
-        let missing_tail_ok =
-            init.allow_missing_failed_turn && rep.saturating_add(1) == init.expected_user_turns;
-        let div = (rep > 0 || init.expected_user_turns > 0)
-            && rep != init.expected_user_turns
-            && !missing_tail_ok;
+        let base_min = init
+            .min_expected_user_turns
+            .unwrap_or(init.expected_user_turns)
+            .min(init.expected_user_turns);
+        let effective_min =
+            if init.allow_missing_failed_turn && init.min_expected_user_turns.is_none() {
+                base_min.saturating_sub(1)
+            } else {
+                base_min
+            };
+        let div = rep < effective_min || rep > init.expected_user_turns;
         match lr {
-            Ok(v) if !div => (saved.clone(), v, true, Some(rep)),
+            Ok(v) if !div => (saved.clone(), v, true, Some(rep), false),
             Err(e) if e.code == -32000 => {
                 sh.emit(E::AuthRequired {
                     session_id: init.session_id.clone(),
@@ -1557,22 +1615,39 @@ async fn spawn_and_handshake(
                 sh.kill_all();
                 return Err(e.message);
             }
-            _ => {
+            other => {
                 let _ = sh.call("session/close", json!({"sessionId": saved})).await;
                 let fresh = sh
                     .call("session/new", json!({"cwd": cwd_s}))
                     .await
                     .map_err(|e| e.message)?;
-                sh.emit(E::Toast {
-                    session_id: Some(init.session_id.clone()),
-                    severity: ToastSeverity::Warning,
-                    title: "Reopened fresh ACP session (saved state diverged)".into(),
-                    body: format!(
-                        "Saved {saved} replayed {rep} user turns; expected {}",
-                        init.expected_user_turns
-                    ),
-                });
-                (s(&fresh, "sessionId").into(), fresh, false, None)
+                sh.needs_fallback_context.store(true, O::Release);
+                sh.fell_back_from_load.store(true, O::Release);
+                if !init.suppress_fallback_toast {
+                    let (title, body) = match other {
+                        Ok(_) => (
+                            "Reopened fresh ACP session (saved state diverged)".into(),
+                            format!(
+                                "Saved {saved} replayed {rep} user turns; expected {effective_min}..={} — forwarding chat history",
+                                init.expected_user_turns
+                            ),
+                        ),
+                        Err(e) => (
+                            "Reopened fresh ACP session (saved session unavailable)".into(),
+                            format!(
+                                "Saved {saved} could not be loaded ({}) — forwarding chat history",
+                                e.message
+                            ),
+                        ),
+                    };
+                    sh.emit(E::Toast {
+                        session_id: Some(init.session_id.clone()),
+                        severity: ToastSeverity::Warning,
+                        title,
+                        body,
+                    });
+                }
+                (s(&fresh, "sessionId").into(), fresh, false, None, true)
             }
         }
     } else {
@@ -1580,7 +1655,13 @@ async fn spawn_and_handshake(
             .call("session/new", json!({"cwd": cwd_s}))
             .await
             .map_err(|e| e.message)?;
-        (s(&fresh, "sessionId").into(), fresh, false, None)
+        (
+            s(&fresh, "sessionId").into(),
+            fresh,
+            false,
+            None,
+            init.needs_fallback_context,
+        )
     };
     *sh.acp_session_id.lock().unwrap() = Some(acp_sid.clone());
     if init.poteto_mode
@@ -1607,6 +1688,8 @@ async fn spawn_and_handshake(
         acp_session_id: acp_sid.clone(),
         reloaded,
         replayed_user_turns: replayed_opt,
+        originating_turn_msg_id: init.originating_turn_msg_id.clone(),
+        fallback_triggered,
     });
     if let Some(config_options) = sv.get("configOptions").and_then(Value::as_array) {
         if !init.model_id.is_empty() {
@@ -1829,6 +1912,7 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
         match kind {
             "user_message" => {
                 sh.in_replay_user_chunk.store(false, O::Relaxed);
+                sh.last_replay_user_was_compact.store(false, O::Relaxed);
                 sh.replayed_user_turns.fetch_add(1, O::Relaxed);
                 if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
                     cap.turn_seq += 1;
@@ -1845,12 +1929,23 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                 }
             }
             "user_message_chunk" => {
+                let txt = extract_replay_text(u);
+                let is_compact_chunk = agy_protocol::session::is_compact_prompt_text(&txt);
                 let was_in_user = sh.in_replay_user_chunk.swap(true, O::Relaxed);
-                if !was_in_user {
+                let prev_was_compact = sh.last_replay_user_was_compact.load(O::Relaxed);
+                let starts_new_turn = !was_in_user
+                    || (prev_was_compact
+                        && !txt.is_empty()
+                        && !txt.starts_with(char::is_whitespace));
+                if !txt.is_empty() {
+                    sh.last_replay_user_was_compact
+                        .store(is_compact_chunk, O::Relaxed);
+                }
+                if starts_new_turn {
                     sh.replayed_user_turns.fetch_add(1, O::Relaxed);
                 }
                 if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
-                    if !was_in_user {
+                    if starts_new_turn {
                         cap.turn_seq += 1;
                         cap.open_asst_idx = None;
                         cap.messages.push(ChatMessage {
@@ -1863,7 +1958,6 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
                             is_recovered: true,
                         });
                     }
-                    let txt = extract_replay_text(u);
                     if !txt.is_empty()
                         && let Some(msg) = cap
                             .messages
@@ -1876,6 +1970,7 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
             }
             other => {
                 sh.in_replay_user_chunk.store(false, O::Relaxed);
+                sh.last_replay_user_was_compact.store(false, O::Relaxed);
                 if let Some(cap) = sh.replay_capture.lock().unwrap().as_mut() {
                     match other {
                         "agent_message_chunk" => {
@@ -3509,6 +3604,9 @@ for raw in sys.stdin:
             last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(true),
             in_replay_user_chunk: AtomicBool::new(false),
+            last_replay_user_was_compact: AtomicBool::new(false),
+            needs_fallback_context: AtomicBool::new(false),
+            fell_back_from_load: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
             replay_capture: Mutex::new(None),
             accepts_embedded_context: AtomicBool::new(false),
@@ -3533,6 +3631,160 @@ for raw in sys.stdin:
         assert_eq!(sh.replayed_user_turns.load(O::Acquire), 3);
     }
 
+    #[test]
+    fn replay_splits_compact_turn_from_following_user_turn_while_merging_multiblock() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (event_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sh = Arc::new(WorkerShared {
+            session_id: "s-compact-replay".into(),
+            cwd: PathBuf::from("/tmp"),
+            stdin_tx: tx,
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            next_id: AtomicU64::new(1),
+            terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            bg_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            active_msg_id: Mutex::new(None),
+            has_emitted_text_in_turn: AtomicBool::new(false),
+            saw_tool_since_text: AtomicBool::new(false),
+            last_text_trailing_nl: AtomicU8::new(0),
+            replaying: AtomicBool::new(true),
+            in_replay_user_chunk: AtomicBool::new(false),
+            last_replay_user_was_compact: AtomicBool::new(false),
+            needs_fallback_context: AtomicBool::new(false),
+            fell_back_from_load: AtomicBool::new(false),
+            replayed_user_turns: AtomicU64::new(0),
+            replay_capture: Mutex::new(Some(ReplayCapture::new(1_000))),
+            accepts_embedded_context: AtomicBool::new(false),
+            acp_session_id: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            pid: 0,
+            start_ticks: None,
+            peers_sock_path: None,
+            peer_token: None,
+            peer_auth_tag: Default::default(),
+            exit_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_notify: None,
+            event_tx,
+        });
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Content of context://conversation-so-far:\nprior"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "first ask"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "reply 1"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "/compact"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "commit"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "committed"}}}),
+        );
+        assert_eq!(sh.replayed_user_turns.load(O::Acquire), 3);
+        let cap = sh.replay_capture.lock().unwrap().take().unwrap();
+        let user_texts: Vec<&str> = cap
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![
+                "Content of context://conversation-so-far:\npriorfirst ask",
+                "/compact",
+                "commit",
+            ]
+        );
+
+        // Trailing empty chunk and whitespace-prefixed focus arg stay merged onto /compact.
+        sh.in_replay_user_chunk.store(false, O::Relaxed);
+        sh.last_replay_user_was_compact.store(false, O::Relaxed);
+        sh.replayed_user_turns.store(0, O::Relaxed);
+        *sh.replay_capture.lock().unwrap() = Some(ReplayCapture::new(2_000));
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "/compact"}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": ""}}}),
+        );
+        handle_update(
+            &sh,
+            &json!({"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": " focus auth"}}}),
+        );
+        assert_eq!(sh.replayed_user_turns.load(O::Acquire), 1);
+        let cap2 = sh.replay_capture.lock().unwrap().take().unwrap();
+        assert_eq!(cap2.messages[0].text, "/compact focus auth");
+    }
+
+    #[tokio::test]
+    async fn allow_missing_failed_turn_does_not_double_subtract_min_expected_bounds() {
+        let dir = unique_dir("no-double-sub");
+        let script = write_script(
+            &dir,
+            "zero-replay.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+    elif meth == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"fresh-zero"}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    sys.stdout.flush()
+"#,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "s-ds".into(),
+            cwd: dir.clone(),
+            existing_acp_session_id: Some("old-ds".into()),
+            expected_user_turns: 2,
+            min_expected_user_turns: Some(1),
+            allow_missing_failed_turn: true,
+            model_id: "m1".into(),
+            effort: EffortLevel::Medium,
+            mode: PermissionMode::Default,
+            ..Default::default()
+        };
+        let h = mgr.ensure_worker(&init).await.unwrap();
+        assert_eq!(h.acp_session_id().as_deref(), Some("fresh-zero"));
+        assert!(h.shared.needs_fallback_context.load(O::Acquire));
+        let mut saw_warn = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let E::Toast { title, .. } = ev
+                && title.contains("Reopened fresh ACP session")
+            {
+                saw_warn = true;
+            }
+        }
+        assert!(saw_warn);
+        mgr.close_session("s-ds").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn df15_terminal_kill_keeps_output_until_release() {
         let (tx, _rx) = mpsc::channel(4);
@@ -3551,6 +3803,9 @@ for raw in sys.stdin:
             last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
+            last_replay_user_was_compact: AtomicBool::new(false),
+            needs_fallback_context: AtomicBool::new(false),
+            fell_back_from_load: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
             replay_capture: Mutex::new(None),
             accepts_embedded_context: AtomicBool::new(false),
@@ -3721,6 +3976,9 @@ for raw in sys.stdin:
             last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(false),
             in_replay_user_chunk: AtomicBool::new(false),
+            last_replay_user_was_compact: AtomicBool::new(false),
+            needs_fallback_context: AtomicBool::new(false),
+            fell_back_from_load: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
             replay_capture: Mutex::new(None),
             accepts_embedded_context: AtomicBool::new(false),
@@ -3978,6 +4236,9 @@ for raw in sys.stdin:
                 last_text_trailing_nl: AtomicU8::new(0),
                 replaying: AtomicBool::new(false),
                 in_replay_user_chunk: AtomicBool::new(false),
+                last_replay_user_was_compact: AtomicBool::new(false),
+                needs_fallback_context: AtomicBool::new(false),
+                fell_back_from_load: AtomicBool::new(false),
                 replayed_user_turns: AtomicU64::new(0),
                 replay_capture: Mutex::new(None),
                 accepts_embedded_context: AtomicBool::new(false),
@@ -4173,6 +4434,9 @@ for raw in sys.stdin:
             last_text_trailing_nl: AtomicU8::new(0),
             replaying: AtomicBool::new(true),
             in_replay_user_chunk: AtomicBool::new(false),
+            last_replay_user_was_compact: AtomicBool::new(false),
+            needs_fallback_context: AtomicBool::new(false),
+            fell_back_from_load: AtomicBool::new(false),
             replayed_user_turns: AtomicU64::new(0),
             replay_capture: Mutex::new(Some(ReplayCapture::new(1_000))),
             accepts_embedded_context: AtomicBool::new(false),

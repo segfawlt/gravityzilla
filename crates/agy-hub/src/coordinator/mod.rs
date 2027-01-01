@@ -458,6 +458,11 @@ impl SessionCoordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_acp_tx(&self) -> mpsc::UnboundedSender<AcpWorkerEvent> {
+        self.acp_tx.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_push_queued_prompt(&self, sid: &SessionId, job: AcpPromptJob) {
         self.with_runtime_mut(|rt_map| {
             rt_map.entry(sid.clone()).or_default().queued_prompts.push_back(job);
