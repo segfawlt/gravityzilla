@@ -796,7 +796,10 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     app.view.drag_selection.active = false;
                     return Vec::new();
                 };
+                let max_col = bounds.x.saturating_add(bounds.width.saturating_sub(1));
                 let max_row = bounds.y.saturating_add(bounds.height.saturating_sub(1));
+                let clamped_col = col.clamp(bounds.x, max_col);
+                let clamped_row = row.clamp(bounds.y, max_row);
                 let edge = if row < bounds.y {
                     -1isize
                 } else if row > max_row {
@@ -807,7 +810,15 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                 let no_scroll_drag = pane == PaneId::LeftSessions
                     || (pane == PaneId::RightMargin
                         && app.view.right_dock_mode == RightDockMode::History);
-                if edge != 0 && !no_scroll_drag {
+                let will_edge_scroll = edge != 0 && !no_scroll_drag;
+                if !app.view.drag_selection.has_dragged
+                    && !will_edge_scroll
+                    && clamped_col == app.view.drag_selection.anchor_col
+                    && clamped_row == app.view.drag_selection.anchor_row
+                {
+                    return Vec::new();
+                }
+                if will_edge_scroll {
                     crate::reduce::action::scroll_by(app, edge, bounds.x, bounds.y);
                 }
                 let vis_start = app.view.projected_pane_visible_start(pane);
@@ -856,27 +867,38 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
             if app.view.drag_selection.active {
                 let pane = app.view.drag_selection.pane;
                 let pane_idx = ClientViewState::pane_index(pane);
-                let vis_start = app.view.projected_pane_visible_start(pane);
-                let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
-                let _ = app
-                    .view
-                    .drag_selection
-                    .update_drag_at(col, row, vis_start, doc_len);
-                let release_col = app.view.drag_selection.head_col;
-                let release_row = app.view.drag_selection.head_row;
                 let sel_bounds = app.view.drag_selection.bounds;
-                let selected = if app.view.drag_selection.is_dragged() {
-                    let source = if app.view.hit_map.pane_doc_lines[pane_idx].is_empty() {
-                        &app.view.hit_map.pane_lines[pane_idx]
+                let (release_col, release_row, selected) = if app.view.drag_selection.has_dragged {
+                    let vis_start = app.view.projected_pane_visible_start(pane);
+                    let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+                    let _ = app
+                        .view
+                        .drag_selection
+                        .update_drag_at(col, row, vis_start, doc_len);
+                    let selected = if app.view.drag_selection.is_dragged() {
+                        let source = if app.view.hit_map.pane_doc_lines[pane_idx].is_empty() {
+                            &app.view.hit_map.pane_lines[pane_idx]
+                        } else {
+                            &app.view.hit_map.pane_doc_lines[pane_idx]
+                        };
+                        app.view.drag_selection.extract_text(source)
                     } else {
-                        &app.view.hit_map.pane_doc_lines[pane_idx]
+                        String::new()
                     };
-                    app.view.drag_selection.extract_text(source)
+                    (
+                        app.view.drag_selection.head_col,
+                        app.view.drag_selection.head_row,
+                        selected,
+                    )
                 } else {
-                    String::new()
+                    (
+                        app.view.drag_selection.head_col,
+                        app.view.drag_selection.head_row,
+                        String::new(),
+                    )
                 };
                 app.view.drag_selection.active = false;
-                if !selected.is_empty() {
+                if selected.chars().any(|c| !c.is_whitespace()) {
                     app.view.pending_copy_anchor = Some((release_col, release_row, sel_bounds));
                     return vec![HubCommand::CopyOsc52(selected)];
                 }
@@ -956,9 +978,13 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     crate::reduce::action::scroll_by(app, delta, b.x, b.y);
                 } else {
                     app.view.drag_selection.bounds = b;
+                    let prev_vis_start = app.view.projected_pane_visible_start(pane);
                     crate::reduce::action::scroll_by(app, delta, b.x, b.y);
                     let vis_start = app.view.projected_pane_visible_start(pane);
                     let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+                    if vis_start != prev_vis_start {
+                        app.view.drag_selection.has_dragged = true;
+                    }
                     let _ = app
                         .view
                         .drag_selection

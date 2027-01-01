@@ -68,11 +68,13 @@ pub struct PaneDragSelection {
     pub pane: PaneId,
     pub bounds: Rect,
     pub anchor_doc_row: usize,
+    pub anchor_row: u16,
     pub anchor_col: u16,
     pub head_doc_row: usize,
     pub head_col: u16,
     pub head_row: u16,
     pub active: bool,
+    pub has_dragged: bool,
 }
 
 impl Default for PaneDragSelection {
@@ -81,11 +83,13 @@ impl Default for PaneDragSelection {
             pane: PaneId::CenterChat,
             bounds: Rect::default(),
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 0,
             head_doc_row: 0,
             head_col: 0,
             head_row: 0,
             active: false,
+            has_dragged: false,
         }
     }
 }
@@ -115,11 +119,13 @@ impl PaneDragSelection {
             pane,
             bounds,
             anchor_doc_row: doc_row,
+            anchor_row: row,
             anchor_col: col,
             head_doc_row: doc_row,
             head_col: col,
             head_row: row,
             active: true,
+            has_dragged: false,
         })
     }
 
@@ -132,7 +138,7 @@ impl PaneDragSelection {
         col: u16,
         row: u16,
         visible_start: usize,
-        doc_len: usize,
+        _doc_len: usize,
     ) -> i16 {
         let max_col = self
             .bounds
@@ -144,13 +150,11 @@ impl PaneDragSelection {
             .saturating_add(self.bounds.height.saturating_sub(1));
         self.head_col = col.clamp(self.bounds.x, max_col);
         self.head_row = row.clamp(self.bounds.y, max_row);
-        let raw_doc =
+        self.head_doc_row =
             visible_start.saturating_add(usize::from(self.head_row.saturating_sub(self.bounds.y)));
-        self.head_doc_row = if doc_len > 0 {
-            raw_doc.min(doc_len - 1)
-        } else {
-            raw_doc
-        };
+        if self.head_col != self.anchor_col || self.head_doc_row != self.anchor_doc_row {
+            self.has_dragged = true;
+        }
         if row < self.bounds.y {
             -1
         } else if row > max_row {
@@ -161,7 +165,9 @@ impl PaneDragSelection {
     }
 
     pub fn is_dragged(&self) -> bool {
-        self.active && (self.head_col != self.anchor_col || self.head_doc_row != self.anchor_doc_row)
+        self.active
+            && self.has_dragged
+            && (self.head_col != self.anchor_col || self.head_doc_row != self.anchor_doc_row)
     }
 
     fn normalized_doc(&self) -> ((usize, u16), (usize, u16)) {
@@ -1442,11 +1448,13 @@ mod tests {
             pane: PaneId::CenterChat,
             bounds,
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 2,
             head_doc_row: 0,
             head_col: 5,
             head_row: 0,
             active: true,
+            has_dragged: true,
         };
         assert_eq!(sel_mid.extract_text(&lines), "好世");
 
@@ -1454,11 +1462,13 @@ mod tests {
             pane: PaneId::CenterChat,
             bounds,
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 8,
             head_doc_row: 0,
             head_col: 10,
             head_row: 0,
             active: true,
+            has_dragged: true,
         };
         assert_eq!(sel_tail.extract_text(&lines), "abc");
 
@@ -1466,11 +1476,13 @@ mod tests {
             pane: PaneId::CenterChat,
             bounds,
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 1,
             head_doc_row: 0,
             head_col: 9,
             head_row: 0,
             active: true,
+            has_dragged: true,
         };
         assert_eq!(sel_overlap.extract_text(&lines), "你好世界ab");
     }
@@ -1484,11 +1496,13 @@ mod tests {
             pane: PaneId::CenterChat,
             bounds,
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 0,
             head_doc_row: 0,
             head_col: 0,
             head_row: 0,
             active: true,
+            has_dragged: true,
         };
         assert_eq!(sel_first.extract_text(&lines), "e\u{0301}");
 
@@ -1496,11 +1510,13 @@ mod tests {
             pane: PaneId::CenterChat,
             bounds,
             anchor_doc_row: 0,
+            anchor_row: 0,
             anchor_col: 1,
             head_doc_row: 0,
             head_col: 1,
             head_row: 0,
             active: true,
+            has_dragged: true,
         };
         assert_eq!(sel_second.extract_text(&lines), "x\u{0308}");
     }
@@ -1526,5 +1542,26 @@ mod tests {
         let _ = sel.update_drag(6, 2);
         sel.active = false;
         assert!(!sel.is_dragged());
+    }
+
+    #[test]
+    fn unclamped_rows_past_doc_len_do_not_synthesize_drag() {
+        let bounds = Rect::new(2, 1, 20, 10);
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let mut sel =
+            PaneDragSelection::begin_at(PaneId::CenterChat, bounds, 4, 6, 0).expect("begin");
+        assert_eq!(sel.anchor_doc_row, 5);
+        assert_eq!(sel.anchor_row, 6);
+        assert!(!sel.has_dragged);
+
+        let _ = sel.update_drag_at(4, 6, 0, lines.len());
+        assert_eq!(sel.head_doc_row, sel.anchor_doc_row);
+        assert!(!sel.is_dragged());
+        assert!(!sel.has_dragged);
+
+        let _ = sel.update_drag_at(10, 8, 0, lines.len());
+        assert_eq!(sel.head_doc_row, 7);
+        assert!(sel.is_dragged());
+        assert_eq!(sel.extract_text(&lines), "");
     }
 }
