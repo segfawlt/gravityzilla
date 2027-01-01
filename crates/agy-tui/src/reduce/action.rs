@@ -7,7 +7,7 @@ use agy_protocol::session::{
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BtwActionRequest, CreateSessionRequest,
-    PatchSessionModelRequest, SendPromptRequest,
+    PatchSessionModelRequest, QueueActionRequest, SendPromptRequest,
 };
 
 use crate::app::{App, HubCommand};
@@ -1184,11 +1184,15 @@ pub(crate) fn scroll_by(app: &mut App, delta: isize, col: u16, row: u16) {
                     (*cursor_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
             }
         }
-        AppModal::ToastInbox { selected_idx } => {
+        AppModal::ToastInbox {
+            selected_idx,
+            action_idx,
+        } => {
             let len = app.replica.toast_inbox.len();
             if len > 0 {
                 *selected_idx =
                     (*selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                *action_idx = 0;
             }
         }
         AppModal::SavedAcpSessions {
@@ -1652,19 +1656,6 @@ pub(crate) fn cycle_active_mode(app: &mut App) -> Vec<HubCommand> {
     Vec::new()
 }
 
-pub(crate) fn reply_newest_dialog(app: &App, option_index: usize) -> Vec<HubCommand> {
-    let Some(dlg) = app.replica.pending_dialogs.last() else {
-        return Vec::new();
-    };
-    let Some(choice) = dlg.options.get(option_index) else {
-        return Vec::new();
-    };
-    vec![HubCommand::ReplyDialog {
-        request_id: dlg.request_id.clone(),
-        choice: choice.clone(),
-    }]
-}
-
 pub(crate) fn trigger_newest_undo(app: &App) -> Vec<HubCommand> {
     let newest = app
         .replica
@@ -1763,4 +1754,37 @@ pub(crate) fn redo_active_turn(app: &mut App) -> Vec<HubCommand> {
         return Vec::new();
     };
     vec![HubCommand::RedoTurn(sid)]
+}
+
+pub(crate) fn queue_action_active(app: &mut App, req: QueueActionRequest) -> Vec<HubCommand> {
+    let in_btw = app.view.fullscreen_btw
+        || (app.view.focus == FocusPane::RightDock
+            && app.view.right_dock_mode == RightDockMode::Btw);
+    let Some(sid) = app.view.viewed_session_id().cloned() else {
+        let msg = if app.view.is_draft() {
+            "Send a message first to manage queued prompts."
+        } else {
+            "Error: No active session. Press Alt+N or type /new."
+        };
+        app.view.status_banner = Some(msg.to_string());
+        return Vec::new();
+    };
+    if in_btw {
+        let tab_id = app
+            .resolved_active_btw_tab_id(&sid)
+            .unwrap_or_else(|| "btw-1".to_string());
+        let btw_req = match req {
+            QueueActionRequest::PopLast => BtwActionRequest::PopQueued { tab_id },
+            QueueActionRequest::DropLast => BtwActionRequest::DropQueued { tab_id },
+            QueueActionRequest::ClearAll => BtwActionRequest::ClearQueued { tab_id },
+        };
+        return vec![HubCommand::BtwAction {
+            session_id: sid,
+            req: btw_req,
+        }];
+    }
+    vec![HubCommand::QueueAction {
+        session_id: sid,
+        req,
+    }]
 }

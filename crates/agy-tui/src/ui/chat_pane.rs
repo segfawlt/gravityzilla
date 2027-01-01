@@ -2314,6 +2314,27 @@ pub fn render_center_chat(
                     format!("[{} queued] ", s.queued_prompts.len()),
                     Style::default().fg(to_ratatui_color(p.alert_amber)),
                 ));
+                if visible_banner.is_none()
+                    && slash_hints.is_empty()
+                    && chips_inner.width >= 26
+                    && let Some(last) = s.queued_prompts.last()
+                {
+                    let clean = strip_ansi_and_controls(last)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let budget = (chips_inner.width as usize).saturating_sub(24).clamp(8, 48);
+                    let preview = trunc_to_width(&clean, budget);
+                    if !preview.is_empty() {
+                        chip_spans.push(Span::styled(
+                            format!("\"{preview}\" "),
+                            Style::default().fg(to_ratatui_color(p.text_primary)),
+                        ));
+                    }
+                    if show_keys {
+                        chip_spans.push(Span::styled("· ↑ edit ", th.muted_style()));
+                    }
+                }
             }
             if s.reverted_turn_count > 0 {
                 chip_spans.push(Span::styled(

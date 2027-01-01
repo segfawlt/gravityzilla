@@ -14,8 +14,8 @@ use agy_protocol::session::{
 };
 use agy_protocol::triage::TriageMeta;
 use agy_protocol::wire::{
-    BtwActionRequest, BtwActionResponse, HubPayload, PatchSessionModelRequest, SendPromptRequest,
-    TurnRevertResponse,
+    BtwActionRequest, BtwActionResponse, HubPayload, PatchSessionModelRequest, QueueActionRequest,
+    QueueActionResponse, SendPromptRequest, TurnRevertResponse,
 };
 use http::StatusCode;
 
@@ -1538,6 +1538,118 @@ impl AppContext {
         }
     }
 
+    pub(crate) fn queue_action_op(
+        &self,
+        id: String,
+        req: QueueActionRequest,
+    ) -> Result<QueueActionResponse, CoordinatorErr> {
+        if !is_valid_session_filename(&id) {
+            return Err(CoordinatorErr::not_found());
+        }
+        let sid = SessionId::from(id.as_str());
+        let (resp, persisted) = {
+            let mut meta = self.meta_store.write();
+            let Some(entry) = meta.sessions.get(&sid) else {
+                return Err(CoordinatorErr::not_found());
+            };
+            if entry.lifecycle.is_archived() {
+                return Err(CoordinatorErr::json(
+                    StatusCode::CONFLICT,
+                    "session_archived",
+                ));
+            }
+
+            let mut popped_text = None;
+            let mut popped_attachments = Vec::new();
+            let mut dropped_count = 0usize;
+            let updated_list = self.coordinator.with_runtime_mut(|rt_map| {
+                let rt = rt_map.get_mut(&sid)?;
+                let rebuild = |rt: &crate::coordinator::SessionRuntime| {
+                    rt.queued_prompts
+                        .iter()
+                        .map(|j| format_prompt_display_text(&j.text, &j.attachments).1)
+                        .collect::<Vec<String>>()
+                };
+                match req {
+                    QueueActionRequest::PopLast => {
+                        let job = rt.queued_prompts.pop_back()?;
+                        popped_text = Some(job.text);
+                        popped_attachments = job.attachments;
+                        dropped_count = 1;
+                        Some(rebuild(rt))
+                    }
+                    QueueActionRequest::DropLast => {
+                        rt.queued_prompts.pop_back()?;
+                        dropped_count = 1;
+                        Some(rebuild(rt))
+                    }
+                    QueueActionRequest::ClearAll => {
+                        let count = rt.queued_prompts.len();
+                        if count == 0 {
+                            return None;
+                        }
+                        rt.queued_prompts.clear();
+                        dropped_count = count;
+                        Some(Vec::new())
+                    }
+                }
+            });
+
+            let (banner, persisted) = if let Some(list) = updated_list {
+                let entry = meta.sessions.get_mut(&sid).unwrap();
+                entry.queued_prompts = list;
+                entry.rev = entry.rev.saturating_add(1);
+                entry.updated_at_ms = now_ms();
+                let summary = meta.to_summary_lite(&sid).unwrap();
+                meta.emit(HubPayload::SessionUpsert {
+                    session: summary.clone(),
+                });
+                meta.mark_dirty(true);
+                meta.idle_notify.notify_waiters();
+                let banner = match req {
+                    QueueActionRequest::PopLast => "Popped queued prompt to composer".to_string(),
+                    QueueActionRequest::DropLast => "Dropped queued prompt".to_string(),
+                    QueueActionRequest::ClearAll => format!(
+                        "Cleared {dropped_count} queued prompt{}",
+                        if dropped_count == 1 { "" } else { "s" }
+                    ),
+                };
+                (banner, Some(meta.to_persisted_meta_file()))
+            } else {
+                let needs_stale_sync = !meta.sessions[&sid].queued_prompts.is_empty();
+                let persisted = if needs_stale_sync {
+                    let entry = meta.sessions.get_mut(&sid).unwrap();
+                    entry.queued_prompts.clear();
+                    entry.rev = entry.rev.saturating_add(1);
+                    entry.updated_at_ms = now_ms();
+                    let summary = meta.to_summary_lite(&sid).unwrap();
+                    meta.emit(HubPayload::SessionUpsert { session: summary });
+                    meta.mark_dirty(true);
+                    Some(meta.to_persisted_meta_file())
+                } else {
+                    None
+                };
+                ("Queue is empty".to_string(), persisted)
+            };
+
+            let summary = meta.to_summary_lite(&sid).unwrap();
+            (
+                QueueActionResponse {
+                    session: summary,
+                    popped_text,
+                    popped_attachments,
+                    dropped_count,
+                    banner,
+                },
+                persisted,
+            )
+        };
+        if let Some(p) = persisted {
+            self.persist_meta_snapshot(&p);
+        }
+        Ok(resp)
+    }
+
     pub(crate) async fn revert_turn_op(
         &self,
         id: String,
@@ -2911,6 +3023,8 @@ impl AppContext {
                         active_tab,
                         promoted_session: Some(child_summary),
                         summary_text: None,
+                        popped_text: None,
+                        banner: None,
                     },
                     tab_msgs,
                     persisted,
@@ -2968,6 +3082,8 @@ impl AppContext {
                 return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
             }
             let mut summary_text = None;
+            let mut popped_text = None;
+            let mut banner = None;
             let mut dirty = true;
             let mut kill_pid: Option<u32> = None;
             let mut clean_cid: Option<String> = None;
@@ -3223,6 +3339,57 @@ impl AppContext {
                         entry.updated_at_ms = now;
                     }
                 }
+                BtwActionRequest::PopQueued { tab_id } => {
+                    let entry = meta.sessions.get_mut(&sid).unwrap();
+                    let Some(t) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
+                    };
+                    if let Some(txt) = t.queued_prompts.pop() {
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
+                        popped_text = Some(txt);
+                        banner = Some("Popped queued /btw prompt".to_string());
+                        meta.idle_notify.notify_waiters();
+                    } else {
+                        dirty = false;
+                        banner = Some("/btw queue is empty".to_string());
+                    }
+                }
+                BtwActionRequest::DropQueued { tab_id } => {
+                    let entry = meta.sessions.get_mut(&sid).unwrap();
+                    let Some(t) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
+                    };
+                    if t.queued_prompts.pop().is_some() {
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
+                        banner = Some("Dropped queued /btw prompt".to_string());
+                        meta.idle_notify.notify_waiters();
+                    } else {
+                        dirty = false;
+                        banner = Some("/btw queue is empty".to_string());
+                    }
+                }
+                BtwActionRequest::ClearQueued { tab_id } => {
+                    let entry = meta.sessions.get_mut(&sid).unwrap();
+                    let Some(t) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
+                    };
+                    let n = t.queued_prompts.len();
+                    if n > 0 {
+                        t.queued_prompts.clear();
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.updated_at_ms = now;
+                        banner = Some(format!(
+                            "Cleared {n} queued /btw prompt{}",
+                            if n == 1 { "" } else { "s" }
+                        ));
+                        meta.idle_notify.notify_waiters();
+                    } else {
+                        dirty = false;
+                        banner = Some("/btw queue is empty".to_string());
+                    }
+                }
                 BtwActionRequest::PromoteTab { .. } => unreachable!(),
             }
 
@@ -3250,6 +3417,8 @@ impl AppContext {
                     active_tab,
                     promoted_session: None,
                     summary_text,
+                    popped_text,
+                    banner,
                 },
                 persisted,
                 kill_pid,

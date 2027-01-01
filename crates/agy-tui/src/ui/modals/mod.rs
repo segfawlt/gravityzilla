@@ -83,9 +83,10 @@ pub fn render_modal(
         AppModal::TriageEditor(te) => {
             render_triage_editor_modal(frame, area, replica, te, th, hit_map)
         }
-        AppModal::ToastInbox { selected_idx } => {
-            render_inbox_overlay(frame, area, replica, *selected_idx, th)
-        }
+        AppModal::ToastInbox {
+            selected_idx,
+            action_idx,
+        } => render_inbox_overlay(frame, area, replica, *selected_idx, *action_idx, th),
         AppModal::KeymapHelp => render_keymap_help_modal(frame, area, view, th),
         AppModal::Elicitation { .. } => {
             if view.fullscreen_board || view.fullscreen_btw {

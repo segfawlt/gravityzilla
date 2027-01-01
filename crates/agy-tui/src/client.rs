@@ -14,9 +14,9 @@ use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, AgyCommandResponse, BootstrapResponse, BtwActionRequest,
     BtwActionResponse, CreateSessionRequest, DialogReplyRequest, FocusSessionRequest,
     FolderCandidateDto, HubEnvelope, LaunchCwdAction, MarkReadRequest, OpenWebChatRequest,
-    PatchSessionModelRequest, PatchTriageRequest, RenameSessionRequest, ResolveLaunchCwdRequest,
-    SendPromptRequest, SetCapabilitiesRequest, TurnRevertResponse, WorkspaceActionRequest,
-    WorkspaceActionResponse,
+    PatchSessionModelRequest, PatchTriageRequest, QueueActionRequest, QueueActionResponse,
+    RenameSessionRequest, ResolveLaunchCwdRequest, SendPromptRequest, SetCapabilitiesRequest,
+    TurnRevertResponse, WorkspaceActionRequest, WorkspaceActionResponse,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -1388,6 +1388,21 @@ impl HubClient {
             Method::POST,
             &format!("/v1/sessions/{encoded}/redo"),
             Some(Bytes::from_static(b"{}")),
+        )
+        .await
+    }
+
+    pub async fn queue_action(
+        &self,
+        session_id: &str,
+        req: &QueueActionRequest,
+    ) -> Result<QueueActionResponse, String> {
+        let encoded = percent_encode_component(session_id);
+        let payload = Self::encode_body(req)?;
+        self.request_json(
+            Method::POST,
+            &format!("/v1/sessions/{encoded}/queue"),
+            Some(payload),
         )
         .await
     }

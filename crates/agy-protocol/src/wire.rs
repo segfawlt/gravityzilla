@@ -342,6 +342,15 @@ pub enum BtwActionRequest {
         #[serde(default)]
         attachments: Vec<AttachmentPayload>,
     },
+    PopQueued {
+        tab_id: String,
+    },
+    DropQueued {
+        tab_id: String,
+    },
+    ClearQueued {
+        tab_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +359,10 @@ pub struct BtwActionResponse {
     pub active_tab: Option<String>,
     pub promoted_session: Option<SessionSummaryLite>,
     pub summary_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popped_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +468,26 @@ pub struct TurnRevertResponse {
     pub reverted_prompts: Vec<RevertedPromptSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_through_msg_id: Option<String>,
+    pub banner: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum QueueActionRequest {
+    PopLast,
+    DropLast,
+    ClearAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueActionResponse {
+    pub session: SessionSummaryLite,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popped_text: Option<String>,
+    #[serde(default)]
+    pub popped_attachments: Vec<AttachmentPayload>,
+    #[serde(default)]
+    pub dropped_count: usize,
     pub banner: String,
 }
 
@@ -826,5 +859,53 @@ mod tests {
             serde_json::from_str::<PatchSessionModelRequest>(&patch_on_json).unwrap(),
             patch_on
         );
+
+        for (req, expected_tag) in [
+            (QueueActionRequest::PopLast, r#""action":"pop_last""#),
+            (QueueActionRequest::DropLast, r#""action":"drop_last""#),
+            (QueueActionRequest::ClearAll, r#""action":"clear_all""#),
+        ] {
+            let json = serde_json::to_string(&req).unwrap();
+            assert!(json.contains(expected_tag), "unexpected json: {json}");
+            assert_eq!(
+                serde_json::from_str::<QueueActionRequest>(&json).unwrap(),
+                req
+            );
+        }
+
+        let qresp = QueueActionResponse {
+            session: SessionSummaryLite::default(),
+            popped_text: Some("follow up".into()),
+            popped_attachments: vec![],
+            dropped_count: 1,
+            banner: "Popped queued prompt to composer".into(),
+        };
+        let qresp_json = serde_json::to_string(&qresp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<QueueActionResponse>(&qresp_json).unwrap(),
+            qresp
+        );
+        let qresp_empty: QueueActionResponse =
+            serde_json::from_str(r#"{"session":{"id":"","title":"","repo_group":"","cwd":""},"banner":"Queue is empty"}"#).unwrap();
+        assert_eq!(qresp_empty.popped_text, None);
+        assert!(qresp_empty.popped_attachments.is_empty());
+        assert_eq!(qresp_empty.dropped_count, 0);
+
+        for req in [
+            BtwActionRequest::PopQueued { tab_id: "btw-1".into() },
+            BtwActionRequest::DropQueued { tab_id: "btw-1".into() },
+            BtwActionRequest::ClearQueued { tab_id: "btw-1".into() },
+        ] {
+            let json = serde_json::to_string(&req).unwrap();
+            assert_eq!(
+                serde_json::from_str::<BtwActionRequest>(&json).unwrap(),
+                req
+            );
+        }
+
+        let legacy_btw_resp: BtwActionResponse =
+            serde_json::from_str(r#"{"tabs":[],"active_tab":null,"promoted_session":null,"summary_text":null}"#).unwrap();
+        assert_eq!(legacy_btw_resp.popped_text, None);
+        assert_eq!(legacy_btw_resp.banner, None);
     }
 }

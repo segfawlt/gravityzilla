@@ -384,11 +384,9 @@ fn model_picker_pin_emits_pin_or_unpin_and_alt_d_denies_dialog() {
         options: vec!["Allow".into(), "Deny".into()],
         created_at_ms: 1,
     });
-    let deny = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 30);
-    assert!(matches!(
-        deny.as_slice(),
-        [HubCommand::ReplyDialog { request_id, choice }] if request_id == "dlg1" && choice == "Deny"
-    ));
+    let del = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 30);
+    assert!(del.is_empty());
+    assert!(matches!(app.modal, AppModal::ConfirmDelete { .. }));
 }
 
 #[test]
@@ -3435,8 +3433,7 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     app.view.composer_editor.enter_insert_mode();
 
-    // 1. Dialog-first: when pending_dialogs is non-empty, Alt+A replies Allow and keeps board closed,
-    // while Alt+Shift+B toggles the board without colliding with the dialog.
+    // 1. Alt+A toggles Session Board even when pending_dialogs is non-empty.
     app.replica.pending_dialogs.push(DialogRequest {
         request_id: "dlg-1".into(),
         toast_id: "toast-1".into(),
@@ -3446,44 +3443,23 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
         options: vec!["Allow".into(), "Deny".into()],
         created_at_ms: 1_000,
     });
-    let dlg_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
-    assert_eq!(
-        dlg_cmds,
-        vec![HubCommand::ReplyDialog {
-            request_id: "dlg-1".into(),
-            choice: "Allow".into(),
-        }]
-    );
-    assert!(!app.view.fullscreen_board);
-    assert!(app.view.composer_editor.text.is_empty());
-
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        1_005,
-    );
+    let open_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    assert!(open_cmds.is_empty());
     assert!(app.view.fullscreen_board);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        1_008,
-    );
+    assert!(app.view.composer_editor.text.is_empty());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_008);
     assert!(!app.view.fullscreen_board);
 
-    // 2. With no pending dialogs (even while composer is in Insert mode), Alt+Shift+B opens board cleanly.
+    // 2. With no pending dialogs (even while composer is in Insert mode), Alt+A opens board cleanly.
     app.replica.pending_dialogs.clear();
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        1_010,
-    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_010);
     assert!(app.view.fullscreen_board);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
     assert!(app.view.composer_editor.text.is_empty());
 
-    // 3. Pressing Alt+Shift+B again returns to CenterComposer and closes board.
-    let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
-        1_020,
-    );
+    // 3. Pressing Alt+A again returns to CenterComposer and closes board.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_020);
     assert!(!app.view.fullscreen_board);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
 }
@@ -3841,13 +3817,13 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
 
-    // (a) Alt+Shift+B board exit clears margin peek state.
+    // (a) Alt+A board exit clears margin peek state.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 4;
     let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
         1_000,
     );
     assert!(!app.view.fullscreen_board);
@@ -4053,8 +4029,8 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     assert!(!app.view.board_margin_peek_open);
     assert!(peek_q.is_empty());
 
-    // Exiting via Alt+Shift+B emits MarkRead once for the hydrated unread session.
-    let alt_a_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_100);
+    // Exiting via Alt+A emits MarkRead once for the hydrated unread session.
+    let alt_a_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_100);
     assert!(!app.view.fullscreen_board);
     assert!(matches!(
         alt_a_cmds.as_slice(),
@@ -4065,7 +4041,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via Esc -> emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_110);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_110);
     assert!(app.view.fullscreen_board);
     let esc_cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_120);
     assert!(!app.view.fullscreen_board);
@@ -4078,7 +4054,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via q -> emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_130);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_130);
     assert!(app.view.fullscreen_board);
     let q_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 1_140);
     assert!(!app.view.fullscreen_board);
@@ -4090,9 +4066,9 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    // Alt+Shift+B -> Alt+F (fullscreen_btw covers chat) emits zero MarkRead; exiting fullscreen_btw
+    // Alt+A -> Alt+F (fullscreen_btw covers chat) emits zero MarkRead; exiting fullscreen_btw
     // via Alt+F, Esc, or Ctrl+C reveals chat and emits MarkRead once.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_142);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_142);
     let btw_open = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_143);
     assert!(!app.view.fullscreen_board);
     assert!(app.view.fullscreen_btw);
@@ -4107,7 +4083,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_145);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_145);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_146);
     app.set_focus(FocusPane::RightDock);
     app.view.btw_editor.enter_normal_mode();
@@ -4121,7 +4097,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_148);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_148);
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_149);
     let btw_close_ctrl_c =
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_149);
@@ -4135,7 +4111,7 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
     ));
 
     // Reopen and exit via foreign FocusSession { focus_composer: true } onto already-hydrated session.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_150);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_150);
     assert!(app.view.fullscreen_board);
     let focus_cmds = app.apply_envelope(
         HubEnvelope {
@@ -4163,13 +4139,13 @@ fn board_hidden_chat_suppresses_mark_read_until_board_exits() {
         }] if session_id == &s1.id
     ));
 
-    // Once marked read, reopening and exiting Alt+Shift+B emits zero MarkRead.
+    // Once marked read, reopening and exiting Alt+A emits zero MarkRead.
     let s1_mut = app.replica.sessions.get_mut(&s1.id).unwrap();
     s1_mut.unread_done = false;
     s1_mut.last_read_seq = 10;
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_170);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_170);
     let already_read_exit =
-        app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT), 1_180);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_180);
     assert!(!app.view.fullscreen_board);
     assert!(already_read_exit.is_empty());
 }
@@ -4565,9 +4541,9 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     let cmds_x = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_100);
     assert!(!cmds_x.iter().any(|c| matches!(c, HubCommand::ArchiveSession(_))));
 
-    // Pressing Alt+Shift+B while fullscreen_btw is true clears fullscreen_btw and opens Board.
+    // Pressing Alt+A while fullscreen_btw is true clears fullscreen_btw and opens Board.
     let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
         1_150,
     );
     assert!(app.view.fullscreen_board);
@@ -4581,7 +4557,7 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
 
     // Re-open Board and check board_only ignores fullscreen_btw toggle.
     let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
         1_200,
     );
     app.view.board_only = true;
@@ -5282,7 +5258,7 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s2.id.clone());
     let _ = app.handle_key(
-        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
         1_000,
     );
     assert!(app.view.fullscreen_board);
@@ -5351,7 +5327,7 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
 fn board_alt_a_prioritizes_actionable_1st_and_needs_decision_over_open_chat() {
     use agy_protocol::triage::BoardDisposition;
 
-    let alt_a = || KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
 
     // 1. NeedsDecision (WaitingInput) beats open chat in Running.
     let mut running = sample_session("run-1", 1, "Running chat");
@@ -5453,7 +5429,7 @@ fn board_alt_a_empty_queue_fallbacks_ltree_and_scroll_reset() {
     use agy_protocol::triage::BoardDisposition;
     use ratatui::{Terminal, backend::TestBackend};
 
-    let alt_a = || KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+    let alt_a = || KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
 
     // 1. Empty NeedsDecision and no [1ST]: open visible chat wins.
     let mut alpha_done = sample_session("a-done", 1, "Alpha done");
@@ -9976,10 +9952,10 @@ fn board_leader_dynamic_back_to_chat_and_triage_hitboxes() {
         )
     };
 
-    // Default toggle_session_board renders Alt+Shift+B and clicking exits board.
+    // Default toggle_session_board renders Alt+A and clicking exits board.
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_000);
     let txt = render_screen(&mut term, &mut app);
-    assert!(txt.contains("Alt+Shift+B Back to chat"), "got: {txt}");
+    assert!(txt.contains("Alt+A Back to chat"), "got: {txt}");
     let later_hit = app
         .view
         .hit_map
@@ -10020,11 +9996,10 @@ fn board_leader_dynamic_back_to_chat_and_triage_hitboxes() {
         .leader_hitboxes
         .iter()
         .find(|(_, ev)| {
-            ev.code == KeyCode::Char('B')
-                && ev.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            ev.code == KeyCode::Char('a') && ev.modifiers == KeyModifiers::ALT
         })
         .map(|(r, _)| *r)
-        .expect("Alt+Shift+B hitbox");
+        .expect("Alt+A hitbox");
     let _ = click(&mut app, back_hit, 1_025);
     assert!(!app.view.fullscreen_board);
 
@@ -10064,7 +10039,7 @@ fn global_alt_shift_conflict_chords_and_delete_bypass() {
     );
     assert_eq!(app.modal, AppModal::None);
 
-    // With pending_dialogs active, Alt+D replies Deny while Alt+Shift+D opens ConfirmDelete.
+    // With pending_dialogs active, Alt+D directly opens ConfirmDelete (no dialog hijack).
     app.replica.pending_dialogs.push(DialogRequest {
         request_id: "dlg-d".into(),
         toast_id: "toast-d".into(),
@@ -10074,15 +10049,13 @@ fn global_alt_shift_conflict_chords_and_delete_bypass() {
         options: vec!["Allow".into(), "Deny".into()],
         created_at_ms: 1_030,
     });
-    let deny_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 1_035);
-    assert_eq!(
-        deny_cmds,
-        vec![HubCommand::ReplyDialog {
-            request_id: "dlg-d".into(),
-            choice: "Deny".into(),
-        }]
-    );
-    assert_eq!(app.modal, AppModal::None);
+    let alt_d_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 1_035);
+    assert!(alt_d_cmds.is_empty());
+    assert!(matches!(
+        app.modal,
+        AppModal::ConfirmDelete { ref targets } if targets == &vec![(s1.id.clone(), "Main".to_string(), s1.rev)]
+    ));
+    app.modal = AppModal::None;
 
     let del_cmds = app.handle_key(
         KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT | KeyModifiers::SHIFT),
@@ -13358,4 +13331,419 @@ fn btw_tab_resolution_scopes_to_viewed_session_falls_back_and_restores_failed_pr
         app.view.btw_drafts.get(&s1.id).map(|(t, _)| t.as_str()),
         Some("other session failed")
     );
+}
+
+#[test]
+fn queue_up_leader_slash_btw_merge_and_preview_chips() {
+    use agy_protocol::session::AttachmentPayload;
+    use agy_protocol::wire::{BtwActionResponse, QueueActionRequest, QueueActionResponse};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.phase = SessionPhase::Working;
+    s1.queued_prompts = vec!["first task".into(), "second task\nline two".into()];
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.active_detail = Some(agy_protocol::session::SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1.clone(),
+        messages: Vec::new(),
+        total_messages: 0,
+        has_older: false,
+        full_margin: agy_protocol::session::MarginSummary::default(),
+        btw_tabs: vec![agy_protocol::session::BtwTab {
+            id: "btw-1".into(),
+            index: 1,
+            model_name: "Neon".into(),
+            messages: Vec::new(),
+            working: true,
+            queued_prompts: vec!["btw queued item".into()],
+            conversation_id: None,
+        }],
+        active_btw_tab: Some("btw-1".into()),
+        reverted_prompts: Vec::new(),
+        compacted_through_msg_id: None,
+    });
+
+    // Empty composer + Insert mode Up pops queued prompt.
+    app.view.composer_editor.enter_insert_mode();
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_000);
+    assert_eq!(
+        cmds,
+        vec![HubCommand::QueueAction {
+            session_id: s1.id.clone(),
+            req: QueueActionRequest::PopLast,
+        }]
+    );
+
+    // Vim Normal mode Up does NOT pop.
+    app.view.composer_editor.enter_normal_mode();
+    let cmds_norm = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_010);
+    assert!(cmds_norm.is_empty());
+
+    // Non-empty composer Up does NOT pop.
+    app.view.composer_editor.enter_insert_mode();
+    app.view.composer_editor.set_text("draft text");
+    let cmds_draft = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_020);
+    assert!(cmds_draft.is_empty());
+
+    // history_idx.is_some() Up does NOT pop even if text happens to be empty.
+    app.view.composer_editor.set_text("");
+    app.view.composer_editor.history_idx = Some(0);
+    let cmds_hist = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_030);
+    assert!(cmds_hist.is_empty());
+    app.view.composer_editor.history_idx = None;
+
+    // Applying QueueActionResponse merges non-empty draft + attachments and preserves undo.
+    let existing_att = AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: "draft.png".into(),
+        base64_data: "BBBB".into(),
+    };
+    let popped_att = AttachmentPayload {
+        mime_type: "image/png".into(),
+        filename: "queued.png".into(),
+        base64_data: "AAAA".into(),
+    };
+    app.view.composer_editor.set_text("my draft");
+    app.view.queued_attachments = vec![existing_att.clone()];
+    let mut updated = s1.clone();
+    updated.queued_prompts = vec!["first task".into()];
+    app.apply_queue_action_response(
+        &s1.id,
+        QueueActionResponse {
+            session: updated,
+            popped_text: Some("popped text".into()),
+            popped_attachments: vec![popped_att.clone()],
+            dropped_count: 1,
+            banner: "Popped queued prompt to composer".into(),
+        },
+    );
+    assert_eq!(app.view.composer_editor.text, "popped text\nmy draft");
+    assert_eq!(app.view.composer_editor.cursor, "popped text".len());
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    assert_eq!(app.view.queued_attachments[0].filename, "queued.png");
+    assert_eq!(app.view.queued_attachments[1].filename, "draft.png");
+    assert!(app.view.composer_editor.undo());
+    assert_eq!(app.view.composer_editor.text, "my draft");
+
+    // Ctrl+C clears both text and restored attachments before escalating to CancelTurn.
+    app.view.composer_editor.set_text("popped text");
+    let c1 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_040);
+    assert!(c1.is_empty());
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+    let c2 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_050);
+    assert_eq!(c2, vec![HubCommand::CancelTurn(s1.id.clone())]);
+
+    // Leader e / E emit QueueAction PopLast / DropLast on ACP session.
+    app.replica.sessions.get_mut(&s1.id).unwrap().queued_prompts =
+        vec!["first task".into(), "second task\nline two".into()];
+    let le = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        1_060,
+    );
+    assert_eq!(
+        le,
+        vec![HubCommand::QueueAction {
+            session_id: s1.id.clone(),
+            req: QueueActionRequest::PopLast,
+        }]
+    );
+    let l_drop = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT),
+        1_070,
+    );
+    assert_eq!(
+        l_drop,
+        vec![HubCommand::QueueAction {
+            session_id: s1.id.clone(),
+            req: QueueActionRequest::DropLast,
+        }]
+    );
+
+    // /queue commands dispatch expected QueueAction variants.
+    for (raw, expected) in [
+        ("/queue", QueueActionRequest::PopLast),
+        ("/queue edit", QueueActionRequest::PopLast),
+        ("/queue drop", QueueActionRequest::DropLast),
+        ("/queue clear", QueueActionRequest::ClearAll),
+    ] {
+        app.view.composer_editor.set_text(raw);
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_080);
+        assert_eq!(
+            cmds,
+            vec![HubCommand::QueueAction {
+                session_id: s1.id.clone(),
+                req: expected,
+            }],
+            "{raw} mismatch"
+        );
+    }
+
+    // Leader e on Gemini Web session still dispatches Gw(Save).
+    let mut gw = sample_session("gw1", 2, "Web");
+    gw.provider = agy_protocol::session::ProviderKind::GeminiWebTasks;
+    app.replica.sessions.insert(gw.id.clone(), gw.clone());
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(gw.id.clone());
+    let gw_e = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        1_090,
+    );
+    assert_eq!(
+        gw_e,
+        vec![HubCommand::AgyCommand(agy_protocol::wire::AgyCommandRequest::GwSave)]
+    );
+
+    // Switch back to s1 and verify /btw Up, merge, Ctrl+C, and Leader e/E.
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+    app.view.btw_editor.enter_insert_mode();
+    let btw_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 1_100);
+    assert_eq!(
+        btw_up,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::PopQueued {
+                tab_id: "btw-1".into(),
+            },
+        }]
+    );
+    app.view.btw_editor.set_text("side draft");
+    app.apply_btw_action_response(
+        &s1.id,
+        BtwActionResponse {
+            tabs: vec![agy_protocol::session::BtwTab {
+                id: "btw-1".into(),
+                index: 1,
+                model_name: "Neon".into(),
+                messages: Vec::new(),
+                working: true,
+                queued_prompts: vec!["btw preview check".into()],
+                conversation_id: None,
+            }],
+            active_tab: Some("btw-1".into()),
+            promoted_session: None,
+            summary_text: None,
+            popped_text: Some("btw popped".into()),
+            banner: Some("Popped queued /btw prompt".into()),
+        },
+    );
+    assert_eq!(app.view.btw_editor.text, "btw popped\nside draft");
+    let btw_cc = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 1_110);
+    assert!(btw_cc.is_empty());
+    assert!(app.view.btw_editor.is_empty());
+    assert_eq!(app.view.focus, FocusPane::RightDock);
+    let btw_le = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        1_120,
+    );
+    assert_eq!(
+        btw_le,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::PopQueued {
+                tab_id: "btw-1".into(),
+            },
+        }]
+    );
+
+    // Render checks: chat queued preview chip, /btw queued preview chip, and 100x30 Leader modal.
+    app.view.status_banner = None;
+    app.set_focus(FocusPane::CenterComposer);
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &AppModal::None, &theme, 1_200);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(screen.contains("[2 queued]"), "missing chat [2 queued] chip");
+    assert!(screen.contains("second task line two"), "missing chat queued preview");
+    assert!(screen.contains("↑ edit"), "missing chat ↑ edit hint");
+    assert!(screen.contains("btw preview check"), "missing /btw queued preview");
+
+    let mut narrow_term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let leader_modal = AppModal::Leader { group_filter: None };
+    narrow_term
+        .draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &leader_modal, &theme, 1_210);
+        })
+        .unwrap();
+    let nbuf = narrow_term.backend().buffer();
+    let nscreen: String = (0..nbuf.area.height)
+        .flat_map(|y| (0..nbuf.area.width).map(move |x| nbuf[(x, y)].symbol()))
+        .collect();
+    assert!(nscreen.contains("Stop task"), "Leader missing Stop task");
+    assert!(nscreen.contains("Edit queued"), "Leader missing Edit queued");
+    assert!(nscreen.contains("Drop queued"), "Leader missing Drop queued");
+    assert!(nscreen.contains("View media"), "Leader clipped View media at 100x30");
+}
+
+#[test]
+fn toast_inbox_jk_navigates_permission_actions_and_leader_ad_not_hijacked() {
+    use agy_protocol::session::{ToastAction, ToastRecord, ToastSeverity};
+    use agy_protocol::wire::ActionReplyRequest;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.replica.pending_dialogs.push(DialogRequest {
+        request_id: "dlg-perm".into(),
+        toast_id: "toast-perm".into(),
+        session_id: s1.id.to_string(),
+        title: "Tool permission required".into(),
+        prompt: "Run rm?".into(),
+        options: vec!["Allow".into(), "Deny".into()],
+        created_at_ms: 100,
+    });
+    app.replica.toast_inbox.push(ToastRecord {
+        id: "toast-perm".into(),
+        dedupe_key: Some("dialog:dlg-perm".into()),
+        session_id: Some(s1.id.to_string()),
+        severity: ToastSeverity::ActionRequired,
+        title: "Tool permission required".into(),
+        body: "Run rm?".into(),
+        progress_pct: None,
+        repeat_count: 1,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+        expires_at_ms: None,
+        actions: vec![
+            ToastAction {
+                id: "opt_0".into(),
+                label: "Allow".into(),
+                hotkey_hint: None,
+                dialog_request_id: Some("dlg-perm".into()),
+                undo_token: None,
+            },
+            ToastAction {
+                id: "opt_1".into(),
+                label: "Deny".into(),
+                hotkey_hint: None,
+                dialog_request_id: Some("dlg-perm".into()),
+                undo_token: None,
+            },
+        ],
+        resolved: false,
+    });
+
+    // Open Toast Inbox via Alt+I -> starts at (0, 0).
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT), 1_000);
+    assert!(matches!(
+        app.modal,
+        AppModal::ToastInbox {
+            selected_idx: 0,
+            action_idx: 0
+        }
+    ));
+
+    // Render check shows both Allow and Deny plus j/k hint.
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| {
+        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &theme, 1_005);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
+        .collect();
+    assert!(screen.contains("Allow"), "inbox missing Allow: {screen}");
+    assert!(screen.contains("Deny"), "inbox missing Deny: {screen}");
+    assert!(
+        screen.contains("j/k move · Enter run action · Esc close"),
+        "inbox missing j/k footer: {screen}"
+    );
+
+    // Enter triggers opt_0 (Allow) and auto-closes Toast Inbox.
+    let c0 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_010);
+    assert_eq!(
+        c0,
+        vec![HubCommand::ReplyToastAction {
+            toast_id: "toast-perm".into(),
+            req: ActionReplyRequest {
+                action_id: "opt_0".into(),
+                undo_token: None,
+            },
+        }]
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    // Reopen, j moves to Deny (action_idx: 1), Enter triggers opt_1 and closes modal.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT), 1_012);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_015);
+    let c1 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_020);
+    assert_eq!(
+        c1,
+        vec![HubCommand::ReplyToastAction {
+            toast_id: "toast-perm".into(),
+            req: ActionReplyRequest {
+                action_id: "opt_1".into(),
+                undo_token: None,
+            },
+        }]
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    // Reopen, j -> k -> l -> h moves between actions.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT), 1_022);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_023);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 1_025);
+    assert!(matches!(
+        app.modal,
+        AppModal::ToastInbox {
+            selected_idx: 0,
+            action_idx: 0
+        }
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), 1_030);
+    assert!(matches!(
+        app.modal,
+        AppModal::ToastInbox {
+            selected_idx: 0,
+            action_idx: 1
+        }
+    ));
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 1_035);
+    assert!(matches!(
+        app.modal,
+        AppModal::ToastInbox {
+            selected_idx: 0,
+            action_idx: 0
+        }
+    ));
+
+    // Close inbox; Leader a attaches and Leader d opens ConfirmDelete despite pending_dialogs.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 1_040);
+    assert_eq!(app.modal, AppModal::None);
+    let la = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        1_045,
+    );
+    assert!(la.is_empty());
+    assert_eq!(app.view.composer_editor.text, "/attach ");
+    let ld = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        1_050,
+    );
+    assert!(ld.is_empty());
+    assert!(matches!(app.modal, AppModal::ConfirmDelete { .. }));
 }

@@ -1661,15 +1661,52 @@ fn render_btw_body(
             );
         }
         if !tab.queued_prompts.is_empty() {
-            let txt = format!("[{} queued]", tab.queued_prompts.len());
-            push_btw_simple(
-                &mut rows,
-                Line::from(Span::styled(
-                    txt.clone(),
-                    Style::default().fg(to_ratatui_color(p.alert_amber)),
-                )),
-                txt,
-            );
+            let prefix = format!("[{} queued]", tab.queued_prompts.len());
+            if area.width >= 22
+                && let Some(last) = tab.queued_prompts.last()
+            {
+                let clean = strip_ansi_and_controls(last)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let suffix = " · ↑ edit";
+                let avail = (area.width as usize)
+                    .saturating_sub(prefix.width() + suffix.width() + 3);
+                if avail >= 6 {
+                    let preview = trunc_to_width(&clean, avail);
+                    let rest = format!(" \"{preview}\"{suffix}");
+                    let plain = format!("{prefix}{rest}");
+                    push_btw_simple(
+                        &mut rows,
+                        Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default().fg(to_ratatui_color(p.alert_amber)),
+                            ),
+                            Span::styled(rest, th.muted_style()),
+                        ]),
+                        plain,
+                    );
+                } else {
+                    push_btw_simple(
+                        &mut rows,
+                        Line::from(Span::styled(
+                            prefix.clone(),
+                            Style::default().fg(to_ratatui_color(p.alert_amber)),
+                        )),
+                        prefix,
+                    );
+                }
+            } else {
+                push_btw_simple(
+                    &mut rows,
+                    Line::from(Span::styled(
+                        prefix.clone(),
+                        Style::default().fg(to_ratatui_color(p.alert_amber)),
+                    )),
+                    prefix,
+                );
+            }
         }
     } else {
         let txt = "Side-chat ready (/btw <msg>)";

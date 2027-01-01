@@ -140,12 +140,12 @@ fn is_default_gw_action_bar(s: &str) -> bool {
 }
 
 fn default_toggle_session_board() -> String {
-    "alt+shift+b".to_string()
+    "alt+a".to_string()
 }
 
 fn is_default_toggle_session_board(s: &str) -> bool {
     let t = s.trim();
-    t.is_empty() || t.eq_ignore_ascii_case("alt+shift+b")
+    t.is_empty() || t.eq_ignore_ascii_case("alt+a")
 }
 
 fn default_keymap_help() -> String {
@@ -196,7 +196,9 @@ pub struct PiKeymapsConfig {
     pub prev_model: String,
     pub cycle_effort: String,
     pub toast_inbox: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub toast_allow: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub toast_deny: String,
     pub toast_undo: String,
     pub web_chats: String,
@@ -257,8 +259,8 @@ impl Default for PiKeymapsConfig {
             prev_model: "alt+[".to_string(),
             cycle_effort: "alt+m".to_string(),
             toast_inbox: "alt+i".to_string(),
-            toast_allow: "alt+a".to_string(),
-            toast_deny: "alt+d".to_string(),
+            toast_allow: String::new(),
+            toast_deny: String::new(),
             toast_undo: "alt+z".to_string(),
             web_chats: "alt+w".to_string(),
             model_lock: String::new(),
@@ -370,14 +372,11 @@ impl PiAgyConfig {
             gw_action_bar.to_string()
         };
         let toggle_session_board = self.keymaps.toggle_session_board.trim();
-        let board_collides_allow = toggle_session_board.eq_ignore_ascii_case("alt+a")
-            && self.keymaps.toast_allow.trim().eq_ignore_ascii_case("alt+a");
-        self.keymaps.toggle_session_board =
-            if toggle_session_board.is_empty() || board_collides_allow {
-                default_toggle_session_board()
-            } else {
-                toggle_session_board.to_string()
-            };
+        self.keymaps.toggle_session_board = if toggle_session_board.is_empty() {
+            default_toggle_session_board()
+        } else {
+            toggle_session_board.to_string()
+        };
         let keymap_help = self.keymaps.keymap_help.trim();
         self.keymaps.keymap_help = if keymap_help.is_empty() {
             default_keymap_help()
@@ -397,6 +396,8 @@ impl PiAgyConfig {
             revert_turn.to_string()
         };
         self.keymaps.model_lock.clear();
+        self.keymaps.toast_allow.clear();
+        self.keymaps.toast_deny.clear();
     }
 
     pub fn normalized(mut self) -> Self {
@@ -516,7 +517,7 @@ mod tests {
         assert_eq!(parsed.auto_compact.crit_pct, None);
         assert_eq!(parsed.session_mux.sidebar_width, None);
         assert_eq!(parsed.margin_overview.sidebar_width, None);
-        assert_eq!(parsed.keymaps.toggle_session_board, "alt+shift+b");
+        assert_eq!(parsed.keymaps.toggle_session_board, "alt+a");
         assert_eq!(parsed.keymaps.keymap_help, "alt+shift+k");
         assert_eq!(parsed.keymaps.cancel_turn, "alt+c");
 
@@ -527,30 +528,32 @@ mod tests {
         assert!(!serialized.contains("toggleSessionBoard"));
         assert!(!serialized.contains("keymapHelp"));
         assert!(!serialized.contains("cancelTurn"));
+        assert!(!serialized.contains("toastAllow"));
+        assert!(!serialized.contains("toastDeny"));
 
         let legacy_keymaps: PiKeymapsConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy_keymaps.toggle_session_board, "alt+shift+b");
+        assert_eq!(legacy_keymaps.toggle_session_board, "alt+a");
         assert_eq!(legacy_keymaps.keymap_help, "alt+shift+k");
         assert_eq!(legacy_keymaps.cancel_turn, "alt+c");
+        assert!(legacy_keymaps.toast_allow.is_empty());
+        assert!(legacy_keymaps.toast_deny.is_empty());
 
-        let mut migrated = PiAgyConfig::default();
-        migrated.keymaps.toggle_session_board = "alt+a".to_string();
-        migrated.normalize();
-        assert_eq!(migrated.keymaps.toggle_session_board, "alt+shift+b");
+        let mut legacy_with_dialog_keys: PiAgyConfig = serde_json::from_str(
+            r#"{"keymaps":{"toastAllow":"alt+a","toastDeny":"alt+d"}}"#,
+        )
+        .unwrap();
+        legacy_with_dialog_keys.normalize();
+        assert_eq!(legacy_with_dialog_keys.keymaps.toggle_session_board, "alt+a");
+        assert!(legacy_with_dialog_keys.keymaps.toast_allow.is_empty());
+        assert!(legacy_with_dialog_keys.keymaps.toast_deny.is_empty());
+        let cleaned_json = serde_json::to_string(&legacy_with_dialog_keys).unwrap();
+        assert!(!cleaned_json.contains("toastAllow"));
+        assert!(!cleaned_json.contains("toastDeny"));
 
         let mut custom_non_colliding = PiAgyConfig::default();
         custom_non_colliding.keymaps.toggle_session_board = "ctrl+b".to_string();
         custom_non_colliding.normalize();
         assert_eq!(custom_non_colliding.keymaps.toggle_session_board, "ctrl+b");
-
-        let mut custom_board_no_allow_collision = PiAgyConfig::default();
-        custom_board_no_allow_collision.keymaps.toast_allow = "alt+y".to_string();
-        custom_board_no_allow_collision.keymaps.toggle_session_board = "alt+a".to_string();
-        custom_board_no_allow_collision.normalize();
-        assert_eq!(
-            custom_board_no_allow_collision.keymaps.toggle_session_board,
-            "alt+a"
-        );
 
         let mut custom = PiAgyConfig::default();
         custom.keymaps.cancel_turn = "ctrl+x".to_string();

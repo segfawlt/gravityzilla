@@ -22,6 +22,7 @@ pub(super) fn render_inbox_overlay(
     area: Rect,
     replica: &ReplicaStore,
     selected_idx: usize,
+    action_idx: usize,
     th: &ThemeStyles,
 ) {
     let p = &th.palette;
@@ -41,12 +42,16 @@ pub(super) fn render_inbox_overlay(
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
     let sel = selected_idx.min(replica.toast_inbox.len().saturating_sub(1));
-    let (start, slice) = slice_visible_window(&replica.toast_inbox, sel, chunks[0].height as usize);
     let row_w = chunks[0].width as usize;
-    let mut lines = Vec::new();
-    for (off, rec) in slice.iter().enumerate() {
-        let idx = start + off;
-        let st = if idx == sel {
+    let mut all_lines = Vec::new();
+    let mut focused_row = 0usize;
+    for (idx, rec) in replica.toast_inbox.iter().enumerate() {
+        let has_actions = !rec.resolved && !rec.actions.is_empty();
+        let header_selected = idx == sel && !has_actions;
+        if header_selected {
+            focused_row = all_lines.len();
+        }
+        let st = if header_selected {
             th.selected_style()
         } else {
             th.modal_style()
@@ -64,19 +69,45 @@ pub(super) fn render_inbox_overlay(
             Span::styled("▎", Style::default().fg(th.toast_color(rec.severity))),
             Span::raw(body_txt),
         ]);
-        let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
-        lines.push(padded);
+        let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, header_selected);
+        all_lines.push(padded);
+
+        if has_actions {
+            let clamped_action = action_idx.min(rec.actions.len() - 1);
+            for (a_idx, act) in rec.actions.iter().enumerate() {
+                let is_focused = idx == sel && a_idx == clamped_action;
+                if is_focused {
+                    focused_row = all_lines.len();
+                }
+                let marker = if is_focused { "   ▸ " } else { "     " };
+                let label = trunc_to_width(
+                    &format!("{marker}{}", strip_ansi_and_controls(&act.label)),
+                    row_w,
+                );
+                let act_st = if is_focused {
+                    th.selected_style()
+                } else {
+                    th.modal_style()
+                };
+                let (act_line, _) =
+                    pad_line_full_width(Line::from(label), row_w, act_st, p.no_bg, is_focused);
+                all_lines.push(act_line);
+            }
+        }
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
+    let (_, slice) = slice_visible_window(&all_lines, focused_row, chunks[0].height as usize);
+    let lines = if slice.is_empty() {
+        vec![Line::from(Span::styled(
             "Inbox empty",
             th.modal_muted_style(),
-        )));
-    }
+        ))]
+    } else {
+        slice.to_vec()
+    };
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), chunks[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Enter run action · Esc close",
+            "j/k move · Enter run action · Esc close",
             th.modal_muted_style(),
         )))
         .style(th.modal_style()),
@@ -107,7 +138,7 @@ pub(super) fn render_keymap_help_modal(
         Line::from(format!("Toggle /btw:  {} (Alt+1-9 tabs)", km.toggle_btw)),
         Line::from(format!("Full /btw:    {}", km.fullscreen_btw)),
         Line::from(format!("Stop task:    {} (/stop)", km.cancel_turn)),
-        Line::from(format!("Revert turn:  {} (/redo)", km.revert_turn)),
+        Line::from(format!("Revert turn:  {} (/redo) · Up /queue", km.revert_turn)),
         Line::from(""),
         Line::from(Span::styled(
             format!("Session Board ({} / --board)", km.toggle_session_board),

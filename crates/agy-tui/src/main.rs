@@ -300,6 +300,12 @@ async fn execute_hub_command(
             Ok(resp) => app.apply_turn_revert_response(&id, resp),
             Err(err) => set_error(app, err),
         },
+        HubCommand::QueueAction { session_id, req } => {
+            match client.queue_action(session_id.as_str(), &req).await {
+                Ok(resp) => app.apply_queue_action_response(&session_id, resp),
+                Err(err) => set_error(app, err),
+            }
+        }
         HubCommand::PatchModel { session_id, req } => {
             let (seen_latest, res) = client
                 .patch_model_cas_with_retry(session_id.as_str(), &req)

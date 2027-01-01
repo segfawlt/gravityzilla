@@ -120,6 +120,7 @@ pub enum AppModal {
     TriageEditor(TriageEditorState),
     ToastInbox {
         selected_idx: usize,
+        action_idx: usize,
     },
     KeymapHelp,
     Elicitation {

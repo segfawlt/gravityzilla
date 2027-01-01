@@ -8,7 +8,7 @@ use crate::routers::{
     create_session_operator, delete_session, events_sse, focus_session_operator, get_config,
     get_folders, get_peer_detail_operator, get_peers_operator, get_session, get_session_margin,
     get_web_chats, health, mark_session_read, open_web_chat, patch_model, patch_triage_operator,
-    pin_model, rename_session, reply_dialog, reply_elicitation, resolve_launch_cwd_handler,
+    pin_model, queue_action, rename_session, reply_dialog, reply_elicitation, resolve_launch_cwd_handler,
     send_prompt, set_capabilities, toast_action, unarchive_session, unpin_model, update_config,
     workspaces, revert_turn, redo_turn,
 };
@@ -36,6 +36,7 @@ pub fn build_operator_unix_router(ctx: AppContext) -> Router {
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/v1/sessions/{id}/revert", post(revert_turn))
         .route("/v1/sessions/{id}/redo", post(redo_turn))
+        .route("/v1/sessions/{id}/queue", post(queue_action))
         .route("/v1/sessions/{id}/model", patch(patch_model))
         .route(
             "/v1/sessions/{id}/btw",
