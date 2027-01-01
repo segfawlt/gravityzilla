@@ -464,10 +464,20 @@ fn apply_drag_highlight(frame: &mut Frame, sel: &PaneDragSelection, hit_map: &Ui
     {
         return;
     }
+    let source = if hit_map.pane_doc_lines[pane_idx].is_empty() {
+        &hit_map.pane_lines[pane_idx]
+    } else {
+        &hit_map.pane_doc_lines[pane_idx]
+    };
+    if source.is_empty() || !sel.extract_text(source).chars().any(|c| !c.is_whitespace()) {
+        return;
+    }
     let vis_start = hit_map.pane_visible_start[pane_idx];
+    let visible_doc_rows =
+        source.len().saturating_sub(vis_start).min(usize::from(rect.height)) as u16;
     let buf = frame.buffer_mut();
     let max_x = rect.x.saturating_add(rect.width).min(buf.area.width);
-    let max_y = rect.y.saturating_add(rect.height).min(buf.area.height);
+    let max_y = rect.y.saturating_add(visible_doc_rows).min(buf.area.height);
     for y in rect.y..max_y {
         for x in rect.x..max_x {
             if sel.contains_cell_at_in(rect, x, y, vis_start) {

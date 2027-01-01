@@ -109,8 +109,15 @@ pub(crate) fn apply_frame_output(app: &mut App, output: FrameOutput) {
         } else if live != old {
             app.view.drag_selection.bounds = live;
             let max_row = live.y.saturating_add(live.height - 1);
-            app.view.drag_selection.head_row =
-                app.view.drag_selection.head_row.clamp(live.y, max_row);
+            if !app.view.drag_selection.has_dragged
+                && (app.view.drag_selection.anchor_row < live.y
+                    || app.view.drag_selection.anchor_row > max_row)
+            {
+                app.view.drag_selection.active = false;
+            } else {
+                app.view.drag_selection.head_row =
+                    app.view.drag_selection.head_row.clamp(live.y, max_row);
+            }
         }
     }
     if let Some(max) = output.margin_max_scroll {

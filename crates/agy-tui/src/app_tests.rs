@@ -6932,10 +6932,10 @@ fn pane_click_and_drag_copy_only_after_moving() {
     assert_eq!(drag_cmds, vec![HubCommand::CopyOsc52("hello".into())]);
     assert!(!app.view.drag_selection.active);
 
-    // 5. Fast drag without intermediate Drag events still copies.
+    // 5. Bare Down -> Up across cells without Drag or Scroll must not copy.
     let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_080);
     let fast_cmds = app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col + 4, row), 1_090);
-    assert_eq!(fast_cmds, vec![HubCommand::CopyOsc52("hello".into())]);
+    assert!(fast_cmds.is_empty(), "bare Down->Up without Drag must not copy: {fast_cmds:?}");
     assert!(!app.view.drag_selection.active);
 
     // 6. Edge outward drag clamped back to anchor does not highlight or copy.
@@ -10994,6 +10994,10 @@ fn copy_tooltip_dismisses_on_scroll_and_pointer_drags_clear_on_cancel_or_esc() {
         mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, center.y + 2),
         1_000,
     );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), center.x + 12, center.y + 2),
+        1_005,
+    );
     let cmds = app.handle_mouse_at(
         mouse(MouseEventKind::Up(MouseButton::Left), center.x + 12, center.y + 2),
         1_010,
@@ -12524,4 +12528,667 @@ fn chat_composer_word_wraps_and_preserves_visual_selection() {
     assert_eq!((vis_row2, vis_col2), (1, 1));
     assert!(vis_lines2[0].spans.iter().any(|s| s.content == "the " && s.style == th.selected_style()));
     assert!(vis_lines2[1].spans.iter().any(|s| s.content == "en" && s.style == th.selected_style()));
+}
+
+#[test]
+fn blank_area_clicks_and_jitter_never_highlight_or_copy_across_panes() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Short")]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "short line".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+            telemetry: None,
+        }];
+    }
+    app.view.show_left_sidebar = true;
+    app.view.show_right_dock = true;
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let reversed_cells = |term: &Terminal<TestBackend>, rect: ratatui::layout::Rect| {
+        let buf = term.backend().buffer();
+        let mut cells = Vec::new();
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width) {
+                if buf[(x, y)].modifier.contains(Modifier::REVERSED) {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    let assert_blank_click_inert = |term: &mut Terminal<TestBackend>,
+                                    app: &mut App,
+                                    pane_idx: usize,
+                                    label: &str| {
+        render_once(term, app);
+        let rect = app.view.hit_map.pane_rects[pane_idx];
+        let doc_len = app.view.hit_map.pane_doc_lines[pane_idx].len();
+        assert!(
+            doc_len < usize::from(rect.height),
+            "{label}: expected blank rows below doc_len={doc_len} in rect={rect:?}"
+        );
+        let blank_row = rect.y + (doc_len as u16) + 1;
+        assert!(blank_row < rect.y + rect.height, "{label}: blank_row out of bounds");
+        let blank_col = rect.x + 2;
+
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::Down(MouseButton::Left), blank_col, blank_row),
+            1_000,
+        );
+        render_once(term, app);
+        assert!(
+            reversed_cells(term, rect).is_empty(),
+            "{label}: Down on blank row highlighted cells"
+        );
+        let up_cmds = app.handle_mouse_at(
+            mouse(MouseEventKind::Up(MouseButton::Left), blank_col, blank_row),
+            1_010,
+        );
+        assert!(
+            up_cmds.is_empty(),
+            "{label}: plain blank click emitted cmds: {up_cmds:?}"
+        );
+        assert!(app.view.copy_tooltip.is_none(), "{label}: unexpected copy_tooltip");
+
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::Down(MouseButton::Left), blank_col, blank_row),
+            1_020,
+        );
+        let _ = app.handle_mouse_at(
+            mouse(MouseEventKind::Drag(MouseButton::Left), blank_col, blank_row),
+            1_025,
+        );
+        render_once(term, app);
+        assert!(
+            reversed_cells(term, rect).is_empty(),
+            "{label}: same-cell jitter on blank row highlighted cells"
+        );
+        let jitter_cmds = app.handle_mouse_at(
+            mouse(MouseEventKind::Up(MouseButton::Left), blank_col, blank_row),
+            1_030,
+        );
+        assert!(
+            jitter_cmds.is_empty(),
+            "{label}: same-cell blank jitter emitted cmds: {jitter_cmds:?}"
+        );
+        assert!(app.view.copy_tooltip.is_none(), "{label}: unexpected copy_tooltip");
+    };
+
+    assert_blank_click_inert(&mut term, &mut app, 0, "LeftSessions");
+    assert_blank_click_inert(&mut term, &mut app, 1, "CenterChat");
+
+    app.view.right_dock_mode = RightDockMode::Margin;
+    assert_blank_click_inert(&mut term, &mut app, 2, "RightMargin");
+
+    app.view.right_dock_mode = RightDockMode::History;
+    assert_blank_click_inert(&mut term, &mut app, 2, "History");
+
+    app.view.right_dock_mode = RightDockMode::Btw;
+    assert_blank_click_inert(&mut term, &mut app, 2, "Btw");
+}
+
+#[test]
+fn whitespace_only_and_blank_separator_drags_never_highlight_or_copy() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Whitespace")]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![
+            ChatMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                text: "hi".into(),
+                thought: None,
+                created_at_ms: 100,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+                telemetry: None,
+            },
+            ChatMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                text: "ok".into(),
+                thought: None,
+                created_at_ms: 101,
+                tool_calls: Vec::new(),
+                is_recovered: false,
+                telemetry: None,
+            },
+        ];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let reversed_cells = |term: &Terminal<TestBackend>, rect: ratatui::layout::Rect| {
+        let buf = term.backend().buffer();
+        let mut cells = Vec::new();
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width) {
+                if buf[(x, y)].modifier.contains(Modifier::REVERSED) {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    let doc_lines = app.view.hit_map.pane_doc_lines[1].clone();
+    assert!(doc_lines.len() + 2 < usize::from(center.height));
+
+    // 1. Drag entirely in blank rows >= doc_len.
+    let below_y = center.y + (doc_lines.len() as u16);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, below_y),
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            center.x + 12,
+            below_y + 1,
+        ),
+        1_005,
+    );
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let below_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), center.x + 12, below_y + 1),
+        1_010,
+    );
+    assert!(below_cmds.is_empty(), "blank drag copied: {below_cmds:?}");
+
+    // 2. Drag horizontally in trailing blank space right of short text.
+    let ok_rel_y = doc_lines
+        .iter()
+        .position(|l| l.contains("ok"))
+        .expect("row with 'ok'");
+    let ok_y = center.y + ok_rel_y as u16;
+    let right_col = center.x + (doc_lines[ok_rel_y].len() as u16) + 5;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), right_col, ok_y),
+        1_020,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), right_col + 10, ok_y),
+        1_025,
+    );
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let trail_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), right_col + 10, ok_y),
+        1_030,
+    );
+    assert!(trail_cmds.is_empty(), "trailing space drag copied: {trail_cmds:?}");
+
+    // 3. Drag across blank separator row between user and assistant messages.
+    let blank_rel_y = doc_lines
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .expect("blank separator row");
+    let blank_y = center.y + blank_rel_y as u16;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), center.x + 2, blank_y),
+        1_040,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            center.x + 12,
+            blank_y,
+        ),
+        1_045,
+    );
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let sep_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), center.x + 12, blank_y),
+        1_050,
+    );
+    assert!(sep_cmds.is_empty(), "blank separator drag copied: {sep_cmds:?}");
+
+    // 4. Multi-row drag starting in trailing blank space on last content row down past doc_len.
+    let last_rel_y = doc_lines.len() - 1;
+    let last_y = center.y + last_rel_y as u16;
+    let last_right_col = center.x + (doc_lines[last_rel_y].len() as u16) + 5;
+    assert!(last_right_col + 4 < center.x + center.width);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), last_right_col, last_y),
+        1_060,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            last_right_col + 4,
+            below_y,
+        ),
+        1_065,
+    );
+    render_once(&mut term, &mut app);
+    assert!(reversed_cells(&term, center).is_empty());
+    let trail_multi_cmds = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            last_right_col + 4,
+            below_y,
+        ),
+        1_070,
+    );
+    assert!(
+        trail_multi_cmds.is_empty(),
+        "trailing-to-below blank drag copied: {trail_multi_cmds:?}"
+    );
+}
+
+#[test]
+fn pane_shrink_and_boundary_edge_jitter_never_copy() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Shrink")]);
+    let body = (1..=35)
+        .map(|i| format!("Line {i:02}: content payload"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: body,
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+            telemetry: None,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Composer growth shrinking CenterChat cancels un-moved drag anchored on old bottom row.
+    app.view.scroll_offset_from_bottom = 2;
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    let bottom_row = center.y + center.height - 1;
+    let col = center.x + 4;
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), col, bottom_row),
+        1_000,
+    );
+    app.view.composer_editor.set_text("line1\nline2\nline3");
+    render_once(&mut term, &mut app);
+    assert!(app.view.hit_map.pane_rects[1].height < center.height);
+    assert!(!app.view.drag_selection.active);
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), col, bottom_row),
+        1_010,
+    );
+    let shrink_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), col, bottom_row),
+        1_020,
+    );
+    assert!(shrink_cmds.is_empty(), "pane shrink click copied: {shrink_cmds:?}");
+
+    // 2. Edge jitter below bottom row at scroll_offset_from_bottom=0 across SSE append never copies.
+    app.view.composer_editor.set_text("");
+    app.view.scroll_offset_from_bottom = 0;
+    render_once(&mut term, &mut app);
+    let center2 = app.view.hit_map.pane_rects[1];
+    let bottom2 = center2.y + center2.height - 1;
+    let vis_before = app.view.hit_map.pane_visible_start[1];
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), col, bottom2),
+        1_030,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), col, bottom2 + 1),
+        1_035,
+    );
+    assert!(!app.view.drag_selection.has_dragged);
+    app.replica.active_detail.as_mut().unwrap().messages[0]
+        .text
+        .push_str("\nAppended line 1\nAppended line 2");
+    render_once(&mut term, &mut app);
+    assert!(app.view.hit_map.pane_visible_start[1] > vis_before);
+    let edge_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), col, bottom2 + 1),
+        1_040,
+    );
+    assert!(edge_cmds.is_empty(), "no-op edge jitter copied: {edge_cmds:?}");
+}
+
+#[test]
+fn stationary_click_and_jitter_survive_sse_scroll_shift() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Stream")]);
+    app.replica.active_detail.as_mut().unwrap().summary.cwd = "/tmp/repo".into();
+    let initial = (1..=35)
+        .map(|i| format!("Line {i:02}: stream content"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: format!("{initial}\nSee [app.rs](file:///tmp/repo/src/app.rs#L10)"),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+            telemetry: None,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    let start_before = app.view.hit_map.pane_visible_start[1];
+    assert!(start_before > 0, "expected scrolled transcript");
+
+    // 1. Bare Down -> Up across SSE line append shifting pane_visible_start does not copy.
+    let col = center.x + 4;
+    let row = center.y + 3;
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_000);
+    app.replica.active_detail.as_mut().unwrap().messages[0]
+        .text
+        .push_str("\nNew streamed line 1\nNew streamed line 2");
+    render_once(&mut term, &mut app);
+    assert!(app.view.hit_map.pane_visible_start[1] > start_before);
+    let bare_cmds =
+        app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col, row), 1_020);
+    assert!(bare_cmds.is_empty(), "bare click across SSE shift copied: {bare_cmds:?}");
+
+    // 2. Down -> same-cell Drag jitter -> Up across SSE line append does not copy.
+    let start_mid = app.view.hit_map.pane_visible_start[1];
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), col, row), 1_030);
+    app.replica.active_detail.as_mut().unwrap().messages[0]
+        .text
+        .push_str("\nNew streamed line 3\nNew streamed line 4");
+    render_once(&mut term, &mut app);
+    assert!(app.view.hit_map.pane_visible_start[1] > start_mid);
+    let _ = app.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), col, row), 1_040);
+    let jitter_cmds =
+        app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), col, row), 1_050);
+    assert!(
+        jitter_cmds.is_empty(),
+        "same-cell jitter across SSE shift copied: {jitter_cmds:?}"
+    );
+
+    // 3. Clicking a link across an SSE shift still opens the link instead of copying.
+    let link_hit = app
+        .view
+        .hit_map
+        .link_hitboxes
+        .iter()
+        .find(|h| h.pane == crate::state::view::PaneId::CenterChat)
+        .cloned()
+        .expect("expected chat link hitbox");
+    let _ = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            link_hit.rect.x,
+            link_hit.rect.y,
+        ),
+        1_060,
+    );
+    app.replica.active_detail.as_mut().unwrap().messages[0]
+        .text
+        .push_str("\nNew streamed line 5");
+    render_once(&mut term, &mut app);
+    let link_cmds = app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            link_hit.rect.x,
+            link_hit.rect.y,
+        ),
+        1_070,
+    );
+    assert!(
+        matches!(link_cmds.as_slice(), [HubCommand::OpenLink { .. }]),
+        "expected OpenLink across SSE shift, got {link_cmds:?}"
+    );
+}
+
+#[test]
+fn drag_crossing_doc_end_highlights_only_content_and_copies_last_line() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "DocEnd")]);
+    if let Some(ref mut det) = app.replica.active_detail {
+        det.messages = vec![ChatMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            text: "alpha line\nomega line".into(),
+            thought: None,
+            created_at_ms: 100,
+            tool_calls: Vec::new(),
+            is_recovered: false,
+            telemetry: None,
+        }];
+    }
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let render_once = |term: &mut Terminal<TestBackend>, app: &mut App| {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+    };
+    let reversed_rows = |term: &Terminal<TestBackend>, rect: ratatui::layout::Rect| {
+        let buf = term.backend().buffer();
+        let mut rows = Vec::new();
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            if (rect.x..rect.x.saturating_add(rect.width))
+                .any(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            {
+                rows.push(y);
+            }
+        }
+        rows
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    render_once(&mut term, &mut app);
+    let center = app.view.hit_map.pane_rects[1];
+    let doc_lines = app.view.hit_map.pane_doc_lines[1].clone();
+    let doc_len = doc_lines.len();
+    assert!(doc_len + 3 < usize::from(center.height));
+    let alpha_rel = doc_lines
+        .iter()
+        .position(|l| l.contains("alpha line"))
+        .expect("alpha row");
+    let start_col = center.x + doc_lines[alpha_rel].find("alpha").expect("alpha col") as u16;
+    let start_row = center.y + alpha_rel as u16;
+    let below_row = center.y + doc_len as u16 + 2;
+
+    // 1. Drag from text down into blank rows >= doc_len.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), start_col, start_row),
+        1_000,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), start_col + 5, below_row),
+        1_010,
+    );
+    render_once(&mut term, &mut app);
+    let max_content_y = center.y + doc_len as u16 - 1;
+    let rev = reversed_rows(&term, center);
+    assert!(!rev.is_empty());
+    assert!(
+        rev.iter().all(|&y| y <= max_content_y),
+        "highlighted rows past doc_len ({max_content_y}): {rev:?}"
+    );
+    let down_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), start_col + 5, below_row),
+        1_020,
+    );
+    match down_cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => {
+            assert!(
+                txt.contains("alpha line") && txt.contains("omega line"),
+                "expected through last text line, got {txt:?}"
+            );
+        }
+        other => panic!("expected CopyOsc52, got {other:?}"),
+    }
+
+    // 2. Drag from blank rows >= doc_len upward into text.
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Down(MouseButton::Left), start_col + 5, below_row),
+        1_030,
+    );
+    let _ = app.handle_mouse_at(
+        mouse(MouseEventKind::Drag(MouseButton::Left), start_col, start_row),
+        1_040,
+    );
+    render_once(&mut term, &mut app);
+    let rev_up = reversed_rows(&term, center);
+    assert!(!rev_up.is_empty());
+    assert!(
+        rev_up.iter().all(|&y| y <= max_content_y),
+        "reverse drag highlighted rows past doc_len ({max_content_y}): {rev_up:?}"
+    );
+    let up_cmds = app.handle_mouse_at(
+        mouse(MouseEventKind::Up(MouseButton::Left), start_col, start_row),
+        1_050,
+    );
+    match up_cmds.as_slice() {
+        [HubCommand::CopyOsc52(txt)] => {
+            assert!(
+                txt.contains("alpha line") && txt.contains("omega line"),
+                "expected upward drag through last text line, got {txt:?}"
+            );
+        }
+        other => panic!("expected CopyOsc52 on upward drag, got {other:?}"),
+    }
 }
