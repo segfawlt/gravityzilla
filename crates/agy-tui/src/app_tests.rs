@@ -12438,6 +12438,7 @@ fn chat_composer_word_wraps_and_preserves_visual_selection() {
             &th,
             1_000,
             false,
+            true,
             &mut hit_map,
         );
     })
