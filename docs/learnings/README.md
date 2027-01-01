@@ -9,6 +9,8 @@ tags before non-trivial work.
 
 Lessons referenced 2+ times (or flagged Day-1 fast-track). Promotion is a user decision.
 
+- **Day-1 fast-track (`0` refs):** [Evict transcript cache instead of unlinking from pumps and preflight trash restores](./logic-errors/agy-hub-trash-evict-cache-not-unlink.md) — data-loss race in trash delete/restore lifecycle.
+
 ## integration-issues/
 
 - [Host theme-change inline :root CSS variables override sidecar --muted text tokens](./integration-issues/sidecar-host-css-variable-collision.md) — Rename custom `--muted`/`--faint` text tokens to `--fg-muted`/`--fg-faint` scoped onto `body` and filter colliding `theme-change` keys so `sidecar_sdk/preload.js` host shadcn surface `--muted` overrides do not make sidebar text unreadable. `#sidecar #sidecar_sdk #preload #css-variables #shadcn #contrast #margin`
@@ -126,6 +128,8 @@ Lessons referenced 2+ times (or flagged Day-1 fast-track). Promotion is a user d
 - [Removing the .max(4) floor on code_body_w preserves narrow fence borders and pane_lines parity](./logic-errors/agy-tui-markdown-code-body-width-floor.md) — Drop `.max(4)` in `format_blocks_inner` and guard `body_w == 0` in `emit_fence_block` so `< 4`-column code fences stay reachable and `pane_lines` never overflows `Paragraph` clipping. `#agy-tui #markdown #code-fence #borders #pane-lines #width #clipping`
 - [Shared pstack config isolation, advisory flock, strict parsing, and fresh bind ordering](./logic-errors/pstack-shared-config-isolation-flock-and-bind-order.md) — Keep `read_session_poteto_mode_at` scoped to `sessions[cid].enabled`, wrap Python/Rust RMW cycles in advisory `flock`, fail closed on corrupt/oversized JSON, treat `meta_store` as authoritative on fresh `AcpSessionBound`, and pop only `"enabled"` on `clear`. `#pstack #poteto-mode #flock #concurrency #config #acp #session-isolation`
 - [DiskCache stat_fingerprint omits Unix inode and collides on equal-length atomic flips](./logic-errors/disk-cache-inode-fingerprint-collision.md) — Include `meta.ino()` in `stat_fingerprint` (`(mtime_ns, len, ino)`) so atomic temp-file renames swapping equal-length booleans within one mtime tick do not serve stale `DiskCache` entries for up to 5 seconds. `#agy-hub #disk-cache #fingerprint #inode #atomic-rename #margin #concurrency`
+- [Evict transcript cache instead of unlinking from pumps and preflight trash restores](./logic-errors/agy-hub-trash-evict-cache-not-unlink.md) — Replace streaming-pump/reader `remove_session_transcript` calls with `evict_cached`, check session existence under `t_guard` before writes, emit an error toast on trash failures, and preflight restore targets with `AlreadyExists` before removing trash bundles. `#agy-hub #trash #transcripts #concurrency #toctou #data-loss`
+- [Reset turn-step output-token watermark when AcpSessionBound switches cid](./logic-errors/agy-hub-acp-fallback-watermark-reset.md) — Reset `watermark_seeded_cid`, step watermarks, and `unflushed_completed_turns` whenever `AcpSessionBound` binds a different `acp_session_id` so non-branching `session/new` fallbacks do not suppress `output_tokens`. `#agy-hub #acp #telemetry #watermark #session-resume #output-tokens`
 
 ## platform-issues/
 
