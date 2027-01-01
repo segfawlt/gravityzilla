@@ -3431,7 +3431,8 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
     app.view.composer_editor.enter_insert_mode();
 
-    // 1. Dialog-first: when pending_dialogs is non-empty, Alt+A replies Allow and keeps board closed.
+    // 1. Dialog-first: when pending_dialogs is non-empty, Alt+A replies Allow and keeps board closed,
+    // while Alt+Shift+B toggles the board without colliding with the dialog.
     app.replica.pending_dialogs.push(DialogRequest {
         request_id: "dlg-1".into(),
         toast_id: "toast-1".into(),
@@ -3452,15 +3453,33 @@ fn board_rf4_alt_a_dialog_first_and_toggle_roundtrip() {
     assert!(!app.view.fullscreen_board);
     assert!(app.view.composer_editor.text.is_empty());
 
-    // 2. With no pending dialogs (even while composer is in Insert mode), Alt+A opens board cleanly.
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_005,
+    );
+    assert!(app.view.fullscreen_board);
+    assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_008,
+    );
+    assert!(!app.view.fullscreen_board);
+
+    // 2. With no pending dialogs (even while composer is in Insert mode), Alt+Shift+B opens board cleanly.
     app.replica.pending_dialogs.clear();
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_010);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_010,
+    );
     assert!(app.view.fullscreen_board);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s1.id));
     assert!(app.view.composer_editor.text.is_empty());
 
-    // 3. Pressing Alt+A again returns to CenterComposer and closes board.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_020);
+    // 3. Pressing Alt+Shift+B again returns to CenterComposer and closes board.
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_020,
+    );
     assert!(!app.view.fullscreen_board);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
 }
@@ -3818,12 +3837,15 @@ fn board_exit_via_alt_a_enter_or_foreign_focus_clears_margin_peek_state() {
     app.replica.sessions.insert(s2.id.clone(), s2.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
 
-    // (a) Alt+A board exit clears margin peek state.
+    // (a) Alt+Shift+B board exit clears margin peek state.
     app.view.fullscreen_board = true;
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.board_margin_peek_open = true;
     app.view.board_margin_scroll = 4;
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_000,
+    );
     assert!(!app.view.fullscreen_board);
     assert!(!app.view.board_margin_peek_open);
     assert_eq!(app.view.board_margin_scroll, 0);
@@ -4494,7 +4516,7 @@ fn board_rf1_unclipped_keyboard_nav_g_and_visual_batch() {
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 1_000);
     }
     assert_eq!(app.view.board_cursor_id.as_ref().map(|s| s.as_str()), Some("l8"));
-    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), 1_000);
+    let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), 1_000);
     let patched: Vec<String> = cmds
         .into_iter()
         .filter_map(|c| match c {
@@ -4539,8 +4561,11 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     let cmds_x = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 1_100);
     assert!(!cmds_x.iter().any(|c| matches!(c, HubCommand::ArchiveSession(_))));
 
-    // Pressing Alt+A while fullscreen_btw is true clears fullscreen_btw and opens Board.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_150);
+    // Pressing Alt+Shift+B while fullscreen_btw is true clears fullscreen_btw and opens Board.
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_150,
+    );
     assert!(app.view.fullscreen_board);
     assert!(!app.view.fullscreen_btw);
 
@@ -4551,7 +4576,10 @@ fn board_rf2_fullscreen_btw_mutual_exclusion_and_board_only() {
     assert_eq!(app.view.board_margin_scroll, 0);
 
     // Re-open Board and check board_only ignores fullscreen_btw toggle.
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_200);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_200,
+    );
     app.view.board_only = true;
     let _ = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), 1_250);
     assert!(!app.view.fullscreen_btw);
@@ -5249,7 +5277,10 @@ fn board_syncs_cursor_on_open_pads_cards_styles_1st_and_trims_ltree_tag() {
     let mut app = seed_app(vec![s1.clone(), s2.clone()]);
     app.view.board_cursor_id = Some(s1.id.clone());
     app.view.viewed_chat = crate::state::view::ViewedChat::Session(s2.id.clone());
-    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), 1_000);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_000,
+    );
     assert!(app.view.fullscreen_board);
     assert_eq!(app.view.board_cursor_id.as_ref(), Some(&s2.id));
 
@@ -9717,4 +9748,310 @@ fn alt_shift_h_and_l_toggle_side_panels_including_legacy_and_fullscreen_btw() {
     assert!(!app.view.show_right_dock);
     assert_eq!(app.view.focus, FocusPane::CenterComposer);
     assert_eq!(app.view.btw_editor.text, "");
+}
+
+#[test]
+fn board_triage_shift_initials_retired_keys_and_filter_isolation() {
+    use agy_protocol::triage::BoardDisposition;
+
+    let s1 = sample_session("s1", 1, "Alpha");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+
+    // Shift+L -> Later, Shift+D -> Done, a -> Active (None), 1 & f -> toggle heavy_next.
+    let later = app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT), 1_000);
+    assert!(matches!(
+        later.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.disposition == Some(Some(BoardDisposition::Later))
+    ));
+    let done = app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), 1_001);
+    assert!(matches!(
+        done.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.disposition == Some(Some(BoardDisposition::Done))
+    ));
+    let active = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 1_002);
+    assert!(matches!(
+        active.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.disposition == Some(None)
+    ));
+    let first_1 = app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 1_003);
+    assert!(matches!(
+        first_1.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.heavy_next == Some(true)
+    ));
+    app.replica.sessions.get_mut(&s1.id).unwrap().triage.heavy_next = true;
+    let first_f = app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), 1_004);
+    assert!(matches!(
+        first_f.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.heavy_next == Some(false)
+    ));
+
+    // Retired r and e are no-ops both directly and through Board Leader.
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 1_005)
+            .is_empty()
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), 1_006)
+            .is_empty()
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_007);
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 1_008)
+            .is_empty()
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_009);
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), 1_010)
+            .is_empty()
+    );
+
+    // Filter mode captures L, D, 1, r, e literally without emitting commands.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), 1_011);
+    assert!(app.view.board_filter_open);
+    for (ch, mods) in [
+        ('L', KeyModifiers::SHIFT),
+        ('D', KeyModifiers::SHIFT),
+        ('1', KeyModifiers::NONE),
+        ('r', KeyModifiers::NONE),
+        ('e', KeyModifiers::NONE),
+    ] {
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char(ch), mods), 1_012);
+        assert!(cmds.is_empty(), "filter mode leaked command for {ch}");
+    }
+    assert_eq!(app.view.board_filter_editor.text, "LD1re");
+}
+
+#[test]
+fn board_leader_dynamic_back_to_chat_and_triage_hitboxes() {
+    use agy_protocol::triage::BoardDisposition;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let s1 = sample_session("s1", 1, "Alpha");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view.fullscreen_board = true;
+    app.view.board_cursor_id = Some(s1.id.clone());
+
+    let theme = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    let render_screen = |term: &mut Terminal<TestBackend>, app: &mut App| -> String {
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &theme,
+                1_000,
+            ));
+        })
+        .unwrap();
+        app.apply_frame_output(out.unwrap());
+        let buf = term.backend().buffer();
+        let mut txt = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                txt.push_str(buf[(x, y)].symbol());
+            }
+            txt.push('\n');
+        }
+        txt
+    };
+    let click = |app: &mut App, r: ratatui::layout::Rect, t: u64| {
+        app.handle_mouse_at(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t,
+        )
+    };
+
+    // Default toggle_session_board renders Alt+Shift+B and clicking exits board.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_000);
+    let txt = render_screen(&mut term, &mut app);
+    assert!(txt.contains("Alt+Shift+B Back to chat"), "got: {txt}");
+    let later_hit = app
+        .view
+        .hit_map
+        .leader_hitboxes
+        .iter()
+        .find(|(_, ev)| ev.code == KeyCode::Char('L'))
+        .map(|(r, _)| *r)
+        .expect("L hitbox");
+    let later_cmds = click(&mut app, later_hit, 1_005);
+    assert!(matches!(
+        later_cmds.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.disposition == Some(Some(BoardDisposition::Later))
+    ));
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_010);
+    let _ = render_screen(&mut term, &mut app);
+    let done_hit = app
+        .view
+        .hit_map
+        .leader_hitboxes
+        .iter()
+        .find(|(_, ev)| ev.code == KeyCode::Char('D'))
+        .map(|(r, _)| *r)
+        .expect("D hitbox");
+    let done_cmds = click(&mut app, done_hit, 1_015);
+    assert!(matches!(
+        done_cmds.as_slice(),
+        [HubCommand::PatchTriage { session_id, req }]
+            if session_id == &s1.id && req.disposition == Some(Some(BoardDisposition::Done))
+    ));
+
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_020);
+    let _ = render_screen(&mut term, &mut app);
+    let back_hit = app
+        .view
+        .hit_map
+        .leader_hitboxes
+        .iter()
+        .find(|(_, ev)| {
+            ev.code == KeyCode::Char('B')
+                && ev.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+        })
+        .map(|(r, _)| *r)
+        .expect("Alt+Shift+B hitbox");
+    let _ = click(&mut app, back_hit, 1_025);
+    assert!(!app.view.fullscreen_board);
+
+    // Custom toggle_session_board renders Ctrl+B and clicking exits board.
+    app.view.ui_config.keymaps.toggle_session_board = "ctrl+b".into();
+    app.view.fullscreen_board = true;
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT), 1_030);
+    let custom_txt = render_screen(&mut term, &mut app);
+    assert!(custom_txt.contains("Ctrl+B Back to chat"), "got: {custom_txt}");
+    let custom_hit = app
+        .view
+        .hit_map
+        .leader_hitboxes
+        .iter()
+        .find(|(_, ev)| ev.code == KeyCode::Char('b') && ev.modifiers == KeyModifiers::CONTROL)
+        .map(|(r, _)| *r)
+        .expect("Ctrl+B hitbox");
+    let _ = click(&mut app, custom_hit, 1_035);
+    assert!(!app.view.fullscreen_board);
+}
+
+#[test]
+fn global_alt_shift_conflict_chords_and_delete_bypass() {
+    let s1 = sample_session("s1", 1, "Main");
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
+
+    // Alt+Shift+K opens and closes AppModal::KeymapHelp.
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_020,
+    );
+    assert_eq!(app.modal, AppModal::KeymapHelp);
+    let _ = app.handle_key(
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_025,
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    // With pending_dialogs active, Alt+D replies Deny while Alt+Shift+D opens ConfirmDelete.
+    app.replica.pending_dialogs.push(DialogRequest {
+        request_id: "dlg-d".into(),
+        toast_id: "toast-d".into(),
+        session_id: s1.id.to_string(),
+        title: "Confirm".into(),
+        prompt: "Proceed?".into(),
+        options: vec!["Allow".into(), "Deny".into()],
+        created_at_ms: 1_030,
+    });
+    let deny_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), 1_035);
+    assert_eq!(
+        deny_cmds,
+        vec![HubCommand::ReplyDialog {
+            request_id: "dlg-d".into(),
+            choice: "Deny".into(),
+        }]
+    );
+    assert_eq!(app.modal, AppModal::None);
+
+    let del_cmds = app.handle_key(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_040,
+    );
+    assert!(del_cmds.is_empty());
+    assert!(matches!(
+        app.modal,
+        AppModal::ConfirmDelete { ref targets } if targets == &vec![(s1.id.clone(), "Main".to_string(), s1.rev)]
+    ));
+
+    // Kitty REPORT_ALTERNATE_KEYS sends uppercase 'D' with ALT only (SHIFT cleared).
+    app.modal = AppModal::None;
+    let kitty_del_cmds = app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT), 1_045);
+    assert!(kitty_del_cmds.is_empty());
+    assert!(matches!(
+        app.modal,
+        AppModal::ConfirmDelete { ref targets } if targets == &vec![(s1.id.clone(), "Main".to_string(), s1.rev)]
+    ));
+
+    // Alt+Shift+K and Alt+Shift+H inside ModelPicker config mode must not reorder or toggle hidden providers.
+    let mp_state = crate::state::modal::ModelPickerState {
+        config_mode: true,
+        config_tab: crate::widgets::picker_state::PickerConfigTab::Providers,
+        provider_cursor_idx: 1,
+        ..Default::default()
+    };
+    let initial_show_hidden = mp_state.show_hidden_providers;
+    app.replica.models = vec![
+        agy_protocol::session::ModelEntry {
+            id: "m1".into(),
+            name: "Model 1".into(),
+            family: "Gemini".into(),
+            supported_efforts: vec![],
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("antigravity".into()),
+            provider_source: agy_protocol::session::ProviderSourceKind::Extension,
+            default_effort: None,
+        },
+        agy_protocol::session::ModelEntry {
+            id: "m2".into(),
+            name: "Model 2".into(),
+            family: "Claude".into(),
+            supported_efforts: vec![],
+            quota_group_key: None,
+            leaving_soon: false,
+            provider: agy_protocol::session::ProviderKind::AntigravityAcp,
+            provider_slug: Some("anthropic".into()),
+            provider_source: agy_protocol::session::ProviderSourceKind::Extension,
+            default_effort: None,
+        },
+    ];
+    app.modal = AppModal::ModelPicker(mp_state);
+    let k_cmds = app.handle_key(
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_050,
+    );
+    assert!(k_cmds.is_empty(), "Alt+Shift+K leaked into ModelPicker reorder: {k_cmds:?}");
+    let h_cmds = app.handle_key(
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        1_055,
+    );
+    assert!(h_cmds.is_empty());
+    assert!(matches!(
+        app.modal,
+        AppModal::ModelPicker(ref mp) if mp.show_hidden_providers == initial_show_hidden
+    ));
 }

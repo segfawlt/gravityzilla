@@ -1520,6 +1520,10 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         if crate::input::keymap::key_matches(&key, &km.toggle_session_board) {
             return crate::input::board::toggle_session_board(app, now_ms);
         }
+        if crate::input::keymap::key_matches(&key, &km.keymap_help) {
+            app.modal = AppModal::KeymapHelp;
+            return Vec::new();
+        }
         if crate::input::keymap::key_matches(&key, &km.fullscreen_btw) {
             crate::input::board::toggle_fullscreen_btw(app);
             return Vec::new();
@@ -1541,8 +1545,8 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             | KeyCode::Char(' ')
             | KeyCode::Tab
             | KeyCode::Char(
-                '/' | 'm' | 'z' | 'f' | 'a' | 'r' | 'e' | 'w' | 'W' | 'p' | 'P' | 'v' | 'x' | 'X'
-                | 'u' | 'd' | 'h' | 'j' | 'k' | 'l' | '{' | '}' | 'g' | 'G' | '?',
+                '/' | 'm' | 'z' | 'f' | '1' | 'a' | 'L' | 'D' | 'w' | 'W' | 'p' | 'P' | 'v' | 'x'
+                | 'X' | 'u' | 'd' | 'h' | 'j' | 'k' | 'l' | '{' | '}' | 'g' | 'G' | '?',
             )
             | KeyCode::Left
             | KeyCode::Right
@@ -1590,10 +1594,25 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
 
     let is_gw = crate::queries::sessions::is_active_session_gw(&app.replica, &app.view);
     app.modal = AppModal::None;
-    if app.replica.pending_dialogs.is_empty()
-        && crate::input::keymap::key_matches(&key, &km.toggle_session_board)
-    {
+    let collides_dialog = !app.replica.pending_dialogs.is_empty()
+        && (crate::input::keymap::key_matches(&key, &km.toast_allow)
+            || crate::input::keymap::key_matches(&key, &km.toast_deny));
+    if !collides_dialog && crate::input::keymap::key_matches(&key, &km.toggle_session_board) {
         return crate::input::board::toggle_session_board(app, now_ms);
+    }
+    if crate::input::keymap::key_matches(&key, &km.keymap_help) {
+        app.modal = AppModal::KeymapHelp;
+        return Vec::new();
+    }
+    if crate::input::keymap::key_matches(&key, &km.focus_history_sidebar) {
+        crate::reduce::action::focus_history_dock(app);
+        return Vec::new();
+    }
+    if !km.model_lock.trim().eq_ignore_ascii_case(km.prev_session.trim())
+        && !km.model_lock.trim().eq_ignore_ascii_case(km.focus_margin_sidebar.trim())
+        && crate::input::keymap::key_matches(&key, &km.model_lock)
+    {
+        return crate::reduce::action::toggle_active_lock(app);
     }
     match key.code {
         KeyCode::Char('B') => crate::input::board::toggle_session_board(app, now_ms),
@@ -1706,14 +1725,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             Vec::new()
         }
         KeyCode::Char('H') => {
-            app.view.fullscreen_btw = false;
-            app.view.show_right_dock = true;
-            app.view.right_dock_mode = RightDockMode::History;
-            if app.view.hit_map.frame_width == 0 || app.view.hit_map.frame_width >= 80 {
-                app.set_focus(FocusPane::RightDock);
-            } else {
-                app.set_focus(FocusPane::CenterComposer);
-            }
+            crate::reduce::action::focus_history_dock(app);
             Vec::new()
         }
         KeyCode::Char('b') => {
@@ -2786,7 +2798,8 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
     let reorder_delta: Option<isize> =
         if key.code == KeyCode::Char('J') || ((shift || alt) && key.code == KeyCode::Down) {
             Some(1)
-        } else if key.code == KeyCode::Char('K') || ((shift || alt) && key.code == KeyCode::Up)
+        } else if (!alt && !ctrl && key.code == KeyCode::Char('K'))
+            || ((shift || alt) && key.code == KeyCode::Up)
         {
             Some(-1)
         } else {
@@ -2852,7 +2865,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand>
                 }
                 return Vec::new();
             }
-            KeyCode::Char('H') => {
+            KeyCode::Char('H') if !alt && !ctrl => {
                 if let AppModal::ModelPicker(ref mut mp) = app.modal {
                     mp.show_hidden_providers = !mp.show_hidden_providers;
                 }

@@ -363,7 +363,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
 
     match key.code {
         // Retired keys MUST remain explicit no-ops in Board Normal Mode.
-        KeyCode::Char('o' | 'J' | 'K' | 'n') if !ctrl && !alt => Vec::new(),
+        KeyCode::Char('o' | 'J' | 'K' | 'n' | 'r' | 'e') if !ctrl && !alt => Vec::new(),
 
         KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
             app.view.frozen_slots.freeze(now_ms);
@@ -494,7 +494,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
             }
             Vec::new()
         }
-        KeyCode::Char('f') if !ctrl && !alt => {
+        KeyCode::Char('f' | '1') if !ctrl && !alt => {
             let targets = target_summaries(app, &hier);
             app.view.board_visual.clear();
             targets
@@ -554,7 +554,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 })
                 .collect()
         }
-        KeyCode::Char('r') if !ctrl && !alt => {
+        KeyCode::Char('L') if !ctrl && !alt => {
             let targets = target_summaries(app, &hier);
             app.view.board_visual.clear();
             targets
@@ -572,7 +572,7 @@ pub fn handle_board_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCom
                 })
                 .collect()
         }
-        KeyCode::Char('e') if !ctrl && !alt => {
+        KeyCode::Char('D') if !ctrl && !alt => {
             let targets = target_summaries(app, &hier);
             app.view.board_visual.clear();
             targets

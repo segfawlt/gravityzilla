@@ -1994,9 +1994,9 @@ async fn full_stack_session_board_dual_monitor_focus_auto_reset_margin_peek_and_
         .unwrap();
     assert!(screen_text(&term2).contains("Margin Overview"));
 
-    // Close peek with 'm', mark C Done with 'e', close all Done with 'X', undo with 'u'
+    // Close peek with 'm', mark C Done with 'D', close all Done with 'X', undo with 'u'
     mon2.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE), 2_120);
-    let e_cmds = mon2.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE), 2_130);
+    let e_cmds = mon2.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT), 2_130);
     for cmd in e_cmds {
         if let HubCommand::PatchTriage { session_id, req } = cmd {
             let updated = client2
