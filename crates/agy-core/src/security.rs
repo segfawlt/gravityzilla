@@ -226,8 +226,17 @@ pub fn read_regular_file_tail_nofollow(
     allowed_roots: &[PathBuf],
     max_tail_bytes: usize,
 ) -> Result<String, String> {
+    read_regular_file_tail_nofollow_checked(path, allowed_roots, max_tail_bytes)
+        .map(|(text, _)| text)
+}
+
+pub fn read_regular_file_tail_nofollow_checked(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_tail_bytes: usize,
+) -> Result<(String, bool), String> {
     if max_tail_bytes == 0 {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
     let (fd, st) = open_regular_nofollow_under_roots(
         path,
@@ -249,18 +258,20 @@ pub fn read_regular_file_tail_nofollow(
 
     let raw = read_fd_bounded(&fd, max_tail_bytes.saturating_add(4096))?;
     if !seeked {
-        return String::from_utf8(raw).map_err(|_| "file is not valid UTF-8".to_string());
+        return String::from_utf8(raw)
+            .map(|s| (s, false))
+            .map_err(|_| "file is not valid UTF-8".to_string());
     }
     if let Some(nl) = raw.iter().position(|&b| b == b'\n') {
         let aligned = &raw[nl + 1..];
-        return Ok(String::from_utf8_lossy(aligned).into_owned());
+        return Ok((String::from_utf8_lossy(aligned).into_owned(), true));
     }
     // Single unbroken line exceeding max_tail_bytes: advance past any partial leading UTF-8 bytes.
     let mut start = 0usize;
     while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
         start += 1;
     }
-    Ok(String::from_utf8_lossy(&raw[start..]).into_owned())
+    Ok((String::from_utf8_lossy(&raw[start..]).into_owned(), true))
 }
 
 pub fn write_regular_file_nofollow(

@@ -539,6 +539,18 @@ impl WorkerShared {
         });
     }
 
+    fn clear_bg_if_non_empty(&self) {
+        let had_bg = {
+            let mut m = self.bg_tasks.lock().unwrap();
+            let had = !m.is_empty();
+            m.clear();
+            had
+        };
+        if had_bg {
+            self.emit_bg();
+        }
+    }
+
     fn acp_sid(&self) -> String {
         self.acp_session_id
             .lock()
@@ -832,6 +844,7 @@ impl AcpWorkerManager {
             match res {
                 Ok(v) => {
                     let phase = if s(&v, "stopReason") == "cancelled" {
+                        h.shared.clear_bg_if_non_empty();
                         SessionPhase::Aborted
                     } else {
                         SessionPhase::Idle
@@ -874,6 +887,7 @@ impl AcpWorkerManager {
                     }
                 }
                 Err(e) => {
+                    h.shared.clear_bg_if_non_empty();
                     if e.code == -32000 {
                         h.shared.emit(E::AuthRequired {
                             session_id: init.session_id.clone(),
@@ -1948,7 +1962,7 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
             if let Some(t) = bg {
                 sh.bg_tasks.lock().unwrap().insert(t.id.clone(), t);
                 sh.emit_bg();
-            } else if matches!(tc.status.as_str(), "completed" | "failed")
+            } else if matches!(tc.status.as_str(), "completed" | "failed" | "error")
                 && sh.bg_tasks.lock().unwrap().remove(tid).is_some()
             {
                 sh.emit_bg();
@@ -4170,5 +4184,151 @@ for raw in sys.stdin:
         );
         assert!(matches!(by_name("untyped").kind, ElicitFieldKind::Text { .. }));
         assert!(matches!(by_name("mixed").kind, ElicitFieldKind::Text { .. }));
+    }
+
+    #[tokio::test]
+    async fn bg_task_cleared_on_error_status_abort_and_rpc_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-acp-bg-clear-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = write_script(
+            &dir,
+            "mock-bg-clear.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+turn = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-bg-clear"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/prompt":
+        turn += 1
+        if turn == 1:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-err-status","kind":"run_command","title":"build","status":"running","output":"Tool is running as a background task"}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"bg-err-status","status":"error"}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        elif turn == 2:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-cancel","kind":"run_command","title":"watch","status":"running","output":"Tool is running as a background task"}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"cancelled"}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-rpc-fail","kind":"run_command","title":"deploy","status":"running","output":"Tool is running as a background task"}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32001,"message":"boom"}}) + "\n")
+        sys.stdout.flush()
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = AcpWorkerManager::new(Some((script, vec![])), tx);
+        let init = AcpSessionInit {
+            session_id: "s-bg".into(),
+            cwd: dir.clone(),
+            existing_acp_session_id: None,
+            expected_user_turns: 0,
+            model_id: "orchestrator-carbon".into(),
+            effort: EffortLevel::High,
+            mode: PermissionMode::Default,
+            ..Default::default()
+        };
+
+        async fn next_turn_expecting_bg(
+            rx: &mut mpsc::UnboundedReceiver<AcpWorkerEvent>,
+            expected_id: &str,
+        ) -> SessionPhase {
+            let mut saw_bg = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    E::BgTasksChanged { bg_tasks, .. }
+                        if bg_tasks.iter().any(|t| t.id == expected_id) =>
+                    {
+                        saw_bg = true;
+                    }
+                    E::TurnCompleted { phase, .. } => {
+                        assert!(saw_bg, "expected {expected_id} to be recorded before TurnCompleted");
+                        return phase;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("channel closed before TurnCompleted");
+        }
+
+        mgr.send_prompt(
+            init.clone(),
+            AcpPromptJob {
+                message_id: "m1".into(),
+                text: "t1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_turn_expecting_bg(&mut rx, "bg-err-status").await,
+            SessionPhase::Idle
+        );
+        assert!(
+            mgr.handle("s-bg").unwrap().bg_tasks().is_empty(),
+            "tool_call_update status=error must remove bg task"
+        );
+
+        mgr.send_prompt(
+            init.clone(),
+            AcpPromptJob {
+                message_id: "m2".into(),
+                text: "t2".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_turn_expecting_bg(&mut rx, "bg-cancel").await,
+            SessionPhase::Aborted
+        );
+        assert!(
+            mgr.handle("s-bg").unwrap().bg_tasks().is_empty(),
+            "cancelled turn must clear bg tasks"
+        );
+
+        let err = mgr
+            .send_prompt(
+                init,
+                AcpPromptJob {
+                    message_id: "m3".into(),
+                    text: "t3".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("boom"));
+        assert_eq!(
+            next_turn_expecting_bg(&mut rx, "bg-rpc-fail").await,
+            SessionPhase::Failed
+        );
+        assert!(
+            mgr.handle("s-bg").unwrap().bg_tasks().is_empty(),
+            "failed turn must clear bg tasks"
+        );
+
+        mgr.close_session("s-bg").await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

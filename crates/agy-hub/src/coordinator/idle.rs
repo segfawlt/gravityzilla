@@ -2,11 +2,22 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use agy_core::margin::BG_TASK_STALE_MS;
-use agy_protocol::session::{BgTaskInfo, SessionId};
+use agy_protocol::session::{BgTaskInfo, ProviderKind, SessionId, SessionPhase};
 use agy_protocol::wire::HubPayload;
 
+use crate::coordinator::reconcile_acp_bg_tasks;
 use crate::providers::acp_worker::AcpWorkerHandle;
 use crate::{AppContext, maybe_unlink_sockets, now_ms};
+
+struct BgCandidate {
+    sid: SessionId,
+    rev: u64,
+    acp_sid: Option<String>,
+    existing_bg: Vec<BgTaskInfo>,
+    provider: ProviderKind,
+    phase: SessionPhase,
+    has_quota_wait: bool,
+}
 
 impl AppContext {
     pub async fn is_idle(&self) -> bool {
@@ -14,19 +25,21 @@ impl AppContext {
         acp_mgr.reap_stale_bg_tasks(Duration::from_millis(BG_TASK_STALE_MS));
         let running_terminals = acp_mgr.has_running_terminals();
 
-        let candidates: Vec<(SessionId, Option<String>, bool)> = {
+        let candidates: Vec<BgCandidate> = {
             let meta = self.meta_store.read();
             meta.sessions
                 .iter()
                 .filter_map(|(sid, entry)| {
                     let has_handle = acp_mgr.handle(sid.as_str()).is_some();
                     let has_existing_bg = !entry.bg_tasks.is_empty();
-                    (has_handle || has_existing_bg).then(|| {
-                        (
-                            sid.clone(),
-                            entry.acp_session_id.clone(),
-                            has_existing_bg,
-                        )
+                    (has_handle || has_existing_bg).then(|| BgCandidate {
+                        sid: sid.clone(),
+                        rev: entry.rev,
+                        acp_sid: entry.acp_session_id.clone(),
+                        existing_bg: entry.bg_tasks.clone(),
+                        provider: entry.provider,
+                        phase: entry.phase,
+                        has_quota_wait: entry.quota_wait.is_some(),
                     })
                 })
                 .collect()
@@ -34,53 +47,79 @@ impl AppContext {
 
         let now = now_ms();
         let cutoff = now.saturating_sub(BG_TASK_STALE_MS);
-        let mut reconciled: Vec<(SessionId, Option<Vec<BgTaskInfo>>)> =
+        let mut reconciled: Vec<(SessionId, u64, Option<Vec<BgTaskInfo>>)> =
             Vec::with_capacity(candidates.len());
-        for (sid, acp_sid, has_existing_bg) in candidates {
-            let handle = acp_mgr.handle(sid.as_str());
-            if has_existing_bg && acp_sid.is_none() && handle.is_none() {
+        for cand in candidates {
+            let handle = acp_mgr.handle(cand.sid.as_str()).filter(|h| !h.is_dead());
+            if cand.provider != ProviderKind::AntigravityAcp
+                && !cand.existing_bg.is_empty()
+                && cand.acp_sid.is_none()
+                && handle.is_none()
+            {
                 // Synthetic/non-ACP bg_tasks without a worker: prune only stale entries.
-                reconciled.push((sid, None));
+                reconciled.push((cand.sid, cand.rev, None));
                 continue;
             }
-            let mut merged: Vec<BgTaskInfo> = handle
+            let has_live_worker = handle.is_some();
+            let worker_tasks = handle
                 .as_ref()
                 .map(AcpWorkerHandle::bg_tasks)
                 .unwrap_or_default();
-            if has_existing_bg && let Some(ref cid) = acp_sid {
-                for disk_task in self.load_margin_and_tasks_for_session(Some(cid)).1 {
-                    if !merged.iter().any(|t| t.id == disk_task.id) {
-                        merged.push(disk_task);
-                    }
-                }
-            }
+            let disk_tasks = if has_live_worker
+                && matches!(cand.phase, SessionPhase::Working | SessionPhase::WaitingInput)
+                && let Some(ref cid) = cand.acp_sid
+            {
+                self.load_margin_and_tasks_for_session(Some(cid)).1
+            } else {
+                Vec::new()
+            };
+            let mut merged = reconcile_acp_bg_tasks(
+                cand.provider,
+                cand.phase,
+                cand.has_quota_wait,
+                has_live_worker,
+                worker_tasks,
+                disk_tasks,
+                &cand.existing_bg,
+            );
             merged.retain(|t| t.updated_at_ms >= cutoff);
-            reconciled.push((sid, Some(merged)));
+            reconciled.push((cand.sid, cand.rev, Some(merged)));
         }
 
         let needs_bg_write = {
             let meta = self.meta_store.read();
-            reconciled.iter().any(|(sid, replacement_opt)| {
-                meta.sessions.get(sid).is_some_and(|entry| match replacement_opt {
-                    Some(next_tasks) => entry.bg_tasks != *next_tasks,
-                    None => entry.bg_tasks.iter().any(|t| t.updated_at_ms < cutoff),
+            reconciled.iter().any(|(sid, snap_rev, replacement_opt)| {
+                meta.sessions.get(sid).is_some_and(|entry| {
+                    entry.rev == *snap_rev
+                        && match replacement_opt {
+                            Some(next_tasks) => entry.bg_tasks != *next_tasks,
+                            None => entry.bg_tasks.iter().any(|t| t.updated_at_ms < cutoff),
+                        }
                 })
             })
         };
         if needs_bg_write {
             let mut meta = self.meta_store.write();
             let mut changed_summaries = Vec::new();
-            for (sid, replacement_opt) in reconciled {
-                let changed = if let Some(entry) = meta.sessions.get_mut(&sid) {
+            for (sid, snap_rev, replacement_opt) in reconciled {
+                let changed = if let Some(entry) = meta.sessions.get_mut(&sid)
+                    && entry.rev == snap_rev
+                {
                     match replacement_opt {
                         Some(next_tasks) if entry.bg_tasks != next_tasks => {
                             entry.bg_tasks = next_tasks;
+                            entry.rev = entry.rev.saturating_add(1);
                             true
                         }
                         None => {
                             let before = entry.bg_tasks.len();
                             entry.bg_tasks.retain(|t| t.updated_at_ms >= cutoff);
-                            entry.bg_tasks.len() != before
+                            if entry.bg_tasks.len() != before {
+                                entry.rev = entry.rev.saturating_add(1);
+                                true
+                            } else {
+                                false
+                            }
                         }
                         _ => false,
                     }
@@ -108,6 +147,7 @@ impl AppContext {
         let running_bg = meta
             .sessions
             .values()
+            .filter(|r| r.lifecycle.is_active())
             .any(|r| r.bg_tasks.iter().any(|t| t.running));
         let has_meta_queued = meta.sessions.values().any(|r| !r.queued_prompts.is_empty());
         let has_btw_busy = meta

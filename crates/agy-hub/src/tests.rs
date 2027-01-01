@@ -5146,3 +5146,259 @@ async fn quota_wait_cancel_workspace_drift_and_boot_recovery() {
     ctx2.acp_manager().close_all().await;
     let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn boot_recovery_clears_stale_acp_bg_tasks() {
+    let paths = temp_paths("boot_clears_acp_bg");
+    let repo_dir = paths.state_dir.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let ctx1 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(None)),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let sess = ctx1
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("AndroidFix".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let sess_gw = ctx1
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("GwKeep".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let persisted = {
+        let mut meta = ctx1.meta_store.write();
+        let e = meta.sessions.get_mut(&sess.id).unwrap();
+        e.phase = SessionPhase::Idle;
+        e.last_completed_turn_seq = 10;
+        e.last_read_seq = 0;
+        e.bg_tasks = vec![agy_protocol::session::BgTaskInfo {
+            id: "255".into(),
+            description: "BUILD SUCCESSFUL".into(),
+            running: true,
+            updated_at_ms: now_ms(),
+        }];
+        let g = meta.sessions.get_mut(&sess_gw.id).unwrap();
+        g.provider = agy_protocol::session::ProviderKind::GeminiWebTasks;
+        g.phase = SessionPhase::Idle;
+        g.bg_tasks = vec![agy_protocol::session::BgTaskInfo {
+            id: "gw-1".into(),
+            description: "cloud job".into(),
+            running: true,
+            updated_at_ms: now_ms(),
+        }];
+        meta.to_persisted_meta_file()
+    };
+    ctx1.persist_meta_snapshot(&persisted);
+    let _ = ctx1.shutdown_tx.send(true);
+    drop(ctx1);
+
+    let ctx2 = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(None)),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    let (summary, gw_summary) = {
+        let meta = ctx2.meta_store.read();
+        (
+            meta.to_summary_lite(&sess.id).unwrap(),
+            meta.to_summary_lite(&sess_gw.id).unwrap(),
+        )
+    };
+    assert!(
+        summary.bg_tasks.is_empty(),
+        "boot recovery must clear persisted ACP bg_tasks, got {:?}",
+        summary.bg_tasks
+    );
+    assert_eq!(summary.bucket, Some(TriageBucket::NeedsDecision));
+    assert_eq!(gw_summary.bg_tasks.len(), 1);
+    assert_eq!(gw_summary.bg_tasks[0].id, "gw-1");
+    assert!(!ctx2.is_idle().await);
+
+    let _ = ctx2.shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn post_turn_and_abort_reconcile_disk_bg_tasks() {
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME set"));
+    let cid = format!(
+        "test-hub-bg-reconcile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let brain = home.join(".gemini/antigravity/brain").join(&cid);
+    let tasks_dir = brain.join(".system_generated/tasks");
+    let logs_dir = brain.join(".system_generated/logs");
+    fs::create_dir_all(&tasks_dir).unwrap();
+    fs::create_dir_all(&logs_dir).unwrap();
+    let _brain_guard = DirCleanup(brain.clone());
+
+    fs::write(tasks_dir.join("task-99.log"), "BUILD SUCCESSFUL\n").unwrap();
+    let tx_lines = [
+        serde_json::json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "gradle test"}}]
+        }),
+        serde_json::json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": format!("Tool is running as a background task with task id: {cid}/task-99\nTask Description: gradle test\n")
+        }),
+    ];
+    let tx_body = tx_lines
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(logs_dir.join("transcript.jsonl"), tx_body).unwrap();
+
+    let paths = temp_paths("bg_reconcile_disk");
+    let repo_dir = paths.state_dir.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let script = write_exec_script(
+        &paths.state_dir,
+        "bg_reconcile_acp.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+cid = {cid:?}
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}) + "\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":cid}}}}) + "\n")
+    elif meth == "session/set_config_option":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+    elif meth == "session/prompt":
+        turn += 1
+        if turn == 1:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"99","kind":"run_command","title":"gradle test","status":"running","output":"Tool is running as a background task"}}}}}}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}) + "\n")
+    elif meth == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+    sys.stdout.flush()
+"#
+        ),
+    );
+
+    let mut ctx = AppContext::new(
+        &paths,
+        Arc::new(MockTailscale::new(None)),
+        Duration::from_secs(60),
+        false,
+    )
+    .unwrap();
+    ctx.acp_bin_override = Some(script);
+    let sess = ctx
+        .create_session_op(
+            agy_protocol::wire::CreateSessionRequest {
+                cwd: repo_dir.display().to_string(),
+                title: Some("ReconcileTest".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Turn 1: ends Idle while task-99.log is fresh & RUNNING in transcript.jsonl.
+    ctx.send_prompt_op(
+        sess.id.to_string(),
+        agy_protocol::wire::SendPromptRequest {
+            text: "build".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..80 {
+        if ctx.meta_store.read().sessions[&sess.id].phase == SessionPhase::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ctx.sync_session_margin_from_disk(&sess.id, true);
+    let s1 = ctx.meta_store.read().to_summary_lite(&sess.id).unwrap();
+    assert_eq!(s1.phase, SessionPhase::Idle);
+    assert!(
+        s1.bg_tasks.is_empty(),
+        "idle ACP session must not load disk bg_tasks, got {:?}",
+        s1.bg_tasks
+    );
+    assert_eq!(s1.bucket, Some(TriageBucket::NeedsDecision));
+    assert!(ctx.is_idle().await);
+
+    // Turn 2: emits ACP bg task 99 then returns cancelled (Aborted) while task-99.log stays fresh on disk.
+    ctx.send_prompt_op(
+        sess.id.to_string(),
+        agy_protocol::wire::SendPromptRequest {
+            text: "cancel-me".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..80 {
+        if ctx.meta_store.read().sessions[&sess.id].phase == SessionPhase::Aborted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ctx.sync_session_margin_from_disk(&sess.id, true);
+    let s2 = ctx.meta_store.read().to_summary_lite(&sess.id).unwrap();
+    assert_eq!(s2.phase, SessionPhase::Aborted);
+    assert!(
+        s2.bg_tasks.is_empty(),
+        "aborted ACP session must clear bg_tasks, got {:?}",
+        s2.bg_tasks
+    );
+    assert_ne!(s2.bucket, Some(TriageBucket::Running));
+    assert!(ctx.is_idle().await);
+
+    let _ = ctx.shutdown_tx.send(true);
+    ctx.acp_manager().close_all().await;
+    let _ = fs::remove_dir_all(paths.runtime_dir.parent().unwrap());
+}

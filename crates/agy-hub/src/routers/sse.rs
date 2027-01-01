@@ -48,6 +48,7 @@ pub(crate) async fn health(State(ctx): State<AppContext>) -> Json<serde_json::Va
     let bg_tasks: Vec<_> = meta
         .sessions
         .values()
+        .filter(|r| r.lifecycle.is_active())
         .flat_map(|r| r.bg_tasks.clone())
         .collect();
     Json(serde_json::json!({

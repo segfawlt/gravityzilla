@@ -1,10 +1,10 @@
-use crate::security::{read_regular_file_nofollow, read_regular_file_tail_nofollow};
+use crate::security::{read_regular_file_nofollow, read_regular_file_tail_nofollow_checked};
 pub use agy_protocol::session::{
     BgTaskInfo, CANONICAL_USED_CATEGORIES, DiagAlert, MarginOutcome, MarginPreview, MarginSummary,
     MarginTake, PlanStep, UsedItem,
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -244,12 +244,12 @@ pub fn read_full_margin_and_tasks_with_pstack_home(
 
     let sys_transcript = brain_dir.join(".system_generated/logs/transcript.jsonl");
     let legacy_transcript = brain_dir.join("transcript.jsonl");
-    let transcript_user_step = if fs::symlink_metadata(&sys_transcript).is_ok() {
+    let (transcript_user_step, transcript_bg) = if fs::symlink_metadata(&sys_transcript).is_ok() {
         scan_transcript_used(&brain_roots, &sys_transcript, &mut m)
     } else if fs::symlink_metadata(&legacy_transcript).is_ok() {
         scan_transcript_used(&brain_roots, &legacy_transcript, &mut m)
     } else {
-        None
+        (None, TranscriptBgTasks::default())
     };
     if let Some(step) = transcript_user_step {
         latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
@@ -347,6 +347,7 @@ pub fn read_full_margin_and_tasks_with_pstack_home(
         &brain_roots,
         &brain_dir.join(".system_generated/tasks"),
         fully_idle,
+        &transcript_bg,
         now_ms,
     );
     (m, tasks, fully_idle)
@@ -1197,25 +1198,296 @@ fn classify_transcript_tool_call(call: &Value, m: &mut MarginSummary) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlannerToolKind {
+    BgAllowed,
+    ManageTask,
+    Exempt,
+}
+
+#[derive(Default)]
+struct TranscriptBgTasks {
+    seen_transcript: bool,
+    truncated: bool,
+    active: BTreeMap<String, Option<String>>,
+    removed: BTreeSet<String>,
+    list_snapshot: Option<BTreeSet<String>>,
+}
+
+impl TranscriptBgTasks {
+    fn mark_removed(&mut self, id: String) {
+        self.active.remove(&id);
+        self.removed.insert(id.clone());
+        if let Some(ref mut live) = self.list_snapshot {
+            live.remove(&id);
+        }
+    }
+
+    fn mark_active(&mut self, id: String, desc: Option<String>) {
+        self.removed.remove(&id);
+        self.active.insert(id.clone(), desc);
+        if let Some(ref mut live) = self.list_snapshot {
+            live.insert(id);
+        }
+    }
+
+    fn apply_list_snapshot(&mut self, live_ids: BTreeSet<String>) {
+        self.active.retain(|id, _| live_ids.contains(id));
+        self.removed.retain(|id| !live_ids.contains(id));
+        self.list_snapshot = Some(live_ids);
+    }
+
+    fn clear_all(&mut self) {
+        self.active.clear();
+        self.list_snapshot = Some(BTreeSet::new());
+    }
+}
+
+fn sanitize_task_desc(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(120).collect())
+}
+
+fn extract_task_id_token(s: &str) -> Option<String> {
+    let tail = s.rsplit_once('/').map_or(s, |(_, r)| r);
+    let rest = tail.strip_prefix("task-").or_else(|| tail.split("task-").nth(1))?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+fn is_tool_call_daemon(args: &Value) -> bool {
+    let parsed = unquote_json_or_str(args);
+    let obj = parsed.as_ref().unwrap_or(args);
+    match obj.get("IsDaemon") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn record_planner_calls(
+    v: &Value,
+    planners: &mut BTreeMap<u64, Vec<PlannerToolKind>>,
+) {
+    let Some(step_idx) = v.get("step_index").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(calls) = v.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    let entries = calls
+        .iter()
+        .map(|call| {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            let is_daemon = call.get("args").is_some_and(is_tool_call_daemon);
+            if name == "manage_task" {
+                PlannerToolKind::ManageTask
+            } else if is_daemon
+                || (!name.is_empty() && name != "run_command" && name != "run_workflow")
+            {
+                PlannerToolKind::Exempt
+            } else {
+                PlannerToolKind::BgAllowed
+            }
+        })
+        .collect();
+    planners.insert(step_idx, entries);
+}
+
+fn match_planner_tool_kind(
+    v: &Value,
+    planners: &BTreeMap<u64, Vec<PlannerToolKind>>,
+) -> Option<PlannerToolKind> {
+    let step_idx = v.get("step_index").and_then(Value::as_u64)?;
+    let (&p_step, calls) = planners.range(..step_idx).next_back()?;
+    let offset = (step_idx.checked_sub(p_step + 1)?) as usize;
+    if let Some(&kind) = calls.get(offset) {
+        return Some(kind);
+    }
+    if calls.len() == 1 {
+        return Some(calls[0]);
+    }
+    if !calls.is_empty() && calls.iter().all(|&k| k == PlannerToolKind::Exempt) {
+        return Some(PlannerToolKind::Exempt);
+    }
+    None
+}
+
+fn update_bg_tasks_from_generic(
+    v: &Value,
+    planners: &BTreeMap<u64, Vec<PlannerToolKind>>,
+    bg: &mut TranscriptBgTasks,
+) {
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+    let content = v.get("content").and_then(Value::as_str).unwrap_or("");
+    let matched = match_planner_tool_kind(v, planners);
+
+    if status == "RUNNING"
+        && let Some(after) = content
+            .split("Tool is running as a background task with task id:")
+            .nth(1)
+    {
+        let tok = after.split_whitespace().next().unwrap_or("");
+        if let Some(id) = extract_task_id_token(tok) {
+            let desc = content
+                .lines()
+                .find_map(|l| l.trim_start().strip_prefix("Task Description:"))
+                .and_then(sanitize_task_desc);
+            let is_timer = desc.as_deref().is_some_and(|d| d.starts_with("Timer:"));
+            if is_timer || matches!(matched, Some(PlannerToolKind::Exempt | PlannerToolKind::ManageTask)) {
+                bg.mark_removed(id);
+            } else if matched == Some(PlannerToolKind::BgAllowed) || (!bg.truncated && matched.is_none()) {
+                bg.mark_active(id, desc);
+            }
+        }
+    }
+
+    if matched != Some(PlannerToolKind::ManageTask) {
+        return;
+    }
+
+    for line in content.lines() {
+        if (line.contains("cancelled.") || line.contains("canceled."))
+            && let Some(after) = line.split("Task \"").nth(1)
+            && let Some((quoted, _)) = after.split_once('"')
+            && let Some(id) = extract_task_id_token(quoted)
+        {
+            bg.mark_removed(id);
+        }
+    }
+
+    if let Some(task_line) = content
+        .lines()
+        .find(|l| l.trim_start().starts_with("Task:"))
+        && let Some(status_line) = content
+            .lines()
+            .find(|l| l.trim_start().starts_with("Status:"))
+        && let Some(id) = extract_task_id_token(task_line)
+    {
+        let st = status_line
+            .trim_start()
+            .strip_prefix("Status:")
+            .unwrap_or("")
+            .trim();
+        if !st.is_empty() && !st.eq_ignore_ascii_case("RUNNING") {
+            bg.mark_removed(id);
+        }
+    }
+
+    if content.contains("No background tasks are currently running")
+        || content.contains("You have 0 background task(s) currently running")
+    {
+        bg.clear_all();
+    } else if let Some(after) = content
+        .split("background task(s) currently running:")
+        .nth(1)
+    {
+        let mut live_ids = BTreeSet::new();
+        let json_arr = after
+            .find('[')
+            .and_then(|s| after.rfind(']').filter(|&e| e >= s).map(|e| &after[s..=e]))
+            .and_then(|slice| serde_json::from_str::<Value>(slice).ok())
+            .and_then(|val| match val {
+                Value::Array(arr) => Some(arr),
+                _ => None,
+            });
+        if let Some(arr) = json_arr {
+            for item in arr {
+                if let Some(id) = item
+                    .get("taskId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(extract_task_id_token)
+                {
+                    live_ids.insert(id);
+                }
+            }
+        } else {
+            for tok in after.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | '{' | '}' | '[' | ']' | ':' | '(' | ')')
+            }) {
+                let tail = tok.rsplit_once('/').map_or(tok, |(_, r)| r);
+                if tail.starts_with("task-")
+                    && let Some(id) = extract_task_id_token(tail)
+                {
+                    live_ids.insert(id);
+                }
+            }
+        }
+        bg.apply_list_snapshot(live_ids);
+    }
+}
+
+fn update_bg_tasks_from_system_message(v: &Value, bg: &mut TranscriptBgTasks) {
+    let content = v.get("content").and_then(Value::as_str).unwrap_or("");
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[Message] ")
+            && let Some(after_sender) = trimmed.split("sender=").nth(1)
+        {
+            let tok = after_sender.split_whitespace().next().unwrap_or("");
+            if let Some(id) = extract_task_id_token(tok)
+                && tok.contains("/task-")
+            {
+                let msg = trimmed
+                    .split_once("content=")
+                    .map(|(_, c)| c.trim())
+                    .unwrap_or("");
+                if !msg.starts_with("Background command is still running after ") {
+                    bg.mark_removed(id);
+                }
+            }
+        }
+        if (trimmed.starts_with("[Message] ") || trimmed.starts_with("Task id \""))
+            && let Some(after) = trimmed.split("Task id \"").nth(1)
+            && let Some((quoted, tail)) = after.split_once('"')
+            && (tail.starts_with(" finished")
+                || tail.starts_with(" was canceled")
+                || tail.starts_with(" was cancelled")
+                || tail.starts_with(" failed"))
+            && let Some(id) = extract_task_id_token(quoted)
+        {
+            bg.mark_removed(id);
+        }
+    }
+}
+
 fn scan_transcript_used(
     allowed_roots: &[PathBuf],
     path: &Path,
     m: &mut MarginSummary,
-) -> Option<u64> {
-    let Ok(raw) =
-        read_regular_file_tail_nofollow(path, allowed_roots, MAX_MARGIN_TRANSCRIPT_TAIL_BYTES)
+) -> (Option<u64>, TranscriptBgTasks) {
+    let mut bg = TranscriptBgTasks::default();
+    let Ok((raw, truncated)) =
+        read_regular_file_tail_nofollow_checked(path, allowed_roots, MAX_MARGIN_TRANSCRIPT_TAIL_BYTES)
     else {
-        return None;
+        return (None, bg);
     };
+    bg.seen_transcript = true;
+    bg.truncated = truncated;
     let mut latest_user_step: Option<u64> = None;
+    let mut planners: BTreeMap<u64, Vec<PlannerToolKind>> = BTreeMap::new();
     for line in raw.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(Value::as_str) == Some("USER_EXPLICIT")
+        let row_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if row_type == "USER_EXPLICIT"
             && let Some(step) = v.get("step_index").and_then(Value::as_u64)
         {
             latest_user_step = Some(latest_user_step.map_or(step, |cur| cur.max(step)));
+        }
+        if row_type == "PLANNER_RESPONSE" {
+            record_planner_calls(&v, &mut planners);
+        } else if row_type == "GENERIC" {
+            update_bg_tasks_from_generic(&v, &planners, &mut bg);
+        } else if row_type == "SYSTEM_MESSAGE" {
+            update_bg_tasks_from_system_message(&v, &mut bg);
         }
         if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -1241,13 +1513,14 @@ fn scan_transcript_used(
             }
         }
     }
-    latest_user_step
+    (latest_user_step, bg)
 }
 
 fn scan_bg_tasks(
     allowed_roots: &[PathBuf],
     dir: &Path,
     fully_idle: Option<bool>,
+    transcript_bg: &TranscriptBgTasks,
     now_ms: u64,
 ) -> Vec<BgTaskInfo> {
     if fully_idle == Some(true) {
@@ -1284,20 +1557,31 @@ fn scan_bg_tasks(
         if now_ms > 0 && now_ms.saturating_sub(updated_at_ms) > BG_TASK_STALE_MS {
             continue;
         }
-        let description = read_bounded_under_roots(allowed_roots, &path, MAX_MARGIN_JSON_BYTES)
-            .and_then(|s| {
-                s.lines()
-                    .map(|l| {
-                        l.chars()
-                            .filter(|c| !c.is_control())
-                            .collect::<String>()
-                            .trim()
-                            .to_string()
-                    })
-                    .find(|l| !l.is_empty())
-            })
-            .map(|l| l.chars().take(120).collect())
-            .unwrap_or_else(|| stem.into());
+        let tx_desc = if transcript_bg.seen_transcript {
+            if transcript_bg.truncated {
+                if transcript_bg.removed.contains(id) {
+                    continue;
+                }
+                if let Some(ref live) = transcript_bg.list_snapshot
+                    && !live.contains(id)
+                {
+                    continue;
+                }
+                transcript_bg.active.get(id).cloned().flatten().filter(|d| !d.is_empty())
+            } else {
+                let Some(desc_opt) = transcript_bg.active.get(id) else {
+                    continue;
+                };
+                desc_opt.clone().filter(|d| !d.is_empty())
+            }
+        } else {
+            None
+        };
+        let description = tx_desc.unwrap_or_else(|| {
+            read_bounded_under_roots(allowed_roots, &path, MAX_MARGIN_JSON_BYTES)
+                .and_then(|s| s.lines().find_map(sanitize_task_desc))
+                .unwrap_or_else(|| stem.into())
+        });
         out.push(BgTaskInfo {
             id: id.into(),
             description,
@@ -1464,6 +1748,469 @@ mod tests {
             .1
             .is_empty()
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn transcript_filters_completed_cancelled_daemon_and_timer_bg_tasks() {
+        let root = tmp_dir("tx_bg_filter");
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let tasks_dir = brain.join(".system_generated/tasks");
+        let logs_dir = brain.join(".system_generated/logs");
+        fs::create_dir_all(&tasks_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let mut newest_mtime = 0u64;
+        for id in ["10", "11", "12", "13", "14", "15"] {
+            let tf = tasks_dir.join(format!("task-{id}.log"));
+            fs::write(&tf, format!("fallback output for {id}\n")).unwrap();
+            let mt = fs::symlink_metadata(&tf)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            newest_mtime = newest_mtime.max(mt);
+        }
+
+        let lines = [
+            serde_json::json!({
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "cargo test --workspace"}},
+                    {"name": "run_command", "args": {"CommandLine": "cargo build"}},
+                    {"name": "run_command", "args": {"CommandLine": "sleep 60"}},
+                    {"name": "run_command", "args": {"CommandLine": "dev-server", "IsDaemon": true}},
+                    {"name": "schedule", "args": {"DurationSeconds": 30}}
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 10,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Created At: now\nTool is running as a background task with task id: {cid}/task-10\nTask Description: cargo test --workspace\n")
+            }),
+            serde_json::json!({
+                "step_index": 11,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-11\nTask Description: cargo build\n")
+            }),
+            serde_json::json!({
+                "step_index": 12,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-12\nTask Description: sleep 60\n")
+            }),
+            serde_json::json!({
+                "step_index": 13,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-13\nTask Description: dev-server\n")
+            }),
+            serde_json::json!({
+                "step_index": 14,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-14\nTask Description: Timer: 30s\n")
+            }),
+            serde_json::json!({
+                "step_index": 20,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] timestamp=now sender={cid}/task-10 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: cargo test --workspace")
+            }),
+            serde_json::json!({
+                "step_index": 21,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] timestamp=now sender={cid}/task-11 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cid}/task-11\" finished with result:")
+            }),
+            serde_json::json!({
+                "step_index": 22,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "manage_task", "args": {"Action": "kill", "TaskId": format!("{cid}/task-12")}}]
+            }),
+            serde_json::json!({
+                "step_index": 23,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("Task \"{cid}/task-12\" cancelled.")
+            }),
+            serde_json::json!({
+                "step_index": 24,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/margin.rs"}}]
+            }),
+            serde_json::json!({
+                "step_index": 25,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "No background tasks are currently running\nTask: cid/task-10\nStatus: DONE"
+            }),
+            serde_json::json!({
+                "step_index": 26,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] timestamp=now sender=subagent priority=MESSAGE_PRIORITY_HIGH content=note\nquoted sender={cid}/task-10 priority=HIGH content=done")
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(logs_dir.join("transcript.jsonl"), body).unwrap();
+
+        let (_, tasks, idle) = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        );
+        assert_eq!(idle, None);
+        assert_eq!(tasks.len(), 1, "expected only task-10 active, got {tasks:?}");
+        assert_eq!(tasks[0].id, "10");
+        assert_eq!(tasks[0].description, "cargo test --workspace");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manage_task_status_and_list_reconcile_bg_tasks() {
+        let root = tmp_dir("tx_bg_manage");
+        let cid = "22222222-3333-4444-5555-666666666666";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let tasks_dir = brain.join(".system_generated/tasks");
+        let logs_dir = brain.join(".system_generated/logs");
+        fs::create_dir_all(&tasks_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let mut newest_mtime = 0u64;
+        for id in ["20", "21", "22"] {
+            let tf = tasks_dir.join(format!("task-{id}.log"));
+            fs::write(&tf, format!("out {id}\n")).unwrap();
+            let mt = fs::symlink_metadata(&tf)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            newest_mtime = newest_mtime.max(mt);
+        }
+
+        let tx_path = logs_dir.join("transcript.jsonl");
+        let mut lines = vec![
+            serde_json::json!({
+                "step_index": 19,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "cmd20"}},
+                    {"name": "run_command", "args": {"CommandLine": "cmd21"}},
+                    {"name": "run_command", "args": {"CommandLine": "cmd22"}}
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 20,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-20\nTask Description: cmd20\n")
+            }),
+            serde_json::json!({
+                "step_index": 21,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-21\nTask Description: cmd21\n")
+            }),
+            serde_json::json!({
+                "step_index": 22,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-22\nTask Description: cmd22\n")
+            }),
+        ];
+        let write_lines = |ls: &[Value]| {
+            let body = ls
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&tx_path, body).unwrap();
+        };
+
+        lines.push(serde_json::json!({
+            "step_index": 29,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "manage_task", "args": {"Action": "status", "TaskId": format!("{cid}/task-21")}}]
+        }));
+        lines.push(serde_json::json!({
+            "step_index": 30,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Task: {cid}/task-21\nStatus: DONE\n")
+        }));
+        write_lines(&lines);
+        let ids: Vec<String> = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        )
+        .1
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+        assert_eq!(ids, vec!["20", "22"]);
+
+        lines.push(serde_json::json!({
+            "step_index": 31,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "manage_task", "args": {"Action": "list"}}]
+        }));
+        lines.push(serde_json::json!({
+            "step_index": 32,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("You have 1 background task(s) currently running:\n[{{\"taskId\":\"{cid}/task-22\"}}]")
+        }));
+        write_lines(&lines);
+        let ids: Vec<String> = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        )
+        .1
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+        assert_eq!(ids, vec!["22"]);
+
+        lines.push(serde_json::json!({
+            "step_index": 33,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "manage_task", "args": {"Action": "list"}}]
+        }));
+        lines.push(serde_json::json!({
+            "step_index": 34,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "No background tasks are currently running."
+        }));
+        write_lines(&lines);
+        assert!(
+            read_full_margin_and_tasks_with_homes(
+                &brain,
+                Some(&root),
+                None,
+                None,
+                Some(cid),
+                newest_mtime + 1_000,
+            )
+            .1
+            .is_empty()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bg_task_cid_with_task_prefix_string_daemon_and_truncated_tail() {
+        let root = tmp_dir("tx_bg_edge");
+        let cid = "my-task-runner-1";
+        let brain = root.join(".gemini/antigravity/brain").join(cid);
+        let tasks_dir = brain.join(".system_generated/tasks");
+        let logs_dir = brain.join(".system_generated/logs");
+        fs::create_dir_all(&tasks_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let mut newest_mtime = 0u64;
+        for id in ["12", "13", "14"] {
+            let tf = tasks_dir.join(format!("task-{id}.log"));
+            fs::write(&tf, format!("out {id}\n")).unwrap();
+            let mt = fs::symlink_metadata(&tf)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            newest_mtime = newest_mtime.max(mt);
+        }
+
+        // Case 1: CID containing "task-" + string IsDaemon: "true".
+        let lines = [
+            serde_json::json!({
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "cmd12"}},
+                    {"name": "run_command", "args": {"CommandLine": "srv13", "IsDaemon": "true"}}
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 12,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-12\nTask Description: cmd12\n")
+            }),
+            serde_json::json!({
+                "step_index": 13,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-13\nTask Description: srv13\n")
+            }),
+            serde_json::json!({
+                "step_index": 15,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "manage_task", "args": {"Action": "list"}}]
+            }),
+            serde_json::json!({
+                "step_index": 16,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("You have 1 background task(s) currently running:\n[{{\"taskId\":\"{cid}/task-12\",\"command\":\"tail -f task-13.log\"}}]")
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(logs_dir.join("transcript.jsonl"), body).unwrap();
+        let ids: Vec<String> = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        )
+        .1
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+        assert_eq!(ids, vec!["12"]);
+
+        // Case 2: >2 MiB truncated transcript keeps pre-cut task-14 and drops task-12 finished in tail.
+        let mut big = serde_json::json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "long-job"}}]
+        })
+        .to_string();
+        big.push('\n');
+        let pad = serde_json::json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "x".repeat(4096)
+        })
+        .to_string();
+        while big.len() < MAX_MARGIN_TRANSCRIPT_TAIL_BYTES + 8192 {
+            big.push_str(&pad);
+            big.push('\n');
+        }
+        big.push_str(
+            &serde_json::json!({
+                "step_index": 900,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] timestamp=now sender={cid}/task-12 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cid}/task-12\" finished with result:")
+            })
+            .to_string(),
+        );
+        big.push('\n');
+        big.push_str(
+            &serde_json::json!({
+                "step_index": 901,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] timestamp=now sender={cid}/task-13 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cid}/task-13\" finished with result:")
+            })
+            .to_string(),
+        );
+        big.push('\n');
+        fs::write(logs_dir.join("transcript.jsonl"), &big).unwrap();
+        let ids: Vec<String> = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        )
+        .1
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+        assert_eq!(ids, vec!["14"]);
+
+        // Starting task-14 after an empty manage_task(list) in a truncated tail must keep 14 active.
+        for extra in [
+            serde_json::json!({
+                "step_index": 902,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "manage_task", "args": {"Action": "list"}}]
+            }),
+            serde_json::json!({
+                "step_index": 903,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "No background tasks are currently running."
+            }),
+            serde_json::json!({
+                "step_index": 904,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "restart-14"}}]
+            }),
+            serde_json::json!({
+                "step_index": 905,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {cid}/task-14\nTask Description: restart-14\n")
+            }),
+        ] {
+            big.push_str(&extra.to_string());
+            big.push('\n');
+        }
+        fs::write(logs_dir.join("transcript.jsonl"), big).unwrap();
+        let ids: Vec<String> = read_full_margin_and_tasks_with_homes(
+            &brain,
+            Some(&root),
+            None,
+            None,
+            Some(cid),
+            newest_mtime + 1_000,
+        )
+        .1
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+        assert_eq!(ids, vec!["14"]);
         let _ = fs::remove_dir_all(root);
     }
 

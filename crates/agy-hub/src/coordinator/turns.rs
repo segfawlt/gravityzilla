@@ -1945,6 +1945,7 @@ impl AppContext {
                 entry.quota_wait = None;
                 entry.started_work_at_ms = None;
                 entry.busy_step = None;
+                entry.bg_tasks.clear();
                 entry.queued_prompts.clear();
                 entry.rev = entry.rev.saturating_add(1);
                 entry.updated_at_ms = now;
@@ -2165,6 +2166,7 @@ impl AppContext {
                                 entry.phase = SessionPhase::Aborted;
                                 entry.started_work_at_ms = None;
                                 entry.busy_step = None;
+                                entry.bg_tasks.clear();
                                 entry.queued_prompts.clear();
                             }
                             cleanup_session_dialogs_and_elicitations(self, &mut meta, &id, now);
@@ -2178,6 +2180,11 @@ impl AppContext {
                         let entry = meta.sessions.get_mut(&sid).unwrap();
                         if wants_model_change && entry.quota_wait.take().is_some() {
                             self.coordinator.abort_quota_timer(&sid);
+                        }
+                        if entry.provider != target_model.provider
+                            && entry.provider == ProviderKind::AntigravityAcp
+                        {
+                            entry.bg_tasks.clear();
                         }
                         entry.model_id = model_id;
                         entry.model_name = target_model.name;

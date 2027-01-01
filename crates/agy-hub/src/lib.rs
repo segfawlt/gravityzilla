@@ -511,12 +511,21 @@ impl AppContext {
         let home_boot = std::env::var_os("HOME").map(PathBuf::from);
         let mut reset_seq = meta_state.seq;
         for entry in meta_state.sessions.values_mut() {
-            let prev_bg_len = entry.bg_tasks.len();
-            entry
-                .bg_tasks
-                .retain(|t| now.saturating_sub(t.updated_at_ms) <= BG_TASK_STALE_MS);
-            if entry.bg_tasks.len() != prev_bg_len {
-                boot_meta_dirty = true;
+            if entry.provider == ProviderKind::AntigravityAcp {
+                if !entry.bg_tasks.is_empty() {
+                    entry.bg_tasks.clear();
+                    entry.rev = entry.rev.saturating_add(1);
+                    boot_meta_dirty = true;
+                }
+            } else {
+                let prev_bg_len = entry.bg_tasks.len();
+                entry
+                    .bg_tasks
+                    .retain(|t| now.saturating_sub(t.updated_at_ms) <= BG_TASK_STALE_MS);
+                if entry.bg_tasks.len() != prev_bg_len {
+                    entry.rev = entry.rev.saturating_add(1);
+                    boot_meta_dirty = true;
+                }
             }
             if let Some(pid_ticks) = entry.active_worker_pid.take() {
                 orphan_pids.push(pid_ticks);

@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use agy_core::model_catalog::is_non_reasoning_orchestrator_id;
 use agy_protocol::session::{
-    AttachmentPayload, CasOutcome, ChatMessage, ElicitationReplyAction, ElicitationReplyRequest,
-    MarginSummary, MessageRole, QueuedModelSwitch, SessionId, SessionPhase, ToastRecord,
-    ToastSeverity,
+    AttachmentPayload, BgTaskInfo, CasOutcome, ChatMessage, ElicitationReplyAction,
+    ElicitationReplyRequest, MarginSummary, MessageRole, ProviderKind, QueuedModelSwitch,
+    SessionId, SessionPhase, ToastRecord, ToastSeverity,
 };
 use agy_protocol::wire::{ExternalRunAnchor, HubPayload};
 use http::StatusCode;
@@ -25,7 +25,8 @@ use crate::domain::auth::{PeerScope, PeerTokenClaims};
 use crate::domain::toast_engine::ToastSideEffect;
 use crate::domain::triage::TriageDag;
 use crate::providers::acp_worker::{
-    AcpPromptJob, AcpSessionInit, AcpWorkerEvent, AcpWorkerManager, AutoCompactGate, PeerAuthTag,
+    AcpPromptJob, AcpSessionInit, AcpWorkerEvent, AcpWorkerHandle, AcpWorkerManager,
+    AutoCompactGate, PeerAuthTag,
 };
 use crate::providers::gemini_web::{
     GeminiWebEngine, GwChatBinding, GwEvent, save_chat_bindings_0600,
@@ -852,6 +853,45 @@ pub(crate) fn resolve_quota_wait_promoted_switch(
     wait
 }
 
+pub(crate) fn reconcile_acp_bg_tasks(
+    provider: ProviderKind,
+    phase: SessionPhase,
+    has_quota_wait: bool,
+    has_live_worker: bool,
+    worker_tasks: Vec<BgTaskInfo>,
+    disk_tasks: Vec<BgTaskInfo>,
+    existing_bg: &[BgTaskInfo],
+) -> Vec<BgTaskInfo> {
+    let is_busy = matches!(phase, SessionPhase::Working | SessionPhase::WaitingInput);
+    if provider == ProviderKind::AntigravityAcp {
+        let mut merged = if !matches!(phase, SessionPhase::Aborted | SessionPhase::Failed)
+            && !has_quota_wait
+        {
+            worker_tasks
+        } else {
+            Vec::new()
+        };
+        if is_busy && has_live_worker {
+            for disk_task in disk_tasks {
+                if !merged.iter().any(|t| t.id == disk_task.id) {
+                    merged.push(disk_task);
+                }
+            }
+        }
+        merged
+    } else if is_busy {
+        let mut merged = disk_tasks;
+        for existing in existing_bg {
+            if !merged.iter().any(|t| t.id == existing.id) {
+                merged.push(existing.clone());
+            }
+        }
+        merged
+    } else {
+        existing_bg.to_vec()
+    }
+}
+
 pub(crate) fn apply_quota_wait_park_in_meta(
     ctx: &AppContext,
     meta: &mut MetaState,
@@ -872,6 +912,7 @@ pub(crate) fn apply_quota_wait_park_in_meta(
         entry.phase = SessionPhase::Idle;
         entry.quota_wait = Some(wait.clone());
         entry.busy_step = None;
+        entry.bg_tasks.clear();
         entry.started_work_at_ms = None;
         entry.external_run_anchor = None;
         entry.updated_at_ms = now;
@@ -1023,6 +1064,7 @@ pub(crate) async fn handle_acp_send_prompt_error(
                 entry.phase = SessionPhase::Failed;
                 entry.started_work_at_ms = None;
                 entry.busy_step = None;
+                entry.bg_tasks.clear();
                 entry.updated_at_ms = now;
                 entry.message_count = msg_count;
                 entry.last_message_preview = Some(err_text.clone());
@@ -1485,12 +1527,20 @@ impl AppContext {
         sid: &SessionId,
         invalidate_cache: bool,
     ) -> Option<MarginSummary> {
-        let acp_cid = self
-            .meta_store
-            .read()
-            .sessions
-            .get(sid)
-            .and_then(|entry| entry.acp_session_id.clone())?;
+        let (acp_cid, snap_rev) = {
+            let meta = self.meta_store.read();
+            let entry = meta.sessions.get(sid)?;
+            (entry.acp_session_id.clone()?, entry.rev)
+        };
+        let worker_handle = self
+            .acp_manager()
+            .handle(sid.as_str())
+            .filter(|h| !h.is_dead());
+        let has_live_worker = worker_handle.is_some();
+        let worker_tasks = worker_handle
+            .as_ref()
+            .map(AcpWorkerHandle::bg_tasks)
+            .unwrap_or_default();
         if invalidate_cache {
             self.disk_cache.invalidate_session(&acp_cid);
         }
@@ -1529,20 +1579,27 @@ impl AppContext {
                         preview.steps_total = entry.margin_preview.steps_total;
                     }
                 }
-                let merged = if is_busy {
-                    let mut m = tasks;
-                    for existing in &entry.bg_tasks {
-                        if !m.iter().any(|t| t.id == existing.id) {
-                            m.push(existing.clone());
-                        }
+                let bg_changed = if entry.rev == snap_rev {
+                    let merged = reconcile_acp_bg_tasks(
+                        entry.provider,
+                        entry.phase,
+                        entry.quota_wait.is_some(),
+                        has_live_worker,
+                        worker_tasks,
+                        tasks,
+                        &entry.bg_tasks,
+                    );
+                    if entry.bg_tasks != merged {
+                        entry.bg_tasks = merged;
+                        true
+                    } else {
+                        false
                     }
-                    m
                 } else {
-                    tasks
+                    false
                 };
-                if entry.margin_preview != preview || entry.bg_tasks != merged {
+                if entry.margin_preview != preview || bg_changed {
                     entry.margin_preview = preview;
-                    entry.bg_tasks = merged;
                     entry.rev = entry.rev.saturating_add(1);
                     changed = true;
                 }

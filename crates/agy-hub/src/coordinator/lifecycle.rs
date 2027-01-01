@@ -923,6 +923,7 @@ impl AppContext {
             if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.queued_prompts.clear();
                 entry.quota_wait = None;
+                entry.bg_tasks.clear();
                 if was_working {
                     entry.phase = SessionPhase::Aborted;
                     entry.started_work_at_ms = None;

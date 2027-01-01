@@ -467,8 +467,20 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         let mut meta = ctx.meta_store.write();
                         let mut updated = false;
                         if let Some(entry) = meta.sessions.get_mut(&sid) {
-                            entry.bg_tasks = bg_tasks;
-                            updated = true;
+                            let next = if matches!(
+                                entry.phase,
+                                SessionPhase::Aborted | SessionPhase::Failed
+                            ) || entry.quota_wait.is_some()
+                            {
+                                Vec::new()
+                            } else {
+                                bg_tasks
+                            };
+                            if entry.bg_tasks != next {
+                                entry.bg_tasks = next;
+                                entry.rev = entry.rev.saturating_add(1);
+                                updated = true;
+                            }
                         }
                         if updated && let Some(summary) = meta.to_summary_lite(&sid) {
                             meta.mark_dirty(false);
@@ -547,6 +559,12 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                         continue;
                     }
 
+                    let worker_bg_tasks = ctx
+                        .acp_manager()
+                        .handle(&session_id)
+                        .filter(|h| !h.is_dead())
+                        .map(|h| h.bg_tasks())
+                        .unwrap_or_default();
                     let outcome_opt = {
                         let mut meta = ctx.meta_store.write();
                         let still_active = meta.sessions.get(&sid).is_some_and(|e| {
@@ -629,6 +647,11 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                                 if let Some(entry) = meta.sessions.get_mut(&sid) {
                                     entry.phase = phase;
                                     entry.busy_step = None;
+                                    entry.bg_tasks = if phase == SessionPhase::Idle {
+                                        worker_bg_tasks
+                                    } else {
+                                        Vec::new()
+                                    };
                                     entry.started_work_at_ms = None;
                                     entry.updated_at_ms = now;
                                     entry.message_count = msg_count;
@@ -987,6 +1010,7 @@ fn spawn_acp_pump(ctx: AppContext, mut rx: mpsc::UnboundedReceiver<AcpWorkerEven
                             && !entry.bg_tasks.is_empty()
                         {
                             entry.bg_tasks.clear();
+                            entry.rev = entry.rev.saturating_add(1);
                             dirty = true;
                         }
                         if unexpected
@@ -1470,6 +1494,7 @@ async fn finalize_acp_failure_locked(
             let (promoted, acp_cid) = if let Some(entry) = meta.sessions.get_mut(&sid) {
                 entry.phase = phase;
                 entry.busy_step = None;
+                entry.bg_tasks.clear();
                 entry.started_work_at_ms = None;
                 entry.updated_at_ms = now;
                 entry.message_count = msg_count;
