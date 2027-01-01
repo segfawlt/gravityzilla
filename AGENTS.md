@@ -4,7 +4,7 @@ Monorepo unifying the headless `agy` CLI/ACP harness (`config/`, `bin/`, `instal
 
 ## Architectural & Safety Boundaries
 
-- **Default UI Target:** Unqualified UI/TUI/frontend requests target `crates/agy-tui` (Ratatui terminal app, plus `agy-hub`/`agy-protocol` when wire/state changes are needed); skip web-prototype workflows. Only touch local `pi/` or `config/plugins/stats` when explicitly named.
+- **Default UI Target:** Unqualified UI/TUI/frontend requests target `crates/agy-tui` (Ratatui terminal app, plus `agy-hub`/`agy-protocol` when wire/state changes are needed); skip web-prototype workflows and use `.agents/skills/tui-demo-prototype/SKILL.md` for interactive tmux demos. Only touch local `pi/` or `config/plugins/stats` when explicitly named.
 - **Worktree Isolation:** Develop non-trivial changes inside `.worktrees/<slug>` (`git checkout -b wt/<slug>`). Never blind-stage (`git add -A`).
 - **Live Daemon Safety:** Never rebuild, restart, or bounce the user's running `agy-hub.service` / `agy-hub.socket` during commits or verification unless explicitly asked. Run live E2E checks in isolated directories overriding `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `PI_CODING_AGENT_DIR`, and `AGY_HUB_URL`.
 - **Frontend Disk Boundary:** Frontend clients (`agy-tui`, local `pi/`) must never import `config/plugins/*` code directly; communicate solely via runtime disk artifacts (`.system_generated/margin/{intent,topics,outcome,pstack}.json`, diagnostics) and `agy_protocol` DTOs.
