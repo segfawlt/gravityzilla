@@ -7,7 +7,7 @@ use agy_protocol::session::{
 };
 use agy_protocol::wire::{
     ActionReplyRequest, AgyCommandRequest, BootstrapResponse, BtwActionRequest,
-    CreateSessionRequest, FolderCandidateDto, HubEnvelope, OpenWebChatRequest,
+    BtwActionResponse, CreateSessionRequest, FolderCandidateDto, HubEnvelope, OpenWebChatRequest,
     PatchSessionModelRequest, PatchTriageRequest, SendPromptRequest, TurnRevertResponse,
     WorkspaceActionRequest,
 };
@@ -497,6 +497,30 @@ impl App {
             }
         }
         self.view.status_banner = Some(resp.banner);
+    }
+
+    pub fn resolved_active_btw_tab_id(&self, session_id: &SessionId) -> Option<String> {
+        crate::queries::sessions::resolved_active_btw_tab_id(&self.replica, session_id)
+    }
+
+    pub fn apply_btw_action_response(
+        &mut self,
+        session_id: &SessionId,
+        resp: BtwActionResponse,
+    ) {
+        if let Some(ref mut det) = self.replica.active_detail
+            && &det.summary.id == session_id
+        {
+            det.btw_tabs = resp.tabs;
+            det.active_btw_tab = resp.active_tab;
+        }
+        if let Some(promoted) = resp.promoted_session {
+            self.replica.update_summary(promoted);
+        }
+    }
+
+    pub fn restore_failed_btw_prompt(&mut self, session_id: &SessionId, text: String) {
+        crate::reduce::action::restore_failed_btw_prompt(self, session_id, text);
     }
 
     pub fn session_supports_reasoning(&self, s: &SessionSummaryLite) -> bool {

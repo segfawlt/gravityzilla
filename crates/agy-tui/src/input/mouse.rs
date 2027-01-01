@@ -476,12 +476,13 @@ fn handle_mouse_at_inner(app: &mut App, mouse: MouseEvent, now_ms: u64) -> Vec<H
                     RightDockTabHit::SelectBtwTab(ti) => {
                         app.view.right_dock_mode = RightDockMode::Btw;
                         app.set_focus(FocusPane::RightDock);
-                        if let Some(tab) = app
-                            .replica
-                            .active_detail
-                            .as_ref()
-                            .and_then(|d| d.btw_tabs.get(ti))
-                            && let Some(sid) = app.view.viewed_session_id().cloned()
+                        if let Some(sid) = app.view.viewed_session_id().cloned()
+                            && let Some(tab) = app
+                                .replica
+                                .active_detail
+                                .as_ref()
+                                .filter(|d| d.summary.id == sid)
+                                .and_then(|d| d.btw_tabs.get(ti))
                         {
                             return vec![HubCommand::BtwAction {
                                 session_id: sid,

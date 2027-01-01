@@ -457,6 +457,43 @@ pub(crate) fn restore_failed_prompt(app: &mut App,
     }
 }
 
+pub(crate) fn restore_failed_btw_prompt(
+    app: &mut App,
+    session_id: &SessionId,
+    text: String,
+) {
+    if !app.replica.sessions.contains_key(session_id) || text.is_empty() {
+        return;
+    }
+    if app.view.viewed_session_id() == Some(session_id) {
+        app.view.btw_editor.push_undo();
+        if app.view.btw_editor.text.is_empty() {
+            app.view.btw_editor.set_text(text);
+            app.view.btw_editor.cursor = app.view.btw_editor.text.len();
+        } else {
+            let cursor_pos = text.len();
+            let merged = format!("{text}\n{}", app.view.btw_editor.text);
+            app.view.btw_editor.set_text(merged);
+            app.view.btw_editor.cursor = cursor_pos;
+        }
+        app.view.btw_editor.history_idx = None;
+        app.view.btw_editor.enter_insert_mode();
+    } else {
+        let cursor_pos = text.len();
+        match app.view.btw_drafts.get_mut(session_id) {
+            Some((existing, cursor)) if !existing.is_empty() => {
+                *existing = format!("{text}\n{existing}");
+                *cursor = cursor_pos;
+            }
+            _ => {
+                app.view
+                    .btw_drafts
+                    .insert(session_id.clone(), (text, cursor_pos));
+            }
+        }
+    }
+}
+
 pub(crate) fn maybe_fetch_web_chats(app: &App) -> Vec<HubCommand> {
     if app.view.is_remote {
         Vec::new()
@@ -1680,28 +1717,24 @@ pub(crate) fn cancel_active_task(app: &mut App) -> Vec<HubCommand> {
             && app.view.right_dock_mode == RightDockMode::Btw);
     if in_btw
         && let Some(sid) = app.view.viewed_session_id().cloned()
+        && let Some(active_tab) =
+            crate::queries::sessions::resolved_active_btw_tab_id(&app.replica, &sid)
         && let Some(detail) = app
             .replica
             .active_detail
             .as_ref()
             .filter(|d| d.summary.id == sid)
-    {
-        let active_tab = detail
-            .active_btw_tab
-            .clone()
-            .unwrap_or_else(|| "btw-1".to_string());
-        if detail
+        && detail
             .btw_tabs
             .iter()
             .find(|t| t.id == active_tab)
             .is_some_and(|t| t.working)
-        {
-            app.view.status_banner = Some("Stopping /btw...".to_string());
-            return vec![HubCommand::BtwAction {
-                session_id: sid,
-                req: BtwActionRequest::AbortTab { tab_id: active_tab },
-            }];
-        }
+    {
+        app.view.status_banner = Some("Stopping /btw...".to_string());
+        return vec![HubCommand::BtwAction {
+            session_id: sid,
+            req: BtwActionRequest::AbortTab { tab_id: active_tab },
+        }];
     }
     cancel_active_session_turn(app)
 }

@@ -516,6 +516,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
                 .replica
                 .active_detail
                 .as_ref()
+                .filter(|d| d.summary.id == sid)
                 .and_then(|d| d.active_btw_tab.as_deref())
                 == Some(tab_id.as_str());
             if already_active {

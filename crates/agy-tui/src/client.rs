@@ -689,6 +689,12 @@ pub struct HubClient {
     transport: Transport,
 }
 
+pub struct BtwPromptRecoveryOutcome {
+    pub refreshed_detail: Option<SessionDetailEnvelope>,
+    pub created_tab: Option<BtwActionResponse>,
+    pub result: Result<BtwActionResponse, (Option<StatusCode>, String)>,
+}
+
 impl HubClient {
     pub fn from_unix(sock_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -1424,6 +1430,97 @@ impl HubClient {
             .map_err(|e| (Some(status), format!("decode json {path}: {e}")))
     }
 
+    pub async fn btw_prompt_with_recovery(
+        &self,
+        session_id: &str,
+        tab_id: String,
+        text: String,
+        attachments: Vec<agy_protocol::session::AttachmentPayload>,
+    ) -> BtwPromptRecoveryOutcome {
+        let initial_req = BtwActionRequest::Prompt {
+            tab_id,
+            text: text.clone(),
+            attachments: attachments.clone(),
+        };
+        match self.btw_action_with_status(session_id, &initial_req).await {
+            Ok(resp) => BtwPromptRecoveryOutcome {
+                refreshed_detail: None,
+                created_tab: None,
+                result: Ok(resp),
+            },
+            Err((Some(status), _)) if status == StatusCode::NOT_FOUND => {
+                let det = match self.get_session_detail(session_id).await {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return BtwPromptRecoveryOutcome {
+                            refreshed_detail: None,
+                            created_tab: None,
+                            result: Err((Some(StatusCode::NOT_FOUND), err)),
+                        };
+                    }
+                };
+                let resolved_tab = det
+                    .active_btw_tab
+                    .as_deref()
+                    .filter(|id| det.btw_tabs.iter().any(|t| t.id == *id))
+                    .map(str::to_string)
+                    .or_else(|| det.btw_tabs.first().map(|t| t.id.clone()));
+                let (target_tab, created_tab) = match resolved_tab {
+                    Some(tid) => (tid, None),
+                    None => {
+                        let created = match self
+                            .btw_action_with_status(
+                                session_id,
+                                &BtwActionRequest::NewTab { model_id: None },
+                            )
+                            .await
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return BtwPromptRecoveryOutcome {
+                                    refreshed_detail: Some(det),
+                                    created_tab: None,
+                                    result: Err(e),
+                                };
+                            }
+                        };
+                        let Some(tid) = created
+                            .active_tab
+                            .clone()
+                            .or_else(|| created.tabs.last().map(|t| t.id.clone()))
+                        else {
+                            return BtwPromptRecoveryOutcome {
+                                refreshed_detail: Some(det),
+                                created_tab: Some(created),
+                                result: Err((
+                                    Some(StatusCode::INTERNAL_SERVER_ERROR),
+                                    "failed to allocate /btw tab".to_string(),
+                                )),
+                            };
+                        };
+                        (tid, Some(created))
+                    }
+                };
+                let retry_req = BtwActionRequest::Prompt {
+                    tab_id: target_tab,
+                    text,
+                    attachments,
+                };
+                let result = self.btw_action_with_status(session_id, &retry_req).await;
+                BtwPromptRecoveryOutcome {
+                    refreshed_detail: Some(det),
+                    created_tab,
+                    result,
+                }
+            }
+            Err(err) => BtwPromptRecoveryOutcome {
+                refreshed_detail: None,
+                created_tab: None,
+                result: Err(err),
+            },
+        }
+    }
+
     pub async fn send_prompt(
         &self,
         session_id: &str,
@@ -1506,6 +1603,41 @@ impl HubClient {
                 ),
                 latest: None,
             })
+        }
+    }
+
+    pub async fn patch_model_cas_with_retry(
+        &self,
+        session_id: &str,
+        req: &PatchSessionModelRequest,
+    ) -> (Vec<SessionSummaryLite>, Result<SessionSummaryLite, HubCasError>) {
+        let mut seen_latest = Vec::new();
+        match self.patch_model_cas(session_id, req).await {
+            Ok(summary) => (seen_latest, Ok(summary)),
+            Err(err) => {
+                let can_retry = req.expected_rev.is_some()
+                    && req.force_interrupt_expected_seq.is_none()
+                    && err.message.contains("rev_mismatch");
+                let Some(latest) = err.latest.as_deref().cloned() else {
+                    return (seen_latest, Err(err));
+                };
+                let latest_rev = latest.rev;
+                seen_latest.push(latest);
+                if !can_retry {
+                    return (seen_latest, Err(err));
+                }
+                let mut retry_req = req.clone();
+                retry_req.expected_rev = Some(latest_rev);
+                match self.patch_model_cas(session_id, &retry_req).await {
+                    Ok(summary) => (seen_latest, Ok(summary)),
+                    Err(retry_err) => {
+                        if let Some(retry_latest) = retry_err.latest.as_deref().cloned() {
+                            seen_latest.push(retry_latest);
+                        }
+                        (seen_latest, Err(retry_err))
+                    }
+                }
+            }
         }
     }
 

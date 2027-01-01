@@ -545,18 +545,26 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
     let Some(sid) = app.view.viewed_session_id().cloned() else {
         return Vec::new();
     };
-    let active_tab = app
+    let resolved_tab = crate::queries::sessions::resolved_active_btw_tab_id(&app.replica, &sid);
+    let detail_empty = app
         .replica
         .active_detail
         .as_ref()
-        .and_then(|d| d.active_btw_tab.clone())
-        .unwrap_or_else(|| "btw-1".to_string());
+        .is_some_and(|d| d.summary.id == sid && d.btw_tabs.is_empty());
 
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-        if let Some(tabs) = app.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
+        if let Some(tabs) = app
+            .replica
+            .active_detail
+            .as_ref()
+            .filter(|d| d.summary.id == sid)
+            .map(|d| &d.btw_tabs)
             && !tabs.is_empty()
         {
-            let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
+            let cur = resolved_tab
+                .as_deref()
+                .and_then(|id| tabs.iter().position(|t| t.id == id))
+                .unwrap_or(0);
             let delta = if key.code == KeyCode::Tab {
                 1
             } else {
@@ -581,21 +589,23 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 return Vec::new();
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
-                if let Some(reply) = app
-                    .replica
-                    .active_detail
-                    .as_ref()
-                    .and_then(|d| d.btw_tabs.iter().find(|t| t.id == active_tab))
-                    .and_then(|t| {
-                        t.messages
-                            .iter()
-                            .rev()
-                            .find(|m| {
-                                matches!(m.role, agy_protocol::session::MessageRole::Assistant)
-                                    && !m.text.trim().is_empty()
-                            })
-                    })
-                    .map(|m| m.text.trim().to_string())
+                if let Some(tab_id) = resolved_tab.as_deref()
+                    && let Some(reply) = app
+                        .replica
+                        .active_detail
+                        .as_ref()
+                        .filter(|d| d.summary.id == sid)
+                        .and_then(|d| d.btw_tabs.iter().find(|t| t.id == tab_id))
+                        .and_then(|t| {
+                            t.messages
+                                .iter()
+                                .rev()
+                                .find(|m| {
+                                    matches!(m.role, agy_protocol::session::MessageRole::Assistant)
+                                        && !m.text.trim().is_empty()
+                                })
+                        })
+                        .map(|m| m.text.trim().to_string())
                 {
                     return vec![HubCommand::CopyOsc52(reply)];
                 }
@@ -608,9 +618,25 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                     app.view.btw_editor.delete_word_back();
                     return Vec::new();
                 }
+                if let Some(tab_id) = resolved_tab {
+                    return vec![HubCommand::BtwAction {
+                        session_id: sid,
+                        req: BtwActionRequest::CloseTab { tab_id },
+                    }];
+                }
+                if detail_empty {
+                    if app.view.fullscreen_btw {
+                        crate::reduce::action::exit_fullscreen_btw(app);
+                    }
+                    app.view.right_dock_mode = crate::state::view::RightDockMode::Margin;
+                    app.set_focus(FocusPane::CenterComposer);
+                    return Vec::new();
+                }
                 return vec![HubCommand::BtwAction {
                     session_id: sid,
-                    req: BtwActionRequest::CloseTab { tab_id: active_tab },
+                    req: BtwActionRequest::CloseTab {
+                        tab_id: "btw-1".to_string(),
+                    },
                 }];
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
@@ -620,16 +646,36 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                 }];
             }
             KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('s') | KeyCode::Char('S') => {
+                if let Some(tab_id) = resolved_tab {
+                    return vec![HubCommand::BtwAction {
+                        session_id: sid,
+                        req: BtwActionRequest::PromoteTab { tab_id },
+                    }];
+                }
+                if detail_empty {
+                    app.view.status_banner = Some("No /btw tab to promote.".to_string());
+                    return Vec::new();
+                }
                 return vec![HubCommand::BtwAction {
                     session_id: sid,
-                    req: BtwActionRequest::PromoteTab { tab_id: active_tab },
+                    req: BtwActionRequest::PromoteTab {
+                        tab_id: "btw-1".to_string(),
+                    },
                 }];
             }
             KeyCode::PageUp | KeyCode::PageDown => {
-                if let Some(tabs) = app.replica.active_detail.as_ref().map(|d| &d.btw_tabs)
+                if let Some(tabs) = app
+                    .replica
+                    .active_detail
+                    .as_ref()
+                    .filter(|d| d.summary.id == sid)
+                    .map(|d| &d.btw_tabs)
                     && !tabs.is_empty()
                 {
-                    let cur = tabs.iter().position(|t| t.id == active_tab).unwrap_or(0);
+                    let cur = resolved_tab
+                        .as_deref()
+                        .and_then(|id| tabs.iter().position(|t| t.id == id))
+                        .unwrap_or(0);
                     let delta = if key.code == KeyCode::PageDown {
                         1
                     } else {
@@ -676,10 +722,11 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                     return Vec::new();
                 };
                 app.view.btw_editor.enter_insert_mode();
+                let tab_id = resolved_tab.unwrap_or_else(|| "btw-1".to_string());
                 vec![HubCommand::BtwAction {
                     session_id: sid,
                     req: BtwActionRequest::Prompt {
-                        tab_id: active_tab,
+                        tab_id,
                         text,
                         attachments: Vec::new(),
                     },
@@ -740,10 +787,11 @@ pub(crate) fn handle_btw_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
                         return Vec::new();
                     };
                     app.view.btw_editor.enter_insert_mode();
+                    let tab_id = resolved_tab.unwrap_or_else(|| "btw-1".to_string());
                     vec![HubCommand::BtwAction {
                         session_id: sid,
                         req: BtwActionRequest::Prompt {
-                            tab_id: active_tab,
+                            tab_id,
                             text,
                             attachments: Vec::new(),
                         },

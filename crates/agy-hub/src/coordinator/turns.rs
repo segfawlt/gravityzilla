@@ -2634,6 +2634,7 @@ impl AppContext {
                                 }
                             }
                             Err(ref err_msg) => {
+                                tab.conversation_id = None;
                                 let formatted = format!("Error: {err_msg}");
                                 if let Some(msg) =
                                     tab.messages.iter_mut().find(|m| m.id == cur.asst_msg_id)
@@ -2731,6 +2732,7 @@ impl AppContext {
                     let entry = &meta.sessions[&sid];
                     let tabs = entry.btw_tabs.clone();
                     let active_tab = entry.active_btw_tab.clone();
+                    let parent_summary = entry.to_summary_lite(&meta.toast_engine);
                     // Emit done delta before BtwUpdated so clients applying snapshots keep tab.working accurate for queued follow-ups.
                     meta.emit(HubPayload::BtwDelta {
                         session_id: sid.0.clone(),
@@ -2745,6 +2747,9 @@ impl AppContext {
                         session_id: sid.0.clone(),
                         tabs,
                         active_tab,
+                    });
+                    meta.emit(HubPayload::SessionUpsert {
+                        session: parent_summary,
                     });
                     meta.mark_dirty(true);
                     meta.idle_notify.notify_waiters();
@@ -2888,10 +2893,14 @@ impl AppContext {
                 let parent_entry = &meta.sessions[&sid];
                 let tabs = parent_entry.btw_tabs.clone();
                 let active_tab = parent_entry.active_btw_tab.clone();
+                let parent_summary = parent_entry.to_summary_lite(&meta.toast_engine);
                 meta.emit(HubPayload::BtwUpdated {
                     session_id: id,
                     tabs: tabs.clone(),
                     active_tab: active_tab.clone(),
+                });
+                meta.emit(HubPayload::SessionUpsert {
+                    session: parent_summary,
                 });
                 meta.mark_dirty(true);
                 meta.idle_notify.notify_waiters();
@@ -3042,6 +3051,9 @@ impl AppContext {
                     };
                     t.working = false;
                     t.queued_prompts.clear();
+                    if kill_pid.is_some() {
+                        t.conversation_id = None;
+                    }
                     entry.rev = entry.rev.saturating_add(1);
                     meta.idle_notify.notify_waiters();
                 }
@@ -3051,6 +3063,43 @@ impl AppContext {
                     attachments,
                 } => {
                     let (_, display_text) = format_prompt_display_text(&text, &attachments);
+                    let resolved_tab_id = {
+                        let existing = meta.sessions[&sid]
+                            .btw_tabs
+                            .iter()
+                            .any(|t| t.id == tab_id);
+                        if existing {
+                            tab_id
+                        } else if !meta.sessions[&sid].btw_tabs.is_empty() {
+                            let entry = &meta.sessions[&sid];
+                            entry
+                                .active_btw_tab
+                                .as_deref()
+                                .filter(|act| entry.btw_tabs.iter().any(|t| t.id == *act))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| entry.btw_tabs[0].id.clone())
+                        } else {
+                            let idx = self.coordinator.with_runtime_mut(|rt_map| {
+                                let rt = rt_map.entry(sid.clone()).or_default();
+                                let next = rt.next_btw_idx.max(1);
+                                rt.next_btw_idx = next + 1;
+                                next
+                            });
+                            let new_tid = format!("btw-{idx}");
+                            let entry = meta.sessions.get_mut(&sid).unwrap();
+                            entry.btw_tabs.push(BtwTab {
+                                id: new_tid.clone(),
+                                index: idx,
+                                model_name: entry.model_name.clone(),
+                                messages: Vec::new(),
+                                working: false,
+                                queued_prompts: Vec::new(),
+                                conversation_id: None,
+                            });
+                            entry.active_btw_tab = Some(new_tid.clone());
+                            new_tid
+                        }
+                    };
                     if let Some(bin) = btw_bin.clone() {
                         let (cwd, provider_slug, model_id, effort) = {
                             let entry = &meta.sessions[&sid];
@@ -3065,12 +3114,16 @@ impl AppContext {
                         let is_working = meta.sessions[&sid]
                             .btw_tabs
                             .iter()
-                            .find(|t| t.id == tab_id)
-                            .ok_or(CoordinatorErr::Empty(StatusCode::NOT_FOUND))?
+                            .find(|t| t.id == resolved_tab_id)
+                            .unwrap()
                             .working;
                         if is_working {
                             let entry = meta.sessions.get_mut(&sid).unwrap();
-                            let tab = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+                            let tab = entry
+                                .btw_tabs
+                                .iter_mut()
+                                .find(|t| t.id == resolved_tab_id)
+                                .unwrap();
                             if tab.queued_prompts.len() >= MAX_QUEUED_PROMPTS {
                                 return Err(CoordinatorErr::json(
                                     StatusCode::TOO_MANY_REQUESTS,
@@ -3078,14 +3131,18 @@ impl AppContext {
                                 ));
                             }
                             tab.queued_prompts.push(display_text);
-                            entry.active_btw_tab = Some(tab_id);
+                            entry.active_btw_tab = Some(resolved_tab_id);
                             entry.rev = entry.rev.saturating_add(1);
                             entry.updated_at_ms = now;
                         } else {
                             let msg_id = meta.alloc_id("bmsg");
                             let reply_id = meta.alloc_id("bmsg");
                             let entry = meta.sessions.get_mut(&sid).unwrap();
-                            let tab = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+                            let tab = entry
+                                .btw_tabs
+                                .iter_mut()
+                                .find(|t| t.id == resolved_tab_id)
+                                .unwrap();
                             let prior_messages = tab.messages.clone();
                             let conversation_id = tab.conversation_id.clone();
                             tab.messages.push(ChatMessage {
@@ -3109,17 +3166,17 @@ impl AppContext {
                                 telemetry: None,
                             });
                             tab.working = true;
-                            entry.active_btw_tab = Some(tab_id.clone());
+                            entry.active_btw_tab = Some(resolved_tab_id.clone());
                             entry.rev = entry.rev.saturating_add(1);
                             entry.updated_at_ms = now;
                             let (turn_gen, aborted, prev_pid) =
-                                self.coordinator.reserve_btw_task(&sid, tab_id.clone());
+                                self.coordinator.reserve_btw_task(&sid, resolved_tab_id.clone());
                             kill_pid = prev_pid;
                             launch_opt = Some((
                                 LiveBtwLaunch {
                                     bin,
                                     cwd,
-                                    tab_id,
+                                    tab_id: resolved_tab_id,
                                     question: display_text,
                                     asst_msg_id: reply_id,
                                     prior_messages,
@@ -3136,9 +3193,11 @@ impl AppContext {
                         let msg_id = meta.alloc_id("bmsg");
                         let reply_id = meta.alloc_id("bmsg");
                         let entry = meta.sessions.get_mut(&sid).unwrap();
-                        let Some(tab) = entry.btw_tabs.iter_mut().find(|t| t.id == tab_id) else {
-                            return Err(CoordinatorErr::Empty(StatusCode::NOT_FOUND));
-                        };
+                        let tab = entry
+                            .btw_tabs
+                            .iter_mut()
+                            .find(|t| t.id == resolved_tab_id)
+                            .unwrap();
                         tab.messages.push(ChatMessage {
                             id: msg_id,
                             role: MessageRole::User,
@@ -3159,7 +3218,7 @@ impl AppContext {
                             is_recovered: false,
                             telemetry: None,
                         });
-                        entry.active_btw_tab = Some(tab_id);
+                        entry.active_btw_tab = Some(resolved_tab_id);
                         entry.rev = entry.rev.saturating_add(1);
                         entry.updated_at_ms = now;
                     }
@@ -3170,11 +3229,15 @@ impl AppContext {
             let entry = &meta.sessions[&sid];
             let tabs = entry.btw_tabs.clone();
             let active_tab = entry.active_btw_tab.clone();
+            let parent_summary = dirty.then(|| entry.to_summary_lite(&meta.toast_engine));
             meta.emit(HubPayload::BtwUpdated {
                 session_id: id,
                 tabs: tabs.clone(),
                 active_tab: active_tab.clone(),
             });
+            if let Some(session) = parent_summary {
+                meta.emit(HubPayload::SessionUpsert { session });
+            }
             let persisted = if dirty {
                 meta.mark_dirty(true);
                 Some(meta.to_persisted_meta_file())
