@@ -1030,7 +1030,6 @@ pub fn render_center_chat(
     } else {
         0
     };
-    let statusline_h = if short_mode { 1u16 } else { 2u16 };
     let inline_quota_h = if include_inline_quota_footer { 4u16 } else { 0u16 };
 
     let chunks = Layout::default()
@@ -1047,7 +1046,7 @@ pub fn render_center_chat(
                 composer_h
             }),
             Constraint::Length(1),
-            Constraint::Length(statusline_h),
+            Constraint::Length(1),
             Constraint::Length(inline_quota_h),
         ])
         .split(area);
@@ -1725,14 +1724,7 @@ pub fn render_center_chat(
     }
 
     render_horizontal_rule(frame, chunks[6], th.rule_style(comp_focused));
-    render_footer_bar(
-        frame,
-        inner_h_margin(chunks[7]),
-        replica,
-        view,
-        th,
-        short_mode,
-    );
+    render_footer_bar(frame, inner_h_margin(chunks[7]), replica, view, th);
 
     if include_inline_quota_footer && chunks[8].height >= 4 {
         let f_chunks = Layout::default()
@@ -1758,7 +1750,6 @@ fn render_footer_bar(
     replica: &ReplicaStore,
     view: &ClientViewState,
     th: &ThemeStyles,
-    compact: bool,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1776,62 +1767,55 @@ fn render_footer_bar(
         .filter(|d| Some(&d.summary.id) == view.viewed_session_id())
         .map(|d| &d.full_margin);
 
-    let mut l1_spans: Vec<Span<'static>> = Vec::new();
-    let mut r1_spans: Vec<Span<'static>> = Vec::new();
-    let mut l2_spans: Vec<Span<'static>> = Vec::new();
-    let mut r2_spans: Vec<Span<'static>> = Vec::new();
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
 
     if let Some(b) = vim_badge {
-        l1_spans.push(Span::styled(
+        left_spans.push(Span::styled(
             format!("[{b}] "),
             th.tone_style(SemanticTone::AccentPrimary, true),
         ));
     }
     if view.is_remote {
-        l1_spans.push(Span::styled("remote: ", th.muted_style()));
-        l1_spans.push(Span::styled(
+        left_spans.push(Span::styled("remote: ", th.muted_style()));
+        left_spans.push(Span::styled(
             "ON",
             th.tone_style(SemanticTone::HealthyGreen, true),
         ));
+        left_spans.push(Span::styled(" │ ", th.muted_style()));
     }
 
     if let Some(s) = summary {
-        let branch = strip_ansi_and_controls(s.git.branch.as_deref().unwrap_or("main"));
-        let dir_raw = Path::new(&s.cwd)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&s.cwd);
-        let dir = strip_ansi_and_controls(dir_raw);
         let model_clean = strip_ansi_and_controls(&s.model_name);
         let mode_tone = match s.mode {
             PermissionMode::Auto => SemanticTone::AccentPrimary,
             PermissionMode::Plan => SemanticTone::WarningAmber,
             PermissionMode::Default => SemanticTone::AccentSecondary,
         };
-        r1_spans.push(Span::styled(
+        left_spans.push(Span::styled(
             s.mode.as_str().to_string(),
             th.tone_style(mode_tone, false),
         ));
-        r1_spans.push(Span::styled(" · ", th.muted_style()));
-        r1_spans.push(Span::styled(
+        left_spans.push(Span::styled(" · ", th.muted_style()));
+        left_spans.push(Span::styled(
             model_clean,
             Style::default().fg(to_ratatui_color(p.text_primary)),
         ));
         if session_supports_reasoning(replica, s) {
-            r1_spans.push(Span::styled(" · ", th.muted_style()));
-            r1_spans.push(Span::styled(
+            left_spans.push(Span::styled(" · ", th.muted_style()));
+            left_spans.push(Span::styled(
                 s.effective_effort.as_str().to_string(),
                 th.tone_style(SemanticTone::AccentPrimary, false),
             ));
         }
         if s.model_locked_by.is_some() {
-            r1_spans.push(Span::styled(
+            left_spans.push(Span::styled(
                 " [LOCK]",
                 th.tone_style(SemanticTone::WarningAmber, false),
             ));
         }
         if let Some(ref sw) = s.queued_switch {
-            r1_spans.push(Span::styled(
+            left_spans.push(Span::styled(
                 format!(" -> next:{}", strip_ansi_and_controls(&sw.model_id)),
                 th.muted_style(),
             ));
@@ -1844,38 +1828,19 @@ fn render_footer_bar(
         );
         let health = crate::queries::telemetry::health_telemetry(Some(s), detail_margin);
 
-        l2_spans.push(Span::styled("ctx: ", th.muted_style()));
-        l2_spans.push(Span::styled(
-            format!("{}k/{}k ({}%)", ctx.used_k, ctx.denom_k, ctx.pct),
-            th.tone_style(ctx.tone, ctx.tone == SemanticTone::CriticalRed),
-        ));
         if health.pw_on {
-            l2_spans.push(Span::styled(" │ ", th.muted_style()));
-            l2_spans.push(Span::styled(
+            right_spans.push(Span::styled(
                 "pw: ON",
                 th.tone_style(SemanticTone::AccentSecondary, false),
             ));
+            right_spans.push(Span::styled(" │ ", th.muted_style()));
         }
-
-        r2_spans.push(Span::styled(format!("{dir} ({branch})"), th.muted_style()));
-        if s.git.added > 0 {
-            r2_spans.push(Span::styled(
-                format!(" +{}", s.git.added),
-                th.tone_style(SemanticTone::HealthyGreen, false),
-            ));
-        }
-        if s.git.modified > 0 {
-            r2_spans.push(Span::styled(
-                format!(" ~{}", s.git.modified),
-                th.tone_style(SemanticTone::WarningAmber, false),
-            ));
-        }
+        right_spans.push(Span::styled("ctx: ", th.muted_style()));
+        right_spans.push(Span::styled(
+            format!("{}k/{}k ({}%)", ctx.used_k, ctx.denom_k, ctx.pct),
+            th.tone_style(ctx.tone, ctx.tone == SemanticTone::CriticalRed),
+        ));
     } else if let Some(draft) = view.draft() {
-        let dir_raw = Path::new(&draft.cwd)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&draft.cwd);
-        let dir = strip_ansi_and_controls(dir_raw);
         let resolved_model =
             crate::reduce::action::find_draft_model(&replica.models, draft.model_id.as_deref());
         let model_clean = resolved_model
@@ -1887,82 +1852,60 @@ fn render_footer_bar(
             PermissionMode::Plan => SemanticTone::WarningAmber,
             PermissionMode::Default => SemanticTone::AccentSecondary,
         };
-        r1_spans.push(Span::styled(
+        left_spans.push(Span::styled(
             draft.mode.as_str().to_string(),
             th.tone_style(mode_tone, false),
         ));
-        r1_spans.push(Span::styled(" · ", th.muted_style()));
-        r1_spans.push(Span::styled(
+        left_spans.push(Span::styled(" · ", th.muted_style()));
+        left_spans.push(Span::styled(
             model_clean,
             Style::default().fg(to_ratatui_color(p.text_primary)),
         ));
         let supports_reasoning = resolved_model
             .is_some_and(crate::queries::catalog::model_supports_reasoning);
         if supports_reasoning && let Some(eff) = draft.desired_effort {
-            r1_spans.push(Span::styled(" · ", th.muted_style()));
-            r1_spans.push(Span::styled(
+            left_spans.push(Span::styled(" · ", th.muted_style()));
+            left_spans.push(Span::styled(
                 eff.as_str().to_string(),
                 th.tone_style(SemanticTone::AccentPrimary, false),
             ));
         }
-        l2_spans.push(Span::styled(
-            if draft.is_submitting() {
-                "starting…"
-            } else {
-                "draft"
-            },
-            th.muted_style(),
-        ));
-        if let Some(ref slug) = draft.auto_worktree_slug {
-            r2_spans.push(Span::styled(
-                format!("{dir} (⎇ {})", strip_ansi_and_controls(slug)),
-                th.muted_style(),
-            ));
-        } else {
-            r2_spans.push(Span::styled(dir, th.muted_style()));
-        }
+        right_spans.push(Span::styled("ctx: 0%", th.muted_style()));
     } else {
-        r1_spans.push(Span::styled("idle", th.muted_style()));
-        l2_spans.push(Span::styled("ctx: 0%", th.muted_style()));
-        r2_spans.push(Span::styled("no session", th.muted_style()));
+        left_spans.push(Span::styled("idle", th.muted_style()));
+        right_spans.push(Span::styled("ctx: 0%", th.muted_style()));
     }
 
-    if compact || area.height == 1 {
-        let mut merged_spans = Vec::new();
-        if !l1_spans.is_empty() {
-            merged_spans.extend(l1_spans);
-            merged_spans.push(Span::styled(" │ ", th.muted_style()));
+    let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+    let line_spans = if right_w == 0 {
+        clip_spans_to_width(left_spans, w)
+    } else if left_w + 1 + right_w <= w {
+        let mut out = left_spans;
+        out.push(Span::raw(" ".repeat(w - left_w - right_w)));
+        out.extend(right_spans);
+        out
+    } else if right_w + 9 <= w {
+        let mut out = clip_spans_to_width(left_spans, w - right_w - 1);
+        let fit_w: usize = out.iter().map(|s| s.content.width()).sum();
+        out.push(Span::raw(" ".repeat(w.saturating_sub(fit_w + right_w).max(1))));
+        out.extend(right_spans);
+        out
+    } else {
+        let left_budget = if w <= 1 { w } else { (w / 2).max(1) };
+        let mut out = clip_spans_to_width(left_spans, left_budget);
+        let fit_w: usize = out.iter().map(|s| s.content.width()).sum();
+        let right_fit = clip_spans_to_width(right_spans, w.saturating_sub(fit_w + 1));
+        if !right_fit.is_empty() {
+            let rfit_w: usize = right_fit.iter().map(|s| s.content.width()).sum();
+            out.push(Span::raw(" ".repeat(w.saturating_sub(fit_w + rfit_w).max(1))));
+            out.extend(right_fit);
         }
-        merged_spans.extend(r1_spans);
-        merged_spans.push(Span::styled(" │ ", th.muted_style()));
-        merged_spans.extend(l2_spans);
-        let clipped = clip_spans_to_width(merged_spans, w);
-        frame.render_widget(
-            Paragraph::new(Line::from(clipped)).style(th.canvas_style()),
-            area,
-        );
-        return;
-    }
-
-    let l1_w: usize = l1_spans.iter().map(|s| s.content.width()).sum();
-    let min_gap1 = usize::from(l1_w > 0);
-    let r1_clipped = clip_spans_to_width(r1_spans, w.saturating_sub(l1_w + min_gap1));
-    let r1_w: usize = r1_clipped.iter().map(|s| s.content.width()).sum();
-    let gap1 = w.saturating_sub(l1_w + r1_w).max(min_gap1);
-    if gap1 > 0 {
-        l1_spans.push(Span::raw(" ".repeat(gap1)));
-    }
-    l1_spans.extend(r1_clipped);
-
-    let l2_w: usize = l2_spans.iter().map(|s| s.content.width()).sum();
-    let r2_clipped = clip_spans_to_width(r2_spans, w.saturating_sub(l2_w + 1));
-    let r2_w: usize = r2_clipped.iter().map(|s| s.content.width()).sum();
-    let gap2 = w.saturating_sub(l2_w + r2_w).max(1);
-    l2_spans.push(Span::raw(" ".repeat(gap2)));
-    l2_spans.extend(r2_clipped);
+        out
+    };
 
     frame.render_widget(
-        Paragraph::new(vec![Line::from(l1_spans), Line::from(l2_spans)]).style(th.canvas_style()),
+        Paragraph::new(Line::from(line_spans)).style(th.canvas_style()),
         area,
     );
 }

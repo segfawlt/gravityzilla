@@ -2944,6 +2944,175 @@ fn footer_and_quota_hud_drop_noise_show_remote_on_and_guard_compact_leading_pipe
 }
 
 #[test]
+fn chat_footer_is_single_line_with_model_left_and_context_right() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let render_center_rows = |app: &App, w: u16, h: u16| -> (String, String) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut out = None;
+        term.draw(|f| {
+            out = Some(crate::ui::render(
+                f,
+                &app.replica,
+                &app.view,
+                &app.modal,
+                &th,
+                3_600_000,
+            ));
+        })
+        .unwrap();
+        let center = out.unwrap().hit_map.slot_center;
+        let buf = term.backend().buffer();
+        let rule_y = center.y + center.height - 2;
+        let footer_y = center.y + center.height - 1;
+        let rule: String = (center.x..center.x + center.width)
+            .map(|x| buf[(x, rule_y)].symbol())
+            .collect();
+        let footer: String = (center.x..center.x + center.width)
+            .map(|x| buf[(x, footer_y)].symbol())
+            .collect();
+        (rule, footer)
+    };
+
+    // Active session: single line below rule, model left, pw + ctx right, no repo/branch/git noise.
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.cwd = "/tmp/gravityzilla".to_string();
+    s1.mode = PermissionMode::Auto;
+    s1.model_name = "Gemini Neon".to_string();
+    s1.context_tokens = 24_000;
+    s1.max_context_tokens = 200_000;
+    s1.git = GitSummary {
+        branch: Some("main".to_string()),
+        added: 2,
+        modified: 3,
+        ..Default::default()
+    };
+    let mut app = seed_app(vec![s1.clone()]);
+    app.view.ui_config.auto_compact.enabled = false;
+    app.replica.active_detail = Some(SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 1,
+        summary: s1.clone(),
+        messages: Vec::new(),
+        btw_tabs: Vec::new(),
+        active_btw_tab: None,
+        full_margin: MarginSummary {
+            playwright_enabled: true,
+            ..Default::default()
+        },
+        has_older: false,
+        total_messages: 0,
+        reverted_prompts: Vec::new(),
+        compacted_through_msg_id: None,
+    });
+    let (active_rule, active_footer) = render_center_rows(&app, 120, 30);
+    assert!(
+        active_rule.chars().all(|c| c == '─'),
+        "expected rule directly above single-line footer: {active_rule:?}"
+    );
+    let model_pos = active_footer
+        .find("auto · Gemini Neon")
+        .unwrap_or_else(|| panic!("expected model on left in footer: {active_footer:?}"));
+    let pw_pos = active_footer
+        .find("pw: ON │ ")
+        .unwrap_or_else(|| panic!("expected pw badge before ctx: {active_footer:?}"));
+    let ctx_pos = active_footer
+        .find("ctx: 24k/200k (12%)")
+        .unwrap_or_else(|| panic!("expected ctx on right in footer: {active_footer:?}"));
+    assert!(
+        model_pos < pw_pos && pw_pos < ctx_pos,
+        "bad footer order: {active_footer:?}"
+    );
+    for forbidden in ["gravityzilla", "(main)", "+2", "~3", "draft", "no session"] {
+        assert!(
+            !active_footer.contains(forbidden),
+            "unexpected {forbidden:?} in footer: {active_footer:?}"
+        );
+    }
+
+    // Draft session (idle and submitting): model left, ctx: 0% right, no draft/starting/folder noise.
+    let mut draft_app = seed_app(Vec::new());
+    draft_app.open_draft_session_in_cwd("/tmp/gravityzilla".to_string(), None, false);
+    if let Some(d) = draft_app.view.draft_mut() {
+        d.mode = PermissionMode::Auto;
+        d.model_id = Some("gemini-neon".to_string());
+    }
+    for submitting in [false, true] {
+        if let Some(d) = draft_app.view.draft_mut() {
+            d.submission_id = submitting.then_some(7);
+        }
+        let (draft_rule, draft_footer) = render_center_rows(&draft_app, 120, 30);
+        assert!(
+            draft_rule.chars().all(|c| c == '─'),
+            "expected rule directly above draft footer: {draft_rule:?}"
+        );
+        let d_model_pos = draft_footer
+            .find("auto · gemini-neon")
+            .unwrap_or_else(|| panic!("expected draft model on left: {draft_footer:?}"));
+        let d_ctx_pos = draft_footer
+            .find("ctx: 0%")
+            .unwrap_or_else(|| panic!("expected draft ctx on right: {draft_footer:?}"));
+        assert!(
+            d_model_pos < d_ctx_pos,
+            "bad draft footer order: {draft_footer:?}"
+        );
+        for forbidden in ["draft", "starting…", "gravityzilla"] {
+            assert!(
+                !draft_footer.contains(forbidden),
+                "unexpected {forbidden:?} in draft footer: {draft_footer:?}"
+            );
+        }
+    }
+
+    // No session: idle left, ctx: 0% right, no "no session".
+    let mut empty_app = seed_app(Vec::new());
+    empty_app.view.viewed_chat = crate::state::view::ViewedChat::None;
+    let (empty_rule, empty_footer) = render_center_rows(&empty_app, 120, 30);
+    assert!(
+        empty_rule.chars().all(|c| c == '─'),
+        "expected rule directly above empty footer: {empty_rule:?}"
+    );
+    let idle_pos = empty_footer
+        .find("idle")
+        .unwrap_or_else(|| panic!("expected idle on left: {empty_footer:?}"));
+    let e_ctx_pos = empty_footer
+        .find("ctx: 0%")
+        .unwrap_or_else(|| panic!("expected ctx on right: {empty_footer:?}"));
+    assert!(
+        idle_pos < e_ctx_pos,
+        "bad empty footer order: {empty_footer:?}"
+    );
+    assert!(
+        !empty_footer.contains("no session"),
+        "unexpected no session in footer: {empty_footer:?}"
+    );
+
+    // Narrow width: preserve full ctx readout on the right while clipping long left model label.
+    let mut s_long = s1;
+    s_long.model_name = "Super Long Model Name For Narrow Pane".to_string();
+    let mut narrow_app = seed_app(vec![s_long]);
+    narrow_app.view.ui_config.auto_compact.enabled = false;
+    narrow_app.view.show_right_dock = false;
+    let (narrow_rule, narrow_footer) = render_center_rows(&narrow_app, 42, 20);
+    assert!(
+        narrow_rule.chars().all(|c| c == '─'),
+        "expected rule directly above narrow footer: {narrow_rule:?}"
+    );
+    assert!(
+        narrow_footer.trim_end().ends_with("ctx: 24k/200k (12%)"),
+        "expected full ctx intact on narrow footer: {narrow_footer:?}"
+    );
+    assert!(
+        narrow_footer.trim_start().starts_with("auto ·"),
+        "expected left model prefix clipped cleanly: {narrow_footer:?}"
+    );
+}
+
+#[test]
 fn local_copy_toast_coalesces_survives_bootstrap_and_expires() {
     use agy_protocol::session::ToastEvent;
     use ratatui::Terminal;
@@ -5274,22 +5443,40 @@ fn draft_chat_stays_local_across_sse_and_bootstrap_and_supports_pre_send_control
         Some("feat-x")
     );
 
-    // Verify footer renders staged worktree + draft settings.
+    // Verify draft transcript shows staged worktree and footer shows draft settings.
     let th = crate::theme::ThemeStyles::from_palette(
         crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
     );
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    let mut frame_out = None;
     term.draw(|f| {
-        let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_070);
+        frame_out = Some(crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_070));
     })
     .unwrap();
+    let center = frame_out.unwrap().hit_map.slot_center;
     let buf = term.backend().buffer();
     let screen: String = (0..buf.area.height)
         .flat_map(|y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol()))
         .collect();
-    assert!(screen.contains("⎇ feat-x"));
-    assert!(screen.contains("plan"));
-    assert!(screen.contains("high"));
+    assert!(screen.contains("(worktree feat-x)"));
+    let footer: String = (center.x..center.x + center.width)
+        .map(|x| buf[(x, center.y + center.height - 1)].symbol())
+        .collect();
+    let plan_pos = footer.find("plan").expect("plan in footer");
+    let ctx_pos = footer.find("ctx: 0%").expect("ctx: 0% in footer");
+    assert!(
+        plan_pos < ctx_pos,
+        "expected model before ctx in footer: {footer:?}"
+    );
+    assert!(footer.contains("high"), "expected effort in footer: {footer:?}");
+    assert!(
+        !footer.contains("draft"),
+        "unexpected draft in footer: {footer:?}"
+    );
+    assert!(
+        !footer.contains("proj"),
+        "unexpected folder in footer: {footer:?}"
+    );
 
     // Send emits atomic CreateSessionAndSend; double-Enter while submitting is ignored.
     let send_cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_080);
