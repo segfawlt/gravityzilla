@@ -88,6 +88,74 @@ fn strip_token_spans_tidy(
     (out, cur)
 }
 
+fn materialize_or_remap_popped_block(
+    text: String,
+    popped_attachments: Vec<AttachmentPayload>,
+    draft_text: &str,
+    pool: &mut DraftAttachmentPool,
+) -> String {
+    if popped_attachments.is_empty() {
+        return text;
+    }
+    let existing = parse_atomic_tokens(&text);
+    let mut unique_existing: Vec<AtomicTokenSpan> = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in &existing {
+        if seen.insert(tok.id) {
+            unique_existing.push(*tok);
+        }
+    }
+    let already_inline = unique_existing.len() == popped_attachments.len()
+        && (1..=popped_attachments.len() as u32).all(|expected_id| {
+            unique_existing.iter().find(|t| t.id == expected_id).is_some_and(|t| {
+                token_matches_payload(t, &popped_attachments[(expected_id - 1) as usize])
+            })
+        });
+    let max_draft_id = parse_atomic_tokens(draft_text)
+        .into_iter()
+        .map(|t| t.id)
+        .max()
+        .unwrap_or(0);
+    if already_inline {
+        pool.next_id = pool.next_id.max(max_draft_id);
+        let mut old_to_new: HashMap<u32, String> = HashMap::with_capacity(popped_attachments.len());
+        for (idx, att) in popped_attachments.into_iter().enumerate() {
+            let new_id = pool.next_id.saturating_add(1).max(1);
+            pool.next_id = new_id;
+            old_to_new.insert((idx as u32) + 1, format_attachment_token(&att.mime_type, new_id));
+            pool.entries.push((new_id, att));
+        }
+        let mut remapped = String::with_capacity(text.len() + 8);
+        let mut last = 0usize;
+        for tok in &existing {
+            remapped.push_str(&text[last..tok.start]);
+            if let Some(repl) = old_to_new.get(&tok.id) {
+                remapped.push_str(repl);
+            } else {
+                remapped.push_str(&text[tok.start..tok.end]);
+            }
+            last = tok.end;
+        }
+        remapped.push_str(&text[last..]);
+        return remapped;
+    }
+    let max_text_id = existing.iter().map(|t| t.id).max().unwrap_or(0);
+    pool.next_id = pool.next_id.max(max_draft_id).max(max_text_id);
+    let mut prefix_tokens = Vec::with_capacity(popped_attachments.len());
+    for att in popped_attachments {
+        let id = pool.next_id.saturating_add(1).max(1);
+        pool.next_id = id;
+        prefix_tokens.push(format_attachment_token(&att.mime_type, id));
+        pool.entries.push((id, att));
+    }
+    let prefix = prefix_tokens.join(" ");
+    if text.trim_start().is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {text}")
+    }
+}
+
 fn build_restored_text_and_pool(
     text: String,
     attachments: Vec<AttachmentPayload>,
@@ -1488,30 +1556,12 @@ impl ClientViewState {
             draft_text = with_tokens;
             self.attachment_pool = pool;
         }
-        let popped_block = if popped_attachments.is_empty() {
-            text
-        } else {
-            let max_draft_id = parse_atomic_tokens(&draft_text)
-                .into_iter()
-                .chain(parse_atomic_tokens(&text))
-                .map(|t| t.id)
-                .max()
-                .unwrap_or(0);
-            self.attachment_pool.next_id = self.attachment_pool.next_id.max(max_draft_id);
-            let mut prefix_tokens = Vec::with_capacity(popped_attachments.len());
-            for att in popped_attachments {
-                let id = self.attachment_pool.next_id.saturating_add(1).max(1);
-                self.attachment_pool.next_id = id;
-                prefix_tokens.push(format_attachment_token(&att.mime_type, id));
-                self.attachment_pool.entries.push((id, att));
-            }
-            let prefix = prefix_tokens.join(" ");
-            if text.trim_start().is_empty() {
-                prefix
-            } else {
-                format!("{prefix} {text}")
-            }
-        };
+        let popped_block = materialize_or_remap_popped_block(
+            text,
+            popped_attachments,
+            &draft_text,
+            &mut self.attachment_pool,
+        );
         if draft_text.is_empty() {
             self.composer_editor.set_text(popped_block);
             self.composer_editor.cursor = self.composer_editor.text.len();
@@ -1557,30 +1607,8 @@ impl ClientViewState {
             }
             None => DraftAttachmentPool::default(),
         };
-        let popped_block = if popped_attachments.is_empty() {
-            text
-        } else {
-            let max_id = parse_atomic_tokens(&draft_text)
-                .into_iter()
-                .chain(parse_atomic_tokens(&text))
-                .map(|t| t.id)
-                .max()
-                .unwrap_or(0);
-            pool.next_id = pool.next_id.max(max_id);
-            let mut prefix_tokens = Vec::with_capacity(popped_attachments.len());
-            for att in popped_attachments {
-                let id = pool.next_id.saturating_add(1).max(1);
-                pool.next_id = id;
-                prefix_tokens.push(format_attachment_token(&att.mime_type, id));
-                pool.entries.push((id, att));
-            }
-            let prefix = prefix_tokens.join(" ");
-            if text.trim_start().is_empty() {
-                prefix
-            } else {
-                format!("{prefix} {text}")
-            }
-        };
+        let popped_block =
+            materialize_or_remap_popped_block(text, popped_attachments, &draft_text, &mut pool);
         let (combined, cursor_pos) = if draft_text.is_empty() {
             let len = popped_block.len();
             (popped_block, len)

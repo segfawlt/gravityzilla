@@ -14875,6 +14875,32 @@ fn semantic_pairs_wrap_tokens_queue_undo_worktree_board_btw_and_folders() {
     let cc2 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 170);
     assert_eq!(cc2, vec![HubCommand::CancelTurn(s1.id.clone())]);
 
+    // Mid-sentence inline [Image 1] in popped queued prompt remaps without duplicate token prefix.
+    app.view.reset_composer_attachments();
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("draft2.png", "D2")]);
+    app.view.composer_editor.insert_str(" base");
+    let mut s1_inline = s1.clone();
+    s1_inline.queued_prompts.clear();
+    app.apply_queue_action_response(
+        &s1.id,
+        QueueActionResponse {
+            session: s1_inline,
+            popped_text: Some("compare [Image 1] carefully".into()),
+            popped_attachments: vec![img("inline.png", "INL")],
+            dropped_count: 1,
+            banner: "Popped queued prompt to composer".into(),
+        },
+    );
+    assert_eq!(
+        app.view.composer_editor.text,
+        "compare [Image 2] carefully\n[Image 1] base"
+    );
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    assert_eq!(app.view.queued_attachments[0].filename, "inline.png");
+    assert_eq!(app.view.queued_attachments[1].filename, "draft2.png");
+    app.view.composer_editor.clear();
+    app.view.reset_composer_attachments();
+
     // Pair 3: external linked worktree groups under parent repo & renders PROJ/WT in docked Board Margin.
     let mut ext_wt = sample_session("s-ext", 2, "External Worktree");
     ext_wt.cwd = "/work/parent-repo-wt-feat".into();
