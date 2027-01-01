@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agy_protocol::session::SessionId;
+use agy_protocol::session::{SessionId, WebChatImportEntry};
 use agy_protocol::wire::{
     BtwActionRequest, DialogReplyRequest, FocusSessionRequest, HubEnvelope, HubPayload,
     LaunchCwdAction, PatchSessionModelRequest, RenameSessionRequest,
@@ -81,6 +81,7 @@ async fn execute_hub_command(
     sse_cursor: &Arc<Mutex<Option<(u64, u64)>>>,
     clip_tx: &mpsc::UnboundedSender<(bool, bool, Result<ClipboardPaste, String>)>,
     open_tx: &mpsc::UnboundedSender<Result<OpenLinkOutcome, String>>,
+    web_chats_tx: &mpsc::UnboundedSender<Result<Vec<WebChatImportEntry>, String>>,
 ) -> bool {
     match cmd {
         HubCommand::Quit => return true,
@@ -350,6 +351,16 @@ async fn execute_hub_command(
             match client.get_folders(query.as_deref(), cwd.as_deref()).await {
                 Ok(candidates) => app.apply_folders_result(candidates),
                 Err(err) => set_error(app, err),
+            }
+        }
+        HubCommand::FetchWebChats => {
+            if !app.view.is_remote && !app.view.web_chats_loading {
+                app.view.web_chats_loading = true;
+                let wc_client = client.clone();
+                let tx = web_chats_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(wc_client.list_web_chats().await);
+                });
             }
         }
         HubCommand::ReplyDialog { request_id, choice } => {
@@ -696,6 +707,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (clip_tx, mut clip_rx) =
         mpsc::unbounded_channel::<(bool, bool, Result<ClipboardPaste, String>)>();
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Result<OpenLinkOutcome, String>>();
+    let (web_chats_tx, mut web_chats_rx) =
+        mpsc::unbounded_channel::<Result<Vec<WebChatImportEntry>, String>>();
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let (mut theme, follow_disk_theme) = ThemeStyles::load_initial_live(guard.caps.terminal_palette);
@@ -756,6 +769,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(err) => set_error(&mut app, err),
                 }
             }
+            Some(res) = web_chats_rx.recv() => {
+                app.apply_web_chats_result(res);
+            }
             Some(ev) = term_rx.recv() => {
                 match ev {
                     Event::Key(key)
@@ -766,7 +782,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let cmds = app.handle_key(key, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
                                 return Ok(());
                             }
                         }
@@ -777,7 +793,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Event::Mouse(mouse) => {
                         let cmds = app.handle_mouse_at(mouse, now_ms());
                         for cmd in cmds {
-                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
+                            if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
                                 return Ok(());
                             }
                         }
@@ -844,7 +860,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.replica.cancel_hydration_if(id);
                         continue;
                     }
-                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx).await {
+                    if execute_hub_command(&client, cmd, &mut app, &sse_cursor, &clip_tx, &open_tx, &web_chats_tx).await {
                         return Ok(());
                     }
                 }

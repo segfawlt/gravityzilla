@@ -761,6 +761,7 @@ pub struct ClientViewState {
     pub board_scroll_follow_cursor: bool,
     pub board_close_undo: Vec<Vec<SessionId>>,
     pub collapsed_elicitations: HashMap<String, crate::state::modal::ElicitationDraft>,
+    pub web_chats_loading: bool,
 }
 
 impl ClientViewState {
@@ -844,6 +845,7 @@ impl ClientViewState {
             board_scroll_follow_cursor: true,
             board_close_undo: Vec::new(),
             collapsed_elicitations: HashMap::new(),
+            web_chats_loading: false,
         }
     }
 

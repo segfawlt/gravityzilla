@@ -24,7 +24,7 @@ use crate::providers::acp::{
 use crate::providers::acp_worker::LoadedAcpSessionSnapshot;
 use crate::providers::btw_runner::spawn_clean_btw_conversation;
 use crate::providers::gemini_web::{
-    GwChatBinding, fetch_web_chat_messages, save_chat_bindings_0600,
+    GwChatBinding, fetch_web_chat_messages_for_account, save_chat_bindings_0600,
 };
 use crate::store::meta_store::SessionMetaEntry;
 use crate::store::transcript_store::{
@@ -1501,16 +1501,41 @@ impl AppContext {
                 }
             }
         };
-        let cfg = self.meta_store.read().runtime_config.gemini_web.clone();
-        let (title, msgs) = fetch_web_chat_messages(&cfg, &req.cid)
-            .await
-            .unwrap_or_else(|_| (req.cid.clone(), Vec::new()));
+        let (cfg, req_account, fallback_title) = {
+            let meta = self.meta_store.read();
+            let matched = meta
+                .web_chats
+                .iter()
+                .find(|w| w.id == req.cid && (req.account.is_none() || w.account == req.account));
+            (
+                meta.runtime_config.gemini_web.clone(),
+                req.account.or_else(|| matched.and_then(|w| w.account)),
+                matched
+                    .map(|w| w.title.clone())
+                    .filter(|t| !t.trim().is_empty()),
+            )
+        };
+        let (raw_title, msgs, resolved_account) =
+            fetch_web_chat_messages_for_account(&cfg, &req.cid, req_account)
+                .await
+                .unwrap_or_else(|_| (String::new(), Vec::new(), req_account));
+        let title = if !raw_title.trim().is_empty() {
+            raw_title
+        } else {
+            fallback_title.unwrap_or_else(|| req.cid.clone())
+        };
 
         let existing_sid = {
             let found = self.coordinator.with_chat_bindings(|bindings| {
                 bindings
                     .iter()
-                    .find(|(_, b)| b.active_cid.as_deref() == Some(req.cid.as_str()))
+                    .find(|(_, b)| {
+                        b.active_cid.as_deref() == Some(req.cid.as_str())
+                            && match (b.account.as_deref(), resolved_account) {
+                                (Some(ba), Some(ra)) => ba == ra.to_string(),
+                                _ => true,
+                            }
+                    })
                     .map(|(k, _)| SessionId::from(k.as_str()))
             });
             found.filter(|sid| self.meta_store.read().sessions.contains_key(sid))
@@ -1544,22 +1569,43 @@ impl AppContext {
         let (summary, persisted, bindings_opt) = {
             let mut meta = self.meta_store.write();
             let now = now_ms();
-            let mut bindings_opt = None;
+            let bindings_opt;
 
             let summary = if meta.sessions.contains_key(&target_sid) {
-                if !new_msgs.is_empty()
-                    && let Some(entry) = meta.sessions.get_mut(&target_sid)
-                {
-                    entry.message_count = cur_len + new_msgs.len();
-                    entry.updated_at_ms = now;
-                    entry.rev = entry.rev.saturating_add(1);
-                    entry.last_message_preview = new_msgs
-                        .iter()
-                        .rev()
-                        .find(|m| !m.text.is_empty())
-                        .map(|m| m.text.clone())
-                        .or_else(|| entry.last_message_preview.clone());
+                if let Some(entry) = meta.sessions.get_mut(&target_sid) {
+                    if (entry.title.trim().is_empty() || entry.title == req.cid) && title != req.cid {
+                        entry.title = title.clone();
+                        entry.rev = entry.rev.saturating_add(1);
+                    }
+                    if !new_msgs.is_empty() {
+                        entry.message_count = cur_len + new_msgs.len();
+                        entry.updated_at_ms = now;
+                        entry.rev = entry.rev.saturating_add(1);
+                        entry.last_message_preview = new_msgs
+                            .iter()
+                            .rev()
+                            .find(|m| !m.text.is_empty())
+                            .map(|m| m.text.clone())
+                            .or_else(|| entry.last_message_preview.clone());
+                    }
                 }
+                bindings_opt = self.coordinator.with_chat_bindings_mut(|bindings| {
+                    let mut changed = false;
+                    if let Some(b) = bindings.get_mut(target_sid.0.as_str()) {
+                        let next_synced = cur_len + new_msgs.len();
+                        if b.synced_message_count != next_synced {
+                            b.synced_message_count = next_synced;
+                            changed = true;
+                        }
+                        if b.account.is_none()
+                            && let Some(ra) = resolved_account
+                        {
+                            b.account = Some(ra.to_string());
+                            changed = true;
+                        }
+                    }
+                    changed.then(|| bindings.clone())
+                });
                 let s = meta.to_summary_lite(&target_sid).unwrap();
                 meta.emit(HubPayload::SessionUpsert { session: s.clone() });
                 s
@@ -1627,7 +1673,7 @@ impl AppContext {
                             active_cid: Some(req.cid),
                             last_request_id: None,
                             synced_message_count: msgs.len(),
-                            account: None,
+                            account: resolved_account.map(|a| a.to_string()),
                         },
                     );
                     bindings.clone()

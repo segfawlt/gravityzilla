@@ -63,7 +63,14 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
         }
         SlashCommand::Switch { query } => {
             crate::reduce::action::open_switcher(app, &query, now_ms);
-            Vec::new()
+            if matches!(
+                crate::widgets::switcher_state::parse_switcher_query(&query),
+                crate::widgets::switcher_state::SwitcherMode::WebChats { .. }
+            ) {
+                crate::reduce::action::maybe_fetch_web_chats(app)
+            } else {
+                Vec::new()
+            }
         }
         SlashCommand::Models { query } => {
             crate::reduce::action::open_model_picker(app);
@@ -637,25 +644,41 @@ pub(crate) fn dispatch_slash_command(app: &mut App, cmd: SlashCommand, now_ms: u
             }
             GwCmdAction::Chats => {
                 crate::reduce::action::open_switcher(app, "@", now_ms);
-                Vec::new()
+                crate::reduce::action::maybe_fetch_web_chats(app)
             }
-            GwCmdAction::Open(cid) => vec![HubCommand::OpenWebChat(OpenWebChatRequest {
-                cid,
-                cwd: active_non_home_cwd(app),
-            })],
+            GwCmdAction::Open(cid) => {
+                let account = app
+                    .replica
+                    .web_chats
+                    .iter()
+                    .find(|w| w.id == cid)
+                    .and_then(|w| w.account);
+                vec![HubCommand::OpenWebChat(OpenWebChatRequest {
+                    cid,
+                    cwd: active_non_home_cwd(app),
+                    account,
+                })]
+            }
             GwCmdAction::OpenActive => {
                 if let Some(cid) = crate::queries::sessions::active_summary(&app.replica, &app.view).and_then(|s| {
                     (s.provider == ProviderKind::GeminiWebTasks)
                         .then(|| s.acp_session_id.clone())
                         .flatten()
                 }) {
+                    let account = app
+                        .replica
+                        .web_chats
+                        .iter()
+                        .find(|w| w.id == cid)
+                        .and_then(|w| w.account);
                     vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                         cid,
                         cwd: active_non_home_cwd(app),
+                        account,
                     })]
                 } else {
                     crate::reduce::action::open_switcher(app, "@", now_ms);
-                    Vec::new()
+                    crate::reduce::action::maybe_fetch_web_chats(app)
                 }
             }
             GwCmdAction::Save => {

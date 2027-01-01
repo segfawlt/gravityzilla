@@ -1771,7 +1771,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
                 crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Chats), now_ms)
             } else {
                 crate::reduce::action::open_switcher(app, "@", now_ms);
-                Vec::new()
+                crate::reduce::action::maybe_fetch_web_chats(app)
             }
         }
         KeyCode::Char('o') => {
@@ -2025,7 +2025,7 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
         {
             *web_chat_target_cwd = Some(resolved_cwd);
         }
-        return Vec::new();
+        return crate::reduce::action::maybe_fetch_web_chats(app);
     }
 
     crate::reduce::action::open_draft_session_in_cwd(
@@ -2094,6 +2094,7 @@ pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64
             let return_to_web = fp.return_to_web_chat;
             if return_to_web {
                 crate::reduce::action::open_switcher(app, "@", now_ms);
+                return crate::reduce::action::maybe_fetch_web_chats(app);
             } else {
                 app.modal = AppModal::None;
             }
@@ -2254,7 +2255,14 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
     if search_mode {
         match key.code {
             KeyCode::Esc => {
-                if !app.view.switcher.query.is_empty() {
+                if matches!(
+                    parse_switcher_query(&app.view.switcher.query),
+                    SwitcherMode::WebChats { .. }
+                ) {
+                    app.view
+                        .switcher
+                        .set_query("@".to_string(), &all_sessions, now_ms);
+                } else if !app.view.switcher.query.is_empty() {
                     app.view
                         .switcher
                         .set_query(String::new(), &all_sessions, now_ms);
@@ -2350,10 +2358,22 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 }
             }
             KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                let was_web = matches!(
+                    parse_switcher_query(&app.view.switcher.query),
+                    SwitcherMode::WebChats { .. }
+                );
                 let mut q = app.view.switcher.query.clone();
                 q.push(ch);
                 app.view.switcher.set_query(q, &all_sessions, now_ms);
-                Vec::new()
+                let is_web = matches!(
+                    parse_switcher_query(&app.view.switcher.query),
+                    SwitcherMode::WebChats { .. }
+                );
+                if !was_web && is_web {
+                    crate::reduce::action::maybe_fetch_web_chats(app)
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         }
@@ -2369,22 +2389,27 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 );
                 if app.view.visual_select.is_active() {
                     app.view.visual_select.clear();
-                } else if entered_web
-                    && matches!(
-                        parse_switcher_query(&app.view.switcher.query),
-                        SwitcherMode::WebChats { .. }
-                    )
+                } else if let SwitcherMode::WebChats { query } =
+                    parse_switcher_query(&app.view.switcher.query)
                 {
-                    if let AppModal::SessionSwitcher {
-                        ref mut entered_web_from_sessions,
-                        ..
-                    } = app.modal
-                    {
-                        *entered_web_from_sessions = false;
+                    if !query.is_empty() {
+                        app.view
+                            .switcher
+                            .set_query("@".to_string(), &all_sessions, now_ms);
+                    } else if entered_web {
+                        if let AppModal::SessionSwitcher {
+                            ref mut entered_web_from_sessions,
+                            ..
+                        } = app.modal
+                        {
+                            *entered_web_from_sessions = false;
+                        }
+                        app.view
+                            .switcher
+                            .set_query(String::new(), &all_sessions, now_ms);
+                    } else {
+                        app.modal = AppModal::None;
                     }
-                    app.view
-                        .switcher
-                        .set_query(String::new(), &all_sessions, now_ms);
                 } else if !app.view.switcher.query.is_empty() {
                     app.view
                         .switcher
@@ -2501,7 +2526,7 @@ pub(crate) fn handle_switcher_key(app: &mut App, key: KeyEvent, now_ms: u64) -> 
                 app.view
                     .switcher
                     .set_query("@".to_string(), &all_sessions, now_ms);
-                Vec::new()
+                crate::reduce::action::maybe_fetch_web_chats(app)
             }
             KeyCode::Char('n' | 'N') => {
                 let cwd = selected_switcher_session(app, &items)
@@ -2668,6 +2693,7 @@ pub(crate) fn activate_selected_switcher_item(app: &mut App,
             vec![HubCommand::OpenWebChat(OpenWebChatRequest {
                 cid: entry.id.clone(),
                 cwd,
+                account: entry.account,
             })]
         }
         DisplaySwitcherItem::ActionCmd { id, .. } => {

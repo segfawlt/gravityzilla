@@ -2736,6 +2736,8 @@ async fn remote_surface_hides_web_chats_from_bootstrap_replay_and_live_sse() {
         title: "Private Web Chat".into(),
         model_hint: Some("Carbon".into()),
         updated_at_ms: 1_700_000_000_000,
+        is_pinned: false,
+        account: None,
     };
     let since_cursor = {
         let mut meta = hub.ctx.meta_store.write();

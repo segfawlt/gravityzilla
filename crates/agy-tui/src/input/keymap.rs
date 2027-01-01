@@ -313,10 +313,10 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
                         SwitcherMode::WebChats { .. }
                     ) {
                         app.modal = AppModal::None;
-                    } else {
-                        crate::reduce::action::open_switcher(app, "@", now_ms);
+                        return Vec::new();
                     }
-                    return Vec::new();
+                    crate::reduce::action::open_switcher(app, "@", now_ms);
+                    return crate::reduce::action::maybe_fetch_web_chats(app);
                 }
                 if key_matches(&key, &km.new_session) {
                     let items = crate::queries::sessions::build_switcher_items(&app.replica, &app.view);
@@ -428,7 +428,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
     }
     if key_matches(&key, &km.web_chats) {
         crate::reduce::action::open_switcher(app, "@", now_ms);
-        return Vec::new();
+        return crate::reduce::action::maybe_fetch_web_chats(app);
     }
     if key_matches(&key, &km.model_picker) {
         crate::reduce::action::open_model_picker(app);

@@ -140,6 +140,11 @@ pub(super) fn render_switcher_modal(
     );
 
     let active_query = view.switcher.query.as_str();
+    let display_filter = if is_web_mode {
+        active_query.strip_prefix('@').unwrap_or(active_query)
+    } else {
+        active_query
+    };
     if let Some(notice_txt) = notice {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -165,10 +170,10 @@ pub(super) fn render_switcher_modal(
             + 2
             + (active_query.width() as u16).min(v_chunks[1].width.saturating_sub(3));
         frame.set_cursor_position((cx, v_chunks[1].y));
-    } else if !active_query.is_empty() {
+    } else if !display_filter.is_empty() {
         let filter_spans = vec![
             Span::styled("Filter: ", th.modal_muted_style()),
-            Span::raw(active_query.to_string()),
+            Span::raw(display_filter.to_string()),
             Span::styled("  (/ edit · Esc clear)", th.modal_muted_style()),
         ];
         frame.render_widget(
@@ -368,6 +373,11 @@ fn render_switcher_list(
         ),
         view.is_remote,
     );
+
+    let distinct_web_accounts: BTreeSet<Option<u32>> =
+        replica.web_chats.iter().map(|w| w.account).collect();
+    let multi_web_accounts =
+        distinct_web_accounts.len() > 1 || replica.web_chats.iter().any(|w| w.account.unwrap_or(0) > 0);
 
     let mut group_counts: HashMap<String, usize> = HashMap::new();
     if grouped_default {
@@ -572,10 +582,41 @@ fn render_switcher_list(
                 } else {
                     Span::raw("  ")
                 };
-                Line::from(vec![
-                    pfx,
-                    Span::raw(format!("@ {}", strip_ansi_and_controls(&w.title))),
-                ])
+                let marker = if w.is_pinned {
+                    Span::styled(
+                        "@ ★ ",
+                        Style::default()
+                            .fg(to_ratatui_color(p.accent_primary))
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled("@ ", th.modal_muted_style())
+                };
+                let mut meta_parts: Vec<String> = Vec::new();
+                if multi_web_accounts
+                    && let Some(acct) = w.account
+                {
+                    meta_parts.push(format!("/u/{acct}"));
+                }
+                if w.updated_at_ms > 0 {
+                    let age = format_relative_age(w.updated_at_ms, now_ms);
+                    if !age.is_empty() {
+                        meta_parts.push(age);
+                    }
+                }
+                let right_txt = meta_parts.join(" · ");
+                let pfx_w = pfx.content.width();
+                let marker_w = marker.content.width();
+                let right_w = right_txt.width();
+                let title_budget = list_w.saturating_sub(pfx_w + marker_w + right_w + 2).max(4);
+                let title_fit = truncate_chars(&strip_ansi_and_controls(&w.title), title_budget);
+                let gap = list_w.saturating_sub(pfx_w + marker_w + title_fit.width() + right_w);
+                let mut sp = vec![pfx, marker, Span::raw(title_fit)];
+                if !right_txt.is_empty() {
+                    sp.push(Span::raw(" ".repeat(gap)));
+                    sp.push(Span::styled(right_txt, th.modal_muted_style()));
+                }
+                Line::from(sp)
             }
             DisplaySwitcherItem::ActionCmd { label, .. } => {
                 let pfx = if is_cursor {
@@ -607,13 +648,20 @@ fn render_switcher_list(
     }
 
     if display_rows.is_empty() {
-        display_rows.push((
-            Line::from(Span::styled(
-                "No matching sessions",
-                th.modal_muted_style(),
-            )),
-            None,
-        ));
+        let is_web_mode = matches!(
+            parse_switcher_query(&view.switcher.query),
+            SwitcherMode::WebChats { .. }
+        );
+        let empty_msg = if is_web_mode {
+            if view.web_chats_loading {
+                "Loading Gemini Web chats..."
+            } else {
+                "No matching Gemini Web chats (press r to reload)"
+            }
+        } else {
+            "No matching sessions"
+        };
+        display_rows.push((Line::from(Span::styled(empty_msg, th.modal_muted_style())), None));
     }
 
     let (start, end) = scroll_window_with_headers(
@@ -807,6 +855,30 @@ fn render_switcher_preview(
             lines.push(Line::from(Span::styled(
                 strip_ansi_and_controls(&w.title),
                 th.modal_heading_style(),
+            )));
+            let mut meta_spans: Vec<Span<'static>> = if w.is_pinned {
+                vec![Span::styled(
+                    "★ Pinned",
+                    Style::default()
+                        .fg(to_ratatui_color(p.accent_primary))
+                        .add_modifier(Modifier::BOLD),
+                )]
+            } else {
+                vec![Span::styled("Gemini Web", th.modal_muted_style())]
+            };
+            if let Some(acct) = w.account {
+                meta_spans.push(Span::styled(format!(" · /u/{acct}"), th.modal_muted_style()));
+            }
+            if w.updated_at_ms > 0 {
+                let age = format_relative_age(w.updated_at_ms, now_ms);
+                if !age.is_empty() {
+                    meta_spans.push(Span::styled(format!(" · {age}"), th.modal_muted_style()));
+                }
+            }
+            lines.push(Line::from(meta_spans));
+            lines.push(Line::from(Span::styled(
+                format!("ID: {}", strip_ansi_and_controls(&w.id)),
+                th.modal_muted_style(),
             )));
             let tgt = web_chat_target_cwd.unwrap_or(view.default_cwd.as_str());
             lines.push(Line::from(Span::styled(

@@ -418,6 +418,8 @@ pub struct WorkspaceActionResponse {
 pub struct OpenWebChatRequest {
     pub cid: String,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

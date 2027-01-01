@@ -450,6 +450,14 @@ pub(crate) fn restore_failed_prompt(app: &mut App,
     }
 }
 
+pub(crate) fn maybe_fetch_web_chats(app: &App) -> Vec<HubCommand> {
+    if app.view.is_remote {
+        Vec::new()
+    } else {
+        vec![HubCommand::FetchWebChats]
+    }
+}
+
 pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
     app.view.cancel_divider_drag();
     app.view.visual_select.clear();
@@ -459,7 +467,7 @@ pub(crate) fn open_switcher(app: &mut App, seed: &str, now_ms: u64) {
     app.view.frozen_slots.freeze(now_ms);
     collapse_elicitation_modal(app);
     app.modal = AppModal::SessionSwitcher {
-        search_mode: !seed.is_empty(),
+        search_mode: !seed.is_empty() && seed != "@",
         notice: None,
         entered_web_from_sessions: false,
         web_chat_target_cwd: None,
