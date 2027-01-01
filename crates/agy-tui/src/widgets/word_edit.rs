@@ -239,6 +239,13 @@ fn find_next_word_start(text: &str, cursor: usize) -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedEditorChunk {
+    pub byte_start: usize,
+    pub text: String,
+    pub absorbed_break_byte: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEditor {
     pub text: String,
     pub cursor: usize,
@@ -1262,15 +1269,19 @@ impl TextEditor {
         outcome
     }
 
-    pub fn wrapped_lines(&self, width: usize, max_lines: usize) -> (Vec<String>, usize, usize) {
+    pub fn wrapped_chunks(
+        &self,
+        width: usize,
+        max_lines: usize,
+    ) -> (Vec<WrappedEditorChunk>, usize, usize) {
         let w = width.max(4);
         let max_rows = max_lines.max(1);
         let cur = clamp_char_boundary(&self.text, self.cursor);
 
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur_row = 0;
-        let mut cur_col = 0;
-        let mut line_start = 0;
+        let mut chunks: Vec<WrappedEditorChunk> = Vec::new();
+        let mut cur_row = 0usize;
+        let mut cur_col = 0usize;
+        let mut line_start = 0usize;
 
         loop {
             let line_end = self.text[line_start..]
@@ -1279,49 +1290,95 @@ impl TextEditor {
                 .unwrap_or(self.text.len());
             let line_slice = &self.text[line_start..line_end];
             let cursor_in_line = cur >= line_start && cur <= line_end;
-            let cursor_disp_col = if cursor_in_line {
-                self.text[line_start..cur].width()
-            } else {
-                0
-            };
 
             if line_slice.is_empty() {
                 if cursor_in_line {
-                    cur_row = lines.len();
+                    cur_row = chunks.len();
                     cur_col = 0;
                 }
-                lines.push(String::new());
+                chunks.push(WrappedEditorChunk {
+                    byte_start: line_start,
+                    text: String::new(),
+                    absorbed_break_byte: None,
+                });
             } else {
-                let mut col_consumed = 0usize;
-                let mut chars = line_slice.chars().peekable();
-                let mut placed_cursor = false;
-                while chars.peek().is_some() {
-                    let mut chunk = String::new();
-                    let mut chunk_width = 0usize;
-                    while let Some(&ch) = chars.peek() {
+                let first_chunk_row = chunks.len();
+                let mut line_spans: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+                let mut pos = 0usize;
+                while pos < line_slice.len() {
+                    let mut hard_end = pos;
+                    let mut hard_width = 0usize;
+                    for (off, ch) in line_slice[pos..].char_indices() {
                         let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if chunk_width > 0 && chunk_width + ch_w > w {
+                        if hard_width > 0 && hard_width + ch_w > w {
                             break;
                         }
-                        chars.next();
-                        chunk.push(ch);
-                        chunk_width += ch_w;
+                        hard_width += ch_w;
+                        hard_end = pos + off + ch.len_utf8();
                     }
-                    if cursor_in_line && !placed_cursor {
-                        let rel = cursor_disp_col.saturating_sub(col_consumed);
-                        let is_last_chunk = chars.peek().is_none();
-                        if rel < chunk_width || (rel == chunk_width && is_last_chunk) {
-                            cur_row = lines.len();
-                            cur_col = rel;
-                            placed_cursor = true;
+                    if hard_end == line_slice.len() {
+                        line_spans.push((
+                            line_start + pos,
+                            line_start + hard_end,
+                            line_start + hard_end,
+                            None,
+                        ));
+                        break;
+                    }
+                    let next_ch = line_slice[hard_end..].chars().next().unwrap();
+                    if next_ch.is_whitespace() {
+                        let ws_end = hard_end + next_ch.len_utf8();
+                        line_spans.push((
+                            line_start + pos,
+                            line_start + ws_end,
+                            line_start + hard_end,
+                            Some(line_start + hard_end),
+                        ));
+                        pos = ws_end;
+                        if pos == line_slice.len() {
+                            line_spans.push((
+                                line_start + pos,
+                                line_start + pos,
+                                line_start + pos,
+                                None,
+                            ));
                         }
+                    } else if let Some((off, ch)) = line_slice[pos..hard_end]
+                        .char_indices()
+                        .rfind(|(_, ch)| ch.is_whitespace())
+                    {
+                        let break_end = pos + off + ch.len_utf8();
+                        line_spans.push((
+                            line_start + pos,
+                            line_start + break_end,
+                            line_start + break_end,
+                            None,
+                        ));
+                        pos = break_end;
+                    } else {
+                        line_spans.push((
+                            line_start + pos,
+                            line_start + hard_end,
+                            line_start + hard_end,
+                            None,
+                        ));
+                        pos = hard_end;
                     }
-                    lines.push(chunk);
-                    col_consumed += chunk_width;
                 }
-                if cursor_in_line && !placed_cursor {
-                    cur_row = lines.len().saturating_sub(1);
-                    cur_col = lines.last().map(|l| l.width()).unwrap_or(0);
+                for (idx, &(c_start, c_end, c_vis_end, absorbed_break_byte)) in
+                    line_spans.iter().enumerate()
+                {
+                    let is_last = idx + 1 == line_spans.len();
+                    if cursor_in_line && cur >= c_start && (cur < c_end || (is_last && cur == c_end))
+                    {
+                        cur_row = first_chunk_row + idx;
+                        cur_col = self.text[c_start..cur.min(c_vis_end)].width();
+                    }
+                    chunks.push(WrappedEditorChunk {
+                        byte_start: c_start,
+                        text: self.text[c_start..c_vis_end].to_string(),
+                        absorbed_break_byte,
+                    });
                 }
             }
 
@@ -1331,8 +1388,16 @@ impl TextEditor {
             line_start = line_end + 1;
         }
 
-        if lines.is_empty() {
-            return (vec![String::new()], 0, 0);
+        if chunks.is_empty() {
+            return (
+                vec![WrappedEditorChunk {
+                    byte_start: 0,
+                    text: String::new(),
+                    absorbed_break_byte: None,
+                }],
+                0,
+                0,
+            );
         }
 
         let scroll_start = if cur_row >= max_rows {
@@ -1340,10 +1405,15 @@ impl TextEditor {
         } else {
             0
         };
-        let scroll_end = (scroll_start + max_rows).min(lines.len());
-        let visible = lines[scroll_start..scroll_end].to_vec();
+        let scroll_end = (scroll_start + max_rows).min(chunks.len());
+        let visible = chunks[scroll_start..scroll_end].to_vec();
         let vis_row = cur_row - scroll_start;
         (visible, vis_row, cur_col)
+    }
+
+    pub fn wrapped_lines(&self, width: usize, max_lines: usize) -> (Vec<String>, usize, usize) {
+        let (chunks, vis_row, cur_col) = self.wrapped_chunks(width, max_lines);
+        (chunks.into_iter().map(|c| c.text).collect(), vis_row, cur_col)
     }
 }
 
@@ -1433,6 +1503,67 @@ mod tests {
         let (vis2, row2, col2) = ed.wrapped_lines(4, 2);
         assert_eq!(vis2, vec!["1234", "5678"]);
         assert_eq!((row2, col2), (0, 0));
+    }
+
+    #[test]
+    fn wrapped_lines_wraps_whole_words_and_tracks_cursor_boundaries() {
+        let mut ed = TextEditor::with_text("when I reach the end");
+        let (vis, row, col) = ed.wrapped_lines(18, 4);
+        assert_eq!(vis, vec!["when I reach the ", "end"]);
+        assert_eq!((row, col), (1, 3));
+
+        ed.cursor = 17; // 'e' in "end"
+        let (vis_word_start, row_s, col_s) = ed.wrapped_lines(18, 4);
+        assert_eq!(vis_word_start, vec!["when I reach the ", "end"]);
+        assert_eq!((row_s, col_s), (1, 0));
+
+        ed.cursor = 16; // trailing space before "end"
+        let (vis_space, row_sp, col_sp) = ed.wrapped_lines(18, 4);
+        assert_eq!(vis_space, vec!["when I reach the ", "end"]);
+        assert_eq!((row_sp, col_sp), (0, 16));
+    }
+
+    #[test]
+    fn wrapped_lines_exact_width_word_absorbs_break_space() {
+        let mut ed = TextEditor::with_text("1234567890 ");
+        let (vis, row, col) = ed.wrapped_lines(10, 4);
+        assert_eq!(vis, vec!["1234567890", ""]);
+        assert_eq!((row, col), (1, 0));
+
+        ed.cursor = 10; // at the absorbed break space
+        let (vis_at_ws, row_ws, col_ws) = ed.wrapped_lines(10, 4);
+        assert_eq!(vis_at_ws, vec!["1234567890", ""]);
+        assert_eq!((row_ws, col_ws), (0, 10));
+
+        let mut ed2 = TextEditor::with_text("1234567890 abc");
+        let (vis2, row2, col2) = ed2.wrapped_lines(10, 4);
+        assert_eq!(vis2, vec!["1234567890", "abc"]);
+        assert_eq!((row2, col2), (1, 3));
+
+        ed2.cursor = 10;
+        let (_, r10, c10) = ed2.wrapped_lines(10, 4);
+        assert_eq!((r10, c10), (0, 10));
+
+        ed2.cursor = 11; // 'a' in "abc" — no leading space on row 1
+        let (_, r11, c11) = ed2.wrapped_lines(10, 4);
+        assert_eq!((r11, c11), (1, 0));
+    }
+
+    #[test]
+    fn wrapped_lines_multi_spaces_and_overlong_word_fallback() {
+        let ed_sp = TextEditor::with_text("hello       world");
+        let (vis_sp, _, _) = ed_sp.wrapped_lines(10, 4);
+        assert_eq!(vis_sp, vec!["hello     ", " world"]);
+        assert!(vis_sp.iter().all(|l| l.width() <= 10), "got {vis_sp:?}");
+
+        let ed_sp6 = TextEditor::with_text("hello      world");
+        let (vis_sp6, _, _) = ed_sp6.wrapped_lines(10, 4);
+        assert_eq!(vis_sp6, vec!["hello     ", "world"]);
+
+        let ed_long = TextEditor::with_text("hi supercalifragilistic");
+        let (vis_long, row_long, col_long) = ed_long.wrapped_lines(10, 4);
+        assert_eq!(vis_long, vec!["hi ", "supercalif", "ragilistic"]);
+        assert_eq!((row_long, col_long), (2, 10));
     }
 
     #[test]

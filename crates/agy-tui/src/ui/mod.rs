@@ -26,7 +26,7 @@ use crate::state::view::{
 use crate::theme::{ThemeStyles, to_ratatui_color};
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::quota_fmt::format_local_hhmm;
-use crate::widgets::word_edit::{TextEditor, clamp_char_boundary};
+use crate::widgets::word_edit::TextEditor;
 
 pub const LABEL_COL: usize = 6;
 
@@ -771,8 +771,6 @@ pub(crate) fn render_editor_lines_with_visual(
     placeholder: &'static str,
     th: &ThemeStyles,
 ) -> (Vec<Line<'static>>, usize, usize) {
-    let w = wrap_w.max(4);
-    let max_rows = max_lines.max(1);
     if editor.is_empty() {
         return (
             vec![Line::from(vec![
@@ -784,90 +782,21 @@ pub(crate) fn render_editor_lines_with_visual(
         );
     }
     let vis_range = editor.visual_byte_range();
-    let cur = clamp_char_boundary(&editor.text, editor.cursor);
-    let mut chunks_meta: Vec<(usize, String)> = Vec::new();
-    let mut cur_row = 0usize;
-    let mut cur_col = 0usize;
-    let mut line_start = 0usize;
-
-    loop {
-        let line_end = editor.text[line_start..]
-            .find('\n')
-            .map(|off| line_start + off)
-            .unwrap_or(editor.text.len());
-        let line_slice = &editor.text[line_start..line_end];
-        let cursor_in_line = cur >= line_start && cur <= line_end;
-        let cursor_disp_col = if cursor_in_line {
-            editor.text[line_start..cur].width()
-        } else {
-            0
-        };
-        if line_slice.is_empty() {
-            if cursor_in_line {
-                cur_row = chunks_meta.len();
-                cur_col = 0;
-            }
-            chunks_meta.push((line_start, String::new()));
-        } else {
-            let mut col_consumed = 0usize;
-            let mut chars = line_slice.char_indices().peekable();
-            let mut placed_cursor = false;
-            while let Some(&(first_off, _)) = chars.peek() {
-                let chunk_byte_start = line_start + first_off;
-                let mut chunk = String::new();
-                let mut chunk_width = 0usize;
-                while let Some(&(_, ch)) = chars.peek() {
-                    let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                    if chunk_width > 0 && chunk_width + ch_w > w {
-                        break;
-                    }
-                    chars.next();
-                    chunk.push(ch);
-                    chunk_width += ch_w;
-                }
-                if cursor_in_line && !placed_cursor {
-                    let rel = cursor_disp_col.saturating_sub(col_consumed);
-                    let is_last_chunk = chars.peek().is_none();
-                    if rel < chunk_width || (rel == chunk_width && is_last_chunk) {
-                        cur_row = chunks_meta.len();
-                        cur_col = rel;
-                        placed_cursor = true;
-                    }
-                }
-                chunks_meta.push((chunk_byte_start, chunk));
-                col_consumed += chunk_width;
-            }
-            if cursor_in_line && !placed_cursor {
-                cur_row = chunks_meta.len().saturating_sub(1);
-                cur_col = chunks_meta.last().map(|(_, l)| l.width()).unwrap_or(0);
-            }
-        }
-        if line_end == editor.text.len() {
-            break;
-        }
-        line_start = line_end + 1;
-    }
-
-    let scroll_start = if cur_row >= max_rows {
-        cur_row + 1 - max_rows
-    } else {
-        0
-    };
-    let scroll_end = (scroll_start + max_rows).min(chunks_meta.len());
-    let mut out = Vec::with_capacity(scroll_end.saturating_sub(scroll_start));
-    for (i, (byte_base, text)) in chunks_meta[scroll_start..scroll_end].iter().enumerate() {
+    let (chunks, cur_row, cur_col) = editor.wrapped_chunks(wrap_w, max_lines);
+    let mut out = Vec::with_capacity(chunks.len());
+    for (i, chunk) in chunks.iter().enumerate() {
         let lead = if i == 0 { lead_first } else { lead_rest };
         let mut spans = vec![Span::styled(lead, th.active_bar_style())];
         if let Some((v_lo, v_hi)) = vis_range
             && v_lo < v_hi
         {
-            if text.is_empty() && *byte_base >= v_lo && *byte_base < v_hi {
+            if chunk.text.is_empty() && chunk.byte_start >= v_lo && chunk.byte_start < v_hi {
                 spans.push(Span::styled(" ", th.selected_style()));
             } else {
                 let mut normal_buf = String::new();
                 let mut sel_buf = String::new();
-                for (off, ch) in text.char_indices() {
-                    let abs = *byte_base + off;
+                for (off, ch) in chunk.text.char_indices() {
+                    let abs = chunk.byte_start + off;
                     let in_sel = abs >= v_lo && abs < v_hi;
                     if in_sel {
                         if !normal_buf.is_empty() {
@@ -888,12 +817,18 @@ pub(crate) fn render_editor_lines_with_visual(
                     spans.push(Span::styled(sel_buf, th.selected_style()));
                 }
             }
+            if let Some(ws_byte) = chunk.absorbed_break_byte
+                && ws_byte >= v_lo
+                && ws_byte < v_hi
+            {
+                spans.push(Span::styled(" ", th.selected_style()));
+            }
         } else {
-            spans.push(Span::raw(text.clone()));
+            spans.push(Span::raw(chunk.text.clone()));
         }
         out.push(Line::from(spans));
     }
-    (out, cur_row - scroll_start, cur_col)
+    (out, cur_row, cur_col)
 }
 
 pub(crate) fn notification_fade_and_ratio(

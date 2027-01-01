@@ -12431,3 +12431,97 @@ fn leader_dot_exits_fullscreen_btw_and_command_palette_omits_lock() {
         "command palette must not expose removed model lock"
     );
 }
+
+#[test]
+fn chat_composer_word_wraps_and_preserves_visual_selection() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    let mut app = seed_app(vec![sample_session("s1", 1, "Wrap")]);
+    app.set_focus(FocusPane::CenterComposer);
+    app.view.composer_editor.set_text("when I reach the end");
+    app.view.composer_editor.enter_insert_mode();
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+    let mut hit_map = crate::state::view::UiHitMap::default();
+    let area = Rect::new(0, 0, 23, 16); // inner_w = 21, wrap_w = 18
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|frame| {
+        let _ = crate::ui::chat_pane::render_center_chat(
+            frame,
+            area,
+            &app.replica,
+            &app.view,
+            &app.modal,
+            &th,
+            1_000,
+            false,
+            &mut hit_map,
+        );
+    })
+    .unwrap();
+
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let row0_idx = rows
+        .iter()
+        .position(|r| r.starts_with(" › when I reach"))
+        .expect("composer first line missing");
+    assert_eq!(rows[row0_idx].trim_end(), " › when I reach the");
+    assert_eq!(rows[row0_idx + 1].trim_end(), "   end");
+    let cur = term.get_cursor_position().unwrap();
+    assert_eq!((cur.x, cur.y), (6, row0_idx as u16 + 1));
+
+    // VisualChar spanning across an absorbed break space keeps selected style on the space.
+    let mut vis_ed = crate::widgets::word_edit::TextEditor::with_text("1234567890 abc");
+    vis_ed.vim_mode = crate::widgets::word_edit::VimMode::VisualChar;
+    vis_ed.visual_anchor = Some(8); // '9'
+    vis_ed.cursor = 12; // 'b'
+    let (vis_lines, vis_row, vis_col) = crate::ui::render_editor_lines_with_visual(
+        &vis_ed,
+        10,
+        4,
+        "› ",
+        "  ",
+        "Ask …",
+        &th,
+    );
+    let plain0: String = vis_lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+    let plain1: String = vis_lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(plain0, "› 1234567890 ");
+    assert_eq!(plain1, "  abc");
+    assert_eq!((vis_row, vis_col), (1, 1));
+    let last_span_row0 = vis_lines[0].spans.last().unwrap();
+    assert_eq!(last_span_row0.content.as_ref(), " ");
+    assert_eq!(last_span_row0.style, th.selected_style());
+
+    // VisualChar spanning across a normal word-wrapped boundary keeps trailing space and next word selected.
+    let mut vis_ed2 = crate::widgets::word_edit::TextEditor::with_text("when I reach the end");
+    vis_ed2.vim_mode = crate::widgets::word_edit::VimMode::VisualChar;
+    vis_ed2.visual_anchor = Some(13); // 't' in "the"
+    vis_ed2.cursor = 18; // 'n' in "end"
+    let (vis_lines2, vis_row2, vis_col2) = crate::ui::render_editor_lines_with_visual(
+        &vis_ed2,
+        18,
+        4,
+        "› ",
+        "  ",
+        "Ask …",
+        &th,
+    );
+    let plain2_0: String = vis_lines2[0].spans.iter().map(|s| s.content.as_ref()).collect();
+    let plain2_1: String = vis_lines2[1].spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(plain2_0, "› when I reach the ");
+    assert_eq!(plain2_1, "  end");
+    assert_eq!((vis_row2, vis_col2), (1, 1));
+    assert!(vis_lines2[0].spans.iter().any(|s| s.content == "the " && s.style == th.selected_style()));
+    assert!(vis_lines2[1].spans.iter().any(|s| s.content == "en" && s.style == th.selected_style()));
+}
