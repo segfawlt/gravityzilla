@@ -14771,3 +14771,227 @@ fn yazi_folder_picker_browse_cursor_memory_stale_seq_render_mouse_and_home_guard
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn semantic_pairs_wrap_tokens_queue_undo_worktree_board_btw_and_folders() {
+    use agy_protocol::session::{AttachmentPayload, BtwTab};
+    use agy_protocol::wire::{BtwActionRequest, QueueActionRequest, QueueActionResponse};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let th = crate::theme::ThemeStyles::from_palette(
+        crate::widgets::dms_theme::default_ghostty_fallback_palette(false),
+    );
+
+    // Pair 1: word-wrapping never splits atomic attachment tokens across visual rows.
+    let mut ed = crate::widgets::word_edit::TextEditor::with_text(
+        "inspect [Image 1] and [PDF 12] now",
+    );
+    ed.set_atomic_tokens_enabled(true);
+    for w in [10usize, 12, 14, 15, 16, 18, 22] {
+        let (lines, _, _) = ed.wrapped_lines(w, 10);
+        let joined_check = lines.join("\n");
+        assert!(
+            lines.iter().any(|l| l.contains("[Image 1]")),
+            "width {w} split [Image 1]: {joined_check:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("[PDF 12]")),
+            "width {w} split [PDF 12]: {joined_check:?}"
+        );
+    }
+    let (rendered_lines, _, _) =
+        crate::ui::render_editor_lines_with_visual(&ed, 14, 8, "› ", "  ", "Ask …", &th);
+    let tok_fg = crate::theme::to_ratatui_color(th.palette.accent_secondary);
+    assert!(
+        rendered_lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .any(|sp| sp.content.contains("[Image 1]") && sp.style.fg == Some(tok_fg)),
+        "expected wrapped [Image 1] span styled with secondary accent"
+    );
+
+    // Pair 2: queue pop onto non-empty attachment draft keeps 1-step undo & Ctrl+C pool recovery.
+    let mut s1 = sample_session("s1", 1, "Main");
+    s1.phase = SessionPhase::Working;
+    s1.queued_prompts = vec!["queued".into()];
+    let mut app = seed_app(vec![s1.clone()]);
+    let img = |name: &str, data: &str| AttachmentPayload {
+        filename: name.into(),
+        mime_type: "image/png".into(),
+        base64_data: data.into(),
+    };
+    crate::input::paste::queue_media_attachments(&mut app, vec![img("draft.png", "DDD")]);
+    app.view.composer_editor.insert_str(" draft");
+    assert_eq!(app.view.composer_editor.text, "[Image 1] draft");
+
+    let mut s1_after_pop = s1.clone();
+    s1_after_pop.queued_prompts.clear();
+    app.apply_queue_action_response(
+        &s1.id,
+        QueueActionResponse {
+            session: s1_after_pop,
+            popped_text: Some("queued".into()),
+            popped_attachments: vec![img("queued.png", "QQQ")],
+            dropped_count: 1,
+            banner: "Popped queued prompt to composer".into(),
+        },
+    );
+    assert_eq!(
+        app.view.composer_editor.text,
+        "[Image 2] queued\n[Image 1] draft"
+    );
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    assert_eq!(app.view.queued_attachments[0].filename, "queued.png");
+    assert_eq!(app.view.queued_attachments[1].filename, "draft.png");
+
+    // Esc -> u reverts the entire queue prepend in one undo step, and Ctrl+R redoes it.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 100);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 110);
+    assert_eq!(app.view.composer_editor.text, "[Image 1] draft");
+    assert_eq!(app.view.queued_attachments.len(), 1);
+    assert_eq!(app.view.queued_attachments[0].filename, "draft.png");
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL), 120);
+    assert_eq!(
+        app.view.composer_editor.text,
+        "[Image 2] queued\n[Image 1] draft"
+    );
+    assert_eq!(app.view.queued_attachments.len(), 2);
+
+    // First Ctrl+C clears text & active attachments while retaining pool for Esc -> u; second Ctrl+C cancels turn.
+    app.view.composer_editor.enter_insert_mode();
+    let cc1 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 130);
+    assert!(cc1.is_empty());
+    assert!(app.view.composer_editor.is_empty());
+    assert!(app.view.queued_attachments.is_empty());
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 140);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 150);
+    assert_eq!(
+        app.view.composer_editor.text,
+        "[Image 2] queued\n[Image 1] draft"
+    );
+    assert_eq!(app.view.queued_attachments.len(), 2);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 160);
+    let cc2 = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 170);
+    assert_eq!(cc2, vec![HubCommand::CancelTurn(s1.id.clone())]);
+
+    // Pair 3: external linked worktree groups under parent repo & renders PROJ/WT in docked Board Margin.
+    let mut ext_wt = sample_session("s-ext", 2, "External Worktree");
+    ext_wt.cwd = "/work/parent-repo-wt-feat".into();
+    ext_wt.repo_group = "parent-repo-wt-feat".into();
+    ext_wt.git.primary_repo_path = Some("/work/parent-repo".into());
+    ext_wt.git.worktree_name = Some("parent-repo-wt-feat".into());
+    ext_wt.git.branch = Some("feat/ext".into());
+    assert_eq!(
+        crate::queries::sessions::board_folder_and_worktree(&ext_wt),
+        (
+            "parent-repo".to_string(),
+            Some("parent-repo-wt-feat".to_string())
+        )
+    );
+    app.replica.sessions.insert(ext_wt.id.clone(), ext_wt.clone());
+    app.view.fullscreen_board = true;
+    app.view.board_margin_peek_open = true;
+    app.view.board_cursor_id = Some(ext_wt.id.clone());
+    let mut board_term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    board_term
+        .draw(|f| {
+            let _ = crate::ui::render(f, &app.replica, &app.view, &app.modal, &th, 1_000);
+        })
+        .unwrap();
+    let board_screen: String = (0..36)
+        .map(|y| {
+            (0..140)
+                .map(|x| board_term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        board_screen.contains("PROJ") && board_screen.contains("/work/parent-repo"),
+        "expected PROJ in docked board Margin:\n{board_screen}"
+    );
+    assert!(
+        board_screen.contains("WT") && board_screen.contains("parent-repo-wt-feat"),
+        "expected WT in docked board Margin:\n{board_screen}"
+    );
+    app.view.fullscreen_board = false;
+
+    // Pair 4: /btw queue pop & Leader e resolve stale active_btw_tab via resolved_active_btw_tab_id.
+    app.replica.active_detail = Some(agy_protocol::session::SessionDetailEnvelope {
+        hub_epoch: 1,
+        snapshot_seq: 2,
+        summary: s1.clone(),
+        messages: Vec::new(),
+        total_messages: 0,
+        has_older: false,
+        full_margin: agy_protocol::session::MarginSummary::default(),
+        btw_tabs: vec![BtwTab {
+            id: "btw-3".into(),
+            index: 3,
+            model_name: "Neon".into(),
+            messages: Vec::new(),
+            working: true,
+            queued_prompts: vec!["btw queued".into()],
+            conversation_id: None,
+        }],
+        active_btw_tab: Some("btw-1".into()),
+        reverted_prompts: Vec::new(),
+        compacted_through_msg_id: None,
+    });
+    app.view.viewed_chat = crate::state::view::ViewedChat::Session(s1.id.clone());
+    app.view.show_right_dock = true;
+    app.view.right_dock_mode = RightDockMode::Btw;
+    app.set_focus(FocusPane::RightDock);
+    app.view.btw_editor.clear();
+    app.view.btw_editor.enter_insert_mode();
+    let btw_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 200);
+    assert_eq!(
+        btw_up,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::PopQueued {
+                tab_id: "btw-3".into(),
+            },
+        }]
+    );
+    let btw_leader_e = crate::input::modals::handle_leader_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        210,
+    );
+    assert_eq!(
+        btw_leader_e,
+        vec![HubCommand::BtwAction {
+            session_id: s1.id.clone(),
+            req: BtwActionRequest::PopQueued {
+                tab_id: "btw-3".into(),
+            },
+        }]
+    );
+
+    // Pair 5: FolderPicker modal intercepts Up without popping session queue, and Esc restores composer Up pop.
+    app.set_focus(FocusPane::CenterComposer);
+    app.replica.sessions.get_mut(&s1.id).unwrap().queued_prompts = vec!["still queued".into()];
+    let _ = crate::reduce::action::open_folder_picker(&mut app, true, false, 215);
+    assert!(matches!(app.modal, AppModal::FolderPicker(_)));
+    let modal_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 220);
+    assert!(
+        !modal_up
+            .iter()
+            .any(|c| matches!(c, HubCommand::QueueAction { .. })),
+        "FolderPicker Up must never leak to composer queue pop"
+    );
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 230);
+    assert_eq!(app.modal, AppModal::None);
+    app.view.composer_editor.clear();
+    app.view.composer_editor.enter_insert_mode();
+    let comp_up = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 240);
+    assert_eq!(
+        comp_up,
+        vec![HubCommand::QueueAction {
+            session_id: s1.id.clone(),
+            req: QueueActionRequest::PopLast,
+        }]
+    );
+}
