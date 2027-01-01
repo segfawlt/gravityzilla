@@ -199,6 +199,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
 
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     if ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
         app.should_quit = true;

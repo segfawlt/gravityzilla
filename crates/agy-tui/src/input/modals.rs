@@ -1604,10 +1604,6 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
         app.modal = AppModal::KeymapHelp;
         return Vec::new();
     }
-    if crate::input::keymap::key_matches(&key, &km.focus_history_sidebar) {
-        crate::reduce::action::focus_history_dock(app);
-        return Vec::new();
-    }
     if !km.model_lock.trim().eq_ignore_ascii_case(km.prev_session.trim())
         && !km.model_lock.trim().eq_ignore_ascii_case(km.focus_margin_sidebar.trim())
         && crate::input::keymap::key_matches(&key, &km.model_lock)
@@ -1722,10 +1718,6 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             } else {
                 app.set_focus(FocusPane::CenterComposer);
             }
-            Vec::new()
-        }
-        KeyCode::Char('H') => {
-            crate::reduce::action::focus_history_dock(app);
             Vec::new()
         }
         KeyCode::Char('b') => {
