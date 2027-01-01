@@ -531,6 +531,19 @@ impl MetaState {
                 max_id = max_id.max(n);
             }
             let mut entry = SessionMetaEntry::from_persisted(persisted);
+            if !entry.cwd.is_empty()
+                && entry.git.worktree_name.is_none()
+                && entry.git.primary_repo_path.is_none()
+            {
+                let updated_git = agy_protocol::git::git_summary_for_cwd(
+                    std::path::Path::new(&entry.cwd),
+                    Some(&entry.git),
+                );
+                if updated_git != entry.git {
+                    entry.git = updated_git;
+                    st.mark_dirty(true);
+                }
+            }
             if entry.last_completed_turn_seq > entry.last_read_seq {
                 entry.last_read_seq = 0;
                 entry.last_completed_turn_seq = 1;

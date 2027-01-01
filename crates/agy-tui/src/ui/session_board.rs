@@ -1433,6 +1433,13 @@ fn render_margin_peek_overlay(
         });
 
     let cursor_poteto_mode = replica.sessions.get(cursor_id).is_some_and(|s| s.poteto_mode);
+    let workspace = session.map(|s| {
+        crate::queries::sessions::resolve_workspace_display_for_session(
+            s,
+            view.home_dir.as_deref(),
+            view.is_remote,
+        )
+    });
     let probe_lines = build_margin_summary_lines(
         cached_margin,
         MarginRenderOpts {
@@ -1441,6 +1448,7 @@ fn render_margin_peek_overlay(
             in_modal: true,
             session_title,
             poteto_mode: cursor_poteto_mode,
+            workspace: workspace.as_ref(),
         },
         Vec::new(),
         None,
@@ -1470,6 +1478,7 @@ fn render_margin_peek_overlay(
             in_modal: true,
             session_title,
             poteto_mode: cursor_poteto_mode,
+            workspace: workspace.as_ref(),
         },
         Vec::new(),
         None,

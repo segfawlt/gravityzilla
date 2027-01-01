@@ -359,6 +359,11 @@ pub fn render(
             render_vertical_rule(frame, rr, theme.rule_style(active));
         }
         if let Some(right) = slots.right {
+            let overview_visible = right.height >= 9
+                && right.width >= 4
+                && view.right_dock_mode == RightDockMode::Margin
+                && (crate::queries::sessions::active_summary(replica, view).is_some()
+                    || view.is_draft());
             // Render center chat before right dock so History reads same-frame turn spans.
             chat_max_scroll = chat_pane::render_center_chat(
                 frame,
@@ -369,6 +374,7 @@ pub fn render(
                 theme,
                 now_ms,
                 false,
+                overview_visible,
                 &mut hit_map,
             );
             let metrics = margin_dock::render_right_dock(
@@ -396,6 +402,7 @@ pub fn render(
                 theme,
                 now_ms,
                 inline_quota,
+                false,
                 &mut hit_map,
             );
         }
@@ -1189,7 +1196,7 @@ pub(crate) fn render_toasts(
     }
 }
 
-fn truncate_path_left(s: &str, max_w: usize) -> String {
+pub(crate) fn truncate_path_left(s: &str, max_w: usize) -> String {
     if s.width() <= max_w {
         return s.to_string();
     }

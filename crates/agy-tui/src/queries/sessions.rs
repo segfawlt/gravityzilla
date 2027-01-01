@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use agy_protocol::git::{inspect_git_checkout, split_dot_worktree};
 use agy_protocol::session::{
     ChatMessage, ProviderKind, SessionId, SessionPhase, SessionSummaryLite,
 };
@@ -15,6 +16,7 @@ use agy_protocol::wire::{
 use crate::state::modal::AppModal;
 use crate::state::replica::ReplicaStore;
 use crate::state::view::{BoardViewMode, ClientViewState, DisplaySwitcherItem};
+use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::switcher_state::{
     SwitcherMode, parse_switcher_query, should_auto_reap_on_switch_away,
 };
@@ -94,32 +96,141 @@ pub fn active_messages<'a>(replica: &'a ReplicaStore, view: &ClientViewState) ->
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDisplayInfo {
+    pub project_path: Option<String>,
+    pub worktree: Option<String>,
+    pub is_home: bool,
+    pub is_new_chat: bool,
+}
+
+fn sanitize_ws_text(raw: &str) -> Option<String> {
+    let clean = strip_ansi_and_controls(raw).trim().to_string();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn resolve_cwd_primary_and_wt(cwd: &str, is_remote: bool) -> (String, Option<String>) {
+    if cwd.is_empty() {
+        return (String::new(), None);
+    }
+    let cwd_path = Path::new(cwd);
+    if !is_remote
+        && let Some(info) = inspect_git_checkout(cwd_path)
+    {
+        return if info.is_linked_worktree && info.primary_root != info.worktree_root {
+            (
+                info.primary_root.display().to_string(),
+                info.worktree_name.or(info.branch),
+            )
+        } else {
+            (cwd.to_string(), None)
+        };
+    }
+    let (lex_root, lex_wt) = split_dot_worktree(cwd_path);
+    if lex_wt.is_some() {
+        (lex_root.display().to_string(), lex_wt)
+    } else {
+        (cwd.to_string(), None)
+    }
+}
+
+fn finalize_workspace_display(
+    cwd: &str,
+    primary: &str,
+    worktree: Option<String>,
+    home: Option<&Path>,
+    is_remote: bool,
+    is_new_chat: bool,
+) -> WorkspaceDisplayInfo {
+    let effective_home = home.map(|h| normalize_clean_path_for_mode(h, is_remote));
+    let project_path = if primary.is_empty() {
+        None
+    } else {
+        let norm_primary = normalize_clean_path_for_mode(Path::new(primary), is_remote);
+        let disp = format_display_path(&norm_primary.to_string_lossy(), effective_home.as_deref());
+        sanitize_ws_text(&disp)
+    };
+    let worktree = worktree.as_deref().and_then(sanitize_ws_text);
+    let is_home = !cwd.is_empty() && is_home_dir_for_mode(Path::new(cwd), home, is_remote);
+    WorkspaceDisplayInfo {
+        project_path,
+        worktree,
+        is_home,
+        is_new_chat,
+    }
+}
+
+pub fn resolve_workspace_display_for_session(
+    s: &SessionSummaryLite,
+    home: Option<&Path>,
+    is_remote: bool,
+) -> WorkspaceDisplayInfo {
+    let cwd = s.cwd.trim();
+    let has_git_wt = s.git.worktree_name.is_some()
+        || s.git.is_auto_worktree
+        || s.git.worktree_path.is_some()
+        || s.git.primary_repo_path.is_some();
+    let (primary, worktree) = if has_git_wt {
+        let (lex_root, lex_wt) = split_dot_worktree(Path::new(cwd));
+        let wt = s
+            .git
+            .worktree_name
+            .clone()
+            .or(lex_wt)
+            .or_else(|| s.git.branch.clone().filter(|b| !b.trim().is_empty()))
+            .or_else(|| {
+                s.git
+                    .worktree_path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            });
+        let primary = s
+            .git
+            .primary_repo_path
+            .clone()
+            .unwrap_or_else(|| lex_root.display().to_string());
+        (primary, wt)
+    } else {
+        resolve_cwd_primary_and_wt(cwd, is_remote)
+    };
+    finalize_workspace_display(
+        cwd,
+        &primary,
+        worktree,
+        home,
+        is_remote,
+        is_blank_untitled(s),
+    )
+}
+
+pub fn resolve_active_workspace_display(
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+) -> WorkspaceDisplayInfo {
+    let home = view.home_dir.as_deref();
+    if let Some(s) = active_summary(replica, view) {
+        return resolve_workspace_display_for_session(s, home, view.is_remote);
+    }
+    if let Some(draft) = view.draft() {
+        let cwd = draft.cwd.trim();
+        let (base_primary, detected_wt) = resolve_cwd_primary_and_wt(cwd, view.is_remote);
+        let worktree = draft
+            .auto_worktree_slug
+            .clone()
+            .or(detected_wt);
+        return finalize_workspace_display(cwd, &base_primary, worktree, home, view.is_remote, true);
+    }
+    let cwd = view.default_cwd.trim();
+    let (primary, wt) = resolve_cwd_primary_and_wt(cwd, view.is_remote);
+    finalize_workspace_display(cwd, &primary, wt, home, view.is_remote, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarFolderMeta {
     pub key: String,
     pub label: String,
     pub worktree: Option<String>,
-}
-
-fn split_dot_worktree(path: &Path) -> (PathBuf, Option<String>) {
-    let Some(slug) = path.file_name().filter(|s| !s.is_empty()) else {
-        return (path.to_path_buf(), None);
-    };
-    let Some(wt_dir) = path.parent() else {
-        return (path.to_path_buf(), None);
-    };
-    if wt_dir.file_name() != Some(std::ffi::OsStr::new(".worktrees")) {
-        return (path.to_path_buf(), None);
-    }
-    let Some(repo_root) = wt_dir.parent() else {
-        return (path.to_path_buf(), None);
-    };
-    if repo_root.as_os_str().is_empty() || repo_root == Path::new("/") {
-        return (path.to_path_buf(), None);
-    }
-    (
-        repo_root.to_path_buf(),
-        Some(slug.to_string_lossy().into_owned()),
-    )
 }
 
 fn sidebar_folder_identity(
