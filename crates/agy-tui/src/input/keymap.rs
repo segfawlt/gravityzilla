@@ -358,6 +358,18 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
             AppModal::AttachmentPreview { .. } => crate::input::modals::handle_attachment_preview_key(app, key),
             AppModal::SavedAcpSessions { .. } => crate::input::modals::handle_saved_sessions_key(app, key),
             AppModal::HomeDirGuard { .. } => crate::input::modals::handle_home_dir_guard_key(app, key, now_ms),
+            AppModal::NewChat { .. } => {
+                if key_matches(&key, &km.new_session) {
+                    app.modal = AppModal::None;
+                    return Vec::new();
+                }
+                if key_matches(&key, &km.open_folder) {
+                    return crate::reduce::action::open_folder_picker_with_draft_mode(
+                        app, true, false, false, now_ms,
+                    );
+                }
+                crate::input::modals::handle_new_chat_key(app, key, now_ms)
+            }
             AppModal::Usage(_) => crate::input::modals::handle_usage_key(app, key, now_ms),
             AppModal::None => unreachable!(),
         };
@@ -404,8 +416,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand
         return Vec::new();
     }
     if key_matches(&key, &km.new_session) {
-        let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
-        return crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false);
+        return crate::reduce::action::open_new_chat_modal(app);
     }
     if key_matches(&key, &km.web_chats) {
         crate::reduce::action::open_switcher(app, "@", now_ms);

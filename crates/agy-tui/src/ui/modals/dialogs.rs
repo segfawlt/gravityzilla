@@ -4,6 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::markdown::{pad_line_full_width, wrap_words_by_width};
 use crate::queries::used::{active_used_items, canonical_used_row_summary};
@@ -11,8 +12,7 @@ use crate::state::replica::ReplicaStore;
 use crate::state::view::{ClientViewState, UiHitMap};
 use crate::theme::ThemeStyles;
 use crate::ui::{
-    centered_rect, render_rounded_modal_frame,
-    slice_visible_window, trunc_to_width,
+    centered_rect, render_rounded_modal_frame, slice_visible_window, trunc_to_width, truncate_chars,
 };
 use crate::widgets::details_parser::strip_ansi_and_controls;
 use crate::widgets::word_edit::TextEditor;
@@ -197,6 +197,173 @@ pub(super) fn render_home_dir_guard_modal(
     )));
     hit_map.home_guard_hitboxes = hits;
     frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
+}
+
+pub(super) fn render_new_chat_modal(
+    frame: &mut Frame,
+    area: Rect,
+    replica: &ReplicaStore,
+    view: &ClientViewState,
+    selected_idx: usize,
+    th: &ThemeStyles,
+    hit_map: &mut UiHitMap,
+) {
+    let p = &th.palette;
+    let raw_cwd = crate::queries::sessions::active_cwd(replica, view);
+    let disp_cwd = strip_ansi_and_controls(&agy_protocol::wire::format_display_path(
+        raw_cwd,
+        view.home_dir.as_deref(),
+    ));
+    let folder_disp = if disp_cwd.is_empty() {
+        "(none)".to_string()
+    } else {
+        disp_cwd
+    };
+    let footer = "1/n here · 2/o folder · Enter confirm · Esc close";
+    let folder_line_w = "Folder  ".width() + folder_disp.width();
+    let desired_w = folder_line_w.max(footer.width()).max(38);
+    let max_avail_w = if area.width > 4 {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
+    let modal_w = (desired_w.min(u16::MAX as usize) as u16)
+        .saturating_add(4)
+        .clamp(48, 66)
+        .min(max_avail_w.max(1));
+    let modal_h = 8u16.min(area.height);
+    let modal = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    hit_map.new_chat_modal_rect = Some(modal);
+    hit_map.new_chat_hitboxes.clear();
+
+    let inner = render_rounded_modal_frame(frame, modal, "New Chat", th, true);
+    if inner.height < 2 || inner.width < 8 {
+        return;
+    }
+
+    let row_w = inner.width as usize;
+    let sel = selected_idx.min(1);
+    let choices = [
+        ("[1] New chat here", "Enter · n"),
+        ("[2] Choose folder…", "Alt+O · o"),
+    ];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut hits = Vec::new();
+
+    let push_choice = |lines: &mut Vec<Line<'static>>,
+                       hits: &mut Vec<(Rect, usize)>,
+                       idx: usize,
+                       label: &str,
+                       hint: &str| {
+        let is_sel = idx == sel;
+        let st = if is_sel {
+            th.selected_style()
+        } else {
+            th.modal_style()
+        };
+        let pfx = if is_sel {
+            Span::styled("› ", th.active_bar_style())
+        } else {
+            Span::raw("  ")
+        };
+        let raw = if row_w >= label.width() + hint.width() + 5 {
+            let gap = row_w - 2 - label.width() - hint.width();
+            Line::from(vec![
+                pfx,
+                Span::raw(label.to_string()),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(hint.to_string(), th.modal_muted_style()),
+            ])
+        } else {
+            Line::from(vec![
+                pfx,
+                Span::raw(trunc_to_width(label, row_w.saturating_sub(2))),
+            ])
+        };
+        let (padded, _) = pad_line_full_width(raw, row_w, st, p.no_bg, true);
+        if lines.len() < inner.height as usize {
+            hits.push((
+                Rect {
+                    x: inner.x,
+                    y: inner.y + lines.len() as u16,
+                    width: inner.width,
+                    height: 1,
+                },
+                idx,
+            ));
+        }
+        lines.push(padded);
+    };
+
+    let folder_line = Line::from(vec![
+        Span::styled("Folder  ", th.modal_muted_style()),
+        Span::styled(
+            truncate_path_left(&folder_disp, row_w.saturating_sub(8)),
+            th.modal_heading_style(),
+        ),
+    ]);
+
+    if inner.height >= 6 {
+        lines.push(folder_line);
+        lines.push(Line::from(""));
+        for (idx, (label, hint)) in choices.iter().enumerate() {
+            push_choice(&mut lines, &mut hits, idx, label, hint);
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_chars(footer, row_w),
+            th.modal_muted_style(),
+        )));
+    } else {
+        if inner.height >= 3 {
+            lines.push(folder_line);
+        }
+        for (idx, (label, hint)) in choices.iter().enumerate() {
+            push_choice(&mut lines, &mut hits, idx, label, hint);
+        }
+        if lines.len() < inner.height as usize {
+            lines.push(Line::from(Span::styled(
+                truncate_chars(footer, row_w),
+                th.modal_muted_style(),
+            )));
+        }
+    }
+
+    hit_map.new_chat_hitboxes = hits;
+    frame.render_widget(Paragraph::new(lines).style(th.modal_style()), inner);
+}
+
+fn truncate_path_left(s: &str, max_w: usize) -> String {
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let limit = max_w - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in s.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        rev_chars.push(ch);
+        used += cw;
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(limit + 3);
+    out.push('…');
+    out.extend(rev_chars);
+    out
 }
 
 pub(super) fn render_topics_modal(

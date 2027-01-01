@@ -2207,11 +2207,20 @@ async fn draft_chat_stays_local_until_send_then_materializes_atomically_on_live_
         let _ = sse_client.stream_events(Some(since), sse_tx).await;
     });
 
-    // Opening a new draft and changing settings emits zero hub commands and creates zero sessions.
+    // Opening the new-chat popup and confirming choice 0 emits zero hub commands and creates zero sessions.
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT), 1_000)
             .is_empty()
     );
+    assert_eq!(
+        app.modal,
+        agy_tui::state::modal::AppModal::NewChat { selected_idx: 0 }
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 1_005)
+            .is_empty()
+    );
+    assert_eq!(app.modal, agy_tui::state::modal::AppModal::None);
     app.view.composer_editor.set_text("/effort high");
     app.view.composer_editor.enter_insert_mode();
     assert!(

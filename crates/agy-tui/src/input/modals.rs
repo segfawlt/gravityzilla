@@ -1409,6 +1409,76 @@ pub(crate) fn confirm_home_dir_guard_choice(app: &mut App, choice: usize, now_ms
     }
 }
 
+pub(crate) fn handle_new_chat_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let AppModal::NewChat { selected_idx } = &mut app.modal else {
+        return Vec::new();
+    };
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+        *selected_idx = 1;
+        return confirm_new_chat_choice(app, 1, now_ms);
+    }
+    if alt {
+        return Vec::new();
+    }
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = AppModal::None;
+            Vec::new()
+        }
+        KeyCode::Char('q' | 'Q') if !ctrl => {
+            app.modal = AppModal::None;
+            Vec::new()
+        }
+        KeyCode::Char('j' | 'J') if ctrl => {
+            *selected_idx = (*selected_idx + 1).min(1);
+            Vec::new()
+        }
+        KeyCode::Char('k' | 'K') if ctrl => {
+            *selected_idx = selected_idx.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Char('j') | KeyCode::Down if !ctrl => {
+            *selected_idx = (*selected_idx + 1).min(1);
+            Vec::new()
+        }
+        KeyCode::Char('k') | KeyCode::Up if !ctrl => {
+            *selected_idx = selected_idx.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Tab | KeyCode::BackTab if !ctrl => {
+            *selected_idx = usize::from(*selected_idx == 0);
+            Vec::new()
+        }
+        KeyCode::Char('1' | 'n' | 'N') if !ctrl => {
+            *selected_idx = 0;
+            confirm_new_chat_choice(app, 0, now_ms)
+        }
+        KeyCode::Char('2' | 'o' | 'O') if !ctrl => {
+            *selected_idx = 1;
+            confirm_new_chat_choice(app, 1, now_ms)
+        }
+        KeyCode::Enter if !ctrl => {
+            let c = *selected_idx;
+            confirm_new_chat_choice(app, c, now_ms)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn confirm_new_chat_choice(app: &mut App, choice: usize, now_ms: u64) -> Vec<HubCommand> {
+    match choice {
+        0 => {
+            let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
+            crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
+        }
+        _ => crate::reduce::action::open_folder_picker_with_draft_mode(
+            app, true, false, false, now_ms,
+        ),
+    }
+}
+
 pub(crate) fn handle_triage_editor_key(app: &mut App, key: KeyEvent) -> Vec<HubCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let AppModal::TriageEditor(ref mut te) = app.modal else {
@@ -1537,10 +1607,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
                 crate::reduce::action::open_switcher(app, "", now_ms);
                 Vec::new()
             }
-            KeyCode::Char('n') => {
-                let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
-                crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
-            }
+            KeyCode::Char('n') => crate::reduce::action::open_new_chat_modal(app),
             KeyCode::Enter
             | KeyCode::Char(' ')
             | KeyCode::Tab
@@ -1622,10 +1689,7 @@ pub(crate) fn handle_leader_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Ve
             crate::reduce::action::open_switcher(app, "", now_ms);
             Vec::new()
         }
-        KeyCode::Char('n') => {
-            let cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
-            crate::reduce::action::open_draft_session_in_cwd(app, cwd, None, false)
-        }
+        KeyCode::Char('n') => crate::reduce::action::open_new_chat_modal(app),
         KeyCode::Char('r') if is_gw => {
             crate::input::slash::dispatch_slash_command(app, SlashCommand::Gw(GwCmdAction::Reload), now_ms)
         }
@@ -1852,16 +1916,14 @@ pub(crate) fn close_selected_switcher_sessions(app: &mut App) -> Vec<HubCommand>
 }
 
 pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<HubCommand> {
-    let cur_cwd = app
-        .active_summary()
-        .map(|s| s.cwd.clone())
-        .unwrap_or_else(|| app.view.default_cwd.clone());
+    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
     let AppModal::FolderPicker(ref fp) = app.modal else {
         return Vec::new();
     };
     let query = fp.query.clone();
     let sel_cand = fp.filtered.get(fp.selected_idx).cloned();
     let return_to_web = fp.return_to_web_chat;
+    let preserve_draft = fp.preserve_draft;
 
     let parsed = parse_folder_input(&query);
     let raw_trimmed = parsed.path_query.trim();
@@ -1907,16 +1969,18 @@ pub(crate) fn confirm_selected_folder_picker(app: &mut App, now_ms: u64) -> Vec<
         return Vec::new();
     }
 
-    crate::reduce::action::open_draft_session_in_cwd(app, resolved_cwd, parsed.worktree_slug, true)
+    crate::reduce::action::open_draft_session_in_cwd(
+        app,
+        resolved_cwd,
+        parsed.worktree_slug,
+        preserve_draft,
+    )
 }
 
 pub(crate) fn handle_folder_picker_key(app: &mut App, key: KeyEvent, now_ms: u64) -> Vec<HubCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let cur_cwd = app
-        .active_summary()
-        .map(|s| s.cwd.clone())
-        .unwrap_or_else(|| app.view.default_cwd.clone());
+    let cur_cwd = crate::queries::sessions::active_cwd(&app.replica, &app.view).to_string();
     let AppModal::FolderPicker(ref mut fp) = app.modal else {
         return Vec::new();
     };

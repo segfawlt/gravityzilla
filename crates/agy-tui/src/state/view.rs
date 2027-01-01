@@ -394,6 +394,8 @@ pub struct UiHitMap {
     pub switcher_row_hitboxes: Vec<(Rect, usize)>,
     pub picker_row_hitboxes: Vec<(Rect, usize)>,
     pub home_guard_hitboxes: Vec<(Rect, usize)>,
+    pub new_chat_modal_rect: Option<Rect>,
+    pub new_chat_hitboxes: Vec<(Rect, usize)>,
     pub triage_editor_hitboxes: Vec<(Rect, TriageEditorHit)>,
     pub elicitation_dock_rect: Option<Rect>,
     pub elicitation_hitboxes: Vec<(Rect, ElicitationHit)>,
