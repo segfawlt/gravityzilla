@@ -12,9 +12,11 @@ use agy_core::security::{read_regular_file_nofollow, write_regular_file_nofollow
 use agy_core::server_config::AutoCompactConfig;
 use agy_protocol::session::*;
 use agy_protocol::wire::*;
+use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::{self as sj, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::CString,
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
@@ -1424,7 +1426,7 @@ fn spawn_child_io(
         let (mut r, mut buf) = (BufReader::new(sout), Vec::with_capacity(4096));
         while let Ok(Some(l)) = read_bounded_line(&mut r, &mut buf, MAX_NDJSON_LINE_BYTES).await {
             if let Ok(m) = sj::from_slice::<Value>(&l) {
-                handle_incoming(rs.clone(), m);
+                handle_incoming(rs.clone(), m, Some(&l));
             }
         }
         rs.dead.store(true, O::Release);
@@ -1698,7 +1700,65 @@ pub(crate) async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-fn handle_incoming(sh: Arc<WorkerShared>, m: Value) {
+struct OrderedKeys(Vec<String>);
+
+impl<'de> Deserialize<'de> for OrderedKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeysVisitor;
+        impl<'de> Visitor<'de> for KeysVisitor {
+            type Value = OrderedKeys;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut keys = Vec::new();
+                while let Some((k, _)) = map.next_entry::<String, IgnoredAny>()? {
+                    keys.push(k);
+                }
+                Ok(OrderedKeys(keys))
+            }
+        }
+        deserializer.deserialize_map(KeysVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawElicitSchema {
+    #[serde(default)]
+    properties: Option<OrderedKeys>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawElicitParams {
+    #[serde(default, rename = "requestedSchema")]
+    requested_schema: Option<RawElicitSchema>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawElicitLine {
+    #[serde(default)]
+    params: Option<RawElicitParams>,
+}
+
+fn extract_elicit_property_order(raw_line: &[u8]) -> Option<Vec<String>> {
+    let parsed: RawElicitLine = sj::from_slice(raw_line).ok()?;
+    let keys = parsed.params?.requested_schema?.properties?.0;
+    if keys.is_empty() {
+        None
+    } else {
+        Some(keys)
+    }
+}
+
+fn handle_incoming(sh: Arc<WorkerShared>, m: Value, raw_line: Option<&[u8]>) {
     let method = m.get("method").and_then(Value::as_str);
     let raw_id = m.get("id").filter(|v| v.is_number() || v.is_string()).cloned();
     match (method, raw_id) {
@@ -1721,12 +1781,17 @@ fn handle_incoming(sh: Arc<WorkerShared>, m: Value) {
         }
         (Some("session/update"), None) => handle_update(&sh, m.get("params").unwrap_or(&Value::Null)),
         (Some(meth), Some(id_val)) => {
+            let prop_order = if meth == "elicitation/create" {
+                raw_line.and_then(extract_elicit_property_order)
+            } else {
+                None
+            };
             let (p, meth) = (
                 m.get("params").cloned().unwrap_or(Value::Null),
                 meth.to_string(),
             );
             tokio::spawn(async move {
-                let r = match handle_agent_req(&sh, &meth, p).await {
+                let r = match handle_agent_req_with_order(&sh, &meth, p, prop_order.as_deref()).await {
                     Ok(v) => json!({"jsonrpc": "2.0", "id": id_val, "result": v}),
                     Err(e) => {
                         json!({"jsonrpc": "2.0", "id": id_val, "error": {"code": e.code, "message": e.message}})
@@ -2057,10 +2122,20 @@ fn handle_update(sh: &WorkerShared, params: &Value) {
     sh.emit(ev);
 }
 
+#[cfg(test)]
 async fn handle_agent_req(
     sh: &Arc<WorkerShared>,
     meth: &str,
     p: Value,
+) -> Result<Value, JsonRpcError> {
+    handle_agent_req_with_order(sh, meth, p, None).await
+}
+
+async fn handle_agent_req_with_order(
+    sh: &Arc<WorkerShared>,
+    meth: &str,
+    p: Value,
+    prop_order: Option<&[String]>,
 ) -> Result<Value, JsonRpcError> {
     let allowed = std::slice::from_ref(&sh.cwd);
     match meth {
@@ -2239,7 +2314,7 @@ async fn handle_agent_req(
                         .into(),
                     message: s(&p, "message").into(),
                     url: so(&p, "url"),
-                    fields: parse_elicit_fields(p.get("requestedSchema")),
+                    fields: parse_elicit_fields_with_order(p.get("requestedSchema"), prop_order),
                     created_at_ms: now_ms(),
                 },
                 turn_message_id,
@@ -3013,7 +3088,15 @@ fn extract_schema_options(obj: &Value) -> Option<Vec<String>> {
     None
 }
 
+#[cfg(test)]
 fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
+    parse_elicit_fields_with_order(schema, None)
+}
+
+fn parse_elicit_fields_with_order(
+    schema: Option<&Value>,
+    key_order: Option<&[String]>,
+) -> Vec<ElicitField> {
     let Some(props) = schema
         .and_then(|s| s.get("properties"))
         .and_then(Value::as_object)
@@ -3026,8 +3109,27 @@ fn parse_elicit_fields(schema: Option<&Value>) -> Vec<ElicitField> {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    props
-        .iter()
+    let mut ordered_entries: Vec<(&String, &Value)> = Vec::with_capacity(props.len());
+    if let Some(order) = key_order {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(props.len());
+        for k in order {
+            if seen.insert(k.as_str())
+                && let Some((key_ref, prop)) = props.get_key_value(k)
+            {
+                ordered_entries.push((key_ref, prop));
+            }
+        }
+        for (k, prop) in props {
+            if seen.insert(k.as_str()) {
+                ordered_entries.push((k, prop));
+            }
+        }
+    } else {
+        ordered_entries.extend(props.iter());
+    }
+
+    ordered_entries
+        .into_iter()
         .map(|(name, prop)| {
             let label = prop
                 .get("title")
@@ -4330,5 +4432,40 @@ for raw in sys.stdin:
 
         mgr.close_session("s-bg").await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_elicit_fields_preserves_wire_property_order() {
+        let names_from_raw = |raw: &str| {
+            let v: Value = sj::from_str(raw).unwrap();
+            let order = extract_elicit_property_order(raw.as_bytes());
+            parse_elicit_fields_with_order(v.pointer("/params/requestedSchema"), order.as_deref())
+                .into_iter()
+                .map(|f| f.name)
+                .collect::<Vec<_>>()
+        };
+
+        let topic_raw = r#"{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"message":"Pick","requestedSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["A","B"]},"other":{"type":"string"}}}}}"#;
+        assert_eq!(names_from_raw(topic_raw), vec!["topic", "other"]);
+
+        let numbered_raw = r#"{"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{"message":"Survey","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","enum":["x"]},"q1_other":{"type":"string"},"q2":{"type":"string","enum":["y"]},"q10":{"type":"string","enum":["z"]}}}}}"#;
+        assert_eq!(names_from_raw(numbered_raw), vec!["q1", "q1_other", "q2", "q10"]);
+
+        let semantic_raw = r#"{"jsonrpc":"2.0","id":3,"method":"elicitation/create","params":{"message":"Setup","requestedSchema":{"type":"object","properties":{"framework":{"type":"string","enum":["Next"]},"auth":{"type":"string","enum":["JWT"]},"deploy":{"type":"string","enum":["Fly"]}}}}}"#;
+        assert_eq!(
+            names_from_raw(semantic_raw),
+            vec!["framework", "auth", "deploy"]
+        );
+
+        let escaped_dup_raw = r#"{"jsonrpc":"2.0","id":4,"method":"elicitation/create","params":{"extra":{"nested":{"z":1,"a":"{\"k\":2}"}},"requestedSchema":{"type":"object","properties":{"z\"key":{"type":"string","description":"brace } inside string"},"alpha":{"type":"string"},"z\"key":{"type":"string"}}}}}"#;
+        assert_eq!(names_from_raw(escaped_dup_raw), vec!["z\"key", "alpha"]);
+
+        let missing_raw = r#"{"jsonrpc":"2.0","id":5,"method":"elicitation/create","params":{"message":"Confirm"}}"#;
+        assert!(extract_elicit_property_order(missing_raw.as_bytes()).is_none());
+        assert!(names_from_raw(missing_raw).is_empty());
+
+        let non_obj_raw = r#"{"jsonrpc":"2.0","id":6,"method":"elicitation/create","params":{"requestedSchema":{"type":"object","properties":"bad"}}}"#;
+        assert!(extract_elicit_property_order(non_obj_raw.as_bytes()).is_none());
+        assert!(names_from_raw(non_obj_raw).is_empty());
     }
 }

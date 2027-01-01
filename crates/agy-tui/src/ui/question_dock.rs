@@ -533,26 +533,207 @@ fn accent_bar_style(th: &ThemeStyles) -> Style {
     }
 }
 
-fn pad_dock_line(line: Line<'static>, width: usize, row_style: Style, no_bg: bool) -> Line<'static> {
+fn dock_horizontal_metrics(width: u16) -> (usize, usize, usize, usize) {
+    let pad_x = if width >= 36 { 2 } else { 1 };
+    let lead_w = 1 + pad_x;
+    let right_pad = pad_x;
+    let inner_w = (width as usize).saturating_sub(lead_w + right_pad).max(4);
+    (pad_x, lead_w, right_pad, inner_w)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DockLayout {
+    pad_x: usize,
+    lead_w: usize,
+    right_pad: usize,
+    inner_w: usize,
+    top_pad: u16,
+    header_y: u16,
+    header_to_tabs_gap: u16,
+    tabs_y: Option<u16>,
+    after_top_chrome_gap: u16,
+    body_top: u16,
+    body_h: usize,
+    pre_footer_gap: u16,
+    err_y: Option<u16>,
+    footer_y: Option<u16>,
+    bottom_pad: u16,
+}
+
+impl DockLayout {
+    fn compute(rect: Rect, has_tabs: bool, has_err: bool, body_len: usize) -> Self {
+        let (pad_x, lead_w, right_pad, inner_w) = dock_horizontal_metrics(rect.width);
+        let h = rect.height as usize;
+        if h <= 1 {
+            return Self {
+                pad_x,
+                lead_w,
+                right_pad,
+                inner_w,
+                top_pad: 0,
+                header_y: rect.y,
+                header_to_tabs_gap: 0,
+                tabs_y: None,
+                after_top_chrome_gap: 0,
+                body_top: rect.y.saturating_add(rect.height),
+                body_h: 0,
+                pre_footer_gap: 0,
+                err_y: None,
+                footer_y: None,
+                bottom_pad: 0,
+            };
+        }
+
+        let tabs = usize::from(has_tabs && h >= 4);
+        let err = usize::from(has_err && h >= 3 + tabs);
+        let mandatory = 2 + tabs + err;
+        let protected_body = body_len.min(6);
+        let mut slack = h.saturating_sub(mandatory + protected_body);
+
+        let mut after_top_chrome_gap = 0u16;
+        let mut pre_footer_gap = 0u16;
+        let mut top_pad = 0u16;
+        let mut bottom_pad = 0u16;
+        let mut header_to_tabs_gap = 0u16;
+
+        if slack > 0 {
+            after_top_chrome_gap = 1;
+            slack -= 1;
+        }
+        if slack > 0 {
+            pre_footer_gap = 1;
+            slack -= 1;
+        }
+        if slack > 0 {
+            top_pad = 1;
+            slack -= 1;
+        }
+        if slack > 0 {
+            bottom_pad = 1;
+            slack -= 1;
+        }
+        if tabs == 1 && slack > 0 {
+            header_to_tabs_gap = 1;
+        }
+
+        let header_y = rect.y + top_pad;
+        let (tabs_y, body_top) = if tabs == 1 {
+            let ty = header_y + 1 + header_to_tabs_gap;
+            (Some(ty), ty + 1 + after_top_chrome_gap)
+        } else {
+            (None, header_y + 1 + after_top_chrome_gap)
+        };
+        let footer_y = rect.y + rect.height - 1 - bottom_pad;
+        let err_y = (err == 1).then(|| footer_y.saturating_sub(1));
+        let body_bottom = err_y.unwrap_or(footer_y).saturating_sub(pre_footer_gap);
+        let body_h = body_bottom.saturating_sub(body_top) as usize;
+
+        Self {
+            pad_x,
+            lead_w,
+            right_pad,
+            inner_w,
+            top_pad,
+            header_y,
+            header_to_tabs_gap,
+            tabs_y,
+            after_top_chrome_gap,
+            body_top,
+            body_h,
+            pre_footer_gap,
+            err_y,
+            footer_y: Some(footer_y),
+            bottom_pad,
+        }
+    }
+}
+
+fn dock_blank_line(width: usize, bar_st: Style, base_st: Style, no_bg: bool) -> Line<'static> {
+    let mut spans = vec![Span::styled("┃", bar_st)];
+    if width > 1 {
+        let fill_st = if no_bg {
+            Style {
+                bg: None,
+                ..base_st
+            }
+        } else {
+            base_st
+        };
+        spans.push(Span::styled(" ".repeat(width - 1), fill_st));
+    }
+    Line::from(spans)
+}
+
+fn render_dock_row(
+    inner_spans: Vec<Span<'static>>,
+    layout: DockLayout,
+    row_width: usize,
+    bar_st: Style,
+    base_st: Style,
+    inner_style: Style,
+    no_bg: bool,
+) -> Line<'static> {
+    let gutter_st = if no_bg {
+        Style { bg: None, ..base_st }
+    } else {
+        base_st
+    };
+    let mut spans = Vec::with_capacity(inner_spans.len() + 4);
+    spans.push(Span::styled("┃", bar_st));
+    let left_pad = layout.pad_x.min(row_width.saturating_sub(1));
+    if left_pad > 0 {
+        spans.push(Span::styled(" ".repeat(left_pad), gutter_st));
+    }
+    let content_budget = row_width.saturating_sub(1 + left_pad + layout.right_pad);
     let mut used_w = 0usize;
-    let mut spans = Vec::with_capacity(line.spans.len() + 1);
-    for mut span in line.spans {
+    for mut span in inner_spans {
         if !no_bg
             && span.style.bg.is_none()
-            && let Some(bg) = row_style.bg
+            && let Some(bg) = inner_style.bg
         {
             span.style = span.style.bg(bg);
         }
-        if no_bg && row_style.add_modifier.contains(Modifier::REVERSED) {
+        if no_bg && inner_style.add_modifier.contains(Modifier::REVERSED) {
             span.style = span.style.add_modifier(Modifier::REVERSED);
         }
         used_w += span.content.width();
         spans.push(span);
     }
-    if used_w < width {
-        spans.push(Span::styled(" ".repeat(width - used_w), row_style));
+    if used_w < content_budget {
+        let pad_st = if no_bg {
+            Style {
+                bg: None,
+                ..inner_style
+            }
+        } else {
+            inner_style
+        };
+        spans.push(Span::styled(" ".repeat(content_budget - used_w), pad_st));
+        used_w = content_budget;
+    }
+    let used_total = 1 + left_pad + used_w;
+    if used_total < row_width {
+        spans.push(Span::styled(" ".repeat(row_width - used_total), gutter_st));
     }
     Line::from(spans)
+}
+
+fn render_dock_single_row(
+    frame: &mut Frame,
+    rect: Rect,
+    y: u16,
+    line: Line<'static>,
+    base_st: Style,
+) {
+    frame.render_widget(
+        Paragraph::new(line).style(base_st),
+        Rect {
+            x: rect.x,
+            y,
+            width: rect.width,
+            height: 1,
+        },
+    );
 }
 
 fn window_input_for_cursor(
@@ -694,12 +875,27 @@ fn build_body_rows(
             hit: None,
             is_custom_input: false,
         });
+        rows.push(BodyRow {
+            spans: Vec::new(),
+            row_style: base_st,
+            hit: None,
+            is_custom_input: false,
+        });
+        let max_label_w = steps
+            .iter()
+            .filter_map(|step| req.fields.get(step.field_idx()))
+            .map(|field| truncate_chars(&sanitize_single_line(&field.label), 26).width())
+            .max()
+            .unwrap_or(0);
+        let label_col_w = max_label_w.clamp(10, 26).min(inner_w / 2).max(1);
         for (si, step) in steps.iter().copied().enumerate() {
             let Some(field) = req.fields.get(step.field_idx()) else {
                 continue;
             };
             let label = sanitize_single_line(&field.label);
-            let label_disp = format!("{}: ", truncate_chars(&label, 28));
+            let label_trunc = truncate_chars(&label, label_col_w);
+            let pad = " ".repeat(label_col_w.saturating_sub(label_trunc.width()));
+            let label_disp = format!("{label_trunc}{pad}  ");
             let (val_disp, val_st) = match format_step_answer(req, step, values) {
                 Some(ans) => (ans, th.modal_style()),
                 None if field.required => ("(required)".to_string(), red_st),
@@ -762,6 +958,12 @@ fn build_body_rows(
                     is_custom_input: false,
                 });
             }
+            rows.push(BodyRow {
+                spans: Vec::new(),
+                row_style: base_st,
+                hit: None,
+                is_custom_input: false,
+            });
 
             let selected_multi: BTreeSet<&str> = if *multi {
                 values
@@ -913,6 +1115,12 @@ fn build_body_rows(
                     is_custom_input: false,
                 });
             }
+            rows.push(BodyRow {
+                spans: Vec::new(),
+                row_style: base_st,
+                hit: None,
+                is_custom_input: false,
+            });
             let cur_bool = values.get(&field.name).and_then(Value::as_bool);
             let opt_cursor = ui.option_cursor.min(1);
             for (oi, (lbl, target_bool)) in [("Yes", true), ("No", false)].into_iter().enumerate() {
@@ -963,6 +1171,12 @@ fn build_body_rows(
                     is_custom_input: false,
                 });
             }
+            rows.push(BodyRow {
+                spans: Vec::new(),
+                row_style: base_st,
+                hit: None,
+                is_custom_input: false,
+            });
             input_row_idx = Some(rows.len());
             rows.push(BodyRow {
                 spans: vec![Span::styled("› ", accent_st)],
@@ -988,14 +1202,15 @@ pub(crate) fn dock_max_scroll(
         return 0;
     };
     let steps = build_elicit_steps(&req.fields);
-    let inner_w = (dock_rect.width as usize).saturating_sub(3).max(4);
+    let (_, _, _, inner_w) = dock_horizontal_metrics(dock_rect.width);
     let (body_rows, _, _) = build_body_rows(req, &steps, values, ui, inner_w, th);
-    let tabs_h = u16::from(show_tabs(&steps) && dock_rect.height >= 4);
-    let body_top = dock_rect.y + 1 + tabs_h;
-    let footer_y = dock_rect.y + dock_rect.height.saturating_sub(1);
-    let err_h = u16::from(ui.validation_error.is_some() && footer_y > body_top);
-    let body_h = footer_y.saturating_sub(err_h).saturating_sub(body_top) as usize;
-    body_rows.len().saturating_sub(body_h)
+    let layout = DockLayout::compute(
+        dock_rect,
+        show_tabs(&steps),
+        ui.validation_error.is_some(),
+        body_rows.len(),
+    );
+    body_rows.len().saturating_sub(layout.body_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1024,13 +1239,15 @@ pub(crate) fn desired_dock_height(
         return 4.min(area_h);
     };
     let steps = build_elicit_steps(&req.fields);
-    let inner_w = area_w.saturating_sub(3).max(8) as usize;
+    let has_tabs = show_tabs(&steps);
+    let (_, _, _, inner_w) = dock_horizontal_metrics(area_w);
     let (body_rows, _, _) = build_body_rows(req, &steps, values, ui, inner_w, th);
     let header_h = 1usize;
-    let tabs_h = usize::from(show_tabs(&steps));
+    let tabs_h = usize::from(has_tabs);
     let err_h = usize::from(ui.validation_error.is_some());
     let footer_h = 1usize;
-    let raw_h = header_h + tabs_h + body_rows.len() + err_h + footer_h;
+    let pad_h = 4 + usize::from(has_tabs);
+    let raw_h = header_h + tabs_h + body_rows.len() + err_h + footer_h + pad_h;
     let max_h = if area_h <= 8 {
         area_h.saturating_sub(2).max(1)
     } else {
@@ -1052,15 +1269,16 @@ pub(crate) fn render_question_dock_overlay(
     th: &ThemeStyles,
     hit_map: &mut UiHitMap,
 ) {
-    if area.width < 12 || area.height < 4 {
+    let padded = crate::ui::inner_h_margin(area);
+    if padded.width < 12 || padded.height < 4 {
         return;
     }
-    let dock_w = area.width.min(96);
-    let dock_x = area.x + (area.width.saturating_sub(dock_w)) / 2;
-    let dock_h = desired_dock_height(dock_w, area.height, replica, view, modal, th);
+    let dock_w = padded.width.min(96);
+    let dock_x = padded.x + (padded.width.saturating_sub(dock_w)) / 2;
+    let dock_h = desired_dock_height(dock_w, padded.height, replica, view, modal, th);
     let rect = Rect {
         x: dock_x,
-        y: area.y + area.height.saturating_sub(dock_h),
+        y: padded.y + padded.height.saturating_sub(dock_h),
         width: dock_w,
         height: dock_h,
     };
@@ -1115,18 +1333,18 @@ pub(crate) fn render_question_dock_expanded(
     let accent_st = Style::default()
         .fg(to_ratatui_color(p.accent_primary))
         .add_modifier(Modifier::BOLD);
-    let lead_w = 2usize; // "┃ "
-    let inner_w = (rect.width as usize).saturating_sub(lead_w + 1).max(4);
+    let (_, lead_w, _, inner_w) = dock_horizontal_metrics(rect.width);
     let inner_x = rect.x + lead_w as u16;
     let row_full_w = rect.width as usize;
 
     let Some(req) = find_request(replica, request_id) else {
-        let line = pad_dock_line(
-            Line::from(vec![
-                Span::styled("┃ ", bar_st),
-                Span::styled("No pending question", muted_st),
-            ]),
+        let empty_layout = DockLayout::compute(rect, false, false, 1);
+        let line = render_dock_row(
+            vec![Span::styled("No pending question", muted_st)],
+            empty_layout,
             row_full_w,
+            bar_st,
+            base_st,
             base_st,
             p.no_bg,
         );
@@ -1137,8 +1355,26 @@ pub(crate) fn render_question_dock_expanded(
     let steps = build_elicit_steps(&req.fields);
     let has_tabs = show_tabs(&steps);
     let confirm = is_confirm_tab(&steps, ui.active_tab);
+    let (mut body_rows, focus_range, input_row_idx) =
+        build_body_rows(req, &steps, values, ui, inner_w, th);
+    let layout = DockLayout::compute(
+        rect,
+        has_tabs,
+        ui.validation_error.is_some(),
+        body_rows.len(),
+    );
 
-    // 1. Header row (always pinned at rect.y)
+    if layout.top_pad > 0 {
+        render_dock_single_row(
+            frame,
+            rect,
+            rect.y,
+            dock_blank_line(row_full_w, bar_st, base_st, p.no_bg),
+            base_st,
+        );
+    }
+
+    // 1. Header row
     let hide_lbl = pill_label("▾ Hide", p.no_bg);
     let hide_w = hide_lbl.width();
     let raw_title = sanitize_single_line(req.title.trim());
@@ -1170,7 +1406,7 @@ pub(crate) fn render_question_dock_expanded(
     } else {
         String::new()
     };
-    let left_budget = inner_w.saturating_sub(hide_w + 1).max(4);
+    let left_budget = layout.inner_w.saturating_sub(hide_w + 1).max(4);
     let icon = "◆ ";
     let title_fit = truncate_chars(&title_txt, left_budget.saturating_sub(icon.width()));
     let mut rem_hdr = left_budget.saturating_sub(icon.width() + title_fit.width());
@@ -1182,10 +1418,9 @@ pub(crate) fn render_question_dock_expanded(
         String::new()
     };
     let left_used = icon.width() + title_fit.width() + q_fit.width() + origin_fit.width();
-    let hdr_gap = inner_w.saturating_sub(left_used + hide_w).max(1);
+    let hdr_gap = layout.inner_w.saturating_sub(left_used + hide_w).max(1);
 
     let mut hdr_spans = vec![
-        Span::styled("┃ ", bar_st),
         Span::styled(icon, accent_st),
         Span::styled(title_fit, th.modal_heading_style()),
     ];
@@ -1198,19 +1433,13 @@ pub(crate) fn render_question_dock_expanded(
     hdr_spans.push(Span::raw(" ".repeat(hdr_gap)));
     let hide_col = inner_x + (left_used + hdr_gap) as u16;
     hdr_spans.push(Span::styled(hide_lbl, subtle_pill_style(th)));
-    let hdr_line = pad_dock_line(Line::from(hdr_spans), row_full_w, base_st, p.no_bg);
-    let hdr_rect = Rect {
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: 1,
-    };
-    frame.render_widget(Paragraph::new(hdr_line).style(base_st), hdr_rect);
+    let hdr_line = render_dock_row(hdr_spans, layout, row_full_w, bar_st, base_st, base_st, p.no_bg);
+    render_dock_single_row(frame, rect, layout.header_y, hdr_line, base_st);
     if hide_col < rect.x + rect.width {
         hit_map.elicitation_hitboxes.push((
             Rect {
                 x: hide_col,
-                y: rect.y,
+                y: layout.header_y,
                 width: (hide_w as u16).min((rect.x + rect.width).saturating_sub(hide_col)),
                 height: 1,
             },
@@ -1222,9 +1451,18 @@ pub(crate) fn render_question_dock_expanded(
         return;
     }
 
+    if layout.header_to_tabs_gap > 0 {
+        render_dock_single_row(
+            frame,
+            rect,
+            layout.header_y + 1,
+            dock_blank_line(row_full_w, bar_st, base_st, p.no_bg),
+            base_st,
+        );
+    }
+
     // 2. Optional tab row
-    let mut body_top = rect.y + 1;
-    if has_tabs && rect.height >= 4 {
+    if let Some(tabs_y) = layout.tabs_y {
         let mut tab_labels: Vec<(usize, String, bool, bool)> = Vec::new();
         for (si, step) in steps.iter().copied().enumerate() {
             let lbl = req
@@ -1241,19 +1479,26 @@ pub(crate) fn render_question_dock_expanded(
             tab_labels.push((si, txt, ui.active_tab == si, answered));
         }
         tab_labels.push((steps.len(), "Confirm".to_string(), confirm, false));
-        let full_tabs_w: usize = tab_labels
+        let pills_sum: usize = tab_labels
             .iter()
             .map(|(_, t, _, _)| pill_label(t, p.no_bg).width())
-            .sum::<usize>()
-            + tab_labels.len().saturating_sub(1);
+            .sum();
+        let sep_count = tab_labels.len().saturating_sub(1);
+        let full_tabs_w_wide = pills_sum + sep_count * 2;
+        let full_tabs_w_tight = pills_sum + sep_count;
+        let tab_sep = if full_tabs_w_wide <= layout.inner_w {
+            "  "
+        } else {
+            " "
+        };
 
-        let mut tab_spans = vec![Span::styled("┃ ", bar_st)];
-        if full_tabs_w <= inner_w {
+        let mut tab_spans: Vec<Span<'static>> = Vec::new();
+        if full_tabs_w_tight <= layout.inner_w {
             let mut cur_x = inner_x;
             for (ti, (idx, txt, is_act, is_ans)) in tab_labels.into_iter().enumerate() {
                 if ti > 0 {
-                    tab_spans.push(Span::raw(" "));
-                    cur_x += 1;
+                    tab_spans.push(Span::raw(tab_sep));
+                    cur_x += tab_sep.len() as u16;
                 }
                 let pill = pill_label(&txt, p.no_bg);
                 let pw = pill.width();
@@ -1268,7 +1513,7 @@ pub(crate) fn render_question_dock_expanded(
                 hit_map.elicitation_hitboxes.push((
                     Rect {
                         x: cur_x,
-                        y: body_top,
+                        y: tabs_y,
                         width: (pw as u16).min((rect.x + rect.width).saturating_sub(cur_x)),
                         height: 1,
                     },
@@ -1294,11 +1539,12 @@ pub(crate) fn render_question_dock_expanded(
             };
             let prev = "◂ ";
             let next = " ▸";
-            let mid_fit = trunc_to_width(&prog, inner_w.saturating_sub(prev.width() + next.width()));
+            let mid_fit =
+                trunc_to_width(&prog, layout.inner_w.saturating_sub(prev.width() + next.width()));
             hit_map.elicitation_hitboxes.push((
                 Rect {
                     x: inner_x,
-                    y: body_top,
+                    y: tabs_y,
                     width: prev.width() as u16,
                     height: 1,
                 },
@@ -1308,7 +1554,7 @@ pub(crate) fn render_question_dock_expanded(
             hit_map.elicitation_hitboxes.push((
                 Rect {
                     x: next_x,
-                    y: body_top,
+                    y: tabs_y,
                     width: (next.width() as u16).min((rect.x + rect.width).saturating_sub(next_x)),
                     height: 1,
                 },
@@ -1318,34 +1564,27 @@ pub(crate) fn render_question_dock_expanded(
             tab_spans.push(Span::styled(mid_fit, muted_st));
             tab_spans.push(Span::styled(next, accent_st));
         }
-        let tab_line = pad_dock_line(Line::from(tab_spans), row_full_w, base_st, p.no_bg);
-        frame.render_widget(
-            Paragraph::new(tab_line).style(base_st),
-            Rect {
-                x: rect.x,
-                y: body_top,
-                width: rect.width,
-                height: 1,
-            },
-        );
-        body_top += 1;
+        let tab_line =
+            render_dock_row(tab_spans, layout, row_full_w, bar_st, base_st, base_st, p.no_bg);
+        render_dock_single_row(frame, rect, tabs_y, tab_line, base_st);
     }
 
-    // 3. Pin footer at bottom and optional error row right above it
-    let footer_y = rect.y + rect.height - 1;
-    let err_row_y = if ui.validation_error.is_some() && footer_y > body_top {
-        Some(footer_y - 1)
-    } else {
-        None
-    };
-    let body_bottom = err_row_y.unwrap_or(footer_y);
-    let body_h = body_bottom.saturating_sub(body_top) as usize;
+    if layout.after_top_chrome_gap > 0 {
+        let gap_y = layout.body_top.saturating_sub(1);
+        render_dock_single_row(
+            frame,
+            rect,
+            gap_y,
+            dock_blank_line(row_full_w, bar_st, base_st, p.no_bg),
+            base_st,
+        );
+    }
 
-    // 4. Build and render scrollable body rows
+    // 4. Render scrollable body rows
+    let body_h = layout.body_h;
+    let body_top = layout.body_top;
     let mut cursor_pos: Option<(u16, u16)> = None;
     if body_h > 0 {
-        let (mut body_rows, focus_range, input_row_idx) =
-            build_body_rows(req, &steps, values, ui, inner_w, th);
         let total = body_rows.len();
         let max_scroll = total.saturating_sub(body_h);
         let mut start = ui.list_scroll.min(max_scroll);
@@ -1379,16 +1618,15 @@ pub(crate) fn render_question_dock_expanded(
                 && !row.is_custom_input
                 && (!ui.follow_focus || focus_range.is_none_or(|(lo, hi)| !(b_idx >= lo && b_idx < hi)))
             {
-                let cue = pad_dock_line(
-                    Line::from(vec![
-                        Span::styled("┃ ", bar_st),
-                        Span::styled("↑ more", muted_st),
-                    ]),
+                render_lines.push(render_dock_row(
+                    vec![Span::styled("↑ more", muted_st)],
+                    layout,
                     row_full_w,
+                    bar_st,
+                    base_st,
                     base_st,
                     p.no_bg,
-                );
-                render_lines.push(cue);
+                ));
                 continue;
             }
             if has_below
@@ -1397,24 +1635,25 @@ pub(crate) fn render_question_dock_expanded(
                 && !row.is_custom_input
                 && (!ui.follow_focus || focus_range.is_none_or(|(lo, hi)| !(b_idx >= lo && b_idx < hi)))
             {
-                let cue = pad_dock_line(
-                    Line::from(vec![
-                        Span::styled("┃ ", bar_st),
-                        Span::styled("↓ more", muted_st),
-                    ]),
+                render_lines.push(render_dock_row(
+                    vec![Span::styled("↓ more", muted_st)],
+                    layout,
                     row_full_w,
+                    bar_st,
+                    base_st,
                     base_st,
                     p.no_bg,
-                );
-                render_lines.push(cue);
+                ));
                 continue;
             }
-            let mut spans = vec![Span::styled("┃ ", bar_st)];
-            spans.append(&mut row.spans);
+            let mut spans = std::mem::take(&mut row.spans);
             if row.is_custom_input {
-                let prefix_w: usize = spans.iter().skip(1).map(|s| s.content.width()).sum();
+                let prefix_w: usize = spans.iter().map(|s| s.content.width()).sum();
                 let inp_x = inner_x + prefix_w as u16;
-                let avail_w = inner_w.saturating_sub(prefix_w);
+                let avail_w = layout.inner_w.saturating_sub(prefix_w);
+                let max_cx = inner_x
+                    .saturating_add(layout.inner_w.saturating_sub(1) as u16)
+                    .min(rect.x + rect.width.saturating_sub(1));
                 if text_editor.is_empty() {
                     let placeholder = if matches!(
                         steps.get(ui.active_tab),
@@ -1429,7 +1668,7 @@ pub(crate) fn render_question_dock_expanded(
                         trunc_to_width(placeholder, avail_w),
                         muted_st,
                     ));
-                    cursor_pos = Some((inp_x.min(rect.x + rect.width.saturating_sub(1)), abs_y));
+                    cursor_pos = Some((inp_x.min(max_cx), abs_y));
                 } else {
                     let (shown, cpos) = window_input_for_cursor(text_editor, avail_w, inp_x, abs_y);
                     let txt_st = if p.no_bg {
@@ -1438,34 +1677,34 @@ pub(crate) fn render_question_dock_expanded(
                         Style::default().fg(to_ratatui_color(p.text_primary))
                     };
                     spans.push(Span::styled(shown, txt_st));
-                    cursor_pos = Some((cpos.0.min(rect.x + rect.width.saturating_sub(1)), cpos.1));
+                    cursor_pos = Some((cpos.0.min(max_cx), cpos.1));
                 }
             }
             if let Some(hit) = row.hit {
+                let hit_w = (layout.inner_w as u16)
+                    .min((rect.x + rect.width).saturating_sub(inner_x));
                 hit_map.elicitation_hitboxes.push((
                     Rect {
                         x: inner_x,
                         y: abs_y,
-                        width: rect.width.saturating_sub(lead_w as u16),
+                        width: hit_w,
                         height: 1,
                     },
                     hit,
                 ));
             }
-            render_lines.push(pad_dock_line(
-                Line::from(spans),
+            render_lines.push(render_dock_row(
+                spans,
+                layout,
                 row_full_w,
+                bar_st,
+                base_st,
                 row.row_style,
                 p.no_bg,
             ));
         }
         while render_lines.len() < body_h {
-            render_lines.push(pad_dock_line(
-                Line::from(vec![Span::styled("┃ ", bar_st)]),
-                row_full_w,
-                base_st,
-                p.no_bg,
-            ));
+            render_lines.push(dock_blank_line(row_full_w, bar_st, base_st, p.no_bg));
         }
         frame.render_widget(
             Paragraph::new(render_lines).style(base_st),
@@ -1478,155 +1717,168 @@ pub(crate) fn render_question_dock_expanded(
         );
     }
 
+    if layout.pre_footer_gap > 0
+        && let Some(footer_y) = layout.footer_y
+    {
+        let gap_y = layout.err_y.unwrap_or(footer_y).saturating_sub(1);
+        render_dock_single_row(
+            frame,
+            rect,
+            gap_y,
+            dock_blank_line(row_full_w, bar_st, base_st, p.no_bg),
+            base_st,
+        );
+    }
+
     // 5. Optional inline validation error
-    if let (Some(ey), Some(err)) = (err_row_y, ui.validation_error.as_deref()) {
-        let err_line = pad_dock_line(
-            Line::from(vec![
-                Span::styled("┃ ", bar_st),
-                Span::styled(
-                    trunc_to_width(&strip_ansi_and_controls(err), inner_w),
-                    Style::default()
-                        .fg(to_ratatui_color(p.alert_red))
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
+    if let (Some(ey), Some(err)) = (layout.err_y, ui.validation_error.as_deref()) {
+        let err_line = render_dock_row(
+            vec![Span::styled(
+                trunc_to_width(&strip_ansi_and_controls(err), layout.inner_w),
+                Style::default()
+                    .fg(to_ratatui_color(p.alert_red))
+                    .add_modifier(Modifier::BOLD),
+            )],
+            layout,
             row_full_w,
+            bar_st,
+            base_st,
             base_st,
             p.no_bg,
         );
-        frame.render_widget(
-            Paragraph::new(err_line).style(base_st),
-            Rect {
-                x: rect.x,
-                y: ey,
-                width: rect.width,
-                height: 1,
-            },
-        );
+        render_dock_single_row(frame, rect, ey, err_line, base_st);
     }
 
     // 6. Footer bar (OpenCode hints on left, clickable pills on right)
-    let active_step = if confirm {
-        None
-    } else {
-        steps.get(ui.active_tab).copied()
-    };
-    let active_is_multi = active_step.is_some_and(|s| {
-        matches!(
-            req.fields.get(s.field_idx()).map(|f| &f.kind),
-            Some(ElicitFieldKind::Enum { multi: true, .. })
-        )
-    });
-    let show_submit_pill = confirm
-        || steps.is_empty()
-        || (steps.len() == 1
-            && matches!(
-                active_step,
-                Some(ElicitStep::Text { .. } | ElicitStep::Number { .. })
-            ))
-        || active_is_multi;
+    if let Some(footer_y) = layout.footer_y {
+        let active_step = if confirm {
+            None
+        } else {
+            steps.get(ui.active_tab).copied()
+        };
+        let active_is_multi = active_step.is_some_and(|s| {
+            matches!(
+                req.fields.get(s.field_idx()).map(|f| &f.kind),
+                Some(ElicitFieldKind::Enum { multi: true, .. })
+            )
+        });
+        let show_submit_pill = confirm
+            || steps.is_empty()
+            || (steps.len() == 1
+                && (ui.custom_editing
+                    || matches!(
+                        active_step,
+                        Some(ElicitStep::Text { .. } | ElicitStep::Number { .. })
+                    )))
+            || active_is_multi;
 
-    let submit_lbl = pill_label("Submit", p.no_bg);
-    let dismiss_lbl = pill_label("Dismiss", p.no_bg);
-    let right_w = if show_submit_pill {
-        submit_lbl.width() + 1 + dismiss_lbl.width()
-    } else {
-        dismiss_lbl.width()
-    };
+        let submit_lbl = pill_label("Submit", p.no_bg);
+        let dismiss_lbl = pill_label("Dismiss", p.no_bg);
+        let pill_gap = if layout.inner_w >= 40 { "  " } else { " " };
+        let right_w = if show_submit_pill {
+            submit_lbl.width() + pill_gap.len() + dismiss_lbl.width()
+        } else {
+            dismiss_lbl.width()
+        };
 
-    let enter_label = if confirm || steps.is_empty() {
-        "submit"
-    } else if ui.custom_editing {
-        if steps.len() == 1 && !active_is_multi && !text_editor.text.trim().is_empty() {
+        let enter_label = if confirm || steps.is_empty() {
+            "submit"
+        } else if ui.custom_editing {
+            if steps.len() == 1 && !active_is_multi && !text_editor.text.trim().is_empty() {
+                "submit"
+            } else {
+                "save"
+            }
+        } else if steps.len() == 1 {
             "submit"
         } else {
-            "save"
+            "next"
+        };
+        let esc_label = if ui.custom_editing { "back" } else { "dismiss" };
+        let mut hint_parts: Vec<(&str, &str)> = Vec::new();
+        if has_tabs {
+            hint_parts.push(("⇆", "tab"));
         }
-    } else if steps.len() == 1 {
-        "submit"
-    } else {
-        "next"
-    };
-    let esc_label = if ui.custom_editing { "back" } else { "dismiss" };
-    let mut hint_parts: Vec<(&str, &str)> = Vec::new();
-    if has_tabs {
-        hint_parts.push(("⇆", "tab"));
-    }
-    if matches!(
-        active_step,
-        Some(ElicitStep::Choice { .. } | ElicitStep::Boolean { .. })
-    ) && !ui.custom_editing
-    {
-        hint_parts.push(("↑↓", "select"));
-    }
-    if active_is_multi && !ui.custom_editing {
-        hint_parts.push(("space", "toggle"));
-    }
-    hint_parts.push(("enter", enter_label));
-    hint_parts.push(("esc", esc_label));
-
-    let hints_budget = inner_w.saturating_sub(right_w + 1);
-    let mut f_spans = vec![Span::styled("┃ ", bar_st)];
-    let mut hints_used = 0usize;
-    for (hi, (k, v)) in hint_parts.into_iter().enumerate() {
-        let sep_w = if hi > 0 { 2 } else { 0 };
-        let pair_w = sep_w + k.width() + 1 + v.width();
-        if hints_used + pair_w > hints_budget {
-            break;
+        if matches!(
+            active_step,
+            Some(ElicitStep::Choice { .. } | ElicitStep::Boolean { .. })
+        ) && !ui.custom_editing
+        {
+            hint_parts.push(("↑↓", "select"));
         }
-        if hi > 0 {
-            f_spans.push(Span::raw("  "));
+        if active_is_multi && !ui.custom_editing {
+            hint_parts.push(("space", "toggle"));
         }
-        f_spans.push(Span::styled(
-            format!("{k} "),
-            Style::default().fg(to_ratatui_color(p.text_primary)),
-        ));
-        f_spans.push(Span::styled(v, muted_st));
-        hints_used += pair_w;
+        hint_parts.push(("enter", enter_label));
+        hint_parts.push(("esc", esc_label));
+
+        let hint_sep = if layout.inner_w >= 48 { "   " } else { "  " };
+        let hints_budget = layout.inner_w.saturating_sub(right_w + 1);
+        let mut f_spans: Vec<Span<'static>> = Vec::new();
+        let mut hints_used = 0usize;
+        for (hi, (k, v)) in hint_parts.into_iter().enumerate() {
+            let sep_w = if hi > 0 { hint_sep.len() } else { 0 };
+            let pair_w = sep_w + k.width() + 1 + v.width();
+            if hints_used + pair_w > hints_budget {
+                break;
+            }
+            if hi > 0 {
+                f_spans.push(Span::raw(hint_sep));
+            }
+            f_spans.push(Span::styled(
+                format!("{k} "),
+                Style::default().fg(to_ratatui_color(p.text_primary)),
+            ));
+            f_spans.push(Span::styled(v, muted_st));
+            hints_used += pair_w;
+        }
+
+        let gap = layout.inner_w.saturating_sub(hints_used + right_w).max(1);
+        f_spans.push(Span::raw(" ".repeat(gap)));
+        let mut btn_x = inner_x + (hints_used + gap) as u16;
+        if show_submit_pill && btn_x < rect.x + rect.width {
+            let sw = submit_lbl.width();
+            f_spans.push(Span::styled(submit_lbl, accent_pill_style(th)));
+            hit_map.elicitation_hitboxes.push((
+                Rect {
+                    x: btn_x,
+                    y: footer_y,
+                    width: (sw as u16).min((rect.x + rect.width).saturating_sub(btn_x)),
+                    height: 1,
+                },
+                ElicitationHit::Submit,
+            ));
+            btn_x += sw as u16 + pill_gap.len() as u16;
+            f_spans.push(Span::raw(pill_gap));
+        }
+        if btn_x < rect.x + rect.width {
+            let dw = dismiss_lbl.width();
+            f_spans.push(Span::styled(dismiss_lbl, subtle_pill_style(th)));
+            hit_map.elicitation_hitboxes.push((
+                Rect {
+                    x: btn_x,
+                    y: footer_y,
+                    width: (dw as u16).min((rect.x + rect.width).saturating_sub(btn_x)),
+                    height: 1,
+                },
+                ElicitationHit::Dismiss,
+            ));
+        }
+
+        let footer_line =
+            render_dock_row(f_spans, layout, row_full_w, bar_st, base_st, base_st, p.no_bg);
+        render_dock_single_row(frame, rect, footer_y, footer_line, base_st);
     }
 
-    let gap = inner_w.saturating_sub(hints_used + right_w).max(1);
-    f_spans.push(Span::raw(" ".repeat(gap)));
-    let mut btn_x = inner_x + (hints_used + gap) as u16;
-    if show_submit_pill && btn_x < rect.x + rect.width {
-        let sw = submit_lbl.width();
-        f_spans.push(Span::styled(submit_lbl, accent_pill_style(th)));
-        hit_map.elicitation_hitboxes.push((
-            Rect {
-                x: btn_x,
-                y: footer_y,
-                width: (sw as u16).min((rect.x + rect.width).saturating_sub(btn_x)),
-                height: 1,
-            },
-            ElicitationHit::Submit,
-        ));
-        btn_x += sw as u16 + 1;
-        f_spans.push(Span::raw(" "));
+    if layout.bottom_pad > 0 {
+        render_dock_single_row(
+            frame,
+            rect,
+            rect.y + rect.height - 1,
+            dock_blank_line(row_full_w, bar_st, base_st, p.no_bg),
+            base_st,
+        );
     }
-    if btn_x < rect.x + rect.width {
-        let dw = dismiss_lbl.width();
-        f_spans.push(Span::styled(dismiss_lbl, subtle_pill_style(th)));
-        hit_map.elicitation_hitboxes.push((
-            Rect {
-                x: btn_x,
-                y: footer_y,
-                width: (dw as u16).min((rect.x + rect.width).saturating_sub(btn_x)),
-                height: 1,
-            },
-            ElicitationHit::Dismiss,
-        ));
-    }
-
-    let footer_line = pad_dock_line(Line::from(f_spans), row_full_w, base_st, p.no_bg);
-    frame.render_widget(
-        Paragraph::new(footer_line).style(base_st),
-        Rect {
-            x: rect.x,
-            y: footer_y,
-            width: rect.width,
-            height: 1,
-        },
-    );
 
     if let Some((cx, cy)) = cursor_pos
         && cy >= rect.y
@@ -1659,11 +1911,11 @@ pub(crate) fn render_question_dock_collapsed(
     let accent_st = Style::default()
         .fg(to_ratatui_color(p.accent_primary))
         .add_modifier(Modifier::BOLD);
+    let layout = DockLayout::compute(rect, false, false, 0);
     let row_full_w = rect.width as usize;
-    let inner_w = row_full_w.saturating_sub(3).max(4);
     let expand_lbl = pill_label("▸ Expand", p.no_bg);
     let expand_w = expand_lbl.width();
-    let left_budget = inner_w.saturating_sub(expand_w + 1).max(4);
+    let left_budget = layout.inner_w.saturating_sub(expand_w + 1).max(4);
 
     let raw_title = sanitize_single_line(req.title.trim());
     let title_txt = if raw_title.is_empty() {
@@ -1719,10 +1971,9 @@ pub(crate) fn render_question_dock_collapsed(
         String::new()
     };
     let left_used = icon.width() + title_fit.width() + prog_fit.width() + prev_fit.width();
-    let gap = inner_w.saturating_sub(left_used + expand_w).max(1);
+    let gap = layout.inner_w.saturating_sub(left_used + expand_w).max(1);
 
     let mut spans = vec![
-        Span::styled("┃ ", bar_st),
         Span::styled(icon, accent_st),
         Span::styled(title_fit, th.modal_heading_style()),
     ];
@@ -1742,7 +1993,7 @@ pub(crate) fn render_question_dock_collapsed(
         height: 1,
     };
     hit_map.elicitation_collapsed_rect = Some(bar_rect);
-    let line = pad_dock_line(Line::from(spans), row_full_w, base_st, p.no_bg);
+    let line = render_dock_row(spans, layout, row_full_w, bar_st, base_st, base_st, p.no_bg);
     frame.render_widget(Paragraph::new(line).style(base_st), bar_rect);
 }
 
@@ -2010,8 +2261,8 @@ mod tests {
         // 1. Single-select + paired optional Other
         replica.pending_elicitations.push(mk_color_with_other());
         let mut hit_map = UiHitMap::default();
-        let mut term = Terminal::new(TestBackend::new(78, 12)).unwrap();
-        let rect = Rect::new(0, 2, 78, 8);
+        let mut term = Terminal::new(TestBackend::new(78, 20)).unwrap();
+        let rect = Rect::new(0, 2, 78, 14);
         term.draw(|f| {
             render_question_dock_expanded(
                 f,
@@ -2028,7 +2279,7 @@ mod tests {
         })
         .unwrap();
         let s1 = screen_text(&term);
-        assert!(s1.contains("┃ ◆ Question"));
+        assert!(s1.contains("┃  ◆ Question"));
         assert!(s1.contains("▾ Hide"));
         assert!(s1.contains("1. Red"));
         assert!(s1.contains("2. Blue"));
@@ -2071,7 +2322,7 @@ mod tests {
         term.draw(|f| {
             render_question_dock_expanded(
                 f,
-                Rect::new(0, 1, 78, 9),
+                Rect::new(0, 1, 78, 16),
                 &replica,
                 &view,
                 "req-multi",
@@ -2092,12 +2343,12 @@ mod tests {
         assert!(s2.contains("(select all that apply)"));
 
         // Narrow fallback
-        let mut narrow = Terminal::new(TestBackend::new(36, 10)).unwrap();
+        let mut narrow = Terminal::new(TestBackend::new(36, 16)).unwrap();
         narrow
             .draw(|f| {
                 render_question_dock_expanded(
                     f,
-                    Rect::new(0, 0, 36, 9),
+                    Rect::new(0, 0, 36, 14),
                     &replica,
                     &view,
                     "req-multi",
@@ -2121,7 +2372,7 @@ mod tests {
         term.draw(|f| {
             render_question_dock_expanded(
                 f,
-                Rect::new(0, 1, 78, 8),
+                Rect::new(0, 1, 78, 14),
                 &replica,
                 &view,
                 "req-multi",
@@ -2169,5 +2420,236 @@ mod tests {
         assert!(sc.contains("Setup · 1/2 answered"));
         assert!(sc.contains("▸ Expand"));
         assert!(hit_map.elicitation_collapsed_rect.is_some());
+    }
+
+    #[test]
+    fn spacing_padding_inset_focus_degradation_and_single_other_submit() {
+        let th = ThemeStyles::from_palette(default_ghostty_fallback_palette(false));
+        let mut replica = ReplicaStore::new();
+        let view = ClientViewState::new("/tmp".to_string(), None);
+        let req = mk_color_with_other();
+        replica.pending_elicitations.push(req.clone());
+
+        let modal = AppModal::Elicitation {
+            request_id: req.request_id.clone(),
+            field_idx: 0,
+            values: BTreeMap::new(),
+            text_editor: TextEditor::new(),
+            ui: ElicitationUiState::default(),
+        };
+        let dock_h = desired_dock_height(78, 30, &replica, &view, &modal, &th);
+        assert_eq!(dock_h, 12);
+
+        let rect = Rect::new(0, 0, 78, dock_h);
+        let mut hit_map = UiHitMap::default();
+        let mut term = Terminal::new(TestBackend::new(78, 16)).unwrap();
+        term.draw(|f| {
+            render_question_dock_expanded(
+                f,
+                rect,
+                &replica,
+                &view,
+                &req.request_id,
+                &BTreeMap::new(),
+                &TextEditor::new(),
+                &ElicitationUiState::default(),
+                &th,
+                &mut hit_map,
+            );
+        })
+        .unwrap();
+
+        let txt = screen_text(&term);
+        let lines: Vec<&str> = txt.lines().take(dock_h as usize).collect();
+        // Top blank, header, gap, message, heading, blank, opt1..3, gap, footer, bottom blank
+        assert_eq!(lines[0].trim(), "┃");
+        assert!(lines[1].starts_with("┃  ◆ Question"));
+        assert_eq!(lines[2].trim(), "┃");
+        assert!(lines[3].starts_with("┃  Pick a color"));
+        assert!(lines[4].starts_with("┃  Which color?"));
+        assert_eq!(lines[5].trim(), "┃");
+        assert!(lines[6].starts_with("┃  1. Red"));
+        assert!(lines[7].starts_with("┃  2. Blue"));
+        assert!(lines[8].starts_with("┃  3. Type your own answer"));
+        assert_eq!(lines[9].trim(), "┃");
+        assert!(lines[10].starts_with("┃  ↑↓ select"));
+        assert_eq!(lines[11].trim(), "┃");
+
+        // Focused row highlight is inset inside the 2-column left/right gutters
+        let buf = term.backend().buffer();
+        let modal_bg = to_ratatui_color(th.palette.modal_bg);
+        let sel_bg = to_ratatui_color(th.palette.selected_bg);
+        assert_eq!(buf[(1, 6)].bg, modal_bg);
+        assert_eq!(buf[(2, 6)].bg, modal_bg);
+        assert_eq!(buf[(3, 6)].bg, sel_bg);
+        assert_eq!(buf[(75, 6)].bg, sel_bg);
+        assert_eq!(buf[(76, 6)].bg, modal_bg);
+        assert_eq!(buf[(77, 6)].bg, modal_bg);
+
+        // Single-question custom_editing exposes clickable Submit button
+        let mut custom_ui = ElicitationUiState {
+            option_cursor: 2,
+            custom_editing: true,
+            ..Default::default()
+        };
+        let mut custom_hits = UiHitMap::default();
+        term.draw(|f| {
+            render_question_dock_expanded(
+                f,
+                Rect::new(0, 0, 78, 13),
+                &replica,
+                &view,
+                &req.request_id,
+                &BTreeMap::new(),
+                &TextEditor::new(),
+                &custom_ui,
+                &th,
+                &mut custom_hits,
+            );
+        })
+        .unwrap();
+        assert!(
+            custom_hits
+                .elicitation_hitboxes
+                .iter()
+                .any(|(_, h)| *h == ElicitationHit::Submit)
+        );
+        custom_ui.custom_editing = false;
+
+        // Multi-question spacing + Confirm review column alignment
+        replica.pending_elicitations.clear();
+        replica.pending_elicitations.push(ElicitationRequest {
+            request_id: "req-align".to_string(),
+            session_id: "sess-1".to_string(),
+            toast_id: "toast-align".to_string(),
+            is_url: false,
+            title: "Setup".to_string(),
+            message: "Configure".to_string(),
+            url: None,
+            fields: vec![
+                ElicitField {
+                    name: "a".to_string(),
+                    label: "Lang".to_string(),
+                    required: true,
+                    kind: ElicitFieldKind::Enum {
+                        options: vec!["Rust".to_string()],
+                        multi: false,
+                    },
+                },
+                ElicitField {
+                    name: "b".to_string(),
+                    label: "Target Environment".to_string(),
+                    required: false,
+                    kind: ElicitFieldKind::Enum {
+                        options: vec!["Prod".to_string()],
+                        multi: false,
+                    },
+                },
+            ],
+            created_at_ms: 0,
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert("a".to_string(), Value::String("Rust".to_string()));
+        vals.insert("b".to_string(), Value::String("Prod".to_string()));
+        let confirm_ui = ElicitationUiState {
+            active_tab: 2,
+            ..Default::default()
+        };
+        let mut mterm = Terminal::new(TestBackend::new(78, 18)).unwrap();
+        mterm
+            .draw(|f| {
+                render_question_dock_expanded(
+                    f,
+                    Rect::new(0, 0, 78, 14),
+                    &replica,
+                    &view,
+                    "req-align",
+                    &vals,
+                    &TextEditor::new(),
+                    &confirm_ui,
+                    &th,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+        let mtxt = screen_text(&mterm);
+        let mlines: Vec<&str> = mtxt.lines().take(14).collect();
+        // Header/tab gap at y=2, tab/prompt gap at y=4
+        assert_eq!(mlines[0].trim(), "┃");
+        assert!(mlines[1].starts_with("┃  ◆ Setup"));
+        assert_eq!(mlines[2].trim(), "┃");
+        assert!(mlines[3].contains("Confirm"));
+        assert_eq!(mlines[4].trim(), "┃");
+        let rust_col = mlines
+            .iter()
+            .find_map(|l| l.find("Rust"))
+            .expect("Rust missing");
+        let prod_col = mlines
+            .iter()
+            .find_map(|l| l.find("Prod"))
+            .expect("Prod missing");
+        assert_eq!(rust_col, prod_col, "Confirm answers must align:\n{mtxt}");
+
+        // Tight height and narrow width degrade cleanly without panic and match dock_max_scroll
+        let narrow_rect = Rect::new(0, 0, 32, 6);
+        let mut nterm = Terminal::new(TestBackend::new(32, 6)).unwrap();
+        nterm
+            .draw(|f| {
+                render_question_dock_expanded(
+                    f,
+                    narrow_rect,
+                    &replica,
+                    &view,
+                    "req-align",
+                    &vals,
+                    &TextEditor::new(),
+                    &ElicitationUiState::default(),
+                    &th,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+        let nt = screen_text(&nterm);
+        assert!(nt.starts_with("┃ ◆ Setup"));
+        let max_s = dock_max_scroll(&replica, "req-align", &vals, &ElicitationUiState::default(), narrow_rect, &th);
+        let (_, _, _, nw) = dock_horizontal_metrics(narrow_rect.width);
+        let steps = build_elicit_steps(&replica.pending_elicitations[0].fields);
+        let (brows, _, _) = build_body_rows(
+            &replica.pending_elicitations[0],
+            &steps,
+            &vals,
+            &ElicitationUiState::default(),
+            nw,
+            &th,
+        );
+        let nlayout = DockLayout::compute(narrow_rect, true, false, brows.len());
+        assert_eq!(max_s, brows.len().saturating_sub(nlayout.body_h));
+
+        // no_bg mode keeps Color::Reset on every cell including outer pad rows
+        let no_bg_th = ThemeStyles::from_palette(default_ghostty_fallback_palette(true));
+        let mut nb_term = Terminal::new(TestBackend::new(78, 16)).unwrap();
+        let nb_rect = Rect::new(0, 0, 78, 14);
+        nb_term
+            .draw(|f| {
+                render_question_dock_expanded(
+                    f,
+                    nb_rect,
+                    &replica,
+                    &view,
+                    "req-align",
+                    &vals,
+                    &TextEditor::new(),
+                    &confirm_ui,
+                    &no_bg_th,
+                    &mut hit_map,
+                );
+            })
+            .unwrap();
+        let nb_buf = nb_term.backend().buffer();
+        for y in nb_rect.y..nb_rect.y + nb_rect.height {
+            for x in nb_rect.x..nb_rect.x + nb_rect.width {
+                assert_eq!(nb_buf[(x, y)].bg, Color::Reset, "unexpected bg at ({x},{y})");
+            }
+        }
     }
 }

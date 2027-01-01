@@ -1020,7 +1020,7 @@ pub fn render_center_chat(
     );
     let expanded_dock_h = if dock_expanded {
         crate::ui::question_dock::desired_dock_height(
-            area.width,
+            inner_w as u16,
             area.height,
             replica,
             view,
@@ -1541,7 +1541,12 @@ pub fn render_center_chat(
 
     if collapsed_dock_h > 0 {
         crate::ui::question_dock::render_question_dock_collapsed(
-            frame, chunks[2], replica, view, th, hit_map,
+            frame,
+            inner_h_margin(chunks[2]),
+            replica,
+            view,
+            th,
+            hit_map,
         );
     }
 
@@ -1700,7 +1705,7 @@ pub fn render_center_chat(
     {
         crate::ui::question_dock::render_question_dock_expanded(
             frame,
-            chunks[5],
+            inner_h_margin(chunks[5]),
             replica,
             view,
             request_id,
